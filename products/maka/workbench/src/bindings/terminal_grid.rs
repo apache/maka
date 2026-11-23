@@ -196,6 +196,18 @@ impl TerminalGrid {
         Ok(json!({"after": self.after, "status": live.status.name()}))
     }
 
+    /// The grid's current total rows (history + screen).
+    pub fn total_rows(&self) -> usize {
+        match &self.content {
+            Content::Live(live) => {
+                live.screen.history_size() + usize::from(live.screen.size().rows())
+            }
+            Content::Settled(display) => {
+                display.scrollback.len() + usize::from(display.metadata.size.rows())
+            }
+        }
+    }
+
     /// Capture only the requested physical rows. Offset zero follows the bottom;
     /// positive offsets scroll upward. A taller presentation fits the current
     /// original PTY height until its own resize is observed in the raw stream.
