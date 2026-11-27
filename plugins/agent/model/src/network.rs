@@ -40,6 +40,28 @@ pub(super) struct Call {
     pub events: Arc<dyn maka_agent_ports::model::Events>,
     pub cancellation: CancellationToken,
     pub source: Option<maka_agent_ports::model::RequestSource>,
+    pub authorize_once: Option<Mutex<Option<BoxFuture<'static, Result<(), Error>>>>>,
+}
+
+impl Call {
+    async fn authorize_send(&self, stop: &CancellationToken) -> Result<(), Error> {
+        if let Some(source) = &self.source {
+            source.frozen.authorize(stop.clone()).await?;
+        }
+        if let Some(check) = &self.authorize_once {
+            let check = check.lock().unwrap().take().ok_or_else(|| {
+                Error::LocalAuthorization(
+                    "model transport replay requires a new accounted attempt".into(),
+                )
+            })?;
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err(Error::Cancelled),
+                result = check => result?,
+            }
+        }
+        Ok(())
+    }
 }
 impl Transport for Call {
     fn identity(&self) -> u64 {
@@ -54,7 +76,7 @@ impl Transport for Call {
             let stop = self.cancellation.child_token();
             let pending = self
                 .transport
-                .request_http(request, stop.clone(), self.source.as_ref());
+                .request_http(request, stop.clone(), Some(self));
             tokio::pin!(pending);
             let response = tokio::select! {
                 biased;
@@ -111,9 +133,7 @@ impl Transport for Call {
         chunks: maka_agent_ports::model::TextStream,
     ) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
-            if let Some(source) = &self.source {
-                source.frozen.authorize(self.cancellation.clone()).await?;
-            }
+            self.authorize_send(&self.cancellation).await?;
             if self.cancellation.is_cancelled() {
                 return Err(Error::Cancelled);
             }

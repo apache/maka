@@ -2374,6 +2374,8 @@ pub fn contract() -> Contract {
                 ("memory".into(), method::<MemoryRead, Option<MemoryRecord>>(MethodMode::Query)),
                 ("changeMemory".into(), method::<MemoryChange, MemoryResult>(MethodMode::Mutation)),
                 ("reconcileMemories".into(), method::<ReconcileMemories, MemoryBatchResult>(MethodMode::Mutation)),
+                ("rememberConversation".into(), method::<RememberConversation, MemoryBatchResult>(MethodMode::Mutation)),
+                ("extractMemories".into(), method::<ExtractMemories, MemoryBatchResult>(MethodMode::Mutation)),
                 ("createPreset".into(), method::<PresetCreate, PresetResult>(MethodMode::Mutation)),
                 ("updatePreset".into(), method::<PresetUpdate, PresetResult>(MethodMode::Mutation)),
                 ("deletePreset".into(), method::<PresetDelete, PresetResult>(MethodMode::Mutation)),

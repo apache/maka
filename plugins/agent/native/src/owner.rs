@@ -823,7 +823,8 @@ impl Owner {
         {
             let custody = scope.work_custody().ok_or("agent_work_custody_required")?;
             self.store
-                .session_for_work(custody.as_ref(), id)
+                .session_for_work_async(custody.as_ref(), id)
+                .await
                 .map_err(|error| match error {
                     maka_event_log::StoreError::SessionNotFound => {
                         "agent_session_unavailable".to_owned()

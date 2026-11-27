@@ -88,6 +88,7 @@ pub(crate) mod fallback;
 mod local;
 pub use local::LocalResult;
 mod metadata;
+pub(crate) use metadata::latest_message_backend;
 pub use metadata::{NotificationAttention, NotificationState};
 mod publication;
 pub(crate) mod quiescence;

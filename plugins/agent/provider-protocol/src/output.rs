@@ -186,7 +186,10 @@ pub enum Event {
     },
     Finish(Finish),
     Error(Error),
-    ProviderError(ProviderError),
+    ProviderError {
+        error: ProviderError,
+        usage: Option<Box<Usage>>,
+    },
 }
 #[derive(Debug)]
 pub enum Part {

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::Result;
+use super::{super::events::model_usage, Result};
 use maka_agent_facts::model::{
     ModelEvent, ModelFinishReason, ModelSource, ModelToolCall, ModelUsage, PlaintextResponses,
     TextKind, ToolInput,
@@ -114,7 +114,16 @@ impl Decoder {
         self.compaction.is_none() && self.inner.retained_output_safe()
     }
 
-    pub fn push(&mut self, mut value: Value) -> Result<Vec<ModelEvent>> {
+    #[cfg(test)]
+    fn push(&mut self, value: Value) -> Result<Vec<ModelEvent>> {
+        self.push_with_terminal_usage(value, |_| {})
+    }
+
+    pub fn push_with_terminal_usage(
+        &mut self,
+        mut value: Value,
+        observe_terminal_usage: impl FnOnce(ModelUsage),
+    ) -> Result<Vec<ModelEvent>> {
         let event_type = value["type"].as_str().unwrap_or_default().to_owned();
         if value["item"]["type"] == "compaction" {
             if !self.native_compaction {
@@ -166,7 +175,9 @@ impl Decoder {
                 value["item"]["status"].as_str(),
                 Some("completed" | "failed" | "incomplete")
             );
-        let events = self.inner.push(value);
+        let events = self
+            .inner
+            .push_with_terminal_usage(value, |usage| observe_terminal_usage(model_usage(usage)));
         self.observed_output = self.inner.observed_output || self.compaction.is_some();
         self.replay_safe = self.inner.replay_safe && self.compaction.is_none();
         events.map_err(Into::into).map(|events| {
@@ -316,13 +327,7 @@ impl Decoder {
                     Stop::ToolCalls => ModelFinishReason::ToolCalls,
                     _ => unreachable!("Responses decoder finish reason"),
                 },
-                usage: ModelUsage {
-                    input_tokens: usage.input,
-                    output_tokens: usage.output,
-                    cache_read_tokens: usage.cache_read,
-                    cache_write_tokens: usage.cache_write,
-                    reasoning_tokens: usage.reasoning,
-                },
+                usage: model_usage(&usage),
                 compaction: self.compaction.clone(),
                 provider_options: response_id.map(|id| json!({"openai":{"responseId":id}})),
             },

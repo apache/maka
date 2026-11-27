@@ -127,7 +127,7 @@ async fn emit(
     cancellation: &CancellationToken,
 ) -> Result<(), ModelError> {
     for event in decoder
-        .push(value)
+        .push_with_terminal_usage(value, |usage| sender.observe_terminal_usage(usage))
         .map_err(|error| failure(error, quota_scope))?
     {
         tokio::select! {

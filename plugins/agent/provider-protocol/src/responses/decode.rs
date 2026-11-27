@@ -309,6 +309,25 @@ struct InputTokens {
 struct OutputTokens {
     reasoning_tokens: Option<u64>,
 }
+impl From<Usage> for OutputUsage {
+    fn from(usage: Usage) -> Self {
+        Self {
+            input: usage.input_tokens,
+            output: usage.output_tokens,
+            cache_read: usage
+                .input_tokens_details
+                .as_ref()
+                .and_then(|details| details.cached_tokens),
+            cache_write: usage
+                .input_tokens_details
+                .and_then(|details| details.cache_write_tokens),
+            reasoning: usage
+                .output_tokens_details
+                .and_then(|details| details.reasoning_tokens),
+            ..Default::default()
+        }
+    }
+}
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ProviderError {
     pub code: Option<Value>,
@@ -955,6 +974,13 @@ impl Decoder {
         None
     }
     pub fn push(&mut self, value: Value) -> Result<Vec<OutputEvent>> {
+        self.push_with_terminal_usage(value, |_| {})
+    }
+    pub fn push_with_terminal_usage(
+        &mut self,
+        value: Value,
+        observe_terminal_usage: impl FnOnce(&OutputUsage),
+    ) -> Result<Vec<OutputEvent>> {
         if self.finished {
             return Err(Self::invalid("event after Responses completion"));
         }
@@ -1089,6 +1115,9 @@ impl Decoder {
             }
             Event::Error { error } => return Err(self.provider(error)),
             Event::Failed { response } => {
+                if let Some(usage) = response.usage {
+                    observe_terminal_usage(&usage.into());
+                }
                 return Err(self.provider(response.error.unwrap_or(ProviderError {
                     code: None,
                     fields: BTreeMap::new(),
@@ -1096,6 +1125,10 @@ impl Decoder {
                 })));
             }
             Event::Completed { response } | Event::Incomplete { response } => {
+                let usage = response.usage.map(OutputUsage::from);
+                if let Some(usage) = &usage {
+                    observe_terminal_usage(usage);
+                }
                 let length = match response
                     .incomplete_details
                     .as_ref()
@@ -1136,24 +1169,6 @@ impl Decoder {
                 }
                 self.finished = true;
                 self.replay_safe = false;
-                let usage = response
-                    .usage
-                    .map(|usage| OutputUsage {
-                        input: usage.input_tokens,
-                        output: usage.output_tokens,
-                        cache_read: usage
-                            .input_tokens_details
-                            .as_ref()
-                            .and_then(|details| details.cached_tokens),
-                        cache_write: usage
-                            .input_tokens_details
-                            .and_then(|details| details.cache_write_tokens),
-                        reasoning: usage
-                            .output_tokens_details
-                            .and_then(|details| details.reasoning_tokens),
-                        ..Default::default()
-                    })
-                    .unwrap_or_default();
                 let response_id = response.id.or_else(|| self.response_id.clone());
                 out.push(OutputEvent::Finished {
                     reason: if length {
@@ -1163,7 +1178,7 @@ impl Decoder {
                     } else {
                         Stop::Stop
                     },
-                    usage,
+                    usage: usage.unwrap_or_default(),
                     response_id,
                 });
             }
@@ -1509,11 +1524,100 @@ mod tests {
         decoder
             .push(json!({"type":"response.output_item.added","item":function("pending","raw|1")}))
             .unwrap();
+        let mut output_tokens = None;
         assert!(
             decoder
-                .push(json!({"type":"response.completed","response":{"output":[]}}))
+                .push_with_terminal_usage(
+                    json!({"type":"response.completed","response":{"output":[],"usage":{"output_tokens":0}}}),
+                    |usage| output_tokens = usage.output,
+                )
                 .is_err()
         );
+        assert_eq!(output_tokens, Some(0));
+    }
+
+    #[test]
+    fn terminal_only_tool_call_reports_usage_before_its_events_are_delivered() {
+        let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+        decoder
+            .push_with_terminal_usage(
+                json!({"type":"response.created","response":{"usage":{"output_tokens":1}}}),
+                |_| panic!("nonterminal usage"),
+            )
+            .unwrap();
+        let mut observed = None;
+        let events = decoder
+            .push_with_terminal_usage(
+                json!({"type":"response.incomplete","response":{
+                    "incomplete_details":{"reason":"max_output_tokens"},
+                    "output":[function("item","call")],
+                    "usage":{"input_tokens":1130,"output_tokens":9200,
+                        "output_tokens_details":{"reasoning_tokens":9172}}
+                }}),
+                |u| observed = Some((u.input, u.output, u.reasoning)),
+            )
+            .unwrap();
+        assert_eq!(observed, Some((Some(1130), Some(9200), Some(9172))));
+        assert!(matches!(
+            events.last(),
+            Some(OutputEvent::Finished {
+                reason: Stop::Length,
+                ..
+            })
+        ));
+        assert!(
+            events[..events.len() - 1]
+                .iter()
+                .any(|event| matches!(event, OutputEvent::ToolCall { .. }))
+        );
+    }
+
+    #[test]
+    fn failed_terminals_preserve_reported_usage_and_their_original_error() {
+        let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+        let mut observed = None;
+        let error = decoder
+            .push_with_terminal_usage(
+                json!({
+                    "type":"response.failed","response":{
+                        "error":{"code":"server_error","message":"provider unavailable"},
+                        "usage":{"input_tokens":1130,"output_tokens":9200,
+                            "input_tokens_details":{"cached_tokens":0,"cache_write_tokens":2},
+                            "output_tokens_details":{"reasoning_tokens":9172}}
+                    }
+                }),
+                |usage| observed = Some(usage.clone()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Provider { error, .. } if error.code == Some(json!("server_error")))
+        );
+        let usage = observed.unwrap();
+        assert_eq!(
+            (usage.input, usage.output, usage.reasoning),
+            (Some(1130), Some(9200), Some(9172))
+        );
+        assert_eq!((usage.cache_read, usage.cache_write), (Some(0), Some(2)));
+
+        for usage in [json!({"output_tokens":12}), Value::Null] {
+            let mut decoder = Decoder::new(ReasoningMode::Encrypted, None);
+            let mut observed = None;
+            let error = decoder
+                .push_with_terminal_usage(
+                    json!({
+                        "type":"response.incomplete","response":{
+                            "incomplete_details":{"reason":"content_filter"},"usage":usage
+                        }
+                    }),
+                    |usage| observed = Some(usage.clone()),
+                )
+                .unwrap_err();
+            assert!(matches!(error, Error::Invalid(_)));
+            assert_eq!(
+                observed.map(|u| (u.input, u.output)),
+                usage.is_object().then_some((None, Some(12)))
+            );
+        }
     }
 
     #[test]
