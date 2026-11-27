@@ -71,7 +71,20 @@ import {
   textTooltip,
 } from './ui';
 
-type Registration = { key: string; value: SettingsPageNavigation };
+const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
+  general: 'settings',
+  connections: 'cpu',
+  subagents: 'children',
+  skills: 'book',
+  mcp: 'link',
+  'web-search': 'search',
+  network: 'globe',
+  'remote-access': 'inspector',
+  plugins: 'app',
+  marketplace: 'archive',
+  [quickToolsSettings]: 'command',
+};
+type Registration = { key: string; value: SettingsPageNavigation<JSX.Element> };
 type BackAction = { key: string | null; navigation: string | null };
 const matches = (item: UiContributionRef, route: SettingsRoute | null) =>
   route !== null && item.id === route.id && sameValue(item.instance.instance, route.instance);
@@ -215,7 +228,7 @@ export function ModelSettings(props: {
       }),
     );
   });
-  const input = (contribution: UiContributionRef): SettingsPageInput => ({
+  const input = (contribution: UiContributionRef): SettingsPageInput<JSX.Element> => ({
     settings: {
       attach(value) {
         const registration = { key: contribution.key, value };
@@ -308,6 +321,10 @@ export function ModelSettings(props: {
           })}
           style={{
             ...controlStyle(),
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'flex-start',
+            gap: 8,
             ...(terminal
               ? { minHeight: 16, paddingHorizontal: 8, paddingVertical: 0, borderRadius: 0 }
               : { paddingHorizontal: rail() ? 8 : 12, paddingVertical: 6 }),
@@ -318,9 +335,16 @@ export function ModelSettings(props: {
           focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
+          <Icon
+            name={Object.hasOwn(sectionIcons, item().id) ? sectionIcons[item().id]! : 'settings'}
+            size={16}
+            color={contributed()?.key === item().key ? C.text : C.secondary}
+          />
           <Text
             style={[
               {
+                minWidth: 0,
+                flexShrink: 1,
                 ...captionTextStyle,
                 lineHeight: terminal ? 16 : 20,
                 fontWeight: contributed()?.key === item().key ? '500' : undefined,
@@ -487,6 +511,7 @@ export function ModelSettings(props: {
               <Icon name="back" color={C.secondary} />
             </Button>
           </If>
+          {page()?.titleIcon?.()}
           <Text
             role="header"
             style={[

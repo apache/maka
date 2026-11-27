@@ -6269,6 +6269,10 @@ export interface AgentModelsCursor {
   offset: number;
 }
 export interface AgentModelChoice {
+  /**
+   * Provider preset behind this connection, independent of its editable display name.
+   */
+  providerId?: string | null;
   serviceTiers?: ModelServiceTier[];
   selection: AgentBackendPreference;
   /**
@@ -6968,6 +6972,10 @@ export interface SettingsPreferencesUpdate {
   mutation: SettingsPreferencesMutation;
 }
 export interface SettingsModelChoice {
+  /**
+   * Provider preset behind this connection, independent of its editable display name.
+   */
+  providerId?: string | null;
   tools?: SettingsModelToolPreferences | null;
   limits?: SettingsModelLimitSettings | null;
   selection: ModelSelection;

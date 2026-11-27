@@ -2290,6 +2290,59 @@ mod tests {
     }
 
     #[test]
+    fn models_settings_brand_marks_rasterize_at_menu_size() {
+        #[derive(serde::Deserialize)]
+        struct Mark {
+            template: bool,
+            svg: String,
+        }
+        fn luminance(color: [f64; 3]) -> f64 {
+            let [r, g, b] = color.map(|value| {
+                let c = value / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        let marks: std::collections::BTreeMap<String, Mark> =
+            serde_json::from_str(include_str!("../app/brandMarks.json")).unwrap();
+        for (name, mark) in marks {
+            let raster = nsh_core::svg::rasterize(mark.svg.as_bytes(), 16)
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            for (background, foreground) in [
+                ([245.0, 245.0, 246.0], [28.0, 29.0, 31.0]),
+                ([32.0, 33.0, 35.0], [240.0, 241.0, 243.0]),
+            ] {
+                let surface = luminance(background) + 0.05;
+                let visible = raster
+                    .pixels
+                    .chunks_exact(4)
+                    .filter(|rgba| {
+                        let alpha = f64::from(rgba[3]) / 255.0;
+                        let color = std::array::from_fn(|i| {
+                            let paint = if mark.template {
+                                foreground[i] * alpha
+                            } else {
+                                f64::from(rgba[i])
+                            };
+                            paint + background[i] * (1.0 - alpha)
+                        });
+                        let ink = luminance(color) + 0.05;
+                        ink.max(surface) / ink.min(surface) >= 3.0
+                    })
+                    .count();
+                assert!(
+                    visible >= 8,
+                    "{name}: only {visible} contrasting pixels on {background:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn models_settings_unifies_sources_without_inline_layout_jumps() {
         let mut app = fixture("models-settings.tsx");
         app.set_viewport(Size::new(px(1040.0), px(900.0))).unwrap();
@@ -2314,6 +2367,29 @@ mod tests {
                 .checked,
             Some(nsh_core::Checked::False)
         );
+        for selector in [
+            "label:Edit connection OpenAI",
+            "role:switch[Codex]",
+            "role:switch[Claude Code]",
+        ] {
+            let screen = app.screen();
+            let center_y = screen
+                .layout(selector)
+                .unwrap()
+                .unwrap()
+                .bounds
+                .center()
+                .y
+                .0;
+            assert!(
+                screen.layout_nodes().iter().any(|node| {
+                    node.kind == nsh_core::ViewKind::Image
+                        && node.bounds.size == Size::new(px(18.0), px(18.0))
+                        && (node.bounds.center().y.0 - center_y).abs() < 1.0
+                }),
+                "missing brand image alongside {selector}"
+            );
+        }
         assert!(
             !app.screen()
                 .matches("label:Checking external agents…")

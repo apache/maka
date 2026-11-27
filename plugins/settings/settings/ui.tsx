@@ -26,6 +26,7 @@ import {
   type SettingsRoute,
   type SettingsViewInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
+import { BrandIcon } from '../../../products/maka/workbench/app/BrandIcon';
 import { ModelSettings } from '../../../products/maka/workbench/app/ModelSettings';
 import { dictationPreferences } from '../../../products/maka/workbench/app/dictationPreferences';
 import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
@@ -195,7 +196,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     id: string,
     owner: PageOwner,
     props: UiViewProps<JSX.Element>,
-    navigation: SettingsPageNavigation,
+    navigation: SettingsPageNavigation<JSX.Element>,
     render: () => JSX.Element,
   ) => {
     mounted.set(id, (mounted.get(id) ?? 0) + 1);
@@ -376,6 +377,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                     ? tr('Advanced')
                     : tr('Add a DeepSeek connection')
                   : general.title(),
+              titleIcon: () => (
+                <If when={adding()}>
+                  <BrandIcon id="deepseek" />
+                </If>
+              ),
               nested: () => adding() || general.editor() !== null,
               navigation: () => (adding() ? form.navigation() : general.navigation()),
               back,
@@ -415,6 +421,23 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             modelsOwner,
             props,
             {
+              titleIcon: () => (
+                <If
+                  when={externalAgents.confirmation()}
+                  else={
+                    <If
+                      when={
+                        connections.editor() &&
+                        ['connection', 'advanced', 'model'].includes(connections.page())
+                      }
+                    >
+                      <BrandIcon id={connections.editor()!.provider.identity.name} />
+                    </If>
+                  }
+                >
+                  <BrandIcon agent id={externalAgents.confirmation()!.runtime} />
+                </If>
+              ),
               title: () => {
                 if (externalAgents.confirmation()) return externalAgents.title();
                 const editor = connections.editor();

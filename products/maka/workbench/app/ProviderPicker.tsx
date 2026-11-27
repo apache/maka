@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { BrandIcon } from './BrandIcon';
 import {
   cleanup,
   computed,
@@ -358,6 +359,7 @@ function ProviderOption(props: {
       activeStyle={{ backgroundColor: C.pressed }}
       disabledStyle={opening() ? { opacity: 1 } : controlDisabledStyle}
     >
+      <BrandIcon id={props.provider.identity.name} />
       <Text
         style={[
           {
