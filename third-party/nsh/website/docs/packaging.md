@@ -258,7 +258,9 @@ Development builds (`nsh run --target android`) always allow plain HTTP: they lo
 
 The manifest declares the permissions NSH's own features need: `INTERNET`, `ACCESS_NETWORK_STATE` for
 [`network()`](./device-and-environment.md#the-network), `POST_NOTIFICATIONS` for
-[notifications](./sandbox-and-capabilities.md#notifications), `RECORD_AUDIO` and `CAMERA` for a web view's `media`. `android.permissions` adds
+[notifications](./sandbox-and-capabilities.md#notifications), `RECORD_AUDIO` and `CAMERA` for a web view's `media`,
+and the signature permission `<package>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (androidx's name) that keeps the
+receivers registered at run time to the app before Android 13. `android.permissions` adds
 others, for code of the app or an extension that calls Android itself: a bare name is one of Android's
 (`android.permission.<NAME>`), a dotted one is written as it is.
 
@@ -623,14 +625,37 @@ Requirements: [appimagetool](https://github.com/AppImage/appimagetool/releases) 
 runtime and SDK. AppImage bundles NSH but not GTK 4 or WebKitGTK; when an AppImage starts without a window, the system
 lacks them, and the Flatpak brings them. Releasing on Flathub: [Publishing](./publish.md#publish-to-flathub).
 
+### Debian and RPM packages
+
+```sh
+nsh package --target linux --format deb
+nsh package --target linux --format rpm
+```
+
+Writes `.nsh/out/<name>_<version>_<arch>.deb` (Debian, Ubuntu) or `.nsh/out/<name>-<version>-1.<arch>.rpm` (Fedora,
+openSUSE), besides the directory and archive, with no other tool installed. `<name>` is the app's name in lower case;
+a pre-release version (`1.2.0-beta.1`) becomes `1.2.0~beta.1`, which both package managers sort before `1.2.0`. The
+package installs the app in `/usr/lib/<id>`, links its executable from `/usr/bin`, and installs the desktop entry, the
+256×256 icon and AppStream metainfo under `/usr/share`. It depends on GTK 4 and WebKitGTK 6.0 (`libgtk-4-1`,
+`libwebkitgtk-6.0-4`; `gtk4`, `webkitgtk6.0`), which the package manager installs with it:
+
+```sh
+sudo apt install ./counter_1.0.0_amd64.deb
+sudo dnf install ./counter-1.0.0-1.x86_64.rpm
+```
+
+The description, homepage, license and maintainer come from the `store` section, like the metainfo's. The packages are
+not signed: sign the `.rpm` with `rpm --addsign` and publish both from a signed repository when users add your
+repository rather than download the file.
+
 ### Distribute
 
 `nsh package --target linux` writes the app as a directory and a `.tar.gz` of it, with a desktop entry and the icon.
 You upload the archive to your site or a GitHub Release, and users unpack it and install the desktop entry;
 [App Updates](./app-updates.md) keeps installed copies up to date.
 
-`--format appimage` and `--format flatpak` also write an AppImage and a Flatpak ([above](#appimage-and-flatpak));
-`nsh package` does not write `.deb` or `.rpm` packages yet. Releasing on Flathub is
+`--format appimage` and `--format flatpak` also write an AppImage and a Flatpak ([above](#appimage-and-flatpak)),
+`--format deb` and `--format rpm` a Debian and an RPM package ([above](#debian-and-rpm-packages)). Releasing on Flathub is
 [Publishing](./publish.md#publish-to-flathub).
 
 #### Before the first release

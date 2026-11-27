@@ -3,7 +3,7 @@
 //! outside their parents' bounds, which platforms hit-test
 //! ([`MountItem::Overflow`]).
 
-use super::{Core, Key, Kind, NO_KEY};
+use super::{Core, Key, Kind, NO_KEY, ScrollState, list::ListState};
 use crate::{
     EventPayload, JsonValue, PayloadValue,
     geometry::{Bounds, Point, Points, point, rect},
@@ -178,10 +178,13 @@ impl<M: TextEngine> Core<M> {
             return None;
         }
         let inner = match node.scroll.as_deref() {
-            Some(scroll) => point(
-                Points((p.x.0 + scroll.offset.0) / scroll.zoom),
-                Points((p.y.0 + scroll.offset.1) / scroll.zoom),
-            ),
+            Some(scroll) => {
+                let (sx, sy) = self.content_offset(scroll, node.list.as_deref());
+                point(
+                    Points((p.x.0 + sx) / scroll.zoom),
+                    Points((p.y.0 + sy) / scroll.zoom),
+                )
+            }
             None => p,
         };
         Some(PointerHit {
@@ -353,6 +356,45 @@ impl<M: TextEngine> Core<M> {
         text
     }
 
+    /// The content offset `scroll` shows with this commit: the platform's
+    /// last report, plus the instant scrolls the core sent or queued which
+    /// that report does not count yet. An animated scroll not applied yet
+    /// has not moved the content; its movement is what the platform
+    /// reports while it runs. The cross axis is the reported one. `list`
+    /// is the node's own list (`None` for a plain scroll view).
+    pub(super) fn content_offset(
+        &self,
+        scroll: &ScrollState,
+        list: Option<&ListState>,
+    ) -> (f32, f32) {
+        // Nothing sent or queued is unreported: what shows is the report.
+        // A list keeps the scrolls it issued in its own `pending`.
+        if list.is_none_or(ListState::settled)
+            && scroll.asked.is_none()
+            && scroll.pending.is_empty()
+        {
+            return scroll.offset;
+        }
+        let reported = if scroll.horizontal {
+            scroll.offset.0
+        } else {
+            scroll.offset.1
+        };
+        let shown = match list.filter(|list| !list.parent) {
+            Some(list) => list.shown_offset(reported),
+            None => super::list::replay(reported, &scroll.pending),
+        };
+        let shown = scroll
+            .asked
+            .as_ref()
+            .map_or(shown, |asked| asked.shown(shown));
+        if scroll.horizontal {
+            (shown, scroll.offset.1)
+        } else {
+            (scroll.offset.0, shown)
+        }
+    }
+
     /// Where view `id` is, from the last layout; `None` when it is not in
     /// the tree or was never laid out.
     pub fn measure(&self, id: NodeId) -> Option<Measurement> {
@@ -391,10 +433,13 @@ impl<M: TextEngine> Core<M> {
             if parent == NO_KEY {
                 break;
             }
-            // In a scroll view's content: where the content is now.
-            if let Some(scroll) = self.nodes[parent as usize].scroll.as_deref() {
-                x = x * scroll.zoom - scroll.offset.0;
-                y = y * scroll.zoom - scroll.offset.1;
+            // In a scroll view's content: where the content shows with
+            // this batch (`Core::content_offset`).
+            let parent_node = &self.nodes[parent as usize];
+            if let Some(scroll) = parent_node.scroll.as_deref() {
+                let (sx, sy) = self.content_offset(scroll, parent_node.list.as_deref());
+                x = x * scroll.zoom - sx;
+                y = y * scroll.zoom - sy;
             }
             k = parent;
         }

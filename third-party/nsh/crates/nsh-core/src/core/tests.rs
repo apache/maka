@@ -3786,6 +3786,18 @@ fn render_sized_binds(
     count
 }
 
+/// The node id of the cell list `id` has showing item `index`.
+fn cell_showing(c: &Core<FakeEngine>, id: NodeId, index: u32) -> NodeId {
+    let list = c.nodes[c.key(id).unwrap() as usize].list.as_ref().unwrap();
+    let slot = list
+        .slots
+        .iter()
+        .find(|slot| slot.index == Some(index))
+        .expect("the item is bound");
+    assert_ne!(slot.cell, u32::MAX, "the cell is made");
+    c.nodes[slot.cell as usize].id
+}
+
 #[test]
 fn list_renders_window_and_recycles_cells() {
     let mut c = core();
@@ -3814,8 +3826,9 @@ fn list_renders_window_and_recycles_cells() {
     );
     c.commit();
     let (mut next_id, mut cells) = (100, Vec::new());
-    // Estimated 50 pt rows: viewport + one screen of overscan = 17 rows.
-    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 100.0), 17);
+    // Estimated 50 pt rows: the viewport, its screen of overscan and the
+    // one the start leaves empty above it = 25 rows.
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 100.0), 25);
     let batch = c.commit().unwrap();
     // Rows are really 100 pt: positioned by measured sizes.
     assert_eq!(
@@ -3826,10 +3839,10 @@ fn list_renders_window_and_recycles_cells() {
         MountItem::ScrollContent { id: 2, size } => Some(size.height.0),
         _ => None,
     });
-    assert_eq!(content, Some(17.0 * 100.0 + 983.0 * 50.0));
+    assert_eq!(content, Some(25.0 * 100.0 + 975.0 * 50.0));
 
     // Scroll far down into unmeasured (50 pt estimated) rows: the window
-    // needs 25 rows; all 17 existing cells are reused and 8 are added.
+    // needs 25 rows; the 25 existing cells are reused, none are added.
     c.set_scroll_offset(2, point(px(0.0), px(10_000.0)), u32::MAX);
     c.commit();
     assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
@@ -4483,7 +4496,7 @@ fn spare_list_cells_are_hidden_until_placed_again() {
     thousand_rows(&mut c);
     c.commit();
     let (mut next_id, mut cells) = (100, Vec::new());
-    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 17);
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
     let batch = c.commit().unwrap();
     for &cell in &cells {
         assert_eq!(
@@ -4534,7 +4547,7 @@ fn spare_list_cells_are_hidden_until_placed_again() {
         }],
     );
     c.commit();
-    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 14);
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 22);
     let batch = c.commit().unwrap();
     let mut rows: Vec<f32> = cells[3..]
         .iter()
@@ -4550,32 +4563,37 @@ fn spare_list_cells_are_hidden_until_placed_again() {
     rows.sort_by(f32::total_cmp);
     assert_eq!(
         rows,
-        (3..17).map(|row| 50.0 * row as f32).collect::<Vec<_>>()
+        (3..25).map(|row| 50.0 * row as f32).collect::<Vec<_>>()
     );
 
-    // Far down, the window takes all 17 cells and 8 more; back at the
-    // top, the 8 it no longer needs stay where the window left them,
-    // showing their own rows there, out of sight. Screen readers skip the
-    // cells the window left behind (the rows there may have moved since
-    // they were laid out) until their new rows are bound: nothing else is
-    // mounted before.
+    // Far down, the rows are 30 pt: the window takes all 25 cells and
+    // more; back at the top, the ones it no longer needs stay where the
+    // window left them, showing their own rows there, out of sight. Screen
+    // readers skip the cells the window left behind (the rows there may
+    // have moved since they were laid out) until their new rows are bound:
+    // nothing else is mounted before.
     c.set_scroll_offset(2, point(px(0.0), px(10_000.0)), u32::MAX);
     c.commit();
-    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 30.0), 25);
     c.commit();
+    while render_binds(&mut c, &mut next_id, &mut cells, 30.0) > 0 {
+        c.commit();
+    }
+    let made = cells.len();
+    assert!(made > 25, "{made}");
     c.set_scroll_offset(2, point(px(0.0), px(0.0)), u32::MAX);
     let left = c.commit().expect("the cells left behind");
     for &cell in &cells {
         assert_eq!(hidden_in(&left, cell), (None, Some(true)), "cell {cell}");
         assert_eq!(frame_of(&left, cell), None, "cell {cell}");
     }
-    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 17);
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
     let placed = c.commit().unwrap();
     let mut spare = Vec::new();
     for &cell in &cells {
         match frame_of(&placed, cell) {
             Some(frame) => {
-                assert!(frame.origin.y.0 <= 800.0, "cell {cell} at {frame:?}");
+                assert!(frame.origin.y.0 <= 1200.0, "cell {cell} at {frame:?}");
                 assert_eq!(hidden_in(&placed, cell), (None, Some(false)), "cell {cell}");
             }
             None => {
@@ -4584,7 +4602,7 @@ fn spare_list_cells_are_hidden_until_placed_again() {
             }
         }
     }
-    assert_eq!(spare.len(), 8);
+    assert_eq!(spare.len(), made - 25);
     // Once the items change, the rows they show may be gone: hidden.
     apply(
         &mut c,
@@ -4677,7 +4695,7 @@ fn a_list_under_display_none_keeps_its_window_and_cells() {
     );
     c.commit();
     let (mut next_id, mut cells) = (100, Vec::new());
-    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 17);
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
     c.commit();
 
     // A page kept alive under `display: none`: its list has no size, which
@@ -4710,7 +4728,7 @@ fn a_list_under_display_none_keeps_its_window_and_cells() {
     rows.sort_by(f32::total_cmp);
     assert_eq!(
         rows,
-        (0..17).map(|row| 50.0 * row as f32).collect::<Vec<_>>()
+        (0..25).map(|row| 50.0 * row as f32).collect::<Vec<_>>()
     );
     assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 0);
 }
@@ -4721,7 +4739,7 @@ fn list_cells_unbound_before_they_are_placed_are_hidden() {
     thousand_rows(&mut c);
     c.commit();
     let (mut next_id, mut cells) = (100, Vec::new());
-    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 17);
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
     // The data shrinks before the new cells were placed: those without a
     // row show the content made for it, with no frame to move them away.
     apply(
@@ -4753,9 +4771,9 @@ fn spare_list_cells_waiting_for_a_paced_bind_show_when_it_lands() {
     thousand_rows(&mut c);
     c.commit();
     let (mut next_id, mut cells) = (100, Vec::new());
-    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 17);
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
     c.commit();
-    // Shrunk to 3 rows, the other 14 cells are hidden; grown back, the
+    // Shrunk to 3 rows, the other 22 cells are hidden; grown back, the
     // viewport's rows bind at once and the overscan's wait.
     apply(
         &mut c,
@@ -4793,9 +4811,9 @@ fn spare_list_cells_waiting_for_a_paced_bind_show_when_it_lands() {
             other => panic!("cell {cell}: {other:?}"),
         }
     }
-    assert_eq!(waiting.len(), 9);
+    assert_eq!(waiting.len(), 17);
     // The paced binds land: those cells show, at their rows.
-    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 9);
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 17);
     assert!(!c.has_paced_list_binds());
     let batch = c.commit().unwrap();
     let mut rows: Vec<f32> = waiting
@@ -4812,7 +4830,7 @@ fn spare_list_cells_waiting_for_a_paced_bind_show_when_it_lands() {
     rows.sort_by(f32::total_cmp);
     assert_eq!(
         rows,
-        (8..17).map(|row| 50.0 * row as f32).collect::<Vec<_>>()
+        (8..25).map(|row| 50.0 * row as f32).collect::<Vec<_>>()
     );
 }
 
@@ -5147,6 +5165,300 @@ fn follow_end_animated_stops_when_the_user_scrolls_away() {
     c.set_scroll_offset(2, point(px(0.0), px(end - 200.0)), u32::MAX);
     c.commit();
     assert_eq!(last_row_resized(&mut c, last, 450.0), (vec![], vec![]));
+}
+
+/// A resize that moves the end of a list following it moves the rows on
+/// screen with the same commit. Measurement and anchored overlays read the
+/// coordinates of that commit, not the offset the platform had before the
+/// anchoring scroll it applies with the batch.
+#[test]
+fn measuring_a_list_row_follows_its_resize_anchor() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("flexGrow", StyleValue::Number(1.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(50.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FollowEnd(Some(px(80.0)), false),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(100),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToEnd { animated: false },
+    })
+    .unwrap();
+    let mut at = scrolled(&c.commit().unwrap(), 0.0);
+    for _ in 0..4 {
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        if let Some(batch) = c.commit() {
+            at = scrolled(&batch, at);
+        }
+    }
+    c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
+    c.commit();
+    assert_eq!(at, 100.0 * 50.0 - 480.0, "at the end");
+    let last = *cells
+        .iter()
+        .max_by(|&&a, &&b| {
+            let y = |id| c.nodes[c.key(id).unwrap() as usize].frame.origin.y.0;
+            y(a).total_cmp(&y(b))
+        })
+        .unwrap();
+    let before = c.measure(last).unwrap().page.y.0;
+
+    // An overlay anchored to the row reads the same coordinates.
+    add(&mut c, 900, Tag::Overlay, last, &[]);
+    add(
+        &mut c,
+        901,
+        Tag::View,
+        900,
+        &[
+            ("width", StyleValue::Number(120.0)),
+            ("height", StyleValue::Number(60.0)),
+        ],
+    );
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                900,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(last)),
+            ),
+            overlay_prop(
+                900,
+                crate::OverlayProp::Placement(crate::overlay::Placement::Top),
+            ),
+            overlay_prop(900, crate::OverlayProp::Offset(px(4.0))),
+        ],
+    );
+    let batch = c.commit().expect("the overlay");
+    let overlay_before = frame_of(&batch, 900).unwrap().origin.y.0;
+    assert_eq!(overlay_before, before - 60.0 - 4.0);
+
+    c.apply(Op::Command {
+        id: last,
+        command: Command::Measure { call: 7 },
+    })
+    .unwrap();
+    c.set_viewport(size_pt(320.0, 300.0));
+    let batch = c.commit().expect("the resize");
+    let scroll_by: f32 = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::ScrollBy { id: 2, dy, .. } => Some(dy.0),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(scroll_by, 180.0, "the shorter viewport moves the end");
+    let frame_y = c.nodes[c.key(last).unwrap() as usize].frame.origin.y.0;
+    // The batch grows the scroll offset by 180 before the platform reports
+    // it: the row is 180 points higher in the coordinates the commit mounts.
+    assert_eq!(
+        c.measure(last).unwrap().page.y.0,
+        frame_y - (at + scroll_by)
+    );
+    assert_eq!(c.measure(last).unwrap().page.y.0, before - scroll_by);
+    let answered = js_events(&mut c)
+        .into_iter()
+        .find_map(|(_, _, payload)| match payload {
+            EventPayload::Native { name, data } if &*name == "$return" && data["c"] == 7 => {
+                Some(data["v"].clone())
+            }
+            _ => None,
+        })
+        .expect("the measure answer");
+    assert_eq!(
+        answered["pagePosition"]["y"],
+        serde_json::json!(before - scroll_by),
+        "ref.measure() answers with the batch's coordinates"
+    );
+    assert_eq!(
+        frame_of(&batch, 900).unwrap().origin.y.0,
+        overlay_before - scroll_by,
+        "the anchored overlay follows the row in the same batch"
+    );
+
+    // A report made before the batch reaches the core after it: the
+    // instant anchoring scroll it does not count still applies.
+    c.set_scroll_offset(2, point(px(0.0), px(at)), 0);
+    c.commit();
+    assert_eq!(c.measure(last).unwrap().page.y.0, before - scroll_by);
+
+    // Once the platform's report arrives the answer is unchanged.
+    c.set_scroll_offset(2, point(px(0.0), px(at + scroll_by)), u32::MAX);
+    assert_eq!(c.measure(last).unwrap().page.y.0, before - scroll_by);
+}
+
+/// An animated scroll's target is where the list's window goes, not
+/// where the rows show. Measurement and anchored overlays follow the
+/// offset the platform reports until the animation moves it.
+#[test]
+fn measuring_a_list_row_does_not_jump_to_an_animated_scrolls_target() {
+    let mut c = core();
+    estimated_list(&mut c);
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    let end = 100.0 * 50.0 - 400.0;
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: Points::ZERO,
+            y: Points(end - 120.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    let mut at = scrolled(&c.commit().unwrap(), 0.0);
+    for _ in 0..4 {
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        if let Some(batch) = c.commit() {
+            at = scrolled(&batch, at);
+        }
+    }
+    c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
+    c.commit();
+    assert_eq!(at, end - 120.0, "near the end");
+    let row = cell_showing(&c, 2, 95);
+    let before = c.measure(row).unwrap().page.y.0;
+    assert_eq!(before, 95.0 * 50.0 - at);
+
+    add(&mut c, 900, Tag::Overlay, row, &[]);
+    add(
+        &mut c,
+        901,
+        Tag::View,
+        900,
+        &[
+            ("width", StyleValue::Number(120.0)),
+            ("height", StyleValue::Number(60.0)),
+        ],
+    );
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                900,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(row)),
+            ),
+            overlay_prop(
+                900,
+                crate::OverlayProp::Placement(crate::overlay::Placement::Top),
+            ),
+            overlay_prop(900, crate::OverlayProp::Offset(px(4.0))),
+        ],
+    );
+    let batch = c.commit().expect("the overlay");
+    let overlay_before = frame_of(&batch, 900).unwrap().origin.y.0;
+    assert_eq!(overlay_before, before - 60.0 - 4.0);
+
+    // 120 pt on to the end, animated. Until the platform reports the
+    // animation moving, the row and the overlay are where they were.
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToEnd { animated: true },
+    })
+    .unwrap();
+    let batch = c.commit().expect("the scroll");
+    assert!(batch.items.iter().any(|item| matches!(
+        item,
+        MountItem::Command {
+            id: 2,
+            command: Command::ScrollTo { animated: true, .. }
+        }
+    )));
+    assert_eq!(c.measure(row).unwrap().page.y.0, before);
+
+    // A report made before the command reaches the core after it. It does
+    // not count the animated scroll, whose target the list's window already
+    // goes to; what shows has not jumped there.
+    c.set_scroll_offset(2, point(px(0.0), px(at)), 0);
+    if let Some(batch) = c.commit() {
+        assert_eq!(frame_of(&batch, 900), None);
+    }
+    assert_eq!(c.measure(row).unwrap().page.y.0, before);
+    assert_eq!(
+        c.nodes[c.key(900).unwrap() as usize].frame.origin.y.0,
+        overlay_before
+    );
+
+    // The animation reports its progress: measurement follows that.
+    c.set_scroll_offset(2, point(px(0.0), px(at + 40.0)), u32::MAX);
+    let batch = c.commit().expect("the animation's progress");
+    assert_eq!(c.measure(row).unwrap().page.y.0, before - 40.0);
+    assert_eq!(
+        frame_of(&batch, 900).unwrap().origin.y.0,
+        overlay_before - 40.0
+    );
+}
+
+/// Hit testing uses the same committed scroll position as measurement:
+/// an instant list scroll is inverted at once, including when a report
+/// made before it arrives afterwards.
+#[test]
+fn hit_testing_a_list_row_follows_its_instant_scroll() {
+    let mut c = core();
+    estimated_list(&mut c);
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    let row = cell_showing(&c, 2, 2);
+    apply(
+        &mut c,
+        vec![Op::Listen {
+            id: row,
+            event: EventKind::Press,
+            enabled: true,
+        }],
+    );
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: Points::ZERO,
+            y: px(100.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.commit();
+    assert_eq!(c.measure(row).unwrap().page.y.0, 0.0);
+    assert_eq!(
+        c.press_target(2, point(px(10.0), px(25.0))),
+        Some((row, point(px(10.0), px(25.0))))
+    );
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), 0);
+    c.commit();
+    assert_eq!(
+        c.press_target(2, point(px(10.0), px(25.0))),
+        Some((row, point(px(10.0), px(25.0))))
+    );
 }
 
 #[test]
@@ -9985,6 +10297,46 @@ fn dark_mode_and_breakpoints_restyle_natively() {
     c.set_viewport(size_pt(1024.0, 768.0));
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 3).unwrap().origin.x.0, 32.0);
+}
+
+/// Under the window model the host's root view keeps its size while the
+/// app's primary window is resized: width variants follow the window the
+/// platform reports, as `windowSize()` does (#3526).
+#[test]
+fn breakpoints_follow_the_reported_window_not_the_host_root() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "p-2 max-[900px]:p-6");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    c.set_viewport(size_pt(1200.0, 800.0));
+    let window = |width| crate::element::Environment {
+        window: size_pt(width, 600.0),
+        ..Default::default()
+    };
+    c.set_environment(window(1100.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 3).unwrap().origin.x.0, 8.0);
+    // The window narrows below 900 while the host root stays 1200 wide.
+    c.set_environment(window(760.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 3).unwrap().origin.x.0, 24.0);
+    // And widens again.
+    c.set_environment(window(1136.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 3).unwrap().origin.x.0, 8.0);
 }
 
 #[test]
@@ -19558,8 +19910,9 @@ mod components {
     /// other cell does, or nothing, so a row's elements are found once.
     #[test]
     fn spare_list_cells_never_show_a_row_another_cell_shows() {
-        // The window holds 34 rows in the middle of the list, 23 at either
-        // end: scrolled from the middle to an end, 11 cells are spare.
+        // The window holds about 34 rows wherever it is (one more in the
+        // middle, where both its edges cut a row): scrolled from the middle
+        // to an end, a cell is spare.
         let cases: [(&str, usize, &[f32], RowsChange); 8] = [
             // At the end: the gone row's cell stays spare, the rows after
             // it move up into theirs.
@@ -19653,7 +20006,10 @@ mod components {
                 settle(&mut c);
                 check(&c, format!("then at {y}"));
             }
-            if made != 0 {
+            // Two rows gone, one spare cell: the second new row takes a
+            // cell whose row went, and makes its content (a view, a text).
+            let allowed = if name == "drop two" { 2 } else { 0 };
+            if made != allowed {
                 failures.push(format!("{name}: {made} views made"));
             }
             // Back at the start, the rows in the viewport show, once each.
@@ -21034,101 +21390,6 @@ mod components {
         assert_eq!(shown.last().unwrap(), "picked 0 []");
     }
 
-    /// Shares a link from a button in a modal, pointing at the button, and
-    /// shows each answer in the order it came.
-    #[component]
-    fn Sharer() -> impl IntoElement {
-        let shown = signal(String::new());
-        let button = element_ref();
-        view()
-            .child(text(move || format!("shares{}", shown.get())))
-            .child(
-                // `nsh_base::dialog` is this, and nsh-base depends on the core.
-                #[allow(deprecated)]
-                modal().child(
-                    view()
-                        .h(px(10.0))
-                        .element_ref(&button)
-                        .on_press(move |_: &()| {
-                            let request = crate::share::ShareRequest::new()
-                                .url("https://example.com/trip")
-                                .anchor(&button);
-                            let answer = share(request);
-                            spawn(async move {
-                                let line = match answer.await {
-                                    Ok(outcome) => outcome.action.as_str().to_owned(),
-                                    Err(error) => error.message,
-                                };
-                                shown.set(format!("{} {line}", untracked(|| shown.get())));
-                            });
-                        }),
-                ),
-            )
-    }
-
-    /// Presses the share button and returns the shares that reached the
-    /// platform: their ids and anchors.
-    fn press_sharer(c: &mut Core<FakeEngine>, button: NodeId) -> Vec<(u32, Option<NodeId>)> {
-        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
-        let items = c.commit().map(|b| b.items).unwrap_or_default();
-        items
-            .into_iter()
-            .filter_map(|i| match i {
-                MountItem::Command {
-                    id: ROOT_ID,
-                    command: Command::Share { id, sheet },
-                } => Some((id, sheet.anchor)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_share_names_its_anchor_and_replaces_one_never_answered() {
-        let mut c = core();
-        c.set_environment(crate::element::Environment {
-            share: true,
-            ..Default::default()
-        });
-        c.mount_root(&crate::element::Root::new::<Sharer>(|| ()));
-        let batch = c.commit().unwrap();
-        let button = batch
-            .items
-            .iter()
-            .find_map(|i| match i {
-                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
-                _ => None,
-            })
-            .expect("the button");
-        // The anchor is the button itself, inside its modal: the platform
-        // places the sheet at its native view, not at a place in the root.
-        let first = press_sharer(&mut c, button);
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].1, Some(button));
-        // The platform never answers it; the next share still reaches the
-        // platform, and the first ends as dismissed.
-        let second = press_sharer(&mut c, button);
-        assert_eq!(second.len(), 1);
-        assert_ne!(second[0].0, first[0].0);
-        let shown = run_until(&mut c, |s| s.iter().any(|t| t == "shares dismissed"));
-        assert_eq!(shown.last().unwrap(), "shares dismissed");
-        assert!(c.component_event(
-            ROOT_ID,
-            EventKind::Share,
-            &crate::share::ShareOutcome::shared(Some("mail".into())).payload(second[0].0)
-        ));
-        let shown = run_until(&mut c, |s| s.iter().any(|t| t == "shares dismissed shared"));
-        assert_eq!(shown.last().unwrap(), "shares dismissed shared");
-        // A late answer of the replaced share settles nothing.
-        assert!(c.component_event(
-            ROOT_ID,
-            EventKind::Share,
-            &crate::share::ShareOutcome::shared(None).payload(first[0].0)
-        ));
-        c.run_component_tasks();
-        assert!(c.commit().is_none_or(|b| texts(&b).is_empty()));
-    }
-
     /// Asks whether the app's settings page opens here and opens it when
     /// its button is pressed; shows both answers.
     #[component]
@@ -21451,6 +21712,350 @@ mod components {
             EventKind::SecondInstance,
             &EventPayload::None
         ));
+    }
+
+    /// Adds `line` to what `shown` says.
+    fn say(shown: Signal<String>, line: String) {
+        shown.set(format!("{} {line}", untracked(|| shown.get())));
+    }
+
+    /// Reports `url` as a link the system handed the app.
+    fn open_link(c: &mut Core<FakeEngine>, url: &str) {
+        c.component_event(
+            crate::ROOT_ID,
+            EventKind::UrlScheme,
+            &EventPayload::Map(vec![(
+                crate::url_scheme::URL,
+                crate::PayloadValue::Str(url.to_owned()),
+            )]),
+        );
+    }
+
+    /// Hears the app's links as long as it runs, as an app does, and once
+    /// more in a second task that starts after it, as a module waiting for
+    /// one link does.
+    #[component]
+    fn TwoLinkListeners() -> impl IntoElement {
+        let shown = signal(String::new());
+        spawn(async move {
+            loop {
+                say(shown, format!("app:{}", next_url_scheme_open().await));
+            }
+        });
+        spawn(async move {
+            say(shown, format!("once:{}", next_url_scheme_open().await));
+        });
+        view().child(text(move || format!("links{}", shown.get())))
+    }
+
+    #[test]
+    fn a_later_link_listener_leaves_the_earlier_listening() {
+        let mut c = core();
+        c.set_url_schemes(["myapp"]);
+        c.mount_root(&crate::element::Root::new::<TwoLinkListeners>(|| ()));
+        c.commit();
+        c.run_component_tasks();
+        c.commit();
+        open_link(&mut c, "myapp://a");
+        run_until(&mut c, |s| s.iter().any(|t| t.contains("once:")));
+        open_link(&mut c, "myapp://b");
+        let shown = run_until(&mut c, |s| s.iter().any(|t| t.contains("app:myapp://b")));
+        // Both heard the first; the app's listener still hears the next.
+        assert_eq!(
+            shown.last().unwrap(),
+            "links app:myapp://a once:myapp://a app:myapp://b"
+        );
+    }
+
+    /// Runs the tasks and commits for 100 ms, past the listeners' timers,
+    /// adding the texts shown.
+    fn settle(c: &mut Core<FakeEngine>, shown: &mut Vec<String>) {
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        while std::time::Instant::now() < end {
+            run_briefly(c, shown);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Runs the tasks and commits a few times, adding the texts shown: not
+    /// long enough for the listeners' timers.
+    fn run_briefly(c: &mut Core<FakeEngine>, shown: &mut Vec<String>) {
+        for _ in 0..5 {
+            c.run_component_tasks();
+            if let Some(batch) = c.commit() {
+                shown.extend(texts(&batch));
+            }
+        }
+    }
+
+    /// The last text shown that starts with `prefix`.
+    fn last_shown(shown: &[String], prefix: &str) -> String {
+        shown
+            .iter()
+            .rfind(|t| t.starts_with(prefix))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The node that takes presses.
+    fn pressable(items: &[MountItem]) -> NodeId {
+        items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// Two listeners hearing the app's links as long as it runs, as the TS
+    /// runtime's and a Rust module's, each taking a while over a link; a
+    /// press starts a third.
+    #[component]
+    fn LinkLoops() -> impl IntoElement {
+        let a = signal(String::new());
+        let b = signal(String::new());
+        let c = signal(String::new());
+        let listen = move |heard: Signal<String>| {
+            spawn(async move {
+                loop {
+                    say(heard, next_url_scheme_open().await);
+                    timer(std::time::Duration::from_millis(20)).await;
+                }
+            });
+        };
+        listen(a);
+        listen(b);
+        view()
+            .child(text(move || format!("a:{}", a.get())))
+            .child(text(move || format!("b:{}", b.get())))
+            .child(text(move || format!("c:{}", c.get())))
+            .child(view().h(px(10.0)).on_press(move |_: &()| listen(c)))
+    }
+
+    #[test]
+    fn listeners_in_a_loop_hear_every_link_of_a_burst() {
+        let mut c = core();
+        c.set_url_schemes(["myapp"]);
+        // The link that launched the app, before anything listened.
+        open_link(&mut c, "myapp://launch");
+        c.mount_root(&crate::element::Root::new::<LinkLoops>(|| ()));
+        let mut shown: Vec<String> = c.commit().map(|b| texts(&b)).unwrap_or_default();
+        settle(&mut c, &mut shown);
+        // Links in a burst, before the listeners run again.
+        open_link(&mut c, "myapp://1");
+        open_link(&mut c, "myapp://2");
+        open_link(&mut c, "myapp://3");
+        settle(&mut c, &mut shown);
+        // Each loop hears the links that came while it handled the one
+        // before; the one that came while nothing listened goes to the
+        // first listener only.
+        assert_eq!(
+            [last_shown(&shown, "a:"), last_shown(&shown, "b:")],
+            [
+                "a: myapp://launch myapp://1 myapp://2 myapp://3",
+                "b: myapp://1 myapp://2 myapp://3"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_listener_does_not_hear_links_that_came_while_others_listened() {
+        let mut c = core();
+        c.set_url_schemes(["myapp"]);
+        c.mount_root(&crate::element::Root::new::<LinkLoops>(|| ()));
+        let batch = c.commit().unwrap();
+        let button = pressable(&batch.items);
+        let mut shown = texts(&batch);
+        settle(&mut c, &mut shown);
+        // The second comes while both loops handle the first: theirs, not
+        // the third listener's, which starts after it and asks before they
+        // ask again.
+        open_link(&mut c, "myapp://1");
+        run_briefly(&mut c, &mut shown);
+        open_link(&mut c, "myapp://2");
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        run_briefly(&mut c, &mut shown);
+        settle(&mut c, &mut shown);
+        open_link(&mut c, "myapp://3");
+        settle(&mut c, &mut shown);
+        assert_eq!(
+            [
+                last_shown(&shown, "a:"),
+                last_shown(&shown, "b:"),
+                last_shown(&shown, "c:")
+            ],
+            [
+                "a: myapp://1 myapp://2 myapp://3",
+                "b: myapp://1 myapp://2 myapp://3",
+                "c: myapp://3"
+            ]
+        );
+    }
+
+    /// Hears the app's links in a loop; a second task listens once, then
+    /// again only after a later launch of the app.
+    #[component]
+    fn OccasionalLinkListener() -> impl IntoElement {
+        let a = signal(String::new());
+        let once = signal(String::new());
+        spawn(async move {
+            loop {
+                say(a, next_url_scheme_open().await);
+            }
+        });
+        spawn(async move {
+            say(once, next_url_scheme_open().await);
+            next_second_instance().await;
+            say(once, next_url_scheme_open().await);
+            say(once, next_url_scheme_open().await);
+        });
+        view()
+            .child(text(move || format!("a:{}", a.get())))
+            .child(text(move || format!("once:{}", once.get())))
+    }
+
+    #[test]
+    fn a_task_that_listened_hears_what_came_since_at_its_next_call() {
+        use crate::single_instance::SecondInstance;
+        let mut c = core();
+        c.set_url_schemes(["myapp"]);
+        c.mount_root(&crate::element::Root::new::<OccasionalLinkListener>(|| ()));
+        let mut shown: Vec<String> = c.commit().map(|b| texts(&b)).unwrap_or_default();
+        settle(&mut c, &mut shown);
+        for url in ["myapp://1", "myapp://2", "myapp://3"] {
+            open_link(&mut c, url);
+            settle(&mut c, &mut shown);
+        }
+        c.component_event(
+            crate::ROOT_ID,
+            EventKind::SecondInstance,
+            &SecondInstance::new(Vec::new(), "/").to_payload(),
+        );
+        settle(&mut c, &mut shown);
+        // The task listens as long as it lives: its next calls get the
+        // links that came since its last, which the loop handled long ago.
+        assert_eq!(
+            [last_shown(&shown, "a:"), last_shown(&shown, "once:")],
+            [
+                "a: myapp://1 myapp://2 myapp://3",
+                "once: myapp://1 myapp://2 myapp://3"
+            ]
+        );
+    }
+
+    /// Hears the app's links as long as it runs; a press starts a sign-in
+    /// session that waits for one link of `auth`, and a second press one
+    /// it drops before the link comes.
+    #[component]
+    fn LinksAndSession() -> impl IntoElement {
+        let shown = signal(String::new());
+        let presses = std::rc::Rc::new(std::cell::Cell::new(0));
+        spawn(async move {
+            loop {
+                say(shown, format!("app:{}", next_url_scheme_open().await));
+            }
+        });
+        view()
+            .child(text(move || format!("links{}", shown.get())))
+            .child(view().h(px(10.0)).on_press(move |_: &()| {
+                presses.set(presses.get() + 1);
+                if presses.get() == 1 {
+                    spawn(async move {
+                        say(shown, "waits".into());
+                        let callback = next_url_scheme_open_for("Auth");
+                        say(shown, format!("session:{}", callback.await));
+                    });
+                } else {
+                    spawn(async move {
+                        drop(next_url_scheme_open_for("auth"));
+                        say(shown, "gave-up".into());
+                    });
+                }
+            }))
+    }
+
+    #[test]
+    fn a_wait_for_a_scheme_takes_its_link_and_leaves_the_app_listening() {
+        let mut c = core();
+        c.set_url_schemes(["myapp", "auth"]);
+        // Came before the session: the app's.
+        open_link(&mut c, "auth://early");
+        c.mount_root(&crate::element::Root::new::<LinksAndSession>(|| ()));
+        let batch = c.commit().unwrap();
+        let button = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        run_until(&mut c, |s| s.iter().any(|t| t.contains("app:auth://early")));
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        run_until(&mut c, |s| s.iter().any(|t| t.contains("waits")));
+        open_link(&mut c, "myapp://orders/1");
+        open_link(&mut c, "AUTH://cb?code=1");
+        open_link(&mut c, "myapp://orders/2");
+        open_link(&mut c, "auth://after");
+        let shown = run_until(&mut c, |s| s.iter().any(|t| t.contains("app:auth://after")));
+        // The session took its callback alone; the app heard the rest, the
+        // scheme's links after the session ended included.
+        assert_eq!(
+            shown.last().unwrap(),
+            "links app:auth://early waits app:myapp://orders/1 session:AUTH://cb?code=1 \
+             app:myapp://orders/2 app:auth://after"
+        );
+        // The callback is not the app's address.
+        assert_eq!(c.app_url_cell().get().as_deref(), Some("auth://after"));
+        // A session that gave up takes nothing.
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        run_until(&mut c, |s| s.iter().any(|t| t.contains("gave-up")));
+        open_link(&mut c, "auth://late");
+        let shown = run_until(&mut c, |s| s.iter().any(|t| t.contains("app:auth://late")));
+        assert!(shown.last().unwrap().ends_with("gave-up app:auth://late"));
+    }
+
+    /// Waits for a link and drops the wait before it comes (as the losing
+    /// branch of a `select!`), then, on a press, listens.
+    #[component]
+    fn DroppedLinkWait() -> impl IntoElement {
+        let shown = signal(String::new());
+        spawn(async move {
+            drop(next_url_scheme_open());
+            say(shown, "dropped".into());
+        });
+        view()
+            .child(text(move || format!("links{}", shown.get())))
+            .child(view().h(px(10.0)).on_press(move |_: &()| {
+                spawn(async move {
+                    say(shown, format!("heard:{}", next_url_scheme_open().await));
+                });
+            }))
+    }
+
+    #[test]
+    fn a_dropped_link_wait_leaves_the_link_for_the_next_listener() {
+        let mut c = core();
+        c.set_url_schemes(["myapp"]);
+        c.mount_root(&crate::element::Root::new::<DroppedLinkWait>(|| ()));
+        let batch = c.commit().unwrap();
+        let button = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        c.run_component_tasks();
+        c.commit();
+        // Nothing listens: kept for the next listener, not given to the
+        // dropped wait.
+        open_link(&mut c, "myapp://kept");
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        let shown = run_until(&mut c, |s| s.iter().any(|t| t.contains("heard:")));
+        assert_eq!(shown.last().unwrap(), "links dropped heard:myapp://kept");
     }
 
     /// Asks for the permission, shows a notification and sets the badge when
@@ -32474,6 +33079,76 @@ mod rust_windows {
         }
     }
 
+    /// nsh.json's `"window"` belongs to the host that reads it, not to the
+    /// app's capabilities: an app that declares capabilities without
+    /// `application` still gets its launch window attributes. Its own sets
+    /// of the main window still need `application`.
+    #[test]
+    fn launch_window_defaults_apply_without_the_application_capability() {
+        use crate::desktop::{MainWindowOptions, WindowAttributes};
+        let mut c = core();
+        let access = |application: bool| {
+            std::sync::Arc::new(crate::access::Access {
+                declared: crate::access::Capabilities::from_json(&serde_json::json!({
+                    "application": application,
+                }))
+                .unwrap(),
+                granted: None,
+            })
+        };
+        c.set_access(access(false));
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::MacOs,
+            ..Default::default()
+        });
+        c.set_main_window(&MainWindowOptions {
+            attributes: WindowAttributes {
+                title: Some("Notes".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let sent = |c: &mut Core<FakeEngine>| -> Vec<WindowAttributes> {
+            c.commit()
+                .map(|batch| batch.items)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|item| match item {
+                    MountItem::Command {
+                        id: ROOT_ID,
+                        command: Command::Desktop(command),
+                    } => match *command {
+                        DesktopCommand::SetAttributes(attributes) => Some(*attributes),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        let launch = sent(&mut c);
+        assert_eq!(launch.len(), 1, "{launch:?}");
+        assert_eq!(launch[0].title.as_deref(), Some("Notes"));
+        // The app's own set of the main window is what `application` grants.
+        let set = |c: &mut Core<FakeEngine>| {
+            let _ = c.apply_op(Op::Command {
+                id: ROOT_ID,
+                command: Command::Desktop(Box::new(DesktopCommand::SetAttributes(Box::new(
+                    WindowAttributes {
+                        title: Some("Inbox".into()),
+                        ..Default::default()
+                    },
+                )))),
+            });
+        };
+        set(&mut c);
+        assert!(sent(&mut c).is_empty(), "without `application`");
+        c.set_access(access(true));
+        set(&mut c);
+        let granted = sent(&mut c);
+        assert_eq!(granted.len(), 1, "{granted:?}");
+        assert_eq!(granted[0].title.as_deref(), Some("Inbox"));
+    }
+
     /// Every window request the app root's ref takes, and an attribute it
     /// sets and an attention request it asks for.
     #[component]
@@ -38735,6 +39410,211 @@ mod rust_lazy_context {
     }
 }
 
+/// What a component places in a slot of its own reads the context of the
+/// component that places it, as its children and TSX's slot content do,
+/// and so the context of what is above that one (its placing component's,
+/// and the app's own around them).
+mod rust_slot_context {
+    use super::*;
+    use crate::{
+        element::{Registry, Root, Slot},
+        prelude::*,
+    };
+
+    /// What a menu gives what it places: their size.
+    #[derive(Clone)]
+    struct MenuSize(&'static str);
+
+    /// What a frame gives what is in it, however deep.
+    #[derive(Clone)]
+    struct FrameTone(&'static str);
+
+    /// What the app's own component gives what its view makes.
+    #[derive(Clone)]
+    struct AppMark(&'static str);
+
+    #[derive(Clone, PartialEq, Props)]
+    struct FrameProps {
+        children: Children,
+    }
+
+    #[component]
+    fn Frame(props: FrameProps) -> impl IntoElement {
+        provide_context(FrameTone("frame"));
+        view().child(props.children)
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct MenuProps {
+        children: Children,
+    }
+
+    /// Provides its size and places its items.
+    #[component]
+    fn Menu(props: MenuProps) -> impl IntoElement {
+        provide_context(MenuSize("sm"));
+        view().child(props.children)
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct SubMenuProps {
+        trigger: crate::element::Prop<Option<Slot>>,
+        children: Children,
+    }
+
+    /// An item of a menu: places its trigger, then its own items.
+    #[component]
+    fn SubMenu(props: SubMenuProps) -> impl IntoElement {
+        view()
+            .child(props.trigger.place(|t| t))
+            .child(props.children)
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct LazySubMenuProps {
+        trigger: crate::element::Prop<Option<Slot>>,
+    }
+
+    /// Places its trigger once pressed.
+    #[component]
+    fn LazySubMenu(props: LazySubMenuProps) -> impl IntoElement {
+        let open = signal(false);
+        let trigger = props.trigger;
+        view()
+            .on_press(move || open.set(true))
+            .child(when(open, move || trigger.place(|t| t)))
+    }
+
+    /// Shows what it reads: the size, the tone and the app's mark.
+    #[component]
+    fn Label() -> impl IntoElement {
+        let size = use_context::<MenuSize>().map_or("none", |s| s.0);
+        let tone = use_context::<FrameTone>().map_or("none", |t| t.0);
+        let app = use_context::<AppMark>().map_or("none", |a| a.0);
+        text(format!("{size} {tone} {app}"))
+    }
+
+    /// The tree [`js_slot_content_reads_the_same_contexts`] mounts from JS.
+    #[component]
+    fn PlainApp() -> impl IntoElement {
+        frame().child(menu().child(label()).child(sub_menu().trigger(label())))
+    }
+
+    /// Provides a size of its own too: the menu's is nearer to what it
+    /// places.
+    #[component]
+    fn MarkedApp() -> impl IntoElement {
+        provide_context(AppMark("app"));
+        provide_context(MenuSize("app"));
+        frame().child(
+            menu()
+                .child(label())
+                .child(sub_menu().trigger(label()).child(label())),
+        )
+    }
+
+    #[component]
+    fn LazyApp() -> impl IntoElement {
+        provide_context(AppMark("app"));
+        menu().child(lazy_sub_menu().trigger(label()))
+    }
+
+    fn sorted(mut texts: Vec<String>) -> Vec<String> {
+        texts.sort();
+        texts
+    }
+
+    #[test]
+    fn rust_slot_content_reads_the_context_where_it_is_placed() {
+        // The sub-menu's trigger is made by the app's view but placed by
+        // the sub-menu's, in the menu's items, in the frame: it reads the
+        // menu's size over the app's, the frame's tone and the app's mark,
+        // as the items (the menu's children) do.
+        let mut c = core();
+        c.mount_root(&Root::of::<MarkedApp>());
+        let batch = c.commit().unwrap();
+        assert_eq!(texts_of(&batch), ["sm frame app"; 3]);
+    }
+
+    #[test]
+    fn rust_slot_content_placed_later_reads_the_context_where_it_is_placed() {
+        let mut c = core();
+        c.mount_root(&Root::of::<LazyApp>());
+        let batch = c.commit().unwrap();
+        assert!(texts_of(&batch).is_empty(), "{:?}", texts_of(&batch));
+        let sub = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .expect("the sub-menu");
+        c.component_event(sub, EventKind::Press, &EventPayload::None);
+        let batch = c.commit().unwrap();
+        assert_eq!(texts_of(&batch), ["sm none app"]);
+    }
+
+    #[test]
+    fn js_slot_content_reads_the_same_contexts() {
+        let mut rust = core();
+        rust.mount_root(&Root::of::<PlainApp>());
+        let from_rust = sorted(texts_of(&rust.commit().unwrap()));
+        assert_eq!(from_rust, ["sm frame none"; 2]);
+
+        // The same tree in TSX: `<Frame><Menu><Label /><SubMenu
+        // trigger={<Label />} /></Menu></Frame>`.
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Frame>();
+        registry.register::<Menu>();
+        registry.register::<SubMenu>();
+        registry.register::<Label>();
+        c.set_components(registry);
+        let host = |id: NodeId, name: &str| {
+            [
+                Op::Create { id, tag: Tag::View },
+                Op::SetProp {
+                    id,
+                    prop: crate::Prop::Component(name.into()),
+                },
+            ]
+        };
+        let insert = |parent: NodeId, child: NodeId| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let mut ops = Vec::new();
+        ops.extend(host(2, std::any::type_name::<Frame>()));
+        ops.extend(host(4, std::any::type_name::<Menu>()));
+        ops.extend(host(6, std::any::type_name::<Label>()));
+        ops.extend(host(8, std::any::type_name::<SubMenu>()));
+        ops.extend([
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 10,
+                prop: crate::Prop::ComponentSlot("trigger".into()),
+            },
+        ]);
+        ops.extend(host(12, std::any::type_name::<Label>()));
+        ops.extend([
+            insert(10, 12),
+            insert(8, 10),
+            insert(4, 6),
+            insert(4, 8),
+            insert(2, 4),
+            insert(ROOT_ID, 2),
+        ]);
+        apply(&mut c, ops);
+        let from_js = sorted(texts_of(&c.commit().unwrap()));
+        assert_eq!(from_js, from_rust);
+    }
+}
+
 /// The tokens' `font-sans` is the font text is drawn with unless it sets
 /// its own, as a page's `--font-sans` is in Tailwind; a new one lays the
 /// text out again.
@@ -39190,6 +40070,64 @@ fn scroll_to_index_in_a_page_scrolls_the_page_within_its_content() {
     assert_eq!(page_scrolls(&batch), [(true, 4700.0)]);
 }
 
+/// A list in its parent's viewport scrolls with the plain scroll view
+/// around it. Measurement counts the instant scroll the list asked for in
+/// the batch, before the platform's report of it comes back.
+#[test]
+fn measuring_a_page_list_row_follows_the_pages_instant_scroll() {
+    let mut c = core();
+    page(&mut c, 100.0, &[100]);
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    let row = cell_showing(&c, 4, 10);
+    assert_eq!(c.measure(row).unwrap().page.y.0, 600.0);
+
+    c.apply(Op::Command {
+        id: row,
+        command: Command::Measure { call: 9 },
+    })
+    .unwrap();
+    c.apply(Op::Command {
+        id: 4,
+        command: Command::ScrollToIndex {
+            index: 10,
+            animated: false,
+            automatic: false,
+            view_position: crate::geometry::Percentage(0.0),
+            view_offset: px(0.0),
+        },
+    })
+    .unwrap();
+    let batch = c.commit().expect("the scroll");
+    assert_eq!(page_scrolls(&batch), [(true, 600.0)]);
+    assert_eq!(c.measure(row).unwrap().page.y.0, 0.0);
+    let answered = js_events(&mut c)
+        .into_iter()
+        .find_map(|(_, _, payload)| match payload {
+            EventPayload::Native { name, data } if &*name == "$return" && data["c"] == 9 => {
+                Some(data["v"].clone())
+            }
+            _ => None,
+        })
+        .expect("the measure answer");
+    assert_eq!(
+        answered["pagePosition"]["y"],
+        serde_json::json!(0.0),
+        "ref.measure() answers with the batch's coordinates"
+    );
+
+    // A report made before the scroll reaches the core after it: the
+    // instant `ScrollTo` it does not count still applies.
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), 0);
+    c.commit();
+    assert_eq!(c.measure(row).unwrap().page.y.0, 0.0);
+    c.set_scroll_offset(2, point(px(0.0), px(600.0)), u32::MAX);
+    c.commit();
+    assert_eq!(c.measure(row).unwrap().page.y.0, 0.0);
+}
+
 #[test]
 fn the_viewport_is_fixed_when_the_list_is_made() {
     let mut c = core();
@@ -39537,6 +40475,7 @@ fn a_page_list_in_an_overscan_cell_above_the_viewport_does_not_double_anchor_or_
                         .child(view().h(px(28.0)))
                         .child(
                             virtual_list(1, |_| view().h(px(300.0)))
+                                .estimated_item_size(px(50.0))
                                 .viewport(crate::ListViewport::Parent),
                         )
                         .into_element()
@@ -39564,9 +40503,11 @@ fn a_page_list_in_an_overscan_cell_above_the_viewport_does_not_double_anchor_or_
         rig.y, 0.0,
         "128 upward steps never reached the top; corrections issued: {first_pass:?}"
     );
-    assert_eq!(first_pass, [(false, 248.0)]);
+    // Initial overscan measures the outer cell with the inner list's estimate:
+    // 28 + 50. Entering the page viewport replaces 50 with 300 exactly once.
+    assert_eq!(first_pass, [(false, 250.0)]);
 
-    // Retire and recycle item 12 below overscan, then scroll back up:
+    // Retire and recycle item 12, then scroll back up:
     // remounting the already-measured 328pt cell must emit no ScrollBy.
     for y in [2000.0, 1600.0] {
         assert_eq!(rig.scroll_to(y), []);
@@ -40630,6 +41571,167 @@ fn headless_text_frames_respect_inherited_and_updated_line_heights() {
             );
         }
     }
+}
+
+/// Nested spans resolve a unitless line height against their own font, but
+/// the paragraph keeps the root `<Text>`'s resolved strut separately.
+#[test]
+fn nested_spans_do_not_redefine_the_root_line_height() {
+    for first_small in [true, false] {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+        let insert = |parent, child| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            Op::SetStyle {
+                id: 2,
+                style: style(&[
+                    ("fontSize", StyleValue::Number(14.0)),
+                    // Strings are CSS-like unitless multiples; numbers are points.
+                    ("lineHeight", StyleValue::Str("1.625")),
+                ]),
+                patch: Default::default(),
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::SetStyle {
+                id: 3,
+                style: style(&[("fontSize", StyleValue::Str("0.9em"))]),
+                patch: Default::default(),
+            },
+            Op::CreateText {
+                id: 4,
+                text: "`code`".into(),
+            },
+            Op::CreateText {
+                id: 5,
+                text: " 中文正文".into(),
+            },
+            insert(3, 4),
+        ];
+        if first_small {
+            ops.extend([insert(2, 3), insert(2, 5)]);
+        } else {
+            ops.extend([insert(2, 5), insert(2, 3)]);
+        }
+        ops.push(insert(ROOT_ID, 2));
+        for op in ops {
+            c.apply(op).unwrap();
+        }
+        let batch = c.commit().unwrap();
+        let text = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Text { id: 2, text, .. } => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        let strut = text.paragraph_strut.expect("core sets the root strut");
+        assert!(
+            (strut.line_height.0 - 22.75).abs() < 0.001,
+            "{first_small}: {:?}",
+            strut.line_height
+        );
+        assert_eq!(strut.font_size, px(14.0));
+        let small = text
+            .spans
+            .iter()
+            .map(|s| s.style.line_height.0)
+            .fold(f32::INFINITY, f32::min);
+        assert!((small - 20.475).abs() < 0.001, "{first_small}: {small}");
+        assert_eq!(
+            c.measure(2).unwrap().frame.size.height,
+            px(23.0),
+            "{first_small}"
+        );
+    }
+}
+
+/// `items-baseline` uses the body text's root-strut baseline even when the
+/// whole body is a smaller inline-code span.
+#[test]
+fn a_baseline_row_uses_the_body_texts_root_strut() {
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    for op in [
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        class_op(2, "flex-row items-baseline"),
+        Op::Create {
+            id: 3,
+            tag: Tag::Text,
+        },
+        Op::SetStyle {
+            id: 3,
+            style: style(&[
+                ("fontSize", StyleValue::Number(10.0)),
+                ("lineHeight", StyleValue::Number(24.375)),
+            ]),
+            patch: Default::default(),
+        },
+        Op::CreateText {
+            id: 4,
+            text: "•".into(),
+        },
+        Op::Create {
+            id: 5,
+            tag: Tag::Text,
+        },
+        Op::SetStyle {
+            id: 5,
+            style: style(&[
+                ("fontSize", StyleValue::Number(15.0)),
+                ("lineHeight", StyleValue::Str("1.625")),
+            ]),
+            patch: Default::default(),
+        },
+        Op::Create {
+            id: 6,
+            tag: Tag::Text,
+        },
+        Op::SetStyle {
+            id: 6,
+            style: style(&[("fontSize", StyleValue::Str("0.9em"))]),
+            patch: Default::default(),
+        },
+        Op::CreateText {
+            id: 7,
+            text: "`useState`".into(),
+        },
+        insert(3, 4),
+        insert(6, 7),
+        insert(5, 6),
+        insert(2, 3),
+        insert(2, 5),
+        insert(ROOT_ID, 2),
+    ] {
+        c.apply(op).unwrap();
+    }
+    let batch = c.commit().unwrap();
+    let top = |id| frame_of(&batch, id).map(|f| f.origin.y.0);
+    // Approx's body baseline is 15 × 1.2 plus half of 24.375 - 15 × 1.2 =
+    // 21.1875. The 10pt marker's is 18.1875, so it starts 3pt lower.
+    assert_eq!(top(5), Some(0.0));
+    assert!(
+        (top(3).unwrap() - 3.0).abs() < 0.001,
+        "marker top {:?}",
+        top(3)
+    );
 }
 
 #[test]
@@ -44407,14 +45509,16 @@ mod built_in_scrollbars {
                     stack.apply(&batch);
                 }
                 render_binds(&mut c, &mut next_id, &mut cells, 50.0);
-                let batch = c.commit().unwrap();
-                // Every set the list pins keeps its bar, last (on top).
-                for item in &batch.items {
-                    if let MountItem::StickyCells { id: 2, cells } = item {
-                        assert_eq!(cells.last().map(|c| c.cell), Some(bar), "{cells:?}");
+                // Nothing to commit when the window already held the rows.
+                if let Some(batch) = c.commit() {
+                    // Every set the list pins keeps its bar, last (on top).
+                    for item in &batch.items {
+                        if let MountItem::StickyCells { id: 2, cells } = item {
+                            assert_eq!(cells.last().map(|c| c.cell), Some(bar), "{cells:?}");
+                        }
                     }
+                    stack.apply(&batch);
                 }
-                stack.apply(&batch);
                 assert_eq!(
                     stack.views.last(),
                     Some(&bar),
@@ -45348,6 +46452,127 @@ fn a_follower_follows_a_row_of_a_list_where_the_list_scrolled_it() {
     c.set_scroll_offset(20, point(px(0.0), px(0.0)), u32::MAX);
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 8), Some(rect(0.0, 200.0, 3.0, 20.0)));
+}
+
+/// A follower outside a list reads the same committed coordinates as
+/// measurement and overlays when a resize anchors the list with an instant
+/// scroll in the same batch.
+#[test]
+fn a_follower_follows_a_row_through_the_lists_resize_anchor() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(
+                3,
+                &[
+                    ("flexGrow", StyleValue::Number(1.0)),
+                    ("flexDirection", StyleValue::Str("column")),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            style_op(
+                8,
+                &[
+                    ("position", StyleValue::Str("absolute")),
+                    ("left", StyleValue::Number(0.0)),
+                    ("width", StyleValue::Number(3.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 3,
+                child: 8,
+                before: None,
+            },
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("flexGrow", StyleValue::Number(1.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(50.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FollowEnd(Some(px(80.0)), false),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(100),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToEnd { animated: false },
+    })
+    .unwrap();
+    let mut at = scrolled(&c.commit().unwrap(), 0.0);
+    for _ in 0..4 {
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        if let Some(batch) = c.commit() {
+            at = scrolled(&batch, at);
+        }
+    }
+    c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
+    c.commit();
+    assert_eq!(at, 100.0 * 50.0 - 480.0, "at the end");
+    let last = *cells
+        .iter()
+        .max_by(|&&a, &&b| {
+            let y = |id| c.nodes[c.key(id).unwrap() as usize].frame.origin.y.0;
+            y(a).total_cmp(&y(b))
+        })
+        .unwrap();
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 8,
+            prop: Prop::Follow(Some(crate::element::FollowTarget::of_node(last))),
+        }],
+    );
+    let batch = c.commit().expect("the follower");
+    let before = frame_of(&batch, 8).unwrap();
+    assert_eq!(before, rect(0.0, 430.0, 3.0, 50.0));
+
+    c.set_viewport(size_pt(320.0, 300.0));
+    let batch = c.commit().expect("the resize");
+    let scroll_by: f32 = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::ScrollBy { id: 2, dy, .. } => Some(dy.0),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(scroll_by, 180.0);
+    assert_eq!(
+        frame_of(&batch, 8).unwrap().origin.y.0,
+        before.origin.y.0 - scroll_by,
+        "the follower moves with the row in the resize batch"
+    );
 }
 
 #[test]
@@ -59633,4 +60858,254 @@ mod resolved_style_cache {
             total_items / rounds
         );
     }
+}
+
+/// `allowNavigation` reaches the web view's backend as host patterns, and
+/// a list with a pattern that does not read is refused with a message and
+/// leaves the web view not narrowed.
+#[test]
+fn allow_navigation_reaches_the_web_view() {
+    let narrowed = |hosts: &[&str]| {
+        let mut c = core();
+        c.set_access(Arc::new(crate::access::Access {
+            declared: crate::access::Capabilities::from_json(
+                &serde_json::json!({ "webview": { "hosts": ["*"] } }),
+            )
+            .unwrap(),
+            granted: None,
+        }));
+        let prop = Prop::Native(NativeProp::AllowNavigation(Some(
+            hosts.iter().map(|h| Arc::<str>::from(*h)).collect(),
+        )));
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::WebView,
+                },
+                Op::SetProp { id: 2, prop },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let hosts = batch.items.iter().rev().find_map(|i| match i {
+            MountItem::NativeProps {
+                id: 2,
+                props: crate::NativeProps::WebView(p),
+            } => Some(p.allow_navigation.clone()),
+            _ => None,
+        });
+        (hosts.flatten(), c.denied.clone())
+    };
+    let (hosts, denied) = narrowed(&["127.0.0.1", "*.localhost"]);
+    let hosts = hosts.expect("narrowed");
+    assert!(hosts.allows("http://127.0.0.1:8001/"));
+    assert!(!hosts.allows("http://127.0.0.1:8002.evil.test/"));
+    assert!(denied.is_empty(), "{denied:?}");
+    let (hosts, denied) = narrowed(&["http://127.0.0.1:*"]);
+    assert!(hosts.is_none());
+    assert!(
+        denied.iter().any(|m| m.starts_with("`allowNavigation`")),
+        "{denied:?}"
+    );
+}
+
+/// A tab bar (a horizontal scroll view) that gets 60 tabs in one turn,
+/// past the 45 it has: every tab's views are made within a few display
+/// frames, the turns between them making none (NsVim's `nsvim *.rs`).
+#[test]
+fn a_tab_bar_makes_every_tab_added_in_one_turn_over_frames() {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Horizontal(true),
+        },
+        style_op(2, &[("height", StyleValue::Number(30.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    // A tab: a row of an icon, a label and a close button, narrow enough
+    // for all 105 to be in content culling's window (a viewport past the
+    // bar's), so pacing alone holds them back.
+    let tab = |ops: &mut Vec<Op>, i: u32| {
+        let id = 1000 + i * 10;
+        ops.extend(child_view(
+            id,
+            2,
+            30.0,
+            &[
+                ("width", StyleValue::Number(6.0)),
+                ("flexDirection", StyleValue::Str("row")),
+            ],
+        ));
+        for (n, w) in [1.0, 4.0, 1.0].into_iter().enumerate() {
+            ops.extend(child_view(
+                id + 1 + n as u32,
+                id,
+                30.0,
+                &[("width", StyleValue::Number(w))],
+            ));
+        }
+    };
+    for i in 0..45 {
+        tab(&mut ops, i);
+    }
+    apply(&mut c, ops);
+    let mut made = Vec::new();
+    let frame = |c: &mut Core<FakeEngine>, made: &mut Vec<NodeId>| {
+        // A turn between two frames (a timer), then the frame's.
+        c.begin_mount_turn();
+        c.hold_paced_mounts();
+        if let Some(batch) = c.commit() {
+            made.extend(created_in(&batch));
+        }
+        c.begin_mount_turn();
+        if let Some(batch) = c.commit() {
+            made.extend(created_in(&batch));
+        }
+    };
+    for _ in 0..20 {
+        frame(&mut c, &mut made);
+        if !c.has_paced_mounts() {
+            break;
+        }
+    }
+    assert!(!c.has_paced_mounts());
+    assert_eq!(made.iter().filter(|&&id| id >= 1000).count(), 45 * 4);
+    let mut ops = Vec::new();
+    for i in 45..105 {
+        tab(&mut ops, i);
+    }
+    apply(&mut c, ops);
+    let mut frames = 0;
+    loop {
+        frame(&mut c, &mut made);
+        frames += 1;
+        if !c.has_paced_mounts() {
+            break;
+        }
+        assert!(frames < 40, "still waiting after {frames} frames");
+    }
+    assert!(frames > 1, "the tabs were paced over frames ({frames})");
+    for i in 0..105u32 {
+        for n in 0..4 {
+            let id = 1000 + i * 10 + n;
+            assert!(made.contains(&id), "tab {i} view {n} was never made");
+        }
+    }
+}
+
+/// `cargo test -p nsh-core --release bench_measure_list_row -- --ignored --nocapture`
+///
+/// The coordinate conversion of a row inside a virtualized list, once with
+/// no scrolls in flight and once with an instant scroll's report still
+/// outstanding. Compile it on both sides of a measurement change and
+/// alternate the runs.
+#[test]
+#[ignore]
+fn bench_measure_list_row() {
+    use std::{hint::black_box, time::Instant};
+
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("flexGrow", StyleValue::Number(1.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(50.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FollowEnd(Some(px(80.0)), false),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(100),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToEnd { animated: false },
+    })
+    .unwrap();
+    let mut at = scrolled(&c.commit().unwrap(), 0.0);
+    for _ in 0..4 {
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        if let Some(batch) = c.commit() {
+            at = scrolled(&batch, at);
+        }
+    }
+    c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
+    c.commit();
+    let last = *cells
+        .iter()
+        .max_by(|&&a, &&b| {
+            let y = |id| c.nodes[c.key(id).unwrap() as usize].frame.origin.y.0;
+            y(a).total_cmp(&y(b))
+        })
+        .unwrap();
+    assert!(c.measure(last).is_some(), "the row is placed");
+
+    let iterations = 200_000u32;
+    let run = |c: &Core<FakeEngine>, label: &str| {
+        let mut samples = [std::time::Duration::ZERO; 7];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                black_box(black_box(c).measure(black_box(last)));
+            }
+            *sample = start.elapsed() / iterations;
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "measure {label}: min / median {} / {} ns",
+            samples[0].as_nanos(),
+            samples[3].as_nanos(),
+        );
+    };
+
+    // Steady state: every scroll's report is in, nothing pending.
+    run(&c, "settled");
+
+    // An instant scroll whose report is still in flight: the window the
+    // shown-offset pipeline serves.
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(0.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.commit();
+    run(&c, "in-flight");
 }
