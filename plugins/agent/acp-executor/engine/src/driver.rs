@@ -41,6 +41,7 @@ pub(crate) struct Driver<'a> {
     context: &'a executor::Context,
     projection: Option<Projection>,
     replay: bool,
+    setup_title: Option<String>,
     v2: Option<v2::Projection>,
     staged_attachments: Vec<PathBuf>,
 }
@@ -56,6 +57,7 @@ impl<'a> Driver<'a> {
             context,
             projection: None,
             replay: false,
+            setup_title: None,
             v2: None,
             staged_attachments: Vec::new(),
         }
@@ -202,7 +204,10 @@ impl<'a> Driver<'a> {
             live.session_id.clone(),
             self.request.task_id.to_string(),
         ));
-        self.configure(live, &journal.record.defaults).await?;
+        self.replay = true;
+        let configured = self.configure(live, &journal.record.defaults).await;
+        self.replay = false;
+        configured?;
         let prepared = self.prompt_content(&live.connection).await?;
         if let Some(dir) = prepared.staging_dir {
             self.staged_attachments.push(dir);
@@ -218,6 +223,13 @@ impl<'a> Driver<'a> {
                 },
             )
             .await?;
+        if let Some(title) = self.setup_title.take() {
+            self.projection
+                .as_mut()
+                .expect("prompt projection")
+                .emit_title(Some(&title), self.context.output.as_ref())
+                .await?;
+        }
         let result = self
             .rpc(
                 &mut live.connection,

@@ -65,6 +65,9 @@ pub enum Output {
     TurnUsage {
         usage: TurnUsage,
     },
+    SessionTitle {
+        title: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -114,6 +117,10 @@ impl Output {
             | Self::ToolResult {
                 tool_call_id, text, ..
             } => (Some(tool_call_id), Some(text)),
+            Self::SessionTitle { title } => {
+                session_title(title)?;
+                (None, None)
+            }
             Self::ContextUsage(_) | Self::TurnUsage { .. } => (None, None),
         };
         if let Some(id) = id {
@@ -131,4 +138,38 @@ fn opaque(value: &str) -> Result<(), &'static str> {
         return Err("invalid executor activity identity");
     }
     Ok(())
+}
+
+fn session_title(value: &str) -> Result<(), &'static str> {
+    opaque(value).map_err(|_| "invalid executor session title")?;
+    if value.trim().is_empty() || value.chars().count() > 256 {
+        return Err("invalid executor session title");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_title_output_validates_bounds() {
+        assert!(
+            Output::SessionTitle {
+                title: "Fix ACP title sync".into()
+            }
+            .validate()
+            .is_ok()
+        );
+        let oversized = "a".repeat(257);
+        for invalid in ["", "   ", "line1\nline2", "nul\0byte", oversized.as_str()] {
+            assert!(
+                Output::SessionTitle {
+                    title: invalid.into()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+    }
 }

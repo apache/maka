@@ -47,6 +47,7 @@ pub(crate) struct Projection {
     invocation_id: String,
     messages: Vec<Message>,
     last_body: Option<String>,
+    last_title: Option<String>,
     tools: BTreeMap<String, Tool>,
     users: Vec<String>,
     accepted: Option<String>,
@@ -63,6 +64,7 @@ impl Projection {
             invocation_id,
             messages: vec![],
             last_body: None,
+            last_title: None,
             tools: BTreeMap::new(),
             users: vec![],
             accepted: None,
@@ -86,6 +88,14 @@ impl Projection {
     }
     pub(crate) fn last_body_message_id(&self) -> Option<String> {
         self.last_body.clone()
+    }
+    pub(crate) async fn emit_title(
+        &mut self,
+        raw: Option<&str>,
+        sink: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        super::emit_title(&mut self.last_title, raw, sink).await?;
+        Ok(())
     }
 
     async fn observation(&self, text: String, sink: &dyn OutputSink) -> Result<(), Error> {
@@ -198,9 +208,12 @@ impl Projection {
                 self.observation(serde_json::to_string(&chunk)?, sink)
                     .await?
             }
-            acp::SessionUpdate::AvailableCommandsUpdate(_)
-            | acp::SessionUpdate::SessionInfoUpdate(_)
-            | acp::SessionUpdate::UsageUpdate(_) => {}
+            acp::SessionUpdate::SessionInfoUpdate(info) => {
+                self.emit_title(info.title.value().map(String::as_str), sink)
+                    .await?;
+            }
+            acp::SessionUpdate::AvailableCommandsUpdate(_) | acp::SessionUpdate::UsageUpdate(_) => {
+            }
             other => {
                 self.observation(serde_json::to_string(&other)?, sink)
                     .await?
@@ -360,5 +373,29 @@ mod tests {
         assert!(!projection.completed());
         projection.accept("user".into()).unwrap();
         assert!(projection.completed());
+    }
+
+    #[tokio::test]
+    async fn session_info_update_skips_replay_and_emits_live() {
+        let sink = Sink::default();
+        let mut projection = Projection::new("s".into(), "turn".into());
+        let replay = serde_json::from_value(serde_json::json!({
+            "sessionId": "s",
+            "update": {"sessionUpdate": "session_info_update", "title": "Replayed"}
+        }))
+        .unwrap();
+        projection.update(replay, &sink, true).await.unwrap();
+        update(
+            &mut projection,
+            &sink,
+            serde_json::json!({"sessionUpdate":"session_info_update","title":"  Live\tTitle  "}),
+        )
+        .await;
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            vec![Output::SessionTitle {
+                title: "Live Title".into()
+            }]
+        );
     }
 }

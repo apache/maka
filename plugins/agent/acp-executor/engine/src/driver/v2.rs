@@ -114,11 +114,15 @@ impl Driver<'_> {
             live.session_id.clone(),
             self.request.task_id.to_string(),
         ));
-        self.configure_v2(
-            live,
-            journal.record.v2_defaults.as_deref().unwrap_or_default(),
-        )
-        .await?;
+        self.replay = true;
+        let configured = self
+            .configure_v2(
+                live,
+                journal.record.v2_defaults.as_deref().unwrap_or_default(),
+            )
+            .await;
+        self.replay = false;
+        configured?;
         // Discard idle/state updates from configuration before admitting this prompt.
         self.v2 = Some(Projection::new(
             live.session_id.clone(),
@@ -139,6 +143,13 @@ impl Driver<'_> {
                 },
             )
             .await?;
+        if let Some(title) = self.setup_title.take() {
+            self.v2
+                .as_mut()
+                .unwrap()
+                .emit_title(Some(&title), self.context.output.as_ref())
+                .await?;
+        }
         let deadline = None;
         let result = async {
             let accepted = self

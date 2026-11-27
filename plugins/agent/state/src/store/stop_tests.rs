@@ -1821,6 +1821,14 @@ async fn confirmed_native_exit_unblocks_a_previously_failed_conversation() {
                     live_workspace: true,
                 },
                 Fact::ExternalTaskAdmitted { task },
+                Fact::ExternalTaskObserved {
+                    task,
+                    index: 0,
+                    output: maka_agent_facts::executor::Output::SessionTitle {
+                        title: "Synced ACP Title".into(),
+                    },
+                    model_time_ms: None,
+                },
                 Fact::Blocked {
                     blocker: BlockerId::new(),
                     reason: unobservable,
@@ -1837,6 +1845,17 @@ async fn confirmed_native_exit_unblocks_a_previously_failed_conversation() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        store
+            .frontier(run)
+            .await
+            .unwrap()
+            .external
+            .unwrap()
+            .session_title
+            .as_deref(),
+        Some("Synced ACP Title")
+    );
     let history = store.session_history(spec.owner.clone(), spec.session_id.clone());
     assert_eq!(
         store

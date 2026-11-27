@@ -45,6 +45,7 @@ mod tools;
 const PRESENTATION_VERSION: u32 = 3;
 const AGY_ACP_VERSION: u32 = 5;
 const CONTEXT_VERSION: u32 = 6;
+const SESSION_TITLE_VERSION: u32 = 7;
 pub(crate) use history::Inputs;
 #[cfg(test)]
 pub(crate) use tools::Tools;
@@ -102,7 +103,7 @@ impl NativeBinding {
     pub(super) fn supported(&self) -> bool {
         matches!(
             self.adapter_version,
-            2 | PRESENTATION_VERSION | AGY_ACP_VERSION | CONTEXT_VERSION
+            2 | PRESENTATION_VERSION | AGY_ACP_VERSION | CONTEXT_VERSION | SESSION_TITLE_VERSION
         )
     }
 }

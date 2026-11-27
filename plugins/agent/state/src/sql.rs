@@ -661,6 +661,8 @@ struct ExternalHeader<'a> {
     admitted: bool,
     binding: &'a Option<ContentRef>,
     observed: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_title: &'a Option<String>,
     closed: &'a Option<fold::ExternalClosure>,
     cleanup: &'a maka_plugin_core::operation::OperationCleanup,
     cleanup_not_before: Option<UnixMillis>,
@@ -674,6 +676,7 @@ fn external_header(task: &fold::ExternalTask) -> Result<String, serde_json::Erro
         admitted: task.admitted,
         binding: &task.binding,
         observed: task.observed,
+        session_title: &task.session_title,
         closed: &task.closed,
         cleanup: &task.cleanup,
         cleanup_not_before: task.cleanup_not_before,

@@ -171,10 +171,14 @@ pub(super) async fn parse(
     let outcome = match &binding.task {
         NativeTask::Codex { .. } => codex::replay(request, binding, input, stream, output).await,
         NativeTask::AntigravityAcp { session, prompt_id }
-            if matches!(binding.adapter_version, AGY_ACP_VERSION | CONTEXT_VERSION) =>
+            if matches!(
+                binding.adapter_version,
+                AGY_ACP_VERSION | CONTEXT_VERSION | SESSION_TITLE_VERSION
+            ) =>
         {
             agy_acp::replay(
                 binding.adapter_version >= CONTEXT_VERSION,
+                binding.adapter_version >= SESSION_TITLE_VERSION,
                 session,
                 *prompt_id,
                 input,

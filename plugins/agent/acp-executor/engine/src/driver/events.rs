@@ -90,6 +90,9 @@ impl Driver<'_> {
                     if Some(update.session_id.to_string()).as_deref() != self.session() {
                         return Err(Error::Invalid("replayed update belongs to another session"));
                     }
+                    if let acp::SessionUpdate::SessionInfoUpdate(info) = &update.update {
+                        capture_setup_title(&mut self.setup_title, info.title.value());
+                    }
                 } else {
                     self.projection
                         .as_mut()
@@ -105,6 +108,11 @@ impl Driver<'_> {
                     "session update before session establishment",
                 ))?;
                 if root_update(&projection.session_id, &mut connection.children, &update)? {
+                    if self.replay
+                        && let SessionUpdate::SessionInfoUpdate(info) = &update.update
+                    {
+                        capture_setup_title(&mut self.setup_title, info.title.value());
+                    }
                     projection
                         .update(*update, self.context.output.as_ref(), self.replay)
                         .await?;
@@ -113,6 +121,12 @@ impl Driver<'_> {
             _ => return Err(Error::Invalid("unexpected callback in ACP observation")),
         }
         Ok(())
+    }
+}
+
+fn capture_setup_title(slot: &mut Option<String>, raw: Option<&String>) {
+    if let Some(title) = raw.and_then(|title| maka_session_title::normalize(title)) {
+        *slot = Some(title);
     }
 }
 

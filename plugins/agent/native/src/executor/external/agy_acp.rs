@@ -210,11 +210,18 @@ impl Protocol<'_> {
                 prompt_id,
             })
             .await?;
-        let mut turn = Turn::new(session.clone(), prompt_id, true);
+        let mut turn = Turn::new(session.clone(), prompt_id, true, true);
         turn.clock = Some(clock);
         turn.model = model;
         if let Some(event) = io
             .setup_usage
+            .take()
+            .filter(|e| e["params"]["sessionId"] == session)
+        {
+            turn.event(event, self.output.as_ref()).await?;
+        }
+        if let Some(event) = io
+            .setup_title
             .take()
             .filter(|e| e["params"]["sessionId"] == session)
         {
@@ -453,15 +460,17 @@ struct Turn {
     prompt_id: u64,
     projection: AcpV1Projection,
     context: bool,
+    session_title: bool,
     model: Option<String>,
     clock: Option<crate::model_time::ModelTime>,
     host_calls: std::collections::BTreeSet<String>,
 }
 
 impl Turn {
-    fn new(session: String, prompt_id: u64, context: bool) -> Self {
+    fn new(session: String, prompt_id: u64, context: bool, session_title: bool) -> Self {
         Self {
             context,
+            session_title,
             model: None,
             clock: None,
             projection: AcpV1Projection::new(session.clone(), format!("agy:{prompt_id}")),
@@ -593,6 +602,9 @@ impl Turn {
                 }
                 return Ok(None);
             }
+            if update["sessionUpdate"] == "session_info_update" && !self.session_title {
+                return Ok(None);
+            }
             if matches!(
                 update["sessionUpdate"].as_str(),
                 Some("tool_call" | "tool_call_update")
@@ -717,8 +729,17 @@ fn usage(result: &Value) -> Option<TurnUsage> {
     })
 }
 
+pub(super) fn is_valid_session_title_update(event: &Value) -> bool {
+    event
+        .pointer("/params/update/title")
+        .and_then(Value::as_str)
+        .and_then(maka_session_title::normalize)
+        .is_some()
+}
+
 pub(super) async fn replay(
     context: bool,
+    session_title: bool,
     session: &str,
     prompt_id: u64,
     input: &mut replay::Stream,
@@ -754,27 +775,41 @@ pub(super) async fn replay(
     // Setup may replay history or a prior instructions-only prompt. Its final RPC
     // acknowledgement precedes the current prompt, which is the only turn projected.
     let mut setup_usage = None;
+    let mut setup_title = None;
     let mut model = None;
     loop {
         let event = stream.required().await?;
         if let Some(current) = active_model(&event["result"]) {
             model = Some(current);
         }
-        if context
-            && event["method"] == "session/update"
-            && event["params"]["sessionId"] == session
-            && event["params"]["update"]["sessionUpdate"] == "usage_update"
-        {
-            setup_usage = Some(event);
-            continue;
+        if event["method"] == "session/update" && event["params"]["sessionId"] == session {
+            match event
+                .pointer("/params/update/sessionUpdate")
+                .and_then(Value::as_str)
+            {
+                Some("usage_update") if context => {
+                    setup_usage = Some(event);
+                    continue;
+                }
+                Some("session_info_update")
+                    if session_title && is_valid_session_title_update(&event) =>
+                {
+                    setup_title = Some(event);
+                    continue;
+                }
+                _ => {}
+            }
         }
         if is_response(&event, prompt_id - 1) && event.get("result").is_some() {
             break;
         }
     }
-    let mut turn = Turn::new(session.into(), prompt_id, context);
+    let mut turn = Turn::new(session.into(), prompt_id, context, session_title);
     turn.model = model;
     if let Some(event) = setup_usage {
+        turn.event(event, output).await?;
+    }
+    if let Some(event) = setup_title {
         turn.event(event, output).await?;
     }
     loop {
@@ -818,7 +853,7 @@ mod tests {
     #[tokio::test]
     async fn worker_progress_uses_acp_plan_and_active_tool() {
         let (sink, rows) = crate::owner::worker_progress::tests::worker();
-        let mut turn = Turn::new("session".into(), 4, true);
+        let mut turn = Turn::new("session".into(), 4, true, true);
         for (event, expected) in [
             (
                 json!({"sessionUpdate":"plan","entries":[{"status":"in_progress","content":"Run all tests","priority":"high"}]}),
@@ -871,7 +906,7 @@ mod tests {
             json!({"id":4,"result":{"stopReason":"end_turn","usage":{"cachedReadTokens":50,"totalTokens":70}}}),
         ];
         let live = Sink::default();
-        let mut turn = Turn::new("session".into(), 4, true);
+        let mut turn = Turn::new("session".into(), 4, true, true);
         turn.model = Some("test".into());
         turn.event(setup_context.clone(), &live).await.unwrap();
         let mut terminal = None;
@@ -880,6 +915,7 @@ mod tests {
         }
         let replayed = Sink::default();
         let outcome = replay(
+            true,
             true,
             "session",
             4,
@@ -986,5 +1022,82 @@ mod tests {
             );
             assert_eq!(user_block, &task);
         }
+    }
+
+    #[tokio::test]
+    async fn session_info_update_matches_between_live_and_replay_including_setup() {
+        let setup_title =
+            update(json!({"sessionUpdate":"session_info_update","title":"Setup ACP Title"}));
+        let events = [
+            update(
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}),
+            ),
+            update(json!({"sessionUpdate":"session_info_update","title":"Setup ACP Title"})),
+            update(json!({"sessionUpdate":"session_info_update","title":"Fixing ACP Title Sync"})),
+            json!({"id":3,"result":{"stopReason":"end_turn"}}),
+        ];
+        let live = Sink::default();
+        let mut turn = Turn::new("session".into(), 3, true, true);
+        turn.event(setup_title.clone(), &live).await.unwrap();
+        let mut terminal = None;
+        for event in &events {
+            terminal = turn.event(event.clone(), &live).await.unwrap();
+        }
+        let requests = [
+            json!({"id":1,"method":"initialize"}),
+            json!({"id":2,"method":"session/resume","params":{"sessionId":"session"}}),
+            json!({"id":3,"method":"session/prompt","params":{"sessionId":"session","prompt":[{"type":"text","text":"task"}]}}),
+        ];
+        let setup_events = [
+            setup_title,
+            update(json!({"sessionUpdate":"session_info_update","title":null})),
+            json!({"id":2,"result":{"sessionId":"session"}}),
+        ];
+        let replayed = Sink::default();
+        let outcome = replay(
+            true,
+            true,
+            "session",
+            3,
+            &mut spool(requests.clone()),
+            &mut spool(setup_events.iter().cloned().chain(events.iter().cloned())),
+            &replayed,
+        )
+        .await
+        .unwrap();
+        assert!(replay::same_outcome(&terminal.unwrap(), &outcome));
+        let observations = live.0.into_inner().unwrap();
+        assert_eq!(observations, replayed.0.into_inner().unwrap());
+        let titles: Vec<_> = observations
+            .iter()
+            .filter_map(|o| match o {
+                Output::SessionTitle { title } => Some(title.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(titles, vec!["Setup ACP Title", "Fixing ACP Title Sync"]);
+
+        // Pre-SESSION_TITLE_VERSION spools must omit SessionTitle so prefix hashes match.
+        let legacy = Sink::default();
+        let legacy_outcome = replay(
+            true,
+            false,
+            "session",
+            3,
+            &mut spool(requests),
+            &mut spool(setup_events.into_iter().chain(events)),
+            &legacy,
+        )
+        .await
+        .unwrap();
+        assert!(replay::same_outcome(&outcome, &legacy_outcome));
+        assert!(
+            !legacy
+                .0
+                .into_inner()
+                .unwrap()
+                .iter()
+                .any(|o| matches!(o, Output::SessionTitle { .. }))
+        );
     }
 }
