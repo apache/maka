@@ -316,12 +316,37 @@ async fn acp_v1_delivers_final_text_before_end_turn_across_32_sessions() {
         ));
         let (init, _) = rpc(&mut wire, 0, "initialize", json!({"protocolVersion":1})).await;
         assert_eq!(init["result"]["protocolVersion"], 1, "{init}");
-        let mut sessions = Vec::new();
-        for index in 0..SESSIONS {
-            let (created, _) = rpc(&mut wire, index as u64 + 1, "session/new",
-                json!({"cwd":sandbox.workspace,"mcpServers":[]})).await;
-            sessions.push(created["result"]["sessionId"].as_str().unwrap().to_owned());
-        }
+        let mut sessions: [String; SESSIONS] = Default::default();
+        let (read, mut write) = tokio::io::split(wire);
+        let mut read = BufReader::new(read);
+        let send = async {
+            for index in 0..SESSIONS {
+                write_frame(&mut write, json!({
+                    "jsonrpc":"2.0", "id":index + 1, "method":"session/new",
+                    "params":{"cwd":sandbox.workspace,"mcpServers":[]}
+                })).await;
+            }
+        };
+        let receive = async {
+            for _ in 0..SESSIONS {
+                let (created, _) = response(&mut read).await;
+                let lane = created["id"].as_u64().unwrap() as usize - 1;
+                let result = &created["result"];
+                assert!(sessions[lane].is_empty(), "{created}");
+                sessions[lane] = result["sessionId"].as_str()
+                    .unwrap_or_else(|| panic!("lane {lane}: {created}")).to_owned();
+                let model = result["configOptions"].as_array().unwrap().iter()
+                    .find(|option| option["id"] == "model").unwrap();
+                assert_eq!(model["currentValue"], "default", "{created}");
+                let value = json!([connection, "gpt-4.1-mini"]).to_string();
+                assert!(model["options"].as_array().unwrap().iter()
+                    .any(|option| option["value"] == value), "{created}");
+            }
+        };
+        tokio::join!(send, receive);
+        let mut wire = read.into_inner().unsplit(write);
+        let unique: std::collections::HashSet<_> = sessions.iter().collect();
+        assert_eq!(unique.len(), SESSIONS);
         let prompt = |index: usize| json!({
             "jsonrpc":"2.0", "id":index + 1, "method":"session/prompt",
             "params":{"sessionId":sessions[index],"prompt":[{"type":"text","text":format!("Lane {index}")}]}
