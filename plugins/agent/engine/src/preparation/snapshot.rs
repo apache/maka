@@ -126,7 +126,8 @@ pub async fn snapshot_prompt(
         RunError::Internal("snapshot requires final source-backed prompt recipes".into())
     })?;
     let staging = staging(&resources, 0, cancellation).await?;
-    let arena = CaptureArena::new(io.clone(), None).await?;
+    let resident = CaptureArena::reserve_prefix(&staging.preparation, &resources)?;
+    let arena = CaptureArena::new(io.clone(), resident).await?;
     let media_capture = MediaCapture::new(io.clone(), staging.preparation.clone());
     let result = async {
         let mut builder = Builder::new_external_media(
@@ -135,8 +136,7 @@ pub async fn snapshot_prompt(
             resources.clone(),
             staging.preparation.clone(),
             cancellation.clone(),
-        )
-        .await?;
+        )?;
         let mut cursor = source.open(0);
         while let Some(message) = cursor.next().await? {
             check(cancellation)?;
@@ -361,7 +361,8 @@ pub async fn restore_prompt_from(
             .map_err(|reason| RunError::InvalidInput(reason.into()))?;
         expected_media.push((decode_sha256_ref(&part.digest)?, part.bytes));
     }
-    let arena = CaptureArena::new(io, None).await?;
+    let resident = CaptureArena::reserve_prefix(&staging.preparation, &resources)?;
+    let arena = CaptureArena::new(io, resident).await?;
     let result = async {
         let work = tokio::select! {
             biased;
@@ -430,7 +431,7 @@ pub async fn restore_prompt_from(
         let mut restored_media = Vec::with_capacity(media.len());
         for (part, &(expected_digest, expected)) in media.iter().zip(expected_media.iter()) {
             check(cancellation)?;
-            let start = arena.with_writer(|w| Ok(w.position())).await?;
+            let start = arena.position().await?;
             let copy_arena = arena.clone();
             let copy_cancellation = cancellation.clone();
             let mut media_hash = Sha256::new();
@@ -498,12 +499,16 @@ pub async fn restore_prompt_from(
             body.len(),
             body.breakdown().clone(),
         );
+        let resident_bytes = staging
+            .resident_bytes
+            .checked_add(arena.resident_capacity().await?)
+            .ok_or_else(overflow)?;
         let prompt = PreparedPrompt::from_canonical(
             body,
             arena.clone(),
             resources,
             staging.preparation,
-            staging.resident_bytes,
+            resident_bytes,
         );
         Ok(prompt)
     }
@@ -781,6 +786,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spilled_backing_preserves_an_already_published_prefix() {
+        let (_dir, root, lease, effects) = open_io().await;
+        let resources = ModelPreparationResources::new(PreparationPolicy {
+            staging_bytes: 256 * 1024,
+            ..PreparationPolicy::default()
+        })
+        .unwrap();
+        let staging = RequestPreparation::new(resources.reserve_staging(0).await.unwrap());
+        let resident = CaptureArena::reserve_prefix(&staging, &resources).unwrap();
+        let io = PreparationIo::new(&lease.store()).unwrap();
+        let arena = CaptureArena::new(io, resident).await.unwrap();
+        let prefix = arena
+            .with_writer(|w| w.append_bytes(b"published prefix"))
+            .await
+            .unwrap();
+        arena.seal().await.unwrap();
+        let first = arena.pending(prefix.clone());
+        let suffix = arena
+            .with_writer(|w| w.append_bytes(&vec![b'x'; 16 * 1024]))
+            .await
+            .unwrap();
+        assert_eq!(suffix.start, prefix.end);
+        arena.seal().await.unwrap();
+
+        let work = resources.acquire_work().await.unwrap();
+        let expected = [b"published prefix".as_slice(), &vec![b'x'; 16 * 1024]].concat();
+        assert_eq!(
+            read_source_bytes(&first, &work.budget()).await.unwrap(),
+            b"published prefix"
+        );
+        assert_eq!(
+            read_source_bytes(&arena.pending(0..suffix.end), &work.budget())
+                .await
+                .unwrap(),
+            expected
+        );
+        drop(first);
+        arena.close().await.unwrap();
+        drop(arena);
+        effects.seal().unwrap();
+        effects.settle().await.unwrap();
+        lease.finish();
+        root.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn root_revocation_fences_prompt_publication_but_allows_backing_cleanup() {
+        let (dir, root, lease, effects) = open_io().await;
+        let resources = ModelPreparationResources::new(PreparationPolicy::default()).unwrap();
+        let io = PreparationIo::new(&lease.store()).unwrap();
+        let staging = RequestPreparation::new(resources.reserve_staging(0).await.unwrap());
+        let resident = CaptureArena::reserve_prefix(&staging, &resources).unwrap();
+        let arena = CaptureArena::new(io.clone(), resident).await.unwrap();
+        let range = arena
+            .with_writer(|writer| writer.append_bytes(b"local prompt"))
+            .await
+            .unwrap();
+        arena.seal().await.unwrap();
+
+        let marker = dir
+            .path()
+            .join("root")
+            .join(maka_event_log::root::ROOT_MARKER);
+        let renamed = marker.with_extension("removed");
+        std::fs::rename(&marker, &renamed).unwrap();
+        assert!(CaptureArena::new(io.clone(), None).await.is_err());
+        assert!(arena.seal().await.is_err());
+
+        let work = resources.acquire_work().await.unwrap();
+        assert_eq!(
+            read_source_bytes(&arena.pending(range), &work.budget())
+                .await
+                .unwrap(),
+            b"local prompt",
+        );
+        arena.close().await.unwrap();
+        drop(arena);
+        drop(io);
+        effects.seal().unwrap();
+        effects.settle().await.unwrap();
+        lease.finish();
+        std::fs::rename(renamed, marker).unwrap();
+        root.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn legacy_v2_inline_image_restores_without_media_and_rejects_media_refs() {
         let (_dir, root, lease, _effects) = open_io().await;
         let resources = ModelPreparationResources::new(PreparationPolicy::default()).unwrap();
@@ -797,7 +888,6 @@ mod tests {
             stage.preparation.clone(),
             cancel.clone(),
         )
-        .await
         .unwrap();
         builder
             .append(

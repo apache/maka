@@ -513,19 +513,19 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                         }))
                     })
                     .await?;
-                let Some(ReplayedTool {
-                    message,
-                    requests_compaction,
-                }) = projected
-                else {
+                let Some(projected) = projected else {
                     return Ok(());
                 };
                 if !assistant.is_attempt(tool.attempt) {
                     assistant.flush(view, prefix_attempt, messages).await?;
                 }
-                if requests_compaction {
+                if projected.requests_compaction {
                     *compaction_request = Some(tool.clone());
                 }
+                let message = match std::sync::Arc::try_unwrap(projected) {
+                    Ok(projected) => projected.message,
+                    Err(shared) => shared.message.clone(),
+                };
                 if assistant.is_attempt(tool.attempt) {
                     // More calls may still arrive from this attempt.
                     assistant.tool_outputs.push(message);

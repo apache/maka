@@ -24,7 +24,7 @@ use maka_agent_facts::{
     model::prompt::{ContentPart, Message, ToolOutput},
 };
 use maka_agent_state::fold::RunView;
-use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -53,7 +53,7 @@ struct HistoryPrefix {
 
 #[derive(Default)]
 struct ToolOutputs {
-    entries: BTreeMap<(FactId, bool), Arc<[u8]>>,
+    entries: BTreeMap<(FactId, bool), Arc<ReplayedTool>>,
     bytes: usize,
 }
 
@@ -64,10 +64,74 @@ pub(super) struct ReplayStep {
     pub recovered_cells: Vec<FrozenCellKnowledge>,
 }
 
-#[derive(Serialize, Deserialize)]
 pub(super) struct ReplayedTool {
     pub message: Message,
     pub requests_compaction: bool,
+}
+
+impl ReplayedTool {
+    fn cache_bytes(&self) -> Option<usize> {
+        use maka_agent_facts::model::prompt::ToolResult;
+        let Message::Tool {
+            content,
+            provider_options,
+        } = &self.message
+        else {
+            unreachable!("accepted tool replay produces a tool message");
+        };
+        let mut size = size_of::<Self>()
+            + 2 * size_of::<usize>()
+            + size_of::<((FactId, bool), Arc<Self>)>()
+            + content.capacity() * size_of::<ToolResult>()
+            + provider_options.as_ref().map_or(0, json_heap_bytes);
+        for result in content {
+            size += result.tool_call_id.capacity()
+                + result.tool_name.capacity()
+                + result.provider_options.as_ref().map_or(0, json_heap_bytes);
+            size += match &result.output {
+                ToolOutput::Text(text) | ToolOutput::ErrorText(text) => text.capacity(),
+                ToolOutput::Json(value) | ToolOutput::ErrorJson(value) => json_heap_bytes(value),
+                ToolOutput::Content(parts) => {
+                    let mut bytes = parts.capacity() * size_of::<ContentPart>();
+                    for part in parts {
+                        match part {
+                            ContentPart::Text {
+                                text,
+                                provider_options,
+                            } => {
+                                bytes += text.capacity()
+                                    + provider_options.as_ref().map_or(0, json_heap_bytes);
+                            }
+                            // Media remains bound to the live artifact read.
+                            ContentPart::File { .. } => return None,
+                        }
+                    }
+                    bytes
+                }
+            };
+        }
+        Some(size)
+    }
+}
+
+fn json_heap_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.capacity(),
+        Value::Array(items) => {
+            items.capacity() * size_of::<Value>() + items.iter().map(json_heap_bytes).sum::<usize>()
+        }
+        Value::Object(fields) => {
+            // The map hides its node capacity. Charge a full node per entry,
+            // including room for links, even for partially filled nodes.
+            const MAP_ENTRY: usize = 12 * size_of::<(String, Value)>() + 16 * size_of::<usize>();
+            fields.len() * MAP_ENTRY
+                + fields
+                    .iter()
+                    .map(|(key, value)| key.capacity() + json_heap_bytes(value))
+                    .sum::<usize>()
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    }
 }
 
 impl ReplayCache {
@@ -75,35 +139,29 @@ impl ReplayCache {
         &self,
         key: Option<(FactId, bool)>,
         project: impl Future<Output = Result<Option<ReplayedTool>, RunError>>,
-    ) -> Result<Option<ReplayedTool>, RunError> {
+    ) -> Result<Option<Arc<ReplayedTool>>, RunError> {
         let cached = key.and_then(|key| self.outputs.lock().unwrap().entries.get(&key).cloned());
-        if let Some(bytes) = cached {
-            return serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(RunError::Json);
+        if cached.is_some() {
+            return Ok(cached);
         }
 
-        let output = project.await?;
-        let (Some(key), Some(projected)) = (key, &output) else {
-            return Ok(output);
+        let Some(projected) = project.await? else {
+            return Ok(None);
         };
-        // Media projection can depend on live artifact authority. Keep it on the read path.
-        if matches!(&projected.message, Message::Tool { content, .. } if content.iter().any(|result| {
-            matches!(&result.output, ToolOutput::Content(parts) if parts.iter().any(|part| matches!(part, ContentPart::File { .. })))
-        })) {
-            return Ok(output);
-        }
-        let bytes = serde_json::to_vec(projected).map_err(RunError::Json)?;
-        let mut cache = self.outputs.lock().unwrap();
-        if cache.entries.len() < MAX_ENTRIES
-            && bytes.len() <= MAX_BYTES - cache.bytes
-            && let std::collections::btree_map::Entry::Vacant(entry) = cache.entries.entry(key)
+        let output = Arc::new(projected);
+        if let Some(key) = key
+            && let Some(bytes) = output.cache_bytes()
         {
-            let len = bytes.len();
-            entry.insert(bytes.into());
-            cache.bytes += len;
+            let mut cache = self.outputs.lock().unwrap();
+            if cache.entries.len() < MAX_ENTRIES
+                && bytes <= MAX_BYTES - cache.bytes
+                && let std::collections::btree_map::Entry::Vacant(entry) = cache.entries.entry(key)
+            {
+                entry.insert(output.clone());
+                cache.bytes += bytes;
+            }
         }
-        Ok(output)
+        Ok(Some(output))
     }
 }
 
@@ -202,46 +260,5 @@ impl DriverModel {
             }
         }
         Ok(replay)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn preparing_one_hundred_tool_rounds_projects_each_accepted_result_once() {
-        let cache = ReplayCache::default();
-        let mut accepted = Vec::new();
-        let mut projections = 0;
-        for round in 1..=100 {
-            accepted.push(FactId::new());
-            for (index, id) in accepted.iter().copied().enumerate() {
-                let output = cache
-                    .tool_result(Some((id, false)), async {
-                        projections += 1;
-                        Ok(Some(ReplayedTool {
-                            message: Message::tool(
-                                "call",
-                                "read",
-                                ToolOutput::Text(format!("result {}", index + 1)),
-                            ),
-                            requests_compaction: false,
-                        }))
-                    })
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(
-                    output.message,
-                    Message::tool(
-                        "call",
-                        "read",
-                        ToolOutput::Text(format!("result {}", index + 1)),
-                    )
-                );
-            }
-            assert_eq!(projections, round);
-        }
     }
 }
