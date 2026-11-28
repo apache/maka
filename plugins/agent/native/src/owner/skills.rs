@@ -186,6 +186,7 @@ impl Owner {
                     .select_catalog_tools(
                         &catalog.tools,
                         Some(session_id),
+                        session.configuration.dossier_topic.is_some(),
                         allowed_tools.as_deref(),
                         editing,
                     )
@@ -212,7 +213,7 @@ impl Owner {
                     )
                     .await?;
                 let tools = self
-                    .select_catalog_tools(&catalog.tools, None, None, editing)
+                    .select_catalog_tools(&catalog.tools, None, false, None, editing)
                     .names();
                 (
                     "candidates",

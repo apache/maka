@@ -54,6 +54,8 @@ mod todo;
 pub use todo::*;
 mod predictions;
 pub use predictions::*;
+mod discovery;
+pub use discovery::*;
 mod scheduler;
 pub use scheduler::*;
 mod bot;
@@ -681,7 +683,7 @@ pub struct SelectBackend {
     pub session_id: String,
     pub backend: BackendPreference,
 }
-#[derive(Clone, Copy, Serialize, JsonSchema, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "AgentRejection")]
 pub enum Rejection {
@@ -2481,6 +2483,15 @@ pub fn contract() -> Contract {
                     "watchBotOutbox".into(),
                     method::<BotOutboxRead, BotOutbox>(MethodMode::Subscription),
                 ),
+                ("dossiers".into(), method::<DossiersRead, Dossiers>(MethodMode::Query)),
+                ("dossier".into(), method::<DossierRead, Option<DossierDetail>>(MethodMode::Query)),
+                ("watchDossiers".into(), method::<DossiersRead, DossiersUpdate>(MethodMode::Subscription)),
+                ("setDossierMuted".into(), method::<DossierMute, ()>(MethodMode::Mutation)),
+                ("setDossierResolved".into(), method::<DossierResolve, ()>(MethodMode::Mutation)),
+                ("chooseDossierOption".into(), method::<DossierChoose, ()>(MethodMode::Mutation)),
+                ("setDiscoveryNotifications".into(), method::<DiscoveryNotifications, ()>(MethodMode::Mutation)),
+                ("dropDiscoveryLead".into(), method::<DiscoveryLead, DossierRead>(MethodMode::Mutation)),
+                ("openDossierThread".into(), method::<DossierThreadOpen, DossierThread>(MethodMode::Mutation)),
                 (
                     "schedules".into(),
                     method::<ScheduleRead, Schedules>(MethodMode::Query),

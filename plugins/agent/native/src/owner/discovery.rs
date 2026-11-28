@@ -40,7 +40,14 @@ use maka_tool_catalog::input::ToolRequest;
 use std::sync::Weak;
 pub(super) const COMPLETE: &str = "DiscoveryComplete";
 pub(super) const MEMORY: &str = "DiscoveryMemory";
-pub(super) const VISIBLE_TOOLS: &[&str] = &[COMPLETE, MEMORY];
+pub(super) const UPSERT: &str = "UpsertDossier";
+pub(super) const FINISH: &str = "FinishNoChange";
+pub(super) const LIST: &str = "ListDossiers";
+pub(super) const READ: &str = "ReadDossier";
+pub(super) const WORKER_TOOLS: &[&str] = &[COMPLETE, UPSERT, FINISH];
+pub(super) const DOSSIER_READS: &[&str] = &[LIST, READ];
+pub(super) const VISIBLE_TOOLS: &[&str] = &[COMPLETE, MEMORY, UPSERT, FINISH, LIST, READ];
+mod dossiers;
 pub(super) const MODEL_ROUTE_CHANGED: &str = "background_model_route_changed";
 pub(super) const APPROVED_MODEL_UNAVAILABLE: &str = "background_model_unavailable";
 const RECALL_TOOLS: &[&str] = &["Recall", "RecallMore", "RecallMaterial"];
@@ -51,13 +58,13 @@ mod records;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Report {
-    /// Nothing worth notifying; record what was checked without waking the Bot.
+    /// Record a quiet check and its new observations.
     NoReport {
         note: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notes: Vec<records::Note>,
     },
-    /// Actual findings and their source references, not instructions for the Bot.
+    /// Publish verified findings and source references to the plan’s dossier.
     Report {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -68,9 +75,32 @@ enum Report {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Phase {
-    Investigating { result: Option<Report> },
+    Investigating {
+        result: Option<Report>,
+    },
     Delivering,
-    Stopping,
+    Stopping {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct DossierNotice {
+    topic: TopicId,
+    revision: u64,
+    summary: String,
+    reason: String,
+}
+impl DossierNotice {
+    fn identity(&self, fire: &str) -> String {
+        format!(
+            "dossier-{}-{}",
+            report_identity(fire),
+            hex::encode(Sha256::digest(
+                format!("{}:{}", self.revision, self.topic.0).as_bytes()
+            ))
+        )
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +116,10 @@ struct Job {
     execution: Option<ExecutionIdentity>,
     phase: Phase,
     checkpoint: Option<records::Note>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    upserted_dossiers: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    interrupts: Vec<DossierNotice>,
 }
 #[derive(Serialize, Deserialize)]
 struct Completed {
@@ -105,7 +139,7 @@ pub(super) fn report_identity(fire_id: &str) -> String {
         format!("discovery-report/{fire_id}").as_bytes(),
     ))
 }
-fn authorization_revoked(authorized: &Result<(), String>) -> bool {
+fn authorization_revoked<T>(authorized: &Result<T, String>) -> bool {
     matches!(authorized, Err(e) if matches!(e.as_str(), "discovery_cancelled" | "scheduler_authorization_changed" | "agent_session_unavailable"))
 }
 fn reason(error: impl std::fmt::Display) -> String {
@@ -176,6 +210,24 @@ fn investigation_prompt(
     prompt
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_worker_uses_the_localized_finish_instructions_in_every_locale() {
+        use maka_agent_facts::i18n::discovery;
+        for language in Language::all() {
+            let finish = discovery::investigation_finish(language);
+            let prompt = investigation_prompt(language, "review", true, true);
+            assert!(prompt.ends_with(finish), "{language}");
+            for name in [LIST, READ, UPSERT, FINISH, COMPLETE] {
+                assert!(finish.contains(name), "{language} lacks {name}");
+            }
+        }
+    }
+}
+
 fn report_message(
     language: Language,
     title: &str,
@@ -210,7 +262,7 @@ impl scheduler::Scheduler {
                     phase: match job.phase {
                         Phase::Investigating { .. } => InvestigationPhase::Investigating,
                         Phase::Delivering => InvestigationPhase::Delivering,
-                        Phase::Stopping => InvestigationPhase::Stopping,
+                        Phase::Stopping { .. } => InvestigationPhase::Stopping,
                     },
                 })
             }))
@@ -287,7 +339,7 @@ impl scheduler::Scheduler {
         ToolRegistration {
             definition: ToolDefinition {
                 provider: None, name: COMPLETE.into(),
-                description: "Finish this investigation. Both no_report and report accept optional notes, an array of {text, references} objects with concise new observations and source references. Use report for findings worth notifying the user about. This stores the result and ends the Turn.".into(),
+                description: "Legacy fallback to finish this investigation when UpsertDossier was not used. Do not call DiscoveryComplete after calling UpsertDossier; end the turn with FinishNoChange instead. Both outcomes end the Turn.".into(),
                 input_schema: serde_json::to_value(schemars::schema_for!(ToolRequest<Report>)).expect("discovery schema"),
                 output_schema: None, freeform: None,
             },
@@ -331,9 +383,9 @@ impl scheduler::Scheduler {
                     }
                     // An observer cannot discard an accepted result write.
                     let captured = owner.clone();
-                    let job = owner
-                        .workers
-                        .spawn(async move { captured.complete_discovery(context, report).await });
+                    let job = owner.workers.spawn(async move {
+                        captured.complete_discovery(context, report, vec![]).await
+                    });
                     job.await
                         .map_err(|e| ToolError::OutcomeUnknown(e.to_string()))??;
                     Ok(serde_json::json!({"recorded":true}).into())
@@ -352,19 +404,23 @@ impl Owner {
         let authorized = self.discovery_authorized(&job).await;
         let pending = self.scheduler.has_active_fire(&job).await?;
         let retired = self.discovery_worker_retired(&job).await?;
-        if matches!(job.phase, Phase::Stopping)
+        if matches!(job.phase, Phase::Stopping { .. })
             || !pending
             || authorization_revoked(&authorized)
             || retired
         {
+            for notice in &job.interrupts {
+                self.retract_discovery_request(&job.bot, &notice.identity(&job.fire_id))
+                    .await?;
+            }
             let delivery = self
                 .retract_discovery_request(&job.bot, &report_identity(&job.fire_id))
                 .await?;
             if matches!(delivery, MessageResolution::Delivered { .. }) {
                 return Ok(());
             }
-            if !matches!(job.phase, Phase::Stopping) {
-                job.phase = Phase::Stopping;
+            if !matches!(job.phase, Phase::Stopping { .. }) {
+                job.phase = Phase::Stopping { reason: None };
                 self.scheduler
                     .save_investigation(revision, &job)
                     .await
@@ -474,6 +530,7 @@ impl Owner {
             .select_catalog_tools(
                 catalog,
                 None,
+                false,
                 source.configuration.tools.as_deref(),
                 editing,
             )
@@ -481,14 +538,21 @@ impl Owner {
         if profile == DiscoveryWorkerTools::ReadOnly {
             names.retain(|name| self.read_only_discovery_tool(name));
         }
-        if catalog.contains(MEMORY) {
-            names.push(MEMORY.into());
-        }
+        names.extend(
+            [MEMORY, LIST, READ]
+                .into_iter()
+                .filter(|name| catalog.contains(name))
+                .map(str::to_owned),
+        );
         let names =
             self.discovery_worker_tools(&names, source.configuration.tools.as_deref(), selection);
         // Every requested optional name must still be in the profile, in its displayed
-        // category, and under the parent ceiling. Only the return tool is implicit.
-        if selection.is_some_and(|selected| selected.len() + 1 != names.len()) {
+        // category, and under the parent ceiling. Dossier reads are intrinsic to the worker.
+        if selection.is_some_and(|selected| {
+            selected.iter().any(|(name, group)| {
+                !names.contains(name) || self.discovery_tool_group(name) != *group
+            })
+        }) {
             return Err("scheduler_discovery_tools_changed".into());
         }
         Ok(scheduler::DiscoveryToolGrant { profile, names })
@@ -498,7 +562,7 @@ impl Owner {
         if let Some(tool) = self.tool_basis.iter().find(|tool| tool.name() == name) {
             return tool.discovery_group;
         }
-        if RECALL_TOOLS.contains(&name) || name == MEMORY {
+        if RECALL_TOOLS.contains(&name) || matches!(name, MEMORY | LIST | READ) {
             return DiscoveryToolGroup::History;
         }
         match name {
@@ -509,7 +573,7 @@ impl Owner {
     }
 
     pub(super) fn read_only_discovery_tool(&self, name: &str) -> bool {
-        name == COMPLETE
+        WORKER_TOOLS.contains(&name)
             || matches!(
                 self.discovery_tool_group(name),
                 DiscoveryToolGroup::ReadFiles | DiscoveryToolGroup::History
@@ -525,7 +589,8 @@ impl Owner {
         let mut allowed: Vec<_> = names
             .iter()
             .filter(|name| {
-                name.as_str() != COMPLETE
+                !WORKER_TOOLS.contains(&name.as_str())
+                    && !DOSSIER_READS.contains(&name.as_str())
                     && (self.settings.recall || !RECALL_TOOLS.contains(&name.as_str()))
                     && configured.is_none_or(|configured| configured.contains(name))
                     && selection.is_none_or(|selected| {
@@ -534,24 +599,26 @@ impl Owner {
             })
             .cloned()
             .collect();
-        // Every worker needs the return tool. Reading shared memory requires an approved grant.
-        allowed.push(COMPLETE.into());
+        allowed.extend(WORKER_TOOLS.iter().map(|name| (*name).to_owned()));
+        allowed.extend(DOSSIER_READS.iter().map(|s| (*s).to_owned()));
         allowed.sort_unstable();
+        allowed.dedup();
         allowed
     }
 
-    async fn discovery_authorized(&self, job: &Job) -> Result<(), String> {
+    async fn discovery_authorized(&self, job: &Job) -> Result<u64, String> {
         if !self.settings.bot || !self.settings.scheduled_tasks || !self.bot.is(&job.bot) {
             return Err("discovery_cancelled".into());
         }
         let source = self.session(&job.bot).await?;
-        check_target(&source, &job.approval.target)
+        check_target(&source, &job.approval.target)?;
+        Ok(source.revision)
     }
     async fn check_discovery_invocation(
         &self,
         context: &ToolCallContext,
         job: &Job,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         if context.execution.session_id != job.worker
             || !matches!(job.phase, Phase::Investigating { .. })
         {
@@ -569,16 +636,17 @@ impl Owner {
         {
             return Err("discovery_execution_changed".into());
         }
-        self.discovery_authorized(job).await?;
+        let revision = self.discovery_authorized(job).await?;
         if !self.scheduler.has_active_fire(job).await? {
             return Err("discovery_cancelled".into());
         }
-        Ok(())
+        Ok(revision)
     }
     async fn complete_discovery(
         &self,
         context: ToolCallContext,
         report: Report,
+        checked: Vec<TopicId>,
     ) -> Result<(), ToolError> {
         let _gate = self.scheduler.gate.lock().await;
         let (revision, job) = self
@@ -602,10 +670,21 @@ impl Owner {
         }
         *result = Some(report);
         job.execution = Some(context.execution);
-        self.scheduler
-            .save_investigation(revision, &job)
-            .await
-            .map_err(result_write_error)?;
+        if checked.is_empty() {
+            self.scheduler
+                .save_investigation(revision, &job)
+                .await
+                .map_err(result_write_error)?;
+        } else {
+            let state = self
+                .discovery
+                .touch_statement(checked, UnixMillis(now() as i64));
+            let active = mutation(ACTIVE.into(), revision, &job).map_err(ToolError::Failed)?;
+            self.commit_discovery_writes(state, vec![active])
+                .await
+                .map_err(dossiers::write_error)?;
+            self.scheduler.notify_status_changed();
+        }
         self.scheduler.wake.notify_one();
         Ok(())
     }
@@ -661,6 +740,8 @@ impl Owner {
                 execution: None,
                 phase: Phase::Investigating { result: None },
                 checkpoint: None,
+                upserted_dossiers: false,
+                interrupts: vec![],
             }
         };
         let authorized = self.discovery_authorized(&job).await;
@@ -691,7 +772,7 @@ impl Owner {
         }
         let retired = self.discovery_worker_retired(&job).await?;
         if retired
-            || matches!(job.phase, Phase::Stopping)
+            || matches!(job.phase, Phase::Stopping { .. })
             || !enabled
             || matches!(
                 fire.authorization,
@@ -699,6 +780,10 @@ impl Owner {
             )
             || authorization_revoked(&authorized)
         {
+            for notice in &job.interrupts {
+                self.retract_discovery_request(&job.bot, &notice.identity(&job.fire_id))
+                    .await?;
+            }
             if matches!(
                 self.retract_discovery_request(&job.bot, &report_identity(&job.fire_id))
                     .await?,
@@ -709,8 +794,16 @@ impl Owner {
                     .await
                     .map(Some);
             }
+            if !matches!(job.phase, Phase::Stopping { .. }) {
+                job.phase = Phase::Stopping { reason: None };
+                revision = Some(
+                    self.scheduler
+                        .save_investigation(revision, &job)
+                        .await
+                        .map_err(reason)?,
+                );
+            }
             if retired {
-                job.phase = Phase::Stopping;
                 return self
                     .settle_discovery(
                         fire,
@@ -722,8 +815,28 @@ impl Owner {
                     .await
                     .map(Some);
             }
-            if !matches!(job.phase, Phase::Stopping) {
-                job.phase = Phase::Stopping;
+        } else {
+            authorized?;
+            while let Some(notice) = job.interrupts.first() {
+                match self.deliver_dossier_notice(&job, notice).await {
+                    Ok(true) => {
+                        job.interrupts.remove(0);
+                    }
+                    Ok(false) => return Ok(None),
+                    Err(error) => {
+                        // Persist the block before stopping the worker so a restart
+                        // completes cleanup and pauses this plan for the same reason.
+                        job.phase = Phase::Stopping {
+                            reason: Some(error.discovery_block()?.to_owned()),
+                        };
+                        self.scheduler
+                            .save_investigation(revision, &job)
+                            .await
+                            .map_err(reason)?;
+                        self.scheduler.wake.notify_one();
+                        return Ok(None);
+                    }
+                }
                 revision = Some(
                     self.scheduler
                         .save_investigation(revision, &job)
@@ -731,8 +844,6 @@ impl Owner {
                         .map_err(reason)?,
                 );
             }
-        } else {
-            authorized?;
         }
         if matches!(job.phase, Phase::Delivering) {
             return self
@@ -747,7 +858,7 @@ impl Owner {
             .map_err(reason)?;
         match resolution {
             MessageResolution::Missing => {
-                if matches!(job.phase, Phase::Stopping) {
+                if matches!(job.phase, Phase::Stopping { .. }) {
                     return self
                         .settle_discovery(
                             fire,
@@ -777,7 +888,7 @@ impl Owner {
                 return Ok(None);
             }
             MessageResolution::Pending => {
-                if matches!(job.phase, Phase::Stopping) {
+                if matches!(job.phase, Phase::Stopping { .. }) {
                     self.retract_discovery_request(&job.worker, &job.request)
                         .await?;
                 }
@@ -817,7 +928,9 @@ impl Owner {
                             .map_err(reason)?,
                     );
                 }
-                if matches!(job.phase, Phase::Stopping) && self.stop_discovery_run(&view).await? {
+                if matches!(job.phase, Phase::Stopping { .. })
+                    && self.stop_discovery_run(&view).await?
+                {
                     return Ok(None);
                 }
                 let Some(terminal) = view.terminal else {
@@ -838,13 +951,13 @@ impl Owner {
                     return Ok(None);
                 }
                 drop(runs);
-                if terminal != Terminal::Completed || matches!(job.phase, Phase::Stopping) {
+                if terminal != Terminal::Completed || matches!(job.phase, Phase::Stopping { .. }) {
                     return self
                         .settle_discovery(
                             fire,
                             revision,
                             &job,
-                            if matches!(job.phase, Phase::Stopping) {
+                            if matches!(job.phase, Phase::Stopping { .. }) {
                                 Outcome::Blocked
                             } else {
                                 Outcome::Failed
@@ -860,14 +973,29 @@ impl Owner {
             Phase::Investigating {
                 result: Some(Report::NoReport { .. }),
             } => self
-                .settle_discovery(fire, revision, &job, Outcome::Ok, "No report")
+                .settle_discovery(
+                    fire,
+                    revision,
+                    &job,
+                    Outcome::Ok,
+                    if job.upserted_dossiers {
+                        "Dossiers updated"
+                    } else {
+                        "No report"
+                    },
+                )
+                .await
+                .map(Some),
+            Phase::Investigating {
+                result: Some(Report::Report { .. }),
+            } if job.upserted_dossiers => self
+                .settle_discovery(fire, revision, &job, Outcome::Ok, "Dossiers updated")
                 .await
                 .map(Some),
             Phase::Investigating {
                 result: Some(Report::Report { .. }),
             } => {
-                // The Bot can consume as soon as the queue commits. Persist the
-                // approved memory record before making its reference visible.
+                // The memory record is the durable source for resumed delivery.
                 let mut writes = self.scheduler.outcome_mutations(&job, &Outcome::Ok).await?;
                 job.phase = Phase::Delivering;
                 job.checkpoint = None;
@@ -882,7 +1010,7 @@ impl Owner {
                     revision,
                     &job,
                     Outcome::Failed,
-                    "Investigation ended without DiscoveryComplete",
+                    "Investigation ended without a completion tool",
                 )
                 .await
                 .map(Some),
@@ -897,9 +1025,10 @@ impl Owner {
         allowed_tools: &[String],
     ) -> Result<MessageInput, String> {
         let history_allowed = fire.effect.selected_discovery_tools().is_none()
-            || allowed_tools
-                .iter()
-                .any(|name| self.discovery_tool_group(name) == DiscoveryToolGroup::History);
+            || allowed_tools.iter().any(|name| {
+                !DOSSIER_READS.contains(&name.as_str())
+                    && self.discovery_tool_group(name) == DiscoveryToolGroup::History
+            });
         let mut prompt = investigation_prompt(
             job.approval.language,
             fire.intent.body(),
@@ -930,6 +1059,13 @@ impl Owner {
             source.configuration.tools.as_deref(),
             fire.effect.selected_discovery_tools(),
         );
+        // A narrower live ceiling must also narrow the references supplied to the model.
+        let input = if allowed_tools == job.tools.names {
+            job.input.clone()
+        } else {
+            self.discovery_input(job, fire, previous, timezone, &allowed_tools)
+                .await?
+        };
         if self
             .store
             .get_session::<StoredSessionConfiguration>(&job.worker)
@@ -949,6 +1085,7 @@ impl Owner {
                             job.approval.thinking_level,
                         )),
                         compaction_prompt: None,
+                        dossier_topic: None,
                         applied_preset: None,
                         collaboration_mode: CollaborationMode::Agent,
                         tools: Some(allowed_tools.clone()),
@@ -1001,13 +1138,6 @@ impl Owner {
         {
             return Err(CaptureError::RouteChanged);
         }
-        // A narrower live ceiling must also narrow the references supplied to the model.
-        let input = if allowed_tools == job.tools.names {
-            job.input.clone()
-        } else {
-            self.discovery_input(job, fire, previous, timezone, &allowed_tools)
-                .await?
-        };
         basis.model = Some(job.approval.accepted_model.clone());
         basis.allowed_tools = Some(allowed_tools);
         basis.background = Some(job.approval.target.clone());
@@ -1037,6 +1167,32 @@ impl Owner {
         )
         .await?;
         Ok(())
+    }
+    async fn deliver_dossier_notice(
+        &self,
+        job: &Job,
+        notice: &DossierNotice,
+    ) -> Result<bool, CaptureError> {
+        let route = notifications::ReturnRoute::new(
+            job.approval.accepted_model.clone(),
+            job.approval.target.workspace.clone(),
+            job.approval.target.binding,
+        );
+        let report = self
+            .prepare_notification_checked(
+                &job.bot,
+                &route,
+                &notice.identity(&job.fire_id),
+                |_| format!("{}\n{}", notice.reason, notice.summary),
+                MessageOrigin::DiscoveryReport {
+                    session_id: job.worker.clone(),
+                },
+                maka_agent_state::queue::Placement::Followup,
+                Some(&job.approval.target),
+                UnixMillis(now() as i64),
+            )
+            .await?;
+        Ok(report.is_some())
     }
     async fn deliver_discovery_report(
         &self,
@@ -1101,6 +1257,33 @@ impl Owner {
             MessageResolution::Cancelled => (Outcome::Blocked, "Report was withdrawn"),
             MessageResolution::Missing => return Err("discovery_report_receipt_missing".into()),
         };
+        if outcome == Outcome::Ok && !job.upserted_dossiers {
+            let dossier = maka_agent_state::discovery::DossierUpsert {
+                topic_id: TopicId(job.task_id.clone()),
+                expected_revision: None,
+                title: fire.title.clone(),
+                signal: maka_agent_facts::discovery::DossierSignal::Yellow,
+                priority_weight: 0.,
+                window_at: None,
+                summary_md: text,
+                change_note: None,
+                choices: None,
+                artifacts: vec![],
+                replace_artifacts: false,
+                linked_task_ids: None,
+            };
+            return self
+                .settle_discovery_with(
+                    fire,
+                    revision,
+                    job,
+                    outcome,
+                    message,
+                    Some((dossier, fire.title.clone(), UnixMillis(at as i64))),
+                )
+                .await
+                .map(Some);
+        }
         self.settle_discovery(fire, revision, job, outcome, message)
             .await
             .map(Some)
@@ -1113,6 +1296,31 @@ impl Owner {
         job: &Job,
         outcome: Outcome,
         message: &str,
+    ) -> Result<Run, String> {
+        let message = match (&job.phase, &outcome) {
+            (
+                Phase::Stopping {
+                    reason: Some(reason),
+                },
+                Outcome::Blocked,
+            ) => reason.as_str(),
+            _ => message,
+        };
+        self.settle_discovery_with(fire, revision, job, outcome, message, None)
+            .await
+    }
+    async fn settle_discovery_with(
+        &self,
+        fire: &Fire<ScheduledEffect, scheduler::Approval>,
+        revision: Option<u64>,
+        job: &Job,
+        outcome: Outcome,
+        message: &str,
+        dossier: Option<(
+            maka_agent_state::discovery::DossierUpsert,
+            String,
+            UnixMillis,
+        )>,
     ) -> Result<Run, String> {
         let run = Run {
             id: fire.id.clone(),
@@ -1146,7 +1354,19 @@ impl Owner {
                 data: Data::Deleted,
             },
         ]);
-        self.scheduler.storage.batch(writes).await.map_err(reason)?;
+        if let Some((input, reason, at)) = dossier {
+            let state = self.discovery.upsert_statement(
+                input,
+                Some(reason),
+                Some(dossiers::origin(&job.approval.target)?),
+                at,
+            );
+            self.commit_discovery_writes(state, writes)
+                .await
+                .map_err(self::reason)?;
+        } else {
+            self.scheduler.storage.batch(writes).await.map_err(reason)?;
+        }
         *self.scheduler.investigation.write().unwrap() = None;
         self.scheduler.wake.notify_one();
         Ok(run)

@@ -213,6 +213,7 @@ impl Owner {
             None => None,
         };
         let basis = CapturedRun {
+            dossier_thread: current.configuration.dossier_topic.is_some(),
             memory_admission: view.spec.memory_admission,
             memory,
             mcp_catalog: Some(catalog.clone()),

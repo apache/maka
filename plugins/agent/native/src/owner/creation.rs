@@ -26,11 +26,15 @@ use maka_event_log::{
 use maka_plugin_core::storage::{Mutation, Record};
 use maka_sandbox::workspace::BindingRef;
 
-#[derive(Clone, Copy)]
 enum ReplyFormat {
     Created,
     SessionCreate,
     Bot,
+    Dossier {
+        opening: Arc<runs::Ordered>,
+        store: maka_agent_state::discovery::DiscoveryStore,
+        topic: TopicId,
+    },
 }
 
 pub(super) enum Purpose {
@@ -43,6 +47,11 @@ pub(super) enum Purpose {
     CrossRoot {
         kind: SessionKind,
         relay: Relay,
+    },
+    Dossier {
+        opening: Arc<runs::Ordered>,
+        topic: TopicId,
+        workspace: Option<(Workspace, maka_sandbox::workspace::BindingStamp)>,
     },
     Bot {
         guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
@@ -118,6 +127,14 @@ impl Owner {
         F: Fn(BindingRef) -> StoredSessionConfiguration + std::marker::Send + 'static,
     {
         let is_room = purpose.is_room();
+        let expected_binding = match &purpose {
+            Purpose::Dossier {
+                workspace: Some((_, stamp)),
+                ..
+            } => Some(*stamp),
+            _ => None,
+        };
+        let mut dossier_topic = None;
         let (reply_format, guard, mutations, relay) = match purpose {
             Purpose::Session {
                 session_create_tool,
@@ -146,6 +163,19 @@ impl Owner {
             Purpose::CrossRoot { relay, .. } => {
                 (ReplyFormat::SessionCreate, None, Vec::new(), Some(relay))
             }
+            Purpose::Dossier { opening, topic, .. } => {
+                dossier_topic = Some(topic.clone());
+                (
+                    ReplyFormat::Dossier {
+                        opening,
+                        store: self.discovery.clone(),
+                        topic,
+                    },
+                    None,
+                    Vec::new(),
+                    None,
+                )
+            }
             Purpose::Bot { guard, mutations } => (ReplyFormat::Bot, Some(guard), mutations, None),
         };
         let writer = match scope.identity.agent() {
@@ -157,7 +187,7 @@ impl Owner {
             None => self.store.data_writer(),
         }
         .map_err(|error| error.to_string())?;
-        let mut selected = workspace.clone();
+        let selected = workspace.clone();
         let creation = match self
             .store
             .prepare_session_creation(
@@ -166,6 +196,7 @@ impl Owner {
                     fingerprint: &operation.fingerprint,
                     owner_scope: &self.prefix,
                     workspace: move |project_id| {
+                        let mut selected = selected.clone();
                         if let Some(project_id) = project_id {
                             selected.project_id = Some(project_id);
                         }
@@ -175,7 +206,19 @@ impl Owner {
                     now: now(),
                 },
                 &writer,
-                move |binding| Ok(serde_json::to_value(configuration(binding))?),
+                move |binding| {
+                    if expected_binding.is_some_and(|s| {
+                        s.id != binding.id
+                            || s.permission_epoch != binding.permission_epoch_at_attach
+                    }) {
+                        return Err(StoreError::SessionCreationRejected(
+                            maka_event_log::root_store::CreationRejection::StaleWorkspaceBinding,
+                        ));
+                    }
+                    let mut configuration = configuration(binding);
+                    configuration.dossier_topic = dossier_topic.clone();
+                    Ok(serde_json::to_value(configuration)?)
+                },
             )
             .await
         {
@@ -187,6 +230,18 @@ impl Owner {
                 return Err(error.to_string());
             }
         };
+        // The prepared creation now holds the workspace mutation gate.
+        if let Some(stamp) = expected_binding
+            && (!self.project_accepts_session(workspace).await?
+                || !self
+                    .store
+                    .workspace_binding::<Workspace>(stamp.id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|b| b.stamp() == stamp && b.workspace == *workspace))
+        {
+            return Ok(PreparedCreation::Rejected(Rejection::WorkspaceUnavailable));
+        }
         let planned = self
             .canonical_catalog()?
             .planned_empty(id)
@@ -250,9 +305,15 @@ struct CreationCommit<T, E> {
     extra: Option<E>,
     bot: Arc<bot::Bot>,
     registration: Option<bot::Registration>,
+    thread: Option<maka_agent_state::discovery::DiscoveryCommit<String>>,
 }
-fn creation_reply(format: ReplyFormat, reason: Rejection) -> Result<Value, StoreError> {
+fn creation_reply(format: &ReplyFormat, reason: Rejection) -> Result<Value, StoreError> {
     Ok(match format {
+        ReplyFormat::Dossier { .. } => {
+            return Err(StoreError::InvalidTransition(format!(
+                "dossier thread creation rejected: {reason:?}"
+            )));
+        }
         ReplyFormat::Bot => serde_json::to_value(BotOpened::Rejected {
             reason: BotRejection::CreationRejected,
         })?,
@@ -284,6 +345,9 @@ where
     }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         let mut retained = self.creation.retain();
+        if let ReplyFormat::Dossier { opening, .. } = &self.reply_format {
+            retained.push(opening.clone());
+        }
         if let Some((_, extra)) = &self.extra {
             retained.extend(extra.retain());
         }
@@ -306,7 +370,7 @@ where
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
-        let reply_format = self.reply_format;
+        let reply_format = &self.reply_format;
         let reply_only = |reply| Prepared {
             value: CreationResult {
                 reply,
@@ -351,6 +415,13 @@ where
                 });
             }
         }
+        if let ReplyFormat::Dossier { store, topic, .. } = reply_format
+            && let Some(session_id) = store.bound_thread(connection, topic)?
+        {
+            return Ok(reply_only(serde_json::to_value(DossierThread {
+                session_id,
+            })?));
+        }
         let written = creation_sql(
             connection,
             || {
@@ -381,7 +452,22 @@ where
                 }
                 let mut record = self.planned.record(creation.value.clone())?;
                 record.is_room = is_room;
+                let mut thread = None;
                 let reply = match reply_format {
+                    ReplyFormat::Dossier { store, topic, .. } => {
+                        let session_id = record.metadata.id.clone();
+                        let bound = store
+                            .bind_thread_statement(
+                                topic.clone(),
+                                session_id.clone(),
+                                maka_agent_facts::durable::UnixMillis(now() as i64),
+                            )
+                            .execute(connection)?;
+                        changed |= bound.changed;
+                        notification = notification.combine(bound.notification);
+                        thread = Some(bound.value);
+                        serde_json::to_value(DossierThread { session_id })?
+                    }
                     ReplyFormat::Bot => serde_json::to_value(BotOpened::Opened {
                         session_id: record.metadata.id,
                         created: true,
@@ -413,6 +499,7 @@ where
                             extra: extra_value,
                             bot: self.bot.clone(),
                             registration,
+                            thread,
                         }),
                     },
                     changed,
@@ -435,6 +522,9 @@ where
     }
     fn committed(value: Self::Value) -> Self::Output {
         let converted = value.success.map(|success| {
+            if let Some(thread) = success.thread {
+                thread.publish();
+            }
             let inner = S::committed(success.inner);
             let extra = success.extra.map(B::committed);
             if let Some(registration) = success.registration {

@@ -213,6 +213,7 @@ impl Owner {
             backend,
             applied_preset: None,
             compaction_prompt: None,
+            dossier_topic: None,
             collaboration_mode: CollaborationMode::Agent,
             tools,
             title,

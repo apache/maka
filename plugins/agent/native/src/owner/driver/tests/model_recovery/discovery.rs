@@ -20,6 +20,7 @@
 use super::*;
 use maka_agent_api::session::StoredSessionConfiguration;
 use maka_agent_facts::configuration::ConnectionCatalogEntryUpdate;
+use maka_agent_facts::{discovery::TopicId, durable::UnixMillis};
 struct Fixture {
     rig: Rig,
     boot: Boot,
@@ -31,6 +32,13 @@ impl Fixture {
         Self::with_tools(server, &[]).await
     }
     async fn with_tools(server: &MockAiServer, extra: &[Value]) -> Self {
+        Self::configured(server, extra, |_| {}).await
+    }
+    async fn configured(
+        server: &MockAiServer,
+        extra: &[Value],
+        configure: impl FnOnce(&mut Value),
+    ) -> Self {
         let mut rig = Rig::new().unwrap();
         let base = rig.directory.path().to_path_buf();
         let boot = bootstrap_with(&base, server.base_url(), |config| {
@@ -63,6 +71,7 @@ impl Fixture {
                 "input":"shell","result":"json","confirmation":"preapproved",
                 "target":{"kind":"import","name":"processes"},"method":"execute"
             }));
+            configure(config);
         })
         .await
         .unwrap();
@@ -163,7 +172,14 @@ impl Fixture {
                     .iter()
                     .filter(|name| {
                         let name = name.as_str().unwrap();
-                        name == "DiscoveryComplete" || chosen.contains_key(name)
+                        matches!(
+                            name,
+                            "DiscoveryComplete"
+                                | "FinishNoChange"
+                                | "UpsertDossier"
+                                | "ListDossiers"
+                                | "ReadDossier"
+                        ) || chosen.contains_key(name)
                     })
                     .collect::<Vec<_>>()
             ),
@@ -651,7 +667,21 @@ fn assert_requires_reapproval(detail: &Value, message: &str) {
     assert_eq!(detail["task"]["runs"][0]["message"], message, "{detail}");
 }
 
-async fn check_removed_credential(at_delivery: bool) {
+fn interrupt(topic: &str) -> Value {
+    json!({
+        "topic_id":topic, "expected_revision":0, "title":"Evidence",
+        "signal":"red", "priority_weight":1.0, "summary_md":"Evidence from this investigation",
+        "notify_intent":{"kind":"interrupt","reason":"Review needed"}
+    })
+}
+
+#[derive(Clone, Copy)]
+enum CredentialLoss {
+    BeforeWorker,
+    LegacyReport,
+    DossierInterrupt,
+}
+async fn check_removed_credential(when: CredentialLoss) {
     use maka_agent_facts::{
         configuration::{
             ConnectionCredentialKind, ConnectionCredentialTarget, CredentialLocator,
@@ -734,7 +764,7 @@ async fn check_removed_credential(at_delivery: bool) {
     effect["model"]["connectionId"] = json!(id);
     let task = f.create_effect("Plan whose authorization will become unavailable","Check a synthetic fixture",
         json!({"kind":"interval","everySeconds":3600,"startAt":maka_agent_authority::now()+3_600_000}), effect).await;
-    let worker = if at_delivery {
+    let worker = if !matches!(when, CredentialLoss::BeforeWorker) {
         f.change(&task, "trigger_now").await;
         Some(next(&mut server).await.0)
     } else {
@@ -768,17 +798,50 @@ async fn check_removed_credential(at_delivery: bool) {
         CredentialMutationResult::Committed { .. }
     ));
     if let Some(turn) = worker {
-        tool(
-            turn,
-            "DiscoveryComplete",
-            json!({"kind":"report","text":"Synthetic finding"}),
-        );
+        if matches!(when, CredentialLoss::DossierInterrupt) {
+            tool(turn, "UpsertDossier", interrupt("credential-loss"));
+        } else {
+            tool(
+                turn,
+                "DiscoveryComplete",
+                json!({"kind":"report","text":"Synthetic finding"}),
+            );
+        }
     } else {
         f.change(&task, "trigger_now").await;
     }
     let blocked = f.settled(&task, 1).await;
     assert_requires_reapproval(&blocked, "agent_authentication_required");
-    assert_eq!(blocked["task"]["runs"][0]["runId"].is_string(), at_delivery);
+    let receipt = &blocked["task"]["runs"][0];
+    assert_eq!(
+        receipt["runId"].is_string(),
+        !matches!(when, CredentialLoss::BeforeWorker)
+    );
+    if matches!(when, CredentialLoss::DossierInterrupt) {
+        let dossier = f
+            .query("dossier", json!({"topicId":"credential-loss"}))
+            .await;
+        assert_eq!(dossier["lastNotifiedRevision"], 1, "{dossier}");
+        let worker = receipt["sessionId"].as_str().unwrap();
+        let run = serde_json::from_value(receipt["runId"].clone()).unwrap();
+        assert!(
+            owner
+                .session_run(worker, run)
+                .await
+                .unwrap()
+                .unwrap()
+                .terminal
+                .is_some()
+        );
+        assert!(
+            owner
+                .durable
+                .session_quiescence(owner.run_owner(), worker.to_owned())
+                .await
+                .unwrap()
+                .is_quiescent()
+        );
+    }
     assert!(blocked["pendingFire"].is_null());
     assert_eq!(f.outbox().await, json!([]));
     f.change(&healthy, "trigger_now").await;
@@ -804,8 +867,76 @@ async fn check_removed_credential(at_delivery: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn discovery_releases_the_slot_when_required_credentials_are_removed() {
-    check_removed_credential(false).await;
-    check_removed_credential(true).await;
+    check_removed_credential(CredentialLoss::BeforeWorker).await;
+    check_removed_credential(CredentialLoss::LegacyReport).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_blocked_dossier_interrupt_settles_the_worker_and_releases_the_slot() {
+    check_removed_credential(CredentialLoss::DossierInterrupt).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_restart_preserves_the_block_reason_for_an_interrupt_with_a_live_worker() {
+    let mut original = MockAiBuilder::new().interactive(8).start().await.unwrap();
+    let replacement = MockAiBuilder::new().interactive(8).start().await.unwrap();
+    let mut f = Fixture::new(&original).await;
+    let task = f.create("Deliver an urgent finding").await;
+    f.change(&task, "trigger_now").await;
+    let (turn, _) = next(&mut original).await;
+    let owner = f.owner();
+    let worker = f.active_worker();
+    let run = owner
+        .durable
+        .latest_run(worker.clone())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Admit the real notice and keep the worker in its next model turn while
+    // controlling exactly one scheduler pass across the change of route.
+    let producer = owner.producer_gate.lock().await;
+    let (held, result) = worker_upsert(&mut original, turn, interrupt("route-loss")).await;
+    assert_eq!(result["notified"], true, "{result}");
+    f.change_model_endpoint(&replacement).await;
+    let saved = owner.scheduler.change_basis(&task).await.unwrap().unwrap();
+    assert!(
+        owner
+            .dispatch_discovery(
+                saved.plan.pending.as_ref().unwrap(),
+                true,
+                &saved.plan.timezone,
+                saved.plan.task.runs.first()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(f.detail(&task).await["investigation"]["phase"], "stopping");
+    let frontier = owner.durable.frontier(run).await.unwrap();
+    assert!(!frontier.stopped && frontier.terminal.is_none());
+
+    // End this Host before the next pass can stop the worker or settle the fire.
+    owner.stop.cancel();
+    drop(producer);
+    drop(owner);
+    f.reopen().await;
+    let done = f.settled(&task, 1).await;
+    assert_requires_reapproval(&done, "background_model_route_changed");
+    assert_eq!(done["task"]["runs"][0]["runId"], json!(run));
+    assert!(done["investigation"].is_null());
+    assert!(
+        f.owner()
+            .durable
+            .frontier(run)
+            .await
+            .unwrap()
+            .terminal
+            .is_some()
+    );
+    assert_eq!(f.outbox().await, json!([]));
+    drop(held);
+    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1092,7 +1223,17 @@ async fn discovery_previews_and_enforces_the_bot_tool_ceiling() {
         .await;
 
     let names = f.preview(&f.effect("session").await, None).await;
-    assert_eq!(names, json!(["DiscoveryComplete", "ScheduledTask"]));
+    assert_eq!(
+        names,
+        json!([
+            "DiscoveryComplete",
+            "FinishNoChange",
+            "ListDossiers",
+            "ReadDossier",
+            "ScheduledTask",
+            "UpsertDossier"
+        ])
+    );
     let task = f.create("Investigation under the explicit ceiling").await;
     f.change(&task, "trigger_now").await;
     let (worker, request) = next(&mut server).await;
@@ -1183,13 +1324,29 @@ async fn discovery_approves_grouped_aliases_and_rechecks_the_parent_ceiling() {
         .await;
     assert_eq!(
         preview["approvedNames"],
-        json!(["DiscoveryComplete", "InspectSetup", "OpenDocument"])
+        json!([
+            "DiscoveryComplete",
+            "FinishNoChange",
+            "InspectSetup",
+            "ListDossiers",
+            "OpenDocument",
+            "ReadDossier",
+            "UpsertDossier"
+        ])
     );
     f.change(&task, "trigger_now").await;
     let (worker, request) = next(&mut server).await;
     assert_eq!(
         model_tool_names(&request),
-        ["DiscoveryComplete", "InspectSetup", "OpenDocument"]
+        [
+            "DiscoveryComplete",
+            "FinishNoChange",
+            "InspectSetup",
+            "ListDossiers",
+            "OpenDocument",
+            "ReadDossier",
+            "UpsertDossier"
+        ]
     );
     let opening = request["messages"].to_string();
     assert!(
@@ -1214,7 +1371,16 @@ async fn discovery_approves_grouped_aliases_and_rechecks_the_parent_ceiling() {
         .await;
     f.change(&task, "trigger_now").await;
     let (worker, request) = next(&mut server).await;
-    assert_eq!(model_tool_names(&request), ["DiscoveryComplete"]);
+    assert_eq!(
+        model_tool_names(&request),
+        [
+            "DiscoveryComplete",
+            "FinishNoChange",
+            "ListDossiers",
+            "ReadDossier",
+            "UpsertDossier"
+        ]
+    );
     tool(
         worker,
         "DiscoveryComplete",
@@ -1305,7 +1471,14 @@ async fn discovery_standard_tools_pin_the_displayed_list_until_reapproved() {
     let effect = f.effect("session").await;
     assert_eq!(
         f.preview(&effect, None).await,
-        json!(["DiscoveryComplete", "Read"])
+        json!([
+            "DiscoveryComplete",
+            "FinishNoChange",
+            "ListDossiers",
+            "Read",
+            "ReadDossier",
+            "UpsertDossier"
+        ])
     );
     let task = f.create("Approved tool ceiling").await;
 
@@ -1591,7 +1764,14 @@ async fn discovery_report_authorizes_one_time_followup_but_not_a_recurring_or_ch
     let (bot, parent_request) = report_to_bot(&f, &mut server, &parent).await;
     assert_eq!(
         model_tool_names(&parent_request),
-        ["DiscoveryComplete", "Read"]
+        [
+            "DiscoveryComplete",
+            "FinishNoChange",
+            "ListDossiers",
+            "Read",
+            "ReadDossier",
+            "UpsertDossier"
+        ]
     );
     let at = maka_agent_authority::now() + 3_600_000;
     let once = json!({"kind":"once","runAt":at});
@@ -1643,7 +1823,14 @@ async fn discovery_report_authorizes_one_time_followup_but_not_a_recurring_or_ch
     let (bot, followup_request) = report_to_bot(&f, &mut server, followup).await;
     assert_eq!(
         model_tool_names(&followup_request),
-        ["DiscoveryComplete", "Read"]
+        [
+            "DiscoveryComplete",
+            "FinishNoChange",
+            "ListDossiers",
+            "Read",
+            "ReadDossier",
+            "UpsertDossier"
+        ]
     );
     let (bot, chained) = propose_followup(&mut server, bot, "Chained follow-up", once, None).await;
     assert_eq!(chained["approved"], false, "{chained}");
@@ -1836,6 +2023,287 @@ async fn discovery_desktop_lists_only_its_plans_and_tracks_the_original_worker()
         .await["kind"],
         "changed"
     );
+    drop(owner);
+    f.close().await;
+}
+
+async fn worker_upsert(
+    server: &mut MockAiServer,
+    turn: TurnHandle,
+    input: Value,
+) -> (TurnHandle, Value) {
+    tool(turn, "UpsertDossier", input);
+    let (turn, request) = next(server).await;
+    (turn, output(&request))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_read_only_worker_records_links_and_preserves_the_user_plan() {
+    let mut server = MockAiBuilder::new().interactive(10).start().await.unwrap();
+    let mut f = Fixture::new(&server).await;
+    let reminder = f
+        .create_scheduled(
+            "Signing reminder",
+            "Old attachment deadline",
+            json!({"kind":"once","runAt":maka_agent_authority::now()+3600000}),
+        )
+        .await;
+    let original = f.detail(&reminder).await;
+    let task=f.create_with_worker_tools("Review evidence","Review only",json!({"kind":"interval","everySeconds":3600,"startAt":maka_agent_authority::now()+3600000}),Some("read_only")).await;
+    {
+        use maka_plugin_core::storage::{Data, Mutation, Store};
+        let owner = f.owner();
+        let key = format!("task:{task}");
+        let record = owner
+            .scheduler
+            .storage
+            .read(key.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut old = record.data.value().unwrap().clone();
+        let names = old
+            .pointer_mut("/authorization/tools/names")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        assert!(names.iter().any(|name| name == "ReadDossier"));
+        names.retain(|name| {
+            !matches!(
+                name.as_str(),
+                Some("ListDossiers" | "ReadDossier" | "UpsertDossier" | "FinishNoChange")
+            )
+        });
+        owner
+            .scheduler
+            .storage
+            .batch(vec![Mutation {
+                key,
+                expected_revision: Some(record.revision),
+                data: Data::Present(old),
+            }])
+            .await
+            .unwrap();
+    }
+    f.reopen().await;
+    f.change(&task, "trigger_now").await;
+    let (worker, request) = next(&mut server).await;
+    let names = model_tool_names(&request);
+    assert!(!names.contains(&"ScheduledTask"));
+    for name in ["ListDossiers", "ReadDossier", "UpsertDossier"] {
+        assert!(names.contains(&name));
+    }
+    let mut input = json!({"topic_id":"contract","expected_revision":0,"title":"V8 engine crash","signal":"red","priority_weight":3.0,"summary_md":"Review the evidence.","linked_task_ids":[reminder],"notify_intent":{"kind":"quiet"}});
+    let (worker, result) = worker_upsert(&mut server, worker, input.clone()).await;
+    assert_eq!(result["revision"], 1, "{result}");
+    assert_eq!(f.detail(&reminder).await, original);
+    input["expected_revision"] = json!(1);
+    let mut worker_for_call = Some(worker);
+    for op in [
+        json!({"kind":"update","task_id":reminder,"intent_body":"different"}),
+        json!({"kind":"cancel","task_id":reminder}),
+    ] {
+        input["schedule_ops"] = json!([op]);
+        tool(
+            worker_for_call.take().unwrap(),
+            "UpsertDossier",
+            input.clone(),
+        );
+        let (next_worker, request) = next(&mut server).await;
+        let result = output(&request);
+        assert!(result.to_string().contains("schedule_ops"), "{result}");
+        assert_eq!(
+            f.query("dossier", json!({"topicId":"contract"})).await["revision"],
+            1
+        );
+        worker_for_call = Some(next_worker);
+        assert_eq!(f.detail(&reminder).await, original);
+    }
+    let worker = worker_for_call.unwrap();
+    input.as_object_mut().unwrap().remove("schedule_ops");
+    input["summary_md"] = json!("Reviewed evidence marker 8921");
+    input["notify_intent"] = json!({"kind":"interrupt","reason":"Signature due"});
+    let (worker, result) = worker_upsert(&mut server, worker, input).await;
+    assert_eq!(result["notified"], true, "{result}");
+    tool(worker, "FinishNoChange", json!({"note":"Finished"}));
+    let (bot, request) = next(&mut server).await;
+    assert!(
+        request["messages"].to_string().contains("8921"),
+        "{request}"
+    );
+    quiet(&f, &mut server, bot).await;
+    assert_eq!(
+        f.settled(&task, 1).await["task"]["runs"][0]["outcome"],
+        "ok"
+    );
+    assert_eq!(f.detail(&reminder).await, original);
+    let detail = f.query("dossier", json!({"topicId":"contract"})).await;
+    assert_eq!(detail["linkedTaskIds"], json!([reminder]));
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_lead_opens_one_isolated_thread_with_its_initial_summary() {
+    let mut server = MockAiBuilder::new().interactive(12).start().await.unwrap();
+    let mut f = Fixture::new(&server).await;
+    f.send("Private Bot history marker 4719", json!([])).await;
+    let (bot, _) = next(&mut server).await;
+    quiet(&f, &mut server, bot).await;
+    let query = f
+        .query(
+            "dropDiscoveryLead",
+            json!({"text":"Review specification marker 8142","paths":["docs/spec.md"]}),
+        )
+        .await;
+    let invalid = call(
+        f.rig.client.as_ref().unwrap(),
+        "agent",
+        "dropDiscoveryLead",
+        json!({"text":"\u{0000}\t\u{0006}"}),
+    )
+    .await;
+    assert!(
+        invalid
+            .unwrap_err()
+            .to_string()
+            .contains("discovery_lead_empty")
+    );
+    let owner = f.owner();
+    let bot_config = owner.session(&f.bot).await.unwrap().configuration;
+    let old_workspace = bot_config.workspace;
+    let old_binding = bot_config.binding;
+    let observed = f.query("observe", json!({"sessionId":f.bot})).await;
+    let changed=f.query("changeSessionWorkspace",json!({"sessionId":f.bot,"expectedRevision":observed["session"]["revision"],"path":f.rig.directory.path().join("other-workspace")})).await;
+    assert_eq!(changed["kind"], "changed", "{changed}");
+    let original = f.query("dossier", query.clone()).await;
+    assert!(original["threadSessionId"].is_null());
+    assert!(original["priorityWeight"].as_f64().unwrap() > 0.);
+    assert!(
+        original["summaryMd"]
+            .as_str()
+            .unwrap()
+            .contains("docs/spec.md")
+    );
+    let (a, b) = tokio::join!(
+        f.query("openDossierThread", query.clone()),
+        f.query("openDossierThread", query.clone())
+    );
+    assert_eq!(a, b);
+    let session = a["sessionId"].as_str().unwrap();
+    assert_ne!(session, f.bot);
+    let cfg = owner.session(session).await.unwrap().configuration;
+    assert_eq!(cfg.workspace, old_workspace);
+    assert_eq!(cfg.binding, old_binding);
+    assert_eq!(
+        cfg.permissions,
+        owner.default_session_permissions().await.unwrap()
+    );
+    drop(owner);
+    f.reopen().await;
+    assert_eq!(f.query("openDossierThread", query.clone()).await, a);
+    assert_eq!(
+        f.query("dossier", query.clone()).await["threadSessionId"],
+        session
+    );
+    f.query(
+        "send",
+        json!({"sessionId":session,"message":"What should I check?","backend":f.model}),
+    )
+    .await;
+    let (thread, request) = next(&mut server).await;
+    let messages = request["messages"].to_string();
+    assert!(
+        messages.contains("8142") && messages.contains("docs/spec.md"),
+        "{messages}"
+    );
+    assert!(!messages.contains("4719"), "{messages}");
+    assert!(model_tool_names(&request).contains(&"ReadDossier"));
+    let other = f
+        .query(
+            "dropDiscoveryLead",
+            json!({"text":"Unrelated protected topic"}),
+        )
+        .await;
+    tool(thread, "ReadDossier", json!({"topic_id":other["topicId"]}));
+    let (thread, rejected) = next(&mut server).await;
+    assert!(
+        output(&rejected)
+            .to_string()
+            .contains("discovery_thread_unavailable"),
+        "{rejected}"
+    );
+    tool(thread, "ReadDossier", json!({"topic_id":query["topicId"]}));
+    let (thread, details) = next(&mut server).await;
+    assert_eq!(output(&details)["revisions"][0]["revision"], 1);
+    thread.reply_text("Check the referenced spec.");
+    f.quiescent(session).await;
+    let owner = f.owner();
+    let update:maka_agent_state::discovery::DossierUpsert=serde_json::from_value(json!({"topic_id":query["topicId"],"expected_revision":1,"signal":"green","priority_weight":1.,"summary_md":"New evidence marker 9287","change_note":"Tests now pass"})).unwrap();
+    owner
+        .store
+        .data_writer()
+        .unwrap()
+        .write(
+            owner
+                .discovery
+                .upsert_statement(update, None, None, UnixMillis(20)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.query("openDossierThread", query.clone()).await["sessionId"],
+        session
+    );
+    f.query(
+        "send",
+        json!({"sessionId":session,"message":"What changed?","backend":f.model}),
+    )
+    .await;
+    let (thread, updated) = next(&mut server).await;
+    let input = updated["messages"].to_string();
+    for part in ["rev 2", "9287", "green", "Tests now pass"] {
+        assert!(input.contains(part), "{input}");
+    }
+    thread.reply_text("Reviewed the new evidence.");
+    f.quiescent(session).await;
+    let observed = f.query("observe", json!({"sessionId":session})).await;
+    f.query("changeSession",json!({"sessionId":session,"expectedRevision":observed["session"]["revision"],"action":"archive"})).await;
+    let archived = call(
+        f.rig.client.as_ref().unwrap(),
+        "agent",
+        "openDossierThread",
+        query.clone(),
+    )
+    .await;
+    assert!(
+        archived
+            .unwrap_err()
+            .to_string()
+            .contains("session_archived")
+    );
+    let race = f
+        .query("dropDiscoveryLead", json!({"text":"Concurrent opening"}))
+        .await;
+    let update:maka_agent_state::discovery::DossierUpsert=serde_json::from_value(json!({"topic_id":race["topicId"],"expected_revision":1,"signal":"red","priority_weight":1.,"summary_md":"Concurrent evidence"})).unwrap();
+    let writer = owner.store.data_writer().unwrap();
+    let (opened, update) = tokio::join!(
+        f.query("openDossierThread", race.clone()),
+        writer.write(
+            owner
+                .discovery
+                .upsert_statement(update, None, None, UnixMillis(30))
+        )
+    );
+    update.unwrap();
+    let race_id = opened["sessionId"].as_str().unwrap();
+    let topic = TopicId(race["topicId"].as_str().unwrap().to_owned());
+    let (version, context) = owner
+        .discovery
+        .thread_context(topic, race_id.into())
+        .await
+        .unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(context.unwrap().summary_md, "Concurrent evidence");
     drop(owner);
     f.close().await;
 }

@@ -113,6 +113,7 @@ pub struct Admission {
     pub(crate) at: UnixMillis,
     pub(crate) contents: Vec<ContentBlob>,
     pub(crate) queue: Option<crate::queue::Consume>,
+    pub(crate) dossier: Option<crate::discovery::DossierAdmission>,
     pub(crate) guard: Option<Arc<dyn AdmissionGuard>>,
 }
 impl Admission {
@@ -132,6 +133,7 @@ impl Admission {
             at,
             contents,
             queue: None,
+            dossier: None,
             guard: None,
         }
     }
@@ -154,6 +156,18 @@ impl Admission {
     }
     pub fn with_guard(mut self, guard: Arc<dyn AdmissionGuard>) -> Self {
         self.guard = Some(guard);
+        self
+    }
+    pub fn with_dossier_revision(
+        mut self,
+        topic: crate::discovery::TopicId,
+        revision: u64,
+        mark_seen: bool,
+        update: Option<crate::queue::PreparedEnqueue>,
+    ) -> Self {
+        self.dossier = Some(crate::discovery::DossierAdmission::new(
+            topic, revision, mark_seen, update,
+        ));
         self
     }
     pub fn with_queue(mut self, consume: crate::queue::Consume) -> Self {

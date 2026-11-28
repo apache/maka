@@ -389,6 +389,7 @@ impl Owner {
             None
         };
         let basis = CapturedRun {
+            dossier_thread: session.configuration.dossier_topic.is_some(),
             memory_admission,
             memory,
             mcp_revision: selected_catalog.revision.clone(),
