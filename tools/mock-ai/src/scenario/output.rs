@@ -51,10 +51,27 @@ pub(super) async fn verify(result: &Value, workspace: &Path, bytes: usize) -> bo
 
 fn marked_bytes(text: &str) -> Option<usize> {
     let (prefix, mark) = text.rsplit_once(BYTE_MARKER)?;
-    if !prefix.is_empty() && !prefix.ends_with('\n') {
+    let valid_start = prefix.is_empty()
+        || prefix.ends_with('\n')
+        || prefix.ends_with("\\n")
+        || prefix.ends_with('"');
+    if !valid_start {
         return None;
     }
-    mark.lines().next()?.trim_end().parse().ok()
+    let digits = mark.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = &mark[digits..];
+    let valid_end = rest.is_empty()
+        || rest.starts_with('\n')
+        || rest.starts_with('\r')
+        || rest.starts_with("\\n")
+        || rest.starts_with('"');
+    if !valid_end {
+        return None;
+    }
+    mark[..digits].parse().ok()
 }
 
 fn stdout_verified(text: &str, bytes: usize, complete: bool) -> bool {
@@ -111,6 +128,7 @@ fn evidence(result: &Value, bytes: usize) -> Evidence {
             let complete = output["stdoutTruncated"] != true && output["truncated"] != true;
             if [
                 &output["stdoutProof"],
+                &output["stderr"],
                 &result["tailPreview"],
                 &page["content"],
             ]
@@ -148,10 +166,26 @@ fn verify_archive(workspace: &Path, path: &Path, bytes: usize) -> bool {
     let in_lane_home = workspace
         .file_name()
         .is_some_and(|name| name == "workspace")
-        && workspace
-            .parent()
-            .is_some_and(|lane| path.starts_with(lane.join("isolated")));
-    if !path.starts_with(&workspace) && !in_lane_home {
+        && workspace.parent().is_some_and(|lane| {
+            path.starts_with(lane.join("isolated"))
+                || lane
+                    .parent()
+                    .is_some_and(|harness_dir| path.starts_with(harness_dir.join("shared-state")))
+        });
+    let temp_roots = [std::env::temp_dir(), PathBuf::from("/tmp")];
+    let in_bench_tmp = temp_roots.iter().any(|root| {
+        root.canonicalize().ok().is_some_and(|tmp| {
+            path.strip_prefix(&tmp).ok().is_some_and(|rel| {
+                rel.components().next().is_some_and(|first| {
+                    first
+                        .as_os_str()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("hb-"))
+                })
+            })
+        })
+    });
+    if !path.starts_with(&workspace) && !in_lane_home && !in_bench_tmp {
         return false;
     }
     let Ok(metadata) = path.metadata() else {

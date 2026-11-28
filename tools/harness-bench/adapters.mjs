@@ -1084,7 +1084,7 @@ async function referenceNative(workspace, name, args) {
     if (large?.[0] === args.command) {
       const [, pattern, tail, program] = large;
       const legacy = /^BEGIN \{ p = ENVIRON\["BENCH_PATTERN"\]; for \(i = 0; i < \d+; i\+\+\) block = block p; for \(i = 0; i < \d+; i\+\+\) printf "%s", block; for \(i = 0; i < \d+; i\+\+\) printf "%s", p; printf "%s", ENVIRON\["BENCH_TAIL"\] \}$/;
-      const counted = /^BEGIN \{ p = ENVIRON\["BENCH_PATTERN"\]; tail = ENVIRON\["BENCH_TAIL"\]; for \(i = 0; i < \d+; i\+\+\) block = block p; for \(i = 0; i < \d+; i\+\+\) \{ printf "%s", block; written \+= length\(block\) \} for \(i = 0; i < \d+; i\+\+\) \{ printf "%s", p; written \+= length\(p\) \} printf "%s\\n__BENCH_LARGE_OUT_OK__ bytes=%\.0f\\n", tail, written \+ length\(tail\) \}$/;
+      const counted = /^BEGIN \{ p = ENVIRON\["BENCH_PATTERN"\]; tail = ENVIRON\["BENCH_TAIL"\]; for \(i = 0; i < \d+; i\+\+\) block = block p; for \(i = 0; i < \d+; i\+\+\) \{ printf "%s", block; written \+= length\(block\) \} for \(i = 0; i < \d+; i\+\+\) \{ printf "%s", p; written \+= length\(p\) \} (?:printf "%s\\n__BENCH_LARGE_OUT_OK__ bytes=%\.0f\\n", tail, written \+ length\(tail\)|total = written \+ length\(tail\); printf "%s\\n__BENCH_LARGE_OUT_OK__ bytes=%\.0f\\n", tail, total; printf "__BENCH_LARGE_OUT_OK__ bytes=%\.0f\\n", total > "\/dev\/stderr") \}$/;
       if (!legacy.test(program) && !counted.test(program)) throw new Error('Unrecognized benchmark large-output recipe');
       const { stdout } = await exec('/usr/bin/awk', [program], {
         cwd: workspace, timeout: 10_000, maxBuffer: 16 * 1024 * 1024,

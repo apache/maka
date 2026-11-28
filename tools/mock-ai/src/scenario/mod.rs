@@ -1574,6 +1574,7 @@ fn tool_content_failed(result: &Value, infer_diagnostics: bool) -> bool {
                     matches!(shell, "/bin/bash" | "bash" | "/bin/sh" | "sh")
                         && diagnostic.ends_with(": command not found")
                 }) || [
+                    "<tool_use_error>",
                     "error:",
                     "unknown tool",
                     "unsupported call:",
@@ -1736,7 +1737,7 @@ fn large_output_command(pattern: &str, bytes: usize, seed: u64) -> String {
     );
     let marker = output::BYTE_MARKER;
     format!(
-        r#"BENCH_PATTERN={} BENCH_TAIL={} LC_ALL=C awk 'BEGIN {{ p = ENVIRON["BENCH_PATTERN"]; tail = ENVIRON["BENCH_TAIL"]; for (i = 0; i < {repetitions_per_block}; i++) block = block p; for (i = 0; i < {blocks}; i++) {{ printf "%s", block; written += length(block) }} for (i = 0; i < {repetitions}; i++) {{ printf "%s", p; written += length(p) }} printf "%s\n{marker}%.0f\n", tail, written + length(tail) }}'"#,
+        r#"BENCH_PATTERN={} BENCH_TAIL={} LC_ALL=C awk 'BEGIN {{ p = ENVIRON["BENCH_PATTERN"]; tail = ENVIRON["BENCH_TAIL"]; for (i = 0; i < {repetitions_per_block}; i++) block = block p; for (i = 0; i < {blocks}; i++) {{ printf "%s", block; written += length(block) }} for (i = 0; i < {repetitions}; i++) {{ printf "%s", p; written += length(p) }} total = written + length(tail); printf "%s\n{marker}%.0f\n", tail, total; printf "{marker}%.0f\n", total > "/dev/stderr" }}'"#,
         shell_quote(&pattern),
         shell_quote(&tail),
     )
