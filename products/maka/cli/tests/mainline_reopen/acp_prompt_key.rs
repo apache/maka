@@ -18,17 +18,22 @@
  */
 
 use super::*;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream};
 
-type Wire = BufReader<DuplexStream>;
+type Wire<T = DuplexStream> = BufReader<T>;
 
-async fn frame(wire: &mut Wire) -> Value {
+async fn frame(wire: &mut Wire<impl AsyncRead + Unpin>) -> Value {
     let mut line = String::new();
     assert_ne!(wire.read_line(&mut line).await.unwrap(), 0, "ACP EOF");
     serde_json::from_str(&line).unwrap()
 }
 
-async fn rpc(wire: &mut Wire, id: u64, method: &str, params: Value) -> (Value, Vec<Value>) {
+async fn rpc(
+    wire: &mut Wire<impl AsyncRead + AsyncWrite + Unpin>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> (Value, Vec<Value>) {
     write_frame(
         wire,
         json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
@@ -39,13 +44,13 @@ async fn rpc(wire: &mut Wire, id: u64, method: &str, params: Value) -> (Value, V
     (reply, notes)
 }
 
-async fn write_frame(wire: &mut Wire, request: Value) {
+async fn write_frame(wire: &mut (impl AsyncWrite + Unpin), request: Value) {
     wire.write_all(format!("{request}\n").as_bytes())
         .await
         .unwrap();
 }
 
-async fn response(wire: &mut Wire) -> (Value, Vec<Value>) {
+async fn response(wire: &mut Wire<impl AsyncRead + Unpin>) -> (Value, Vec<Value>) {
     let mut notifications = vec![];
     loop {
         let reply = frame(wire).await;
@@ -95,6 +100,94 @@ async fn configure(client: &Client, connection: &str) {
     )
     .await;
     assert_eq!(saved["kind"], "committed", "{saved}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_v1_delivers_final_text_before_end_turn_across_32_sessions() {
+    use std::process::Stdio;
+
+    const SESSIONS: usize = 32;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let mut server = MockAiBuilder::new().interactive(SESSIONS)
+            .control(ControlPlaneConfig { models: vec![ModelEntry::simple("gpt-4.1-mini")], ..Default::default() })
+            .start().await.unwrap();
+        let (_, _, connection) = host_load_stress::seed_connections(&sandbox.root, &server.base_url()).await;
+        let mut host = Host::spawn(&sandbox).unwrap();
+        let (mut client, _) = host.ready().await.unwrap();
+        configure(&client, &connection).await;
+
+        let mut acp = host::command(&sandbox).unwrap()
+            .args(["acp", "--root"]).arg(&sandbox.root)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true)
+            .spawn().unwrap();
+        let mut wire = BufReader::new(tokio::io::join(
+            acp.stdout.take().unwrap(), acp.stdin.take().unwrap(),
+        ));
+        let (init, _) = rpc(&mut wire, 0, "initialize", json!({"protocolVersion":1})).await;
+        assert_eq!(init["result"]["protocolVersion"], 1, "{init}");
+        let mut sessions = Vec::new();
+        for index in 0..SESSIONS {
+            let (created, _) = rpc(&mut wire, index as u64 + 1, "session/new",
+                json!({"cwd":sandbox.workspace,"mcpServers":[]})).await;
+            sessions.push(created["result"]["sessionId"].as_str().unwrap().to_owned());
+        }
+        let prompt = |index: usize| json!({
+            "jsonrpc":"2.0", "id":index + 1, "method":"session/prompt",
+            "params":{"sessionId":sessions[index],"prompt":[{"type":"text","text":format!("Lane {index}")}]}
+        });
+        write_frame(&mut wire, prompt(0)).await;
+        let first = server.next_turn().await.unwrap();
+        let before = call(&client, "agent", "observe", json!({"sessionId":sessions[0]}), Attachments::new()).await;
+        let after = before["through"].as_u64().unwrap();
+        for index in 1..SESSIONS {
+            write_frame(&mut wire, prompt(index)).await;
+        }
+        let release = async {
+            let mut turns = vec![first];
+            for _ in 1..SESSIONS {
+                turns.push(server.next_turn().await.unwrap());
+            }
+            for turn in turns {
+                let answer = format!("Final answer for {}.", turn.request.last_user_text().unwrap());
+                turn.reply_text(answer);
+            }
+        };
+        let verify = async {
+            let mut complete = [false; SESSIONS];
+            let mut answers: [String; SESSIONS] = Default::default();
+            let lane_by_session: std::collections::HashMap<_, _> =
+                sessions.iter().map(String::as_str).zip(0..SESSIONS).collect();
+            while complete.contains(&false) {
+                let message = frame(&mut wire).await;
+                if let Some(id) = message["id"].as_u64() {
+                    let lane = id as usize - 1;
+                    assert_eq!(message["result"]["stopReason"], "end_turn", "lane {lane}: {message}");
+                    assert!(!std::mem::replace(&mut complete[lane], true), "{message}");
+                    assert_eq!(answers[lane], format!("Final answer for Lane {lane}."), "lane {lane} at end_turn");
+                } else if message["params"]["update"]["sessionUpdate"] == "agent_message_chunk" {
+                    let session = message["params"]["sessionId"].as_str().unwrap();
+                    let lane = lane_by_session[session];
+                    assert!(!complete[lane], "lane {lane}: {message}");
+                    answers[lane].push_str(message["params"]["update"]["content"]["text"].as_str().unwrap());
+                }
+            }
+        };
+        tokio::join!(release, verify);
+        let terminal = call(&client, "agent", "observe", json!({"sessionId":sessions[0]}), Attachments::new()).await;
+        let through = &terminal["through"];
+        let read = |position: Value| json!({"sessionId":sessions[0], "through":through, "position":position});
+        // The first lane was held at the provider while other sessions wrote to the log.
+        let exact = call(&client, "agent", "history", read(json!({"kind":"event","sequence":after+1})), Attachments::new()).await;
+        assert_eq!(exact["chunks"], json!([]), "the next global event belongs to another session");
+        let range = call(&client, "agent", "history", read(json!({"kind":"after_event","sequence":after})), Attachments::new()).await;
+        assert_eq!(range["chunks"][0]["text"], "Final answer for Lane 0.");
+        assert_eq!(range["chunks"][0]["offset"], 0);
+
+        drop(wire);
+        assert!(acp.wait().await.unwrap().success());
+        host.quit(&mut client).await.unwrap();
+    }).await.expect("32 concurrent ACP prompts and Host shutdown");
 }
 
 #[tokio::test]
