@@ -121,10 +121,12 @@ fn json_heap_bytes(value: &Value) -> usize {
             items.capacity() * size_of::<Value>() + items.iter().map(json_heap_bytes).sum::<usize>()
         }
         Value::Object(fields) => {
-            // The map hides its node capacity. Charge a full node per entry,
-            // including room for links, even for partially filled nodes.
-            const MAP_ENTRY: usize = 12 * size_of::<(String, Value)>() + 16 * size_of::<usize>();
-            fields.len() * MAP_ENTRY
+            // The map hides its capacity. With `preserve_order` (enabled through
+            // the provider protocol) it is an IndexMap whose entry and index
+            // tables keep at least three slots and grow by doubling, so charge
+            // two slots plus hash and index per entry, for at least two entries.
+            const MAP_ENTRY: usize = 2 * (size_of::<(String, Value)>() + 4 * size_of::<usize>());
+            fields.len().max(2) * MAP_ENTRY
                 + fields
                     .iter()
                     .map(|(key, value)| key.capacity() + json_heap_bytes(value))
