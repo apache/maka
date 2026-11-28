@@ -30,6 +30,7 @@ mod mcp;
 mod model;
 mod model_time;
 mod owner;
+pub use owner::{preset_model_availability, restore_shared_preset};
 mod service;
 mod source_path;
 mod tools;

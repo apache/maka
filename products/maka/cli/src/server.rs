@@ -28,15 +28,16 @@ use maka_host_runtime::{
 };
 use maka_remote_transport::{
     TlsTrust,
+    maka_server::WebGatewayLimits,
     maka_server::{
         InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig,
-        MirrorSessionCursor, MirrorSessionFilter, MirrorTranscriptCursor, RegisteredRootId,
-        ServerPeerId,
+        MirrorSessionCursor, MirrorSessionFilter, MirrorTranscriptCursor, PublishConfig,
+        RegisteredRootId, SHARED_CONFIG_BYTES, ServerPeerId, SharedConfig,
     },
     server::RelayTls,
 };
 use serde_json::json;
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Subcommand)]
@@ -50,6 +51,9 @@ pub(super) enum ServerCommand {
     /// List or revoke enrolled devices.
     #[command(subcommand)]
     Devices(Devices),
+    /// Publish or read portable shared configuration.
+    #[command(subcommand)]
+    Config(ConfigCommand),
     /// List logical projects and their mirrored checkouts.
     Projects(DirectoryArgs),
     /// List mirrored conversations across Hosts.
@@ -96,6 +100,27 @@ enum HostAction {
         directory: DirectoryArgs,
         #[arg(long)]
         root_id: RegisteredRootId,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum ConfigCommand {
+    /// Publish a portable JSON snapshot if the server revision matches.
+    Publish {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        expected_revision: u64,
+        /// JSON shared configuration bundle.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Read the latest shared configuration.
+    Show {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        since_revision: Option<u64>,
     },
 }
 
@@ -155,6 +180,21 @@ pub(super) struct ServerUp {
     /// Destination for JSON notification POSTs.
     #[arg(long)]
     notify_webhook: Option<reqwest::Url>,
+    /// Enable the HTTPS Web gateway and allow this browser Origin. Repeat to allow more.
+    #[arg(long)]
+    web_origin: Vec<String>,
+    /// Maximum pending browser upgrades.
+    #[arg(long, requires = "web_origin")]
+    web_handshakes: Option<NonZeroUsize>,
+    /// Maximum live browser bridges.
+    #[arg(long, requires = "web_origin")]
+    web_bridges: Option<NonZeroUsize>,
+    /// Maximum outstanding browser tickets.
+    #[arg(long, requires = "web_origin")]
+    web_tickets: Option<NonZeroUsize>,
+    /// Maximum outstanding offers awaiting attach per Host.
+    #[arg(long, requires = "web_origin")]
+    web_host_offers: Option<NonZeroUsize>,
     /// Also run the selected Host in this process.
     #[arg(long, requires = "root")]
     with_host: bool,
@@ -227,6 +267,9 @@ pub(super) struct HostJoin {
     /// Keep this Host's projects and sessions out of the server mirror.
     #[arg(long)]
     no_mirror: bool,
+    /// Disable automatic adoption of this server's shared configuration.
+    #[arg(long)]
+    no_config_sync: bool,
     #[command(flatten)]
     trust: TrustArgs,
 }
@@ -264,6 +307,48 @@ impl ServerCommand {
     pub async fn run(self) -> Result<(), HostError> {
         match self {
             Self::Up(args) => args.run().await,
+            Self::Config(ConfigCommand::Publish {
+                connection,
+                expected_revision,
+                file,
+            }) => {
+                use tokio::io::AsyncReadExt;
+                let client =
+                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let mut data = Vec::new();
+                tokio::fs::File::open(file)
+                    .await?
+                    .take((SHARED_CONFIG_BYTES + 1) as u64)
+                    .read_to_end(&mut data)
+                    .await?;
+                if data.len() > SHARED_CONFIG_BYTES {
+                    return Err("shared configuration exceeds maximum size".into());
+                }
+                let config: SharedConfig = serde_json::from_slice(&data)?;
+                let result = client
+                    .publish_config(
+                        &connection.token,
+                        &PublishConfig {
+                            expected_revision,
+                            config,
+                        },
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string(&result)?);
+                Ok(())
+            }
+            Self::Config(ConfigCommand::Show {
+                connection,
+                since_revision,
+            }) => {
+                let client =
+                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let result = client
+                    .latest_config(&connection.token, since_revision)
+                    .await?;
+                println!("{}", serde_json::to_string(&result)?);
+                Ok(())
+            }
             Self::Invite(args) => {
                 let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
                 let invite = client
@@ -465,6 +550,13 @@ impl ServerUp {
                 })?),
                 None => self.admin_token,
             };
+        let defaults = WebGatewayLimits::default();
+        let web_limits = WebGatewayLimits {
+            handshakes: self.web_handshakes.unwrap_or(defaults.handshakes),
+            bridges: self.web_bridges.unwrap_or(defaults.bridges),
+            tickets: self.web_tickets.unwrap_or(defaults.tickets),
+            host_offers: self.web_host_offers.unwrap_or(defaults.host_offers),
+        };
         let (server, ready) = MakaServer::bind(MakaServerConfig {
             state_dir: self.state_dir,
             relay_http: self.http,
@@ -479,6 +571,8 @@ impl ServerUp {
             admin_token,
             notify_webhook: self.notify_webhook,
             limits: Default::default(),
+            web_origins: self.web_origin,
+            web_limits,
         })
         .await?;
         let initialize_host = async {
@@ -566,6 +660,7 @@ impl HostJoin {
             name: self.name,
             trust: self.trust.read_server_trust().await?,
             no_mirror: self.no_mirror,
+            no_config_sync: self.no_config_sync,
         };
         let path = &self.root.root;
         let unavailable = |error: &HostError, kinds: &[ErrorKind]| {

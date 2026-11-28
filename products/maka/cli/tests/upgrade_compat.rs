@@ -272,10 +272,10 @@ fn maka_binary() -> PathBuf {
 }
 
 struct EnvDirs {
-    temp: tempfile::TempDir,
     root: PathBuf,
     home: PathBuf,
     workspace: PathBuf,
+    temp: tempfile::TempDir,
 }
 
 impl EnvDirs {
@@ -284,10 +284,10 @@ impl EnvDirs {
         let home = base.join("home");
         let workspace = home.join("workspace");
         Self {
-            temp: tempfile::tempdir().unwrap(),
             root,
             home,
             workspace,
+            temp: tempfile::tempdir().unwrap(),
         }
     }
 
@@ -2306,8 +2306,9 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
 
     // Stage 1: Cold startup & in-place schema/data migrations.
     let maka_server = if let Some(fixture) = &manifest.maka_server {
-        let (server, client) = maka_server_compat::reopen(capsule_dir, &dirs, fixture).await;
-        Some((server, client, fixture))
+        let (server, client, config_revision) =
+            maka_server_compat::reopen(capsule_dir, &dirs, fixture).await;
+        Some((server, client, fixture, config_revision))
     } else {
         None
     };
@@ -2324,8 +2325,25 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert_eq!(devices.iter().map(|device| &device.peer_id).collect::<Vec<_>>(), vec![peer],
                 "cold upgrade did not preserve exactly the valid legacy pairing");
         }
-        if let Some((_, directory, fixture)) = &maka_server {
+        if let Some((_, directory, fixture, config_revision)) = &maka_server {
             maka_server_compat::verify_live(directory, fixture, &manifest).await;
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match tokio::fs::read(dirs.root.join("shared-config.json")).await {
+                        Ok(data) => {
+                            let adopted: Value = serde_json::from_slice(&data).unwrap();
+                            if adopted["adopted"]["revision"] == *config_revision {
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => panic!("read adopted shared configuration: {error}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.expect("reopened Host did not adopt a new configuration revision");
+            let preferences = call(&client, "settings", "assistantPreferences", json!({}), Attachments::new()).await;
+            assert_eq!(preferences["displayName"], maka_server_compat::CONTINUATION_NAME);
         }
 
 
@@ -2764,7 +2782,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             followup["messageId"].as_str().unwrap(),
         )
         .await;
-        if let Some((server, mirror, fixture)) = maka_server {
+        if let Some((server, mirror, fixture, _)) = maka_server {
             maka_server_compat::verify_continuation(&mirror, fixture, &manifest, &post_nonce).await;
             server.shutdown().await.unwrap();
         }

@@ -26,12 +26,13 @@ publish.workspace = true
 default = []
 host = ["dep:maka-host-runtime", "dep:tokio-util", "dep:tracing"]
 relay-server = [
-    "iroh-relay/server", "dep:axum", "dep:hyper", "dep:hyper-util",
+    "iroh-relay/server", "dep:axum", "dep:futures-util", "dep:hyper", "dep:hyper-util",
     "dep:maka-event-log", "dep:rcgen", "dep:reqwest", "dep:rusqlite",
     "dep:serde", "dep:serde_json", "dep:subtle", "dep:tempfile", "dep:tokio-util", "dep:tracing", "dep:uuid",
 ]
 
 [dependencies]
+futures-util = { workspace = true, optional = true }
 axum = { version = "=0.8.9", default-features = false, features = ["json"], optional = true }
 hyper = { version = "1.13.0", features = ["server", "http1"], optional = true }
 hyper-util = { version = "0.1.21", features = ["service", "tokio"], optional = true }

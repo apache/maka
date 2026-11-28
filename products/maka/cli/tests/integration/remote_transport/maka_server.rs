@@ -17,6 +17,7 @@
  * under the License.
  */
 
+mod gateway_config;
 mod mirror;
 
 use super::{output, read_logs, spawn_ready, stop};
@@ -766,6 +767,8 @@ fn local_options(path: &Path) -> MakaServerConfig {
         admin_token: None,
         notify_webhook: None,
         limits: Default::default(),
+        web_origins: Vec::new(),
+        web_limits: Default::default(),
     }
 }
 

@@ -48,6 +48,8 @@ pub(crate) struct Membership {
     pub(crate) relay_auth_token: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) no_mirror: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) no_config_sync: bool,
     trust: ServerTrust,
 }
 
@@ -88,6 +90,7 @@ impl Membership {
             server_url: self.server_url.clone(),
             relay_urls: self.relay_urls.clone(),
             mirror_enabled: !self.no_mirror,
+            config_sync_enabled: !self.no_config_sync,
         }
     }
 
@@ -207,6 +210,7 @@ pub(crate) async fn enroll(
         joined,
     );
     membership.no_mirror = request.no_mirror;
+    membership.no_config_sync = request.no_config_sync;
     membership.relays()?;
     Ok(membership)
 }
@@ -263,6 +267,7 @@ impl Membership {
             relay_urls: joined.relay_urls,
             relay_auth_token: joined.directory.relay_auth_token,
             no_mirror: false,
+            no_config_sync: false,
             trust,
         }
     }
