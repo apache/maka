@@ -1596,6 +1596,9 @@ impl Engine {
                 };
                 match validation {
                     ToolValidation::Allowed => {
+                        if live.recovering_tools(&view) {
+                            return Ok(());
+                        }
                         match reconcile::tool_incomplete(&view, &key) {
                             Ok(true) => return Ok(()),
                             Ok(false) => {}
@@ -1694,7 +1697,7 @@ impl Engine {
                         if admitted {
                             live.looked_up.remove(&key);
                             tool.admitted = true;
-                            live.work.insert(WorkKey::Tool(key.clone()));
+                            live.work.insert(WorkKey::Dispatch(key.clone()));
                             let ports = ports.clone();
                             work.push(
                                 async move {
@@ -1732,7 +1735,7 @@ impl Engine {
                 }
             }
             Completion::Dispatched { key, result } => {
-                live.work.remove(&WorkKey::Tool(key.clone()));
+                live.work.remove(&WorkKey::Dispatch(key.clone()));
                 match result {
                     Ok(DispatchOutcome::Original(reply)) => {
                         let (reply, content) =

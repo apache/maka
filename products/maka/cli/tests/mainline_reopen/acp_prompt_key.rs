@@ -81,6 +81,10 @@ async fn connect(
 }
 
 async fn configure(client: &Client, connection: &str) {
+    configure_model(client, connection, "gpt-4.1-mini").await;
+}
+
+async fn configure_model(client: &Client, connection: &str, model: &str) {
     host_load_stress::save_credential(client, connection).await;
     let catalog = call(
         client,
@@ -95,11 +99,197 @@ async fn configure(client: &Client, connection: &str) {
         "settings",
         "setDefault",
         json!({"expectedCatalogRevision":catalog["revision"],
-                    "target":{"connectionId":connection,"modelId":"gpt-4.1-mini"}}),
+                    "target":{"connectionId":connection,"modelId":model}}),
         Attachments::new(),
     )
     .await;
     assert_eq!(saved["kind"], "committed", "{saved}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_mixed_tool_burst_completes_in_both_calling_modes() {
+    for code_mode in [false, true] {
+        tokio::time::timeout(Duration::from_secs(60), mixed_tool_burst(code_mode))
+            .await
+            .unwrap_or_else(|_| panic!("tool burst timed out, code_mode={code_mode}"));
+    }
+}
+
+#[cfg(unix)]
+async fn mixed_tool_burst(code_mode: bool) {
+    let sandbox = Sandbox::new().await.unwrap();
+    tokio::fs::write(sandbox.workspace.join("large.txt"), vec![b'x'; 512 * 1024])
+        .await
+        .unwrap();
+    tokio::fs::write(sandbox.workspace.join("seed.txt"), "burst input\n")
+        .await
+        .unwrap();
+    let batch: Vec<_> = (0..16).map(|slot| match slot {
+        0 => ("Shell", json!({"command":"printf 'burst-output-start\n'; cat large.txt; printf '\nburst-output-end\n'","title":"large output"})),
+        1 | 5 | 9 | 13 => ("Read", json!({"path":"seed.txt"})),
+        2 | 6 | 10 | 14 => ("ApplyPatch", json!({"patch":format!(
+            "*** Begin Patch\n*** Add File: patched-{slot}.txt\n+patched-{slot}\n*** End Patch"
+        )})),
+        _ => ("Shell", json!({"command":format!("printf 'probe-{slot}'"),"title":format!("probe-{slot}")})),
+    }).collect();
+    let model = if code_mode { "gpt-4.1" } else { "gpt-4.1-mini" };
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple(model)],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _: &TurnContext| {
+            let results: Vec<_> = request.messages.iter().filter(|m| m.tool_call_id.is_some()).collect();
+            let plan = TurnPlan::new().with_usage(Usage::new(80, 20));
+            if results.is_empty() {
+                let plan = if code_mode {
+                    let calls = batch.iter().map(|(name, input)| format!("tools.{name}({input})"))
+                        .collect::<Vec<_>>().join(",\n");
+                    plan.push_tool_call("burst_exec", "exec", json!({
+                        "code":format!("await Promise.all([\n{calls}\n]); text('burst cell complete');"),
+                        "yield_time_ms": 1000,
+                    }))
+                } else {
+                    batch.iter().enumerate().fold(plan, |plan, (slot, (name, input))| {
+                        plan.push_tool_call(format!("burst_{slot}"), *name, input.clone())
+                    })
+                };
+                return plan.finish(FinishReason::ToolCalls);
+            }
+            if code_mode {
+                let last = results.last().unwrap();
+                if let Ok(value) = serde_json::from_str::<Value>(&last.text)
+                    && value["state"] == "running"
+                {
+                    return plan.push_tool_call(format!("burst_wait_{}", request.sequence), "wait", json!({
+                        "cell_id": value["cell_id"], "yield_time_ms": 1000
+                    })).finish(FinishReason::ToolCalls);
+                }
+                assert!(last.text.contains("burst cell complete"), "{}", last.text);
+            } else {
+                assert_eq!(results.len(), 16);
+                let read = results.iter().find(|m| m.tool_call_id.as_deref() == Some("burst_1")).unwrap();
+                assert!(read.text.contains("burst input"), "{}", read.text);
+                let shell = results.iter().find(|m| m.tool_call_id.as_deref() == Some("burst_0")).unwrap();
+                assert!(shell.text.contains("burst-output-end"));
+            }
+            plan.push_text("Burst verified.").finish(FinishReason::Stop)
+        })
+        .start().await.unwrap();
+    let connection = if code_mode {
+        host_nightmare_stress::seed_codemode_connection(
+            &sandbox.root,
+            &server.base_url(),
+            "javascript",
+        )
+        .await
+    } else {
+        host_load_stress::seed_connections(&sandbox.root, &server.base_url())
+            .await
+            .2
+    };
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (mut client, address) = host.ready().await.unwrap();
+    configure_model(&client, &connection, model).await;
+    let stop = CancellationToken::new();
+    let (mut wire, facade) = connect(
+        Client::connect(&address, Some(client.epoch()))
+            .await
+            .unwrap(),
+        &stop,
+    )
+    .await;
+    let (created, _) = rpc(
+        &mut wire,
+        2,
+        "session/new",
+        json!({"cwd":sandbox.workspace}),
+    )
+    .await;
+    let session = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
+    let observation = call(
+        &client,
+        "agent",
+        "observe",
+        json!({"sessionId":session}),
+        Attachments::new(),
+    )
+    .await;
+    let meta = &observation["session"];
+    let updated = call(&client, "agent", "metadata", json!({
+        "sessionId": session, "expectedRevision":meta["revision"], "title":meta["title"], "labels":meta["labels"],
+        "permissions":{"settings":{"access":"danger_full_access","requestPermissions":false},"revokeGrants":false}
+    }), Attachments::new()).await;
+    assert_eq!(updated["kind"], "committed", "{updated}");
+    let (reply, mut updates) = rpc(
+        &mut wire,
+        3,
+        "session/prompt",
+        json!({
+            "sessionId":session, "prompt":[{"type":"text","text":"Run the mixed tool burst."}]
+        }),
+    )
+    .await;
+    assert!(
+        reply["result"].is_object(),
+        "code_mode={code_mode}: {reply}"
+    );
+    loop {
+        let note = frame(&mut wire).await;
+        let update = &note["params"]["update"];
+        if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+            assert_eq!(
+                update["stopReason"], "end_turn",
+                "code_mode={code_mode}: {note}"
+            );
+            break;
+        }
+        updates.push(note);
+    }
+    stop.cancel();
+    facade.await.unwrap().unwrap();
+    host.quit(&mut client).await.unwrap();
+    for slot in [2, 6, 10, 14] {
+        assert_eq!(
+            tokio::fs::read_to_string(sandbox.workspace.join(format!("patched-{slot}.txt")))
+                .await
+                .unwrap(),
+            format!("patched-{slot}\n")
+        );
+    }
+    let inspection = inspect_session(&sandbox, session).await;
+    let facts: Vec<_> = inspection["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["item"]["recorded"]["fact"])
+        .collect();
+    let terminal = facts
+        .iter()
+        .find(|fact| fact["kind"] == "run_terminated")
+        .unwrap();
+    assert_eq!(terminal["terminal"], "completed", "{terminal}");
+    let blockers: Vec<_> = facts
+        .iter()
+        .filter(|fact| fact["kind"] == "blocked")
+        .collect();
+    assert!(blockers.is_empty(), "{blockers:?}");
+    let completed_tools: std::collections::HashSet<_> = updates
+        .iter()
+        .map(|note| &note["params"]["update"])
+        .filter(|update| {
+            update["status"] == "completed"
+                && matches!(
+                    update["name"].as_str(),
+                    Some("Shell" | "Read" | "ApplyPatch")
+                )
+        })
+        .map(|update| update["toolCallId"].as_str().unwrap())
+        .collect();
+    assert_eq!(completed_tools.len(), 16, "code_mode={code_mode}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
