@@ -580,6 +580,7 @@ impl Rig {
                 "source",
                 "models",
                 "observe",
+                "watch",
                 "history",
                 "roomState",
                 "roomSearch",

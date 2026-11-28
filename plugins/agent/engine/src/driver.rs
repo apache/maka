@@ -424,7 +424,7 @@ impl Engine {
             None;
         let mut summary_key = None;
         let mut model_failure_key: Option<(ModelAttemptId, Option<ContentRef>, bool)> = None;
-        let mut changes = self.store.subscribe()?;
+        let mut changes = self.store.subscribe_driver(&claim)?;
         'drive: loop {
             // Subscribe/mark before the authoritative read, so a commit between
             // reading the level and waiting cannot lose its invalidation hint.
