@@ -20,7 +20,7 @@
 use crate::{
     Engine, RunError,
     ports::*,
-    reconcile::{self, Action, Live, WorkKey},
+    reconcile::{self, Action, Live, PreparedStepPrompt, WorkKey},
 };
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use maka_agent_facts::{
@@ -674,6 +674,19 @@ impl Engine {
                     action = Action::Start(attempt);
                 }
             }
+            // Carry only the preparation of the Step going directly to admission.
+            let starting_step = match &action {
+                Action::Attempt(step) => Some(*step),
+                Action::Start(attempt) => Some(view.attempts[attempt].step),
+                _ => None,
+            };
+            if live
+                .prepared_prompt
+                .as_ref()
+                .is_some_and(|prepared| Some(prepared.step) != starting_step)
+            {
+                live.prepared_prompt = None;
+            }
             let idle = matches!(action, Action::Idle);
             if idle {
                 let observing_cell = live.work.iter().any(|key| matches!(key, WorkKey::Cell(_)));
@@ -927,12 +940,22 @@ impl Engine {
                             let ports = ports.clone();
                             let witness =
                                 ModelWitness::new(self.store.clone(), claim.clone(), attempt);
+                            let prompt = live.prepared_prompt.take().and_then(|prepared| {
+                                (prepared.step == request.step
+                                    && prepared.request == request.request)
+                                    .then_some(prepared.prompt)
+                            });
+                            let input = AdmittedModelInput {
+                                request,
+                                bytes,
+                                prompt,
+                            };
                             work.push(
                                 async move {
                                     Completion::Connected {
                                         attempt,
                                         result: ports
-                                            .start_model(run, attempt, request, bytes, witness)
+                                            .start_model(run, attempt, input, witness)
                                             .await,
                                     }
                                 }
@@ -1415,7 +1438,14 @@ impl Engine {
                     ));
                 }
                 match publication.submit(&self.store).await {
-                    Ok(_) | Err(StoreError::RevisionConflict { .. }) => {}
+                    Ok(_) => {
+                        live.prepared_prompt = prepared.prompt.map(|prompt| PreparedStepPrompt {
+                            step: prepared.request.step,
+                            request: prepared.request.request,
+                            prompt,
+                        });
+                    }
+                    Err(StoreError::RevisionConflict { .. }) => {}
                     Err(source)
                         if matches!(
                             source.underlying(),

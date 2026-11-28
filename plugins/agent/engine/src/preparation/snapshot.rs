@@ -283,6 +283,27 @@ pub enum ContentSource<'a> {
     Snapshot(&'a maka_agent_state::session_history::snapshot::Snapshot),
 }
 
+pub async fn verify_prompt_content(
+    resources: &ModelPreparationResources,
+    source: ContentSource<'_>,
+    run: RunId,
+    reference: &ContentRef,
+    chunks: &[ContentRef],
+    cancellation: &CancellationToken,
+) -> Result<(), RunError> {
+    reference
+        .validate()
+        .map_err(|reason| RunError::InvalidInput(reason.into()))?;
+    let work = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(RunError::Cancelled),
+        work = resources.acquire_work() => work?,
+    };
+    let buffer = work.budget().allocate(32 * 1024).await?;
+    transfer_prompt(&source, run, reference, chunks, buffer, None, cancellation).await?;
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Restoration requires the original history cut, content identity, chunks, media refs, layout, I/O owner and cancellation as independent inputs"
@@ -370,55 +391,17 @@ pub async fn restore_prompt_from(
             work=resources.acquire_work()=>work?,
         };
         let budget = work.budget();
-        let mut buffer = budget.allocate(32 * 1024).await?;
-        let mut hash = Sha256::new();
-        let mut bytes = 0u64;
-        let parts = if chunks.is_empty() {
-            std::slice::from_ref(reference)
-        } else {
-            chunks
-        };
-        for part in parts {
-            check(cancellation)?;
-            let copy_arena = arena.clone();
-            let expected = part.bytes;
-            let copy_cancellation = cancellation.clone();
-            bytes = bytes.checked_add(expected).ok_or_else(overflow)?;
-            if bytes > reference.bytes {
-                return Err(invalid("frozen prompt chunks exceed the original length").into());
-            }
-            let consume = move |reader: &mut dyn Read| {
-                Ok(copy_arena
-                    .with_writer_sync(|writer| {
-                        copy_content(
-                            reader,
-                            writer,
-                            &mut buffer,
-                            expected,
-                            &mut hash,
-                            &copy_cancellation,
-                        )
-                    })
-                    .map(|()| (buffer, hash)))
-            };
-            let copied = match &source {
-                ContentSource::Live { history, cut } => {
-                    history.with_content(cut, run, part, consume).await?
-                }
-                ContentSource::Snapshot(snapshot) => {
-                    snapshot.with_content(run, part, consume).await?
-                }
-            };
-            (buffer, hash) = copied.map_err(RunError::preparation)?;
-        }
-        if bytes != reference.bytes
-            || format!("sha256:{}", hex::encode(hash.finalize())) != reference.digest
-        {
-            return Err(invalid(
-                "frozen prompt content digest or length differs from its reference",
-            )
-            .into());
-        }
+        let buffer = budget.allocate(32 * 1024).await?;
+        let mut buffer = transfer_prompt(
+            &source,
+            run,
+            reference,
+            chunks,
+            buffer,
+            Some(&arena),
+            cancellation,
+        )
+        .await?;
         // Validate every record's media slot, digest, length, and exact coverage BEFORE
         // copying external media blobs into the arena or returning PreparedPrompt.
         canonical_prompt::validate_external_media_directory(
@@ -516,9 +499,69 @@ pub async fn restore_prompt_from(
     close_failed(&arena, result).await
 }
 
+async fn transfer_prompt(
+    source: &ContentSource<'_>,
+    run: RunId,
+    reference: &ContentRef,
+    chunks: &[ContentRef],
+    mut buffer: ChargedBuffer,
+    arena: Option<&CaptureArena>,
+    cancellation: &CancellationToken,
+) -> Result<ChargedBuffer, RunError> {
+    let mut hash = Sha256::new();
+    let mut bytes = 0u64;
+    let parts = if chunks.is_empty() {
+        std::slice::from_ref(reference)
+    } else {
+        chunks
+    };
+    for part in parts {
+        check(cancellation)?;
+        let arena = arena.cloned();
+        let expected = part.bytes;
+        let cancellation = cancellation.clone();
+        bytes = bytes.checked_add(expected).ok_or_else(overflow)?;
+        if bytes > reference.bytes {
+            return Err(invalid("frozen prompt chunks exceed the original length").into());
+        }
+        let consume = move |reader: &mut dyn Read| {
+            let mut copy = |writer: &mut dyn Write| {
+                copy_content(
+                    reader,
+                    writer,
+                    &mut buffer,
+                    expected,
+                    &mut hash,
+                    &cancellation,
+                )
+            };
+            let result = match arena {
+                Some(arena) => arena.with_writer_sync(|writer| copy(writer)),
+                None => copy(&mut io::sink()),
+            };
+            Ok(result.map(|()| (buffer, hash)))
+        };
+        let copied = match source {
+            ContentSource::Live { history, cut } => {
+                history.with_content(cut, run, part, consume).await?
+            }
+            ContentSource::Snapshot(snapshot) => snapshot.with_content(run, part, consume).await?,
+        };
+        (buffer, hash) = copied.map_err(RunError::preparation)?;
+    }
+    if bytes != reference.bytes
+        || format!("sha256:{}", hex::encode(hash.finalize())) != reference.digest
+    {
+        return Err(
+            invalid("frozen prompt content digest or length differs from its reference").into(),
+        );
+    }
+    Ok(buffer)
+}
+
 fn copy_content(
     reader: &mut dyn Read,
-    writer: &mut crate::history::request_backing::RequestBackingBuilder,
+    writer: &mut dyn Write,
     buffer: &mut ChargedBuffer,
     expected: u64,
     hash: &mut Sha256,

@@ -320,11 +320,11 @@ pub(super) async fn watch(
                 return Err("agent_cursor_invalid".into());
             }
             if let Some(current) = current.as_ref().filter(|_| new_attempt) {
-                let view = history
-                    .view_at(&cut, current.binding.execution.run_id)
+                let committed = history
+                    .preview_evidence(&cut, &current.binding)
                     .await
                     .map_err(|e| e.to_string())?;
-                preview.seed(&view)?;
+                preview.committed(&committed);
             }
             let queue = encode(owner.queue(&input.session_id).await?)?;
             if queue_delivered.as_ref() != Some(&queue) {

@@ -1545,6 +1545,13 @@ async fn preset_role_and_request_survive_physical_rate_limit_retry() -> TestResu
         let id = session["id"].as_str().unwrap();
         let sent = call(client,"agent","send",json!({"sessionId":id,"message":"Retry this task."})).await?;
         let (first,reply) = provider.next().await?;
+        let owner = rig.captured.lock().unwrap().clone().unwrap();
+        let source = owner.durable.session_history(owner.run_owner(), id.into());
+        let cut = source.capture().await?;
+        let run = source.latest(&cut).await?.ok_or("provider request has no durable Run")?.run;
+        let active = source.view_at(&cut, run).await?;
+        let attempt = active.current_attempt.ok_or("provider request has no durable attempt")?;
+        assert!(active.attempts[&attempt].admission.is_some());
         // Change the live preset while the accepted request is still in flight.
         assert_eq!(call(client,"agent","updatePreset",json!({"id":preset["id"],"expectedRevision":1,"instruction":"changed-after-admission"})).await?["kind"],"saved");
         reply.send_plan(TurnPlan::http_error(HttpErrorSpec::plain(429, "rate limited").with_header("retry-after", "0")));
@@ -1554,8 +1561,7 @@ async fn preset_role_and_request_survive_physical_rate_limit_retry() -> TestResu
         assert_eq!(text.matches("physical-retry-role-marker").count(),1);
         assert!(!text.contains("changed-after-admission"));
         reply.reply_text("Retried.");
-        let run = quiescent_message(client,id,&sent["messageId"]).await?;
-        let owner = rig.captured.lock().unwrap().clone().unwrap();
+        assert_eq!(quiescent_message(client,id,&sent["messageId"]).await?, run);
         let history = facts(&owner.durable,run).await?;
         assert_eq!(history.iter().filter(|f|f["fact"]["kind"]=="step_prepared").count(),1,"retry rebuilt the logical request");
         let attempts: Vec<_> = history.iter().filter(|f|f["fact"]["kind"]=="model_attempt_prepared").collect();

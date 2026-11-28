@@ -196,6 +196,7 @@ fn summary_effects_for(view: &RunView, id: ModelAttemptId) -> Option<Action> {
 pub(crate) struct Live {
     pub work: BTreeSet<WorkKey>,
     pub preparation_failure: Option<String>,
+    pub prepared_prompt: Option<PreparedStepPrompt>,
     pub proactive_preparation_failed: bool,
     pub rejected_summaries: Vec<SummaryOrigin>,
     /// At most one read per physical activation. Further observations are due waits.
@@ -211,6 +212,11 @@ pub(crate) struct Live {
     pub publication_observed: BTreeSet<ExternalPublicationKey>,
     /// Local calls whose dispatch recorded an unknown return in this activation.
     pub ended_unknown: BTreeSet<ToolKey>,
+}
+pub(crate) struct PreparedStepPrompt {
+    pub step: StepId,
+    pub request: ContentRef,
+    pub prompt: Box<crate::prepared_prompt::PreparedPrompt>,
 }
 pub(crate) enum Action {
     Prepare(Preparation),

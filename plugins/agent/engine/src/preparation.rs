@@ -357,6 +357,7 @@ mod snapshot;
 pub use crate::history::canonical_prompt::Layout as FrozenPromptLayout;
 pub use snapshot::{
     ContentSource, FrozenPrompt, restore_prompt, restore_prompt_from, snapshot_prompt,
+    verify_prompt_content,
 };
 mod media_source;
 pub use media_source::MediaSource;
