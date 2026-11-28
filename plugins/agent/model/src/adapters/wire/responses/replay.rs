@@ -352,7 +352,7 @@ impl ByteCursor for Cursor {
         Box::pin(async move {
             let mut written = 0;
             while written < buffer.as_mut().len() {
-                tokio::task::yield_now().await;
+                tokio::task::coop::consume_budget().await;
                 if let Some(active) = &mut self.active {
                     let (count, done) = active
                         .copy(&mut buffer.as_mut()[written..], self.budget.clone())

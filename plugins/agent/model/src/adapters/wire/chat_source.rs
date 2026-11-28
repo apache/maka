@@ -415,7 +415,7 @@ async fn encode(
             let mut has_calls = false;
             let mut hosted_results = Vec::new();
             while let Some(part) = cursor.next().await.map_err(error)? {
-                tokio::task::yield_now().await;
+                tokio::task::coop::consume_budget().await;
                 let part_options = match &part {
                     AssistantRecipe::CodexCompaction { .. } => {
                         return Err(ModelError::Adapter(
@@ -498,7 +498,7 @@ async fn encode(
         } => {
             let mut cursor = results.open(0);
             while let Some(result) = cursor.next().await.map_err(error)? {
-                tokio::task::yield_now().await;
+                tokio::task::coop::consume_budget().await;
                 validate_options(&result.provider_options, &budget).await?;
                 items.push(tool_message(result, options, language, &budget).await?);
             }
@@ -905,7 +905,7 @@ enum MessageState {
 impl MessageCursor<'_> {
     pub(super) async fn next(&mut self) -> Result<Option<SourceItem>, ModelError> {
         loop {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
             match &mut self.state {
                 MessageState::Complete => return Ok(None),
                 MessageState::Ready(items) => return Ok(items.next()),
@@ -1090,7 +1090,7 @@ impl Compiler {
         };
         let mut cursor = content.open(0);
         while let Some(mut result) = cursor.next().await.map_err(error)? {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
             if result.kind == ToolResultKind::Notification {
                 self.flush(budget.clone(), &mut items).await?;
                 let content = notification_content(
@@ -1121,7 +1121,7 @@ impl Compiler {
                 let mut cursor = content.open(0);
                 let mut labelled = false;
                 while let Some(part) = cursor.next().await.map_err(error)? {
-                    tokio::task::yield_now().await;
+                    tokio::task::coop::consume_budget().await;
                     let part =
                         audio_fallback(part, self.language, budget.clone(), &mut self.owned_bytes)
                             .await?;
