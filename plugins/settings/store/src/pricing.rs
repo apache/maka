@@ -45,6 +45,7 @@ impl ConfigurationStore {
     ) -> Result<maka_agent_facts::pricing::Quote> {
         let key = format!("{provider_id}:{model}");
         self.transaction(TransactionMode::Deferred, move |connection| {
+            catalog::ensure_loaded(connection)?;
             let revision = revision(connection)?;
             let record: Option<String> = connection
                 .prepare_cached("SELECT record_json FROM effective_pricing WHERE model_key = ?")?
@@ -66,6 +67,7 @@ impl ConfigurationStore {
     /// Continuations are valid only while both bundled and custom rates are unchanged.
     pub async fn query_pricing(&self, query: Query) -> Result<Page> {
         self.transaction(TransactionMode::Deferred, move |connection| {
+            catalog::ensure_loaded(connection)?;
             let revision = revision(connection)?;
             let offset = match query {
                 Query::Start => 0,

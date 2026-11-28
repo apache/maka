@@ -876,8 +876,9 @@ impl Application {
         if !loaded.source().remote_exports.is_empty() {
             return Err("remote Host executor is unavailable".into());
         }
+        let initial_ui = Arc::new(management::build_ui_catalog(&loaded)?);
         operations::provide(&mut native)?;
-        management::provide(&mut native)?;
+        management::provide(&mut native, Some(initial_ui))?;
         logs::provide(&mut native)?;
         let (source, packages, plan, snapshot) = loaded.into_parts();
         Self::start_owned(

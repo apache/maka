@@ -25,52 +25,26 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
-struct Catalog {
-    prices: Vec<Pricing>,
-    digest: String,
-}
+const PRICING_FRAME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pricing.zst"));
 
-static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
-    let bytes = zstd::decode_all(&include_bytes!(concat!(env!("OUT_DIR"), "/pricing.zst"))[..])
-        .expect("bundled pricing frame");
-    let digest = hex::encode(Sha256::digest(&bytes));
+static CATALOG_DIGEST: LazyLock<String> = LazyLock::new(|| {
+    let bytes = zstd::decode_all(PRICING_FRAME).expect("bundled pricing frame");
+    hex::encode(Sha256::digest(&bytes))
+});
+
+static CATALOG_PRICES: LazyLock<Vec<Pricing>> = LazyLock::new(|| {
+    let bytes = zstd::decode_all(PRICING_FRAME).expect("bundled pricing frame");
     let prices: Vec<Pricing> = serde_json::from_slice(&bytes).expect("generated model rates");
     for price in &prices {
         price.validate().expect("valid generated model rate");
     }
-    Catalog { prices, digest }
+    prices
 });
 
 pub(crate) fn initialize(connection: &Connection) -> Result<(), StoreError> {
-    let catalog = &*CATALOG;
+    let expected_digest = CATALOG_DIGEST.as_str();
     let tx =
         rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute_batch(
-        "CREATE TEMP TABLE builtin_pricing (
-            model_key TEXT PRIMARY KEY, sort_key BLOB NOT NULL, record_json TEXT NOT NULL
-        );
-        CREATE TEMP VIEW effective_pricing AS
-            SELECT b.model_key, b.sort_key, b.record_json, 0 AS custom, 1 AS builtin
-            FROM builtin_pricing b WHERE NOT EXISTS (
-                SELECT 1 FROM main.pricing_overrides p WHERE p.model_key = b.model_key
-            )
-            UNION ALL
-            SELECT p.model_key, p.sort_key, p.record_json, 1 AS custom,
-                EXISTS(SELECT 1 FROM builtin_pricing b WHERE b.model_key = p.model_key) AS builtin
-            FROM main.pricing_overrides p;",
-    )?;
-    {
-        let mut insert = tx.prepare_cached(
-            "INSERT INTO builtin_pricing(model_key, sort_key, record_json) VALUES (?, ?, ?)",
-        )?;
-        for pricing in &catalog.prices {
-            insert.execute(rusqlite::params![
-                &pricing.model_key,
-                sort_key(&pricing.model_key),
-                serde_json::to_string(pricing)?
-            ])?;
-        }
-    }
     // An application update can change bundled rates without changing overrides.
     // Invalidate previously issued cursors and distinguish newly captured quotes.
     let changed = tx.execute(
@@ -79,17 +53,13 @@ pub(crate) fn initialize(connection: &Connection) -> Result<(), StoreError> {
              builtin_digest = ?
          WHERE singleton = 1 AND builtin_digest IS NOT ?
            AND (builtin_digest IS NULL OR revision < ?)",
-        rusqlite::params![
-            catalog.digest.as_str(),
-            catalog.digest.as_str(),
-            MAX_REVISION as i64
-        ],
+        rusqlite::params![expected_digest, expected_digest, MAX_REVISION as i64],
     )?;
     if changed == 0 {
         let digest: String = tx
             .prepare_cached("SELECT builtin_digest FROM pricing_authority WHERE singleton = 1")?
             .query_row(rusqlite::params![], |row| row.get(0))?;
-        if digest != catalog.digest {
+        if digest != expected_digest {
             return Err(StoreError::InvalidTransition(
                 "pricing revision exhausted".into(),
             ));
@@ -97,4 +67,91 @@ pub(crate) fn initialize(connection: &Connection) -> Result<(), StoreError> {
     }
     tx.commit()?;
     Ok(())
+}
+
+pub(crate) fn ensure_loaded(connection: &Connection) -> Result<(), StoreError> {
+    let loaded: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = 'builtin_pricing')",
+        )?
+        .query_row(rusqlite::params![], |row| row.get(0))?;
+    if loaded {
+        return Ok(());
+    }
+    let prices = &*CATALOG_PRICES;
+    connection.execute_batch("SAVEPOINT builtin_pricing_init;")?;
+    let populate = (|| -> Result<(), StoreError> {
+        connection.execute_batch(
+            "CREATE TEMP TABLE builtin_pricing (
+                model_key TEXT PRIMARY KEY, sort_key BLOB NOT NULL, record_json TEXT NOT NULL
+            );
+            CREATE TEMP VIEW effective_pricing AS
+                SELECT b.model_key, b.sort_key, b.record_json, 0 AS custom, 1 AS builtin
+                FROM builtin_pricing b WHERE NOT EXISTS (
+                    SELECT 1 FROM main.pricing_overrides p WHERE p.model_key = b.model_key
+                )
+                UNION ALL
+                SELECT p.model_key, p.sort_key, p.record_json, 1 AS custom,
+                    EXISTS(SELECT 1 FROM builtin_pricing b WHERE b.model_key = p.model_key) AS builtin
+                FROM main.pricing_overrides p;",
+        )?;
+        let mut insert = connection.prepare_cached(
+            "INSERT INTO builtin_pricing(model_key, sort_key, record_json) VALUES (?, ?, ?)",
+        )?;
+        for pricing in prices {
+            insert.execute(rusqlite::params![
+                &pricing.model_key,
+                sort_key(&pricing.model_key),
+                serde_json::to_string(pricing)?
+            ])?;
+        }
+        Ok(())
+    })();
+    match populate {
+        Ok(()) => {
+            connection.execute_batch("RELEASE SAVEPOINT builtin_pricing_init;")?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = connection.execute_batch(
+                "ROLLBACK TO SAVEPOINT builtin_pricing_init; RELEASE SAVEPOINT builtin_pricing_init;",
+            );
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_pricing_table_is_materialized_lazily_on_first_query() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE pricing_authority (singleton INTEGER PRIMARY KEY, revision INTEGER NOT NULL, builtin_digest TEXT);
+                 INSERT INTO pricing_authority (singleton, revision, builtin_digest) VALUES (1, 0, NULL);
+                 CREATE TABLE pricing_overrides (model_key TEXT PRIMARY KEY, sort_key BLOB NOT NULL, record_json TEXT NOT NULL);",
+            )
+            .unwrap();
+        initialize(&connection).unwrap();
+        let exists_after_init: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = 'builtin_pricing')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!exists_after_init);
+
+        ensure_loaded(&connection).unwrap();
+        ensure_loaded(&connection).unwrap();
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM effective_pricing", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(count > 0);
+    }
 }
