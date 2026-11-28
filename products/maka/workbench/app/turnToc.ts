@@ -44,7 +44,7 @@ import {
   tocLayoutMode,
 } from './markdownTocModel';
 import { markdownExtensions } from './SpecView';
-import { splitSpecMarkdown } from './spec/session.ts';
+import { splitSpecMarkdown } from './spec/split.ts';
 
 export type TextViewTocBinding = {
   onRef(ref: TextViewRef | null | undefined): void;

@@ -17,29 +17,18 @@
  * under the License.
  */
 
-import {
-  createDirectiveRegistry,
-  evaluateVisibility,
-  getByPath,
-  resolveAction,
-  resolveActionParam,
-  resolveBindings,
-  resolveElementProps,
-  resolveRepeatItemStatePath,
-  resolveRepeatStatePath,
-  runValidation,
-  splitRepeatVisibility,
-  type ActionBinding,
-  type ComputedFunction,
-  type PropResolutionContext,
-  type ResolvedAction,
-  type Spec,
-  type StateModel,
-  type UIElement,
-  type ValidationCheck,
-  type ValidationConfig,
+import type {
+  ActionBinding,
+  ComputedFunction,
+  PropResolutionContext,
+  ResolvedAction,
+  Spec,
+  StateModel,
+  UIElement,
+  ValidationCheck,
+  ValidationConfig,
 } from '@json-render/core';
-import { standardDirectives } from '@json-render/directives';
+import type { SpecCore } from './coreChunk.ts';
 import {
   Clipboard,
   cleanup,
@@ -86,8 +75,6 @@ export type RepeatScopeValue = {
 };
 
 const MAX_WATCH_CASCADE = 16;
-
-const directiveRegistry = createDirectiveRegistry(standardDirectives);
 
 function toNumbers(value: unknown): number[] {
   if (!Array.isArray(value)) return [];
@@ -184,6 +171,7 @@ type PendingConfirm = {
 };
 
 export type SpecRuntime = {
+  core: SpecCore;
   session: SpecSession;
   sessionId?: string;
   state: () => StateModel;
@@ -283,24 +271,27 @@ export function useBoundField(
 }
 
 function resolveBindingParams(
+  core: SpecCore,
   binding: ActionBinding,
   propCtx: PropResolutionContext,
 ): ActionBinding {
   if (!binding.params) return binding;
   const resolved: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(binding.params)) {
-    resolved[key] = resolveActionParam(val, propCtx);
+    resolved[key] = core.resolveActionParam(val, propCtx);
   }
   return { ...binding, params: resolved };
 }
 
 export function SpecRenderer(props: {
+  core: SpecCore;
   spec: () => Spec;
   session: SpecSession;
   registry: SpecComponentRegistry;
   sessionId?: string;
   openLink?: (target: string, restoreFocus: () => boolean) => Promise<void>;
 }) {
+  const { core } = props;
   let inWatchAction = 0;
   let watchCascadeCount = 0;
 
@@ -321,8 +312,8 @@ export function SpecRenderer(props: {
     const cfg = configOverride ?? fields.get(path)?.config();
     if (!cfg || !cfg.checks || cfg.checks.length === 0) return [];
     const snapshot = props.session.store.getSnapshot();
-    const result = runValidation(cfg, {
-      value: getByPath(snapshot, path),
+    const result = core.runValidation(cfg, {
+      value: core.getByPath(snapshot, path),
       stateModel: snapshot,
     });
     const current = errorsByPath();
@@ -345,8 +336,8 @@ export function SpecRenderer(props: {
     for (const [path, reg] of fields.entries()) {
       const cfg = reg.config();
       if (!cfg.checks || cfg.checks.length === 0) continue;
-      const result = runValidation(cfg, {
-        value: getByPath(snapshot, path),
+      const result = core.runValidation(cfg, {
+        value: core.getByPath(snapshot, path),
         stateModel: snapshot,
       });
       if (!result.valid) {
@@ -430,7 +421,7 @@ export function SpecRenderer(props: {
       const updates: Record<string, unknown> = {};
       const snapshot = props.session.store.getSnapshot();
       for (const [path, val] of Object.entries(resolved.onSuccess.set)) {
-        updates[path] = deepResolvePushValue(val, (p) => getByPath(snapshot, p));
+        updates[path] = deepResolvePushValue(val, (p) => core.getByPath(snapshot, p));
       }
       props.session.userUpdate(updates);
     }
@@ -443,8 +434,8 @@ export function SpecRenderer(props: {
     if (rawBinding.preventDefault) {
       // No browser default in native NSH; honored as no-op marker.
     }
-    const scoped = resolveBindingParams(rawBinding, propCtx);
-    const resolved = resolveAction(scoped, props.session.store.getSnapshot());
+    const scoped = resolveBindingParams(core, rawBinding, propCtx);
+    const resolved = core.resolveAction(scoped, props.session.store.getSnapshot());
     const perform = async () => {
       try {
         await runResolvedAction(resolved);
@@ -493,10 +484,11 @@ export function SpecRenderer(props: {
   };
 
   const runtime: SpecRuntime = {
+    core,
     session: props.session,
     sessionId: props.sessionId,
     state,
-    get: (path) => getByPath(state(), path),
+    get: (path) => core.getByPath(state(), path),
     set: (path, value) => {
       if (inWatchAction === 0) watchCascadeCount = 0;
       props.session.userSet(path, value);
@@ -647,12 +639,13 @@ function ElementInstance(props: {
     };
   };
 
+  const { core } = runtime;
   const propCtx = (): PropResolutionContext => {
     const s = scope?.();
     return {
       ...visCtx(),
       repeatBasePath: s?.basePath,
-      directives: directiveRegistry,
+      directives: core.directiveRegistry,
       functions: builtInFunctions,
     };
   };
@@ -661,10 +654,10 @@ function ElementInstance(props: {
     const el = props.element();
     if (!el) return false;
     if (el.repeat) {
-      const { container } = splitRepeatVisibility(el.visible);
-      return evaluateVisibility(container, visCtx());
+      const { container } = core.splitRepeatVisibility(el.visible);
+      return core.evaluateVisibility(container, visCtx());
     }
-    return evaluateVisibility(el.visible, visCtx());
+    return core.evaluateVisibility(el.visible, visCtx());
   };
 
   const prevWatched = new Map<string, unknown>();
@@ -676,7 +669,7 @@ function ElementInstance(props: {
     }
     const snapshot = runtime.state();
     for (const [watchPath, bindingOrList] of Object.entries(watchMap)) {
-      const nextValue = getByPath(snapshot, watchPath);
+      const nextValue = core.getByPath(snapshot, watchPath);
       if (!prevWatched.has(watchPath)) {
         prevWatched.set(watchPath, nextValue);
         continue;
@@ -696,8 +689,8 @@ function ElementInstance(props: {
   if (!Component) return <View />;
 
   const rawProps = () => (props.element()?.props ?? {}) as Record<string, unknown>;
-  const bindings = computed(() => resolveBindings(rawProps(), propCtx()));
-  const resolvedProps = computed(() => resolveElementProps(rawProps(), propCtx()));
+  const bindings = computed(() => core.resolveBindings(rawProps(), propCtx()));
+  const resolvedProps = computed(() => core.resolveElementProps(rawProps(), propCtx()));
 
   const emit = (eventName: string) => {
     const onMap = props.element()?.on;
@@ -731,19 +724,19 @@ function ElementInstance(props: {
     const entries = () => {
       const cfg = repeat();
       if (!cfg) return [];
-      const arrayPath = resolveRepeatStatePath(cfg.statePath, scope?.()?.basePath);
+      const arrayPath = core.resolveRepeatStatePath(cfg.statePath, scope?.()?.basePath);
       if (!arrayPath) return [];
-      const rawItems = getByPath(runtime.state(), arrayPath);
+      const rawItems = core.getByPath(runtime.state(), arrayPath);
       if (!Array.isArray(rawItems)) return [];
-      const { itemFilter } = splitRepeatVisibility(props.element()?.visible);
+      const { itemFilter } = core.splitRepeatVisibility(props.element()?.visible);
       const seenKeys = new Map<string, number>();
       const out: Array<{ key: string; item: unknown; index: number; basePath: string }> = [];
       for (let idx = 0; idx < rawItems.length; idx++) {
         const item = rawItems[idx];
-        const basePath = resolveRepeatItemStatePath(arrayPath, idx);
+        const basePath = core.resolveRepeatItemStatePath(arrayPath, idx);
         if (
           itemFilter &&
-          !evaluateVisibility(itemFilter, {
+          !core.evaluateVisibility(itemFilter, {
             stateModel: runtime.state(),
             repeatItem: item,
             repeatIndex: idx,

@@ -55,6 +55,19 @@ fn spec_app(idiom: Idiom) -> Headless {
         ..Default::default()
     })
     .unwrap();
+    struct SpecCoreLoader;
+    impl nsh_engine::ChunkLoader for SpecCoreLoader {
+        fn load(&self, id: &str) -> nsh_engine::ChunkLoad {
+            let id = id.to_owned();
+            Box::pin(async move {
+                if id == crate::SPEC_CORE_CHUNK_ID {
+                    Ok(nsh_engine::ChunkSource::new(crate::spec_core_chunk_source()))
+                } else {
+                    Err(format!("unexpected test chunk: {id}"))
+                }
+            })
+        }
+    }
     Headless::start(nsh_engine::EngineConfig {
         viewport: Size::new(px(1080.0), px(1600.0)),
         environment: Environment {
@@ -63,6 +76,7 @@ fn spec_app(idiom: Idiom) -> Headless {
             ..Environment::default()
         },
         ui_sets: sets,
+        chunk_loader: Some(std::sync::Arc::new(SpecCoreLoader)),
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     })
     .unwrap()

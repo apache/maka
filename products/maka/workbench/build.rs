@@ -97,6 +97,7 @@ fn main() {
             true,
         ),
         ("app/mermaid.ts", "mermaid", false),
+        ("app/spec/coreChunk.ts", "spec-core", false),
     ] {
         println!("cargo:rerun-if-changed={entry}");
         let module = maka_ui_build::compile_cached_with_locales(
