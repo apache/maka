@@ -89,7 +89,22 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
     );
     let updater_exit = Arc::clone(&updater);
     let shell = shell.with_updater(updater);
-    let config = shell.attach(first.config.clone());
+    let windows = permission_requests(&first);
+    let reloading = first
+        .config
+        .context
+        .get::<UiReload>()
+        .expect("the admitted workbench owns its UI reload channel")
+        .take_requests();
+    refuse_reloads(reloading, runtime.handle());
+    let Connection {
+        bindings,
+        endpoint,
+        epoch,
+        config,
+    } = first;
+    let config = shell.attach(config);
+    let permission_storage = permissions::ParentStorage::from(&config);
     // Keyboard-only navigation also works when the pointer is outside the panel.
     let events = shell.events.clone();
     let flags_changed =
@@ -112,20 +127,13 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         )
     };
     carry_out(requests, &runtime);
-    shell.enable_permission_restart(&first.bindings);
-    let windows = permission_requests(&first);
-    refuse_reloads(
-        first
-            .config
-            .context
-            .get::<UiReload>()
-            .expect("the admitted workbench owns its UI reload channel")
-            .take_requests(),
-        runtime.handle(),
-    );
+    shell.enable_permission_restart(&bindings);
     let (quit, quitting) = watch::channel(false);
     let following = runtime.spawn(follow(
-        first,
+        bindings,
+        endpoint,
+        epoch,
+        permission_storage,
         root,
         shell,
         windows,
@@ -226,8 +234,12 @@ async fn wait_while_updating(
     *quit.borrow()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn follow(
-    current: Connection,
+    bindings: maka_workbench::bindings::Bindings,
+    mut endpoint: std::path::PathBuf,
+    mut epoch: uuid::Uuid,
+    mut permission_storage: permissions::ParentStorage,
     root: Root,
     shell: Shell,
     mut windows: mpsc::UnboundedReceiver<SystemPermissionWindow>,
@@ -235,12 +247,6 @@ async fn follow(
     active_host: watch::Sender<(std::path::PathBuf, uuid::Uuid)>,
     mut updating: watch::Receiver<bool>,
 ) {
-    let Connection {
-        bindings,
-        mut endpoint,
-        mut epoch,
-        config: mut configuration,
-    } = current;
     let mut bindings = Some(bindings);
     let mut pause = Duration::from_secs(1);
     'connected: loop {
@@ -260,15 +266,17 @@ async fn follow(
                 request = windows.recv(), if accepting_windows => {
                     if let Some(request) = request {
                         let alive = alive.clone();
-                        let configuration = configuration.clone();
-                        if let Some(guide)=request.guide.clone() {
+                        let storage = permission_storage.clone();
+                        if let Some(guide) = request.guide.clone() {
                             tokio::spawn(async move {
                                 guide.closed().await;
-                                with_running_view(move |_|permissions::close_guide(Some(guide.id)));
+                                with_running_view(move |_| {
+                                    permissions::close_guide(Some(guide.id))
+                                });
                             });
                         }
                         with_running_view(move |_| {
-                            if alive.load(Ordering::Acquire) { permissions::open(request, alive, &configuration); }
+                            if alive.load(Ordering::Acquire) { permissions::open(request, alive, &storage); }
                         });
                     } else { accepting_windows = false; }
                 }
@@ -365,8 +373,8 @@ async fn follow(
             .expect("the admitted workbench owns its UI reload channel")
             .take_requests();
         refuse_reloads(reloading, &tokio::runtime::Handle::current());
-        configuration = shell.attach(config);
-        let config = configuration.clone();
+        let config = shell.attach(config);
+        permission_storage = permissions::ParentStorage::from(&config);
         if !was_shown {
             let mut params = config.host.params();
             params.insert("startHidden".into(), JsonValue::Bool(true));
