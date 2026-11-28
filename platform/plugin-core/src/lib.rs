@@ -85,8 +85,9 @@ static CHECKED: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 std::thread_local! {
-    static VALIDATION_BATCH: std::cell::RefCell<Option<Vec<std::sync::Arc<jsonschema::Validator>>>> =
-        const { std::cell::RefCell::new(None) };
+    static VALIDATION_BATCH: std::cell::RefCell<
+        Option<std::collections::HashMap<usize, std::sync::Arc<jsonschema::Validator>>>,
+    > = const { std::cell::RefCell::new(None) };
 }
 
 fn checked_cache() -> &'static std::sync::Mutex<
@@ -96,17 +97,21 @@ fn checked_cache() -> &'static std::sync::Mutex<
 }
 
 fn lookup_checked(value: &serde_json::Value) -> Option<std::sync::Arc<jsonschema::Validator>> {
-    checked_cache()
-        .lock()
-        .expect("schema cache")
-        .get(value)
-        .and_then(std::sync::Weak::upgrade)
+    let mut cache = checked_cache().lock().expect("schema cache");
+    let found = cache.get(value)?;
+    if let Some(live) = found.upgrade() {
+        return Some(live);
+    }
+    cache.remove(value);
+    None
 }
 
 fn retain_in_batch(validator: &std::sync::Arc<jsonschema::Validator>) -> bool {
     VALIDATION_BATCH.with(|batch| {
         if let Some(entries) = batch.borrow_mut().as_mut() {
-            entries.push(validator.clone());
+            entries
+                .entry(std::sync::Arc::as_ptr(validator) as usize)
+                .or_insert_with(|| validator.clone());
             true
         } else {
             false
@@ -118,8 +123,12 @@ fn batch_active() -> bool {
     VALIDATION_BATCH.with(|batch| batch.borrow().is_some())
 }
 
-/// Share compiled validators across a single admission or package-loading batch
-/// without pinning admission-only validators globally after the batch finishes.
+/// Share compiled validators across a single synchronous admission or
+/// package-loading batch without pinning admission-only validators globally
+/// after the batch finishes.
+///
+/// The batch scope is stored in `thread_local!` state, so it applies only to
+/// synchronous work on the current thread and must not span `.await` points.
 pub fn with_validation_cache<T>(f: impl FnOnce() -> T) -> T {
     struct Guard(bool);
     impl Drop for Guard {
@@ -139,7 +148,7 @@ pub fn with_validation_cache<T>(f: impl FnOnce() -> T) -> T {
     let owns_batch = VALIDATION_BATCH.with(|batch| {
         let mut slot = batch.borrow_mut();
         if slot.is_none() {
-            *slot = Some(Vec::new());
+            *slot = Some(std::collections::HashMap::new());
             true
         } else {
             false
@@ -178,9 +187,7 @@ pub fn validator(
     );
     let key = Schema::from(value.clone());
     let mut cache = checked_cache().lock().expect("schema cache");
-    if cache.len() >= 1024 {
-        cache.retain(|_, entry| entry.strong_count() > 0);
-    }
+    cache.retain(|_, entry| entry.strong_count() > 0);
     let shared = match cache.get(&key).and_then(std::sync::Weak::upgrade) {
         Some(existing) => existing,
         None => {
@@ -236,6 +243,9 @@ mod validator_cache_tests {
             let first = validator(&schema_value).unwrap();
             let second = validator(&schema_value).unwrap();
             assert!(std::sync::Arc::ptr_eq(&first, &second));
+            let batch_len = VALIDATION_BATCH
+                .with(|batch| batch.borrow().as_ref().map(std::collections::HashMap::len));
+            assert_eq!(batch_len, Some(1));
         });
         assert!(lookup_checked(&schema_value).is_none());
     }
@@ -253,5 +263,11 @@ mod validator_cache_tests {
         drop(reused);
         drop(held);
         assert!(lookup_checked(&schema_value).is_none());
+        assert!(
+            !checked_cache()
+                .lock()
+                .expect("schema cache")
+                .contains_key(&schema_value)
+        );
     }
 }

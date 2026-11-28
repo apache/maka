@@ -336,7 +336,6 @@ export function BotWaiting(props: {
   );
 }
 
-/** Shown at the end of Chat while a Turn is at work and has no header of its own yet. */
 /** Shown under a finished Turn that ended without a message and without going to sleep. */
 export function BotNote(props: { text: () => string }) {
   return (

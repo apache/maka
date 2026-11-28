@@ -404,8 +404,8 @@ fn run_direct(explicit_root: Option<PathBuf>) -> Result<(), String> {
     let root = std::path::absolute(&root).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     let login_path = login_path::resolve();
-    // SAFETY: still single-threaded before Tokio or UI backend startup, and
-    // login_path::resolve joins its reader thread before returning.
+    // SAFETY: still single-threaded before Tokio or UI backend startup;
+    // login_path::resolve runs synchronously without spawning threads.
     unsafe {
         std::env::remove_var(maka_updater::RESTART_ROOT_ENV);
         std::env::remove_var(maka_updater::RESTART_WAIT_PID_ENV);

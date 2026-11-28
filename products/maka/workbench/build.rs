@@ -46,9 +46,29 @@ fn main() {
         .parent()
         .unwrap();
     let compiler = maka_ui_build::compiler_identity().expect("UI build script identity");
-    for tag in [
-        "zh-CN", "zh-TW", "zh-HK", "ja", "ko", "es", "fr", "de", "pt-BR", "ru", "it",
-    ] {
+    let manifest_path = repo.join("locales.manifest.json");
+    println!("cargo:rerun-if-changed={}", manifest_path.display());
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&manifest_path).expect("read locales.manifest.json"),
+    )
+    .expect("parse locales.manifest.json");
+    let default_locale = manifest["defaultLocale"]
+        .as_str()
+        .expect("locales.manifest.json defaultLocale");
+    let locale_tags: Vec<&str> = manifest["locales"]
+        .as_array()
+        .expect("locales.manifest.json locales")
+        .iter()
+        .map(|entry| entry["tag"].as_str().expect("locale tag"))
+        .filter(|&tag| tag != default_locale)
+        .collect();
+    assert!(
+        !locale_tags.is_empty(),
+        "expected non-default locales in locales.manifest.json"
+    );
+    let mut generated_locales =
+        String::from("#[cfg(test)]\npub(crate) const NON_ENGLISH_TAGS: &[&str] = &[\n");
+    for &tag in &locale_tags {
         let source = format!("locales/{tag}.json");
         println!("cargo:rerun-if-changed={source}");
         maka_ui_build::write_if_changed(
@@ -56,7 +76,19 @@ fn main() {
             &zstd::stream::compress_file(&source, 9).expect("compress workbench locale"),
         )
         .expect("write workbench locale");
+        generated_locales.push_str(&format!("    {tag:?},\n"));
     }
+    generated_locales.push_str(
+        "];\n\npub(crate) fn frame(locale: &str) -> Option<&'static [u8]> {\n    match locale {\n",
+    );
+    for &tag in &locale_tags {
+        generated_locales.push_str(&format!(
+            "        {tag:?} => Some(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/locales/{tag}.json.zst\"))),\n"
+        ));
+    }
+    generated_locales.push_str("        _ => None,\n    }\n}\n");
+    maka_ui_build::write_if_changed(&output.join("locales.rs"), generated_locales.as_bytes())
+        .expect("write generated workbench locales");
     for (entry, name, include_locales) in [
         ("app/Bootstrap.tsx", "bootstrap", true),
         (

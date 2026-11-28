@@ -2725,6 +2725,9 @@ mod tests {
 mod composer_notices_tests;
 
 #[cfg(test)]
+mod deferred_workspaces_tests;
+
+#[cfg(test)]
 mod desktop_residency_tests;
 
 #[cfg(test)]

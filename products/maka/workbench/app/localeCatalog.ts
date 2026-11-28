@@ -21,6 +21,7 @@ import { effect } from 'nsh';
 import { setLocale as setNshLocale } from 'nsh/i18n';
 import { workbenchLocales } from 'maka/host';
 import {
+  SUPPORTED_LOCALES,
   createI18n,
   type LocaleCatalogBundle,
   type PartialLocaleMessages,
@@ -29,19 +30,9 @@ import {
 import en from '../locales/en.json' with { type: 'json' };
 import { currentLocale, registerWorkbenchLocaleRuntime, type MessageKey } from './locale';
 
-const NON_ENGLISH_LOCALES: readonly Exclude<SupportedLocaleTag, 'en'>[] = [
-  'zh-CN',
-  'zh-TW',
-  'zh-HK',
-  'ja',
-  'ko',
-  'es',
-  'fr',
-  'de',
-  'pt-BR',
-  'ru',
-  'it',
-];
+const NON_ENGLISH_LOCALES: readonly Exclude<SupportedLocaleTag, 'en'>[] = SUPPORTED_LOCALES.map(
+  (entry) => entry.tag,
+).filter((tag): tag is Exclude<SupportedLocaleTag, 'en'> => tag !== 'en');
 
 function createLazyBundle(): LocaleCatalogBundle<MessageKey> {
   const loaded = new Map<string, PartialLocaleMessages<MessageKey> | undefined>();

@@ -94,6 +94,7 @@ impl Args {
         let root = crate::application::root_path(self.root)?;
         match std::fs::metadata(&root) {
             Ok(meta) if !meta.is_dir() => {
+                // Reuse create_dir_all's error format to reject a non-directory root before spawning the shell.
                 std::fs::create_dir_all(&root)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
