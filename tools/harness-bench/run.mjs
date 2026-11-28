@@ -339,6 +339,8 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
   const abortBatch = (reason = 'timeout') => batchController.abort(new Error(reason));
   const batchSignal = AbortSignal.any([signal, batchController.signal]);
   const shared = adapter.shared.includes(spec.track);
+  const useSharedProcess = adapter.prepareBatch
+    && !(options.sigkillAfterMs !== undefined && adapter.prepareInvocation);
   const batchArtifact = join('repeat-' + (repeat + 1), adapter.id);
   const sharedDir = join(output, batchArtifact, 'shared-state');
   const stateDirs = new Map(lanes.map(lane => [lane.identity.logicalLane, lane.isolatedDir]));
@@ -356,9 +358,17 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
       const ctx = { ...active[0].context, workspace: sharedDir, isolatedDir: sharedDir, monitor, abortBatch };
       const contexts = active.map(lane => lane.context);
       await mkdir(sharedDir);
-      if (adapter.prepareBatch) {
-        if (options.sigkillAfterMs !== undefined) throw new Error('SIGKILL injection requires a lane process');
-        const invocation = await adapter.prepareBatch(ctx, contexts);
+      if (useSharedProcess && options.sigkillAfterMs !== undefined) {
+        throw new Error('SIGKILL injection requires a lane process');
+      }
+      if (adapter.startDaemon) {
+        daemon = await adapter.startDaemon(ctx, contexts);
+        void daemon.exited.then(() => {
+          if (!stopping) abortBatch('shared_daemon_exited');
+        });
+      }
+      if (useSharedProcess) {
+        const invocation = await adapter.prepareBatch({ ...ctx, daemonState: daemon }, contexts);
         const answers = new Map();
         const proc = await runMonitoredProcess({
           ...invocation, timeoutMs: options.timeoutMs, monitor, onTimeout: abortBatch,
@@ -386,14 +396,9 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
             peakRssKib: 0, peakProcessCount: 0, samples: [],
           });
         }
-      } else {
-        daemon = await adapter.startDaemon(ctx, contexts);
-        void daemon.exited.then(() => {
-          if (!stopping) abortBatch('shared_daemon_exited');
-        });
       }
     }
-    if (!adapter.prepareBatch) {
+    if (!useSharedProcess) {
       await Promise.all(lanes.map(lane => executeLane(lane, { adapter, options, monitor, abortBatch, sharedDaemon: daemon })));
       wallMs = processWindow(lanes);
     }

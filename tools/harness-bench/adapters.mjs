@@ -398,73 +398,125 @@ function makaAdapter(id, codeMode) {
       return { ...host, tempDir: ctx.env.TMPDIR };
     },
     prepare(ctx) {
-      const host = ctx.daemonState;
-      if (!host) throw new Error(`${id} requires a shared Host`);
-      return {
-        command: process.execPath, args: [script, '--maka-acp'],
-        env: { ...ctx.env, TMPDIR: host.tempDir },
-        stdinText: JSON.stringify({
-          command: ctx.command, root: host.value, lane: ctx.logicalLane, prompt: ctx.prompt, mcp: ctx.mcp,
-        }),
-      };
+      return makaAcpInvocation(ctx, [ctx]);
+    },
+    async batch(ctx, lanes) {
+      return makaAcpInvocation(ctx, await Promise.all(lanes.map(async lane => {
+        const workspace = await realpath(lane.workspace);
+        const mcp = lane.track === 'sharedMcp' ? mcpServer({ ...lane, workspace }) : undefined;
+        return { ...lane, workspace, mcp };
+      })), true);
     },
   });
 }
 
+function makaAcpInvocation(ctx, lanes, batch = false) {
+  const host = ctx.daemonState;
+  return {
+    command: process.execPath, args: [script, '--maka-acp'],
+    env: { ...ctx.env, TMPDIR: host.tempDir },
+    stdinText: JSON.stringify({
+      command: ctx.command, root: host.value, batch,
+      lanes: lanes.map(({ logicalLane, prompt, workspace, mcp }) => ({ logicalLane, prompt, workspace, mcp })),
+    }),
+  };
+}
+
 async function runMakaAcp() {
-  const { command, root, lane, prompt, mcp } = JSON.parse(await consumeText(process.stdin));
+  const { command, root, lanes, batch } = JSON.parse(await consumeText(process.stdin));
   const child = spawn(command, ['acp', '--root', root], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const pending = new Map();
+  const answers = new Map();
   let failure;
-  child.once('error', error => { failure = error; });
-  child.stdin.on('error', error => { failure ??= error; });
-  const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  const messages = lines[Symbol.asyncIterator]();
-  let id = 0;
-  let answer = '';
-  async function rpc(method, params) {
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n');
-    for (;;) {
-      const { done, value } = await messages.next();
-      if (done) throw failure ?? new Error('Maka ACP closed while awaiting ' + method);
-      const message = JSON.parse(value);
-      if (message.id === id && !message.method) {
-        if (message.error) throw new Error(method + ': ' + JSON.stringify(message.error));
-        return message.result;
-      }
+  let nextId = 0;
+
+  function fail(error) {
+    failure ??= error;
+    for (const { reject } of pending.values()) reject(failure);
+    pending.clear();
+    child.kill();
+  }
+  child.once('error', fail);
+  child.stdin.on('error', fail);
+  const closed = new Promise(resolve => child.once('close', (code, signal) => {
+    if (code !== 0 || pending.size) fail(new Error('Maka ACP exited (' + (signal ?? code) + ')'));
+    resolve();
+  }));
+  const send = message => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+  createInterface({ input: child.stdout, crlfDelay: Infinity }).on('error', fail).on('line', line => {
+    try {
+      const message = JSON.parse(line);
       if (message.method === 'session/update') {
-        const { update } = message.params;
-        if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
-          answer += update.content.text;
+        const { sessionId, update } = message.params;
+        if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+          answers.get(sessionId)?.push(update.content.text);
         }
       } else if (message.method && message.id !== undefined) {
-        child.stdin.write(JSON.stringify({
-          jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Unsupported benchmark ACP client method' },
-        }) + '\n');
+        send({ id: message.id, error: { code: -32601, message: 'Unsupported benchmark ACP client method' } });
+      } else if (!message.method && message.id !== undefined) {
+        const request = pending.get(message.id);
+        if (!request) throw new Error('Unexpected Maka ACP response id: ' + message.id);
+        pending.delete(message.id);
+        if (message.error) request.reject(new Error(request.method + ': ' + JSON.stringify(message.error)));
+        else request.resolve(message.result);
       }
+    } catch (error) {
+      fail(error);
     }
+  });
+
+  async function rpc(method, params) {
+    if (failure) throw failure;
+    return new Promise((resolve, reject) => {
+      const id = ++nextId;
+      pending.set(id, { method, resolve, reject });
+      send({ id, method, params });
+    });
   }
-  try {
-    await rpc('initialize', { protocolVersion: 1, clientCapabilities: {} });
+
+  async function runLane({ logicalLane, prompt, workspace, mcp }) {
     const { sessionId, configOptions } = await rpc('session/new', {
-      cwd: process.cwd(), mcpServers: mcp ? [{ name: 'bench', ...mcp, env: [] }] : [],
+      cwd: workspace, mcpServers: mcp ? [{ name: 'bench', ...mcp, env: [] }] : [],
     });
     const selected = configOptions.find(option => option.id === 'model')?.options
-      .find(option => option.name.endsWith(' (' + lane + ')'));
-    if (!selected) throw new Error('Maka ACP did not advertise the provider for ' + lane);
+      .find(option => option.name.endsWith(' (' + logicalLane + ')'));
+    if (!selected) throw new Error('Maka ACP did not advertise the provider for ' + logicalLane);
     await rpc('session/set_config_option', { sessionId, configId: 'model', type: 'id', value: selected.value });
-    const result = await rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
-    if (result.stopReason !== 'end_turn' || !answer.trim()) {
-      throw new Error('Maka ACP prompt did not return an answer: ' + JSON.stringify(result));
+    const chunks = [];
+    answers.set(sessionId, chunks);
+    try {
+      const result = await rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
+      const answer = chunks.join('');
+      if (result.stopReason !== 'end_turn' || !answer.trim()) {
+        throw new Error('Maka ACP prompt did not return an answer: ' + JSON.stringify(result));
+      }
+      return answer;
+    } finally {
+      answers.delete(sessionId);
     }
-    process.stdout.write(answer + '\n');
+  }
+
+  try {
+    await rpc('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    if (batch) {
+      await Promise.all(lanes.map(async lane => {
+        const startNs = process.hrtime.bigint();
+        let result;
+        try {
+          result = { answer: await runLane(lane) };
+        } catch (error) {
+          result = { error: error.message };
+        }
+        const wallMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+        process.stdout.write(JSON.stringify({ logicalLane: lane.logicalLane, ...result, wallMs }) + '\n');
+      }));
+    } else {
+      process.stdout.write(await runLane(lanes[0]) + '\n');
+    }
   } finally {
     child.stdin.end();
-    lines.close();
-    child.stdout.resume();
-    const { code, signal } = await closed;
+    await closed;
     if (failure) throw failure;
-    if (code !== 0) throw new Error('Maka ACP exited: ' + (signal ?? code));
   }
 }
 
@@ -530,7 +582,7 @@ async function configureOpencode(ctx, lanes) {
     providers: Object.fromEntries(providers.map(lane => [lane.logicalLane, {
       name: 'Benchmark ' + lane.logicalLane, package: '@opencode/ai/providers/openai-compatible',
       settings: { baseURL: lane.v1, apiKey: lane.apiKey },
-      models: { [lane.model]: { name: lane.model } },
+      models: { [lane.model]: { name: lane.model, limit: { context: 1047576 } } },
     }])),
     permissions: [{ action: '*', resource: '*', effect: 'allow' }],
     ...(!lanes && ctx.mcp ? { mcp: { servers: { bench: {

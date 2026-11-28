@@ -31,6 +31,7 @@ import { generateStressScenario } from './stress.mjs';
 import { resolveMockAiBinary } from './mock-client.mjs';
 
 const cli = fileURLToPath(new URL('run.mjs', import.meta.url));
+const adapterCli = fileURLToPath(new URL('adapters.mjs', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const exec = promisify(execFile);
 const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
@@ -310,7 +311,9 @@ test('deep-grind generates real filesystem work and measures history growth', as
 });
 
 test('burst-flood runs independent calls with UTF-8 output and samples the live cluster', async t => {
-  const { output } = await runStress(t, 'burst-flood', ['--turns', '2', '--parallel', '8', '--lanes', '2']);
+  const { output } = await runStress(t, 'burst-flood', [
+    '--turns', '2', '--parallel', '8', '--lanes', '2', '--output-bytes', '524288',
+  ]);
   const results = await readJson(join(output, 'results.json'));
   const [batch] = results.batches;
   assert.equal(batch.completedToolRounds, 4);
@@ -321,11 +324,75 @@ test('burst-flood runs independent calls with UTF-8 output and samples the live 
   for (const lane of results.lanes) {
     const { dir, detail } = await laneEvidence(output, lane, ['BURST_FLOOD_OK']);
     assert.equal(new Set(detail.items.flatMap(item => item.confirmedCallIds)).size, 16);
-    assert.ok(lane.promptBytesFinal >= 2 * 262_144);
+    assert.ok(lane.promptBytesFinal >= 2 * 524_288);
     assert.ok(lane.turnLatencyCurve.intervalsMs.every(ms => ms >= 95));
     assert.equal(await readFile(join(dir, 'workspace', 'burst-output-2-6.txt'), 'utf8'), 'burst-result=2-6\n');
   }
   await assertCleanServer(results);
+});
+
+test('one Maka ACP connection multiplexes lane prompts and isolates their answers and MCP settings', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const dir = await scratch(t);
+  const stub = join(dir, 'acp-stub');
+  const lanes = [1, 2].map(n => ({
+    logicalLane: 'lane-' + n, prompt: 'prompt-' + n, workspace: join(dir, 'workspace-' + n),
+    mcp: { command: 'bench-mcp', args: ['--audit-log', join(dir, 'audit-' + n)] },
+  }));
+  await writeFile(stub, '#!' + process.execPath + '\n' + String.raw`
+const assert = require('node:assert/strict');
+const readline = require('node:readline');
+const lanes = ${JSON.stringify(lanes)};
+const prompts = [];
+const send = message => console.log(JSON.stringify({ jsonrpc: '2.0', ...message }));
+const reply = (id, result) => send({ id, result });
+let initialized = false;
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') {
+    assert.equal(initialized, false);
+    initialized = true;
+    reply(id, { protocolVersion: 1 });
+  } else if (method === 'session/new') {
+    assert.equal(initialized, true);
+    const lane = lanes.find(lane => lane.workspace === params.cwd);
+    assert.deepEqual(params.mcpServers, [{ name: 'bench', ...lane.mcp, env: [] }]);
+    reply(id, {
+      sessionId: lane.logicalLane,
+      configOptions: [{ id: 'model', options: lanes.map(lane => ({
+        name: 'Mock (' + lane.logicalLane + ')', value: 'model-' + lane.logicalLane,
+      })) }],
+    });
+  } else if (method === 'session/set_config_option') {
+    assert.equal(params.value, 'model-' + params.sessionId);
+    reply(id, {});
+  } else {
+    assert.equal(method, 'session/prompt');
+    assert.deepEqual(params.prompt, [{ type: 'text', text: lanes.find(lane => lane.logicalLane === params.sessionId).prompt }]);
+    prompts.push({ id, sessionId: params.sessionId });
+    if (prompts.length !== 2) return;
+    for (const suffix of ['-first', '-second']) {
+      for (const { sessionId } of prompts) {
+        send({ method: 'session/update', params: { sessionId, update: {
+          sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: sessionId + suffix },
+        } } });
+      }
+    }
+    for (const { id } of prompts.reverse()) reply(id, { stopReason: 'end_turn' });
+  }
+});
+`, { mode: 0o700 });
+  const result = await runMonitoredProcess({
+    command: process.execPath, args: [adapterCli, '--maka-acp'], cwd: dir, timeoutMs: 5_000,
+    stdinText: JSON.stringify({ command: stub, root: dir, batch: true, lanes }),
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(
+    result.stdout.trim().split('\n').map(line => JSON.parse(line))
+      .map(({ logicalLane, answer }) => [logicalLane, answer]).sort(),
+    [['lane-1', 'lane-1-firstlane-1-second'], ['lane-2', 'lane-2-firstlane-2-second']],
+  );
 });
 
 test('firehose reassembles fragmented multibyte JSON and final SSE text', async t => {

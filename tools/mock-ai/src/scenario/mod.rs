@@ -1467,6 +1467,7 @@ impl ScenarioEngine {
 fn result_failed(result: &Value) -> bool {
     result["kind"] == "failed"
         || result["is_error"] == true
+        || result["isError"] == true
         || result["handling"] == "tool_error"
         || result["status"] == "error"
         || result["ok"] == false
@@ -1498,6 +1499,15 @@ fn tool_content_failed(result: &Value, infer_diagnostics: bool) -> bool {
             return false;
         }
         let text = text.to_ascii_lowercase();
+        if text == "tool is unavailable"
+            || text.lines().any(|line| {
+                let line = line.trim().strip_prefix("[error] ").unwrap_or(line.trim());
+                line.strip_prefix("tool ")
+                    .is_some_and(|tool| tool.ends_with(" is not available"))
+            })
+        {
+            return true;
+        }
         [
             "error:",
             "invalid",

@@ -282,6 +282,229 @@ async fn checked_json(request: reqwest::RequestBuilder, status: u16) -> Value {
     serde_json::from_str(&body).unwrap()
 }
 
+#[tokio::test]
+async fn chat_tool_errors_accept_maka_and_pi_durable_diagnostics() {
+    use maka_mock_ai::scenario::{
+        BadToolMode, BenchmarkTrack, CanonicalAction, FailureHandling, FixtureDef, ScenarioSpec,
+    };
+
+    let spec = ScenarioSpec::new("chaos", 42, "fixture", BenchmarkTrack::Native)
+        .with_fixture(
+            "source",
+            FixtureDef::File {
+                path: "source.txt".into(),
+                content: "source-marker\n".into(),
+            },
+        )
+        .with_step(
+            "bad",
+            CanonicalAction::BadToolCall {
+                mode: BadToolMode::WrongType,
+                expect_handling: FailureHandling::ToolError,
+            },
+        )
+        .with_step(
+            "unknown",
+            CanonicalAction::UnknownTool {
+                name: "bench_unknown_chaos_tool".into(),
+                expect_handling: FailureHandling::ToolError,
+            },
+        )
+        .with_step(
+            "read",
+            CanonicalAction::ReadFile {
+                path: "source.txt".into(),
+                expect_marker: "source-marker".into(),
+            },
+        )
+        .with_step(
+            "done",
+            CanonicalAction::FinalAnswer {
+                text: "CHAOS_OK".into(),
+                expect_markers: vec!["CHAOS_OK".into()],
+            },
+        );
+    let mock = MockAiBuilder::new().scenario(spec).start().await.unwrap();
+    let origin = mock.origin_url();
+    let client = reqwest::Client::new();
+    let wire = LaneWire::Chat;
+    for (session, tool, param, invalid, unavailable) in [
+        (
+            "maka",
+            "ApplyPatch",
+            "patch",
+            "invalid tool input: arguments do not match the declared schema: /patch: value is not of type \"string\"",
+            "tool is unavailable",
+        ),
+        (
+            "pi-durable-shared",
+            "bash",
+            "command",
+            "/bin/bash: 999999: command not found\n",
+            "<harness>\n[error] Tool bench_unknown_chaos_tool is not available\n</harness>",
+        ),
+    ] {
+        checked_json(
+            json_request(
+                &client,
+                &format!("{origin}/admin/sessions"),
+                &json!({
+                    "runId":"test","sessionId":session,"logicalLane":session,"harness":session,
+                    "scenario":"chaos","workspace":std::env::current_dir().unwrap(),
+                }),
+            ),
+            201,
+        )
+        .await;
+        let url = format!("{origin}/s/test/{session}/v1/chat/completions");
+        let mut request = json!({
+            "model":"mock-model","messages":[{"role":"user","content":"Run the fixture."}],
+            "tools":[wire.function(tool, &[param])],
+        });
+        let reply = checked_json(json_request(&client, &url, &request), 200).await;
+        let (id, name, args) = wire.tool_call(&reply);
+        assert_eq!(name, tool);
+        assert_eq!(args[param], 999999);
+        wire.acknowledge(&mut request, &reply, id, invalid);
+        let reply = checked_json(json_request(&client, &url, &request), 200).await;
+        let (id, name, _) = wire.tool_call(&reply);
+        assert_eq!(name, "bench_unknown_chaos_tool");
+        request["tools"] = json!([wire.function("Read", &["path"])]);
+        for (text, flag) in [("all good", Value::Null), (unavailable, json!(false))] {
+            let mut rejected = request.clone();
+            wire.acknowledge(&mut rejected, &reply, id, text);
+            if !flag.is_null() {
+                rejected["messages"]
+                    .as_array_mut()
+                    .unwrap()
+                    .last_mut()
+                    .unwrap()["is_error"] = flag;
+            }
+            checked_json(json_request(&client, &url, &rejected), 422).await;
+        }
+        wire.acknowledge(&mut request, &reply, id, unavailable);
+        let reply = checked_json(json_request(&client, &url, &request), 200).await;
+        let (id, name, _) = wire.tool_call(&reply);
+        assert_eq!(name, "Read");
+        for text in [
+            "tool is unavailable",
+            r#"{"isError":true,"text":"source-marker"}"#,
+        ] {
+            let mut rejected = request.clone();
+            wire.acknowledge(&mut rejected, &reply, id, text);
+            checked_json(json_request(&client, &url, &rejected), 422).await;
+        }
+        wire.acknowledge(
+            &mut request,
+            &reply,
+            id,
+            "source-marker\nError: schema example\n",
+        );
+        let done = checked_json(json_request(&client, &url, &request), 200).await;
+        assert_eq!(wire.text(&done), "CHAOS_OK");
+    }
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn burst_receipts_accept_archived_and_truncated_shell_output_without_bypassing_reads() {
+    use maka_mock_ai::scenario::{BenchmarkTrack, CanonicalAction, FixtureDef, ScenarioSpec};
+
+    let spec = ScenarioSpec::new("burst", 42, "fixture", BenchmarkTrack::Native)
+        .with_fixture(
+            "output",
+            FixtureDef::LargeOutput {
+                pattern: "benchmark 東京🦀\n".into(),
+            },
+        )
+        .with_fixture(
+            "source",
+            FixtureDef::File {
+                path: "source.txt".into(),
+                content: "source-marker\n".into(),
+            },
+        )
+        .with_step(
+            "burst",
+            CanonicalAction::ParallelBatch(vec![
+                CanonicalAction::LargeOutput {
+                    fixture: "output".into(),
+                    bytes: 512 * 1024,
+                },
+                CanonicalAction::ReadFile {
+                    path: "source.txt".into(),
+                    expect_marker: "source-marker".into(),
+                },
+            ]),
+        )
+        .with_step(
+            "done",
+            CanonicalAction::FinalAnswer {
+                text: "BURST_OK".into(),
+                expect_markers: vec!["BURST_OK".into()],
+            },
+        );
+    let mock = MockAiBuilder::new().scenario(spec).start().await.unwrap();
+    let origin = mock.origin_url();
+    let client = reqwest::Client::new();
+    let wire = LaneWire::Chat;
+    for (session, output) in [
+        (
+            "archived",
+            r#"{"kind":"maka.archived_tool_result","toolName":"Shell","originalBytes":524288,"resourceRef":"archive:test"}"#,
+        ),
+        (
+            "truncated",
+            "benchmark 東京🦀\n[remaining output truncated]",
+        ),
+    ] {
+        checked_json(
+            json_request(
+                &client,
+                &format!("{origin}/admin/sessions"),
+                &json!({
+                    "runId":"test","sessionId":session,"logicalLane":session,"harness":"ref-agent",
+                    "scenario":"burst","workspace":std::env::current_dir().unwrap(),
+                }),
+            ),
+            201,
+        )
+        .await;
+        let url = format!("{origin}/s/test/{session}/v1/chat/completions");
+        let mut request = json!({
+            "model":"mock-model","messages":[{"role":"user","content":"Run the fixture."}],
+            "tools":[wire.function("Bash", &["command"]), wire.function("Read", &["path"])],
+        });
+        let reply = checked_json(json_request(&client, &url, &request), 200).await;
+        let message = &reply["choices"][0]["message"];
+        let calls = message["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["function"]["name"], "Bash");
+        assert_eq!(calls[1]["function"]["name"], "Read");
+        request["messages"].as_array_mut().unwrap().extend([
+            message.clone(),
+            json!({"role":"tool","tool_call_id":calls[0]["id"],"content":output}),
+        ]);
+        let follow = checked_json(json_request(&client, &url, &request), 200).await;
+        let (id, name, _) = wire.tool_call(&follow);
+        assert_eq!(name, "Read");
+        assert_eq!(*id, calls[1]["id"]);
+        let mut rejected = request.clone();
+        rejected["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"tool","tool_call_id":id,"content":output}));
+        checked_json(json_request(&client, &url, &rejected), 422).await;
+        request["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"tool","tool_call_id":id,"content":"source-marker\n"}));
+        let done = checked_json(json_request(&client, &url, &request), 200).await;
+        assert_eq!(wire.text(&done), "BURST_OK");
+    }
+    mock.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sixty_four_scoped_lanes_finish_equal_tool_chains_with_bounded_recording() {
     use maka_mock_ai::WatchdogConfig;
