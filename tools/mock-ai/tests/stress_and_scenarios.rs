@@ -505,6 +505,145 @@ async fn burst_receipts_accept_archived_and_truncated_shell_output_without_bypas
     mock.shutdown().await;
 }
 
+#[tokio::test]
+async fn code_mode_archive_requires_a_completed_cell_and_every_slot_receipt() {
+    use maka_mock_ai::scenario::{BenchmarkTrack, CanonicalAction, FixtureDef, ScenarioSpec};
+
+    let spec = ScenarioSpec::new("burst", 42, "fixture", BenchmarkTrack::Native)
+        .with_fixture(
+            "output",
+            FixtureDef::LargeOutput {
+                pattern: "benchmark 東京🦀\n".into(),
+            },
+        )
+        .with_fixture(
+            "source",
+            FixtureDef::File {
+                path: "source.txt".into(),
+                content: "source-marker\n".into(),
+            },
+        )
+        .with_step(
+            "burst",
+            CanonicalAction::ParallelBatch(vec![
+                CanonicalAction::LargeOutput {
+                    fixture: "output".into(),
+                    bytes: 512 * 1024,
+                },
+                CanonicalAction::ReadFile {
+                    path: "source.txt".into(),
+                    expect_marker: "source-marker".into(),
+                },
+                CanonicalAction::WriteFile {
+                    path: "result.txt".into(),
+                    content: "result-marker\n".into(),
+                },
+            ]),
+        )
+        .with_step(
+            "done",
+            CanonicalAction::FinalAnswer {
+                text: "BURST_OK".into(),
+                expect_markers: vec!["BURST_OK".into()],
+            },
+        );
+    let mock = MockAiBuilder::new().scenario(spec).start().await.unwrap();
+    let origin = mock.origin_url();
+    let client = reqwest::Client::new();
+    let wire = LaneWire::Chat;
+    checked_json(
+        json_request(
+            &client,
+            &format!("{origin}/admin/sessions"),
+            &json!({
+                "runId":"test","sessionId":"cell","logicalLane":"cell","harness":"maka-host-codemode",
+                "scenario":"burst","workspace":std::env::current_dir().unwrap(),
+            }),
+        ),
+        201,
+    )
+    .await;
+    let url = format!("{origin}/s/test/cell/v1/chat/completions");
+    let mut exec = wire.function("exec", &["code"]);
+    exec["function"]["description"] = json!("JavaScript with tools.ApplyPatch()");
+    let request = json!({
+        "model":"mock-model","messages":[{"role":"user","content":"Run the fixture."}],
+        "tools":[exec],
+    });
+    let reply = checked_json(json_request(&client, &url, &request), 200).await;
+    let (id, name, _) = wire.tool_call(&reply);
+    assert_eq!(name, "exec");
+
+    let header = json!({
+        "state":"completed","cell_id":"cell-1","result":{"ok":true,"toolCalls":[
+            {"index":1,"name":"Shell"},{"index":2,"name":"Read"},{"index":3,"name":"ApplyPatch"}
+        ]},
+    });
+    let slots = json!([
+        {"slot":0,"result":{"kind":"completed","value":{
+            "kind":"terminal","status":"completed","exitCode":0,"output":{"stdoutTruncated":true}
+        }}},
+        {"slot":1,"result":{"kind":"completed","value":{"content":"source-marker\n"}}},
+        {"slot":2,"result":{"kind":"completed","value":{"status":"completed","applied":[
+            {"type":"add_file","path":"result.txt"}
+        ]}}},
+    ]);
+    let archive = |header: &Value, receipt_line: &str| {
+        json!({
+            "kind":"maka.archived_tool_result","toolName":"exec","resourceRef":"archive:cell-1",
+            "originalBytes":70000,"reason":"tool_result_pruned",
+            "cellStatus":{"state":"completed","cell_id":"cell-1"},
+            "page":{"content":format!("{header}\n{receipt_line}\nbenchmark 東京🦀"),
+                    "next":{"path":"archive:cell-1"}},
+            "tailPreview":"benchmark 東京🦀",
+        })
+    };
+    let follow = |output: &Value| {
+        let mut next = request.clone();
+        wire.acknowledge(&mut next, &reply, id, &output.to_string());
+        json_request(&client, &url, &next)
+    };
+
+    // A completed cell and its toolCalls alone cannot prove successful slot results.
+    let mut clipped = archive(&header, r#"[{"slot":0,"result":{"kind":"completed""#);
+    clipped["tailPreview"] = json!(slots.to_string());
+    checked_json(follow(&clipped), 422).await;
+
+    let mut incomplete = header.clone();
+    incomplete["result"]["toolCalls"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    checked_json(follow(&archive(&incomplete, &slots.to_string())), 422).await;
+    let mut failed_cell = header.clone();
+    failed_cell["result"]["ok"] = json!(false);
+    checked_json(follow(&archive(&failed_cell, &slots.to_string())), 422).await;
+
+    let mut missing = slots.as_array().unwrap().clone();
+    missing.pop();
+    checked_json(follow(&archive(&header, &json!(missing).to_string())), 422).await;
+    let mut extra = slots.as_array().unwrap().clone();
+    extra.push(slots[2].clone());
+    checked_json(follow(&archive(&header, &json!(extra).to_string())), 422).await;
+
+    for (pointer, bad_value) in [
+        ("/0/result/value/exitCode", json!(7)),
+        ("/0/result/value/status", json!("running")),
+        ("/1/result/value/content", json!("wrong marker")),
+        (
+            "/2/result",
+            json!({"kind":"failed","message":"patch rejected"}),
+        ),
+    ] {
+        let mut rejected = slots.clone();
+        *rejected.pointer_mut(pointer).unwrap() = bad_value;
+        checked_json(follow(&archive(&header, &rejected.to_string())), 422).await;
+    }
+    let done = checked_json(follow(&archive(&header, &slots.to_string())), 200).await;
+    assert_eq!(wire.text(&done), "BURST_OK");
+    mock.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sixty_four_scoped_lanes_finish_equal_tool_chains_with_bounded_recording() {
     use maka_mock_ai::WatchdogConfig;

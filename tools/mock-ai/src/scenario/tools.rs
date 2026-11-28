@@ -531,6 +531,10 @@ pub enum ToolAction<'a> {
         command: &'a str,
         title: &'a str,
     },
+    LargeOutput {
+        command: &'a str,
+        title: &'a str,
+    },
 }
 
 impl ToolAction<'_> {
@@ -539,7 +543,7 @@ impl ToolAction<'_> {
             Self::Read { .. } => "read file",
             Self::Write { .. } => "write file",
             Self::Edit { .. } => "edit file",
-            Self::Shell { .. } => "shell",
+            Self::Shell { .. } | Self::LargeOutput { .. } => "shell",
         }
     }
 
@@ -555,7 +559,7 @@ impl ToolAction<'_> {
             Self::Edit { old, new, .. } if old.is_empty() || old == new => Err(
                 ToolBindError::InvalidAction("edit requires a nonempty changing match".into()),
             ),
-            Self::Shell { command, title }
+            Self::Shell { command, title } | Self::LargeOutput { command, title }
                 if command.trim().is_empty()
                     || command.contains('\0')
                     || title.trim().is_empty() =>
@@ -726,9 +730,10 @@ impl Binding {
                     }
                 }
             }
-            (Encoding::Command(key), ToolAction::Shell { command, title }) => {
-                self.command(workspace, key, command, title)?
-            }
+            (
+                Encoding::Command(key),
+                ToolAction::Shell { command, title } | ToolAction::LargeOutput { command, title },
+            ) => self.command(workspace, key, command, title)?,
             (Encoding::Command(key), ToolAction::Read { path }) => self.command(
                 workspace,
                 key,
@@ -836,7 +841,9 @@ fn direct_encoding(
                 Some(Encoding::Write(path_key?))
             }
             ("edit_file", ToolAction::Edit { .. }) => Some(Encoding::Edit(path_key?, edit_keys?)),
-            ("exec_shell", ToolAction::Shell { .. }) if tool.has_property("command") => {
+            ("exec_shell", ToolAction::Shell { .. } | ToolAction::LargeOutput { .. })
+                if tool.has_property("command") =>
+            {
                 Some(Encoding::Command("command"))
             }
             _ => None,
@@ -887,15 +894,16 @@ fn direct_encoding(
             Some(Encoding::Write(path_key?))
         }
         ("edit", ToolAction::Edit { .. }) => Some(Encoding::Edit(path_key?, edit_keys?)),
-        ("bash" | "shell" | "shell_command", ToolAction::Shell { .. })
-            if tool.has_property("command") =>
+        (
+            "bash" | "shell" | "shell_command",
+            ToolAction::Shell { .. } | ToolAction::LargeOutput { .. },
+        ) if tool.has_property("command") => Some(Encoding::Command("command")),
+        ("exec_command", ToolAction::Shell { .. } | ToolAction::LargeOutput { .. })
+            if tool.has_property("cmd") =>
         {
-            Some(Encoding::Command("command"))
-        }
-        ("exec_command", ToolAction::Shell { .. }) if tool.has_property("cmd") => {
             Some(Encoding::Command("cmd"))
         }
-        ("exec", ToolAction::Shell { .. })
+        ("exec", ToolAction::Shell { .. } | ToolAction::LargeOutput { .. })
             if tool.has_property("command") && !tool.has_property("code") =>
         {
             Some(Encoding::Command("command"))
@@ -953,7 +961,14 @@ fn code_mode_source(
     actions: &[ToolAction<'_>],
     use_patch: bool,
 ) -> Result<String, ToolBindError> {
-    let mut code = String::from("text(JSON.stringify(await Promise.all([\n");
+    let has_large_output = actions
+        .iter()
+        .any(|action| matches!(action, ToolAction::LargeOutput { .. }));
+    let mut code = String::new();
+    if has_large_output {
+        code.push_str("const shellStreams = [];\n");
+    }
+    code.push_str("text(JSON.stringify(await Promise.all([\n");
     for (slot, action) in actions.iter().enumerate() {
         let (tool, input) = match *action {
             ToolAction::Read { path } => ("Read", json!({ "path": path })),
@@ -968,10 +983,27 @@ fn code_mode_source(
                 "Edit",
                 json!({ "path": path, "old_string": old, "new_string": new }),
             ),
-            ToolAction::Shell { command, title } => {
+            ToolAction::Shell { command, title } | ToolAction::LargeOutput { command, title } => {
                 ("Shell", json!({ "command": command, "title": title }))
             }
         };
+        if matches!(action, ToolAction::LargeOutput { .. }) {
+            // Put the full receipt line before bulky streams so it fits in an archive's first page.
+            writeln!(
+                code,
+                "  (async () => {{
+    const result = await tools.{tool}({input});
+    if (result.value?.output) {{
+      const {{stdout, stderr, ...metadata}} = result.value.output;
+      result.value.output = metadata;
+      shellStreams[{slot}] = [stdout, stderr];
+    }}
+    return {{slot:{slot}, result}};
+  }})(),"
+            )
+            .expect("writing to String");
+            continue;
+        }
         writeln!(
             code,
             "  (async () => ({{slot:{slot}, result:await tools.{tool}({input})}}))(),"
@@ -979,6 +1011,9 @@ fn code_mode_source(
         .expect("writing to String");
     }
     code.push_str("])));");
+    if has_large_output {
+        code.push_str("\nfor (const stream of shellStreams.flat()) if (stream) text(stream);");
+    }
     Ok(code)
 }
 

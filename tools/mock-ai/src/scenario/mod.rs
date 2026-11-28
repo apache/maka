@@ -1149,7 +1149,7 @@ impl ScenarioEngine {
                         title: command_id,
                     }
                 }
-                Action::LargeOutput { fixture, .. } => ToolAction::Shell {
+                Action::LargeOutput { fixture, .. } => ToolAction::LargeOutput {
                     command: output.as_deref().expect("generated large-output command"),
                     title: fixture,
                 },
@@ -1427,20 +1427,24 @@ impl ScenarioEngine {
 
         let code_mode = matches!(&decision.recipe.kind, PlanKind::Tools(bindings) if bindings[index].is_code_mode());
         let code_results = if code_mode {
-            Some(
-                code_results_from(receipt.result)
-                    .ok_or_else(|| fail("missing Code Mode results".into()))?,
-            )
+            let results = code_results_from(receipt.result, call.slots.len())
+                .ok_or_else(|| fail("missing Code Mode results".into()))?;
+            if results.len() != call.slots.len() {
+                return Err(fail(format!(
+                    "expected {} Code Mode results, got {}",
+                    call.slots.len(),
+                    results.len()
+                )));
+            }
+            Some(results)
         } else {
             None
         };
         for (index, &slot) in call.slots.iter().enumerate() {
             let action = &actions[slot];
             let result = if let Some(results) = &code_results {
-                let result = results
-                    .get(index)
-                    .ok_or_else(|| fail(format!("slot {slot}: missing Code Mode result")))?;
-                if result["slot"].as_u64() != Some(slot as u64) || result.get("result").is_none() {
+                let result = &results[index];
+                if result["slot"].as_u64() != Some(slot as u64) || result["result"].is_null() {
                     return Err(fail(format!("slot {slot}: invalid Code Mode result")));
                 }
                 &result["result"]
@@ -1451,6 +1455,15 @@ impl ScenarioEngine {
                 && tool_content_failed(result, false)
             {
                 return Err(fail(format!("slot {slot}: tool reported failure")));
+            }
+            if code_mode
+                && matches!(action, Action::Shell { .. } | Action::LargeOutput { .. })
+                && result.is_object()
+                && (result["value"]["status"] != "completed" || result["value"]["exitCode"] != 0)
+            {
+                return Err(fail(format!(
+                    "slot {slot}: shell did not exit successfully"
+                )));
             }
             if let Action::ReadFile { expect_marker, .. } = action
                 && !value_contains(result, expect_marker)
@@ -1538,28 +1551,84 @@ fn tool_content_failed(result: &Value, infer_diagnostics: bool) -> bool {
     }
 }
 
-fn code_results_from(result: &Value) -> Option<Cow<'_, [Value]>> {
+fn code_results_from(result: &Value, expected_count: usize) -> Option<Cow<'_, [Value]>> {
     match result {
-        Value::String(text) => serde_json::from_str::<Vec<Value>>(text)
-            .ok()
-            .filter(|items| items.iter().all(|item| item.get("slot").is_some()))
-            .or_else(|| {
-                text.lines().rev().find_map(|line| {
-                    serde_json::from_str::<Vec<Value>>(line.trim())
-                        .ok()
-                        .filter(|items| {
-                            !items.is_empty() && items.iter().all(|item| item.get("slot").is_some())
-                        })
+        Value::String(text) => {
+            let mut lines = text.lines();
+            let first = lines.next()?.trim();
+            if first.starts_with('{')
+                && let Ok(header) = serde_json::from_str::<Value>(first)
+            {
+                if header["kind"] == "maka.archived_tool_result" {
+                    return archived_code_results(&header, expected_count).map(Cow::Owned);
+                }
+                if header["cell_id"].is_string() {
+                    return cell_code_results(&header, lines.next()?, expected_count)
+                        .map(Cow::Owned);
+                }
+            }
+            serde_json::from_str::<Vec<Value>>(text)
+                .ok()
+                .filter(|items| items.iter().all(|item| item.get("slot").is_some()))
+                .or_else(|| {
+                    text.lines().rev().find_map(|line| {
+                        serde_json::from_str::<Vec<Value>>(line.trim())
+                            .ok()
+                            .filter(|items| {
+                                !items.is_empty()
+                                    && items.iter().all(|item| item.get("slot").is_some())
+                            })
+                    })
                 })
-            })
-            .map(Cow::Owned),
+                .map(Cow::Owned)
+        }
         Value::Array(items) if items.iter().all(|item| item.get("slot").is_some()) => {
             Some(Cow::Borrowed(items))
         }
-        Value::Array(items) => items.iter().find_map(code_results_from),
-        Value::Object(_) => result.get("text").and_then(code_results_from),
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| code_results_from(item, expected_count)),
+        Value::Object(_) if result["kind"] == "maka.archived_tool_result" => {
+            archived_code_results(result, expected_count).map(Cow::Owned)
+        }
+        Value::Object(_) => code_results_from(result.get("text")?, expected_count),
         _ => None,
     }
+}
+
+fn archived_code_results(archive: &Value, expected_count: usize) -> Option<Vec<Value>> {
+    let status = &archive["cellStatus"];
+    let cell_id = status["cell_id"].as_str()?;
+    let mut lines = archive["page"]["content"].as_str()?.lines();
+    let header: Value = serde_json::from_str(lines.next()?).ok()?;
+    if status["state"] != "completed" || header["cell_id"] != cell_id {
+        return None;
+    }
+    cell_code_results(&header, lines.next()?, expected_count)
+}
+
+fn cell_code_results(header: &Value, line: &str, expected_count: usize) -> Option<Vec<Value>> {
+    let result = &header["result"];
+    let calls = result["toolCalls"].as_array()?;
+    if header["state"] != "completed"
+        || result["ok"] != true
+        || calls.len() != expected_count
+        || !calls
+            .iter()
+            .enumerate()
+            .all(|(index, call)| call["index"].as_u64() == Some(index as u64 + 1))
+    {
+        return None;
+    }
+    let results: Vec<Value> = serde_json::from_str(line).ok()?;
+    results
+        .iter()
+        .all(|slot| match slot["result"]["kind"].as_str() {
+            Some("completed") => slot["result"].get("value").is_some(),
+            Some("failed") => true,
+            _ => false,
+        })
+        .then_some(results)
 }
 
 fn checkpoint_id(decision: &IssuedDecision) -> String {
