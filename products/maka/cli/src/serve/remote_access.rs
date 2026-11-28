@@ -55,18 +55,20 @@ impl ActiveRouting {
 }
 
 pub(super) async fn supervise(
-    host: &Arc<Host>,
+    product: &crate::application::ProductHost,
+    socket: &Path,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     mut commands: mpsc::Receiver<RemoteAccessCommand>,
     stop: CancellationToken,
     routing: ReadyRouting,
 ) -> Result<(), HostError> {
+    let host = &product.host;
     let mut routing = match routing {
         ReadyRouting::Background(BackgroundRouting::Saved) => {
             ActiveRouting::Saved(start(host, &ingress, &stop).await)
         }
         ReadyRouting::Background(BackgroundRouting::Joined(membership)) => {
-            ActiveRouting::Managed(start_sync(host, &ingress, &stop, membership))
+            ActiveRouting::Managed(start_sync(product, socket, &ingress, &stop, membership))
         }
         ReadyRouting::Background(BackgroundRouting::InvalidMembership) => {
             host.remote_access_error("could not read Maka Server membership".into());
@@ -147,7 +149,7 @@ pub(super) async fn supervise(
                         match Membership::load(host.root_owner().canonical_path().to_owned()).await
                         {
                             Ok(Some(previous)) => {
-                                *running = start_sync(host, &ingress, &stop, previous)
+                                *running = start_sync(product, socket, &ingress, &stop, previous)
                             }
                             Ok(None) => host.remote_access_error(error.to_string()),
                             Err(load) => host.remote_access_error(load.to_string()),
@@ -157,9 +159,14 @@ pub(super) async fn supervise(
                     continue;
                 }
                 routing.stop().await?;
-                let receipt = membership.receipt();
-                routing = ActiveRouting::Managed(start_sync(host, &ingress, &stop, membership));
-                let _ = reply.send(Ok(receipt));
+                let result = membership
+                    .disable_mirror_if_requested()
+                    .await
+                    .map(|()| membership.receipt());
+                routing = ActiveRouting::Managed(start_sync(
+                    product, socket, &ingress, &stop, membership,
+                ));
+                let _ = reply.send(result.map_err(|error| error.to_string()));
             }
         }
     }
@@ -266,11 +273,13 @@ async fn run(
 }
 
 fn start_sync(
-    host: &Arc<Host>,
+    product: &crate::application::ProductHost,
+    socket: &Path,
     ingress: &mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
     membership: Membership,
 ) -> Option<Running> {
+    let host = &product.host;
     let setup = membership
         .verify_identity(
             host.root_id(),
@@ -283,10 +292,26 @@ fn start_sync(
             let cancel = stop.child_token();
             let task = tokio::spawn({
                 let host = host.clone();
+                let store = product.store.clone();
+                let socket = socket.to_owned();
                 let ingress = ingress.clone();
                 let cancel = cancel.clone();
                 async move {
-                    sync_directory(&host, client, membership, ingress, &cancel).await;
+                    tokio::join!(
+                        async {
+                            sync_directory(&host, &client, membership.clone(), ingress, &cancel)
+                                .await;
+                            cancel.cancel();
+                        },
+                        super::mirror_sync::run(
+                            &host,
+                            &store,
+                            &socket,
+                            &client,
+                            &membership,
+                            &cancel
+                        ),
+                    );
                     Ok(())
                 }
             });
@@ -302,7 +327,7 @@ fn start_sync(
 
 async fn sync_directory(
     host: &Arc<Host>,
-    client: maka_remote_transport::maka_server::MakaServerClient,
+    client: &maka_remote_transport::maka_server::MakaServerClient,
     mut membership: Membership,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
@@ -407,11 +432,20 @@ async fn sync_directory(
             () = tokio::time::sleep(delay) => {}
         }
     }
-    if let Some(running) = transport
-        && let Err(error) = running.stop().await
-    {
-        log::warn!("Maka Server peer transport cleanup failed: {error}");
-    }
+    tokio::join!(
+        async {
+            if let Some(running) = transport
+                && let Err(error) = running.stop().await
+            {
+                log::warn!("Maka Server peer transport cleanup failed: {error}");
+            }
+        },
+        async {
+            if let Err(error) = client.host_offline(&membership.host_token).await {
+                log::debug!("could not report Host offline to Maka Server: {error}");
+            }
+        },
+    );
 }
 
 fn start_joined(

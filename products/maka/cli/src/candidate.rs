@@ -136,7 +136,7 @@ impl Candidate {
                 }
                 idle_cancel.cancel();
             });
-            let serving = super::serve::listen(endpoint, websocket, host.clone(), cancel);
+            let serving = super::serve::listen(endpoint, websocket, &product, cancel);
             tokio::pin!(serving);
             let result = tokio::select! {
                 biased;

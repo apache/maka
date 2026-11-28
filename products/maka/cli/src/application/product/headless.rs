@@ -103,15 +103,21 @@ pub(crate) async fn select_committed_host(
 /// and joined, even when generic Host shutdown has already drained its store.
 pub(crate) struct ProductHost {
     pub host: Arc<Host>,
+    pub store: Arc<RootStore>,
     catalog: maka_product_native::catalog::RuntimeCatalog,
 }
 impl ProductHost {
     pub(crate) fn admitted(
         host: Arc<Host>,
+        store: Arc<RootStore>,
         mut catalog: maka_product_native::catalog::RuntimeCatalog,
     ) -> Self {
         catalog.start(host.wait_for_drain());
-        Self { host, catalog }
+        Self {
+            host,
+            store,
+            catalog,
+        }
     }
     pub(crate) async fn shutdown(&mut self) -> Result<(), HostError> {
         let catalog = self.catalog.shutdown().await.map_err(HostError::from);
@@ -227,7 +233,7 @@ pub(crate) async fn open_host(
     }
     .await;
     match result {
-        Ok(host) => Ok(ProductHost::admitted(host, catalog)),
+        Ok(host) => Ok(ProductHost::admitted(host, store, catalog)),
         Err(error) => {
             let cleanup = catalog.shutdown().await;
             store.drain().await;

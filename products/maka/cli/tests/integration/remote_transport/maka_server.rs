@@ -17,6 +17,8 @@
  * under the License.
  */
 
+mod mirror;
+
 use super::{output, read_logs, spawn_ready, stop};
 use crate::{
     candidate::CandidateFixture,
@@ -61,13 +63,16 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
     timeout(Duration::from_secs(180), async {
         let a = Sandbox::new().await.unwrap();
         let b = Sandbox::new().await.unwrap();
+        let server_sandbox = Sandbox::new().await.unwrap();
         let mut alpha = CandidateFixture::new(a.root.clone());
         let mut beta = CandidateFixture::new(b.root.clone());
         let executable = crate::maka_executable();
         let command = || command_for_in(&executable, &a.home, &a.workspace, a.directory.path());
         let command_b = || command_for_in(&executable, &b.home, &b.workspace, b.directory.path());
         let server_command = |relay: &str, api: &str, token: &str| {
-            let mut command = command();
+            let mut command = command_for_in(
+                &executable, &server_sandbox.home, &server_sandbox.workspace, server_sandbox.directory.path(),
+            );
             command
                 .args([
                     "server",
@@ -85,7 +90,7 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
                     token,
                     "--state-dir",
                 ])
-                .arg(a.directory.path().join("server"));
+                .arg(server_sandbox.directory.path().join("server"));
             command
         };
         let (server, ready) = spawn_ready(
@@ -93,7 +98,7 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
             Stdio::inherit(),
         )
         .await;
-        let key_file = a.directory.path().join("server/server-tls.json");
+        let key_file = server_sandbox.directory.path().join("server/server-tls.json");
         assert_eq!(
             std::fs::metadata(key_file).unwrap().permissions().mode() & 0o777,
             0o600
@@ -323,7 +328,7 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         read_logs(&mut local_a).await;
         assert_revoked(&peers, peer_a).await;
 
-        let database = a.directory.path().join("server/server.sqlite");
+        let database = server_sandbox.directory.path().join("server/server.sqlite");
         let (release, writer) = hold_directory_writer(database.clone()).await;
         let stderr = alpha.child.as_mut().unwrap().stderr.take().unwrap();
         let heartbeat_failed = tokio::task::spawn_blocking(move || {

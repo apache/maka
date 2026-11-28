@@ -21,7 +21,10 @@ use super::{EnvDirs, build_command};
 use maka_remote_pairing::{DeviceIdentity, directory::RevokedHost};
 use maka_remote_transport::{
     TlsTrust,
-    maka_server::{InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig},
+    maka_server::{
+        InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig,
+        MirrorSessionFilter, RegisteredRootId,
+    },
     server::RelayTls,
 };
 use serde::{Deserialize, Serialize};
@@ -203,7 +206,11 @@ pub(super) async fn reopen(
     (server, client)
 }
 
-pub(super) async fn verify_live(server: MakaServer, client: MakaServerClient, fixture: &Fixture) {
+pub(super) async fn verify_live(
+    client: &MakaServerClient,
+    fixture: &Fixture,
+    manifest: &super::CapsuleManifest,
+) {
     let health = client.health().await.unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -219,5 +226,97 @@ pub(super) async fn verify_live(server: MakaServer, client: MakaServerClient, fi
     })
     .await
     .expect("reopened Host did not heartbeat with the new relay");
-    server.shutdown().await.unwrap();
+    let root: RegisteredRootId = fixture.root_id.parse().unwrap();
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let expected = format!("Pre-upgrade turn complete {}.", manifest.nonce);
+        loop {
+            let search = client
+                .mirror_search(ADMIN, &manifest.room_pre_message, None)
+                .await
+                .unwrap();
+            let room_indexed = search
+                .hits
+                .iter()
+                .any(|hit| hit.session_id == manifest.room_id);
+            if room_indexed
+                && let Ok(transcript) = client
+                    .mirror_transcript(ADMIN, &root, &manifest.primary_session_id, None, None)
+                    .await
+                && transcript.messages.iter().any(|message| {
+                    message.role == "assistant" && message.body_text.contains(&expected)
+                })
+            {
+                assert!(transcript.read_only_mirror);
+                assert!(transcript.source_online);
+                let room = client
+                    .mirror_transcript(ADMIN, &root, &manifest.room_id, None, None)
+                    .await
+                    .unwrap();
+                assert!(
+                    room.messages
+                        .iter()
+                        .any(|message| message.body_text == manifest.room_pre_message)
+                );
+                let sessions = client
+                    .mirror_sessions(
+                        ADMIN,
+                        &MirrorSessionFilter {
+                            root_id: Some(root),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                if let Some(side) = &manifest.side_session_id {
+                    assert!(
+                        sessions
+                            .sessions
+                            .iter()
+                            .any(|entry| entry.session.session_id == *side)
+                    );
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("reopened Host did not mirror historical Room and Agent text");
+}
+
+pub(super) async fn verify_continuation(
+    client: &MakaServerClient,
+    fixture: &Fixture,
+    manifest: &super::CapsuleManifest,
+    post_nonce: &str,
+) {
+    let root: RegisteredRootId = fixture.root_id.parse().unwrap();
+    let pre = format!("Pre-upgrade turn complete {}.", manifest.nonce);
+    let post = format!("Post-upgrade continuation complete {post_nonce}.");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let transcript = client
+                .mirror_transcript(ADMIN, &root, &manifest.primary_session_id, None, None)
+                .await
+                .unwrap();
+            if let Some(index) = transcript
+                .messages
+                .iter()
+                .position(|message| message.body_text == post)
+            {
+                let retained = transcript.messages[..index]
+                    .iter()
+                    .filter(|message| message.body_text == pre)
+                    .count();
+                assert_eq!(
+                    retained, 1,
+                    "mirror must preserve the prior Agent prefix exactly once"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("Host did not mirror its appended Agent turn");
 }
