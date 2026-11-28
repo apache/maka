@@ -21,12 +21,16 @@ import {
   cleanup,
   computed,
   effect,
+  type InputRef,
   inputAction,
+  keymap,
+  List,
   platform,
   reduceMotion,
   signal,
   Text,
   View,
+  windowSize,
 } from 'nsh';
 import { Tab, Tabs } from 'nsh/base';
 import type { CredentialStatus } from '../../../../packages/plugin-sdk/src/generated/runtime';
@@ -37,6 +41,7 @@ import { ExternalAgentSection } from './ExternalAgentSettings';
 import { InlineCallout } from './Feedback';
 import { useHost } from './host';
 import { tr } from './locale';
+import { hasOpenModalSurface } from './ModalDialog';
 import {
   providerExternalRuntimeId,
   providerIdentityKey,
@@ -48,7 +53,6 @@ import {
   variantOptionLabel,
 } from './providerCatalog';
 import {
-  RowLine,
   SettingsBody,
   SettingsButton,
   SettingsInput,
@@ -62,6 +66,11 @@ import {
   settingsInset,
 } from './SettingsPage';
 import { C, captionTextStyle, isDark, menuDetailTextStyle, quietFocusStyle, radius } from './ui';
+
+const terminal = platform.idiom === 'terminal';
+const MODEL_FILTER_THRESHOLD = 8;
+const modelViewportHeight = () =>
+  Math.min(360, Math.max(200, Math.floor(windowSize().height * 0.45)));
 
 const blocked = (o: ModelSettingsOwner) =>
   o.busy() || o.loading() || !!o.openingProvider() || !o.pendingKnown() || o.pending().length > 0;
@@ -197,9 +206,11 @@ export function ConnectionForm(props: {
       ? `external:${activeExt()!.id}`
       : providerIdentityKeyFromIdentity(form().provider.identity);
   const note = () =>
-    form().baseline && o.dirty()
+    form().baseline && o.connectionFieldsDirty()
       ? tr('Save or discard the connection changes before editing models.')
-      : undefined;
+      : form().baseline && o.modelsDirty()
+        ? tr('Unsaved model selection changes.')
+        : undefined;
   const extDetail = tr(
     'This agent runs in its native full-access mode. It can read and write files, run commands and access the network outside the Maka sandbox.',
   );
@@ -236,6 +247,8 @@ function ConnectionStandardForm(props: {
   select: (key: string) => void;
 }) {
   const owner = props.settings;
+  const searchInput = signal<InputRef | undefined>(undefined);
+  const searchComposing = signal(false);
   const form = () => owner.editor()!;
   const disabled = () => blocked(owner);
   const auth = () => form().provider.descriptor.authentication;
@@ -250,6 +263,75 @@ function ConnectionStandardForm(props: {
   const isDefault = (id: string) =>
     owner.defaultTarget()?.connectionId === form().baseline?.target.connectionId &&
     owner.defaultTarget()?.modelId === id;
+  const modelQueryTrimmed = () => owner.modelQuery().trim();
+  const filtered = () => owner.filteredModels();
+  const showsModelFilter = () =>
+    owner.modelCount() > MODEL_FILTER_THRESHOLD || !!modelQueryTrimmed();
+  effect(() => {
+    const node = searchInput();
+    if (!node || !showsModelFilter() || searchComposing() || hasOpenModalSurface()) return;
+    cleanup(
+      keymap.bind(
+        'escape',
+        () => {
+          if (owner.modelQuery()) owner.modelQuery.set('');
+          else node.blur();
+        },
+        { within: node, when: 'always' },
+      ),
+    );
+  });
+  const visibleEnabledCount = computed(() => {
+    const enabled = owner.enabledModels();
+    return filtered().filter((id) => enabled.has(id)).length;
+  });
+  const allVisibleEnabled = () =>
+    filtered().length > 0 && visibleEnabledCount() === filtered().length;
+  const noneVisibleEnabled = () => visibleEnabledCount() === 0;
+  const modelsSummary = () => {
+    const total = owner.modelCount();
+    if (!total) return undefined;
+    const enabled = owner.enabledModelCount();
+    return modelQueryTrimmed()
+      ? tr('{enabled} of {total} enabled · {matched} matching', {
+          enabled,
+          total,
+          matched: filtered().length,
+        })
+      : tr('{enabled} of {total} enabled', { enabled, total });
+  };
+  const renderModelRow = (id: () => string, index: () => number) => (
+    <SettingsRow
+      label={name(id())}
+      description={name(id()) === id() ? undefined : id()}
+      line={index() > 0}
+      trailing={
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <If when={isDefault(id())}>
+            <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Default')}</Text>
+          </If>
+          <SettingsButton
+            label={tr('Edit model {id}', { id: id() })}
+            icon="edit"
+            iconOnly
+            tone="quiet"
+            disabled={disabled() || owner.dirty()}
+            onPress={inputAction(owner.editModel, { ...owner.action(), id: id() })}
+          />
+          <SettingsSwitchControl
+            accessibilityLabel={name(id())}
+            checked={owner.enabledModels().has(id())}
+            disabled={disabled()}
+            onChange={inputAction(owner.setModelEnabled, {
+              ...owner.action(),
+              id: id(),
+              enabled: !owner.enabledModels().has(id()),
+            })}
+          />
+        </View>
+      }
+    />
+  );
   return (
     <>
       <If when={interactive()}>
@@ -320,16 +402,10 @@ function ConnectionStandardForm(props: {
       >
         <UsageAccessKey owner={owner} requiresTeam={usageAuthentication() === 'team_access_key'} />
       </If>
-      <If when={form().baseline && (owner.modelCount() > 8 || owner.modelQuery().trim())}>
-        <SettingsSearch
-          label={tr('Search models')}
-          value={owner.modelQuery()}
-          change={(text) => owner.modelQuery.set(text)}
-        />
-      </If>
       <If when={form().baseline}>
         <SettingsSection
-          title={tr('Models · {count}', { count: owner.modelCount() })}
+          title={tr('Models')}
+          subtitle={modelsSummary()}
           note={
             owner.discovery() === 'failed'
               ? tr(
@@ -355,7 +431,6 @@ function ConnectionStandardForm(props: {
               <SettingsButton
                 label={tr('Add model')}
                 accessibilityLabel={tr('Add model manually')}
-                tone="quiet"
                 icon="plus"
                 disabled={disabled() || owner.dirty()}
                 onPress={inputAction(owner.editModel, { ...owner.action(), id: null })}
@@ -363,56 +438,99 @@ function ConnectionStandardForm(props: {
             </>
           }
         >
-          <Each of={owner.filteredModels()} key={(id) => id}>
-            {(id) => (
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                <RowLine />
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <SettingsRow
-                    label={name(id())}
-                    description={name(id()) === id() ? undefined : id()}
-                    accessibilityLabel={tr('Edit model {id}', { id: id() })}
-                    trailing={
-                      <If when={isDefault(id())}>
-                        <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                          {tr('Default')}
-                        </Text>
-                      </If>
-                    }
-                    opens
-                    line={false}
-                    disabled={disabled() || owner.dirty()}
-                    onPress={inputAction(owner.editModel, { ...owner.action(), id: id() })}
-                  />
-                </View>
-                <View
-                  style={{
-                    paddingHorizontal: settingsInset,
-                    alignSelf: 'stretch',
-                    alignItems: 'center',
-                    justifyContent: 'center',
+          <If when={owner.modelCount() > 0 || !!modelQueryTrimmed()}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 8,
+                paddingLeft: terminal
+                  ? 0
+                  : showsModelFilter()
+                    ? settingsInset
+                    : Math.max(0, settingsInset - 8),
+                paddingRight: settingsInset,
+                paddingVertical: terminal ? 0 : 8,
+                borderBottomWidth: terminal ? 0 : 1,
+                borderBottomColor: C.line,
+              }}
+            >
+              <If when={showsModelFilter()}>
+                <SettingsSearch
+                  contained
+                  composing={searchComposing.set}
+                  ref={(node) => {
+                    searchInput.set(node);
                   }}
-                >
-                  <SettingsSwitchControl
-                    accessibilityLabel={name(id())}
-                    checked={owner.enabledModels().has(id())}
-                    disabled={disabled() || owner.dirty()}
-                    onChange={inputAction(owner.setModelEnabled, {
+                  label={tr('Search models')}
+                  value={owner.modelQuery()}
+                  change={(text) => owner.modelQuery.set(text)}
+                />
+              </If>
+              <If when={filtered().length > 0}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                  <SettingsButton
+                    label={modelQueryTrimmed() ? tr('Enable matching') : tr('Enable all')}
+                    tone="quiet"
+                    disabled={disabled() || allVisibleEnabled()}
+                    onPress={inputAction(owner.setModelsEnabled, {
                       ...owner.action(),
-                      id: id(),
-                      enabled: !owner.enabledModels().has(id()),
+                      ids: filtered(),
+                      enabled: true,
+                    })}
+                  />
+                  <SettingsButton
+                    label={modelQueryTrimmed() ? tr('Disable matching') : tr('Disable all')}
+                    tone="quiet"
+                    disabled={disabled() || noneVisibleEnabled()}
+                    onPress={inputAction(owner.setModelsEnabled, {
+                      ...owner.action(),
+                      ids: filtered(),
+                      enabled: false,
                     })}
                   />
                 </View>
-              </View>
-            )}
-          </Each>
-          <If when={!owner.filteredModels().length && owner.discovery() !== 'fetching'}>
-            <SettingsRow
-              label={
-                owner.modelQuery().trim() ? tr('No matching models.') : tr('No models added yet.')
+              </If>
+            </View>
+          </If>
+          <If when={filtered().length > 0}>
+            <If
+              when={!terminal && filtered().length > MODEL_FILTER_THRESHOLD}
+              else={
+                <Each of={filtered()} key={(id) => id}>
+                  {(id, index) => renderModelRow(id, index)}
+                </Each>
               }
+            >
+              <List
+                each={filtered()}
+                keyExtractor={(id) => id}
+                estimatedItemSize={48}
+                accessibilityLabel={tr('Models')}
+                style={{ height: modelViewportHeight() }}
+              >
+                {(id, index) => renderModelRow(id, index)}
+              </List>
+            </If>
+          </If>
+          <If when={!filtered().length && owner.discovery() !== 'fetching'}>
+            <SettingsRow
+              label={modelQueryTrimmed() ? tr('No matching models.') : tr('No models added yet.')}
               tone="muted"
+              line={false}
+              trailing={
+                <If when={!!modelQueryTrimmed()}>
+                  <SettingsButton
+                    label={tr('Clear search')}
+                    tone="quiet"
+                    onPress={() => {
+                      owner.modelQuery.set('');
+                      searchInput()?.focus();
+                    }}
+                  />
+                </If>
+              }
             />
           </If>
         </SettingsSection>
@@ -651,6 +769,7 @@ export function ConnectionAdvanced(props: { settings: ModelSettingsOwner }) {
 function ConnectionFooter(props: { owner: ModelSettingsOwner; note?: string }) {
   const owner = props.owner;
   const form = () => owner.editor()!;
+  const modelsOnly = () => !owner.connectionFieldsDirty() && owner.modelsDirty();
   return (
     <>
       <If when={props.note}>
@@ -659,13 +778,26 @@ function ConnectionFooter(props: { owner: ModelSettingsOwner; note?: string }) {
         </Text>
       </If>
       <If when={form().baseline}>
-        <SettingsButton
-          label={tr('Discard changes')}
-          accessibilityLabel={tr('Discard changes and reload')}
-          tone="quiet"
-          disabled={blocked(owner)}
-          onPress={inputAction(owner.reloadConnection, owner.action())}
-        />
+        <If
+          when={modelsOnly()}
+          else={
+            <SettingsButton
+              label={tr('Discard changes')}
+              accessibilityLabel={tr('Discard changes and reload')}
+              tone="quiet"
+              disabled={blocked(owner)}
+              onPress={inputAction(owner.reloadConnection, owner.action())}
+            />
+          }
+        >
+          <SettingsButton
+            label={tr('Cancel')}
+            accessibilityLabel={tr('Discard model selection changes')}
+            tone="quiet"
+            disabled={blocked(owner)}
+            onPress={inputAction(owner.discardModelSelection, owner.action())}
+          />
+        </If>
       </If>
       <SettingsButton
         label={
