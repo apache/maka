@@ -21,9 +21,12 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { describe, it } from 'node:test';
 import {
   buildRiveCommand,
+  redactRiveText,
+  redactRiveValue,
   runRiveCli,
   RiveCliError,
 } from '../rive-cli.js';
@@ -145,8 +148,6 @@ describe('RiveWorkflow tool and CLI bridge', { concurrency: false }, () => {
     await withFakeRive('ignore-term', async (riveBin, cwd) => {
       const pidFile = join(cwd, 'pid');
       const controller = new AbortController();
-      let childReady!: () => void;
-      const childReadyPromise = new Promise<void>((resolve) => { childReady = resolve; });
       const promise = runRiveCli({
         action: 'workflow_status',
         workflowRunId: 'wfrun_ignore_term',
@@ -155,21 +156,8 @@ describe('RiveWorkflow tool and CLI bridge', { concurrency: false }, () => {
         riveBin,
         env: { ...process.env, PID_FILE: pidFile },
         abortSignal: controller.signal,
-        emitOutput: (stream, chunk) => {
-          if (stream === 'stdout' && chunk.includes('RIVE_CHILD_READY')) childReady();
-        },
       });
-      let readyTimer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          childReadyPromise,
-          new Promise<never>((_, reject) => {
-            readyTimer = setTimeout(() => reject(new Error('timed out waiting for the fake Rive child')), 2_000);
-          }),
-        ]);
-      } finally {
-        if (readyTimer) clearTimeout(readyTimer);
-      }
+      await waitForFile(pidFile);
       const pid = Number((await readFile(pidFile, 'utf8')).trim());
       controller.abort();
       await assert.rejects(promise, (error) => {
@@ -226,20 +214,95 @@ describe('RiveWorkflow tool and CLI bridge', { concurrency: false }, () => {
 
   it('redacts secrets from bridge errors and output tails', async () => {
     await withFakeRive('failed-secret', async (riveBin, cwd) => {
+      const emitted: string[] = [];
       await assert.rejects(
         runRiveCli({
           action: 'workflow_status',
           workflowRunId: 'wfrun_secret',
-        }, { cwd, riveBin }),
+        }, { cwd, riveBin, emitOutput: (_stream, chunk) => emitted.push(chunk) }),
         (error) => {
           assert.equal(error instanceof RiveCliError, true);
           const riveError = error as RiveCliError;
           assert.equal(riveError.reason, 'rive_failed');
           assert.equal(JSON.stringify(riveError.envelope).includes('abc123-super-secret'), false);
           assert.equal((riveError.stderrTail ?? '').includes('abc123-super-secret'), false);
+          for (const text of [riveError.stderrTail ?? '', emitted.join('')]) {
+            assert.equal(text.includes('horse'), false);
+            assert.equal(text.includes('secret words'), false);
+            assert.equal(text.includes('nested phrase'), false);
+            assert.ok(text.includes(`label="token='[redacted]'"`));
+            assert.match(text, /password="\[redacted\]"/);
+            assert.match(text, /client_secret: '\[redacted\]'/);
+          }
           return true;
         },
       );
+    });
+  });
+
+  it('redacts complete streams before emitting output or selecting tails', async () => {
+    await withFakeRive('split-secret', async (riveBin, cwd) => {
+      const emitted: Record<'stdout' | 'stderr', string[]> = { stdout: [], stderr: [] };
+      const promise = runRiveCli({
+        action: 'workflow_status', workflowRunId: 'wfrun_split',
+      }, {
+        cwd, riveBin,
+        emitOutput: (stream, chunk) => emitted[stream].push(chunk),
+      });
+      await waitForFile(join(cwd, 'ready'));
+      // Release the second write only after the first has reached the pipes.
+      await writeFile(join(cwd, 'release'), 'go');
+      const result = await promise;
+      for (const text of [...emitted.stdout, ...emitted.stderr,
+        emitted.stdout.join(''), emitted.stderr.join(''), result.stdoutTail, result.stderrTail]) {
+        assert.doesNotMatch(text, /split-secret|private words|sk-live/);
+      }
+      assert.match(emitted.stdout.join(''), /\[redacted\]/);
+      assert.equal(emitted.stderr.join(''), 'password="[redacted]" next=visible\n');
+      assert.equal(result.stderrTail, 'password="[redacted]" next=visible\n');
+    });
+  });
+
+  it('redacts an unfinished quoted capture when a running child is aborted', async () => {
+    await withFakeRive('split-secret', async (riveBin, cwd) => {
+      const emitted: string[] = [];
+      const controller = new AbortController();
+      const promise = runRiveCli({
+        action: 'workflow_status', workflowRunId: 'wfrun_interrupted',
+      }, {
+        cwd, riveBin, abortSignal: controller.signal,
+        emitOutput: (_stream, chunk) => emitted.push(chunk),
+      });
+      const rejected = assert.rejects(promise, (error) => {
+        assert.ok(error instanceof RiveCliError);
+        assert.equal(error.reason, 'aborted');
+        assert.equal(error.stderrTail, 'password=[redacted]');
+        return true;
+      });
+      await waitForFile(join(cwd, 'ready'));
+      controller.abort();
+      await rejected;
+      assert.doesNotMatch(emitted.join(''), /private words/);
+    });
+  });
+
+  it('uses the core redaction coverage for token forms and sensitive keys', () => {
+    const text = redactRiveText(
+      'ghp_12345678901234567890 AIza12345678901234567890 xoxb-1234567890 Bearer opaque-session-token',
+    );
+    assert.equal(text.includes('ghp_12345678901234567890'), false);
+    assert.equal(text.includes('AIza12345678901234567890'), false);
+    assert.equal(text.includes('xoxb-1234567890'), false);
+    assert.equal(text.includes('opaque-session-token'), false);
+    assert.match(text, /Bearer \[redacted\]/);
+
+    const value = redactRiveValue({
+      apiKey: 'plain-value',
+      nested: [{ authorization: 'Bearer plain-value' }],
+    });
+    assert.deepEqual(value, {
+      apiKey: '[redacted]',
+      nested: [{ authorization: '[redacted]' }],
     });
   });
 
@@ -263,7 +326,7 @@ async function runTool(
 }
 
 async function withFakeRive(
-  mode: 'success' | 'sleep' | 'ignore-term' | 'bad-json' | 'failed-envelope' | 'failed-secret',
+  mode: 'success' | 'sleep' | 'ignore-term' | 'bad-json' | 'failed-envelope' | 'failed-secret' | 'split-secret',
   fn: (riveBin: string, cwd: string) => Promise<void>,
 ): Promise<void> {
   const cwd = await mkdtemp(join(tmpdir(), 'maka-rive-tool-'));
@@ -280,6 +343,19 @@ async function withFakeRive(
 }
 
 function fakeRiveScript(mode: string): string {
+  if (mode === 'split-secret') {
+    return [
+      'const fs = require("node:fs");',
+      'process.stdout.write(\' {"protocol":{"state":"completed"},"display":{"summary":"sk-live\');',
+      'process.stderr.write(\'password="\' + "private words ".repeat(1000), () => fs.writeFileSync("ready", "ready"));',
+      'const timer = setInterval(() => {',
+      '  if (!fs.existsSync("release")) return;',
+      '  clearInterval(timer);',
+      '  process.stdout.end(\'-split-secret-value"}}\');',
+      '  process.stderr.end(\'split-secret" next=visible\\n\');',
+      '}, 5);',
+    ].join('\n');
+  }
   if (mode === 'ignore-term') {
     return [
       'process.on("SIGTERM", () => {});',
@@ -302,6 +378,9 @@ function fakeRiveScript(mode: string): string {
   }
   if (mode === 'failed-secret') {
     return [
+      "console.error(\"password=\\\"correct horse battery staple\\\"\");",
+      "console.error(\"client_secret: 'two secret words'\");",
+      'console.error("label=\\"token=\'nested phrase\'\\"");',
       'console.error("api_key=abc123-super-secret");',
       'console.log(JSON.stringify({error: {code: "auth", message: "token=abc123-super-secret"}}));',
       'process.exitCode = 1;',
@@ -311,4 +390,17 @@ function fakeRiveScript(mode: string): string {
     'console.error("token=abc123-super-secret");',
     'console.log(JSON.stringify({protocol: {workflow_run_id: "wfrun_fake", scheduler_run_id: "sched_fake", root_work_node_id: "work_root_fake", state: "completed"}, display: {summary: "Workflow run wfrun_fake root work_root_fake state completed"}}));',
   ].join('\n');
+}
+
+async function waitForFile(path: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    try {
+      if ((await readFile(path, 'utf8')).length > 0) return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    await delay(10);
+  }
+  throw new Error(`Timed out waiting for ${path}`);
 }

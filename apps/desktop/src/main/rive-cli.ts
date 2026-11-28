@@ -20,6 +20,7 @@
 import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { isSensitiveKey, redactSecrets } from '@maka/core/redaction';
 
 export type RiveCliAction =
   | 'workflow_validate'
@@ -177,11 +178,7 @@ export async function runRiveCli(input: RiveCliToolArgs, options: RiveCliRunOpti
 }
 
 export function redactRiveText(input: string): string {
-  return input
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
-    .replace(/\b(sk-[A-Za-z0-9][A-Za-z0-9_-]{8,})\b/g, '[REDACTED]')
-    .replace(/\b((?:api[_-]?key|token|secret|password)\s*[:=]\s*)("[^"]+"|'[^']+'|[^\s,;]+)/gi, '$1[REDACTED]')
-    .replace(/\b([A-Za-z0-9_-]*(?:token|secret|password|api[_-]?key)[A-Za-z0-9_-]*\s*[:=]\s*)("[^"]+"|'[^']+'|[^\s,;]+)/gi, '$1[REDACTED]');
+  return redactSecrets(input, { standaloneBearer: true });
 }
 
 export function redactRiveValue(value: unknown, depth = 0): unknown {
@@ -191,7 +188,7 @@ export function redactRiveValue(value: unknown, depth = 0): unknown {
   if (!value || typeof value !== 'object') return value;
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
-    out[key] = redactRiveValue(item, depth + 1);
+    out[key] = isSensitiveKey(key) ? '[redacted]' : redactRiveValue(item, depth + 1);
   }
   return out;
 }
@@ -262,42 +259,44 @@ function spawnRive(
     };
     options.abortSignal?.addEventListener('abort', onAbort, { once: true });
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (text: string) => {
       try {
         stdout = appendCapture(stdout, text);
       } catch (error) {
         requestTerminate('output_too_large', error instanceof Error ? error.message : String(error));
         return;
       }
-      options.emitOutput?.('stdout', redactRiveText(text));
     });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
+    child.stderr?.on('data', (text: string) => {
       try {
         stderr = appendCapture(stderr, text);
       } catch (error) {
         requestTerminate('output_too_large', error instanceof Error ? error.message : String(error));
         return;
       }
-      options.emitOutput?.('stderr', redactRiveText(text));
     });
     child.on('error', (error: NodeJS.ErrnoException) => {
       const reason = error.code === 'ENOENT' ? 'rive_not_installed' : 'process_error';
       fail(new RiveCliError(reason, error.code === 'ENOENT' ? 'Rive binary was not found in PATH' : error.message, {
         command,
-        stdoutTail: redactRiveText(tail(stdout)),
-        stderrTail: redactRiveText(tail(stderr)),
+        stdoutTail: tail(redactRiveText(stdout)),
+        stderrTail: tail(redactRiveText(stderr)),
       }));
     });
     child.on('close', (code, signal) => {
       if (settled) return;
       settled = true;
       cleanup();
-      const stdoutTail = tail(stdout);
-      const stderrTail = tail(stderr);
-      const redactedStdoutTail = redactRiveText(stdoutTail);
-      const redactedStderrTail = redactRiveText(stderrTail);
+      // Pipe chunks and tail boundaries can split a credential. Redact each
+      // complete bounded capture before publishing it or selecting its tail.
+      const redactedStdout = redactRiveText(stdout);
+      const redactedStderr = redactRiveText(stderr);
+      const redactedStdoutTail = tail(redactedStdout);
+      const redactedStderrTail = tail(redactedStderr);
+      if (redactedStdout) options.emitOutput?.('stdout', redactedStdout);
+      if (redactedStderr) options.emitOutput?.('stderr', redactedStderr);
       if (termination) {
         reject(new RiveCliError(termination.reason, termination.message, {
           command,
