@@ -429,6 +429,21 @@ impl ProtocolWatchdog {
         self.on_call(req, call_id, CallState::DeliveredComplete);
     }
 
+    pub(crate) fn on_call_arguments_rejected(&self, req: &NormalizedRequest, call_id: &str) {
+        if self.config.enabled
+            && self.config.check_tool_accounting
+            && self.config.check_missing_tool_results
+            && let Some(state) = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .get_mut(&req.session_key)
+        {
+            state.pending_tool_calls.remove(call_id);
+        }
+    }
+
     fn on_call(&self, req: &NormalizedRequest, call_id: &str, state: CallState) {
         if !self.config.enabled || !self.config.check_tool_accounting {
             return;

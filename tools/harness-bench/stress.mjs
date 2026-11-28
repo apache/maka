@@ -19,16 +19,37 @@
 
 export const stressSuites = ['deep-grind', 'burst-flood', 'cliff-ramp', 'chaos-storm', 'firehose'];
 
-export function generateStressScenario(suite, {
-  turns = { 'deep-grind': 60, 'burst-flood': 6, 'cliff-ramp': 12, 'chaos-storm': 10, firehose: 25 }[suite],
-  parallel = 16, outputBytes = suite === 'burst-flood' ? 262_144 : 16_384,
+export function stressParameters(suite, {
+  turns = { 'deep-grind': 200, 'burst-flood': 8, 'cliff-ramp': 12, 'chaos-storm': 16, firehose: 25 }[suite],
+  parallel = suite === 'burst-flood' ? 32 : 16,
+  outputBytes = { 'deep-grind': 65_536, 'burst-flood': 1_048_576 }[suite] ?? 16_384,
 } = {}) {
+  return { turns, parallel, outputBytes };
+}
+
+export function generateStressScenario(suite, options) {
+  const { turns, parallel, outputBytes } = stressParameters(suite, options);
   const spec = {
     version: 1, scenario: suite, seed: 42, fixture: suite + '-v1', track: 'native',
     fixtures: {}, steps: [], faults: [],
   };
   const marker = suite.toUpperCase().replaceAll('-', '_') + '_OK';
-  const step = action => spec.steps.push({ id: 'turn-' + (spec.steps.length + 1), ...action });
+  if (suite === 'chaos-storm') {
+    const starts = [1];
+    if (turns >= 8) starts.push(Math.max(6, Math.floor(turns / 2) + 1));
+    spec.faults = starts.flatMap(turn => [
+      { step: 'turn-' + turn, attempt: 1, emit: 'http429' },
+      { step: 'turn-' + (turn + 1), attempt: 1, emit: 'http503' },
+      { step: 'turn-' + (turn + 2), attempt: 1, at: 'afterFirstCompleteCall', emit: 'disconnect' },
+    ]);
+  }
+  const disconnectSteps = new Set(spec.faults.filter(fault => fault.emit === 'disconnect').map(fault => fault.step));
+  const step = action => {
+    const id = 'turn-' + (spec.steps.length + 1);
+    // Each disconnect publishes one complete call from this batch.
+    if (disconnectSteps.has(id)) action = { parallelBatch: [action, file(id + '-disjoint.txt', 'chaos-disjoint\n')] };
+    spec.steps.push({ id, ...action });
+  };
   const file = (path, content) => {
     spec.fixtures[path] = { kind: 'file', path, content };
     return { readFile: { path, expectMarker: content.trimEnd() } };
@@ -79,23 +100,12 @@ export function generateStressScenario(suite, {
         step(write(path, current + '\n'));
       } else if (turn % (suite === 'deep-grind' ? 5 : 4) === 3) {
         const next = 'state=edited-' + turn;
-        const action = edit(path, current, next);
+        step(edit(path, current, next));
         current = next;
-        // The disconnect publishes one complete call from this batch.
-        step(suite === 'chaos-storm' && turn === 3 ? { parallelBatch: [
-          action, file('chaos-disjoint.txt', 'chaos-disjoint\n'),
-        ] } : action);
       } else {
         step(shell('verify-' + turn, "grep -Fx -- '" + current + "' '" + path + "'"));
       }
     }
-  }
-  if (suite === 'chaos-storm') {
-    spec.faults = [
-      { step: 'turn-1', attempt: 1, emit: 'http429' },
-      { step: 'turn-2', attempt: 1, emit: 'http503' },
-      { step: 'turn-3', attempt: 1, at: 'afterFirstCompleteCall', emit: 'disconnect' },
-    ];
   }
   const text = suite === 'firehose' ? '東京🦀 café '.repeat(128) + marker : marker;
   spec.steps.push({ id: 'done', finalAnswer: { text, expectMarkers: [marker] } });

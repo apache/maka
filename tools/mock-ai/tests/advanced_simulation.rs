@@ -259,6 +259,7 @@ async fn responses_retry_keeps_call_identity_across_transports_until_all_receipt
             attempt,
             at,
             emit,
+            retry_after_ms: None,
         });
     }
     let server = MockAiBuilder::new().scenario(spec).start().await.unwrap();

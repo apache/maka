@@ -407,7 +407,7 @@ async fn chat_tool_errors_accept_maka_and_pi_durable_diagnostics() {
 }
 
 #[tokio::test]
-async fn burst_receipts_accept_archived_and_truncated_shell_output_without_bypassing_reads() {
+async fn burst_receipts_require_verified_shell_output_and_file_reads() {
     use maka_mock_ai::scenario::{BenchmarkTrack, CanonicalAction, FixtureDef, ScenarioSpec};
 
     let spec = ScenarioSpec::new("burst", 42, "fixture", BenchmarkTrack::Native)
@@ -451,11 +451,11 @@ async fn burst_receipts_accept_archived_and_truncated_shell_output_without_bypas
     for (session, output) in [
         (
             "archived",
-            r#"{"kind":"maka.archived_tool_result","toolName":"Shell","originalBytes":524288,"resourceRef":"archive:test"}"#,
+            r#"{"kind":"maka.archived_tool_result","toolName":"Shell","resourceRef":"archive:test","page":{"metadata":{"exitCode":0}},"tailPreview":"benchmark 東京🦀\n__BENCH_LARGE_OUT_OK__ bytes=524288\n"}"#,
         ),
         (
             "truncated",
-            "benchmark 東京🦀\n[remaining output truncated]",
+            "benchmark 東京🦀\n[output truncated]\n__BENCH_LARGE_OUT_OK__ bytes=524288\n",
         ),
     ] {
         checked_json(
@@ -481,6 +481,16 @@ async fn burst_receipts_accept_archived_and_truncated_shell_output_without_bypas
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0]["function"]["name"], "Bash");
         assert_eq!(calls[1]["function"]["name"], "Read");
+        for unverified in [
+            r#"{"kind":"maka.archived_tool_result","toolName":"Shell","originalBytes":524288,"resourceRef":"archive:test"}"#,
+            "benchmark 東京🦀\n[remaining output truncated]",
+            "__BENCH_LARGE_OUT_OK__ bytes=524287",
+            r#"{"exitCode":1,"output":{"stdout":"__BENCH_LARGE_OUT_OK__ bytes=524288"}}"#,
+        ] {
+            let mut rejected = request.clone();
+            wire.acknowledge(&mut rejected, &reply, &calls[0]["id"], unverified);
+            checked_json(json_request(&client, &url, &rejected), 422).await;
+        }
         request["messages"].as_array_mut().unwrap().extend([
             message.clone(),
             json!({"role":"tool","tool_call_id":calls[0]["id"],"content":output}),
@@ -501,6 +511,12 @@ async fn burst_receipts_accept_archived_and_truncated_shell_output_without_bypas
             .push(json!({"role":"tool","tool_call_id":id,"content":"source-marker\n"}));
         let done = checked_json(json_request(&client, &url, &request), 200).await;
         assert_eq!(wire.text(&done), "BURST_OK");
+        let detail = checked_json(
+            client.get(format!("{origin}/admin/sessions/{session}")),
+            200,
+        )
+        .await;
+        assert_eq!(detail["large_output_verified"], 1);
     }
     mock.shutdown().await;
 }
@@ -581,7 +597,7 @@ async fn code_mode_archive_requires_a_completed_cell_and_every_slot_receipt() {
     });
     let slots = json!([
         {"slot":0,"result":{"kind":"completed","value":{
-            "kind":"terminal","status":"completed","exitCode":0,"output":{"stdoutTruncated":true}
+            "kind":"terminal","status":"completed","exitCode":0,"output":{"stdoutTruncated":true,"stdoutProof":"__BENCH_LARGE_OUT_OK__ bytes=524288"}
         }}},
         {"slot":1,"result":{"kind":"completed","value":{"content":"source-marker\n"}}},
         {"slot":2,"result":{"kind":"completed","value":{"status":"completed","applied":[
@@ -629,6 +645,7 @@ async fn code_mode_archive_requires_a_completed_cell_and_every_slot_receipt() {
     for (pointer, bad_value) in [
         ("/0/result/value/exitCode", json!(7)),
         ("/0/result/value/status", json!("running")),
+        ("/0/result/value/output/stdoutProof", json!(null)),
         ("/1/result/value/content", json!("wrong marker")),
         (
             "/2/result",
@@ -641,6 +658,8 @@ async fn code_mode_archive_requires_a_completed_cell_and_every_slot_receipt() {
     }
     let done = checked_json(follow(&archive(&header, &slots.to_string())), 200).await;
     assert_eq!(wire.text(&done), "BURST_OK");
+    let detail = checked_json(client.get(format!("{origin}/admin/sessions/cell")), 200).await;
+    assert_eq!(detail["large_output_verified"], 1);
     mock.shutdown().await;
 }
 

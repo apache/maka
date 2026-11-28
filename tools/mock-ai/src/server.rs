@@ -566,12 +566,16 @@ impl ServerState {
         }
         if let Some(scenario) = &self.scenario {
             let evaluation = match parent {
-                Some(parent) => scenario.evaluate_with_parent_revision(
-                    &req.session_key,
-                    req,
-                    crate::scenario::Revision(parent.logical_revision.0 as usize),
-                ),
-                None => scenario.evaluate_normalized(&req.session_key, req),
+                Some(parent) => {
+                    scenario
+                        .evaluate_with_parent_revision(
+                            &req.session_key,
+                            req,
+                            crate::scenario::Revision(parent.logical_revision.0 as usize),
+                        )
+                        .await
+                }
+                None => scenario.evaluate_normalized(&req.session_key, req).await,
             }
             .map_err(|err| {
                 Box::new(match err {
@@ -583,6 +587,9 @@ impl ServerState {
             })?;
             if let Some(checkpoint) = &evaluation.adopted_checkpoint_id {
                 attempt.checkpoint_adopted(req, checkpoint, parent);
+            }
+            if let Some(call_id) = &evaluation.rejected_argument_call_id {
+                attempt.record(|_| self.watchdog.on_call_arguments_rejected(req, call_id));
             }
             attempt.scenario(scenario, &evaluation);
             return Ok(TurnDecision::Plan(evaluation.plan));
@@ -892,7 +899,7 @@ impl Attempt {
                 .map(crate::routing::CallId)
                 .collect();
             if let Some(fault) = evaluation.fault {
-                span.fault_id = Some(format!("{step}/{}:{fault:?}", evaluation.attempt));
+                span.fault_id = Some(crate::scenario::fault_id(step, evaluation.attempt, fault));
             }
             span.step_id = Some(crate::routing::StepId(step.clone()));
             span.revision = Some(Revision(evaluation.decision.revision.0 as u64));
@@ -2153,16 +2160,10 @@ fn error_http_response(
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, bytes.len());
-    if let Some(ms) = spec.retry_after_ms {
-        builder = builder.header("retry-after-ms", ms.to_string());
-    }
-    if let Some(secs) = spec.retry_after_secs {
-        builder = builder.header(header::RETRY_AFTER, secs.to_string());
-    }
-    for (k, v) in &spec.headers {
+    for (k, v) in error_headers(spec) {
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
+            HeaderValue::from_str(&v),
         ) {
             builder = builder.header(name, val);
         }
@@ -2176,8 +2177,23 @@ fn error_http_response(
         .unwrap()
 }
 
+fn error_headers(spec: &HttpErrorSpec) -> BTreeMap<String, String> {
+    let mut headers: BTreeMap<_, _> = spec
+        .headers
+        .iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .collect();
+    if let Some(ms) = spec.retry_after_ms {
+        headers.insert("retry-after-ms".into(), ms.to_string());
+    }
+    if let Some(secs) = spec.retry_after_secs {
+        headers.insert("retry-after".into(), secs.to_string());
+    }
+    headers
+}
+
 pub(super) fn format_ws_error_frame(spec: &HttpErrorSpec) -> Value {
-    if let Some(raw) = &spec.raw_body {
+    let mut frame = if let Some(raw) = &spec.raw_body {
         json!({
             "type": "error",
             "status": spec.status,
@@ -2198,7 +2214,12 @@ pub(super) fn format_ws_error_frame(spec: &HttpErrorSpec) -> Value {
                 "message": message,
             }
         })
+    };
+    let headers = error_headers(spec);
+    if !headers.is_empty() {
+        frame["headers"] = json!(headers);
     }
+    frame
 }
 
 pub(super) fn sse_response(

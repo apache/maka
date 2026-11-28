@@ -19,7 +19,7 @@
 
 //! Scoped routing, session identity resolution, request classification, and response lineage.
 
-use crate::protocol::{NormalizedRequest, NormalizedRole};
+use crate::protocol::{NormalizedMessageKind, NormalizedRequest, NormalizedRole};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
@@ -706,6 +706,7 @@ impl RequestClassifier {
         let is_claude = harness
             .is_some_and(|h| h == "claude" || h == "claude-code" || h.starts_with("claude-"))
             && route.endpoint == AnthropicMessages;
+        let is_dim = harness.is_some_and(|h| h == "dim" || h.starts_with("dim-"));
         let is_codex = harness.is_some_and(|h| h == "codex" || h.starts_with("codex-"));
         let last_user = request
             .messages
@@ -786,6 +787,23 @@ impl RequestClassifier {
             {
                 return Side(SideKind::Probe);
             }
+        }
+        if is_dim
+            && request.previous_response_id.is_none()
+            && matches!(request.options.max_output_tokens, Some(1..=128))
+            && request
+                .raw_body
+                .get("tools")
+                .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+            && !last_user.is_empty()
+            && request.messages.iter().all(|message| {
+                message.kind == NormalizedMessageKind::Message
+                    && message.role != NormalizedRole::Tool
+                    && message.tool_call_id.is_none()
+                    && message.tool_calls.is_empty()
+            })
+        {
+            return Side(SideKind::Probe);
         }
         Main
     }
@@ -1288,6 +1306,34 @@ mod tests {
             &req,
             Some(harness),
         )
+    }
+
+    #[test]
+    fn dim_probes_do_not_consume_the_main_lane() {
+        let protocol = Protocol::OpenaiChatCompletions;
+        let probe = json!({"max_tokens": 100, "messages":[{"role":"user","content":"ping"}]});
+        assert_eq!(
+            classify("dim", protocol, probe.clone()),
+            RequestUse::Side(SideKind::Probe)
+        );
+        assert_eq!(classify("other", protocol, probe.clone()), RequestUse::Main);
+        let mut request = probe.clone();
+        request["tools"] = json!([]);
+        assert_eq!(
+            classify("dim", protocol, request.clone()),
+            RequestUse::Side(SideKind::Probe)
+        );
+        request["tools"] = json!([{"type":"function","function":{"name":"Read"}}]);
+        assert_eq!(classify("dim", protocol, request), RequestUse::Main);
+        let mut request = probe.clone();
+        request["max_tokens"] = json!(129);
+        assert_eq!(classify("dim", protocol, request), RequestUse::Main);
+        let mut request = probe;
+        request["messages"].as_array_mut().unwrap().insert(
+            0,
+            json!({"role":"tool","tool_call_id":"rc1","content":"read output"}),
+        );
+        assert_eq!(classify("dim", protocol, request), RequestUse::Main);
     }
 
     #[test]

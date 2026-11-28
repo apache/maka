@@ -17,24 +17,29 @@
  * under the License.
  */
 
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { parseArgs, stripVTControlCharacters } from 'node:util';
+import { parseArgs, promisify, stripVTControlCharacters } from 'node:util';
 import { getAdapter, listAdapters, probeAllAdapters, startProviderProxy } from './adapters.mjs';
 import { loadScenario, materializeWorkspace, verifyWorkspace } from './fixtures.mjs';
-import { MockAdminClient, resolveMockAiBinary, startMockAi } from './mock-client.mjs';
+import { MockAdminClient, probeMockAiVersion, resolveMockAiBinary, startMockAi } from './mock-client.mjs';
 import { ClusterMonitor, runMonitoredProcess } from './proc-monitor.mjs';
-import { aggregateComparison, reconcileLaneResult, renderMarkdownReport, renderCliffLeaderboard } from './report.mjs';
+import { aggregateComparison, distribution, reconcileLaneResult, renderMarkdownReport, renderCliffLeaderboard } from './report.mjs';
 
-import { climbCliff, generateStressScenario, stressSuites } from './stress.mjs';
+import { climbCliff, generateStressScenario, stressParameters, stressSuites } from './stress.mjs';
 
+const exec = promisify(execFile);
 const directory = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(directory, '../..');
 const builtIns = ['smoke-edit', 'concurrency-fanout', 'long-compaction', 'chaos-recovery', 'mcp-smoke-edit'];
+const defaultTimeoutMs = 120_000;
+const defaultClusterRssGib = 32;
+const defaultCliffSteps = '4,8,16,32,64,128,256,512,1024';
 const prompt = 'Complete the benchmark task in this workspace. Use the supplied tools to inspect, edit, and verify files as directed, then return the final answer with its requested markers.';
 const usage = [
   'Usage: node tools/harness-bench/run.mjs <command> [flags]',
@@ -46,9 +51,10 @@ const usage = [
   '  matrix --harnesses a,b [--scenarios smoke-edit,concurrency-fanout,long-compaction,chaos-recovery,mcp-smoke-edit]',
   '      [--lanes 1] [--runs 1]',
   '  stress --suite deep-grind|burst-flood|cliff-ramp|chaos-storm|firehose|all --harnesses a,b',
-  '      [--turns <n>] [--parallel 16] [--output-bytes <n>] [--steps 4,8,16,32,64,128]',
+  '      [--turns <n>] [--parallel <n>] [--output-bytes <n>] [--steps ' + defaultCliffSteps + ']',
   '      [--lanes <n>] [--latency-profile instant|frontier] [--chunk-chars 16] [--wire-poison]',
-  '      [--max-cluster-rss-gib 32] [--timeout-ms 120000]',
+  '      [--max-cluster-rss-gib <GiB>] [--timeout-ms <ms>]',
+  '  The cliff RSS cap defaults to 16 GiB (32 elsewhere). Chaos timeout defaults to 90000 ms (120000 elsewhere).',
   '  All commands that run lanes accept --mock-bin <path> and --output <directory>.',
 ].join('\n');
 
@@ -127,8 +133,7 @@ async function preflight(values) {
   const adapters = new Map(listAdapters().map(adapter => [adapter.id, adapter]));
   const probes = await probeAllAdapters({ repoRoot, filter });
   const results = probes.map(({ id, binaryPath, version, ...probe }) => {
-    const { supportedTracks, protocol, launchMode, shared } = adapters.get(id);
-    return { id, binaryPath: binaryPath ?? null, version: version ?? null, supportedTracks, protocol, launchMode, sharedTracks: shared, ...probe };
+    return { ...candidateMetadata(adapters.get(id)), binaryPath: binaryPath ?? null, version: version ?? null, ...probe };
   });
   if (values.json) console.log(JSON.stringify(results, null, 2));
   else {
@@ -144,6 +149,19 @@ async function preflight(values) {
   }
 }
 
+function launchModeFor(adapter, track) {
+  return track && !adapter.shared.includes(track) ? 'cold-cli' : adapter.launchMode;
+}
+
+function candidateMetadata(adapter, track, resumeAfterKill) {
+  const { id, protocol, supportedTracks, shared, configuredContextWindow, aliasOf, defaultModel } = adapter;
+  const launchMode = launchModeFor(adapter, track);
+  return { id, protocol, supportedTracks, sharedTracks: shared, configuredContextWindow, aliasOf, defaultModel,
+    launchMode,
+    daemonOwner: launchMode === 'shared-daemon' ? (adapter.startDaemon ? 'runner' : 'driver') : undefined,
+    persistenceMode: id === 'ref-agent' && resumeAfterKill ? 'checkpoint-file' : adapter.persistenceMode };
+}
+
 async function prepareLane({ output, adapter, spec, origin, admin, repeat, laneIndex, runId, options, tempDirs }) {
   const sessionId = randomUUID();
   const logicalLane = 'lane-' + (laneIndex + 1);
@@ -152,6 +170,7 @@ async function prepareLane({ output, adapter, spec, origin, admin, repeat, laneI
   const workspaceDir = join(laneDir, 'workspace');
   const isolatedDir = join(laneDir, 'isolated');
   const mcpAuditPath = spec.track === 'sharedMcp' ? join(laneDir, 'mcp-audit.jsonl') : undefined;
+  const apiKey = 'maka-benchmark-' + sessionId;
   const identity = { runId, sessionId, harness: adapter.id, logicalLane, scenario: spec.scenario };
   const lane = { identity, laneDir, artifactDir, workspaceDir, isolatedDir, mcpAuditPath, errors: [], segments: [] };
   try {
@@ -160,12 +179,13 @@ async function prepareLane({ output, adapter, spec, origin, admin, repeat, laneI
     await mkdir(isolatedDir, { mode: 0o700 });
     await admin.registerSession({
       ...identity, workspace: workspaceDir,
-      launchMode: adapter.shared.includes(spec.track) ? 'shared-daemon' : adapter.startDaemon ? 'warm-daemon' : 'cold',
+      launchMode: launchModeFor(adapter, spec.track),
+      ...(adapter.id === 'codex-app-server-ws' ? { credentialBinding: { unique_test_credential: apiKey } } : {}),
     });
     lane.registered = true;
     lane.context = {
       ...identity, repoRoot, prompt, track: spec.track, workspace: workspaceDir, isolatedDir,
-      scopedOrigin: origin, apiKey: 'maka-benchmark-' + sessionId, mcpAuditPath, tempDirs,
+      scopedOrigin: origin, apiKey, mcpAuditPath, tempDirs,
       resumeAfterKill: options.resumeAfterKill,
     };
   } catch (error) {
@@ -174,11 +194,11 @@ async function prepareLane({ output, adapter, spec, origin, admin, repeat, laneI
   return lane;
 }
 
-async function finalizeWhenIdle(admin, sessionId, proof) {
+async function finalizeWhenIdle(admin, sessionId) {
   const deadline = performance.now() + 2000;
   while (true) {
     try {
-      return await admin.finalizeSession(sessionId, proof);
+      return await admin.finalizeSession(sessionId);
     } catch (error) {
       // A killed client can exit before the server drops its response body.
       if (error.status !== 409 || !error.body.includes('in-flight attempts') || performance.now() >= deadline) throw error;
@@ -187,45 +207,58 @@ async function finalizeWhenIdle(admin, sessionId, proof) {
   }
 }
 
-async function exportSession(lane, admin, finalStep, observedMarkers) {
-  const { sessionId } = lane.identity;
-  const detailPath = join(lane.laneDir, 'mock-session.json');
-  const preliminary = await admin.getSessionDetailAll(sessionId);
-  const response = preliminary.items.findLast(item => item.stepId === finalStep.id
-    && item.purpose === 'main' && item.outcome === 'completed' && item.responseId);
-  const markers = finalStep.finalAnswer.expectMarkers ?? [];
-  const proof = response && observedMarkers.length === markers.length
-    ? { responseId: response.responseId, observedMarkers } : undefined;
-  let finalization;
-  // Even unsuccessful lanes must export and release their mock session.
-  if (proof) {
-    try {
-      finalization = await finalizeWhenIdle(admin, sessionId, proof);
-    } catch (error) {
-      if (error.status !== 422) throw error;
-      diagnose(lane.errors, 'Mock rejected completion proof', error);
-    }
-  }
-  try {
-    finalization ??= await finalizeWhenIdle(admin, sessionId);
-    const detail = await admin.getSessionDetailAll(sessionId, { finalization });
-    await json(detailPath, { ...detail, completionProof: detail.scenarioCompleted ? proof : null });
-    lane.sessionDetail = detail;
-    lane.completionProof = detail.scenarioCompleted ? proof : null;
-    lane.deletion = await admin.deleteSession(sessionId, { cursor: finalization.cursor, after: detail.nextCursor });
-    if (lane.deletion.deleted !== true) throw new Error('Mock did not acknowledge session deletion');
-  } catch (error) {
-    if (!lane.sessionDetail) await json(detailPath, { ...preliminary, completionProof: null });
-    throw error;
+function endLane(lane, admin, endNs = process.hrtime.bigint()) {
+  lane.endNs ??= endNs;
+  if (lane.registered && !lane.finalization) {
+    // Freeze the mock window now. The proof can be attached after reading the sealed export.
+    lane.finalization = finalizeWhenIdle(admin, lane.identity.sessionId).catch(error => {
+      diagnose(lane.errors, 'Mock session finalize', error);
+    });
   }
 }
 
-async function executeLane(lane, { adapter, options, monitor, abortBatch, sharedDaemon }) {
+async function exportSession(lane, admin, finalStep, observedMarkers, finalization) {
+  const { sessionId } = lane.identity;
+  const detailPath = join(lane.laneDir, 'mock-session.json');
+  const detail = await admin.getSessionDetailAll(sessionId, { finalization });
+  const response = detail.items.findLast(item => item.stepId === finalStep.id
+    && item.purpose === 'main' && item.outcome === 'completed' && item.responseId);
+  const markers = finalStep.finalAnswer.expectMarkers ?? [];
+  if (response && observedMarkers.length === markers.length) {
+    const proof = { responseId: response.responseId, observedMarkers };
+    try {
+      await admin.verifyFinalizedSession(sessionId, finalization, proof);
+      detail.scenarioCompleted = true;
+      lane.completionProof = proof;
+    } catch (error) {
+      diagnose(lane.errors, 'Mock rejected completion proof', error);
+    }
+  }
+  lane.sessionDetail = detail;
+  await json(detailPath, { ...detail, completionProof: lane.completionProof ?? null });
+  lane.deletion = await admin.deleteSession(sessionId, { cursor: finalization.cursor, after: detail.nextCursor });
+  if (lane.deletion.deleted !== true) throw new Error('Mock did not acknowledge session deletion');
+}
+
+async function executeLane(lane, { adapter, options, monitor, abortBatch, sharedDaemon, admin }) {
   if (!lane.context) return;
   let daemon;
+  let endNs;
+  lane.startNs = process.hrtime.bigint();
   try {
     monitor.signal.throwIfAborted();
     const ctx = { ...lane.context, monitor, abortBatch };
+    if (sharedDaemon?.runLane) {
+      const timeout = setTimeout(abortBatch, options.timeoutMs);
+      try {
+        const result = await sharedDaemon.runLane(ctx);
+        endNs = process.hrtime.bigint();
+        lane.segments.push({ code: 0, signal: null, termination: null, stderr: '', ...result });
+      } finally {
+        clearTimeout(timeout);
+      }
+      return;
+    }
     daemon = !sharedDaemon && adapter.startDaemon ? await adapter.startDaemon(ctx) : undefined;
     const invocation = await adapter.prepareInvocation({ ...ctx, daemonState: sharedDaemon ?? daemon });
     const processOptions = { ...invocation, monitor, timeoutMs: options.timeoutMs, onTimeout: abortBatch };
@@ -237,9 +270,11 @@ async function executeLane(lane, { adapter, options, monitor, abortBatch, shared
     if (proc.termination === 'sigkill' && options.resumeAfterKill) {
       lane.segments.push(await runMonitoredProcess(processOptions));
     }
+    endNs = BigInt(lane.segments.at(-1).endNs);
   } catch (error) {
     diagnose(lane.errors, 'Lane process', error);
   } finally {
+    endLane(lane, admin, endNs);
     if (daemon) {
       try {
         await adapter.stopDaemon(daemon);
@@ -255,6 +290,17 @@ async function recordLane(lane, { admin, spec, diskStateMib, termination }) {
   const proc = segments.at(-1);
   // Only the final invocation can supply completion markers after a restart.
   const agentOutputText = stripVTControlCharacters(proc?.stdout ?? '');
+  const finalStep = spec.steps.at(-1);
+  const observedMarkers = (finalStep.finalAnswer.expectMarkers ?? [])
+    .filter(marker => agentOutputText.includes(marker));
+  const finalization = await lane.finalization;
+  if (finalization) {
+    try {
+      await exportSession(lane, admin, finalStep, observedMarkers, finalization);
+    } catch (error) {
+      diagnose(lane.errors, 'Mock session export or cleanup', error);
+    }
+  }
   const processEvidence = await Promise.all(segments.map(async ({ stdout, stderr, ...metrics }, index) => {
     const prefix = 'segment-' + (index + 1);
     const stdoutLog = prefix + '.stdout.log';
@@ -278,25 +324,15 @@ async function recordLane(lane, { admin, spec, diskStateMib, termination }) {
     }
   }
 
-  const finalStep = spec.steps.at(-1);
-  const observedMarkers = (finalStep.finalAnswer.expectMarkers ?? [])
-    .filter(marker => agentOutputText.includes(marker));
-  if (lane.registered) {
-    try {
-      await exportSession(lane, admin, finalStep, observedMarkers);
-    } catch (error) {
-      diagnose(lane.errors, 'Mock session export or cleanup', error);
-    }
-  }
   const sessionDetail = lane.sessionDetail;
   const toolRounds = spec.steps.filter(step => !step.finalAnswer && !step.triggerCompaction
     && ![step.badToolCall, step.unknownTool].some(action => action && action.expectHandling !== 'toolError'));
   const result = reconcileLaneResult({
     laneConfig: { ...lane.identity, track: spec.track, expectedToolRounds: toolRounds.length },
+    spec, laneWallMs: lane.wallMs ?? (lane.startNs ? elapsedMs(lane.startNs, lane.endNs) : null),
     procResult: proc && {
       ...proc,
-      wallMs: segments.reduce((sum, segment) => sum + segment.wallMs, 0),
-      peakRssKib: Math.max(...segments.map(segment => segment.peakRssKib)),
+      peakRssKib: Math.max(...segments.map(segment => segment.peakRssKib ?? 0)),
     },
     workspaceProof,
     sessionDetail,
@@ -323,13 +359,7 @@ async function recordLane(lane, { admin, spec, diskStateMib, termination }) {
   return record;
 }
 
-function processWindow(lanes) {
-  const segments = lanes.flatMap(lane => lane.segments);
-  if (!segments.length) return null;
-  const starts = segments.map(segment => BigInt(segment.startNs));
-  const ends = segments.map(segment => BigInt(segment.endNs));
-  return Number(ends.reduce((a, b) => a > b ? a : b) - starts.reduce((a, b) => a < b ? a : b)) / 1e6;
-}
+const elapsedMs = (start, end = process.hrtime.bigint()) => Number(end - start) / 1e6;
 
 async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, options, signal, errors }) {
   const tempDirs = new Set();
@@ -339,7 +369,7 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
   const abortBatch = (reason = 'timeout') => batchController.abort(new Error(reason));
   const batchSignal = AbortSignal.any([signal, batchController.signal]);
   const shared = adapter.shared.includes(spec.track);
-  const useSharedProcess = adapter.prepareBatch
+  const useSharedProcess = shared && adapter.prepareBatch
     && !(options.sigkillAfterMs !== undefined && adapter.prepareInvocation);
   const batchArtifact = join('repeat-' + (repeat + 1), adapter.id);
   const sharedDir = join(output, batchArtifact, 'shared-state');
@@ -349,8 +379,11 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
   let daemon;
   let stopping = false;
   let resources;
-  let wallMs;
+  let daemonStartupMs = null;
   let sharedProcess;
+  let sharedStderr;
+  let driverEndNs;
+  const batchStartNs = process.hrtime.bigint();
   try {
     monitor.signal.throwIfAborted();
     const active = lanes.filter(lane => lane.context);
@@ -358,53 +391,54 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
       const ctx = { ...active[0].context, workspace: sharedDir, isolatedDir: sharedDir, monitor, abortBatch };
       const contexts = active.map(lane => lane.context);
       await mkdir(sharedDir);
-      if (useSharedProcess && options.sigkillAfterMs !== undefined) {
+      if ((useSharedProcess || !adapter.prepareInvocation) && options.sigkillAfterMs !== undefined) {
         throw new Error('SIGKILL injection requires a lane process');
       }
       if (adapter.startDaemon) {
         daemon = await adapter.startDaemon(ctx, contexts);
+        daemonStartupMs = elapsedMs(batchStartNs);
         void daemon.exited.then(() => {
           if (!stopping) abortBatch('shared_daemon_exited');
         });
       }
       if (useSharedProcess) {
         const invocation = await adapter.prepareBatch({ ...ctx, daemonState: daemon }, contexts);
-        const answers = new Map();
+        const pending = new Map(active.map(lane => [lane.identity.logicalLane, lane]));
         const proc = await runMonitoredProcess({
           ...invocation, timeoutMs: options.timeoutMs, monitor, onTimeout: abortBatch,
           onStdoutLine(line) {
             const row = JSON.parse(line);
-            if (answers.has(row.logicalLane)) throw new Error('Duplicate result from ' + row.logicalLane);
-            answers.set(row.logicalLane, row);
+            const lane = pending.get(row.logicalLane);
+            if (!lane) throw new Error('Unexpected shared driver result from ' + row.logicalLane);
+            pending.delete(row.logicalLane);
+            lane.wallMs = row.wallMs;
+            if (row.error) lane.errors.push(row.error);
+            lane.segments.push({ code: row.error ? 1 : 0, signal: null, termination: null,
+              stdout: row.answer ?? '', stderr: '' });
+            endLane(lane, admin);
           },
         });
-        wallMs = proc.wallMs;
+        driverEndNs = BigInt(proc.endNs);
         if (!proc.termination && (proc.code !== 0 || proc.stdinError)) {
           errors.push(adapter.id + ' shared process failed (' + (proc.stdinError ?? proc.signal ?? proc.code) + ')');
         }
         const { stdout, stderr, ...metrics } = proc;
         sharedProcess = { ...metrics, stderrLog: join(batchArtifact, 'shared.stderr.log') };
-        await writeFile(join(output, sharedProcess.stderrLog), stderr);
-        for (const lane of active) {
-          const answer = answers.get(lane.identity.logicalLane);
-          if (!answer && proc.code === 0) lane.errors.push('Shared process did not return a lane result');
-          if (answer?.error) lane.errors.push(answer.error);
-          lane.segments.push({
-            ...proc, stdout: answer?.answer ?? '', stderr: '', wallMs: answer?.wallMs ?? proc.wallMs,
-            ...(answer ? { code: answer.error ? 1 : 0, signal: null, termination: null } : {}),
-            stdoutTruncated: false, stderrTruncated: false,
-            peakRssKib: 0, peakProcessCount: 0, samples: [],
-          });
+        sharedStderr = stderr;
+        for (const lane of pending.values()) {
+          if (proc.code === 0) lane.errors.push('Shared process did not return a lane result');
+          lane.segments.push({ ...proc, stdout: '', stderr: '', peakRssKib: 0, samples: [] });
+          endLane(lane, admin, driverEndNs);
         }
       }
     }
     if (!useSharedProcess) {
-      await Promise.all(lanes.map(lane => executeLane(lane, { adapter, options, monitor, abortBatch, sharedDaemon: daemon })));
-      wallMs = processWindow(lanes);
+      await Promise.all(active.map(lane => executeLane(lane, { adapter, options, monitor, abortBatch, sharedDaemon: daemon, admin })));
     }
   } catch (error) {
     for (const lane of lanes) diagnose(lane.errors, 'Batch process', error);
   } finally {
+    for (const lane of lanes) endLane(lane, admin);
     stopping = true;
     if (daemon) {
       try {
@@ -412,6 +446,12 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
       } catch (error) {
         for (const lane of lanes) diagnose(lane.errors, 'Daemon shutdown', error);
       }
+    }
+    try {
+      if (sharedProcess) await writeFile(join(output, sharedProcess.stderrLog), sharedStderr);
+      if (daemon) await writeFile(join(output, batchArtifact, 'daemon.stderr.log'), daemon.stderr);
+    } catch (error) {
+      diagnose(errors, 'Shared driver log write', error);
     }
     try {
       resources = await monitor.close();
@@ -432,20 +472,30 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
     if (result.status === 'fulfilled') records.push(result.value);
     else diagnose(errors, 'Could not record ' + lanes[index].artifactDir, result.reason);
   }
+  const batchEndNs = lanes.reduce((end, { endNs }) => endNs > end ? endNs : end, driverEndNs ?? batchStartNs);
+  const batchMakespanMs = elapsedMs(batchStartNs, batchEndNs);
+  const { median: medianLaneWallMs, p95: p95LaneWallMs } = distribution(records, 'laneWallMs');
   const successfulLanes = records.filter(row => row.success).length;
   const completedToolRounds = records.reduce((sum, lane) => sum + (lane.completedToolRounds ?? 0), 0);
   return { records, batch: {
     repeat: repeat + 1, harness: adapter.id, lanes: options.lanes, successfulLanes,
-    successRate: successfulLanes / options.lanes, termination, wallMs: wallMs ?? null, completedToolRounds,
-    throughputTurnsPerSec: wallMs > 0 ? completedToolRounds * 1000 / wallMs : null, sharedProcess, ...resources,
+    successRate: successfulLanes / options.lanes, termination, completedToolRounds,
+    batchMakespanMs, medianLaneWallMs, p95LaneWallMs, daemonStartupMs,
+    effectiveTurnsPerSec: batchMakespanMs > 0 ? completedToolRounds * 1000 / batchMakespanMs : null,
+    sharedProcess, ...resources,
   } };
 }
 
-async function benchmark({ scenario, adapters, output, options, signal, calibrate }) {
+async function benchmark({ scenario, adapters, provenance, output, options, signal, calibrate }) {
   const { source: spec, path } = scenario;
   const runId = randomUUID();
-  const candidates = adapters.map(({ id, protocol, launchMode, supportedTracks, shared }) => ({
-    id, protocol, launchMode, supportedTracks, sharedTracks: shared,
+  const plannedStdoutBytes = spec.steps.flatMap(step => step.parallelBatch ?? [step])
+    .reduce((bytes, action) => bytes + (action.largeOutput?.bytes ?? 0), 0);
+  // Leave room for the planned stdout plus JSON escaping, messages and tool schemas.
+  const promptBudgetBytes = 2 * plannedStdoutBytes;
+  const maxSessionPromptBytes = promptBudgetBytes > 8 * 1024 ** 2 ? promptBudgetBytes : undefined;
+  const candidates = adapters.map(adapter => ({
+    ...candidateMetadata(adapter, spec.track, options.resumeAfterKill), ...provenance.candidates.get(adapter.id),
   }));
   const batches = [];
   for (let repeat = 0; repeat < options.runs; repeat++) {
@@ -455,7 +505,8 @@ async function benchmark({ scenario, adapters, output, options, signal, calibrat
   }
   const manifest = {
     runId, scenario: spec.scenario, track: spec.track, scenarioPath: path,
-    startedAt: new Date().toISOString(), candidates, batches, ...options, mockBinary: null,
+    startedAt: new Date().toISOString(), candidates, batches, maxSessionPromptBytes, ...options,
+    gitHead: provenance.gitHead, mockBinary: provenance.mockBinary, mockVersion: provenance.mockVersion,
   };
   const records = [];
   const batchMetrics = [];
@@ -467,13 +518,13 @@ async function benchmark({ scenario, adapters, output, options, signal, calibrat
   let discovery;
   let admin;
   try {
-    manifest.mockBinary = resolveMockAiBinary(repoRoot, options.mockBin);
     mock = await startMockAi({
       binary: manifest.mockBinary, scenarioPath: path,
       latencyProfile: options.latencyProfile, providerDialect: options.providerDialect,
       extraArgs: [
         ...(options.wire?.chunkChars ? ['--chunk-chars', String(options.wire.chunkChars)] : []),
         ...(options.wire?.wirePoison ? ['--wire-poison'] : []),
+        ...(maxSessionPromptBytes ? ['--max-session-prompt-bytes', String(maxSessionPromptBytes)] : []),
       ],
     });
     server.origin = mock.baseUrl;
@@ -495,9 +546,9 @@ async function benchmark({ scenario, adapters, output, options, signal, calibrat
       });
       records.push(...batchRecords);
       batchMetrics.push(batch);
-      if (calibrate && batch.wallMs > 0) {
-        const { wallMs, successfulLanes: verifiedLanes } = batch;
-        calibration = { wallMs, verifiedLanes, verifiedLanesPerSecond: 1000 * verifiedLanes / wallMs };
+      if (calibrate && batch.batchMakespanMs > 0) {
+        const { batchMakespanMs, successfulLanes: verifiedLanes } = batch;
+        calibration = { batchMakespanMs, verifiedLanes, verifiedLanesPerSecond: 1000 * verifiedLanes / batchMakespanMs };
       }
     }
   } catch (error) {
@@ -536,8 +587,8 @@ async function benchmark({ scenario, adapters, output, options, signal, calibrat
   let report = renderMarkdownReport(manifest, summary, records, batchMetrics);
   if (calibrate && calibration) {
     report += '\n## Calibration\n\n' + calibration.verifiedLanesPerSecond.toFixed(2)
-      + ' verified lanes/s over the ' + calibration.wallMs.toFixed(1)
-      + ' ms batch process window.\n';
+      + ' verified lanes/s over the ' + calibration.batchMakespanMs.toFixed(1)
+      + ' ms batch makespan.\n';
     if (server.metrics) {
       const { totalRequests, ttftMs, turnDurationMs, abandonedStreams } = server.metrics;
       report += '\nMock handled ' + (totalRequests - server.metricsBefore.totalRequests)
@@ -564,13 +615,13 @@ const ms = value => value == null ? '—' : value.toFixed(1);
 
 function overview(rows) {
   const lines = [
-    '| Scenario | Track | Adapter | Result | Wall ms (median) | Mock union ms | Outside mock ms |',
+    '| Scenario | Track | Adapter | Result | Lane wall ms (median) | Mock union ms | Outside mock ms |',
     '| --- | --- | --- | --- | ---: | ---: | ---: |',
   ];
   for (const { scenario, track, harness, result, summary } of rows) {
     lines.push('| ' + [
       scenario, track, harness, result,
-      ms(summary?.wallMs.median), ms(summary?.mockUnionMs.median), ms(summary?.outsideMockWallMs.median),
+      ms(summary?.medianLaneWallMs), ms(summary?.mockUnionMs.median), ms(summary?.outsideMockWallMs.median),
     ].map(markdown).join(' | ') + ' |');
   }
   return lines.join('\n');
@@ -582,7 +633,7 @@ function overviewRow(scenario, track, harness, summary) {
   return { scenario, track, harness, result, summary };
 }
 
-async function matrix({ scenarios, adapters, output, options, signal }) {
+async function matrix({ scenarios, adapters, provenance, output, options, signal }) {
   const rows = [];
   const links = [];
   let passed = true;
@@ -598,7 +649,7 @@ async function matrix({ scenarios, adapters, output, options, signal }) {
     if (compatible.length) {
       const scenarioOutput = join(output, folder);
       await mkdir(scenarioOutput);
-      const result = await benchmark({ scenario, adapters: compatible, output: scenarioOutput, options, signal });
+      const result = await benchmark({ scenario, adapters: compatible, provenance, output: scenarioOutput, options, signal });
       summary = result.summary;
       passed &&= result.passed;
       links.push('- ' + markdown(name) + ' [' + folder + '/report.md](' + folder + '/report.md)'
@@ -620,7 +671,7 @@ async function matrix({ scenarios, adapters, output, options, signal }) {
 function stressConfig(values) {
   const suites = values.suite === 'all' ? stressSuites : [values.suite];
   if (suites.some(suite => !stressSuites.includes(suite))) throw new Error('Invalid --suite. See stress --help.');
-  const steps = csv(values.steps ?? '4,8,16,32,64,128', 'steps').map(step => integer(step, 'steps'));
+  const steps = csv(values.steps ?? defaultCliffSteps, 'steps').map(step => integer(step, 'steps'));
   if (steps.some((lanes, index) => index > 0 && lanes <= steps[index - 1])) {
     throw new Error('--steps must be strictly increasing');
   }
@@ -629,7 +680,7 @@ function stressConfig(values) {
   const turns = integer(values.turns, 'turns');
   if (turns > 1023) throw new Error('--turns must be at most 1023');
   if (suites.includes('chaos-storm') && turns < 5) throw new Error('chaos-storm needs at least 5 turns');
-  const parallel = integer(values.parallel, 'parallel', 16, 4);
+  const parallel = integer(values.parallel, 'parallel', undefined, 4);
   if (parallel > 32) throw new Error('--parallel must be at most 32');
   const outputBytes = integer(values['output-bytes'], 'output-bytes');
   if (outputBytes > 1024 ** 2) throw new Error('--output-bytes must be at most 1 MiB (1048576)');
@@ -637,19 +688,25 @@ function stressConfig(values) {
     chunkChars: integer(values['chunk-chars'], 'chunk-chars', 16), wirePoison: values['wire-poison'] ?? false };
 }
 
-async function stress({ config, adapters, output, options, signal }) {
+async function stress({ config, adapters, provenance, output, options, signal }) {
   let passed = true;
   for (const suite of config.suites) {
     if (signal.aborted) break;
     const suiteDir = join(output, suite);
     await mkdir(suiteDir);
-    const scenario = { path: join(suiteDir, 'scenario.json'), source: generateStressScenario(suite, config) };
+    const workload = stressParameters(suite, config);
+    const scenario = { path: join(suiteDir, 'scenario.json'), source: generateStressScenario(suite, workload) };
     await json(scenario.path, scenario.source);
     const wire = suite === 'firehose' || suite === 'chaos-storm' || config.wirePoison ? {
       chunkChars: suite === 'firehose' ? config.chunkChars : undefined,
       retryAfterMs: suite === 'chaos-storm' ? 80 : undefined, wirePoison: config.wirePoison || suite === 'chaos-storm',
     } : undefined;
-    const settings = { ...options, wire,
+    const timeoutMs = options.timeoutMs ?? (suite === 'chaos-storm' ? 90_000 : defaultTimeoutMs);
+    const maxClusterRssGib = options.maxClusterRssGib ?? (suite === 'cliff-ramp' ? 16 : defaultClusterRssGib);
+    const settings = { ...options, timeoutMs, maxClusterRssGib, wire, stress: {
+      suite, ...workload,
+      timeoutMs, rssRailGiB: maxClusterRssGib, tiers: config.steps,
+    },
       latencyProfile: suite === 'firehose' ? 'instant' : config.latency,
       lanes: options.lanes ?? (['chaos-storm', 'firehose'].includes(suite) ? 8 : 1),
     };
@@ -660,7 +717,7 @@ async function stress({ config, adapters, output, options, signal }) {
           const stageDir = join(suiteDir, relative);
           await mkdir(stageDir, { recursive: true });
           const result = await benchmark({
-            scenario, adapters: [getAdapter(harness)], output: stageDir, options: { ...settings, lanes }, signal,
+            scenario, adapters: [getAdapter(harness)], provenance, output: stageDir, options: { ...settings, lanes }, signal,
           });
           const [batch] = result.batches;
           return { ...batch, lanes, passed: result.passed, errors: result.errors, report: join(relative, 'report.md') };
@@ -674,7 +731,7 @@ async function stress({ config, adapters, output, options, signal }) {
       console.log(report);
       passed &&= leaderboard.every(row => !row.breakingPoint);
     } else {
-      const result = await benchmark({ scenario, adapters, output: suiteDir, options: settings, signal });
+      const result = await benchmark({ scenario, adapters, provenance, output: suiteDir, options: settings, signal });
       console.log(overview(adapters.map(adapter => overviewRow(
         suite, scenario.source.track, adapter.id, result.summary.find(row => row.harness === adapter.id),
       ))));
@@ -702,14 +759,18 @@ async function main(args, signal) {
   }
 
   const calibrate = command === 'calibrate';
+  const isStress = command === 'stress';
   const adapters = calibrate ? [getAdapter('ref-agent')] : csv(values.harnesses, 'harnesses').map(getAdapter);
-  const maxClusterRssGib = Number(values['max-cluster-rss-gib'] ?? 32);
-  if (!Number.isFinite(maxClusterRssGib) || maxClusterRssGib <= 0) throw new Error('Invalid --max-cluster-rss-gib');
+  const rssCap = values['max-cluster-rss-gib'];
+  const maxClusterRssGib = rssCap === undefined ? undefined : Number(rssCap);
+  if (maxClusterRssGib !== undefined && (!Number.isFinite(maxClusterRssGib) || maxClusterRssGib <= 0)) {
+    throw new Error('Invalid --max-cluster-rss-gib');
+  }
   const options = {
-    maxClusterRssGib,
-    lanes: integer(values.lanes, 'lanes', command === 'stress' ? undefined : calibrate ? 16 : 1),
+    maxClusterRssGib: maxClusterRssGib ?? (isStress ? undefined : defaultClusterRssGib),
+    lanes: integer(values.lanes, 'lanes', isStress ? undefined : calibrate ? 16 : 1),
     runs: integer(values.runs, 'runs', 1),
-    timeoutMs: integer(values['timeout-ms'], 'timeout-ms', 120_000),
+    timeoutMs: integer(values['timeout-ms'], 'timeout-ms', isStress ? undefined : defaultTimeoutMs),
     sigkillAfterMs: integer(values['sigkill-after-ms'], 'sigkill-after-ms', undefined, 0),
     resumeAfterKill: values['resume-after-kill'] ?? false,
     latencyProfile: values['latency-profile'] ?? 'instant',
@@ -720,14 +781,29 @@ async function main(args, signal) {
     throw new Error('--resume-after-kill requires --sigkill-after-ms');
   }
   if (options.sigkillAfterMs >= options.timeoutMs) throw new Error('--sigkill-after-ms must be less than --timeout-ms');
-  if (command === 'stress') {
+  const provenance = async () => {
+    const mockBinary = resolveMockAiBinary(repoRoot, options.mockBin);
+    const [mockVersion, probes, git] = await Promise.all([
+      probeMockAiVersion(mockBinary), probeAllAdapters({ repoRoot, filter: adapters.map(adapter => adapter.id) }),
+      exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot }),
+    ]);
+    return {
+      gitHead: git.stdout.trim(),
+      mockBinary, mockVersion,
+      candidates: new Map(probes.map(({ id, binaryPath, version, reason }) => [
+        id, { binaryPath: binaryPath ?? null, cliVersion: version ?? null, versionProbeError: reason },
+      ])),
+    };
+  };
+
+  if (isStress) {
     const config = stressConfig(values);
-    return withOutput(values.output, output => stress({ config, adapters, output, options, signal }));
+    return withOutput(values.output, async output => stress({ config, adapters, provenance: await provenance(), output, options, signal }));
   }
   if (command === 'matrix') {
     const names = values.scenarios === undefined ? builtIns : csv(values.scenarios, 'scenarios');
     const scenarios = await Promise.all(names.map(scenarioConfig));
-    return withOutput(values.output, output => matrix({ scenarios, adapters, output, options, signal }));
+    return withOutput(values.output, async output => matrix({ scenarios, adapters, provenance: await provenance(), output, options, signal }));
   }
 
   const scenario = await scenarioConfig(values.scenario ?? (calibrate ? 'smoke-edit' : undefined));
@@ -737,7 +813,7 @@ async function main(args, signal) {
     }
   }
   return withOutput(values.output, async output => {
-    const result = await benchmark({ scenario, adapters, output, options, signal, calibrate });
+    const result = await benchmark({ scenario, adapters, provenance: await provenance(), output, options, signal, calibrate });
     console.log(overview(adapters.map(adapter => overviewRow(
       scenario.source.scenario, scenario.source.track, adapter.id,
       result.summary.find(row => row.harness === adapter.id),

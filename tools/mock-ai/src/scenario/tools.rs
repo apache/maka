@@ -420,7 +420,29 @@ impl ToolCatalog {
             .iter()
             .filter(|tool| tool.kind == ToolKind::Function && tool.schema.is_some())
             .collect();
-        candidates.sort_by(|a, b| a.name.cmp(&b.name));
+        let is_standard = |tool: &ToolDeclaration| {
+            matches!(
+                tool.base_name()
+                    .to_ascii_lowercase()
+                    .trim_start_matches("bench_"),
+                "read"
+                    | "read_file"
+                    | "write"
+                    | "write_file"
+                    | "edit"
+                    | "edit_file"
+                    | "bash"
+                    | "shell"
+                    | "shell_command"
+                    | "exec_command"
+                    | "exec_shell"
+            )
+        };
+        candidates.sort_by(|a, b| {
+            is_standard(b)
+                .cmp(&is_standard(a))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         for tool in candidates {
             let schema = tool.schema.as_ref().expect("candidate has schema");
             let validator = cache
@@ -995,11 +1017,13 @@ fn code_mode_source(
     const result = await tools.{tool}({input});
     if (result.value?.output) {{
       const {{stdout, stderr, ...metadata}} = result.value.output;
-      result.value.output = metadata;
+      const stdoutProof = stdout?.match(/(?:^|\\n)({marker}\\d+)\\r?(?:\\n|$)/)?.[1];
+      result.value.output = {{...metadata, stdoutProof}};
       shellStreams[{slot}] = [stdout, stderr];
     }}
     return {{slot:{slot}, result}};
-  }})(),"
+  }})(),",
+                marker = super::output::BYTE_MARKER,
             )
             .expect("writing to String");
             continue;

@@ -769,6 +769,7 @@ async fn harness_titles_take_the_side_path_and_user_title_requests_complete_the_
             attempt: 1,
             at: Default::default(),
             emit: FaultKind::Http429,
+            retry_after_ms: None,
         });
     let server = MockAiBuilder::new().scenario(spec).start().await.unwrap();
     let origin = server.origin_url();

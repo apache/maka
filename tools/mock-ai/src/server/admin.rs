@@ -530,7 +530,31 @@ fn session_detail(
     } else {
         detail.next_cursor = after.max(detail.summary.attempts);
     }
+    let scenario = state.scenario.as_ref();
+    let scenario_audit = scenario
+        .and_then(|scenario| scenario.session_audit(&id.0))
+        .unwrap_or_default();
+    let injected_faults: Vec<_> = scenario
+        .into_iter()
+        .flat_map(|scenario| &scenario.spec().faults)
+        .map(|fault| {
+            let mut entry = json!(fault);
+            entry["triggered_count"] = json!(
+                detail
+                    .measurements
+                    .fault_hits
+                    .get(&fault.id())
+                    .copied()
+                    .unwrap_or(0)
+            );
+            entry
+        })
+        .collect();
     let mut response = json!(detail);
+    response["transport_retries"] = json!(scenario_audit.transport_retries);
+    response["tool_error_recoveries"] = json!(scenario_audit.tool_error_recoveries);
+    response["large_output_verified"] = json!(scenario_audit.large_output_verified);
+    response["injected_faults"] = json!(injected_faults);
     response["registration"] = metadata;
     response["compactions"] = json!(compactions);
     response["attribution"] = json!(attribution);
@@ -766,6 +790,7 @@ mod tests {
                 attempt: 1,
                 at: Default::default(),
                 emit: FaultKind::Http429,
+                retry_after_ms: None,
             });
         let server = MockAiBuilder::new()
             .scenario(scenario)
@@ -930,6 +955,88 @@ mod tests {
         assert_eq!(
             client.get(&endpoint).send().await.unwrap().status(),
             StatusCode::NOT_FOUND
+        );
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scenario_retry_hints_match_http_and_websocket_errors() {
+        let scenario = ScenarioSpec::from_json_str(
+            r#"{
+            "version": 1, "scenario": "fixture", "seed": 1, "fixture": "test", "track": "native",
+            "steps": [{"id": "done", "finalAnswer": {"text": "finished"}}],
+            "faults": [
+                {"step":"done","attempt":1,"emit":"http429"},
+                {"step":"done","attempt":2,"emit":"http503","retryAfterMs":1250},
+                {"step":"done","attempt":3,"emit":"http429","retryAfterMs":0},
+                {"step":"done","attempt":99,"emit":"disconnect"}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let server = MockAiBuilder::new()
+            .scenario(scenario)
+            .start()
+            .await
+            .unwrap();
+        let origin = server.origin_url();
+        let client = Client::new();
+        register(&client, &origin, "http", "codex").await;
+        register(&client, &origin, "ws", "codex").await;
+        let url = format!("{origin}/s/run/http/v1/responses");
+        let ws_url = format!("{}/s/run/ws/v1/responses", origin.replacen("http", "ws", 1));
+        let request = json!({"model":"gpt-5","input":"run fixture"});
+        let frame = json!({"type":"response.create","model":"gpt-5","input":"run fixture"});
+        for (status, headers) in [
+            (429, json!({"retry-after-ms":"80","retry-after":"1"})),
+            (503, json!({"retry-after-ms":"1250","retry-after":"2"})),
+            (429, Value::Null),
+        ] {
+            let response = post(&client, &url, request.clone()).await;
+            assert_eq!(response.status(), status);
+            for name in ["retry-after-ms", "retry-after"] {
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(name)
+                        .map(|value| value.to_str().unwrap()),
+                    headers[name].as_str()
+                );
+            }
+            let _ = response.bytes().await.unwrap();
+            let mut ws = connect_async(&ws_url).await.unwrap().0;
+            ws.send(Message::text(frame.to_string())).await.unwrap();
+            let message = ws.next().await.unwrap().unwrap();
+            let error: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(error["type"], "error");
+            assert_eq!(error["status"], status);
+            assert_eq!(error["headers"], headers);
+        }
+        body(post(&client, &url, request.clone()).await, StatusCode::OK).await;
+        let detail = body(
+            client
+                .get(format!("{origin}/admin/sessions/http?after=4"))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(detail["items"], json!([]));
+        assert_eq!(detail["transport_retries"], 3);
+        assert_eq!(
+            detail["last_main_request_wire_bytes"],
+            request.to_string().len()
+        );
+        assert_eq!(detail["last_main_request_effective_bytes"], 13);
+        assert_eq!(
+            detail["injected_faults"],
+            json!([
+                {"step":"done","attempt":1,"at":"beforeHeaders","emit":"http429","triggered_count":1},
+                {"step":"done","attempt":2,"at":"beforeHeaders","emit":"http503","retryAfterMs":1250,"triggered_count":1},
+                {"step":"done","attempt":3,"at":"beforeHeaders","emit":"http429","retryAfterMs":0,"triggered_count":1},
+                {"step":"done","attempt":99,"at":"beforeHeaders","emit":"disconnect","triggered_count":0},
+            ])
         );
         server.shutdown().await;
     }

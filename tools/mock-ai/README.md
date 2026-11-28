@@ -111,3 +111,23 @@ Attribution reports `mockServiceSumNs` across attempts, `mockUnionNs` for the
 wall time covered by at least one attempt, and `outsideMockWallNs` for the rest
 of the session window. `POST /admin/reset` returns `409` while benchmark sessions
 remain registered.
+
+Scheduled `http429` and `http503` faults default to `retryAfterMs: 80`.
+A positive override sets both `Retry-After-Ms` and `Retry-After` (rounded up
+to seconds), including the equivalent lowercase keys in Responses WS error
+`headers`. Set `retryAfterMs: 0` to omit both hints.
+
+Session detail exports also include:
+
+| Field | Meaning |
+| --- | --- |
+| `transport_retries` | Replays after a scheduled 429, 503, EOF, or disconnect. Ordinary receipt replays don't count. |
+| `injected_faults` | Scheduled fault definitions in spec order, each with a `triggered_count`, including zero-hit faults. |
+| `tool_error_recoveries` | Accepted bad-argument and unknown-tool recoveries. `confirmedCallIds` includes a bad call settled by explicit client-side rejection, even though it did not execute. |
+| `large_output_verified` | Number of accepted large-output actions with observed stdout bytes or a matching byte marker, and a successful exit when reported. |
+| `last_main_request_wire_bytes`, `last_main_request_effective_bytes` | Request body bytes and effective history bytes (including resolved parent history) of the last parsed main request. Both are null before one is observed. |
+
+These are session totals, not page totals. For truncated output, the mock needs
+a matching marker or a readable local archive under the registered workspace
+or its sibling `isolated/` directory; an opaque archive reference or a preview
+by itself does not prove execution.

@@ -23,10 +23,11 @@ import { createHash } from 'node:crypto';
 import { ClusterMonitor, runMonitoredProcess } from './proc-monitor.mjs';
 import { access, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { reconcileLaneResult } from './report.mjs';
 import { generateStressScenario } from './stress.mjs';
 import { resolveMockAiBinary } from './mock-client.mjs';
 
@@ -118,10 +119,22 @@ test('preflight reports all adapters and runs the version probe in isolated HOME
   const { stdout } = await invoke(['preflight', '--json'], { env });
   const probes = JSON.parse(stdout);
   assert.deepEqual(probes.map(probe => probe.id), [
-    'ref-agent', 'maka-direct', 'maka-codemode', 'claude', 'codex-ws', 'codex-http',
+    'ref-agent', 'maka-direct', 'maka-codemode', 'claude', 'codex-ws', 'codex-http', 'codex-app-server-ws',
     'opencode-cold', 'opencode-attach', 'pi', 'pi-durable', 'dim', 'dsh', 'zcode',
     'kimi-openai', 'kimi-responses', 'kimi-anthropic',
-    'maka-host-direct', 'maka-host-codemode', 'opencode-serve', 'pi-durable-shared',
+    'maka-host-direct', 'maka-host-codemode', 'maka-acp-direct', 'maka-acp-codemode', 'opencode-serve', 'pi-durable-shared',
+    'opencode-serve-api', 'dim-acp', 'dsh-acp', 'kimi-acp', 'zcode-app-server',
+  ]);
+  const sharedServers = ['opencode-serve-api', 'dim-acp', 'dsh-acp', 'kimi-acp', 'zcode-app-server'];
+  assert.deepEqual(probes.filter(probe => sharedServers.includes(probe.id))
+    .map(({ id, supportedTracks, sharedTracks, launchMode, daemonOwner, persistenceMode, configuredContextWindow }) =>
+      [id, supportedTracks, sharedTracks, launchMode, daemonOwner, persistenceMode, configuredContextWindow]),
+  [
+    ['opencode-serve-api', ['native'], ['native'], 'shared-daemon', 'driver', 'host-store', 1_047_576],
+    ['dim-acp', ['native'], ['native'], 'shared-daemon', 'driver', 'host-store', 'default'],
+    ['dsh-acp', ['native'], ['native'], 'shared-daemon', 'driver', 'host-store', 1_000_000],
+    ['kimi-acp', ['native'], ['native'], 'shared-daemon', 'driver', 'host-store', 1_047_576],
+    ['zcode-app-server', ['native'], ['native'], 'shared-daemon', 'driver', 'host-store', 1_047_576],
   ]);
   const claude = probes.find(probe => probe.id === 'claude');
   assert.equal(claude.binaryPath, join(bin, 'claude'));
@@ -144,6 +157,9 @@ test('smoke-edit runs four concurrent lanes per repeat and exports proof before 
   const manifest = await readJson(join(output, 'manifest.json'));
   assert.equal(manifest.runId, results.runId);
   assert.equal(manifest.mockBinary, mockBinary);
+  assert.equal(manifest.gitHead, (await exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot })).stdout.trim());
+  assert.deepEqual(manifest.candidates.map(({ id, launchMode, cliVersion, configuredContextWindow }) =>
+    [id, launchMode, cliVersion, configuredContextWindow]), [['ref-agent', 'cold-cli', process.version, 'default']]);
   assert.equal(results.lanes.length, 8);
   assert.equal(new Set(results.lanes.map(lane => lane.sessionId)).size, 8);
   assert.equal(results.summary[0].verifiedWorkRate, 1);
@@ -159,6 +175,7 @@ test('smoke-edit runs four concurrent lanes per repeat and exports proof before 
       const { dir, detail, evidence } = await laneEvidence(output, lane, ['SMOKE_EDIT_OK']);
       assert.equal(await readFile(join(dir, 'workspace', 'src', 'lib.rs'), 'utf8'), readySource);
       assert.equal(lane.completedToolRounds, 3);
+      assert.equal(lane.outsideMockWallMs, lane.laneWallMs - lane.mockUnionMs);
       assert.deepEqual(detail.violations, []);
       const [segment] = evidence.process;
       assert.equal(segment.code, 0);
@@ -219,7 +236,7 @@ test('long-compaction adopts the returned checkpoint and reduces request context
   assert.match(issued.checkpointId, /^cmp_/);
   assert.equal(adopted.adoptedCheckpointId, issued.checkpointId);
   assert.equal(adopted.purpose, 'main');
-  assert.ok(lane.promptBytesPeak >= 131072 && lane.promptBytesFinal < 65536);
+  assert.ok(lane.promptBytesPeak >= 131072 && lane.lastRequestEffectiveBytes < 65536);
   assert.equal(results.server.metrics.contextOverflowsEmitted, 1);
   await assertCleanServer(results);
 });
@@ -233,7 +250,7 @@ test('matrix rotates candidates and distinguishes an unavailable compatible adap
   const { stdout } = await invoke([
     'matrix', '--scenarios', 'smoke-edit,mcp-smoke-edit', '--harnesses', 'pi,ref-agent',
     '--runs', '2', '--mock-bin', mockBinary, '--output', output,
-  ], { env: { ...process.env, PATH: bin }, expectedCode: 1 });
+  ], { env: { ...process.env, PATH: [bin, '/usr/bin', '/bin'].join(delimiter) }, expectedCode: 1 });
   assert.match(stdout, /\| mcp-smoke-edit \| sharedMcp \| pi \| N\/A \(unsupported track\) \|/);
   const report = await readFile(join(output, 'matrix-report.md'), 'utf8');
   assert.match(report, /\| smoke-edit \| native \| pi \| 0\/2 passed \|/);
@@ -290,44 +307,59 @@ async function runStress(t, suite, args, { harnesses = 'ref-agent', ...options }
   return { output: join(output, suite), result };
 }
 
+test('default deep-grind schedules 200 tool rounds with 40 large outputs', () => {
+  const deep = generateStressScenario('deep-grind').steps.slice(0, -1);
+  assert.equal(deep.length, 200);
+  assert.deepEqual(deep.filter(step => step.largeOutput).map(step => step.largeOutput.bytes), Array(40).fill(65_536));
+});
+
 test('deep-grind generates real filesystem work and measures history growth', async t => {
   const { output } = await runStress(t, 'deep-grind', ['--turns', '10', '--output-bytes', '16384']);
   const { version, fixture, steps } = await readJson(join(output, 'scenario.json'));
   assert.equal(version, 1);
   assert.equal(fixture, 'deep-grind-v1');
   assert.deepEqual(steps.filter(step => step.largeOutput).map(step => step.id), ['turn-5', 'turn-10']);
-  assert.deepEqual(generateStressScenario('deep-grind', { turns: 10 }),
-    await readJson(join(output, 'scenario.json')));
   const results = await readJson(join(output, 'results.json'));
   const [lane] = results.lanes;
-  const { dir } = await laneEvidence(output, lane, ['DEEP_GRIND_OK']);
+  const { dir, detail } = await laneEvidence(output, lane, ['DEEP_GRIND_OK']);
+  const { stress } = await readJson(join(output, 'manifest.json'));
+  assert.deepEqual(stress, { suite: 'deep-grind', turns: 10, parallel: 16, outputBytes: 16384,
+    timeoutMs: 120000, rssRailGiB: 32, tiers: [4, 8, 16, 32, 64, 128, 256, 512, 1024] });
+  assert.deepEqual([lane.largeOutputTurns.completed, lane.largeOutputTurns.total], [2, 10]);
+  const lastMain = detail.attribution.promptBytesTrajectory.findLast(item => item.purpose === 'main');
+  assert.equal(lane.lastRequestWireBytes, detail.last_main_request_wire_bytes ?? lastMain.requestWireBytes);
+  assert.equal(lane.lastRequestEffectiveBytes, detail.last_main_request_effective_bytes ?? lastMain.effectiveContextBytes);
+  assert.match(await readFile(join(output, 'report.md'), 'utf8'), /2\/10 \(2 large-output rounds planned\)/);
   assert.equal(await readFile(join(dir, 'workspace', 'state-6.txt'), 'utf8'), 'state=edited-8\n');
   assert.equal(lane.completedToolRounds, 10);
-  assert.ok(lane.promptBytesFinal > 32_768);
+  assert.ok(lane.lastRequestEffectiveBytes > 32_768);
   const { intervalsMs, headMedianMs, tailMedianMs, degradationRatio } = lane.turnLatencyCurve;
   assert.equal(intervalsMs.length, 10);
   assert.equal(degradationRatio, tailMedianMs / headMedianMs);
   await assertCleanServer(results);
 });
 
-test('burst-flood runs independent calls with UTF-8 output and samples the live cluster', async t => {
-  const { output } = await runStress(t, 'burst-flood', [
-    '--turns', '2', '--parallel', '8', '--lanes', '2', '--output-bytes', '524288',
-  ]);
+test('default burst-flood verifies 256 tool receipts and 8 MiB of output with the watchdog active', async t => {
+  const { output } = await runStress(t, 'burst-flood', []);
+  const manifest = await readJson(join(output, 'manifest.json'));
+  assert.equal(manifest.timeoutMs, 120_000);
+  assert.equal(manifest.maxSessionPromptBytes, 16 * 1024 ** 2);
   const results = await readJson(join(output, 'results.json'));
   const [batch] = results.batches;
-  assert.equal(batch.completedToolRounds, 4);
-  assert.equal(batch.throughputTurnsPerSec, 4_000 / batch.wallMs);
+  assert.equal(batch.completedToolRounds, 8);
+  assert.equal(batch.effectiveTurnsPerSec, 8_000 / batch.batchMakespanMs);
+  assert.ok(batch.batchMakespanMs >= batch.p95LaneWallMs);
+  assert.equal(batch.daemonStartupMs, null);
   assert.ok(batch.peakClusterRssMib > 0);
   assert.ok(batch.peakClusterProcessCount >= 2);
-  assert.deepEqual(Object.keys(batch.diskStateMib).sort(), ['lane-1', 'lane-2']);
-  for (const lane of results.lanes) {
-    const { dir, detail } = await laneEvidence(output, lane, ['BURST_FLOOD_OK']);
-    assert.equal(new Set(detail.items.flatMap(item => item.confirmedCallIds)).size, 16);
-    assert.ok(lane.promptBytesFinal >= 2 * 524_288);
-    assert.ok(lane.turnLatencyCurve.intervalsMs.every(ms => ms >= 95));
-    assert.equal(await readFile(join(dir, 'workspace', 'burst-output-2-6.txt'), 'utf8'), 'burst-result=2-6\n');
-  }
+  assert.deepEqual(Object.keys(batch.diskStateMib), ['lane-1']);
+  const [lane] = results.lanes;
+  const { dir, detail } = await laneEvidence(output, lane, ['BURST_FLOOD_OK']);
+  assert.equal(new Set(detail.items.flatMap(item => item.confirmedCallIds)).size, 256);
+  assert.ok(lane.lastRequestEffectiveBytes > 8 * 1024 ** 2);
+  assert.ok(lane.turnLatencyCurve.intervalsMs.every(ms => ms >= 95));
+  assert.equal(await readFile(join(dir, 'workspace', 'burst-output-8-30.txt'), 'utf8'), 'burst-result=8-30\n');
+  assert.equal(results.server.watchdog.totalViolations, 0);
   await assertCleanServer(results);
 });
 
@@ -395,6 +427,98 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   );
 });
 
+test('Codex app-server demultiplexes turns and finalizes a finished lane before its peer', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const dir = await scratch(t);
+  const output = join(dir, 'output');
+  await writeFile(join(dir, 'codex'), '#!' + process.execPath + '\n' + String.raw`
+const { strict: assert } = require('node:assert');
+const { readFileSync } = require('node:fs');
+const { basename, dirname, join } = require('node:path');
+const { createInterface } = require('node:readline');
+const { setTimeout: delay } = require('node:timers/promises');
+if (process.argv[2] === '--version') {
+  console.log('codex-test 1.0');
+  process.exit(0);
+}
+assert.equal(process.argv[2], 'app-server');
+const config = readFileSync(join(process.env.CODEX_HOME, 'config.toml'), 'utf8');
+const urls = config.split('\n').filter(line => line.startsWith('base_url = '))
+  .map(line => new URL(JSON.parse(line.slice('base_url = '.length))));
+const threads = new Map();
+const turns = [];
+let initialized = false;
+const send = message => console.log(JSON.stringify(message));
+const reply = (id, result) => send({ id, result });
+function complete(id, threadId) {
+  const turn = { id: 'turn-' + threadId, status: 'completed' };
+  send({ method: 'item/completed',
+    params: { threadId, turnId: turn.id, item: { type: 'agentMessage', text: 'answer-' + threadId } } });
+  send({ method: 'turn/completed', params: { threadId, turn } });
+  reply(id, { turn });
+}
+async function finalized(url) {
+  const session = url.pathname.split('/')[3];
+  const response = await fetch(url.origin + '/admin/sessions/' + session);
+  assert.equal(response.status, 200);
+  return (await response.json()).summary.finalized;
+}
+(async () => {
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    if (method === 'initialize') {
+      reply(id, {});
+    } else if (method === 'initialized') {
+      initialized = true;
+    } else if (method === 'thread/start') {
+      assert.ok(initialized);
+      const lane = basename(dirname(params.cwd));
+      const index = Number(lane.split('-')[1]) - 1;
+      assert.equal(params.modelProvider, 'bench_' + index);
+      assert.equal(process.env['OPENAI_API_KEY_' + index], 'maka-benchmark-' + urls[index].pathname.split('/')[3]);
+      assert.equal(params.ephemeral, true);
+      assert.equal(params.approvalPolicy, 'never');
+      assert.equal(params.sandbox, 'danger-full-access');
+      threads.set(lane, params.modelProvider);
+      reply(id, { thread: { id: lane }, cwd: params.cwd, modelProvider: threads.get(lane) });
+    } else if (method === 'turn/start') {
+      turns.push({ id, thread: params.threadId });
+      if (turns.length !== 2) continue;
+      turns.sort((a, b) => a.thread.localeCompare(b.thread));
+      complete(turns[0].id, turns[0].thread);
+      const deadline = performance.now() + 2_000;
+      while (!await finalized(urls[0])) {
+        assert.ok(performance.now() < deadline, 'lane-1 was still active after completing its turn');
+        await delay(10);
+      }
+      assert.equal(await finalized(urls[1]), false);
+      complete(turns[1].id, turns[1].thread);
+    } else {
+      throw new Error('Unexpected method: ' + method);
+    }
+  }
+})().catch(error => { console.error(error); process.exit(1); });
+`, { mode: 0o700 });
+  await invoke([
+    'run', '--scenario', 'smoke-edit', '--harnesses', 'codex-app-server-ws',
+    '--lanes', '2', '--timeout-ms', '3000', '--mock-bin', mockBinary, '--output', output,
+  ], { env: { ...process.env, PATH: [dir, process.env.PATH].join(delimiter) }, expectedCode: 1 });
+  const results = await readJson(join(output, 'results.json'));
+  const [batch] = results.batches;
+  assert.equal(batch.termination, null);
+  assert.ok(batch.daemonStartupMs > 0 && batch.batchMakespanMs >= batch.daemonStartupMs + batch.p95LaneWallMs);
+  for (const lane of results.lanes) {
+    const path = join(output, lane.artifacts);
+    const { process: [segment] } = await readJson(join(path, 'lane.json'));
+    assert.equal(await readFile(join(path, segment.stdoutLog), 'utf8'), 'answer-' + lane.logicalLane);
+    assert.equal(segment.codexThread.id, lane.logicalLane);
+    assert.equal(lane.sessionDeleted, true);
+    assert.ok(lane.failures.includes('Mock scenario completion unverified'));
+  }
+  await assertCleanServer(results);
+});
+
 test('firehose reassembles fragmented multibyte JSON and final SSE text', async t => {
   const { output } = await runStress(t, 'firehose', [
     '--turns', '2', '--lanes', '2', '--chunk-chars', '16', '--wire-poison', '--latency-profile', 'frontier',
@@ -414,7 +538,7 @@ test('firehose reassembles fragmented multibyte JSON and final SSE text', async 
 test('cliff-ramp continues passing harnesses and stops at the first failed stage', async t => {
   const bin = await scratch(t);
   const { output } = await runStress(t, 'cliff-ramp', ['--steps', '1,2'], {
-    harnesses: 'pi,ref-agent', env: { ...process.env, PATH: bin }, expectedCode: 1,
+    harnesses: 'pi,ref-agent', env: { ...process.env, PATH: [bin, '/usr/bin', '/bin'].join(delimiter) }, expectedCode: 1,
   });
   const [ref, pi] = await readJson(join(output, 'leaderboard.json'));
   assert.equal(ref.harness, 'ref-agent');
@@ -426,6 +550,8 @@ test('cliff-ramp continues passing harnesses and stops at the first failed stage
   assert.deepEqual(pi.stages.map(stage => stage.lanes), [1]);
   assert.deepEqual(await readdir(join(output, 'lanes-2')), ['ref-agent']);
   assert.match(await readFile(join(output, 'leaderboard.md'), 'utf8'), /Breaking-Point Cliff Leaderboard/);
+  const manifest = await readJson(join(output, 'lanes-2', 'ref-agent', 'manifest.json'));
+  assert.deepEqual([manifest.maxClusterRssGib, manifest.timeoutMs, manifest.stress.tiers], [16, 120_000, [1, 2]]);
   await assertCleanServer(await readJson(join(output, 'lanes-2', 'ref-agent', 'results.json')));
 });
 
@@ -444,16 +570,46 @@ test('cliff-ramp records RSS termination and cleans all registered sessions', as
 });
 
 
-test('chaos-storm routes scheduled failures through poisoned streaming and verifies recovery', async t => {
-  const { output } = await runStress(t, 'chaos-storm', ['--lanes', '2']);
+test('chaos-storm recovers two waves of poisoned transport faults in eight lanes by default', async t => {
+  const { output } = await runStress(t, 'chaos-storm', []);
+  const manifest = await readJson(join(output, 'manifest.json'));
+  assert.deepEqual([manifest.lanes, manifest.timeoutMs, manifest.wire.wirePoison], [8, 90_000, true]);
   const results = await readJson(join(output, 'results.json'));
+  assert.equal(results.lanes.length, 8);
   for (const lane of results.lanes) {
-    const { detail } = await laneEvidence(output, lane, ['CHAOS_STORM_OK']);
-    assert.deepEqual(detail.items.filter(item => item.faultId).map(item => item.faultId), [
-      'turn-1/1:Http429', 'turn-2/1:Http503', 'turn-3/1:Disconnect',
+    await laneEvidence(output, lane, ['CHAOS_STORM_OK']);
+    assert.deepEqual(lane.chaos.transport.map(({ id, injected, recovered }) => [id, injected, recovered]), [
+      ['turn-1/1:Http429', true, true], ['turn-2/1:Http503', true, true], ['turn-3/1:Disconnect', true, true],
+      ['turn-9/1:Http429', true, true], ['turn-10/1:Http503', true, true], ['turn-11/1:Disconnect', true, true],
     ]);
-    assert.equal(lane.completedToolRounds, 10);
+    assert.equal(lane.chaos.transportRetries, 6);
+    assert.equal(lane.chaos.toolErrorRecoveries, 2);
+    assert.equal(lane.completedToolRounds, 16);
   }
+  const [lane] = results.lanes;
+  const detail = await readJson(join(output, lane.artifacts, 'mock-session.json'));
+  const spec = await readJson(join(output, 'scenario.json'));
+  const changedExport = { ...detail, injected_faults: spec.faults.map(fault => ({
+    ...fault, triggered_count: Number(fault.step !== 'turn-11'),
+  })), transport_retries: 5, tool_error_recoveries: 0 };
+  const changed = reconcileLaneResult({ laneConfig: lane, spec, sessionDetail: changedExport,
+    workspaceProof: { passed: true }, procResult: { code: 0, signal: null, termination: null } });
+  assert.equal(changed.success, false);
+  assert.match(changed.failures.join('\n'), /turn-11\/1:Disconnect was not injected/);
+  assert.match(changed.failures.join('\n'), /Insufficient transport retries: 5/);
+  assert.match(changed.failures.join('\n'), /Unexpected tool error recovery count: 0/);
+  await assertCleanServer(results);
+});
+
+test('chaos-storm accepts single-wave runs with explicit lane and timeout overrides', async t => {
+  const { output } = await runStress(t, 'chaos-storm', ['--turns', '5', '--lanes', '1', '--timeout-ms', '30000']);
+  const manifest = await readJson(join(output, 'manifest.json'));
+  assert.equal(manifest.timeoutMs, 30_000);
+  const results = await readJson(join(output, 'results.json'));
+  assert.equal(results.lanes.length, 1);
+  const [lane] = results.lanes;
+  await laneEvidence(output, lane, ['CHAOS_STORM_OK']);
+  assert.deepEqual([lane.chaos.injectedFaults, lane.chaos.transportRetries, lane.chaos.toolErrorRecoveries], [3, 3, 2]);
   await assertCleanServer(results);
 });
 

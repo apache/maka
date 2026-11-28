@@ -1367,6 +1367,14 @@ pub struct SessionListPage {
     pub next_cursor: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMeasurements {
+    pub last_main_request_wire_bytes: Option<u64>,
+    pub last_main_request_effective_bytes: Option<u64>,
+    #[serde(skip)]
+    pub(crate) fault_hits: HashMap<String, u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetailPage {
@@ -1376,6 +1384,8 @@ pub struct SessionDetailPage {
     pub oldest_cursor: Option<u64>,
     pub dropped: u64,
     pub summary: SessionTelemetrySummary,
+    #[serde(default, flatten)]
+    pub measurements: SessionMeasurements,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -1397,6 +1407,8 @@ struct SessionTimeline {
     retained_bytes: usize,
     dropped: u64,
     finalized: bool,
+    last_main_request_ns: Option<u64>,
+    measurements: SessionMeasurements,
 }
 
 struct TelemetrySession {
@@ -1519,6 +1531,23 @@ impl SessionTelemetryStore {
         }
         state.attempts += 1;
         let cursor = state.attempts;
+        if span.purpose == RequestPurpose::Main
+            && span.parsed_ns.is_some()
+            && state
+                .last_main_request_ns
+                .is_none_or(|last| span.headers_received_ns >= last)
+        {
+            state.last_main_request_ns = Some(span.headers_received_ns);
+            state.measurements.last_main_request_wire_bytes = Some(span.request_wire_bytes);
+            state.measurements.last_main_request_effective_bytes =
+                Some(span.effective_context_bytes);
+        }
+        if span.outcome == AttemptOutcome::InjectedFault
+            && let Some(id) = &span.fault_id
+        {
+            *state.measurements.fault_hits.entry(id.clone()).or_default() += 1;
+        }
+
         if self.max_entries_per_session == 0 || bytes > self.max_bytes_per_session {
             state.dropped += 1;
             return Ok(cursor);
@@ -1596,6 +1625,7 @@ impl SessionTelemetryStore {
         };
         let oldest_cursor = state.items.front().map(|(item, _)| item.cursor);
         let summary = session.summary(&state);
+        let measurements = state.measurements.clone();
         drop(state);
         Some(SessionDetailPage {
             items: items.into_iter().map(|item| (*item).clone()).collect(),
@@ -1603,6 +1633,7 @@ impl SessionTelemetryStore {
             oldest_cursor,
             dropped: summary.dropped,
             summary,
+            measurements,
         })
     }
 
@@ -1743,6 +1774,43 @@ mod tests {
                 .map(|point| (point.headers_received_ns, point.effective_context_bytes))
                 .collect::<Vec<_>>(),
             [(5, 500), (20, 0), (130, 0)]
+        );
+    }
+
+    #[test]
+    fn session_measurements_ignore_side_turns_and_survive_dropped_spans() {
+        let store = SessionTelemetryStore::new(1, 0, 0);
+        store
+            .register_session(&RunId("run".into()), &SessionId("session".into()))
+            .unwrap();
+
+        let mut newest = span("session", 20, 22);
+        newest.parsed_ns = Some(21);
+        newest.request_wire_bytes = 96;
+        newest.effective_context_bytes = 427;
+        store.record(newest).unwrap();
+
+        let mut fault = span("session", 10, 23);
+        fault.parsed_ns = Some(11);
+        fault.fault_id = Some("read/1:Http429".into());
+        fault.outcome = AttemptOutcome::InjectedFault;
+        store.record(fault).unwrap();
+
+        let mut probe = span("session", 30, 32);
+        probe.parsed_ns = Some(31);
+        probe.purpose = RequestPurpose::Probe;
+        store.record(probe).unwrap();
+
+        let detail = store.session_detail("session", None, 10).unwrap();
+        assert_eq!(detail.dropped, 3);
+        assert_eq!(detail.measurements.last_main_request_wire_bytes, Some(96));
+        assert_eq!(
+            detail.measurements.last_main_request_effective_bytes,
+            Some(427)
+        );
+        assert_eq!(
+            detail.measurements.fault_hits,
+            HashMap::from([("read/1:Http429".into(), 1)])
         );
     }
 

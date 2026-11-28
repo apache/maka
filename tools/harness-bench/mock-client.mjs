@@ -17,12 +17,12 @@
  * under the License.
  */
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { accessSync, constants, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { stripVTControlCharacters } from 'node:util';
+import { promisify, stripVTControlCharacters } from 'node:util';
 
 const buildCommand = 'cargo build --release -p maka-mock-ai --bin maka-mock-ai';
 
@@ -50,6 +50,16 @@ export function resolveMockAiBinary(repoRoot, explicitPath) {
     }
   }
   throw new Error(`Cannot find an executable maka-mock-ai at ${candidates.join(' or ')}. Run ${buildCommand}.`);
+}
+
+export async function probeMockAiVersion(binary) {
+  try {
+    const { stdout, stderr } = await promisify(execFile)(binary, ['--version'], { timeout: 8_000 });
+    return (stdout || stderr).trim() || null;
+  } catch (error) {
+    if (error.code === 2 && /unexpected argument ['"]--version['"]/.test(error.stderr)) return null;
+    throw error;
+  }
 }
 
 // The Rust router uses raw path components and query values as IDs.
@@ -168,6 +178,15 @@ export class MockAdminClient {
       method: 'POST', body: proof,
     });
     return { ...summary, scenarioCompleted: proof !== undefined && proof !== null };
+  }
+
+  async verifyFinalizedSession(sessionId, finalization, proof) {
+    // Repeating the endpoint with proof does not move the mock's finalize timestamp.
+    const verified = await this.finalizeSession(sessionId, proof);
+    if (!verified.finalized || verified.cursor !== finalization.cursor
+        || verified.runId !== finalization.runId || verified.sessionId !== sessionId) {
+      throw new Error(`Completion proof does not match finalized mock-ai session ${sessionId}`);
+    }
   }
 
   deleteSession(sessionId, { cursor, after }) {

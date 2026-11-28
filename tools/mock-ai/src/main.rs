@@ -174,6 +174,10 @@ struct Cli {
     #[arg(long)]
     no_watchdog: bool,
 
+    /// Override the watchdog's per-session prompt byte ceiling.
+    #[arg(long)]
+    max_session_prompt_bytes: Option<usize>,
+
     /// Optional PEM certificate path to serve HTTPS/WSS on the mock listener.
     #[arg(long)]
     tls_cert: Option<PathBuf>,
@@ -231,6 +235,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if cli.no_watchdog {
             cfg.watchdog.enabled = false;
         }
+        if let Some(limit) = cli.max_session_prompt_bytes {
+            cfg.watchdog.max_session_prompt_bytes = Some(limit);
+        }
         if scenario.is_some() {
             cfg.scenario = scenario;
         }
@@ -253,10 +260,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_bytes: 64 * 1024 * 1024,
             }
         };
-        let watchdog = WatchdogConfig {
+        let mut watchdog = WatchdogConfig {
             enabled: !cli.no_watchdog,
             ..Default::default()
         };
+        if let Some(limit) = cli.max_session_prompt_bytes {
+            watchdog.max_session_prompt_bytes = Some(limit);
+        }
         let mut b = MockAiBuilder::new()
             .control(control)
             .recorder(recorder)

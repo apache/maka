@@ -53,21 +53,79 @@ function summarizeAttempts(items) {
     intervalsMs, headMedianMs, tailMedianMs,
     degradationRatio: intervalsMs.length >= 10 && headMedianMs > 0 ? tailMedianMs / headMedianMs : null,
   };
-  return { completedAttempts, completedToolRounds: revisions.length, retries, sideChannelCalls, turnLatencyCurve };
+  return { completedAttempts, completedToolRounds: revisions.length, retries, sideChannelCalls, turnLatencyCurve, receiptRevisions };
 }
 
-function summarizePrompt(trajectory) {
+function summarizePrompt(detail) {
   let promptBytesPeak = null;
-  let promptBytesFinal = null;
-  for (const point of trajectory) {
+  let lastMain;
+  for (const point of detail.attribution.promptBytesTrajectory) {
     if (point.purpose !== 'main') continue;
-    promptBytesFinal = point.effectiveContextBytes;
-    promptBytesPeak = Math.max(promptBytesPeak ?? 0, promptBytesFinal);
+    lastMain = point;
+    if (Number.isFinite(point.effectiveContextBytes)) {
+      promptBytesPeak = Math.max(promptBytesPeak ?? 0, point.effectiveContextBytes);
+    }
   }
-  return { promptBytesPeak, promptBytesFinal };
+  return {
+    promptBytesPeak,
+    lastRequestWireBytes: Object.hasOwn(detail, 'last_main_request_wire_bytes')
+      ? detail.last_main_request_wire_bytes : lastMain?.requestWireBytes ?? null,
+    lastRequestEffectiveBytes: Object.hasOwn(detail, 'last_main_request_effective_bytes')
+      ? detail.last_main_request_effective_bytes : lastMain?.effectiveContextBytes ?? null,
+  };
 }
 
-export function reconcileLaneResult({ laneConfig, procResult, workspaceProof, sessionDetail }) {
+function stressEvidence(spec, detail, receiptRevisions, failures) {
+  if (!['deep-grind', 'chaos-storm'].includes(spec.scenario)) return {};
+  const main = detail?.items.filter(item => item.purpose === 'main') ?? [];
+  const completedSteps = new Set(main.filter(item => item.outcome === 'completed'
+    && receiptRevisions.has(item.revision)).map(item => item.stepId));
+  if (spec.scenario === 'deep-grind') {
+    const largeSteps = spec.steps.filter(step => step.largeOutput);
+    return { largeOutputTurns: {
+      completed: detail ? largeSteps.filter(step => completedSteps.has(step.id)).length : null,
+      planned: largeSteps.length, total: spec.steps.length - 1,
+      mockVerified: detail?.large_output_verified ?? null,
+    } };
+  }
+  if (!detail) return {};
+
+  const emitNames = { http429: 'Http429', http503: 'Http503', disconnect: 'Disconnect' };
+  const faultAttempts = new Map(main.filter(item => item.outcome === 'injected_fault').map(item => [item.faultId, item]));
+  const exportedFaults = detail.injected_faults;
+  const transport = spec.faults.map(({ step, attempt, emit }) => {
+    const id = step + '/' + attempt + ':' + emitNames[emit];
+    const fault = faultAttempts.get(id);
+    const triggeredCount = exportedFaults === undefined ? Number(Boolean(fault))
+      : exportedFaults.find(row => row.step === step && row.attempt === attempt && row.emit === emit)?.triggered_count;
+    const injected = triggeredCount === 1 && Boolean(fault);
+    const recovered = injected && main.some(item => item.cursor > fault.cursor
+      && item.stepId === step && item.revision === fault.revision && item.outcome === 'completed' && item.retryReason);
+    if (!recovered) failures.push('Transport fault ' + id + (injected ? ' was not recovered' : ' was not injected exactly once'));
+    return { id, injected, recovered };
+  });
+  const toolSteps = spec.steps.filter(step => (step.badToolCall ?? step.unknownTool)?.expectHandling === 'toolError');
+  const toolErrors = toolSteps.map(step => {
+    // Older exports prove accepted tool errors by their receipts.
+    const recovered = completedSteps.has(step.id);
+    if (!recovered) failures.push('Tool error ' + step.id + ' was not recovered');
+    return { stepId: step.id, recovered };
+  });
+  const counts = {
+    injectedFaults: transport.filter(fault => fault.injected).length,
+    transportRetries: detail.transport_retries ?? transport.filter(fault => fault.recovered).length,
+    toolErrorRecoveries: detail.tool_error_recoveries ?? toolErrors.filter(tool => tool.recovered).length,
+  };
+  if (!Number.isSafeInteger(counts.transportRetries) || counts.transportRetries < transport.length) {
+    failures.push('Insufficient transport retries: ' + counts.transportRetries);
+  }
+  if (counts.toolErrorRecoveries !== toolSteps.length) {
+    failures.push('Unexpected tool error recovery count: ' + counts.toolErrorRecoveries);
+  }
+  return { chaos: { ...counts, transport, toolErrors } };
+}
+
+export function reconcileLaneResult({ laneConfig, procResult, workspaceProof, sessionDetail, spec, laneWallMs }) {
   const { scenario, track, harness, logicalLane, expectedToolRounds, minAttempts } = laneConfig;
   const failures = [];
   const cliPassed = procResult?.code === 0 && procResult.signal === null
@@ -90,12 +148,13 @@ export function reconcileLaneResult({ laneConfig, procResult, workspaceProof, se
   const mock = {};
   if (sessionDetail) {
     const { summary, items, violations, audit, attribution, registration } = sessionDetail;
-    Object.assign(mock, summarizeAttempts(items), summarizePrompt(attribution.promptBytesTrajectory), {
+    const { receiptRevisions, ...attempts } = summarizeAttempts(items);
+    Object.assign(mock, attempts, summarizePrompt(sessionDetail), {
       attempts: summary.attempts,
       watchdogViolations: violations,
       mockServiceSumMs: attribution.mockServiceSumNs / 1e6,
       mockUnionMs: attribution.mockUnionNs / 1e6,
-      outsideMockWallMs: attribution.outsideMockWallNs / 1e6,
+      mockSessionWallMs: (attribution.outsideMockWallNs + attribution.mockUnionNs) / 1e6,
     });
 
     if (registration.scenario !== scenario || registration.harness !== harness
@@ -116,11 +175,13 @@ export function reconcileLaneResult({ laneConfig, procResult, workspaceProof, se
     if (expectedToolRounds !== undefined && mock.completedToolRounds !== expectedToolRounds) {
       mockFailures.push(`Completed tool rounds ${mock.completedToolRounds}/${expectedToolRounds}`);
     }
+    Object.assign(mock, stressEvidence(spec, sessionDetail, receiptRevisions, mockFailures));
     if (minAttempts !== undefined && mock.attempts < minAttempts) {
       mockFailures.push(`Mock attempts ${mock.attempts}/${minAttempts} minimum`);
     }
   } else {
     mockFailures.push('Mock session detail missing');
+    Object.assign(mock, stressEvidence(spec, undefined, undefined, mockFailures));
   }
 
   const verifiedWork = workspacePassed && mockFailures.length === 0;
@@ -134,16 +195,20 @@ export function reconcileLaneResult({ laneConfig, procResult, workspaceProof, se
     success: cliPassed && verifiedWork,
     verifiedWork,
     failures: [...failures, ...mockFailures],
-    wallMs: procResult?.wallMs ?? null,
+    laneWallMs,
     peakRssMib: procResult?.peakRssKib > 0 ? procResult.peakRssKib / 1024 : null,
     mockServiceSumMs: mock.mockServiceSumMs ?? null,
     mockUnionMs: mock.mockUnionMs ?? null,
-    outsideMockWallMs: mock.outsideMockWallMs ?? null,
+    outsideMockWallMs: laneWallMs != null && mock.mockUnionMs <= laneWallMs ? laneWallMs - mock.mockUnionMs : null,
+    mockSessionWallMs: mock.mockSessionWallMs ?? null,
     retries: mock.retries ?? null,
     sideChannelCalls: mock.sideChannelCalls ?? null,
     watchdogViolations: mock.watchdogViolations ?? null,
     promptBytesPeak: mock.promptBytesPeak ?? null,
-    promptBytesFinal: mock.promptBytesFinal ?? null,
+    lastRequestWireBytes: mock.lastRequestWireBytes ?? null,
+    lastRequestEffectiveBytes: mock.lastRequestEffectiveBytes ?? null,
+    largeOutputTurns: mock.largeOutputTurns,
+    chaos: mock.chaos,
     attempts: mock.attempts ?? null,
     completedAttempts: mock.completedAttempts ?? null,
     completedToolRounds: mock.completedToolRounds ?? null,
@@ -157,7 +222,7 @@ function median(sorted) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-function distribution(records, field) {
+export function distribution(records, field) {
   const values = records.map(record => record[field]).filter(Number.isFinite).sort((a, b) => a - b);
   const count = values.length;
   if (count === 0) return { median: null, min: null, max: null, p95: null };
@@ -180,6 +245,10 @@ export function aggregateComparison(runRecords) {
   return Array.from(groups.values(), records => {
     const [{ scenario, track, harness }] = records;
     const runs = records.length;
+    const { median: medianLaneWallMs, p95: p95LaneWallMs } = distribution(records, 'laneWallMs');
+    const largeOutput = records.map(lane => lane.largeOutputTurns).filter(Boolean);
+    const chaos = records.map(lane => lane.chaos).filter(Boolean);
+    const sum = (rows, key) => rows.reduce((total, row) => total + row[key], 0);
     return {
       scenario,
       track,
@@ -187,7 +256,18 @@ export function aggregateComparison(runRecords) {
       runs,
       successRate: records.filter(record => record.success).length / runs,
       verifiedWorkRate: records.filter(record => record.verifiedWork).length / runs,
-      wallMs: distribution(records, 'wallMs'),
+      medianLaneWallMs, p95LaneWallMs,
+      ...(scenario === 'deep-grind' ? {
+        largeOutputTurns: { completed: sum(largeOutput, 'completed'), planned: sum(largeOutput, 'planned'),
+          total: sum(largeOutput, 'total'), lanesWithEvidence: largeOutput.filter(row => row.completed != null).length },
+        lastRequestWireBytes: distribution(records, 'lastRequestWireBytes'),
+        lastRequestEffectiveBytes: distribution(records, 'lastRequestEffectiveBytes'),
+      } : {}),
+      ...(scenario === 'chaos-storm' ? { chaos: {
+        lanesWithEvidence: chaos.length, injectedFaults: sum(chaos, 'injectedFaults'),
+        transportRecovered: chaos.reduce((total, lane) => total + lane.transport.filter(fault => fault.recovered).length, 0),
+        transportRetries: sum(chaos, 'transportRetries'), toolErrorRecoveries: sum(chaos, 'toolErrorRecoveries'),
+      } } : {}),
       outsideMockWallMs: { median: distribution(records, 'outsideMockWallMs').median },
       mockUnionMs: { median: distribution(records, 'mockUnionMs').median },
       peakRssMib: { median: distribution(records, 'peakRssMib').median },
@@ -216,15 +296,14 @@ export function renderMarkdownReport(manifest, summary, lanes, batches) {
   if (summary.length === 0) lines.push('No benchmark runs recorded.');
   else {
     lines.push(
-      '| Scenario | Track | Harness | Runs | Success | Verified work | Wall median (ms) | Wall min–max (ms) | Wall p95 (ms) | Outside mock median (ms) | Mock union median (ms) | Peak RSS median (MiB) | Retries | Violations |',
-      '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+      '| Scenario | Track | Harness | Runs | Success | Verified work | Lane wall median (ms) | Lane wall p95 (ms) | Outside mock median (ms) | Mock union median (ms) | Peak RSS median (MiB) | Retries | Violations |',
+      '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     );
     for (const row of summary) {
-      const range = row.wallMs.min === null ? '—' : `${measurement(row.wallMs.min)}–${measurement(row.wallMs.max)}`;
       const cells = [
         markdownText(row.scenario), markdownText(row.track), markdownText(row.harness), row.runs,
-        rate(row.successRate), rate(row.verifiedWorkRate), measurement(row.wallMs.median), range,
-        measurement(row.wallMs.p95), measurement(row.outsideMockWallMs.median),
+        rate(row.successRate), rate(row.verifiedWorkRate), measurement(row.medianLaneWallMs),
+        measurement(row.p95LaneWallMs), measurement(row.outsideMockWallMs.median),
         measurement(row.mockUnionMs.median), measurement(row.peakRssMib.median),
         row.retriesTotal, row.watchdogViolationsTotal,
       ];
@@ -233,19 +312,46 @@ export function renderMarkdownReport(manifest, summary, lanes, batches) {
   }
 
   if (batches?.length) {
+    const daemonOwners = new Map(manifest.candidates?.map(({ id, daemonOwner }) => [id, daemonOwner]));
     lines.push('', '## Concurrent batches', '',
-      '| Harness | Repeat | Passed | Wall ms | Tool rounds/s | Peak cluster RSS (MiB) | Peak processes | Max lane disk (MiB) | Shared disk (MiB) | Median degradation ratio | Termination |',
-      '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |');
+      'Makespan starts after fixture setup and lane registration and includes startup and all lane work. '
+        + 'The shared driver exit is included, along with any daemon shutdown inside that driver. '
+        + 'Runner-managed daemon shutdown and evidence export are outside makespan. '
+        + 'Daemon startup is broken out only for runner-managed daemons. Lane wall is measured separately for each lane.', '',
+      'Cluster RSS and process count sample the driver, lane processes and daemons with their live process trees every 100 ms. '
+        + 'Each process counts once. The benchmark runner and mock model are outside the sampled cluster. '
+        + 'Effective tool rounds/s uses the batch makespan.', '',
+      '| Harness | Daemon owner | Repeat | Passed | Batch makespan (ms) | Daemon startup (ms, included) | Effective tool rounds/s | Peak cluster RSS (MiB) | Peak processes | Max lane disk (MiB) | Shared disk (MiB) | Median degradation ratio | Termination |',
+      '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |');
     for (const batch of batches) {
       const ratios = lanes.filter(lane => lane.harness === batch.harness && lane.artifacts.startsWith('repeat-' + batch.repeat + '/'))
         .map(lane => lane.turnLatencyCurve?.degradationRatio).filter(Number.isFinite).sort((a, b) => a - b);
       const { shared, ...laneDisk } = batch.diskStateMib ?? {};
       lines.push('| ' + [
-        batch.harness, batch.repeat, batch.successfulLanes + '/' + batch.lanes, measurement(batch.wallMs),
-        measurement(batch.throughputTurnsPerSec), measurement(batch.peakClusterRssMib),
+        batch.harness, daemonOwners.get(batch.harness) ?? '—',
+        batch.repeat, batch.successfulLanes + '/' + batch.lanes, measurement(batch.batchMakespanMs),
+        measurement(batch.daemonStartupMs), measurement(batch.effectiveTurnsPerSec), measurement(batch.peakClusterRssMib),
         batch.peakClusterProcessCount ?? '—', measurement(Math.max(...Object.values(laneDisk))),
         measurement(shared), measurement(median(ratios)), batch.termination ?? '—',
       ].map(markdownText).join(' | ') + ' |');
+    }
+  }
+
+  if (manifest.scenario === 'deep-grind' && summary.length) {
+    lines.push('', '## Deep-grind evidence', '',
+      '| Harness | Large-output rounds / tool rounds planned | Final main request wire bytes (median) | Final main request effective bytes (median) |',
+      '| --- | ---: | ---: | ---: |');
+    for (const row of summary) {
+      const { completed, planned, total, lanesWithEvidence } = row.largeOutputTurns;
+      lines.push(`| ${markdownText(row.harness)} | ${completed}/${total} (${planned} large-output rounds planned)${lanesWithEvidence < row.runs ? ' [missing lane evidence]' : ''} | ${row.lastRequestWireBytes.median ?? '—'} | ${row.lastRequestEffectiveBytes.median ?? '—'} |`);
+    }
+  }
+  if (manifest.scenario === 'chaos-storm' && summary.length) {
+    lines.push('', '## Chaos-storm evidence', '',
+      '| Harness | Lanes with evidence | Transport faults injected | Transport faults recovered | Transport retries | Tool errors recovered |',
+      '| --- | ---: | ---: | ---: | ---: | ---: |');
+    for (const { harness, chaos, runs } of summary) {
+      lines.push(`| ${markdownText(harness)} | ${chaos.lanesWithEvidence}/${runs} | ${chaos.injectedFaults} | ${chaos.transportRecovered} | ${chaos.transportRetries} | ${chaos.toolErrorRecoveries} |`);
     }
   }
 
@@ -280,7 +386,7 @@ export function renderCliffLeaderboard(rows) {
       breakingPoint ? `[${breakingPoint.lanes}](${breakingPoint.report})` : '—',
       last ? (last.successfulLanes ?? 0) + '/' + last.lanes : '—',
       breakingPoint ? markdownText(breakingPoint.termination ?? breakingPoint.errors[0] ?? 'lane verification failed') : '—',
-      measurement(last?.throughputTurnsPerSec), measurement(last?.peakClusterRssMib),
+      measurement(last?.effectiveTurnsPerSec), measurement(last?.peakClusterRssMib),
     ].join(' | ') + ' |');
   }
   return lines.join('\n') + '\n';

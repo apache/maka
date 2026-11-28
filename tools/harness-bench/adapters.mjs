@@ -32,6 +32,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { killProcessGroup, runMonitoredProcess } from './proc-monitor.mjs';
 import { parseBenchmarkCommand, replaceUnique, resolveWorkspaceFile } from './fixtures.mjs';
+import { millionTokenWindow, prepareSharedServerBatch } from './shared-servers.mjs';
 
 const exec = promisify(execFile);
 const script = fileURLToPath(import.meta.url);
@@ -140,9 +141,9 @@ function mcpServer({ mcpServerCmd, mcpAuditPath, workspace, resumeAfterKill }) {
 }
 
 function adapter({ id, harness = id, binary = harness, protocol = chat, supportedTracks = native,
-  defaultModel = 'gpt-4.1', installHint, versionArgs = ['--version'], prepare, start, shared, batch, locate, version }) {
+  defaultModel = 'gpt-4.1', installHint, prepare, start, shared, batch, locate, version, aliasOf,
+  configuredContextWindow = 'default', persistenceMode = 'none', launchMode = shared ? 'shared-daemon' : 'cold-cli' }) {
   const commandPath = locate ?? ((env, repoRoot) => findBinary(binary, env, repoRoot));
-  const launchMode = shared || batch ? 'shared-daemon' : start ? 'warm-daemon' : 'cold';
   const requireCommand = async (env, repoRoot) => {
     const command = await commandPath(env, repoRoot);
     if (!command) throw new Error(`${id}: could not locate ${binary}. ${installHint}`);
@@ -169,7 +170,8 @@ function adapter({ id, harness = id, binary = harness, protocol = chat, supporte
     return { ...options, model, base, v1: base + '/v1', isolatedDir, workspace, repoRoot, source, command, env, mcp };
   }
   return Object.freeze({
-    id, harness, protocol, launchMode, supportedTracks, defaultModel, shared: shared ?? (batch ? supportedTracks : []),
+    id, harness, protocol, launchMode, persistenceMode, configuredContextWindow, aliasOf,
+    supportedTracks, defaultModel, shared: shared ?? [], versionKey: version ? harness : binary,
     async probe({ env = process.env, repoRoot = defaultRepoRoot } = {}) {
       const result = { id, available: false, installHint };
       let scratch;
@@ -183,7 +185,7 @@ function adapter({ id, harness = id, binary = harness, protocol = chat, supporte
         const invocation = { cwd: scratch, env: await isolatedEnv(scratch, env), timeout: 8_000 };
         const detected = version ? await version(env, repoRoot, invocation)
           : (({ stdout, stderr }) => (stdout || stderr).trim())(
-            await exec(binaryPath, versionArgs, invocation));
+            await exec(binaryPath, ['--version'], invocation));
         if (!detected) return { ...result, reason: 'Version command returned an empty version' };
         return { ...result, available: true, version: detected };
       } catch (error) {
@@ -212,10 +214,10 @@ function adapter({ id, harness = id, binary = harness, protocol = chat, supporte
   });
 }
 
-async function startChild(command, args, { env, workspace, monitor, abortBatch }, ready) {
+function spawnDaemon(command, args, { env, workspace, monitor }, stdin = 'ignore') {
   monitor?.signal.throwIfAborted();
   const child = spawn(command, args, {
-    env, cwd: workspace, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+    env, cwd: workspace, detached: true, stdio: [stdin, 'pipe', 'pipe'],
   });
   const observation = monitor?.watch(child.pid);
   let stderr = '';
@@ -227,7 +229,12 @@ async function startChild(command, args, { env, workspace, monitor, abortBatch }
     else killProcessGroup(child.pid);
   });
   const exited = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
-  const state = { child, exited, monitor, observation };
+  return { child, exited, monitor, observation, get stderr() { return stderr; }, get spawnError() { return spawnError; } };
+}
+
+async function startChild(command, args, ctx, ready) {
+  const state = spawnDaemon(command, args, ctx);
+  const { child, exited, monitor } = state;
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const signal = monitor?.signal;
   let timer;
@@ -238,8 +245,8 @@ async function startChild(command, args, { env, workspace, monitor, abortBatch }
       signal?.addEventListener('abort', abort, { once: true });
       if (signal?.aborted) abort();
       timer = setTimeout(() => {
-        reject(new Error('Daemon readiness timed out: ' + stderr));
-        abortBatch?.();
+        reject(new Error('Daemon readiness timed out: ' + state.stderr));
+        ctx.abortBatch?.();
       }, 30_000);
       lines.on('line', line => {
         const value = ready(line);
@@ -247,9 +254,9 @@ async function startChild(command, args, { env, workspace, monitor, abortBatch }
       });
     });
     const value = await Promise.race([started, exited.then(({ code, signal }) => {
-      throw spawnError ?? new Error(`Daemon exited before ready (${signal ?? code}): ${stderr}`);
+      throw state.spawnError ?? new Error(`Daemon exited before ready (${signal ?? code}): ${state.stderr}`);
     })]);
-    return { ...state, value };
+    return Object.assign(state, { value });
   } catch (error) {
     await stopDaemon(state);
     throw error;
@@ -373,10 +380,13 @@ export async function startProviderProxy(origin, { discoverMcp, retryAfterMs } =
   };
 }
 
-function makaAdapter(id, codeMode) {
+const makaIpcScript = resolve(dirname(script), 'maka-ipc.mjs');
+
+function makaAdapter(id, codeMode, aliasOf, { transport = 'ipc' } = {}) {
   const tracks = codeMode ? native : both;
   return adapter({
-    id, harness: 'maka', supportedTracks: tracks, shared: tracks,
+    id, harness: 'maka', supportedTracks: tracks, shared: tracks, aliasOf, persistenceMode: 'host-store',
+    configuredContextWindow: millionTokenWindow,
     installHint: 'cargo build --release -p maka-cli',
     async start(ctx, lanes = [ctx]) {
       const root = join(ctx.isolatedDir, 'maka-root');
@@ -384,7 +394,8 @@ function makaAdapter(id, codeMode) {
         slug: lane.logicalLane, name: lane.logicalLane, provider: 'openai-compatible',
         configuration: { baseUrl: lane.v1 }, apiKey: lane.apiKey, enabledModelIds: [lane.model],
         modelOverrides: {
-          [lane.model]: { codeMode, apiProtocol: chat, ...(codeMode ? { codeModeLanguage: 'javascript' } : {}) },
+          [lane.model]: { codeMode, apiProtocol: chat, contextWindow: millionTokenWindow,
+            ...(codeMode ? { codeModeLanguage: 'javascript' } : {}) },
         },
       }));
       await runSetup(ctx, ['host', 'init', '--root', root, '--settings-stdin'], JSON.stringify({
@@ -395,19 +406,41 @@ function makaAdapter(id, codeMode) {
       }));
       const host = await startChild(ctx.command, ['host', 'serve', '--root', root], ctx,
         line => line.startsWith('{"kind":"ready",') && root);
-      return { ...host, tempDir: ctx.env.TMPDIR };
+      return Object.assign(host, { tempDir: ctx.env.TMPDIR });
     },
     prepare(ctx) {
-      return makaAcpInvocation(ctx, [ctx]);
+      return makaInvocation(ctx, [ctx], false, transport);
     },
     async batch(ctx, lanes) {
-      return makaAcpInvocation(ctx, await Promise.all(lanes.map(async lane => {
+      return makaInvocation(ctx, await Promise.all(lanes.map(async lane => {
         const workspace = await realpath(lane.workspace);
         const mcp = lane.track === 'sharedMcp' ? mcpServer({ ...lane, workspace }) : undefined;
         return { ...lane, workspace, mcp };
-      })), true);
+      })), true, transport);
     },
   });
+}
+
+function makaInvocation(ctx, lanes, batch = false, transport = 'ipc') {
+  const useDirectIpc = transport === 'ipc' && process.platform !== 'win32'
+    && lanes.every(lane => !lane.mcp);
+  return useDirectIpc
+    ? makaIpcInvocation(ctx, lanes, batch)
+    : makaAcpInvocation(ctx, lanes, batch);
+}
+
+function makaIpcInvocation(ctx, lanes, batch = false) {
+  const host = ctx.daemonState;
+  return {
+    command: process.execPath, args: [makaIpcScript, '--maka-ipc'],
+    env: { ...ctx.env, TMPDIR: host.tempDir },
+    stdinText: JSON.stringify({
+      root: host.value, batch,
+      lanes: lanes.map(({ logicalLane, model, prompt, workspace }) => ({
+        logicalLane, model: model ?? ctx.model, prompt, workspace,
+      })),
+    }),
+  };
 }
 
 function makaAcpInvocation(ctx, lanes, batch = false) {
@@ -531,7 +564,7 @@ const claude = adapter({
       DISABLE_TELEMETRY: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     });
     const args = ['-p', ctx.prompt, '--dangerously-skip-permissions', '--output-format', 'stream-json',
-      '--verbose', '--no-session-persistence', '--model', ctx.model];
+      '--verbose', '--no-session-persistence', '--setting-sources', '', '--model', ctx.model];
     if (ctx.mcp) {
       const path = join(home, 'mcp-config.json');
       await jsonFile(path, { mcpServers: { bench: { type: 'stdio', ...ctx.mcp } } });
@@ -541,34 +574,151 @@ const claude = adapter({
   },
 });
 
+async function configureCodex(ctx, lanes, ws) {
+  ctx.env.CODEX_HOME = join(ctx.isolatedDir, 'codex');
+  const lines = [
+    `model = ${toml(lanes[0].model)}`, 'model_provider = "bench_0"', 'check_for_update_on_startup = false',
+    `model_context_window = ${millionTokenWindow}`, '[features]', 'plugins = false',
+  ];
+  for (const [index, lane] of lanes.entries()) {
+    const key = 'OPENAI_API_KEY_' + index;
+    ctx.env[key] = lane.apiKey;
+    lines.push(
+      '[model_providers.bench_' + index + ']', 'name = "Benchmark mock"', 'wire_api = "responses"',
+      `base_url = ${toml(lane.v1)}`, `env_key = ${toml(key)}`, 'requires_openai_auth = false',
+      `supports_websockets = ${ws}`, 'request_max_retries = 4', 'stream_max_retries = 4',
+    );
+  }
+  if (ctx.mcp) lines.push(
+    '[mcp_servers.bench]', `command = ${toml(ctx.mcp.command)}`,
+    `args = ${toml(ctx.mcp.args)}`, 'required = true',
+    // The scenario binds the tool schemas Codex sends in the Responses request.
+    'omit_tools_from = ["deferred"]',
+  );
+  await privateFile(join(ctx.env.CODEX_HOME, 'config.toml'), lines.join('\n') + '\n');
+}
+
+const codexOptions = {
+  harness: 'codex', defaultModel: 'gpt-5.5', configuredContextWindow: millionTokenWindow,
+  installHint: 'npm install -g @openai/codex. Use a model with apply_patch.',
+};
+
 function codexAdapter(ws) {
   return adapter({
-    id: ws ? 'codex-ws' : 'codex-http', harness: 'codex', protocol: ws ? websockets : responses,
-    supportedTracks: both,
-    defaultModel: 'gpt-5.5',
-    installHint: 'npm install -g @openai/codex. Use a model with apply_patch.',
+    ...codexOptions, id: ws ? 'codex-ws' : 'codex-http', protocol: ws ? websockets : responses,
+    supportedTracks: both, persistenceMode: 'session-files',
     async prepare(ctx) {
-      ctx.env.CODEX_HOME = join(ctx.isolatedDir, 'codex');
-      ctx.env.OPENAI_API_KEY = ctx.apiKey;
-      const lines = [
-        `model = ${toml(ctx.model)}`, 'model_provider = "mock"', 'check_for_update_on_startup = false',
-        '[model_providers.mock]', 'name = "Benchmark mock"', 'wire_api = "responses"',
-        `base_url = ${toml(ctx.v1)}`, 'env_key = "OPENAI_API_KEY"', 'requires_openai_auth = false',
-        `supports_websockets = ${ws}`, 'request_max_retries = 4', 'stream_max_retries = 4',
-        '[features]', 'plugins = false',
-      ];
-      if (ctx.mcp) lines.push(
-        '[mcp_servers.bench]', `command = ${toml(ctx.mcp.command)}`,
-        `args = ${toml(ctx.mcp.args)}`, 'required = true',
-        // The scenario binds the tool schemas Codex sends in the Responses request.
-        'omit_tools_from = ["deferred"]',
-      );
-      await privateFile(join(ctx.env.CODEX_HOME, 'config.toml'), lines.join('\n') + '\n');
+      await configureCodex(ctx, [ctx], ws);
       return { args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check', '--json', '-'],
         stdinText: ctx.prompt };
     },
   });
 }
+
+const codexAppServer = adapter({
+  ...codexOptions, id: 'codex-app-server-ws', protocol: websockets, shared: native,
+  async start(ctx, lanes) {
+    await configureCodex(ctx, lanes, true);
+    const providers = new Map(lanes.map(({ logicalLane }, index) => [logicalLane, 'bench_' + index]));
+    const state = spawnDaemon(ctx.command, ['app-server', '--stdio', '--strict-config'], ctx, 'pipe');
+    const { child, exited } = state;
+    const pending = new Map();
+    const turns = new Map();
+    const signal = ctx.monitor.signal;
+    let failure;
+    let nextId = 0;
+    function fail(error) {
+      failure ??= error;
+      for (const request of pending.values()) request.reject(failure);
+      for (const turn of turns.values()) turn.reject(failure);
+      pending.clear();
+    }
+    const abort = () => fail(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    child.on('error', fail);
+    child.stdin.on('error', fail);
+    void exited.then(({ code, signal: exitSignal }) => {
+      signal.removeEventListener('abort', abort);
+      fail(state.spawnError ?? new Error(`Codex app-server exited (${exitSignal ?? code}): ${state.stderr}`));
+    });
+    const send = message => child.stdin.write(JSON.stringify(message) + '\n');
+    function rpc(method, params) {
+      if (failure) return Promise.reject(failure);
+      const request = Promise.withResolvers();
+      const id = ++nextId;
+      pending.set(id, { ...request, method });
+      send({ id, method, params });
+      return request.promise;
+    }
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('error', fail).on('line', line => {
+      try {
+        const { id, method, params, error, result } = JSON.parse(line);
+        if (method && id !== undefined) {
+          send({ id, error: { code: -32601, message: 'Unsupported benchmark Codex client method' } });
+        } else if (id !== undefined) {
+          const request = pending.get(id);
+          if (failure) return;
+          if (!request) throw new Error('Unexpected Codex app-server response id: ' + id);
+          pending.delete(id);
+          if (error) request.reject(new Error(request.method + ': ' + JSON.stringify(error)));
+          else request.resolve(result);
+        } else {
+          const turn = turns.get(params?.threadId);
+          if (!turn) return;
+          if (method === 'item/completed' && params.item.type === 'agentMessage') {
+            turn.message = { turnId: params.turnId, text: params.item.text };
+          } else if (method === 'turn/completed') {
+            const { id: turnId, status, error } = params.turn;
+            if (status === 'completed') turn.resolve({ turnId, answer: turn.message?.turnId === turnId ? turn.message.text : undefined });
+            else turn.reject(new Error('Codex turn ' + status + ': ' + JSON.stringify(error)));
+          } else if (method === 'error' && !params.willRetry) {
+            turn.reject(new Error('Codex turn failed: ' + JSON.stringify(params.error)));
+          }
+        }
+      } catch (error) {
+        fail(error);
+      }
+    });
+    const startupTimeout = setTimeout(() => fail(new Error('Codex initialize timed out: ' + state.stderr)), 30_000);
+    try {
+      await rpc('initialize', { clientInfo: { name: 'maka-harness-bench', version: '1' }, capabilities: null });
+      send({ method: 'initialized' });
+    } catch (error) {
+      await stopDaemon(state);
+      throw error;
+    } finally {
+      clearTimeout(startupTimeout);
+    }
+    return Object.assign(state, {
+      async runLane(lane) {
+        const workspace = await realpath(lane.workspace);
+        const modelProvider = providers.get(lane.logicalLane);
+        const { thread, cwd, modelProvider: provider } = await rpc('thread/start', {
+          cwd: workspace, model: lane.model ?? codexOptions.defaultModel, modelProvider,
+          approvalPolicy: 'never', sandbox: 'danger-full-access', ephemeral: true,
+        });
+        if (cwd !== workspace || provider !== modelProvider) {
+          throw new Error(`Codex thread resolved to unexpected cwd/provider: ${cwd} / ${provider}`);
+        }
+        const turn = Promise.withResolvers();
+        turns.set(thread.id, turn);
+        try {
+          const [started, { turnId, answer }] = await Promise.all([
+            rpc('turn/start', { threadId: thread.id, input: [{ type: 'text', text: lane.prompt, text_elements: [] }] }),
+            turn.promise,
+          ]);
+          if (started.turn.id !== turnId || !answer?.trim()) {
+            throw new Error('Codex did not return a final answer for ' + started.turn.id);
+          }
+          return { stdout: answer, codexThread: { id: thread.id, cwd, modelProvider: provider } };
+        } finally {
+          turns.delete(thread.id);
+        }
+      },
+    });
+  },
+});
 
 async function configureOpencode(ctx, lanes) {
   const config = join(ctx.isolatedDir, 'opencode.json');
@@ -582,7 +732,7 @@ async function configureOpencode(ctx, lanes) {
     providers: Object.fromEntries(providers.map(lane => [lane.logicalLane, {
       name: 'Benchmark ' + lane.logicalLane, package: '@opencode/ai/providers/openai-compatible',
       settings: { baseURL: lane.v1, apiKey: lane.apiKey },
-      models: { [lane.model]: { name: lane.model, limit: { context: 1047576 } } },
+      models: { [lane.model]: { name: lane.model, limit: { context: millionTokenWindow } } },
     }])),
     permissions: [{ action: '*', resource: '*', effect: 'allow' }],
     ...(!lanes && ctx.mcp ? { mcp: { servers: { bench: {
@@ -594,7 +744,8 @@ async function configureOpencode(ctx, lanes) {
 function opencodeAdapter(id, tracks) {
   const attach = id !== 'opencode-cold';
   return adapter({
-    id, harness: 'opencode', supportedTracks: tracks,
+    id, harness: 'opencode', supportedTracks: tracks, persistenceMode: 'session-store',
+    configuredContextWindow: millionTokenWindow,
     installHint: 'Install OpenCode v2 (opencode on PATH).',
     ...(attach ? {
       shared: native,
@@ -604,7 +755,7 @@ function opencodeAdapter(id, tracks) {
         ctx.env.OPENCODE_PASSWORD = password;
         const state = await startChild(ctx.command, ['serve', '--hostname', '127.0.0.1', '--port', '0'], ctx,
           line => /https?:\/\/127\.0\.0\.1:[1-9][0-9]*/.exec(line)?.[0]);
-        return { ...state, shared: Boolean(lanes), password };
+        return Object.assign(state, { shared: Boolean(lanes), password });
       },
     } : {}),
     async prepare(ctx) {
@@ -624,7 +775,7 @@ function opencodeAdapter(id, tracks) {
 }
 
 const pi = adapter({
-  id: 'pi', installHint: 'Install pi (pi on PATH).',
+  id: 'pi', configuredContextWindow: millionTokenWindow, installHint: 'Install pi (pi on PATH).',
   async prepare(ctx) {
     ctx.env.PI_CODING_AGENT_DIR = join(ctx.isolatedDir, 'pi');
     ctx.env.OPENAI_API_KEY = ctx.apiKey;
@@ -632,7 +783,7 @@ const pi = adapter({
     await Promise.all([
       jsonFile(join(home, 'models.json'), { providers: { mock: {
         baseUrl: ctx.v1, api: 'openai-completions', apiKey: '$OPENAI_API_KEY',
-        models: [{ id: ctx.model, name: ctx.model }],
+        models: [{ id: ctx.model, name: ctx.model, contextWindow: millionTokenWindow }],
       } } }),
       jsonFile(join(home, 'settings.json'), { defaultProvider: 'mock', defaultModel: ctx.model }),
     ]);
@@ -662,8 +813,7 @@ async function durableEntries(env, repoRoot, invocation) {
   return JSON.parse(stdout);
 }
 
-async function prepareDurable(ctx, batchLanes) {
-  const lanes = batchLanes ?? [ctx];
+async function prepareDurable(ctx, lanes) {
   const entries = await durableEntries(ctx.source, ctx.repoRoot, { env: ctx.env, timeout: 8_000 });
   const path = join(ctx.isolatedDir, 'pi-durable-driver.mjs');
   const configs = lanes.map(({ model, sessionId, workspace, logicalLane, v1, runId, scopedOrigin, apiKey }, index) => {
@@ -682,12 +832,6 @@ import { openAICompletionsApi } from ${toml(entries.completions)};
 import { BACKGROUND_CONTEXT as context } from ${toml(entries.context)};
 
 const lanes = ${toml(configs)};
-const emit = ${Boolean(batchLanes)}
-  ? row => console.log(JSON.stringify(row))
-  : row => {
-    if (row.error) throw new Error(row.error);
-    console.log(row.answer);
-  };
 const models = createModels();
 for (const { logicalLane: id, model, baseUrl, keyEnv } of lanes) {
   models.setProvider(createProvider({
@@ -697,7 +841,7 @@ for (const { logicalLane: id, model, baseUrl, keyEnv } of lanes) {
     models: [{
       id: model, name: model, api: 'openai-completions', provider: id, baseUrl,
       reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 1047576, maxTokens: 32768,
+      contextWindow: ${millionTokenWindow}, maxTokens: 32768,
     }],
   }));
 }
@@ -729,7 +873,7 @@ try {
     } catch (error) {
       result = { error: error.message };
     }
-    emit({ logicalLane, ...result, wallMs: Number(process.hrtime.bigint() - startNs) / 1e6 });
+    console.log(JSON.stringify({ logicalLane, ...result, wallMs: Number(process.hrtime.bigint() - startNs) / 1e6 }));
   }));
 } finally {
   await harness.close(context);
@@ -738,21 +882,22 @@ try {
   return { args: [path], stdinText: ctx.prompt };
 }
 
-function piDurableAdapter(shared) {
+function piDurableAdapter(id, aliasOf) {
   return adapter({
-    id: shared ? 'pi-durable-shared' : 'pi-durable', locate: () => process.execPath,
+    id, harness: 'pi-durable', aliasOf, locate: () => process.execPath,
+    shared: native, launchMode: 'shared-sdk', persistenceMode: 'sqlite', configuredContextWindow: millionTokenWindow,
     installHint: `Install ${durablePackages.join(' ')} in a directory and set HARNESS_BENCH_PI_DURABLE_DIR to it.`,
     async version(env, repoRoot, invocation) {
       const entries = await durableEntries(env, repoRoot, invocation);
       const path = join(dirname(fileURLToPath(entries.Harness)), '../package.json');
       return JSON.parse(await readFile(path, 'utf8')).version;
     },
-    ...(shared ? { batch: prepareDurable } : { prepare: prepareDurable }),
+    batch: prepareDurable,
   });
 }
 
 const dim = adapter({
-  id: 'dim', binary: 'dimcode', supportedTracks: both, versionArgs: ['version'],
+  id: 'dim', binary: 'dimcode', supportedTracks: both, persistenceMode: 'sqlite',
   installHint: 'npm install -g dimcode',
   async prepare(ctx) {
     const path = join(ctx.isolatedDir, 'model.json');
@@ -767,7 +912,7 @@ const dim = adapter({
 });
 
 const dsh = adapter({
-  id: 'dsh', supportedTracks: both, installHint: 'npm install -g @deepseek-ai/dsh',
+  id: 'dsh', supportedTracks: both, persistenceMode: 'session-store', installHint: 'npm install -g @deepseek-ai/dsh',
   async prepare(ctx) {
     ctx.env.DSH_HOME = join(ctx.isolatedDir, 'dsh');
     ctx.env.OPENAI_API_KEY = ctx.apiKey;
@@ -786,23 +931,19 @@ const dsh = adapter({
       },
     }] });
     await jsonFile(join(ctx.env.DSH_HOME, 'cordis.patch.yml'), patches);
-    return { args: ['--profile', 'headless', '--', ctx.prompt] };
+    return { args: ['--profile', 'headless', '--permission-mode', 'danger-full-access', '--approval-policy', 'never', '--', ctx.prompt] };
   },
 });
 
 const zcode = adapter({
-  id: 'zcode', supportedTracks: both, installHint: 'Install the ZCode CLI (zcode on PATH).',
+  id: 'zcode', supportedTracks: both, persistenceMode: 'sqlite',
+  configuredContextWindow: millionTokenWindow, installHint: 'Install the ZCode CLI (zcode on PATH).',
   async prepare(ctx) {
     const home = join(ctx.env.HOME, '.zcode', 'v2');
     const secret = join(home, 'credential-secret');
     await privateFile(secret, randomBytes(32).toString('hex'), { exclusive: true });
     Object.assign(ctx.env, {
       ZCODE_DATA_BASE_DIR: ctx.env.HOME, ZCODE_CREDENTIAL_SECRET_FILE: secret, OPENAI_API_KEY: ctx.apiKey,
-    });
-    await jsonFile(join(home, 'config.json'), {
-      model: {
-        main: { kind: 'openai-compatible', provider: 'mock', model: ctx.model, baseURL: ctx.v1, apiKey: ctx.apiKey },
-      },
     });
     const selection = { providerId: 'mock', modelId: ctx.model };
     await jsonFile(join(home, 'provider_config.json'), {
@@ -816,14 +957,16 @@ const zcode = adapter({
           },
         }] },
         modelConfigRules: {
-          providerModelRules: [{ ...selection, config: { enabled: true, properties: { contextWindow: 1047576 } } }],
+          providerModelRules: [{ ...selection, config: { enabled: true, properties: { contextWindow: millionTokenWindow } } }],
           manualProviderModelRules: [],
         },
         defaultModelSelection: selection,
       },
     });
-    if (ctx.mcp) await jsonFile(join(ctx.env.HOME, '.zcode/cli/config.json'), {
-      mcp: { servers: { bench: { type: 'stdio', ...ctx.mcp, cwd: ctx.workspace } } },
+    await jsonFile(join(ctx.env.HOME, '.zcode/cli/setting.json'), {
+      plugins: { enabled: false },
+      features: { mcp: Boolean(ctx.mcp) },
+      ...(ctx.mcp ? { mcp: { servers: { bench: { type: 'stdio', ...ctx.mcp, cwd: ctx.workspace } } } } : {}),
     });
     return { args: ['-p', ctx.prompt] };
   },
@@ -831,17 +974,19 @@ const zcode = adapter({
 
 function kimiAdapter(id, protocol, type) {
   return adapter({
-    id, harness: 'kimi', protocol, supportedTracks: both,
+    id, harness: 'kimi', protocol, supportedTracks: both, persistenceMode: 'session-files',
+    configuredContextWindow: millionTokenWindow,
     installHint: 'npm install -g @moonshot-ai/kimi-code',
     async prepare(ctx) {
       const home = join(ctx.isolatedDir, 'kimi');
       ctx.env.KIMI_CODE_HOME = home;
+      ctx.env.KIMI_CODE_NO_AUTO_UPDATE = '1';
       const path = join(home, 'config.toml');
       await privateFile(path, [
         'default_model = "mock"', 'telemetry = false', '[providers.mock]', `type = ${toml(type)}`,
         `base_url = ${toml(type === 'anthropic' ? ctx.base : ctx.v1)}`,
         `api_key = ${toml(ctx.apiKey)}`, '[models.mock]', 'provider = "mock"',
-        `model = ${toml(ctx.model)}`, 'max_context_size = 1047576', '',
+        `model = ${toml(ctx.model)}`, `max_context_size = ${millionTokenWindow}`, '',
       ].join('\n'));
       if (ctx.mcp) await jsonFile(join(home, 'mcp.json'), {
         mcpServers: { bench: { transport: 'stdio', ...ctx.mcp, deferred: false } },
@@ -852,7 +997,7 @@ function kimiAdapter(id, protocol, type) {
 }
 
 const refAgent = adapter({
-  id: 'ref-agent', supportedTracks: both, locate: () => process.execPath,
+  id: 'ref-agent', supportedTracks: both, persistenceMode: 'none', locate: () => process.execPath,
   installHint: 'Built in. Uses Node.js 26.',
   prepare(ctx) {
     const protocol = ctx.protocol ?? chat;
@@ -869,15 +1014,29 @@ const refAgent = adapter({
   },
 });
 
+function sharedServerAdapter(id, harness, installHint, configuredContextWindow = millionTokenWindow) {
+  return adapter({
+    id, harness, installHint, shared: native, persistenceMode: 'host-store', configuredContextWindow,
+    batch: (ctx, lanes) => prepareSharedServerBatch(id, ctx, lanes),
+  });
+}
+
 const adapters = [
   refAgent, makaAdapter('maka-direct', false), makaAdapter('maka-codemode', true), claude,
-  codexAdapter(true), codexAdapter(false), opencodeAdapter('opencode-cold', both), opencodeAdapter('opencode-attach', both),
-  pi, piDurableAdapter(false), dim, dsh, zcode,
+  codexAdapter(true), codexAdapter(false), codexAppServer, opencodeAdapter('opencode-cold', both), opencodeAdapter('opencode-attach', both),
+  pi, piDurableAdapter('pi-durable'), dim, dsh, zcode,
   kimiAdapter('kimi-openai', chat, 'openai'),
   kimiAdapter('kimi-responses', responses, 'openai_responses'),
   kimiAdapter('kimi-anthropic', anthropic, 'anthropic'),
-  makaAdapter('maka-host-direct', false), makaAdapter('maka-host-codemode', true),
-  opencodeAdapter('opencode-serve', native), piDurableAdapter(true),
+  makaAdapter('maka-host-direct', false, 'maka-direct'), makaAdapter('maka-host-codemode', true, 'maka-codemode'),
+  makaAdapter('maka-acp-direct', false, undefined, { transport: 'acp' }),
+  makaAdapter('maka-acp-codemode', true, undefined, { transport: 'acp' }),
+  opencodeAdapter('opencode-serve', native), piDurableAdapter('pi-durable-shared', 'pi-durable'),
+  sharedServerAdapter('opencode-serve-api', 'opencode', 'Install OpenCode v2 (opencode on PATH).'),
+  sharedServerAdapter('dim-acp', 'dim', 'npm install -g dimcode', 'default'),
+  sharedServerAdapter('dsh-acp', 'dsh', 'npm install -g @deepseek-ai/dsh', 1_000_000),
+  sharedServerAdapter('kimi-acp', 'kimi', 'npm install -g @moonshot-ai/kimi-code'),
+  sharedServerAdapter('zcode-app-server', 'zcode', 'Install the ZCode CLI (zcode on PATH).'),
 ];
 
 export function getAdapter(id) {
@@ -898,7 +1057,11 @@ export async function probeAllAdapters({ env, repoRoot, filter } = {}) {
     const ids = typeof filter === 'string' ? filter.split(',') : [...filter];
     selected = ids.map(getAdapter);
   }
-  return Promise.all(selected.map(adapter => adapter.probe({ env, repoRoot })));
+  const probes = new Map();
+  return Promise.all(selected.map(async adapter => {
+    if (!probes.has(adapter.versionKey)) probes.set(adapter.versionKey, adapter.probe({ env, repoRoot }));
+    return { ...await probes.get(adapter.versionKey), id: adapter.id };
+  }));
 }
 
 const referenceTools = [
@@ -916,14 +1079,14 @@ const referenceTools = [
 
 async function referenceNative(workspace, name, args) {
   if (name === 'Bash') {
-    // scenario::large_output_command quotes fixture data and inserts three decimal loop bounds.
-    const large = /^BENCH_PATTERN='((?:[^']|'\\'')*)' BENCH_TAIL='((?:[^']|'\\'')*)' LC_ALL=C awk 'BEGIN \{ p = ENVIRON\["BENCH_PATTERN"\]; for \(i = 0; i < (\d+); i\+\+\) block = block p; for \(i = 0; i < (\d+); i\+\+\) printf "%s", block; for \(i = 0; i < (\d+); i\+\+\) printf "%s", p; printf "%s", ENVIRON\["BENCH_TAIL"\] \}'$/.exec(args.command);
+    // Match only the fixed large-output recipes emitted by the mock, never arbitrary awk.
+    const large = /^BENCH_PATTERN='((?:[^']|'\\'')*)' BENCH_TAIL='((?:[^']|'\\'')*)' LC_ALL=C awk '(.*)'$/.exec(args.command);
     if (large?.[0] === args.command) {
-      const [, pattern, tail, perBlock, blocks, repetitions] = large;
-      const { stdout } = await exec('/usr/bin/awk', [
-        '-v', 'perBlock=' + perBlock, '-v', 'blocks=' + blocks, '-v', 'repetitions=' + repetitions,
-        'BEGIN { p = ENVIRON["BENCH_PATTERN"]; for (i = 0; i < perBlock; i++) block = block p; for (i = 0; i < blocks; i++) printf "%s", block; for (i = 0; i < repetitions; i++) printf "%s", p; printf "%s", ENVIRON["BENCH_TAIL"] }',
-      ], {
+      const [, pattern, tail, program] = large;
+      const legacy = /^BEGIN \{ p = ENVIRON\["BENCH_PATTERN"\]; for \(i = 0; i < \d+; i\+\+\) block = block p; for \(i = 0; i < \d+; i\+\+\) printf "%s", block; for \(i = 0; i < \d+; i\+\+\) printf "%s", p; printf "%s", ENVIRON\["BENCH_TAIL"\] \}$/;
+      const counted = /^BEGIN \{ p = ENVIRON\["BENCH_PATTERN"\]; tail = ENVIRON\["BENCH_TAIL"\]; for \(i = 0; i < \d+; i\+\+\) block = block p; for \(i = 0; i < \d+; i\+\+\) \{ printf "%s", block; written \+= length\(block\) \} for \(i = 0; i < \d+; i\+\+\) \{ printf "%s", p; written \+= length\(p\) \} printf "%s\\n__BENCH_LARGE_OUT_OK__ bytes=%\.0f\\n", tail, written \+ length\(tail\) \}$/;
+      if (!legacy.test(program) && !counted.test(program)) throw new Error('Unrecognized benchmark large-output recipe');
+      const { stdout } = await exec('/usr/bin/awk', [program], {
         cwd: workspace, timeout: 10_000, maxBuffer: 16 * 1024 * 1024,
         env: {
           LC_ALL: 'C', BENCH_PATTERN: pattern.replaceAll("'\\''", "'"), BENCH_TAIL: tail.replaceAll("'\\''", "'"),

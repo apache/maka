@@ -19,6 +19,7 @@
 
 //! Deterministic canonical semantic scenario engine for fair multi-harness benchmarking.
 
+mod output;
 pub mod tools;
 
 use std::borrow::Cow;
@@ -181,6 +182,22 @@ pub struct ScheduledFault {
     #[serde(default)]
     pub at: FaultBoundary,
     pub emit: FaultKind,
+    #[serde(
+        default,
+        alias = "retry_after_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retry_after_ms: Option<u64>,
+}
+
+impl ScheduledFault {
+    pub(crate) fn id(&self) -> String {
+        fault_id(&self.step, self.attempt, self.emit)
+    }
+}
+
+pub(crate) fn fault_id(step: &str, attempt: u32, fault: FaultKind) -> String {
+    format!("{step}/{attempt}:{fault:?}")
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,19 +466,20 @@ impl ScenarioSpec {
         }
 
         let mut faults = HashMap::new();
-        for fault in &self.faults {
+        for (index, fault) in self.faults.iter().enumerate() {
             let step = *step_ids.get(fault.step.as_str()).ok_or_else(|| {
                 invalid(&format!("fault references unknown step {:?}", fault.step))
             })?;
-            if fault.attempt == 0
-                || faults
-                    .insert((step, fault.attempt), (fault.at, fault.emit))
-                    .is_some()
-            {
+            if fault.attempt == 0 || faults.insert((step, fault.attempt), index).is_some() {
                 return Err(invalid(&format!(
                     "invalid or duplicate fault attempt for {:?}",
                     fault.step
                 )));
+            }
+            if fault.retry_after_ms.is_some()
+                && !matches!(fault.emit, FaultKind::Http429 | FaultKind::Http503)
+            {
+                return Err(invalid("retryAfterMs requires an http429 or http503 fault"));
             }
             let action = &self.steps[step].action;
             let streams = matches!(fault.emit, FaultKind::Eof | FaultKind::Disconnect);
@@ -508,7 +526,7 @@ fn yaml_value(value: yaml_rust2::Yaml) -> Result<Value, ScenarioSpecError> {
 
 struct CompiledSpec {
     edit_hunks: Vec<BTreeMap<usize, EditHunk>>,
-    faults: HashMap<(usize, u32), (FaultBoundary, FaultKind)>,
+    faults: HashMap<(usize, u32), usize>,
 }
 
 pub(crate) fn valid_path(path: &str) -> bool {
@@ -645,7 +663,9 @@ pub struct ScenarioEvaluation {
     pub decision: Arc<IssuedDecision>,
     pub attempt: u32,
     pub replayed: bool,
+    /// Calls settled by a receipt or an explicit pre-execution argument rejection.
     pub confirmed_call_ids: Vec<String>,
+    pub(crate) rejected_argument_call_id: Option<String>,
     pub adopted_checkpoint_id: Option<String>,
     pub fault: Option<FaultKind>,
     pub plan: TurnPlan,
@@ -681,6 +701,8 @@ pub struct ScenarioRequest<'a> {
     pub tool_choice: &'a Value,
     pub allow_parallel_tools: bool,
     pub native_compaction: bool,
+    /// Tool named by an explicit client-side argument correction.
+    pub argument_rejection: Option<&'a str>,
 }
 
 impl<'a> ScenarioRequest<'a> {
@@ -695,6 +717,7 @@ impl<'a> ScenarioRequest<'a> {
             tool_choice: &Value::Null,
             allow_parallel_tools: true,
             native_compaction: protocol.is_responses(),
+            argument_rejection: None,
         }
     }
 }
@@ -744,12 +767,22 @@ struct SessionData {
     by_call: HashMap<String, (Revision, usize)>,
     accepted: HashMap<String, u64>,
     checkpoints: HashMap<String, (Revision, String, CompactionMode)>,
+    audit: ScenarioAudit,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(crate) struct ScenarioAudit {
+    pub transport_retries: u64,
+    pub tool_error_recoveries: u64,
+    pub large_output_verified: u64,
 }
 
 struct Publication {
     decision: Arc<IssuedDecision>,
     attempt: u32,
     runner_observation: Option<RunnerObservation>,
+    arguments_rejected: bool,
+    pending_fault: Option<FaultKind>,
 }
 
 impl Default for SessionData {
@@ -764,6 +797,7 @@ impl Default for SessionData {
             by_call: HashMap::new(),
             accepted: HashMap::new(),
             checkpoints: HashMap::new(),
+            audit: ScenarioAudit::default(),
         }
     }
 }
@@ -888,8 +922,9 @@ impl ScenarioEngine {
         } if pending_revision == revision && kind == observation.kind)
             || publication.attempt != observation.attempt
             || matches!(
-                self.compiled.faults.get(&(data.step, observation.attempt)),
-                Some((FaultBoundary::BeforeHeaders, _))
+                self.scheduled_fault(data.step, observation.attempt)
+                    .map(|fault| fault.at),
+                Some(FaultBoundary::BeforeHeaders)
             )
         {
             return Err(invalid());
@@ -958,7 +993,7 @@ impl ScenarioEngine {
             .ok_or_else(|| ScenarioError::UnknownSession(id.into()))
     }
 
-    pub fn evaluate_request(
+    pub async fn evaluate_request(
         &self,
         session_id: &str,
         request: ScenarioRequest<'_>,
@@ -969,10 +1004,10 @@ impl ScenarioEngine {
             result: receipt.result,
             evidence: ReceiptEvidence::Declared(receipt.outcome),
         });
-        self.evaluate(&session, request, receipts)
+        self.evaluate(&session, request, receipts).await
     }
 
-    fn evaluate<'a>(
+    async fn evaluate<'a>(
         &self,
         session: &Session,
         request: ScenarioRequest<'_>,
@@ -994,8 +1029,11 @@ impl ScenarioEngine {
                 constraint_digest,
             )?;
 
+            let mut verified_outputs = 0;
             for receipt in &proposal.receipts {
-                self.check_receipt(&receipt.decision, receipt.slot, receipt.receipt)?;
+                verified_outputs += self
+                    .check_receipt(session, &receipt.decision, receipt.slot, receipt.receipt)
+                    .await?;
             }
 
             let prepared = match proposal.next {
@@ -1015,26 +1053,22 @@ impl ScenarioEngine {
                         data.commit(
                             proposal,
                             prepared.as_ref().map(|(decision, _)| Arc::clone(decision)),
-                            &self.spec,
+                            self,
+                            verified_outputs,
                         ),
                         prepared,
                     ),
                     Err(error) => {
-                        data.accept_progress(proposal);
+                        data.accept_progress(proposal, verified_outputs);
                         return Err(error);
                     }
                 }
             };
 
-            let fault = if committed.allow_fault {
-                self.compiled
-                    .faults
-                    .get(&(committed.decision.recipe.step, committed.attempt))
-                    .copied()
-            } else {
-                None
-            };
-            let plan = if let Some((FaultBoundary::BeforeHeaders, fault)) = fault {
+            let fault = committed.fault;
+            let plan = if let Some(fault) =
+                fault.filter(|fault| fault.at == FaultBoundary::BeforeHeaders)
+            {
                 fault_plan(fault, request.protocol, request.parent_response_id)
             } else if let Some((_, plan)) = prepared {
                 plan
@@ -1069,8 +1103,10 @@ impl ScenarioEngine {
                     }
                 }
             }
-            let mut plan = if let Some((FaultBoundary::AfterFirstCompleteCall, fault)) = fault {
-                after_first_call(plan, fault)
+            let mut plan = if let Some(fault) =
+                fault.filter(|fault| fault.at == FaultBoundary::AfterFirstCompleteCall)
+            {
+                after_first_call(plan, fault.emit)
             } else {
                 plan
             };
@@ -1081,6 +1117,7 @@ impl ScenarioEngine {
                 attempt: committed.attempt,
                 replayed: committed.replayed,
                 confirmed_call_ids: committed.confirmed_call_ids,
+                rejected_argument_call_id: committed.rejected_argument_call_id,
                 adopted_checkpoint_id: committed.checkpoint_accepted.then(|| {
                     request
                         .checkpoint
@@ -1088,10 +1125,17 @@ impl ScenarioEngine {
                         .checkpoint_id
                         .to_owned()
                 }),
-                fault: fault.map(|(_, fault)| fault),
+                fault: fault.map(|fault| fault.emit),
                 plan,
             });
         }
+    }
+
+    fn scheduled_fault(&self, step: usize, attempt: u32) -> Option<&ScheduledFault> {
+        self.compiled
+            .faults
+            .get(&(step, attempt))
+            .map(|&index| &self.spec.faults[index])
     }
 
     fn actions(&self, step: usize) -> &[CanonicalAction] {
@@ -1377,12 +1421,13 @@ impl ScenarioEngine {
         }
     }
 
-    fn check_receipt(
+    async fn check_receipt(
         &self,
+        session: &Session,
         decision: &IssuedDecision,
         index: usize,
         receipt: ReceiptInput<'_>,
-    ) -> Result<(), ScenarioError> {
+    ) -> Result<u64, ScenarioError> {
         use CanonicalAction as Action;
         let step = decision.recipe.step;
         let actions = self.actions(step);
@@ -1407,11 +1452,10 @@ impl ScenarioEngine {
         };
         let outcome = match receipt.evidence {
             ReceiptEvidence::Declared(outcome) => outcome,
-            ReceiptEvidence::Wire(is_error) => {
-                // Plain text can be file contents or stdout for successful actions.
-                let infer_diagnostics = is_error.is_none() && expected == ReceiptOutcome::ToolError;
-                if is_error == Some(true) || tool_content_failed(receipt.result, infer_diagnostics)
-                {
+            ReceiptEvidence::Wire(Some(true)) => ReceiptOutcome::ToolError,
+            ReceiptEvidence::Wire(Some(false)) => ReceiptOutcome::Success,
+            ReceiptEvidence::Wire(None) => {
+                if tool_content_failed(receipt.result, expected == ReceiptOutcome::ToolError) {
                     ReceiptOutcome::ToolError
                 } else {
                     ReceiptOutcome::Success
@@ -1422,7 +1466,7 @@ impl ScenarioEngine {
             return Err(fail(format!("expected {expected:?}, got {outcome:?}")));
         }
         if expected == ReceiptOutcome::ToolError {
-            return Ok(());
+            return Ok(0);
         }
 
         let code_mode = matches!(&decision.recipe.kind, PlanKind::Tools(bindings) if bindings[index].is_code_mode());
@@ -1440,6 +1484,7 @@ impl ScenarioEngine {
         } else {
             None
         };
+        let mut verified_outputs = 0;
         for (index, &slot) in call.slots.iter().enumerate() {
             let action = &actions[slot];
             let result = if let Some(results) = &code_results {
@@ -1472,8 +1517,16 @@ impl ScenarioEngine {
                     "slot {slot}: missing read marker {expect_marker:?}"
                 )));
             }
+            if let Action::LargeOutput { bytes, .. } = action {
+                if !output::verify(result, &session.workspace, *bytes).await {
+                    return Err(fail(format!(
+                        "slot {slot}: no evidence of {bytes} bytes of shell stdout"
+                    )));
+                }
+                verified_outputs += 1;
+            }
         }
-        Ok(())
+        Ok(verified_outputs)
     }
 }
 
@@ -1512,32 +1565,36 @@ fn tool_content_failed(result: &Value, infer_diagnostics: bool) -> bool {
             return false;
         }
         let text = text.to_ascii_lowercase();
-        if text == "tool is unavailable"
+        text == "tool is unavailable"
             || text.lines().any(|line| {
                 let line = line.trim().strip_prefix("[error] ").unwrap_or(line.trim());
-                line.strip_prefix("tool ")
-                    .is_some_and(|tool| tool.ends_with(" is not available"))
+                line.strip_prefix("tool ").is_some_and(|tool| {
+                    tool.ends_with(" is not available") || tool.ends_with(" not found")
+                }) || line.split_once(':').is_some_and(|(shell, diagnostic)| {
+                    matches!(shell, "/bin/bash" | "bash" | "/bin/sh" | "sh")
+                        && diagnostic.ends_with(": command not found")
+                }) || [
+                    "error:",
+                    "unknown tool",
+                    "unsupported call:",
+                    "failed to parse function arguments",
+                    "failed to parse tool arguments",
+                    "invalid arguments",
+                    "invalid tool arguments",
+                    "invalid tool input:",
+                    "invalid parameters",
+                    "tool parameter validation failed",
+                    "parameter validation failed",
+                    "arguments validation failed",
+                    "schema validation failed",
+                    "missing required argument",
+                    "missing required parameter",
+                    "tool failed",
+                    "type error:",
+                ]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
             })
-        {
-            return true;
-        }
-        [
-            "error:",
-            "invalid",
-            "unknown tool",
-            "not found",
-            "validation",
-            "schema",
-            "expected ",
-            "missing required",
-            "tool failed",
-            "type error",
-            "cannot ",
-            "rejected",
-            "failed to",
-        ]
-        .iter()
-        .any(|diagnostic| text.contains(diagnostic))
     };
     match result {
         Value::String(text) => text_failed(text),
@@ -1677,8 +1734,9 @@ fn large_output_command(pattern: &str, bytes: usize, seed: u64) -> String {
         &pattern[..tail_bytes],
         " ".repeat(remainder % pattern.len() - tail_bytes)
     );
+    let marker = output::BYTE_MARKER;
     format!(
-        "BENCH_PATTERN={} BENCH_TAIL={} LC_ALL=C awk 'BEGIN {{ p = ENVIRON[\"BENCH_PATTERN\"]; for (i = 0; i < {repetitions_per_block}; i++) block = block p; for (i = 0; i < {blocks}; i++) printf \"%s\", block; for (i = 0; i < {repetitions}; i++) printf \"%s\", p; printf \"%s\", ENVIRON[\"BENCH_TAIL\"] }}'",
+        r#"BENCH_PATTERN={} BENCH_TAIL={} LC_ALL=C awk 'BEGIN {{ p = ENVIRON["BENCH_PATTERN"]; tail = ENVIRON["BENCH_TAIL"]; for (i = 0; i < {repetitions_per_block}; i++) block = block p; for (i = 0; i < {blocks}; i++) {{ printf "%s", block; written += length(block) }} for (i = 0; i < {repetitions}; i++) {{ printf "%s", p; written += length(p) }} printf "%s\n{marker}%.0f\n", tail, written + length(tail) }}'"#,
         shell_quote(&pattern),
         shell_quote(&tail),
     )
@@ -1698,10 +1756,20 @@ fn value_contains(value: &Value, marker: &str) -> bool {
     }
 }
 
-fn fault_plan(fault: FaultKind, protocol: Protocol, parent: Option<&str>) -> TurnPlan {
-    match fault {
-        FaultKind::Http429 => TurnPlan::http_error(rate_limit_error(protocol, Some(0))),
-        FaultKind::Http503 => TurnPlan::http_error(overloaded_error(protocol)),
+fn fault_plan(fault: &ScheduledFault, protocol: Protocol, parent: Option<&str>) -> TurnPlan {
+    match fault.emit {
+        FaultKind::Http429 | FaultKind::Http503 => {
+            let mut error = match fault.emit {
+                FaultKind::Http429 => rate_limit_error(protocol, None),
+                _ => overloaded_error(protocol),
+            };
+            let ms = fault.retry_after_ms.unwrap_or(80);
+            if ms != 0 {
+                error.retry_after_ms = Some(ms);
+                error.retry_after_secs = Some(ms.div_ceil(1000));
+            }
+            TurnPlan::http_error(error)
+        }
         FaultKind::PayloadTooLarge => TurnPlan::http_error(payload_too_large_error(protocol)),
         FaultKind::PreviousResponseNotFound => TurnPlan::http_error(
             previous_response_not_found_error(protocol, parent.unwrap_or_default()),
@@ -1779,6 +1847,7 @@ struct Proposal<'a> {
     key: RequestKey,
     next: Next,
     receipts: Vec<NewReceipt<'a>>,
+    arguments_rejected: Option<Revision>,
     checkpoint_accepted: bool,
 }
 
@@ -1787,13 +1856,14 @@ enum Next {
     Replay(Revision),
 }
 
-struct Committed {
+struct Committed<'a> {
     decision: Arc<IssuedDecision>,
     outstanding: Vec<usize>,
     attempt: u32,
-    allow_fault: bool,
+    fault: Option<&'a ScheduledFault>,
     replayed: bool,
     confirmed_call_ids: Vec<String>,
+    rejected_argument_call_id: Option<String>,
     checkpoint_accepted: bool,
 }
 
@@ -1803,10 +1873,8 @@ impl SessionData {
     }
 
     fn outstanding(&self, decision: &IssuedDecision, incoming: &HashSet<&str>) -> Vec<usize> {
-        if self.decisions[decision.revision.0 - 1]
-            .runner_observation
-            .is_some()
-        {
+        let publication = &self.decisions[decision.revision.0 - 1];
+        if publication.runner_observation.is_some() || publication.arguments_rejected {
             return Vec::new();
         }
         decision
@@ -1860,6 +1928,12 @@ impl SessionData {
                     return Err(ScenarioError::ChangedReceipt(id.into()));
                 }
             } else {
+                if self.decisions[revision.0 - 1].arguments_rejected {
+                    return Err(ScenarioError::UnexpectedReceipt {
+                        call_id: id.into(),
+                        reason: "client previously rejected this call before execution".into(),
+                    });
+                }
                 incoming.insert(id);
                 new_receipts.push(NewReceipt {
                     decision: Arc::clone(self.decision(revision)),
@@ -1889,6 +1963,19 @@ impl SessionData {
                 ScenarioSessionState::AwaitingCheckpoint(pending) if pending.revision == *revision);
         }
 
+        let arguments_rejected = match &self.state {
+            ScenarioSessionState::AwaitingReceipts(batch) if new_receipts.is_empty() => {
+                let publication = &self.decisions[batch.revision.0 - 1];
+                let decision = &publication.decision;
+                (matches!(decision.recipe.kind, PlanKind::BadTool(_))
+                    && publication.pending_fault.is_none()
+                    && (request.parent_response_id.is_none() || parent == batch.revision)
+                    && request.argument_rejection == Some(decision.calls[0].tool_name.as_str()))
+                .then_some(batch.revision)
+            }
+            _ => None,
+        };
+
         let pending_call_ids_digest = if parent == Revision::default() {
             digest(&Vec::<&str>::new())
         } else {
@@ -1916,7 +2003,7 @@ impl SessionData {
         let next = match &self.state {
             ScenarioSessionState::AwaitingInput => issue(self.step),
             ScenarioSessionState::AwaitingReceipts(batch)
-                if batch.outstanding == new_receipts.len() =>
+                if arguments_rejected.is_some() || batch.outstanding == new_receipts.len() =>
             {
                 issue(self.step + 1)
             }
@@ -1941,50 +2028,80 @@ impl SessionData {
             key,
             next,
             receipts: new_receipts,
+            arguments_rejected,
             checkpoint_accepted,
         })
     }
 
-    fn accept_progress(&mut self, proposal: Proposal<'_>) {
-        if proposal.receipts.is_empty() && !proposal.checkpoint_accepted {
+    fn accept_progress(&mut self, proposal: Proposal<'_>, verified_outputs: u64) {
+        if proposal.receipts.is_empty()
+            && !proposal.checkpoint_accepted
+            && proposal.arguments_rejected.is_none()
+        {
             return;
         }
         let Next::Issue { step, .. } = proposal.next else {
             unreachable!("only new issuance can fail to bind");
         };
-        self.accept_receipts(proposal.receipts);
+        self.accept_receipts(
+            proposal.receipts,
+            proposal.arguments_rejected,
+            verified_outputs,
+        );
         self.step = step;
         self.epoch += 1;
         self.state = ScenarioSessionState::AwaitingInput;
     }
 
-    fn accept_receipts(&mut self, receipts: Vec<NewReceipt<'_>>) {
+    fn accept_receipts(
+        &mut self,
+        receipts: Vec<NewReceipt<'_>>,
+        arguments_rejected: Option<Revision>,
+        verified_outputs: u64,
+    ) {
+        self.audit.large_output_verified += verified_outputs;
+        if let Some(revision) = arguments_rejected {
+            self.decisions[revision.0 - 1].arguments_rejected = true;
+            self.audit.tool_error_recoveries += 1;
+        }
         for receipt in receipts {
+            if matches!(
+                receipt.decision.recipe.kind,
+                PlanKind::BadTool(_) | PlanKind::UnknownTool
+            ) {
+                self.audit.tool_error_recoveries += 1;
+            }
             self.accepted
                 .insert(receipt.receipt.call_id.into(), receipt.digest);
         }
     }
 
-    fn commit(
+    fn commit<'a>(
         &mut self,
         proposal: Proposal<'_>,
         decision: Option<Arc<IssuedDecision>>,
-        spec: &ScenarioSpec,
-    ) -> Committed {
+        engine: &'a ScenarioEngine,
+        verified_outputs: u64,
+    ) -> Committed<'a> {
         let Proposal {
             key,
             next,
             receipts,
+            arguments_rejected,
             checkpoint_accepted,
             ..
         } = proposal;
-        let has_progress = !receipts.is_empty() || checkpoint_accepted;
+        let has_progress =
+            !receipts.is_empty() || checkpoint_accepted || arguments_rejected.is_some();
         let constraint_digest = key.constraint_digest;
+        let rejected_argument_call_id =
+            arguments_rejected.map(|revision| self.decision(revision).calls[0].call_id.clone());
         let confirmed_call_ids = receipts
             .iter()
             .map(|receipt| receipt.receipt.call_id.to_owned())
+            .chain(rejected_argument_call_id.iter().cloned())
             .collect();
-        self.accept_receipts(receipts);
+        self.accept_receipts(receipts, arguments_rejected, verified_outputs);
 
         let (revision, replayed) = match next {
             Next::Issue { step, revision } => {
@@ -2000,7 +2117,7 @@ impl SessionData {
                         .enumerate()
                         .map(|(slot, call)| (call.call_id.clone(), (revision, slot))),
                 );
-                self.state = match &spec.steps[step].action {
+                self.state = match &engine.spec.steps[step].action {
                     CanonicalAction::TriggerCompaction { mode, proof_marker } => {
                         let checkpoint_id = checkpoint_id(&decision);
                         let evidence_kind = (*mode).into();
@@ -2038,6 +2155,8 @@ impl SessionData {
                     decision,
                     attempt: 0,
                     runner_observation: None,
+                    arguments_rejected: false,
+                    pending_fault: None,
                 });
                 (revision, false)
             }
@@ -2061,16 +2180,36 @@ impl SessionData {
         if same_constraints {
             publication.attempt = publication.attempt.saturating_add(1);
         }
-        if !replayed || has_progress {
+        let fault = allow_fault
+            .then(|| engine.scheduled_fault(decision.recipe.step, publication.attempt))
+            .flatten()
+            .filter(|fault| fault.at == FaultBoundary::BeforeHeaders || !outstanding.is_empty());
+        let previous_fault = publication.pending_fault;
+        if decision.recipe.step == self.step {
+            if matches!(
+                previous_fault,
+                Some(
+                    FaultKind::Http429
+                        | FaultKind::Http503
+                        | FaultKind::Eof
+                        | FaultKind::Disconnect
+                )
+            ) {
+                self.audit.transport_retries += 1;
+            }
+            publication.pending_fault = fault.map(|fault| fault.emit);
+        }
+        if !replayed || has_progress || previous_fault.is_some() || fault.is_some() {
             self.epoch += 1;
         }
         Committed {
             decision,
             outstanding,
             attempt: publication.attempt,
-            allow_fault,
+            fault,
             replayed,
             confirmed_call_ids,
+            rejected_argument_call_id,
             checkpoint_accepted,
         }
     }
@@ -2095,6 +2234,11 @@ fn call_scope(id: &str) -> Option<&str> {
 }
 
 impl ScenarioEngine {
+    pub(crate) fn session_audit(&self, session_id: &str) -> Option<ScenarioAudit> {
+        let session = self.session(session_id).ok()?;
+        Some(session.inner.lock().unwrap().audit)
+    }
+
     pub(crate) fn compaction_output(
         &self,
         session_id: &str,
@@ -2117,16 +2261,17 @@ impl ScenarioEngine {
     }
 
     /// Use an identity already resolved by the caller's routing layer.
-    pub fn evaluate_normalized(
+    pub async fn evaluate_normalized(
         &self,
         session_id: &str,
         request: &NormalizedRequest,
     ) -> Result<ScenarioEvaluation, ScenarioError> {
         let session = self.session(session_id)?;
         self.evaluate_wire(&session, request, request.previous_response_id.as_deref())
+            .await
     }
 
-    pub(crate) fn evaluate_with_parent_revision(
+    pub(crate) async fn evaluate_with_parent_revision(
         &self,
         session_id: &str,
         request: &NormalizedRequest,
@@ -2156,9 +2301,10 @@ impl ScenarioEngine {
                 .as_deref()
                 .map(|decision| decision.response_id.as_str()),
         )
+        .await
     }
 
-    fn evaluate_wire(
+    async fn evaluate_wire(
         &self,
         session: &Session,
         request: &NormalizedRequest,
@@ -2199,8 +2345,33 @@ impl ScenarioEngine {
         input.allow_parallel_tools = request.options.parallel_tool_calls.unwrap_or(true);
         input.native_compaction =
             request.protocol.is_responses() || request.anthropic_compaction_enabled;
-        self.evaluate(session, input, receipts)
+        input.argument_rejection = request
+            .system_text
+            .as_deref()
+            .and_then(argument_rejection)
+            .or_else(|| {
+                request
+                    .messages
+                    .last()
+                    .filter(|message| {
+                        message.kind == NormalizedMessageKind::Message
+                            && message.role == NormalizedRole::User
+                    })
+                    .and_then(|message| argument_rejection(&message.text))
+            });
+        self.evaluate(session, input, receipts).await
     }
+}
+
+fn argument_rejection(text: &str) -> Option<&str> {
+    // Kimi's temporary correction message (not a tool execution receipt).
+    let text = text.trim_end();
+    let start = text.rfind("Tool call \"")?;
+    let text = &text[start + "Tool call \"".len()..];
+    let (name, diagnostic) =
+        text.split_once("\" was not executed because its arguments were invalid: ")?;
+    let diagnostic = diagnostic.strip_suffix(" Generate a new tool call with valid arguments.")?;
+    (!diagnostic.trim().is_empty()).then_some(name)
 }
 
 fn client_summary_receipt<'a>(
@@ -2337,11 +2508,10 @@ impl TurnHandler for ScenarioEngine {
                     .unwrap_or(&request.session_key)
             };
             let session = self.session(session_id).ok()?;
-            let plan = match self.evaluate_wire(
-                &session,
-                request,
-                request.previous_response_id.as_deref(),
-            ) {
+            let plan = match self
+                .evaluate_wire(&session, request, request.previous_response_id.as_deref())
+                .await
+            {
                 Ok(evaluation) => evaluation.plan,
                 Err(error) => {
                     tracing::warn!(session_id, %error, "scenario request rejected");
@@ -2455,8 +2625,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn faults_retry_the_same_publication_across_http_and_ws_until_receipt() {
+    #[tokio::test]
+    async fn faults_retry_the_same_publication_across_http_and_ws_until_receipt() {
         let engine = engine(
             spec()
                 .with_step("read", read("a.txt", "alpha"))
@@ -2466,24 +2636,32 @@ mod tests {
                     attempt: 1,
                     at: FaultBoundary::BeforeHeaders,
                     emit: FaultKind::Http429,
+                    retry_after_ms: None,
                 })
                 .with_fault(ScheduledFault {
                     step: "read".into(),
                     attempt: 2,
                     at: FaultBoundary::BeforeHeaders,
                     emit: FaultKind::Http503,
+                    retry_after_ms: None,
                 }),
         );
         let body = json!({"input": "start", "tools": [read_decl()]});
         let mut http = normalize(Protocol::OpenaiResponsesHttp, Transport::Http, body.clone());
-        let first = engine.evaluate_normalized("session-a", &http).unwrap();
+        let first = engine
+            .evaluate_normalized("session-a", &http)
+            .await
+            .unwrap();
         assert!(
             matches!(&first.plan.events[..], [TurnEvent::HttpError(error)] if error.status == 429)
         );
         http.sequence = 99;
         http.headers
             .insert("authorization".into(), "Bearer rotated".into());
-        let second = engine.evaluate_normalized("session-a", &http).unwrap();
+        let second = engine
+            .evaluate_normalized("session-a", &http)
+            .await
+            .unwrap();
         assert!(
             matches!(&second.plan.events[..], [TurnEvent::HttpError(error)] if error.status == 503)
         );
@@ -2495,8 +2673,11 @@ mod tests {
             },
             body,
         );
-        let third = engine.evaluate_normalized("session-a", &ws).unwrap();
-        let retry = engine.evaluate_normalized("session-a", &http).unwrap();
+        let third = engine.evaluate_normalized("session-a", &ws).await.unwrap();
+        let retry = engine
+            .evaluate_normalized("session-a", &http)
+            .await
+            .unwrap();
         for evaluation in [&second, &third, &retry] {
             assert_eq!(evaluation.decision.request_key, first.decision.request_key);
             assert_eq!(evaluation.plan.response_id, first.plan.response_id);
@@ -2527,6 +2708,7 @@ mod tests {
         );
         let done = engine
             .evaluate_normalized("session-a", &continuation)
+            .await
             .unwrap();
         assert_eq!(done.decision.revision, Revision(2));
         assert!(
@@ -2561,8 +2743,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn parallel_receipts_are_order_independent_and_never_reissue_confirmed_slots() {
+    #[tokio::test]
+    async fn parallel_receipts_are_order_independent_and_never_reissue_confirmed_slots() {
         let engine = engine(
             spec()
                 .with_step(
@@ -2578,17 +2760,24 @@ mod tests {
                     attempt: 1,
                     at: FaultBoundary::AfterFirstCompleteCall,
                     emit: FaultKind::Eof,
+                    retry_after_ms: None,
                 }),
         );
         let catalog = read_catalog();
         let request = || ScenarioRequest::new(&catalog, Protocol::OpenaiResponsesHttp);
-        let first = engine.evaluate_request("session-a", request()).unwrap();
+        let first = engine
+            .evaluate_request("session-a", request())
+            .await
+            .unwrap();
         assert_eq!(calls(&first.plan).len(), 1);
         assert!(matches!(
             first.plan.events.last(),
             Some(TurnEvent::TruncateEof)
         ));
-        let retry = engine.evaluate_request("session-a", request()).unwrap();
+        let retry = engine
+            .evaluate_request("session-a", request())
+            .await
+            .unwrap();
         assert_eq!(calls(&retry.plan).len(), 2);
         assert_eq!(calls(&first.plan)[0], calls(&retry.plan)[0]);
         let [first_call, second_call] = retry.decision.calls.as_slice() else {
@@ -2605,10 +2794,14 @@ mod tests {
                     ..request()
                 },
             )
+            .await
             .unwrap();
         assert_eq!(partial.decision.revision, Revision(1));
         assert_eq!(calls(&partial.plan), vec![calls(&retry.plan)[0]]);
-        let stale = engine.evaluate_request("session-a", request()).unwrap();
+        let stale = engine
+            .evaluate_request("session-a", request())
+            .await
+            .unwrap();
         assert_eq!(calls(&stale.plan), calls(&partial.plan));
         assert!(matches!(
             engine.state("session-a").unwrap(),
@@ -2627,6 +2820,7 @@ mod tests {
                     ..request()
                 },
             )
+            .await
             .unwrap();
         assert_eq!(done.decision.revision, Revision(2));
         let repeat = engine
@@ -2637,6 +2831,7 @@ mod tests {
                     ..request()
                 },
             )
+            .await
             .unwrap();
         assert_eq!(repeat.decision.response_id, done.decision.response_id);
         assert!(
@@ -2647,24 +2842,24 @@ mod tests {
         assert!(
             matches!(engine.evaluate_request("session-a", ScenarioRequest {
             receipts: &[receipt(&second_call.call_id, &changed)], ..request()
-        }), Err(ScenarioError::ChangedReceipt(id)) if id == second_call.call_id)
+        }).await, Err(ScenarioError::ChangedReceipt(id)) if id == second_call.call_id)
         );
         engine
             .register_session("session-b", "lane-1", "/bench/other")
             .unwrap();
         assert!(
-            matches!(engine.evaluate_request("session-b", ScenarioRequest { receipts: &both, ..request() }),
+            matches!(engine.evaluate_request("session-b", ScenarioRequest { receipts: &both, ..request() }).await,
             Err(ScenarioError::ForeignCall(id)) if id == second_call.call_id)
         );
         assert!(
             matches!(engine.evaluate_request("session-a", ScenarioRequest {
             receipts: &[receipt("unknown-id", &alpha)], ..request()
-        }), Err(ScenarioError::UnknownCall(id)) if id == "unknown-id")
+        }).await, Err(ScenarioError::UnknownCall(id)) if id == "unknown-id")
         );
     }
 
-    #[test]
-    fn concurrent_retries_publish_once_and_transfer_fault_attempts() {
+    #[tokio::test]
+    async fn concurrent_retries_publish_once_and_transfer_fault_attempts() {
         let engine = engine(
             spec()
                 .with_step("read", read("a.txt", "alpha"))
@@ -2674,15 +2869,17 @@ mod tests {
                     attempt: 1,
                     at: FaultBoundary::BeforeHeaders,
                     emit: FaultKind::Http429,
+                    retry_after_ms: None,
                 }),
         );
         let catalog = read_catalog();
+        let runtime = tokio::runtime::Handle::current();
         let run = || {
-            engine
-                .evaluate_request(
+            runtime
+                .block_on(engine.evaluate_request(
                     "session-a",
                     ScenarioRequest::new(&catalog, Protocol::OpenaiResponsesHttp),
-                )
+                ))
                 .unwrap()
         };
         let (one, other) = std::thread::scope(|scope| {
@@ -2703,8 +2900,8 @@ mod tests {
         assert_eq!(calls(&second.plan)[0].id, first.decision.calls[0].call_id);
     }
 
-    #[test]
-    fn failed_next_binding_does_not_forget_a_confirmed_receipt() {
+    #[tokio::test]
+    async fn failed_next_binding_does_not_forget_a_confirmed_receipt() {
         let engine = engine(
             spec()
                 .with_step("read-a", read("a.txt", "alpha"))
@@ -2713,20 +2910,28 @@ mod tests {
         );
         let catalog = read_catalog();
         let request = || ScenarioRequest::new(&catalog, Protocol::OpenaiResponsesHttp);
-        let first = engine.evaluate_request("session-a", request()).unwrap();
+        let first = engine
+            .evaluate_request("session-a", request())
+            .await
+            .unwrap();
         let alpha = json!("alpha");
         assert!(matches!(
-            engine.evaluate_request(
-                "session-a",
-                ScenarioRequest {
-                    catalog: &ToolCatalog::default(),
-                    receipts: &[receipt(&first.decision.calls[0].call_id, &alpha)],
-                    ..request()
-                }
-            ),
+            engine
+                .evaluate_request(
+                    "session-a",
+                    ScenarioRequest {
+                        catalog: &ToolCatalog::default(),
+                        receipts: &[receipt(&first.decision.calls[0].call_id, &alpha)],
+                        ..request()
+                    }
+                )
+                .await,
             Err(ScenarioError::Bind(ToolBindError::UnsupportedAction { .. }))
         ));
-        let next = engine.evaluate_request("session-a", request()).unwrap();
+        let next = engine
+            .evaluate_request("session-a", request())
+            .await
+            .unwrap();
         assert_eq!(next.decision.revision, Revision(2));
         assert_eq!(
             calls(&next.plan)[0].payload,
@@ -2734,8 +2939,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pending_calls_keep_their_identity_if_the_declaration_changes() {
+    #[tokio::test]
+    async fn pending_calls_keep_their_identity_if_the_declaration_changes() {
         let engine = engine(
             spec()
                 .with_step("read", read("a.txt", "alpha"))
@@ -2747,6 +2952,7 @@ mod tests {
                 "session-a",
                 ScenarioRequest::new(&good, Protocol::OpenaiResponsesHttp),
             )
+            .await
             .unwrap();
         let mut incompatible = read_decl();
         incompatible["parameters"]["properties"]["path"]["pattern"] = json!("^elsewhere/");
@@ -2762,6 +2968,7 @@ mod tests {
                 "session-a",
                 ScenarioRequest::new(&incompatible, Protocol::OpenaiResponsesHttp),
             )
+            .await
             .unwrap_err();
         assert!(
             error.to_string().contains("/properties/path/pattern"),
@@ -2772,13 +2979,14 @@ mod tests {
                 "session-a",
                 ScenarioRequest::new(&good, Protocol::OpenaiResponsesHttp),
             )
+            .await
             .unwrap();
         assert_eq!(initial.plan.response_id, replay.plan.response_id);
         assert_eq!(calls(&initial.plan), calls(&replay.plan));
     }
 
-    #[test]
-    fn malformed_arguments_are_wired_as_a_function_call_with_invalid_json() {
+    #[tokio::test]
+    async fn malformed_arguments_are_wired_as_a_function_call_with_invalid_json() {
         let engine = engine(
             spec()
                 .with_step(
@@ -2796,6 +3004,7 @@ mod tests {
                 "session-a",
                 ScenarioRequest::new(&catalog, Protocol::OpenaiResponsesHttp),
             )
+            .await
             .unwrap();
         let events = calls(&issued.plan);
         assert_eq!(events[0].name, "Read");
@@ -2806,8 +3015,8 @@ mod tests {
         assert!(serde_json::from_str::<Value>(raw).is_err());
     }
 
-    #[test]
-    fn native_checkpoint_requires_matching_returned_evidence() {
+    #[tokio::test]
+    async fn native_checkpoint_requires_matching_returned_evidence() {
         let engine = engine(
             spec()
                 .with_step(
@@ -2824,13 +3033,17 @@ mod tests {
             Transport::Http,
             json!({"input": "start"}),
         );
-        let issued = engine.evaluate_normalized("session-a", &open).unwrap();
+        let issued = engine
+            .evaluate_normalized("session-a", &open)
+            .await
+            .unwrap();
         let TurnEvent::NativeCompaction(compaction) = &issued.plan.events[0] else {
             panic!("compaction expected");
         };
         assert_eq!(
             engine
                 .evaluate_normalized("session-a", &open)
+                .await
                 .unwrap()
                 .decision
                 .response_id,
@@ -2847,7 +3060,9 @@ mod tests {
             )
         };
         assert!(matches!(
-            engine.evaluate_normalized("session-a", &follow("wrong")),
+            engine
+                .evaluate_normalized("session-a", &follow("wrong"))
+                .await,
             Err(ScenarioError::InvalidCheckpoint)
         ));
         let text = normalize(
@@ -2855,18 +3070,22 @@ mod tests {
             Transport::Http,
             json!({"input": compaction.summary}),
         );
-        let replay = engine.evaluate_normalized("session-a", &text).unwrap();
+        let replay = engine
+            .evaluate_normalized("session-a", &text)
+            .await
+            .unwrap();
         assert_eq!(replay.plan.response_id, issued.plan.response_id);
         let final_answer = engine
             .evaluate_normalized("session-a", &follow("checkpoint-proof"))
+            .await
             .unwrap();
         assert!(
             matches!(&final_answer.plan.events[0], TurnEvent::Text { text, .. } if text == "proof: files complete")
         );
     }
 
-    #[test]
-    fn checkpoint_prompt_requires_a_returned_summary_instead_of_its_own_history() {
+    #[tokio::test]
+    async fn checkpoint_prompt_requires_a_returned_summary_instead_of_its_own_history() {
         let marker = "checkpoint-proof";
         for protocol in [
             Protocol::OpenaiChatCompletions,
@@ -2890,7 +3109,10 @@ mod tests {
             } else {
                 json!({"messages": [{"role": "user", "content": "start"}]})
             });
-            let issued = engine.evaluate_normalized("session-a", &start).unwrap();
+            let issued = engine
+                .evaluate_normalized("session-a", &start)
+                .await
+                .unwrap();
             let TurnEvent::Text { text: prompt, .. } = &issued.plan.events[0] else {
                 panic!("expected a compaction prompt");
             };
@@ -2915,11 +3137,13 @@ mod tests {
             ] {
                 let replay = engine
                     .evaluate_normalized("session-a", &follow(&stale))
+                    .await
                     .unwrap();
                 assert_eq!(replay.plan.response_id, issued.plan.response_id);
             }
             let next = engine
                 .evaluate_normalized("session-a", &follow(&checkpoint.summary))
+                .await
                 .unwrap();
             assert_eq!(
                 next.adopted_checkpoint_id.as_deref(),
@@ -2931,8 +3155,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn anthropic_single_tool_choice_disallows_a_parallel_batch() {
+    #[tokio::test]
+    async fn anthropic_single_tool_choice_disallows_a_parallel_batch() {
         let engine = engine(
             spec()
                 .with_step(
@@ -2957,6 +3181,7 @@ mod tests {
         };
         let error = engine
             .evaluate_normalized("session-a", &request(true))
+            .await
             .unwrap_err();
         assert!(
             error.to_string().contains("disallows multiple tool calls"),
@@ -2964,13 +3189,14 @@ mod tests {
         );
         let batch = engine
             .evaluate_normalized("session-a", &request(false))
+            .await
             .unwrap();
         assert_eq!(calls(&batch.plan).len(), 2);
     }
 
     #[cfg(unix)]
-    #[test]
-    fn large_output_uses_lane_seed_and_has_exact_utf8_byte_count() {
+    #[tokio::test]
+    async fn large_output_uses_lane_seed_and_has_exact_utf8_byte_count() {
         let bytes = 1024 * 1024 + 1;
         let engine = engine(
             spec()
@@ -3010,12 +3236,15 @@ mod tests {
         };
         let first = engine
             .evaluate_normalized("session-a", &req("Shell", "command"))
+            .await
             .unwrap();
         let peer = engine
             .evaluate_normalized("session-b", &req("exec_command", "cmd"))
+            .await
             .unwrap();
         let other = engine
             .evaluate_normalized("session-c", &req("Shell", "command"))
+            .await
             .unwrap();
         let command = |plan: &TurnPlan, key: &str| {
             let Some(ToolCallPayload::FunctionArgs(args)) = &calls(plan)[0].payload else {
@@ -3037,25 +3266,26 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "{:?}", out.stderr);
-        assert_eq!(out.stdout.len(), bytes);
-        assert!(
-            std::str::from_utf8(&out.stdout)
-                .unwrap()
-                .contains("fixture 雪")
-        );
+        let stdout = std::str::from_utf8(&out.stdout).unwrap();
+        let payload = stdout
+            .strip_suffix("\n__BENCH_LARGE_OUT_OK__ bytes=1048577\n")
+            .unwrap();
+        assert_eq!(payload.len(), bytes);
+        assert!(payload.contains("fixture 雪"));
         assert_eq!(
             calls(&first.plan),
             calls(
                 &engine
                     .evaluate_normalized("session-a", &req("Shell", "command"))
+                    .await
                     .unwrap()
                     .plan
             )
         );
     }
 
-    #[test]
-    fn rejected_tool_call_requires_the_configured_failure_evidence() {
+    #[tokio::test]
+    async fn rejected_tool_call_requires_the_configured_failure_evidence() {
         let engine = engine(
             spec()
                 .with_step(
@@ -3069,7 +3299,10 @@ mod tests {
         );
         let catalog = read_catalog();
         let request = || ScenarioRequest::new(&catalog, Protocol::OpenaiResponsesHttp);
-        let issued = engine.evaluate_request("session-a", request()).unwrap();
+        let issued = engine
+            .evaluate_request("session-a", request())
+            .await
+            .unwrap();
         assert_eq!(calls(&issued.plan)[0].name, "unlisted_fixture_tool");
         let observation = RunnerObservation {
             session_id: "session-a".into(),
@@ -3103,14 +3336,97 @@ mod tests {
         engine
             .record_runner_observation("session-a", observation)
             .unwrap();
-        let done = engine.evaluate_request("session-a", request()).unwrap();
+        let done = engine
+            .evaluate_request("session-a", request())
+            .await
+            .unwrap();
         assert!(
             matches!(&done.plan.events[0], TurnEvent::Text { text, .. } if text == "proof: files complete")
         );
     }
 
-    #[test]
-    fn wire_tool_errors_advance_bad_arguments_and_unknown_tools() {
+    #[tokio::test]
+    async fn client_schema_rejection_advances_without_a_tool_receipt() {
+        let engine = engine(
+            spec()
+                .with_step(
+                    "bad",
+                    CanonicalAction::BadToolCall {
+                        mode: BadToolMode::WrongType,
+                        expect_handling: FailureHandling::ToolError,
+                    },
+                )
+                .with_step("read", read("a.txt", "alpha"))
+                .with_step("done", final_answer()),
+        );
+        let protocol = Protocol::OpenaiChatCompletions;
+        let mut agent = read_decl();
+        agent["name"] = json!("Agent");
+        let evaluate = async |messages| {
+            let request = normalize(
+                protocol,
+                Transport::Http,
+                json!({
+                    "tools": [
+                        {"type":"function","function":agent},
+                        {"type":"function","function":read_decl()},
+                    ],
+                    "messages": messages,
+                }),
+            );
+            engine.evaluate_normalized("session-a", &request).await
+        };
+        let first = evaluate(json!([{"role":"user","content":"start"}]))
+            .await
+            .unwrap();
+        assert_eq!(calls(&first.plan)[0].name, "Read");
+        let call_id = &first.decision.calls[0].call_id;
+        let feedback = |name: &str| {
+            format!(
+                r#"Tool call "{name}" was not executed because its arguments were invalid: path: Invalid input: expected string, received number. Generate a new tool call with valid arguments."#
+            )
+        };
+        let correction = |name| {
+            json!([
+                {"role":"user","content":"start"},
+                {"role":"system","content":feedback(name)},
+            ])
+        };
+        let unrelated = evaluate(correction("Agent")).await.unwrap();
+        assert_eq!(calls(&unrelated.plan)[0].id, *call_id);
+        let mut with_receipt = correction("Read");
+        with_receipt.as_array_mut().unwrap().push(json!({
+            "role":"tool","content":"expected path","tool_call_id":call_id,"is_error":false,
+        }));
+        assert!(matches!(
+            evaluate(with_receipt).await,
+            Err(ScenarioError::UnexpectedReceipt { .. })
+        ));
+
+        let repaired = evaluate(correction("Read")).await.unwrap();
+        let next_call = calls(&repaired.plan)[0];
+        assert_ne!(next_call.id, *call_id);
+        assert_eq!(
+            next_call.payload,
+            Some(ToolCallPayload::FunctionArgs(json!({"path":"a.txt"})))
+        );
+        assert_eq!(
+            repaired.confirmed_call_ids.as_slice(),
+            std::slice::from_ref(call_id)
+        );
+        let replay = evaluate(correction("Read")).await.unwrap();
+        assert_eq!(calls(&replay.plan)[0].id, next_call.id);
+        assert_eq!(
+            engine
+                .session_audit("session-a")
+                .unwrap()
+                .tool_error_recoveries,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_tool_errors_advance_bad_arguments_and_unknown_tools() {
         use Protocol::*;
         let cases = [
             (
@@ -3184,11 +3500,13 @@ mod tests {
                     json!({"tools": [{"type": "function", "name": "exec", "parameters": parameters}]})
                 }
             };
-            let evaluate = |body| {
+            let evaluate = async |body| {
                 let request = normalize(protocol, Transport::Http, body);
-                engine.evaluate_normalized("session-a", &request)
+                engine.evaluate_normalized("session-a", &request).await
             };
-            let first = evaluate(body).unwrap_or_else(|e| panic!("{protocol:?}: {e}"));
+            let first = evaluate(body)
+                .await
+                .unwrap_or_else(|e| panic!("{protocol:?}: {e}"));
             let continuation = |id: &str, result: &Value, is_error: Option<bool>| {
                 let with_flag = |mut item: Value| {
                     if let Some(is_error) = is_error {
@@ -3211,20 +3529,27 @@ mod tests {
                 }
             };
             let first_id = &first.decision.calls[0].call_id;
-            assert!(matches!(
-                evaluate(continuation(first_id, &json!("all good"), None)),
-                Err(ScenarioError::UnexpectedReceipt { .. })
-            ));
-            assert!(matches!(
-                evaluate(continuation(
-                    first_id,
-                    &json!("Error: missing required argument"),
-                    Some(false)
-                )),
-                Err(ScenarioError::UnexpectedReceipt { .. })
-            ));
+            for plain_success in [
+                "all good",
+                "invalid record can be expected; cannot delete it",
+            ] {
+                assert!(matches!(
+                    evaluate(continuation(first_id, &json!(plain_success), None)).await,
+                    Err(ScenarioError::UnexpectedReceipt { .. })
+                ));
+            }
+            for explicitly_successful in [
+                json!("Error: missing required argument"),
+                json!(r#"{"status":"error"}"#),
+            ] {
+                assert!(matches!(
+                    evaluate(continuation(first_id, &explicitly_successful, Some(false))).await,
+                    Err(ScenarioError::UnexpectedReceipt { .. })
+                ));
+            }
             let flag = explicit_error.then_some(true);
             let second = evaluate(continuation(first_id, &output, flag))
+                .await
                 .unwrap_or_else(|e| panic!("{protocol:?} {output}: {e}"));
             assert_eq!(calls(&second.plan)[0].name, "unlisted_tool");
             let done = evaluate(continuation(
@@ -3232,6 +3557,7 @@ mod tests {
                 &output,
                 flag,
             ))
+            .await
             .unwrap();
             assert!(
                 matches!(&done.plan.events[0], TurnEvent::Text { text, .. } if text == "proof: files complete")
@@ -3239,38 +3565,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wire_read_receipts_require_the_marker_and_allow_diagnostics_in_file_contents() {
+    #[tokio::test]
+    async fn wire_read_receipts_require_the_marker_and_allow_diagnostics_in_file_contents() {
         let engine = engine(
             spec()
                 .with_step("read", read("a.txt", "alpha"))
                 .with_step("done", final_answer()),
         );
-        let evaluate = |body| {
+        let evaluate = async |body| {
             let request = normalize(Protocol::OpenaiChatCompletions, Transport::Http, body);
-            engine.evaluate_normalized("session-a", &request)
+            engine.evaluate_normalized("session-a", &request).await
         };
-        let issued =
-            evaluate(json!({"tools": [{"type": "function", "function": read_decl()}]})).unwrap();
-        let follow = |content| {
+        let issued = evaluate(json!({"tools": [{"type": "function", "function": read_decl()}]}))
+            .await
+            .unwrap();
+        let follow = async |content| {
             evaluate(json!({"messages": [{
                 "role": "tool", "tool_call_id": issued.decision.calls[0].call_id, "content": content
             }]}))
+            .await
         };
         for bad in [r#"{"error":"alpha file not found"}"#, "another file"] {
             assert!(matches!(
-                follow(bad),
+                follow(bad).await,
                 Err(ScenarioError::UnexpectedReceipt { .. })
             ));
         }
-        let done = follow("Error: schema validation example for alpha\n").unwrap();
+        let done = follow("Error: schema validation example for alpha\n")
+            .await
+            .unwrap();
         assert!(
             matches!(&done.plan.events[0], TurnEvent::Text { text, .. } if text == "proof: files complete")
         );
     }
 
-    #[test]
-    fn overflow_accepts_returned_responses_compaction_items() {
+    #[tokio::test]
+    async fn overflow_accepts_returned_responses_compaction_items() {
         let engine = engine(
             spec()
                 .with_step(
@@ -3285,26 +3615,27 @@ mod tests {
                 )
                 .with_step("done", final_answer()),
         );
-        let evaluate = |body| {
+        let evaluate = async |body| {
             let request = normalize(Protocol::OpenaiResponsesHttp, Transport::Http, body);
-            engine.evaluate_normalized("session-a", &request)
+            engine.evaluate_normalized("session-a", &request).await
         };
-        let overflow = evaluate(json!({"input": "start"})).unwrap();
+        let overflow = evaluate(json!({"input": "start"})).await.unwrap();
         assert!(
             matches!(&overflow.plan.events[..], [TurnEvent::HttpError(error)] if error.status == 400)
         );
         let (_, checkpoint) = engine.compaction_output("session-a").unwrap();
-        let follow = |encrypted_content| {
+        let follow = async |encrypted_content| {
             evaluate(json!({"input": [
                 {"type": "compaction", "id": checkpoint.id, "encrypted_content": encrypted_content},
                 {"role": "user", "content": "continue"}
             ]}))
+            .await
         };
         assert!(matches!(
-            follow("mock:other"),
+            follow("mock:other").await,
             Err(ScenarioError::InvalidCheckpoint)
         ));
-        let done = follow(&checkpoint.encrypted_content).unwrap();
+        let done = follow(&checkpoint.encrypted_content).await.unwrap();
         assert_eq!(done.adopted_checkpoint_id, Some(checkpoint.id));
         assert!(
             matches!(&done.plan.events[0], TurnEvent::Text { text, .. } if text == "proof: files complete")
