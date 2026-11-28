@@ -983,6 +983,7 @@ impl Rig {
             workers: workers.clone(),
             original_cleanup: Default::default(),
             conversation: Default::default(),
+            replay_cache: Default::default(),
             preview: tokio::sync::watch::channel(None).0,
         };
         self.ordinary = Some(effects::OriginalEffects::new(

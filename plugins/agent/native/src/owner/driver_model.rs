@@ -53,6 +53,7 @@ mod original;
 mod recovered;
 mod replay;
 mod replay_admission;
+mod replay_cache;
 pub(super) use replay_admission::{ReplayTarget, append_observed, current_context};
 mod summary_repair;
 mod tool_projection;
@@ -89,6 +90,7 @@ pub(super) struct DriverModel {
     pub workers: TaskTracker,
     pub original_cleanup: original::OriginalModelCleanup,
     pub conversation: Arc<std::sync::Mutex<Option<maka_model::Conversation>>>,
+    pub replay_cache: replay_cache::ReplayCache,
     pub preview:
         tokio::sync::watch::Sender<Option<Arc<maka_agent_facts::model::assembly::AttemptCut>>>,
 }
@@ -1696,25 +1698,29 @@ impl DriverModel {
     ) -> Result<Option<(u64, RequestSpec)>, RunError> {
         let mut after = 0;
         let mut latest = None;
-        while after < view.revision {
-            let page = reader.history(view.run, after, 256).await?;
-            if page.is_empty() {
+        loop {
+            let page = self.replay_history(reader, view, after).await?;
+            let Some(last) = page.last() else {
                 break;
-            }
+            };
+            after = last.revision;
             for item in page {
-                if item.revision > view.revision {
-                    break;
-                }
-                after = item.revision;
-                if let Fact::StepPrepared { step, .. } = item.fact {
-                    let request = reader.request(view.run, step).await?;
-                    if !request.adjudications.is_empty() {
-                        latest = Some((after, request));
-                    }
+                if let Fact::StepPrepared {
+                    step,
+                    adjudications,
+                    ..
+                } = &item.fact
+                    && !adjudications.is_empty()
+                {
+                    // Admission binds the request's adjudications to this fact.
+                    latest = Some((item.revision, *step));
                 }
             }
         }
-        Ok(latest)
+        match latest {
+            Some((revision, step)) => Ok(Some((revision, reader.request(view.run, step).await?))),
+            None => Ok(None),
+        }
     }
     async fn frozen_input(
         &self,
@@ -2582,14 +2588,13 @@ impl DriverModel {
             );
             let mut after = after_revision;
             loop {
-                let page = reader.history(view.run, after, 256).await?;
+                let page = self.replay_history(reader, view, after).await?;
                 if page.is_empty() {
                     break;
                 }
                 let restricted = if view.run != self.execution.run_id {
                     let results = page
                         .iter()
-                        .take_while(|f| f.revision <= view.revision)
                         .filter(|f| {
                             matches!(
                                 f.fact,
@@ -2610,9 +2615,6 @@ impl DriverModel {
                     Default::default()
                 };
                 for fact in &page {
-                    if fact.revision > view.revision {
-                        return replay.finish().await;
-                    }
                     after = fact.revision;
                     if let Some(work) = replay.apply(fact, restricted.get(&fact.id).copied())? {
                         work.await?;
