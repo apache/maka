@@ -125,7 +125,7 @@ impl ByteCursor for Cursor {
                     break;
                 }
                 if let Some(part) = self.parts.next().await? {
-                    tokio::task::yield_now().await;
+                    tokio::task::coop::consume_budget().await;
                     let mut fragments = match self.codec {
                         Codec::Chat => {
                             chat_source::render_content_part(

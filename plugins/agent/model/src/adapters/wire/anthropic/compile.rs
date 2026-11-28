@@ -171,7 +171,7 @@ impl Compiler {
                     while cursor.next().await.map_err(failure)?.is_some() {
                         changes_count += 1;
                         if changes_count.is_multiple_of(DIRECTORY_WORK_QUANTUM) {
-                            tokio::task::yield_now().await;
+                            tokio::task::coop::consume_budget().await;
                         }
                     }
                 }
@@ -225,7 +225,7 @@ impl Compiler {
                     normal |= result.kind != ToolResultKind::Notification;
                     probed += 1;
                     if probed.is_multiple_of(DIRECTORY_WORK_QUANTUM) {
-                        tokio::task::yield_now().await;
+                        tokio::task::coop::consume_budget().await;
                     }
                 }
                 if !split || normal {
@@ -475,7 +475,7 @@ impl MessageCursor {
             };
             self.index += 1;
             if self.index.is_multiple_of(DIRECTORY_WORK_QUANTUM) {
-                tokio::task::yield_now().await;
+                tokio::task::coop::consume_budget().await;
             }
             let part_index = if matches!(&self.state, MessageState::Tool { split: true, .. }) {
                 0
@@ -1642,7 +1642,7 @@ async fn output_cache_options(
     while let Some(part) = cursor.next().await.map_err(failure)? {
         processed += 1;
         if processed.is_multiple_of(DIRECTORY_WORK_QUANTUM) {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
         }
         if let ContentRecipe::Media { media, .. } = &part
             && prefix(media.media_type.clone(), b"audio/", budget.clone()).await?
@@ -1675,7 +1675,7 @@ impl Compiler {
         while let Some(part) = cursor.next().await.map_err(failure)? {
             processed += 1;
             if processed.is_multiple_of(DIRECTORY_WORK_QUANTUM) {
-                tokio::task::yield_now().await;
+                tokio::task::coop::consume_budget().await;
             }
             let plan = self.content(part, true, budget.clone()).await?;
             for feature in plan.features {
@@ -2017,7 +2017,7 @@ async fn validate_output_options(
         validate_options(&content_options(&part), budget.clone()).await?;
         processed += 1;
         if processed.is_multiple_of(DIRECTORY_WORK_QUANTUM) {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
         }
     }
     Ok(())

@@ -198,7 +198,7 @@ impl FragmentCursor {
         }
         if !matches!((&self.input, &self.conversion), (Input::Inline{bytes, ..}, Conversion::Raw) if bytes.len() <= RAW_QUANTUM)
         {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
         }
         if matches!(self.conversion, Conversion::Raw) {
             match &mut self.input {

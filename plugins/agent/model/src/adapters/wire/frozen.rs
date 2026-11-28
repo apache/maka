@@ -422,7 +422,7 @@ fn emit<'a>(
         };
         let mut next_recipe = recipes.next().await.map_err(error)?;
         for message_index in 0..source.len() {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
             let before = sink.shape();
             sink.begin();
             let recipe = next_recipe
