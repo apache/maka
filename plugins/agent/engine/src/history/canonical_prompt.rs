@@ -566,10 +566,15 @@ impl Builder {
         self.check()?;
         let budget = self.acquire_budget().await?;
         let buffer = budget.allocate(4096).await?;
+        // The exact length lets a small message that fits the resident prefix
+        // be copied inline instead of dispatching a blocking job.
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, &message).map_err(io::Error::other)?;
+        let bytes = counter.0;
         let range = self
             .store
             .arena
-            .with_writer(move |writer| {
+            .with_bounded_writer(bytes, bytes, move |writer| {
                 let start = writer.position();
                 let mut output = BufferedWriter {
                     writer,
@@ -1107,6 +1112,17 @@ impl RecipeCursor<MessageMetadata> for MetadataCursor {
             self.index += 1;
             Ok(Some(result))
         })
+    }
+}
+
+struct ByteCounter(usize);
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
