@@ -306,9 +306,10 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
           bodies: !goal && row.text ? [row] : [],
           quotes: goal ? undefined : ch.quotes,
           goalObjective: goal?.objective,
-          attachments: !goal && ch.attachments?.length
-            ? { items: ch.attachments, position: ch.position }
-            : undefined,
+          attachments:
+            !goal && ch.attachments?.length
+              ? { items: ch.attachments, position: ch.position }
+              : undefined,
         });
       }
       continue;
@@ -1503,25 +1504,25 @@ export function ChatScreen(
               <MessageBody row={row()} limitReached={quoteLimitReached()} onQuote={quoteMessage} />
             )}
           </Each>
-        <If when={props.turn.attachments}>
-          {(attachmentRow) => (
-            <HistoryAttachments
-              items={attachmentRow().items}
-              source={(_, attachmentIndex) => {
-                const fence = ctrl.historyFence();
-                if (fence) {
-                  return {
-                    kind: 'history',
-                    through: fence.through ?? 0,
-                    position: attachmentRow().position,
-                    attachmentIndex,
-                  };
-                }
-              }}
-              onPreview={openRemotePreview}
-            />
-          )}
-        </If>
+          <If when={props.turn.attachments}>
+            {(attachmentRow) => (
+              <HistoryAttachments
+                items={attachmentRow().items}
+                source={(_, attachmentIndex) => {
+                  const fence = ctrl.historyFence();
+                  if (fence) {
+                    return {
+                      kind: 'history',
+                      through: fence.through ?? 0,
+                      position: attachmentRow().position,
+                      attachmentIndex,
+                    };
+                  }
+                }}
+                onPreview={openRemotePreview}
+              />
+            )}
+          </If>
         </UserBubble>
       </If>
     );
@@ -2745,7 +2746,9 @@ export function ChatScreen(
           <AttachmentPreviewModal
             preview={attachmentPreview}
             onRemove={
-              attachmentPreview.state()?.request.draftKey === undefined ? undefined : removePreviewedDraft
+              attachmentPreview.state()?.request.draftKey === undefined
+                ? undefined
+                : removePreviewedDraft
             }
           />
         </If>
