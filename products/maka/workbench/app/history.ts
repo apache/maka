@@ -688,9 +688,13 @@ export class PendingToolSettlements {
     return read;
   }
 
-  endRead(read: { through: number }, windowThrough: number | undefined): void {
+  endRead(
+    read: { through: number },
+    windowThrough: number | undefined,
+    tailFollowing: boolean,
+  ): void {
     this.#inFlightReads.delete(read);
-    this.prune(windowThrough);
+    this.prune(windowThrough, tailFollowing);
   }
 
   recordSettlement(
@@ -700,13 +704,24 @@ export class PendingToolSettlements {
     windowThrough: number | undefined,
     tailFollowing: boolean,
   ): void {
+    if (!tailFollowing) return;
     if (pendingTools.has(toolUseId)) {
       const previous = this.#stale.get(toolUseId) ?? 0;
       if (sequence > previous) this.#stale.set(toolUseId, sequence);
     }
-    if (this.#inFlightReads.size > 0 || (tailFollowing && (windowThrough ?? 0) < sequence)) {
+    if (this.#inFlightReads.size > 0 || (windowThrough ?? 0) < sequence) {
       const previous = this.#recent.get(toolUseId) ?? 0;
       if (sequence > previous) this.#recent.set(toolUseId, sequence);
+    }
+  }
+
+  /** Reconcile unsettled calls loaded at an older fence when re-entering live tail. */
+  reconcilePending(pendingTools: ReadonlyMap<string, Row>, fence: number): void {
+    for (const [id, row] of pendingTools) {
+      if ((row.metadataThrough ?? 0) < fence) {
+        const previous = this.#stale.get(id) ?? 0;
+        if (fence > previous) this.#stale.set(id, fence);
+      }
     }
   }
 
@@ -714,22 +729,35 @@ export class PendingToolSettlements {
     chunks: readonly AgentHistoryChunk[],
     through: number,
     pendingTools: ReadonlyMap<string, Row>,
+    windowThrough: number | undefined,
+    tailFollowing: boolean,
   ): boolean {
+    if (!tailFollowing) return false;
     let found = false;
     for (const chunk of chunks) {
       const id = chunk.tool?.toolUseId;
       if (!id || !pendingTools.has(id)) continue;
       const settledAt = this.#recent.get(id);
-      if (settledAt !== undefined && settledAt > through) {
+      const target =
+        settledAt !== undefined && settledAt > through
+          ? settledAt
+          : windowThrough !== undefined && through < windowThrough
+            ? windowThrough
+            : undefined;
+      if (target !== undefined) {
         const previous = this.#stale.get(id) ?? 0;
-        if (settledAt > previous) this.#stale.set(id, settledAt);
+        if (target > previous) this.#stale.set(id, target);
         found = true;
       }
     }
     return found;
   }
 
-  prune(windowThrough: number | undefined): void {
+  prune(windowThrough: number | undefined, tailFollowing: boolean): void {
+    if (!tailFollowing) {
+      this.#recent.clear();
+      return;
+    }
     if (this.#recent.size === 0) return;
     let floor = windowThrough ?? Number.POSITIVE_INFINITY;
     for (const read of this.#inFlightReads) floor = Math.min(floor, read.through);

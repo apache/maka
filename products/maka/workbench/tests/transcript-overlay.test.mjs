@@ -918,7 +918,7 @@ test('expanding an earlier group while its tool settles across a boundary refres
     },
   });
   put([chunk(g2Work)], 13);
-  settlements.prune(13);
+  settlements.prune(13, true);
   assert.equal(settlements.takeStalePending(rows.pendingTools, 13).length, 0);
 
   // Now the older steps@12 response lands with T1 still unsettled.
@@ -940,8 +940,8 @@ test('expanding an earlier group while its tool settles across a boundary refres
     }),
   );
   put([staleCall], 12);
-  const needsRefresh = settlements.observeMergedPage([staleCall], 12, rows.pendingTools);
-  settlements.endRead(inFlight, 13);
+  const needsRefresh = settlements.observeMergedPage([staleCall], 12, rows.pendingTools, 13, true);
+  settlements.endRead(inFlight, 13, true);
   assert.equal(needsRefresh, true);
   assert.equal(settlements.recentSize, 0);
 
@@ -1017,12 +1017,12 @@ test('tail follow that already delivers paired results schedules zero extra per-
     ),
   );
   put(results, 24);
-  settlements.prune(24);
+  settlements.prune(24, true);
   assert.deepEqual(settlements.takeStalePending(rows.pendingTools, 24), []);
   assert.equal(settlements.recentSize, 0);
 });
 
-test('older follow fence defers newer settlements until the matching fence, and non-tail windows do not retain unrelated settlements', () => {
+test('older follow fence defers newer settlements, and returning from a non-tail window reconciles pending calls without retaining history-browse settlements', () => {
   const rows = new HistoryRows();
   const settlements = new PendingToolSettlements();
   const chunk = ({ key, ...rest }) => ({ ...rest, offset: 0, totalBytes: rest.text.length });
@@ -1051,12 +1051,11 @@ test('older follow fence defers newer settlements until the matching fence, and 
 
   // While follow@12 is in flight, T1 settles at sequence 13.
   settlements.recordSettlement('t1', 13, rows.pendingTools, 11, true);
-  settlements.prune(12);
-  // follow@12 must NOT consume T1's seq=13 settlement prematurely.
+  settlements.prune(12, true);
   assert.deepEqual(settlements.takeStalePending(rows.pendingTools, 12), []);
 
   // Next pass follow@13 consumes it and delivers the refreshed error result.
-  settlements.prune(13);
+  settlements.prune(13, true);
   const refreshed = settlements.takeStalePending(rows.pendingTools, 13);
   assert.equal(refreshed.length, 1);
   assert.equal(refreshed[0].tool?.toolUseId, 't1');
@@ -1074,9 +1073,53 @@ test('older follow fence defers newer settlements until the matching fence, and 
   );
   assert.equal(rows.byId.get(stableRowId(openCall))?.tool?.result?.isError, true);
 
-  // Non-tail history window (after !== null) with no in-flight reads retains nothing.
+  // Non-tail window at fence 19: settlements during non-tail step reads are never retained.
+  const rows2 = new HistoryRows();
+  const settlements2 = new PendingToolSettlements();
+  const put2 = (items, through) =>
+    rows2.put(mergeHistoryPage(items, (key) => rows2.byKey.get(key), false, through));
+  const nonTailRead = settlements2.beginRead(19);
   for (let i = 0; i < 100; i++) {
-    settlements.recordSettlement(`other-${i}`, 200 + i, rows.pendingTools, 100, false);
+    settlements2.recordSettlement(`other-${i}`, 20 + i, rows2.pendingTools, 19, false);
   }
-  assert.equal(settlements.recentSize, 0);
+  const t2Call = chunk(
+    row('call-18', '', 18, {
+      role: 'tool_call',
+      field: 'body',
+      tool: {
+        toolUseId: 't2',
+        call: {
+          position: row('', '', 18).position,
+          name: 'run_command',
+          origin: 'executor',
+          ancestorToolUseIds: [],
+          presentation: null,
+        },
+        result: null,
+      },
+    }),
+  );
+  put2([t2Call], 19);
+  assert.equal(settlements2.observeMergedPage([t2Call], 19, rows2.pendingTools, 19, false), false);
+  settlements2.endRead(nonTailRead, 19, false);
+  assert.equal(settlements2.recentSize, 0);
+
+  // Scrolling back to live tail (after: null, latestKnown = 20) reconciles T2 and updates its card.
+  settlements2.reconcilePending(rows2.pendingTools, 20);
+  const handoff = settlements2.takeStalePending(rows2.pendingTools, 20);
+  assert.equal(handoff.length, 1);
+  assert.equal(handoff[0].tool?.toolUseId, 't2');
+  put2(
+    [
+      {
+        ...t2Call,
+        tool: {
+          ...t2Call.tool,
+          result: { position: row('', '', 20).position, isError: true, image: false },
+        },
+      },
+    ],
+    20,
+  );
+  assert.equal(rows2.byId.get(stableRowId(t2Call))?.tool?.result?.isError, true);
 });

@@ -2418,7 +2418,8 @@ export function Conversation(props: ConversationProps) {
     void history(through, position, 'steps')
       .then((page) => {
         if (!alive || stepWindows.get(id) !== window) {
-          toolSettlements.endRead(read, historyWindow()?.through);
+          const currentWindow = historyWindow();
+          toolSettlements.endRead(read, currentWindow?.through, currentWindow?.after === null);
           return;
         }
         if (position.kind !== 'after') window.before = page.before;
@@ -2434,12 +2435,16 @@ export function Conversation(props: ConversationProps) {
             };
         }
         const canonical = mergePage(page.chunks, through, position.kind === 'before');
+        const currentWindow = historyWindow();
+        const tailFollowing = currentWindow?.after === null;
         const staleSettled = toolSettlements.observeMergedPage(
           page.chunks,
           through,
           canonical.pendingTools,
+          currentWindow?.through,
+          tailFollowing,
         );
-        toolSettlements.endRead(read, historyWindow()?.through);
+        toolSettlements.endRead(read, currentWindow?.through, tailFollowing);
         if (staleSettled) void follow().catch(report);
         window.reading = false;
         const pending = window.pending;
@@ -2467,7 +2472,8 @@ export function Conversation(props: ConversationProps) {
         else loadGroupSteps(key);
       })
       .catch((reason) => {
-        toolSettlements.endRead(read, historyWindow()?.through);
+        const currentWindow = historyWindow();
+        toolSettlements.endRead(read, currentWindow?.through, currentWindow?.after === null);
         if (!alive || stepWindows.get(id) !== window) return;
         window.reading = false;
         window.pending = undefined;
@@ -2694,7 +2700,7 @@ export function Conversation(props: ConversationProps) {
               }
             }
           });
-          toolSettlements.prune(fence);
+          toolSettlements.prune(fence, true);
           // Refresh only calls that remain unsettled after tail follow (e.g. an already-expanded
           // earlier work group whose tool returned after a later assistant message closed it).
           const staleTools = toolSettlements.takeStalePending(historyRows().pendingTools, fence);
@@ -3034,8 +3040,11 @@ export function Conversation(props: ConversationProps) {
             historyWindow.set({ ...current, [direction]: page[direction] });
             publishHistory(page.chunks, page.through, direction === 'before');
           });
-          if (historyWindow()?.after === null && latestKnown > page.through)
+          if (historyWindow()?.after === null && latestKnown > page.through) {
+            if (direction === 'after' && page.after === null)
+              toolSettlements.reconcilePending(historyRows().pendingTools, latestKnown);
             void follow().catch(report);
+          }
           return true;
         }
         position = { kind: direction, cursor: page[direction]! };
