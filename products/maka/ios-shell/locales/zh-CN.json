@@ -600,6 +600,7 @@
   "Usage & Details": "用量与详情",
   "Usage credential": "用量凭据",
   "Usage is incomplete. To resume now, remove the limit.": "用量不完整。要立即恢复，请移除上限。",
+  "Use draft: {text}": "使用草稿：{text}",
   "Use Host default": "使用 Host 默认值",
   "Use a URL without credentials.": "请使用不含凭据的 URL。",
   "Use an HTTP URL without credentials or query parameters. Use environment references or edit on Desktop.": "请使用不含凭据或查询参数的 HTTP URL。请引用环境变量，或在桌面端编辑。",

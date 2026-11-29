@@ -600,6 +600,7 @@
   "Usage & Details": "使用状況と詳細",
   "Usage credential": "使用量の認証情報",
   "Usage is incomplete. To resume now, remove the limit.": "使用量が一部不明です。今すぐ再開するには、上限を解除してください。",
+  "Use draft: {text}": "下書きを使う：{text}",
   "Use Host default": "ホストのデフォルトを使用",
   "Use a URL without credentials.": "認証情報を含まない URL を使ってください。",
   "Use an HTTP URL without credentials or query parameters. Use environment references or edit on Desktop.": "認証情報やクエリパラメーターを含まない HTTP URL を使ってください。環境変数を参照するか、デスクトップで編集してください。",

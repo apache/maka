@@ -142,6 +142,7 @@ import {
   attachmentStripReserve,
 } from './AttachmentStrip';
 import { ChatDetails } from './ChatDetails';
+import { PredictionRow } from './PredictionRow';
 import { ThinkingSlider } from './ThinkingSlider';
 import { DraftQuoteStrip, HistoryQuotes, MessageBody, ReplyActions } from './ChatQuotes';
 import { ChatSheet } from './ChatSheet';
@@ -2275,6 +2276,20 @@ export function ChatScreen(
             pointerEvents: 'box-none',
           }}
         >
+          <If
+            when={
+              !sideDraft && !ctrl.isRoom() && activeHostInfo(rootId)?.endpoints.includes('settings')
+            }
+          >
+            <PredictionRow
+              rootId={rootId}
+              sessionId={sessionId}
+              ctrl={ctrl}
+              active={props.active()}
+              occupied={hasContent()}
+              insert={editComposer}
+            />
+          </If>
           <If when={!compact() && showLatest()}>
             <View
               role="button"

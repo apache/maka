@@ -600,6 +600,7 @@
   "Usage & Details": "Nutzung & Details",
   "Usage credential": "Zugangsdaten für Nutzungsdaten",
   "Usage is incomplete. To resume now, remove the limit.": "Die Verbrauchsdaten sind unvollständig. Entferne das Limit, um jetzt fortzufahren.",
+  "Use draft: {text}": "Entwurf verwenden: {text}",
   "Use Host default": "Host-Standard verwenden",
   "Use a URL without credentials.": "Verwende eine URL ohne Zugangsdaten.",
   "Use an HTTP URL without credentials or query parameters. Use environment references or edit on Desktop.": "Verwende eine HTTP-URL ohne Zugangsdaten oder Abfrageparameter. Nutze Umgebungsreferenzen oder bearbeite die Einstellungen am Desktop.",

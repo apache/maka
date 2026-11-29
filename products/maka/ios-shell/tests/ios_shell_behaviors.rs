@@ -3221,6 +3221,11 @@ impl ComposerDockFixture {
                 }
                 "queue" => queue_q.lock().unwrap().clone(),
                 "pendingInteractions" => json!({"revision":1,"entries":[]}),
+                "assistantPreferences" => {
+                    assert_eq!(data["rootId"], "root");
+                    assert_eq!(data["generation"], 1);
+                    json!({"revision":7,"predictions":{"enabled":true}})
+                }
                 "models" => json!({"kind":"ready","choices":[
                     {"label":"Dock model","selection":dock_model(),"sourceName":"Test",
                         "thinkingLevels":["off","minimal","high"],"defaultThinkingLevel":"high"},
@@ -3426,6 +3431,102 @@ fn queued_result(message_id: &str, revision: u64) -> Value {
 
 fn missing_queued(reason: &str) -> Value {
     json!({"value":{"kind":"missing","reason":reason}})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_prediction_accept_only_fills_an_empty_draft() {
+    let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    let input = "label:Message composer";
+    *fx.run.lock().unwrap() = Value::Null;
+    *fx.observation.lock().unwrap() = json!({"through":2,"lastCompletedTurnId":"t1"});
+    fx.transcript_changed(2, "ended");
+    let (request, result) = fx.call("predictNextMessage").await;
+    assert_eq!(
+        request,
+        json!({"sessionId":"chat","expectedTurnId":"t1","trigger":"live"})
+    );
+    result.resolve(
+        json!({"value":{"sourceTurnId":"t1","policyRevision":7,"suggestion":"Review the patch."}}),
+    );
+    fx.app
+        .wait_for("label:Use draft: Review the patch.")
+        .unwrap();
+    fx.app.compose(input, "/").unwrap();
+    assert!(!fx.app.screen().matches("id:chat-use-prediction").unwrap());
+    fx.app.compose(input, "").unwrap();
+    fx.app.wait_for("id:chat-use-prediction").unwrap();
+    fx.app.press("id:chat-use-prediction").unwrap();
+    fx.app.wait_for("label:Send message").unwrap();
+    assert_eq!(
+        fx.app.screen().input_text(input).unwrap(),
+        Some("Review the patch.")
+    );
+    assert!(!fx.app.screen().matches("id:chat-use-prediction").unwrap());
+    assert!(fx.calls.try_recv().is_err(), "accept submitted a mutation");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_prediction_dismissal_survives_reopening_until_the_next_turn() {
+    let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    *fx.run.lock().unwrap() = Value::Null;
+    *fx.observation.lock().unwrap() = json!({"through":2,"lastCompletedTurnId":"t1"});
+    fx.transcript_changed(2, "ended");
+    let (request, result) = fx.call("predictNextMessage").await;
+    assert_eq!(request["expectedTurnId"], "t1");
+    result.resolve(
+        json!({"value":{"sourceTurnId":"t1","policyRevision":7,"suggestion":"First draft"}}),
+    );
+    fx.app.wait_for("label:Use draft: First draft").unwrap();
+    fx.app.press("label:Dismiss").unwrap();
+    fx.app
+        .wait_for_gone("id:chat-use-prediction", Duration::from_secs(2))
+        .unwrap();
+
+    fx.app.press("label:Chats").unwrap();
+    fx.app.press("label:Conversation: Dock Chat").unwrap();
+    fx.app.wait_for("text:An earlier answer").unwrap();
+    fx.watch = fixture_recv(&mut fx.watches).await;
+    assert!(fx.app.settle());
+    assert!(fx.calls.try_recv().is_err(), "reopened a dismissed turn");
+    assert!(!fx.app.screen().matches("id:chat-use-prediction").unwrap());
+
+    *fx.observation.lock().unwrap() = json!({"through":3,"lastCompletedTurnId":"t2"});
+    fx.transcript_changed(3, "step_ended");
+    let (request, result) = fx.call("predictNextMessage").await;
+    assert_eq!(request["expectedTurnId"], "t2");
+    result.resolve(
+        json!({"value":{"sourceTurnId":"t2","policyRevision":7,"suggestion":"Second draft"}}),
+    );
+    fx.app.wait_for("label:Use draft: Second draft").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_prediction_late_receipt_cannot_fill_a_side_conversation() {
+    let mut fx =
+        ComposerDockFixture::start_with_anchor(Value::Null, dock_model(), empty_queue(), true)
+            .await;
+    *fx.observation.lock().unwrap() = json!({"through":2,"lastCompletedTurnId":"before-open"});
+    fx.transcript_changed(2, "step_ended");
+    let (request, result) = fx.call("predictNextMessage").await;
+    assert_eq!(request["trigger"], "catch_up");
+    fx.app
+        .press("label:Side questions (1) · Waiting for your response")
+        .unwrap();
+    fx.app.wait_for("text:Side Question · Dock Chat").unwrap();
+    fx.app
+        .type_text("label:Message composer", "/files")
+        .unwrap();
+    result.resolve(json!({"value":{"sourceTurnId":"before-open","policyRevision":7,"suggestion":"Wrong conversation"}}));
+    assert!(fx.app.settle());
+    assert!(!fx.app.screen().matches("id:chat-use-prediction").unwrap());
+    assert_eq!(
+        fx.app
+            .screen()
+            .input_text("label:Message composer")
+            .unwrap(),
+        Some("/files")
+    );
+    assert!(fx.calls.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

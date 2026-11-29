@@ -600,6 +600,7 @@
   "Usage & Details": "사용량 및 세부 정보",
   "Usage credential": "사용량 인증 정보",
   "Usage is incomplete. To resume now, remove the limit.": "사용량이 완전히 집계되지 않았습니다. 지금 재개하려면 제한을 해제하세요.",
+  "Use draft: {text}": "초안 사용: {text}",
   "Use Host default": "Host 기본값 사용",
   "Use a URL without credentials.": "인증 정보가 없는 URL을 사용하세요.",
   "Use an HTTP URL without credentials or query parameters. Use environment references or edit on Desktop.": "인증 정보나 쿼리 매개변수가 없는 HTTP URL을 사용하세요. 환경 변수를 참조하거나 데스크톱에서 편집하세요.",
