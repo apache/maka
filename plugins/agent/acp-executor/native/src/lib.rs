@@ -395,27 +395,18 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
         };
         let business = journal.state(&key, state).await;
         let _ = finished.send(business.clone());
-        let (closing, process_closed) = if cancelled
+        let closing = if cancelled
             || matches!(
                 &result,
                 Err(executor::Error::ObservationRetired | executor::Error::Retired)
             ) {
             match authority.0.stop_requested().await {
-                Ok(true) => match owner.processes.close_task(&scope).await {
-                    Ok(()) => (Ok(()), true),
-                    Err(error) => (Err(error), false),
-                },
-                Ok(false) => (Ok(()), false),
-                Err(error) => (
-                    Err(format!("ACP Stop observation unavailable: {error}")),
-                    false,
-                ),
+                Ok(true) => owner.processes.close_task(&scope).await,
+                Ok(false) => Ok(()),
+                Err(error) => Err(format!("ACP Stop observation unavailable: {error}")),
             }
         } else {
-            match provider.close().await.map_err(|e| e.to_string()) {
-                Ok(()) => (Ok(()), true),
-                Err(error) => (Err(error), false),
-            }
+            provider.close().await.map_err(|e| e.to_string())
         };
         // Retirement cancels Root I/O observation, never the private job itself.
         scope.cancellation.cancel();
@@ -437,9 +428,10 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
             Ok(physical) => journal.cleanup(&key, physical).await,
             Err(error) => Err(error),
         });
-        if cleanup.is_ok() && process_closed {
-            owner.processes.cleanup_staged_attachments(&scope).await;
-        }
+        let cleanup = match cleanup {
+            Ok(()) => owner.processes.cleanup_staged_attachments(&scope).await,
+            Err(error) => Err(error),
+        };
         // Keep Root custody until callbacks and the original process have settled.
         if let Err(error) = &cleanup {
             ticket.unconfirmed(error.clone(), (origin, scope));

@@ -252,7 +252,12 @@ impl Provider {
             if !staged.is_empty() {
                 let _ = tokio::task::spawn_blocking(move || {
                     for dir in staged {
-                        crate::remove_materialized_dir(&dir);
+                        if let Err(error) = crate::remove_materialized_dir(&dir) {
+                            eprintln!(
+                                "acp engine: stage=attachment_cleanup_failed path={} error={error}",
+                                dir.display()
+                            );
+                        }
                     }
                 })
                 .await;

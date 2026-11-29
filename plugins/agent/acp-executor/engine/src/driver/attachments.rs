@@ -134,8 +134,13 @@ impl Driver<'_> {
                         );
                         let result = match result {
                             Ok((_, dir)) if worker_cancel.is_cancelled() => {
-                                if let Some(dir) = dir {
-                                    remove_materialized_dir(&dir);
+                                if let Some(dir) = dir
+                                    && let Err(error) = remove_materialized_dir(&dir)
+                                {
+                                    eprintln!(
+                                        "acp engine: stage=attachment_cleanup_failed path={} error={error}",
+                                        dir.display()
+                                    );
                                 }
                                 Err(Error::Cancelled)
                             }
@@ -163,8 +168,13 @@ impl Driver<'_> {
                         staging_dir,
                     }),
                     Err(error) => {
-                        if let Some(dir) = staging_dir {
-                            remove_materialized_dir(&dir);
+                        if let Some(dir) = staging_dir
+                            && let Err(cleanup_error) = remove_materialized_dir(&dir)
+                        {
+                            eprintln!(
+                                "acp engine: stage=attachment_cleanup_failed path={} error={cleanup_error}",
+                                dir.display()
+                            );
                         }
                         Err(error)
                     }
@@ -302,8 +312,13 @@ fn blocks(
     match result {
         Ok(blocks) => Ok((blocks, staging_dir)),
         Err(error) => {
-            if let Some(dir) = staging_dir {
-                remove_materialized_dir(&dir);
+            if let Some(dir) = staging_dir
+                && let Err(cleanup_error) = remove_materialized_dir(&dir)
+            {
+                eprintln!(
+                    "acp engine: stage=attachment_cleanup_failed path={} error={cleanup_error}",
+                    dir.display()
+                );
             }
             Err(error)
         }
@@ -424,10 +439,14 @@ fn mark_read_only(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-pub fn remove_materialized_dir(dir: &Path) {
+pub fn remove_materialized_dir(dir: &Path) -> Result<(), std::io::Error> {
     #[cfg(not(unix))]
     clear_readonly_tree(dir);
-    let _ = std::fs::remove_dir_all(dir);
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(not(unix))]
@@ -556,7 +575,7 @@ mod tests {
 
         let staging_dir = staging_dir.expect("staging directory");
         assert!(staging_dir.exists());
-        remove_materialized_dir(&staging_dir);
+        remove_materialized_dir(&staging_dir).unwrap();
         assert!(!staging_dir.exists());
     }
 

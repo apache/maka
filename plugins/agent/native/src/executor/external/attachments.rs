@@ -54,8 +54,14 @@ impl Materials {
 }
 impl Drop for Materials {
     fn drop(&mut self) {
-        if let Some(dir) = self.directory.take() {
-            remove_materialized_dir(&dir);
+        if let Some(dir) = self.directory.take()
+            && let Err(error) = remove_materialized_dir(&dir)
+        {
+            tracing::warn!(
+                path = %dir.display(),
+                %error,
+                "Failed to remove unhanded external attachment directory"
+            );
         }
     }
 }
@@ -371,10 +377,14 @@ fn mark_read_only(path: &std::path::Path) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn remove_materialized_dir(dir: &std::path::Path) {
+pub(super) fn remove_materialized_dir(dir: &std::path::Path) -> Result<(), std::io::Error> {
     #[cfg(not(unix))]
     clear_readonly_tree(dir);
-    let _ = std::fs::remove_dir_all(dir);
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(not(unix))]
@@ -658,7 +668,7 @@ mod tests {
         let mut materials = materials;
         let handed_off = materials.handoff().unwrap();
         assert!(handed_off.exists());
-        remove_materialized_dir(&handed_off);
+        remove_materialized_dir(&handed_off).unwrap();
         assert!(!handed_off.exists());
     }
 }

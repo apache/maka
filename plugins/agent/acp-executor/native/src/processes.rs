@@ -52,6 +52,7 @@ pub(super) struct Running {
     chunks: tokio::sync::Mutex<mpsc::Receiver<Chunk>>,
     done: watch::Receiver<Option<Arc<Done>>>,
     root: watch::Receiver<Option<Result<(), String>>>,
+    physical_closed: std::sync::atomic::AtomicBool,
 }
 struct Done {
     exit: Result<Exit, String>,
@@ -139,34 +140,29 @@ impl Processes {
         }
     }
 
-    pub async fn cleanup_staged_attachments(&self, scope: &Scope) {
+    pub async fn cleanup_staged_attachments(&self, scope: &Scope) -> Result<(), String> {
         let Ok(issued) = self.calls.original_issued(scope) else {
-            return;
+            return Ok(());
         };
         let running = issued.process.lock().unwrap().seal();
         let Some(running) = running else {
-            return;
+            return Ok(());
         };
+        let physical_closed = running
+            .physical_closed
+            .load(std::sync::atomic::Ordering::Acquire);
+        if !physical_closed {
+            return Ok(());
+        }
         let Ok(paths) = running.private_paths() else {
-            return;
+            return Ok(());
         };
         let inputs = std::path::PathBuf::from(paths.inputs_directory);
-        let _ = tokio::task::spawn_blocking(move || {
-            let Ok(entries) = std::fs::read_dir(&inputs) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("maka-acp-"))
-                {
-                    maka_external_agent::remove_materialized_dir(&path);
-                }
-            }
+        tokio::task::spawn_blocking(move || {
+            cleanup_staged_attachments_in_dir(&inputs, physical_closed)
         })
-        .await;
+        .await
+        .map_err(|error| format!("ACP attachment cleanup worker failed: {error}"))?
     }
 
     pub async fn close_all(&self) -> Result<(), String> {
@@ -238,6 +234,7 @@ impl process::Processes for Processes {
                 chunks: tokio::sync::Mutex::new(receive),
                 done: completed,
                 root,
+                physical_closed: std::sync::atomic::AtomicBool::new(false),
             });
             let executable = std::path::Path::new(&command.executable);
             let root = self.root.canonical_path();
@@ -593,6 +590,9 @@ async fn close_running(
     if let Some(done) = running.done.borrow().clone()
         && matches!(done.job, JobProof::PreventedBeforeStart)
     {
+        running
+            .physical_closed
+            .store(true, std::sync::atomic::Ordering::Release);
         return Ok(());
     }
     let close_error = if !setup || !scope.cancellation.is_cancelled() {
@@ -605,7 +605,12 @@ async fn close_running(
         None
     };
     match calls.cleanup_original(scope, running, setup).await {
-        Ok(OperationCleanup::Confirmed) => Ok(()),
+        Ok(OperationCleanup::Confirmed) => {
+            running
+                .physical_closed
+                .store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
         Ok(OperationCleanup::Unconfirmed) => Err(Error::CleanupUnconfirmed(
             close_error
                 .unwrap_or_else(|| "Original process physical closure is not yet confirmed".into()),
@@ -621,6 +626,93 @@ async fn close_running(
 
 async fn explicit_close(calls: &calls::Calls, entry: &Entry) -> Result<(), Error> {
     close_running(calls, &entry.scope, &entry.running).await
+}
+
+fn cleanup_staged_attachments_in_dir(
+    inputs: &std::path::Path,
+    physical_closed: bool,
+) -> Result<(), String> {
+    if !physical_closed {
+        return Ok(());
+    }
+    let entries = match std::fs::read_dir(inputs) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "ACP attachment cleanup read_dir {} failed: {error}",
+                inputs.display()
+            ));
+        }
+    };
+    let mut failures = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("maka-acp-"))
+            && let Err(error) = maka_external_agent::remove_materialized_dir(&path)
+        {
+            failures.push(format!("{}: {error}", path.display()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "ACP attachment cleanup failed: {}",
+            failures.join("; ")
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_attachment_cleanup_requires_confirmed_close_and_reports_io_failure() {
+        let inputs = std::env::temp_dir().join(format!("maka-acp-cleanup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&inputs).unwrap();
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(inputs.clone());
+        let history = &inputs.join("canonical-history.md");
+        std::fs::write(&history, b"prior turns").unwrap();
+        let staged = &inputs.join("maka-acp-turn-1");
+        let slot = staged.join("0");
+        std::fs::create_dir_all(&slot).unwrap();
+        let clip = slot.join("clip.mp4");
+        std::fs::write(&clip, b"recording").unwrap();
+
+        // Unconfirmed physical close must keep staged attachments readable.
+        cleanup_staged_attachments_in_dir(&inputs, false).unwrap();
+        assert_eq!(std::fs::read(&clip).unwrap(), b"recording");
+
+        // Confirmed physical close removes maka-acp-* while preserving canonical-history.md.
+        cleanup_staged_attachments_in_dir(&inputs, true).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&history).unwrap(), b"prior turns");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = &inputs.join("maka-acp-locked");
+            let locked_slot = locked.join("0");
+            std::fs::create_dir_all(&locked_slot).unwrap();
+            std::fs::write(locked_slot.join("clip.mp4"), b"locked").unwrap();
+            std::fs::set_permissions(&locked_slot, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let err = cleanup_staged_attachments_in_dir(&inputs, true).unwrap_err();
+            assert!(err.contains(&locked.display().to_string()), "err: {err}");
+            assert!(locked_slot.join("clip.mp4").exists());
+            std::fs::set_permissions(&locked_slot, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
 }
 
 struct Bound {
