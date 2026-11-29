@@ -56,7 +56,12 @@ import {
 import { currentWindow } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
 import { appUpdater } from './appUpdater';
-import { createQuickTools, QuickToolsSettings, type QuickTools } from './QuickTools';
+import {
+  createQuickTools,
+  quickSettingsItems,
+  QuickToolsSettings,
+  type QuickTools,
+} from './QuickTools';
 import { ownTitleBar, windowTitle } from './chrome';
 import {
   createPreviewDialog,
@@ -959,6 +964,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     exports: {
       quickTools: {
         kind: 'settings',
+        search: () => quickSettingsItems(quick),
         render: ({ input }) => (
           <QuickToolsSettings quick={quick} input={input as SettingsPageInput | undefined} />
         ),

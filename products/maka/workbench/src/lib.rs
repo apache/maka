@@ -127,6 +127,10 @@ mod tests {
         pub fn system_locale(&self) -> String {
             "en".into()
         }
+
+        pub fn dictation_storage_prefix(&self) -> String {
+            "test:".into()
+        }
     }
 
     #[test]
@@ -2682,6 +2686,121 @@ mod tests {
     }
 
     #[test]
+    fn quick_settings_navigates_tools_and_commands_and_restores_the_tool() {
+        let mut app = fixture("quick-settings.tsx");
+        app.wait_for("text:Alpha").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Beta One").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.press_key("z").unwrap();
+        app.wait_for("text:z").unwrap();
+        app.press_key("escape").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:Gamma").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Beta Two").unwrap();
+    }
+
+    #[test]
+    fn launcher_filters_selected_actions_and_restores_the_query() {
+        let mut app = fixture("quick-settings.tsx");
+        app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();
+        app.press_key("f8").unwrap();
+        app.wait_for("label:Search tools or ask Maka").unwrap();
+        app.press_key("up").unwrap();
+        app.wait_for("text:remembered").unwrap();
+        app.press_key("down").unwrap();
+        app.type_text("label:Search tools or ask Maka", "Alpha")
+            .unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.wait_for("label:Alpha settings").unwrap();
+        app.wait_for("label:Search tools or ask Maka").unwrap();
+        app.press_key("s").unwrap();
+        app.wait_for("label:Alpha settings").unwrap();
+        assert!(!app.screen().matches("role:menuitem[Open]").unwrap());
+        app.press_key("mod+1").unwrap();
+        app.wait_for("label:Search actions").unwrap();
+        app.press_key("mod+2").unwrap();
+        app.wait_for("text:Alpha plugin preferences").unwrap();
+        app.wait_for("text:Alpha One").unwrap();
+        app.wait_for("text:Alpha Two").unwrap();
+        app.press_key("escape").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("up").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Alpha plugin preferences").unwrap();
+        app.press_key("escape").unwrap();
+        app.press_key("x").unwrap();
+        app.wait_for("text:Alphax").unwrap();
+        app.press_key("backspace").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.compose("label:Search actions", "she").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("label:Search actions").unwrap();
+        app.compose("label:Search actions", "").unwrap();
+        app.type_text("label:Search actions", "找不到").unwrap();
+        app.wait_for("text:No matches.").unwrap();
+        app.press_key("enter").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:AlphaTwo").unwrap();
+        app.press_key("x").unwrap();
+        app.wait_for("text:Alphax").unwrap();
+    }
+
+    #[test]
+    fn quick_question_menu_keeps_the_followup_draft() {
+        let mut app = fixture("quick-settings.tsx");
+        app.wait_for("label:Alpha").unwrap();
+        app.press_key("f9").unwrap();
+        app.wait_for("label:Quick question").unwrap();
+        app.type_text("label:Quick question", "draft").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.wait_for("text:Continue as a conversation").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:draft").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.press("text:Continue as a conversation").unwrap();
+        app.wait_for("text:Promoted").unwrap();
+    }
+
+    #[test]
+    fn settings_search_protects_drafts_and_opens_a_result_from_the_keyboard() {
+        let mut app = fixture("models-settings.tsx");
+        app.set_viewport(Size::new(px(1040.0), px(900.0))).unwrap();
+        app.wait_for("label:Checking external agents…").unwrap();
+        app.press_key("f7").unwrap();
+        app.wait_for("label:Edit connection OpenAI").unwrap();
+        app.press("label:Edit connection OpenAI").unwrap();
+        app.wait_for("label:Edit model gpt-4.1").unwrap();
+        app.press("label:Edit model gpt-4.1").unwrap();
+        app.wait_for("role:switch[Use provider reasoning efforts]")
+            .unwrap();
+        app.press("role:switch[Use provider reasoning efforts]")
+            .unwrap();
+        app.set_viewport(Size::new(px(1040.0), px(280.0))).unwrap();
+        app.type_text("label:Search settings", "外部代理").unwrap();
+        app.wait_for("text:Models › External agents").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Discard unsaved changes?").unwrap();
+        app.press("text:Discard changes").unwrap();
+        app.wait_for("id:settings-highlight-external-agents")
+            .unwrap();
+        app.type_text("label:Search settings", "xxxxx").unwrap();
+        app.wait_for("text:No matching settings").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("label:Search settings").unwrap();
+        assert!(!app.screen().matches("text:No matching settings").unwrap());
+    }
+
+    #[test]
     fn settings_page_shell_navigation_and_terminal_folding() {
         let mut app = fixture("models-settings.tsx");
         app.set_viewport(Size::new(px(1120.0), px(900.0))).unwrap();
@@ -2757,7 +2876,9 @@ mod tests {
         let back = bounds_of(&tui, "label:Back to app");
         let section = bounds_of(&tui, "label:Settings section Models");
         let content = bounds_of(&tui, "label:Edit connection OpenAI");
+        let search = bounds_of(&tui, "label:Search settings");
         assert!(back.origin.x + back.size.width <= section.origin.x);
+        assert!(section.origin.y + section.size.height <= search.origin.y);
         assert!(back.origin.y + back.size.height <= content.origin.y);
         assert!(section.origin.y + section.size.height <= content.origin.y);
         tui.press_key("escape").unwrap();

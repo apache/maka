@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
 import { host, platform, signal, Storage, View, type JSX } from 'nsh';
 import { Button } from 'nsh/base';
 import {
@@ -159,64 +160,80 @@ export function ScreenshotSettingsPage(props: { settings: ScreenshotSettings }):
   };
   return (
     <SettingsBody>
-      <SettingsSection title={tr('Saving')}>
-        <SettingsRow
-          label={tr('Save to')}
-          description={
-            settings.current().folder ??
-            (platform.os === 'windows'
-              ? tr('Choose when saving')
-              : tr('Where macOS saves its screenshots'))
-          }
-          trailing={
-            <View style={{ flexDirection: 'row', gap: 4 }}>
-              <If when={settings.current().folder !== null}>
-                <SettingsButton
-                  label={
-                    platform.os === 'windows' ? tr('Choose when saving') : tr('Use macOS’s folder')
-                  }
-                  tone="quiet"
-                  onPress={() => settings.change({ folder: null })}
-                />
-              </If>
-              <SettingsButton
-                label={tr('Choose…')}
-                disabled={choosing()}
-                onPress={() => void chooseFolder()}
-              />
-            </View>
-          }
-        />
-      </SettingsSection>
-      <SettingsSection title={tr('Marks')} note={tr('Each screenshot starts with these.')}>
-        <SettingsRow
-          label={tr('Color')}
-          trailing={
-            <Swatches
-              value={settings.current().color}
-              change={(color) => settings.change({ color })}
+      <SettingsAnchor id="saving">
+        <SettingsSection title={tr('Saving')}>
+          <SettingsAnchor id="save-to">
+            <SettingsRow
+              label={tr('Save to')}
+              description={
+                settings.current().folder ??
+                (platform.os === 'windows'
+                  ? tr('Choose when saving')
+                  : tr('Where macOS saves its screenshots'))
+              }
+              trailing={
+                <View style={{ flexDirection: 'row', gap: 4 }}>
+                  <If when={settings.current().folder !== null}>
+                    <SettingsButton
+                      label={
+                        platform.os === 'windows'
+                          ? tr('Choose when saving')
+                          : tr('Use macOS’s folder')
+                      }
+                      tone="quiet"
+                      onPress={() => settings.change({ folder: null })}
+                    />
+                  </If>
+                  <SettingsButton
+                    label={tr('Choose…')}
+                    disabled={choosing()}
+                    onPress={() => void chooseFolder()}
+                  />
+                </View>
+              }
             />
-          }
-        />
-        <SettingsSegmented
-          label={tr('Line width')}
-          value={settings.current().size}
-          choices={SIZES.map(([value, title]) => ({ value, title: tr(title) }))}
-          change={(size) => settings.change({ size: size as InkSize })}
-        />
-      </SettingsSection>
-      <SettingsSection title={tr('Snapping')}>
-        <SettingsSwitch
-          label={tr('Snap to boxes in the picture')}
-          description={tr(
-            platform.os === 'windows'
-              ? 'Snap to solid-color blocks and outlined rectangles in the screenshot.'
-              : 'Besides windows and their controls, blocks of one color and outlined boxes, such as buttons and fields in web pages and terminals.',
-          )}
-          checked={settings.current().pictureBoxes}
-          onPress={() => settings.change({ pictureBoxes: !settings.current().pictureBoxes })}
-        />
-      </SettingsSection>
+          </SettingsAnchor>
+        </SettingsSection>
+      </SettingsAnchor>
+      <SettingsAnchor id="marks">
+        <SettingsSection title={tr('Marks')} note={tr('Each screenshot starts with these.')}>
+          <SettingsAnchor id="color">
+            <SettingsRow
+              label={tr('Color')}
+              trailing={
+                <Swatches
+                  value={settings.current().color}
+                  change={(color) => settings.change({ color })}
+                />
+              }
+            />
+          </SettingsAnchor>
+          <SettingsAnchor id="line-width">
+            <SettingsSegmented
+              label={tr('Line width')}
+              value={settings.current().size}
+              choices={SIZES.map(([value, title]) => ({ value, title: tr(title) }))}
+              change={(size) => settings.change({ size: size as InkSize })}
+            />
+          </SettingsAnchor>
+        </SettingsSection>
+      </SettingsAnchor>
+      <SettingsAnchor id="snapping">
+        <SettingsSection title={tr('Snapping')}>
+          <SettingsAnchor id="snap-to-boxes-in-the-picture">
+            <SettingsSwitch
+              label={tr('Snap to boxes in the picture')}
+              description={tr(
+                platform.os === 'windows'
+                  ? 'Snap to solid-color blocks and outlined rectangles in the screenshot.'
+                  : 'Besides windows and their controls, blocks of one color and outlined boxes, such as buttons and fields in web pages and terminals.',
+              )}
+              checked={settings.current().pictureBoxes}
+              onPress={() => settings.change({ pictureBoxes: !settings.current().pictureBoxes })}
+            />
+          </SettingsAnchor>
+        </SettingsSection>
+      </SettingsAnchor>
       <If when={settings.failure() !== null || problem() !== null}>
         <SettingsProblem
           message={renderText(

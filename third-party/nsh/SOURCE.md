@@ -150,6 +150,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 
 ## Maintenance and verification
 
+On macOS, a queued window resignation captures the close-on-blur policy at the
+time focus was lost and rechecks the current policy and key window at delivery.
+
 The Web mouse fixtures use upstream's pointer metadata assertions (#3566).
 AppKit's local `menu_labels`, `menu_lifetime` and `text_view_selection` tests
 find layer-backed text through accessibility (#2997); selection drags use

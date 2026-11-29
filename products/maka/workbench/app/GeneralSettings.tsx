@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
 import { dictationPreferences as dictation } from './dictationPreferences';
 import { Image, inputAction, platform, signal, Text, View } from 'nsh';
@@ -125,34 +126,47 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
   return (
     <SettingsBody>
       <SettingsSection>
-        <SettingsRow
-          label={tr('Personalization')}
-          description={facts()?.displayName.trim() || undefined}
-          accessibilityLabel={tr('Edit personalization')}
-          opens
-          disabled={owner.disabled()}
-          onPress={open('personalization')}
-        />
-      </SettingsSection>
-      <SettingsSection title={tr('Appearance & language')}>
-        <If when={appearance.supported}>
-          <AppearanceRows openTheme={inputAction(owner.openTheme, request)} />
-        </If>
-        {/* A terminal without pixel scaling is sized by its font; a desktop window has neither. */}
-        <If when={uiScale.supported || platform.idiom === 'terminal'}>
-          <UiScaleSettings />
-        </If>
-        <If when={facts()}>
-          <SettingsSelect
-            label={tr('Language')}
-            description={tr('Language used by the interface and assistant.')}
-            value={facts()?.language ?? 'auto'}
+        <SettingsAnchor id="personalization">
+          <SettingsRow
+            label={tr('Personalization')}
+            description={facts()?.displayName.trim() || undefined}
+            accessibilityLabel={tr('Edit personalization')}
+            opens
             disabled={owner.disabled()}
-            choices={assistantLanguages().map((item) => ({ value: item.value, title: item.label }))}
-            change={(value) => owner.language({ request, preference: value as LanguagePreference })}
+            onPress={open('personalization')}
           />
-        </If>
+        </SettingsAnchor>
       </SettingsSection>
+      <SettingsAnchor id="appearance-language">
+        <SettingsSection title={tr('Appearance & language')}>
+          <If when={appearance.supported}>
+            <AppearanceRows openTheme={inputAction(owner.openTheme, request)} />
+          </If>
+          {/* A terminal without pixel scaling is sized by its font; a desktop window has neither. */}
+          <If when={uiScale.supported || platform.idiom === 'terminal'}>
+            <SettingsAnchor id="interface-scale">
+              <UiScaleSettings />
+            </SettingsAnchor>
+          </If>
+          <If when={facts()}>
+            <SettingsAnchor id="language">
+              <SettingsSelect
+                label={tr('Language')}
+                description={tr('Language used by the interface and assistant.')}
+                value={facts()?.language ?? 'auto'}
+                disabled={owner.disabled()}
+                choices={assistantLanguages().map((item) => ({
+                  value: item.value,
+                  title: item.label,
+                }))}
+                change={(value) =>
+                  owner.language({ request, preference: value as LanguagePreference })
+                }
+              />
+            </SettingsAnchor>
+          </If>
+        </SettingsSection>
+      </SettingsAnchor>
       <If when={composerToolbar.supported}>
         <ComposerToolbarSettings />
       </If>
@@ -164,98 +178,120 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
           </If>
         }
       >
-        <SettingsSection title={tr('Conversations')}>
-          <If when={platform.os === 'macos' && platform.idiom !== 'terminal'}>
+        <SettingsAnchor id="conversations">
+          <SettingsSection title={tr('Conversations')}>
+            <If when={platform.os === 'macos' && platform.idiom !== 'terminal'}>
+              <SettingsAnchor id="dictation">
+                <SettingsRow
+                  label={tr('Dictation')}
+                  description={dictation.description()}
+                  opens
+                  onPress={inputAction(owner.open, { request, kind: 'dictation' as const })}
+                />
+              </SettingsAnchor>
+            </If>
+            <SettingsAnchor id="message-predictions">
+              <SettingsSwitch
+                label={tr('Message predictions')}
+                description={tr('Suggest your next message from the conversation.')}
+                checked={facts()?.predictions.enabled ?? false}
+                disabled={owner.disabled()}
+                onPress={toggle('predictions')}
+              />
+            </SettingsAnchor>
+            <SettingsAnchor id="prediction-settings">
+              <SettingsRow
+                label={tr('Prediction settings…')}
+                accessibilityLabel={tr('Configure message predictions')}
+                opens
+                disabled={owner.disabled()}
+                onPress={open('predictions')}
+              />
+            </SettingsAnchor>
+            <SettingsAnchor id="workspace-instructions">
+              <SettingsSwitch
+                label={tr('Workspace instructions')}
+                checked={facts()?.workspaceInstructions ?? false}
+                disabled={owner.disabled()}
+                onPress={toggle('instructions')}
+              />
+            </SettingsAnchor>
+            <SettingsAnchor id="default-sandbox-policy">
+              <SettingsSelect
+                label={tr('Default sandbox policy')}
+                description={tr('Applied to new conversations.')}
+                value={facts()?.defaultSandboxMode ?? 'workspace-write'}
+                disabled={owner.disabled()}
+                choices={[
+                  { value: 'read-only', title: tr('Read only') },
+                  { value: 'workspace-write', title: tr('Workspace write') },
+                  { value: 'danger-full-access', title: tr('Full access · Sandbox off') },
+                ]}
+                change={(mode) =>
+                  owner.sandboxMode({
+                    request,
+                    mode: mode as SettingsAssistantPreferences['defaultSandboxMode'],
+                  })
+                }
+              />
+            </SettingsAnchor>
+            <SettingsAnchor id="automatic-shell-titles">
+              <SettingsSwitch
+                label={tr('Automatic shell titles')}
+                checked={facts()?.shell.titles ?? false}
+                disabled={owner.disabled()}
+                onPress={toggle('titles')}
+              />
+            </SettingsAnchor>
+            <If when={platform.os === 'windows'}>
+              <SettingsAnchor id="bash-tool-shell">
+                <SettingsRow
+                  label={tr('Bash tool shell')}
+                  description={
+                    facts()?.shell.preference === 'git_bash' ? tr('Git Bash') : tr('Automatic')
+                  }
+                  opens
+                  disabled={owner.disabled()}
+                  onPress={open('shell')}
+                />
+              </SettingsAnchor>
+            </If>
+          </SettingsSection>
+        </SettingsAnchor>
+      </If>
+      <SettingsAnchor id="instructions">
+        <SettingsSection
+          title={tr('Instructions')}
+          note={
+            facts()?.workspaceInstructions === false
+              ? tr('Workspace instructions are off, so global instructions are not applied.')
+              : undefined
+          }
+        >
+          <SettingsAnchor id="global-instructions">
             <SettingsRow
-              label={tr('Dictation')}
-              description={dictation.description()}
+              label={tr('Global instructions')}
+              description={tr('Edit the global AGENTS.md used by the assistant.')}
+              accessibilityLabel={tr('Edit global instructions')}
               opens
-              onPress={inputAction(owner.open, { request, kind: 'dictation' as const })}
+              disabled={owner.blocked()}
+              onPress={inputAction(owner.openGlobal, request)}
             />
-          </If>
-          <SettingsSwitch
-            label={tr('Message predictions')}
-            description={tr('Suggest your next message from the conversation.')}
-            checked={facts()?.predictions.enabled ?? false}
-            disabled={owner.disabled()}
-            onPress={toggle('predictions')}
-          />
-          <SettingsRow
-            label={tr('Prediction settings…')}
-            accessibilityLabel={tr('Configure message predictions')}
-            opens
-            disabled={owner.disabled()}
-            onPress={open('predictions')}
-          />
-          <SettingsSwitch
-            label={tr('Workspace instructions')}
-            checked={facts()?.workspaceInstructions ?? false}
-            disabled={owner.disabled()}
-            onPress={toggle('instructions')}
-          />
-          <SettingsSelect
-            label={tr('Default sandbox policy')}
-            description={tr('Applied to new conversations.')}
-            value={facts()?.defaultSandboxMode ?? 'workspace-write'}
-            disabled={owner.disabled()}
-            choices={[
-              { value: 'read-only', title: tr('Read only') },
-              { value: 'workspace-write', title: tr('Workspace write') },
-              { value: 'danger-full-access', title: tr('Full access · Sandbox off') },
-            ]}
-            change={(mode) =>
-              owner.sandboxMode({
-                request,
-                mode: mode as SettingsAssistantPreferences['defaultSandboxMode'],
-              })
-            }
-          />
-          <SettingsSwitch
-            label={tr('Automatic shell titles')}
-            checked={facts()?.shell.titles ?? false}
-            disabled={owner.disabled()}
-            onPress={toggle('titles')}
-          />
-          <If when={platform.os === 'windows'}>
-            <SettingsRow
-              label={tr('Bash tool shell')}
-              description={
-                facts()?.shell.preference === 'git_bash' ? tr('Git Bash') : tr('Automatic')
-              }
-              opens
-              disabled={owner.disabled()}
-              onPress={open('shell')}
-            />
+          </SettingsAnchor>
+          <If when={facts()}>
+            <SettingsAnchor id="compaction-prompt">
+              <SettingsRow
+                label={tr('Compaction prompt')}
+                description={tr('Instructions for summarizing conversation context.')}
+                accessibilityLabel={tr('Edit compaction prompt')}
+                opens
+                disabled={owner.disabled()}
+                onPress={open('compaction')}
+              />
+            </SettingsAnchor>
           </If>
         </SettingsSection>
-      </If>
-      <SettingsSection
-        title={tr('Instructions')}
-        note={
-          facts()?.workspaceInstructions === false
-            ? tr('Workspace instructions are off, so global instructions are not applied.')
-            : undefined
-        }
-      >
-        <SettingsRow
-          label={tr('Global instructions')}
-          description={tr('Edit the global AGENTS.md used by the assistant.')}
-          accessibilityLabel={tr('Edit global instructions')}
-          opens
-          disabled={owner.blocked()}
-          onPress={inputAction(owner.openGlobal, request)}
-        />
-        <If when={facts()}>
-          <SettingsRow
-            label={tr('Compaction prompt')}
-            description={tr('Instructions for summarizing conversation context.')}
-            accessibilityLabel={tr('Edit compaction prompt')}
-            opens
-            disabled={owner.disabled()}
-            onPress={open('compaction')}
-          />
-        </If>
-      </SettingsSection>
+      </SettingsAnchor>
       <UpdatesSection />
     </SettingsBody>
   );
@@ -266,13 +302,15 @@ function DictationSettings(props: { addConnection(): void }) {
   return (
     <SettingsBody>
       <SettingsSection>
-        <SettingsSwitch
-          label={tr('Enable dictation')}
-          description={tr('Use the microphone in chats and Quick Tools.')}
-          checked={dictation.enabled()}
-          disabled={dictation.busy()}
-          onPress={() => void dictation.save('enabled', String(!dictation.enabled()))}
-        />
+        <SettingsAnchor id="enable-dictation">
+          <SettingsSwitch
+            label={tr('Enable dictation')}
+            description={tr('Use the microphone in chats and Quick Tools.')}
+            checked={dictation.enabled()}
+            disabled={dictation.busy()}
+            onPress={() => void dictation.save('enabled', String(!dictation.enabled()))}
+          />
+        </SettingsAnchor>
       </SettingsSection>
       <If when={dictation.enabled()}>
         <SettingsSection>
@@ -605,61 +643,63 @@ function UpdatesSection() {
   };
   return (
     <If when={appUpdater.snapshot() !== null}>
-      <SettingsSection title={tr('Updates')}>
-        <SettingsRow
-          label={`${appUpdater.snapshot()?.currentVersion ?? ''} · ${channelLabel()}`}
-          description={description()}
-          detail={
-            <If when={!!errorMessage()}>
-              <Text style={{ ...captionTextStyle, color: C.danger }}>{errorMessage()}</Text>
-            </If>
-          }
-          trailing={
-            <If when={appUpdater.snapshot()?.channel !== 'dev'}>
-              <If when={busy()}>
-                <LoadingIndicator label={description()} />
+      <SettingsAnchor id="updates">
+        <SettingsSection title={tr('Updates')}>
+          <SettingsRow
+            label={`${appUpdater.snapshot()?.currentVersion ?? ''} · ${channelLabel()}`}
+            description={description()}
+            detail={
+              <If when={!!errorMessage()}>
+                <Text style={{ ...captionTextStyle, color: C.danger }}>{errorMessage()}</Text>
               </If>
-              <If when={appUpdater.snapshot()?.status === 'ready'}>
-                <SettingsButton
-                  tone="primary"
-                  label={tr('Restart to update')}
-                  onPress={() => void appUpdater.installAndRestart()}
-                />
-              </If>
-              <If when={appUpdater.snapshot()?.status === 'available'}>
-                <If
-                  when={appUpdater.snapshot()?.canInstall === true}
-                  else={
+            }
+            trailing={
+              <If when={appUpdater.snapshot()?.channel !== 'dev'}>
+                <If when={busy()}>
+                  <LoadingIndicator label={description()} />
+                </If>
+                <If when={appUpdater.snapshot()?.status === 'ready'}>
+                  <SettingsButton
+                    tone="primary"
+                    label={tr('Restart to update')}
+                    onPress={() => void appUpdater.installAndRestart()}
+                  />
+                </If>
+                <If when={appUpdater.snapshot()?.status === 'available'}>
+                  <If
+                    when={appUpdater.snapshot()?.canInstall === true}
+                    else={
+                      <SettingsButton
+                        tone="primary"
+                        label={tr('Open download')}
+                        onPress={() => void appUpdater.openDownload()}
+                      />
+                    }
+                  >
                     <SettingsButton
                       tone="primary"
-                      label={tr('Open download')}
-                      onPress={() => void appUpdater.openDownload()}
+                      label={tr('Download update')}
+                      onPress={() => void appUpdater.download()}
                     />
+                  </If>
+                </If>
+                <If
+                  when={
+                    appUpdater.snapshot()?.status === 'idle' ||
+                    appUpdater.snapshot()?.status === 'upToDate' ||
+                    appUpdater.snapshot()?.status === 'error'
                   }
                 >
                   <SettingsButton
-                    tone="primary"
-                    label={tr('Download update')}
-                    onPress={() => void appUpdater.download()}
+                    label={tr('Check for updates')}
+                    onPress={() => void appUpdater.check()}
                   />
                 </If>
               </If>
-              <If
-                when={
-                  appUpdater.snapshot()?.status === 'idle' ||
-                  appUpdater.snapshot()?.status === 'upToDate' ||
-                  appUpdater.snapshot()?.status === 'error'
-                }
-              >
-                <SettingsButton
-                  label={tr('Check for updates')}
-                  onPress={() => void appUpdater.check()}
-                />
-              </If>
-            </If>
-          }
-        />
-      </SettingsSection>
+            }
+          />
+        </SettingsSection>
+      </SettingsAnchor>
     </If>
   );
 }
@@ -667,53 +707,59 @@ function UpdatesSection() {
 function AppearanceRows(props: { openTheme(): void }) {
   return (
     <>
-      <SettingsSelect
-        label={tr('Appearance')}
-        value={appearance.theme()}
-        choices={colorThemes.map((theme) => ({ value: theme, title: themeLabel(theme) }))}
-        change={(value) => appearance.chooseTheme(value as (typeof colorThemes)[number])}
-      />
-      <SettingsRow
-        label={tr('Theme')}
-        description={
-          appearance.look() && !unchanged(appearance.shown())
-            ? tr('Based on {preset} · Modified', { preset: lookLabel(appearance.shown().base) })
-            : lookLabel(appearance.shown().base)
-        }
-        accessibilityLabel={tr('Edit theme')}
-        opens
-        onPress={props.openTheme}
-      />
-      <SettingsRow
-        label={tr('Text size')}
-        trailing={
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <IconButton
-              label={tr('Smaller text')}
-              icon="minus"
-              disabled={appearance.fontSize() <= minTextSize}
-              onPress={() => appearance.stepTextSize(-1)}
-            />
-            <Text
-              style={{
-                ...captionTextStyle,
-                minWidth: 24,
-                textAlign: 'center',
-                color: C.text,
-                fontVariant: ['tabular-nums'],
-              }}
-            >
-              {String(appearance.fontSize())}
-            </Text>
-            <IconButton
-              label={tr('Larger text')}
-              icon="plus"
-              disabled={appearance.fontSize() >= maxTextSize}
-              onPress={() => appearance.stepTextSize(1)}
-            />
-          </View>
-        }
-      />
+      <SettingsAnchor id="appearance">
+        <SettingsSelect
+          label={tr('Appearance')}
+          value={appearance.theme()}
+          choices={colorThemes.map((theme) => ({ value: theme, title: themeLabel(theme) }))}
+          change={(value) => appearance.chooseTheme(value as (typeof colorThemes)[number])}
+        />
+      </SettingsAnchor>
+      <SettingsAnchor id="theme">
+        <SettingsRow
+          label={tr('Theme')}
+          description={
+            appearance.look() && !unchanged(appearance.shown())
+              ? tr('Based on {preset} · Modified', { preset: lookLabel(appearance.shown().base) })
+              : lookLabel(appearance.shown().base)
+          }
+          accessibilityLabel={tr('Edit theme')}
+          opens
+          onPress={props.openTheme}
+        />
+      </SettingsAnchor>
+      <SettingsAnchor id="text-size">
+        <SettingsRow
+          label={tr('Text size')}
+          trailing={
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <IconButton
+                label={tr('Smaller text')}
+                icon="minus"
+                disabled={appearance.fontSize() <= minTextSize}
+                onPress={() => appearance.stepTextSize(-1)}
+              />
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  minWidth: 24,
+                  textAlign: 'center',
+                  color: C.text,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                {String(appearance.fontSize())}
+              </Text>
+              <IconButton
+                label={tr('Larger text')}
+                icon="plus"
+                disabled={appearance.fontSize() >= maxTextSize}
+                onPress={() => appearance.stepTextSize(1)}
+              />
+            </View>
+          }
+        />
+      </SettingsAnchor>
       <SettingsSelect
         label={trayIconRowLabel()}
         value={appearance.trayIcon()}

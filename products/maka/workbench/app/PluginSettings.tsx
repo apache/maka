@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from './SettingsAnchor';
 import { inputAction, List } from 'nsh';
 import { tr } from './locale';
 import type {
@@ -119,20 +120,26 @@ function PluginList(props: {
           change={(value) => owner.query.set(value)}
         />
       </If>
-      <PluginGroup
-        owner={owner}
-        request={props.request}
-        title={tr('Maka plugins')}
-        note={tr('Manage plugins for this connection. Your conversation and draft stay open.')}
-        instances={owner.filtered().filter((instance) => !props.quickTool(instance))}
-      />
-      <PluginGroup
-        owner={owner}
-        request={props.request}
-        title={tr('Quick tools')}
-        note={tr('Tools in the quick launcher. Their commands and settings are under Quick tools.')}
-        instances={owner.filtered().filter(props.quickTool)}
-      />
+      <SettingsAnchor id="maka-plugins">
+        <PluginGroup
+          owner={owner}
+          request={props.request}
+          title={tr('Maka plugins')}
+          note={tr('Manage plugins for this connection. Your conversation and draft stay open.')}
+          instances={owner.filtered().filter((instance) => !props.quickTool(instance))}
+        />
+      </SettingsAnchor>
+      <SettingsAnchor id="quick-tools">
+        <PluginGroup
+          owner={owner}
+          request={props.request}
+          title={tr('Quick tools')}
+          note={tr(
+            'Tools in the quick launcher. Their commands and settings are under Quick tools.',
+          )}
+          instances={owner.filtered().filter(props.quickTool)}
+        />
+      </SettingsAnchor>
       <If when={!owner.filtered().length}>
         <SettingsSection>
           <SettingsRow label={tr('No matching plugins.')} tone="muted" />

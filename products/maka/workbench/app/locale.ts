@@ -127,10 +127,19 @@ export function tr(key: MessageKey, values?: Readonly<Record<string, string | nu
   return formatMessage(key, locale, values);
 }
 
-/** Merge stable ASCII shortcuts with localized search keywords for the active locale. */
+/** Keep English and Chinese search terms available in every interface language. */
+export function searchLabels(key: MessageKey): string[] {
+  return [
+    ...new Set(
+      ['en', 'zh-CN', currentLocale()].map((locale) => state.translate?.(locale, key) ?? key),
+    ),
+  ];
+}
+
+/** Preserve the built-in alias at index zero. */
 export function localizedKeywords(base: readonly string[], key: MessageKey): string[] {
-  const extra = tr(key)
-    .split(',')
+  const extra = searchLabels(key)
+    .flatMap((label) => label.split(','))
     .map((item) => item.trim())
     .filter(Boolean);
   return [...new Set([...base, ...extra])];

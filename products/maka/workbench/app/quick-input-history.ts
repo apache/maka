@@ -47,6 +47,8 @@ export function historyAtSelection(
   current: string,
   direction: -1 | 1,
 ) {
-  if (selected !== 0 || !entries.length || (direction === 1 && cursor.index < 0)) return null;
+  // A recalled query can have no matching rows. Keep its history cursor until the draft returns.
+  if (!entries.length || selected > 0) return null;
+  if (cursor.index < 0 && (selected < 0 || direction === 1)) return null;
   return recallInput(entries, cursor.index, cursor.draft, current, direction === -1 ? 1 : -1);
 }

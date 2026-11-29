@@ -547,6 +547,12 @@ export function createPlugins() {
       return renderContribution(manager, reference, props);
     },
     invoke,
+    settingsSearch(reference) {
+      const state = byKey().get(reference.key)?.entry.state();
+      if (state?.kind !== 'active') return [];
+      const impl = state.activation.exports[reference.id];
+      return impl?.kind === 'settings' ? (impl.search?.() ?? []) : [];
+    },
     commandEnabled(reference, context) {
       const contribution = byKey().get(reference.key);
       if (!contribution || reloading()) return false;

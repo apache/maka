@@ -593,6 +593,7 @@ export function SettingsFields(props: { children: JSX.Element }) {
 
 /** A field inside `SettingsFields`, named only for assistive technology and its placeholder. */
 export function SettingsInlineInput(props: {
+  ref?: (node: InputRef) => void;
   label: string;
   value: string;
   change(value: string): void;
@@ -603,6 +604,7 @@ export function SettingsInlineInput(props: {
 }) {
   return (
     <Input
+      ref={props.ref}
       accessibilityLabel={props.label}
       value={props.value}
       placeholder={props.placeholder ?? props.label}
@@ -628,6 +630,7 @@ export function SettingsSearch(props: {
   value: string;
   change(value: string): void;
   autoFocus?: boolean;
+  composing?(value: boolean): void;
   ref?: (node: InputRef) => void;
   onSubmit?(): void;
 }) {
@@ -639,6 +642,7 @@ export function SettingsSearch(props: {
       placeholder={`${props.label}…`}
       value={props.value}
       onChange={({ value }) => props.change(value)}
+      onCompositionChange={({ composing }) => props.composing?.(composing)}
       onSubmit={props.onSubmit}
       submitBehavior="submit"
       autoCapitalize="none"

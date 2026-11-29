@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
 import { signal, type JSX, type Signal } from 'nsh';
 import {
   SettingsBody,
@@ -46,28 +47,32 @@ export function HistorySettings(props: { history: History }): JSX.Element {
       <SettingsSection
         note={tr('History stays in memory until Maka quits. Copies marked private are skipped.')}
       >
-        <SettingsSegmented
-          label={tr('Entries kept')}
-          value={String(history.limit())}
-          choices={LIMITS.map((limit) => ({ value: String(limit), title: String(limit) }))}
-          change={(value) => history.setLimit(Number(value) as Limit)}
-        />
-        <SettingsRow
-          label={tr('Clear history')}
-          description={tr('{count} entries', { count: history.entries().length })}
-          trailing={
-            <SettingsButton
-              label={armed() ? tr('Confirm clear') : tr('Clear')}
-              tone={armed() ? 'danger' : undefined}
-              disabled={history.entries().length === 0}
-              onPress={() => {
-                if (!armed()) return armed.set(true);
-                armed.set(false);
-                history.clear();
-              }}
-            />
-          }
-        />
+        <SettingsAnchor id="entries-kept">
+          <SettingsSegmented
+            label={tr('Entries kept')}
+            value={String(history.limit())}
+            choices={LIMITS.map((limit) => ({ value: String(limit), title: String(limit) }))}
+            change={(value) => history.setLimit(Number(value) as Limit)}
+          />
+        </SettingsAnchor>
+        <SettingsAnchor id="clear-history">
+          <SettingsRow
+            label={tr('Clear history')}
+            description={tr('{count} entries', { count: history.entries().length })}
+            trailing={
+              <SettingsButton
+                label={armed() ? tr('Confirm clear') : tr('Clear')}
+                tone={armed() ? 'danger' : undefined}
+                disabled={history.entries().length === 0}
+                onPress={() => {
+                  if (!armed()) return armed.set(true);
+                  armed.set(false);
+                  history.clear();
+                }}
+              />
+            }
+          />
+        </SettingsAnchor>
       </SettingsSection>
       <If when={history.failure() !== null}>
         <SettingsProblem

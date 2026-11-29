@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { filterSettings } from '../app/settingsSearch.ts';
 import { historyAtSelection } from '../app/quick-input-history.ts';
 import {
   remember,
@@ -35,6 +36,7 @@ import { symbols } from '../../../../plugins/application/symbols/symbols.ts';
 import { afterKeyword, search } from '../../../../plugins/shared/quick-search.ts';
 import {
   homeRecommendations,
+  selectedRowIndex,
   MAX_USAGE,
   parseUsage,
   ranked,
@@ -286,6 +288,32 @@ test('Up enters search history only at the first result and Down restores the dr
   assert.equal(historyAtSelection(history, 0, first, first.text, -1).text, 'older');
   const back = historyAtSelection(history, 0, first, first.text, 1);
   assert.equal(back.text, 'draft');
+  assert.equal(historyAtSelection(history, -1, first, first.text, 1).text, 'draft');
   assert.equal(historyAtSelection(history, 0, back, back.text, 1), null);
   assert.equal(historyAtSelection([], 0, idle, 'draft', -1), null);
+});
+
+test('settings search combines tool names, Chinese keywords and custom aliases', () => {
+  const command = {
+    page: 'quickTools',
+    id: 'paste',
+    title: 'Paste',
+    group: 'Clipboard',
+    keywords: ['剪贴板', 'paste-last'],
+  };
+  const section = { page: 'general', id: null, title: 'General', group: '', keywords: ['通用'] };
+  assert.deepEqual(filterSettings([section, command], 'CLIPBOARD  paste-last'), [command]);
+  assert.deepEqual(filterSettings([section, command], '剪贴板'), [command]);
+  assert.deepEqual(filterSettings([section, command], '通用'), [section]);
+  assert.deepEqual(filterSettings([section, command], '通用 paste'), []);
+});
+
+test('launcher selection follows the row when results reorder and clamps when it disappears', () => {
+  const chosen = { key: 'b', index: 1 };
+  const rows = (...keys) => keys.map((key) => ({ key }));
+  assert.equal(selectedRowIndex(rows('a', 'b', 'c'), chosen), 1);
+  assert.equal(selectedRowIndex(rows('c', 'a', 'b'), chosen), 2);
+  assert.equal(selectedRowIndex(rows('c'), chosen), 0);
+  assert.equal(selectedRowIndex([], chosen), -1);
+  assert.equal(selectedRowIndex(rows('c', 'b'), null), 0);
 });

@@ -318,6 +318,9 @@ export interface SettingsPageNavigation<Element = unknown> {
   leave?(next: () => void): void;
   /** Returns a nested sub-page to its own root after `leave()` clears any unsaved draft. */
   returnToRoot?(): void;
+  /** Open the target's subpage and return its local row anchor, or null for a page target. */
+  revealTarget?(id: string): string | null;
+  recording?(): boolean;
   busy?(): boolean;
   /** The page renders the shared operation error itself instead of the Settings header. */
   ownsError?(): boolean;
