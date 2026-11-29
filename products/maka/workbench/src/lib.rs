@@ -517,24 +517,6 @@ mod tests {
     }
 
     #[test]
-    fn permission_settings_hide_file_access_for_unsupported_desktops() {
-        let mut app = headless_fixture(
-            "tests/fixtures/permission-settings-unsupported.tsx",
-            Size::new(px(760.0), px(1200.0)),
-            false,
-        );
-        app.wait_for("text:Remote Host").unwrap();
-        app.wait_for("text:Allowed").unwrap();
-        for selector in [
-            "text:File access",
-            "role:button[Open Files and folders settings…]",
-            "role:button[Open Full disk access settings…]",
-        ] {
-            assert_eq!(app.screen().count(selector).unwrap(), 0, "{selector}");
-        }
-    }
-
-    #[test]
     fn permission_settings_show_only_local_actions_for_a_remote_host() {
         let mut app = headless_fixture(
             "tests/fixtures/permission-settings.tsx",

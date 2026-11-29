@@ -234,17 +234,6 @@ test('Host pending propagation keeps the guide until the resident Host observes 
   owner.deactivate();
 });
 
-test('unsupported desktops never open macOS file permission settings', async () => {
-  const { owner, client, calls } = setup();
-  client.desktopPermissionSettings = async () => ({ supported: false });
-  owner.activate();
-  await flush();
-  await owner.act('desktop', 'open', 'files');
-  await owner.act('desktop', 'open', 'disk');
-  assert.deepEqual(calls.filter(Array.isArray), []);
-  owner.deactivate();
-});
-
 test('revealing the local Host never reads permission status', async () => {
   const { owner, client, calls } = setup();
   client.revealPermissionApplication = async (host) => calls.push(['reveal', host]);

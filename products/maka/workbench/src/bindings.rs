@@ -1085,7 +1085,11 @@ impl ApplicationHost {
             };
             use maka_agent_facts::interaction::HostPermissionState;
             let state = if subject == "desktop" {
-                if permission_settings::desktop_grant(&grant)? {
+                let effective =
+                    tokio::task::spawn_blocking(move || permission_settings::desktop_grant(&grant))
+                        .await
+                        .map_err(|e| e.to_string())??;
+                if effective {
                     HostPermissionState::Effective
                 } else {
                     HostPermissionState::Missing
