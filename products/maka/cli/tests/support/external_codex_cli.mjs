@@ -33,8 +33,8 @@ if (!antigravity && args.join(' ') !== 'app-server --listen stdio://')
   throw Error(`Unexpected external agent invocation: ${JSON.stringify(args)}`);
 // Model agy's shared front: the provider owns a worker and cwd for each session.
 if (antigravity && !process.env.FAKE_ACP_WORKER) {
-  if (realpathSync(process.cwd()) !== realpathSync(process.env.TMPDIR))
-    throw Error('Expected the agy front to start in its temporary directory');
+  if (realpathSync(process.cwd()) === realpathSync(process.env.TMPDIR))
+    throw Error('Expected the agy front not to start in its per-run temporary directory');
   const sessions = new Map();
   const send = (frame) => process.stdout.write(JSON.stringify(frame) + '\n');
   for await (const line of createInterface({ input: process.stdin })) {
@@ -60,6 +60,8 @@ if (antigravity && !process.env.FAKE_ACP_WORKER) {
     }
     let id = frame.params.sessionId;
     if (['session/new', 'session/resume'].includes(frame.method)) {
+      if (realpathSync(process.cwd()) !== realpathSync(frame.params.cwd))
+        throw Error('Expected the agy front to start in the session workspace');
       id ??= randomUUID();
       frame.params.sessionId = id;
       const worker = spawn(process.execPath, [process.argv[1], ...args], {
