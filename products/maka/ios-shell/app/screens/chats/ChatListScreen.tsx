@@ -21,6 +21,7 @@ import {
   cleanup,
   computed,
   effect,
+  platform,
   safeAreaInsets,
   Scroll,
   signal,
@@ -29,7 +30,7 @@ import {
   token,
   windowSize,
 } from 'nsh';
-import { SegmentedControl, isAvailable } from 'nsh/mobile';
+import { SegmentedControl } from 'nsh-system-controls';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { AlertDialog, ContextMenu, Input, NavPage, Sheet } from 'nsh/base';
 import { hasAgentEndpoint } from '../../bridge';
@@ -676,7 +677,7 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
 
           <If when={hasRooms()}>
             <If
-              when={isAvailable}
+              when={platform.os === 'ios'}
               else={
                 <ScopePills
                   items={[

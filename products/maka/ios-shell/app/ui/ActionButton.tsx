@@ -26,6 +26,7 @@ export type ButtonVariant =
   | 'primary'
   | 'secondary'
   | 'glassPrimary'
+  | 'glassDestructive'
   | 'glassSecondary'
   | 'glassQuiet'
   | 'quiet'
@@ -46,8 +47,15 @@ export function ActionButton(props: {
 }) {
   const variant = () => props.variant ?? 'primary';
   const compact = () => !!props.compact;
-  const glass = () =>
-    variant() === 'glassPrimary' || variant() === 'glassSecondary' || variant() === 'glassQuiet';
+  const glass = () => variant().startsWith('glass');
+  const pressedColor = () =>
+    token(
+      variant() === 'glassPrimary'
+        ? 'glass-primary-pressed-bg'
+        : variant() === 'glassDestructive'
+          ? 'glass-destructive-pressed-bg'
+          : 'glass-action-pressed-bg',
+    );
 
   const backgroundColor = () => {
     switch (variant()) {
@@ -59,6 +67,7 @@ export function ActionButton(props: {
         return token('glass-accent');
       case 'glassSecondary':
         return token('glass-action-bg');
+      case 'glassDestructive':
       case 'glassQuiet':
         return token('surface-elevated');
       case 'destructive':
@@ -75,11 +84,13 @@ export function ActionButton(props: {
       case 'primary':
       case 'destructiveFilled':
         return token('primary-foreground');
-      case 'glassPrimary':
-        return token('glass-primary-fg');
       case 'secondary':
       case 'quiet':
         return token('primary');
+      case 'glassPrimary':
+        return token('glass-primary-fg');
+      case 'glassDestructive':
+        return token('glass-destructive');
       case 'glassSecondary':
       case 'glassQuiet':
         return token('glass-accent');
@@ -99,20 +110,11 @@ export function ActionButton(props: {
           ? 'disabled:opacity-45'
           : 'active:opacity-70 transition-opacity duration-150 disabled:opacity-45'
       }
-      activeStyle={
-        glass()
-          ? {
-              backgroundColor: token(
-                variant() === 'glassPrimary'
-                  ? 'glass-primary-pressed-bg'
-                  : 'glass-action-pressed-bg',
-              ),
-            }
-          : undefined
-      }
+      activeStyle={glass() ? { backgroundColor: pressedColor() } : undefined}
       style={{
         minHeight: props.minHeight ?? (compact() ? 40 : spacing.buttonMinHeight),
         minWidth: spacing.rowMinHeight,
+        maxWidth: '100%',
         paddingHorizontal: compact() ? 14 : 18,
         paddingVertical: compact() ? 9 : 13,
         borderRadius: props.pill ? spacing.pillRadius : spacing.controlRadius,
@@ -134,6 +136,7 @@ export function ActionButton(props: {
           color: foregroundColor(),
           flexShrink: 1,
           textAlign: 'center',
+          flexShrink: 1,
         }}
       >
         {props.title}

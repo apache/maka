@@ -314,7 +314,7 @@ async fn signed_invite_is_confirmed_on_the_live_connection_and_revocation_is_vis
     app.wait_for(&format!("text:{sas}")).unwrap();
     app.press("label:Confirm & Connect").unwrap();
     app.wait_for("text:Connected to Second test Host").unwrap();
-    app.wait_for_gone("label:Computer name", Duration::from_secs(5))
+    app.wait_for_gone("text:Confirm Computer", Duration::from_secs(5))
         .unwrap();
 
     app.press("label:Settings").unwrap();
@@ -2987,17 +2987,46 @@ async fn chat_streaming_collapsible_tools_and_inline_approval() {
     held_refresh.resolve(json!({"value":{"revision":"2","needsYouCount":0,"before":null,"after":null,"sessions":[]}}));
 }
 
+fn more_menu_action<'a>(
+    config: &'a nsh_core::ScreenConfig,
+    label: &str,
+) -> Option<&'a nsh_core::desktop::MenuAction> {
+    let more = config
+        .right_items
+        .iter()
+        .find(|item| item.key.as_deref() == Some("more"))?;
+    more.menu.as_ref()?.iter().find_map(|item| match item {
+        nsh_core::desktop::MenuItem::Action(action) if action.label == label => Some(action),
+        _ => None,
+    })
+}
+
+fn select_header_item(app: &mut Headless, id: u32) {
+    app.engine().control().dispatch_event(
+        nsh_core::ROOT_ID,
+        nsh_core::EventKind::Menu,
+        nsh_core::EventPayload::Map(vec![("id", nsh_core::PayloadValue::Number(f64::from(id)))]),
+    );
+    assert!(app.settle());
+}
+
 struct ComposerDockFixture {
     app: Headless,
+    header: Arc<std::sync::Mutex<Option<nsh_core::ScreenConfig>>>,
+    menus: mpsc::UnboundedReceiver<(String, (nsh_core::NodeId, Value))>,
     run: Arc<std::sync::Mutex<Value>>,
+    observation: Arc<std::sync::Mutex<Value>>,
+    observes: Arc<std::sync::atomic::AtomicUsize>,
     queue: Arc<std::sync::Mutex<Value>>,
     history: Arc<std::sync::Mutex<Vec<Value>>>,
     calls: mpsc::UnboundedReceiver<(Value, HostCall)>,
     watches: mpsc::UnboundedReceiver<Value>,
+    goal_watches: mpsc::UnboundedReceiver<Value>,
     watch: Value,
     history_reads: mpsc::UnboundedReceiver<()>,
     hold_queue: Arc<std::sync::atomic::AtomicBool>,
     hold_history: Arc<std::sync::atomic::AtomicBool>,
+    hold_observe: Arc<std::sync::atomic::AtomicBool>,
 }
 
 const DOCK_RUN_ID: &str = "a91a2b3c-0000-4000-8000-000000000001";
@@ -3031,6 +3060,9 @@ impl ComposerDockFixture {
         let channel = HostChannel::new();
         channel.handle("ios.bootstrap", |call| call.resolve(dock_host(1)));
         let run = Arc::new(std::sync::Mutex::new(run));
+        let observation = Arc::new(std::sync::Mutex::new(json!({})));
+        let observes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (observation_q, observes_q) = (observation.clone(), observes.clone());
         let queue = Arc::new(std::sync::Mutex::new(queue));
         let mut answer = quote_history_row(1, "assistant", "An earlier answer");
         answer["finalOutput"] = json!(anchor);
@@ -3047,6 +3079,8 @@ impl ComposerDockFixture {
         let hold_queue_read = hold_queue.clone();
         let hold_history = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hold_tail = hold_history.clone();
+        let hold_observe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hold_observation = hold_observe.clone();
         let (run_q, queue_q, history_q) = (run.clone(), queue.clone(), history.clone());
         let (tx, calls) = mpsc::unbounded_channel();
         let query_tx = tx.clone();
@@ -3061,7 +3095,18 @@ impl ComposerDockFixture {
                 "list" => json!({"revision":"list","sessions":[session],"needsYouCount":0}),
                 "observe" if data["input"]["sessionId"] == "saved" =>
                     json!({"session":side,"through":1,"run":null}),
-                "observe" => json!({"session":session,"through":1,"run":*run_q.lock().unwrap()}),
+                "observe" => {
+                    observes_q.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if hold_observation.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        query_tx.send((data, call)).unwrap();
+                        return;
+                    }
+                    let mut obs = json!({"session":session,"through":1,"run":*run_q.lock().unwrap()});
+                    for (key, value) in observation_q.lock().unwrap().as_object().unwrap() {
+                        obs[key] = value.clone();
+                    }
+                    obs
+                },
                 "history" if hold_tail.swap(false, std::sync::atomic::Ordering::SeqCst) => {
                     query_tx.send((data, call)).unwrap();
                     return;
@@ -3091,11 +3136,27 @@ impl ComposerDockFixture {
                 }
                 "queue" => queue_q.lock().unwrap().clone(),
                 "pendingInteractions" => json!({"revision":1,"entries":[]}),
-                "models" => json!({"kind":"ready","choices":[]}),
+                "models" => json!({"kind":"ready","choices":[
+                    {"label":"Dock model","selection":dock_model(),"sourceName":"Test",
+                        "thinkingLevels":["off","minimal","high"],"defaultThinkingLevel":"high"},
+                    {"label":"Alternate thinker","selection":{"kind":"model","connectionId":"test","modelId":"alternate"},
+                        "sourceName":"Test","thinkingLevels":["low","high"]},
+                    {"label":"High-only model","selection":{"kind":"model","connectionId":"test","modelId":"high-only"},
+                        "sourceName":"Test","thinkingLevels":["high"]},
+                    {"label":"Other model","selection":{"kind":"model","connectionId":"other","modelId":"other"},"sourceName":"Other",
+                        "thinkingLevels":[]},
+                    {"label":"Executor","selection":{"kind":"executor","selection":{"executor":"codex","settings":{"runtime":"cli","model":"external"}}},"sourceName":"Codex",
+                        "thinkingLevels":[]},
+                    {"label":"Opus","sourceName":"Codex","selection":{"kind":"executor",
+                        "selection":{"executor":"codex","settings":{"runtime":"cli","model":"opus"}}},
+                        "aliases":[{"kind":"executor","selection":{"executor":"codex",
+                            "settings":{"runtime":"cli","model":"opus-high","thinkingLevel":"high"}}}],
+                        "thinkingLevels":["low","high"]}
+                ]}),
                 "botOutbox" => json!({"isBot":false}),
                 "connections" => json!({"kind":"ready","revision":1,"connections":[],"next":null,
                     "defaultTarget":{"connectionId":"test","modelId":"model"}}),
-                "queueMessage" | "resolveModel" => {
+                "queueMessage" | "resolveModel" | "execution" | "continuationAvailability" | "model" | "goal" => {
                     query_tx.send((data, call)).unwrap();
                     return;
                 }
@@ -3109,6 +3170,7 @@ impl ComposerDockFixture {
             tx.send((data, call)).unwrap();
         });
         let (watch_tx, mut watches) = mpsc::unbounded_channel();
+        let (goal_tx, goal_watches) = mpsc::unbounded_channel();
         let (side_tx, mut side_watch) = mpsc::unbounded_channel();
         channel.handle("ios.subscribe", move |mut call| {
             let data = call.take_data();
@@ -3117,6 +3179,8 @@ impl ComposerDockFixture {
             call.resolve(handle.clone());
             if data["method"] == "watch" {
                 watch_tx.send(handle).unwrap();
+            } else if data["method"] == "watchGoal" {
+                goal_tx.send(handle).unwrap();
             } else if anchor && data["input"]["scope"]["kind"] == "side_questions" {
                 side_tx.send((handle, side_on_watch.clone())).unwrap();
             }
@@ -3132,6 +3196,15 @@ impl ComposerDockFixture {
             ..Environment::default()
         };
         let mut app = Headless::start(config).unwrap();
+        let header = Arc::new(std::sync::Mutex::new(None));
+        let mounted = header.clone();
+        let menus = native_menu_items(&mut app, move |item| {
+            if let nsh_core::MountItem::ScreenConfig { config, .. } = item
+                && config.title.as_deref() == Some("Dock Chat")
+            {
+                *mounted.lock().unwrap() = Some((**config).clone());
+            }
+        });
         app.wait_for("label:Conversation: Dock Chat").unwrap();
         app.press("label:Conversation: Dock Chat").unwrap();
         if !room {
@@ -3153,16 +3226,56 @@ impl ComposerDockFixture {
         while history_reads.try_recv().is_ok() {}
         Self {
             app,
+            header,
+            menus,
             run,
+            observation,
+            observes,
             queue,
             history,
             calls,
             watches,
+            goal_watches,
             watch,
             history_reads,
             hold_queue,
             hold_history,
+            hold_observe,
         }
+    }
+
+    fn navigation_action(&self, label: &str) -> Option<nsh_core::desktop::MenuAction> {
+        let config = self.header.lock().unwrap();
+        more_menu_action(config.as_ref()?, label).cloned()
+    }
+
+    fn navigation_item(&self, label: &str) -> Option<u32> {
+        self.navigation_action(label)
+            .filter(|action| action.enabled)
+            .map(|action| action.id)
+    }
+
+    fn confirm_backend(&self, reply: HostCall, revision: u64, backend: Value) {
+        let session = json!({"id":"chat","title":"Dock Chat","kind":"agent","revision":revision,
+            "backend":backend,"workspace":{"path":"/work"}});
+        self.observation.lock().unwrap()["session"] = session.clone();
+        reply.resolve(json!({"value":{"kind":"committed","session":session}}));
+    }
+
+    fn choose_navigation(&mut self, label: &str) {
+        let id = self
+            .navigation_item(label)
+            .unwrap_or_else(|| panic!("missing UIKit menu item: {label}"));
+        select_header_item(&mut self.app, id);
+    }
+
+    fn choose_model(&mut self, label: &str) {
+        self.app.wait_for("id:chat-keyboard-model").unwrap();
+        let item = std::iter::from_fn(|| self.menus.try_recv().ok())
+            .filter_map(|(title, action)| (title == label).then_some(action))
+            .last()
+            .unwrap_or_else(|| panic!("missing model: {label}"));
+        select_native_item(&mut self.app, item);
     }
 
     async fn prepare_room_post(&mut self, message_id: &str) -> HostCall {
@@ -3227,6 +3340,1271 @@ fn queued_result(message_id: &str, revision: u64) -> Value {
 
 fn missing_queued(reason: &str) -> Value {
     json!({"value":{"kind":"missing","reason":reason}})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_waits_for_the_observed_run_and_never_retargets_a_held_press() {
+    use nsh_core::{EventKind, EventPayload};
+
+    let mut run = dock_run();
+    run["state"] = json!("waiting_for_user");
+    let mut fx = ComposerDockFixture::start(run, dock_model(), empty_queue()).await;
+    let primary = "id:chat-primary-action";
+    assert_embedded_primary(&fx.app, "label:Stop current reply");
+    fx.app.press("label:Stop current reply").unwrap();
+    let (stop, reply) = fx.call("stop").await;
+    assert_eq!(stop, json!({"sessionId":"chat","runId":DOCK_RUN_ID}));
+    reply.resolve(json!({"value":{"requested":true}}));
+    fx.app.wait_for("label:Stopping reply…").unwrap();
+    assert!(!fx.app.screen().enabled(primary).unwrap());
+
+    let mut next = dock_run();
+    next["runId"] = json!("next-run");
+    next["state"] = json!("admitted");
+    *fx.run.lock().unwrap() = next.clone();
+    fx.transcript_changed(2, "opened");
+    fx.app.wait_for("label:Stop current reply").unwrap();
+
+    let id = fx.app.screen().id(primary).unwrap();
+    let control = fx.app.engine().control();
+    control.dispatch_event(
+        id,
+        EventKind::PressDown,
+        EventPayload::Press(Default::default()),
+    );
+    assert!(fx.app.settle());
+    next["runId"] = json!("later-run");
+    *fx.run.lock().unwrap() = next;
+    fx.transcript_changed(3, "opened");
+    assert!(fx.app.settle());
+    control.dispatch_event(
+        id,
+        EventKind::Press,
+        EventPayload::Press(Default::default()),
+    );
+    assert!(fx.app.settle());
+    assert!(
+        fx.calls.try_recv().is_err(),
+        "a press begun on the replaced run must be cancelled"
+    );
+
+    fx.app.press(primary).unwrap();
+    let (stop, reply) = fx.call("stop").await;
+    assert_eq!(stop["runId"], "later-run");
+    reply.resolve(json!({"value":{"requested":false}}));
+    fx.app.wait_for("label:Stop current reply").unwrap();
+
+    fx.app.press(primary).unwrap();
+    let (_, reply) = fx.call("stop").await;
+    reply.reject("Stop receipt lost");
+    fx.app
+        .wait_for("label:Stop not confirmed. Refresh to check the reply.")
+        .unwrap();
+    assert!(!fx.app.screen().enabled(primary).unwrap());
+    assert!(fx.calls.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn navigation_menu_cannot_stop_a_replacement_run_but_can_queue_for_it() {
+    let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    fx.app
+        .type_text("label:Message composer", "A draft for later")
+        .unwrap();
+    let captured_stop = fx.navigation_item("Stop current reply").unwrap();
+
+    let mut run = dock_run();
+    run["runId"] = json!("replacement-run");
+    *fx.run.lock().unwrap() = run;
+    fx.transcript_changed(2, "opened");
+    assert!(fx.app.settle());
+    select_header_item(&mut fx.app, captured_stop);
+    assert!(
+        fx.calls.try_recv().is_err(),
+        "stale Stop must not retarget the replacement"
+    );
+
+    fx.choose_navigation("Add to queue");
+    let (send, reply) = fx.call("send").await;
+    assert_eq!(send["expectedRunId"], "replacement-run");
+    assert_eq!(send["delivery"], "queue");
+    assert_eq!(send["message"], "A draft for later");
+    reply.resolve(queued_result("nav-queued", 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn menu_stop_keeps_the_quoted_draft_for_sending_after_the_run_ends() {
+    let mut fx =
+        ComposerDockFixture::start_with_anchor(dock_run(), dock_model(), empty_queue(), true).await;
+    let mut choose = watch_native_menu_items(&mut fx.app, |_| {});
+    fx.app.press("role:button[Quote] >> nth=0").unwrap();
+    fx.app
+        .type_text("label:Message composer", "Keep this\nand this")
+        .unwrap();
+    fx.app.wait_for("label:Ask Side Question").unwrap();
+    fx.app.long_press("label:Send message").unwrap();
+    choose(&mut fx.app, "Stop current reply");
+    let (stop, reply) = fx.call("stop").await;
+    assert_eq!(stop["runId"], DOCK_RUN_ID);
+    reply.resolve(json!({"value":{"requested":true}}));
+    assert!(fx.app.settle());
+    assert_eq!(
+        fx.app
+            .screen()
+            .input_text("label:Message composer")
+            .unwrap(),
+        Some("Keep this\nand this")
+    );
+    fx.app
+        .wait_for("label:Remove quote: An earlier answer")
+        .unwrap();
+    assert!(!fx.app.screen().enabled("id:chat-primary-action").unwrap());
+
+    *fx.run.lock().unwrap() = Value::Null;
+    fx.transcript_changed(2, "ended");
+    fx.app.wait_for("label:Send message").unwrap();
+    fx.app.press("label:Send message").unwrap();
+    let (send, reply) = fx.call("send").await;
+    assert!(send["expectedRunId"].is_null());
+    assert_eq!(send["message"], "Keep this\nand this");
+    assert_eq!(send["quotes"][0]["text"], "An earlier answer");
+    reply.resolve(queued_result("quote", 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thinking_slider_previews_steps_then_commits_and_rolls_back_a_rejected_tick() {
+    use nsh_core::geometry::Point;
+
+    let mut backend = dock_model();
+    backend["serviceTier"] = json!("fast");
+    backend["thinkingLevel"] = json!("high");
+    let mut fx = ComposerDockFixture::start(Value::Null, backend, empty_queue()).await;
+    let pill = "id:chat-thinking-accessory";
+    let slider = "id:chat-thinking-slider";
+    fx.app
+        .wait_for("id:chat-thinking-accessory >> text:High")
+        .unwrap();
+    fx.choose_navigation("Thinking level");
+    fx.app.wait_for(slider).unwrap();
+    assert!(!fx.app.screen().matches("id:chat-details-scroll").unwrap());
+    fx.app.press("label:Minimal").unwrap();
+    let (change, reply) = fx.call("selectBackend").await;
+    assert_eq!(
+        change["backend"],
+        json!({"kind":"model","connectionId":"test","modelId":"model",
+        "serviceTier":"fast","thinkingLevel":"minimal"})
+    );
+    fx.app
+        .wait_for("id:chat-thinking-accessory >> text:Minimal")
+        .unwrap();
+    assert!(!fx.navigation_action("Thinking level").unwrap().enabled);
+    reply.resolve(json!({"value":{"kind":"rejected","reason":"tools_unavailable"}}));
+    fx.app.wait_for("text:Could not change the model.").unwrap();
+    fx.app
+        .wait_for("id:chat-thinking-accessory >> text:High")
+        .unwrap();
+
+    let thumb = "label:Thinking level · High";
+    let width = fx
+        .app
+        .screen()
+        .layout(slider)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .size
+        .width;
+    fx.app
+        .drag_and_hold(thumb, Point::new(-width / 4., px(0.)), Default::default())
+        .unwrap();
+    fx.app
+        .wait_for("id:chat-thinking-accessory >> text:Minimal")
+        .unwrap();
+    assert!(
+        fx.calls.try_recv().is_err(),
+        "drag must not save before release"
+    );
+    fx.app.drop_held().unwrap();
+    let (change, reply) = fx.call("selectBackend").await;
+    assert_eq!(change["backend"]["thinkingLevel"], "minimal");
+    assert_eq!(change["backend"]["serviceTier"], "fast");
+    let session = json!({"id":"chat","title":"Dock Chat","kind":"agent","revision":2,
+        "backend":change["backend"],"workspace":{"path":"/work"}});
+    fx.observation.lock().unwrap()["session"] = session.clone();
+    reply.resolve(json!({"value":{"kind":"committed","session":session}}));
+    fx.app.wait_for("label:Thinking level · Minimal").unwrap();
+    fx.app.press(pill).unwrap();
+    assert!(!fx.app.screen().matches(slider).unwrap());
+
+    fx.app.press(pill).unwrap();
+    fx.app.press("id:chat-thinking-backdrop").unwrap();
+    assert!(!fx.app.screen().matches(slider).unwrap());
+    fx.app.type_text("label:Message composer", "draft").unwrap();
+    fx.app.press(pill).unwrap();
+    fx.app.press("label:Dismiss keyboard").unwrap();
+    assert!(!fx.app.screen().matches(slider).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thinking_drag_is_cancelled_when_observe_switches_models_mid_gesture() {
+    let mut backend = dock_model();
+    backend["thinkingLevel"] = json!("high");
+    let mut fx = ComposerDockFixture::start(Value::Null, backend, empty_queue()).await;
+    let slider = "id:chat-thinking-slider";
+    fx.choose_navigation("Thinking level");
+    let width = fx
+        .app
+        .screen()
+        .layout(slider)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .size
+        .width;
+    fx.app
+        .drag_and_hold(
+            "label:Thinking level · High",
+            nsh_core::Point::new(-width / 4., px(0.)),
+            Default::default(),
+        )
+        .unwrap();
+    fx.app.wait_for("label:Thinking level · Minimal").unwrap();
+    let replacement = json!({"id":"chat","title":"Dock Chat","kind":"agent","revision":2,
+        "workspace":{"path":"/work"},"backend":{"kind":"model","connectionId":"test","modelId":"alternate"}});
+    *fx.observation.lock().unwrap() = json!({"session":replacement,"through":2});
+    fx.transcript_changed(2, "step_ended");
+    fx.app
+        .wait_for("id:chat-keyboard-model >> text:Alternate thinker")
+        .unwrap();
+    fx.app.wait_for("label:Thinking level · Default").unwrap();
+    fx.app.drop_held().unwrap();
+    assert!(
+        fx.calls.try_recv().is_err(),
+        "old drag committed on a replacement model"
+    );
+    fx.app.press("label:Low").unwrap();
+    let (change, reply) = fx.call("selectBackend").await;
+    assert_eq!(change["backend"]["modelId"], "alternate");
+    assert_eq!(change["backend"]["thinkingLevel"], "low");
+    fx.confirm_backend(reply, 3, change["backend"].clone());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thinking_slider_can_return_to_the_host_default() {
+    let mut backend = dock_model();
+    backend["serviceTier"] = json!("fast");
+    let mut fx = ComposerDockFixture::start(Value::Null, backend.clone(), empty_queue()).await;
+    fx.choose_navigation("Thinking level");
+    let thumb = "label:Thinking level · Default";
+    fx.app.wait_for(thumb).unwrap();
+    let x = |app: &Headless, label| app.screen().layout(label).unwrap().unwrap().bounds.origin.x;
+    let first_stop = x(&fx.app, thumb);
+
+    fx.app.press("label:High").unwrap();
+    let (change, reply) = fx.call("selectBackend").await;
+    assert_eq!(change["backend"]["thinkingLevel"], "high");
+    fx.confirm_backend(reply, 2, change["backend"].clone());
+    fx.app.wait_for("label:Thinking level · High").unwrap();
+    assert!(x(&fx.app, "label:Thinking level · High") > first_stop);
+
+    fx.app
+        .wait_until("thinking save finished", Duration::from_secs(2), |screen| {
+            screen.enabled("label:Default").unwrap_or(false)
+        })
+        .unwrap();
+    fx.app.press("label:Default").unwrap();
+    let (change, reply) = fx.call("selectBackend").await;
+    assert_eq!(change["backend"], backend);
+    fx.confirm_backend(reply, 3, change["backend"].clone());
+    fx.app
+        .wait_until("default saved", Duration::from_secs(2), |screen| {
+            screen.enabled("label:Default").unwrap_or(false)
+        })
+        .unwrap();
+    fx.app.wait_for(thumb).unwrap();
+    assert_eq!(x(&fx.app, thumb), first_stop);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_explicit_thinking_level_still_offers_host_default() {
+    let default = json!({"kind":"model","connectionId":"test","modelId":"high-only"});
+    let mut selected = default.clone();
+    selected["thinkingLevel"] = json!("high");
+    let mut fx = ComposerDockFixture::start(Value::Null, selected, empty_queue()).await;
+    fx.app.wait_for("id:chat-thinking-accessory").unwrap();
+    fx.choose_navigation("Thinking level");
+    fx.app.wait_for("label:Thinking level · High").unwrap();
+
+    fx.app.press("label:Default").unwrap();
+    let (change, reply) = fx.call("selectBackend").await;
+    assert_eq!(change["backend"], default);
+    fx.confirm_backend(reply, 2, default);
+    fx.app.wait_for("label:Thinking level · Default").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_chat_hides_native_thinking_item_even_with_keyboard_closed() {
+    let queue = json!({"revision":1,"entries":[
+        {"messageId":"waiting","kind":"followup","preview":"Next question"}
+    ]});
+    let mut fx = ComposerDockFixture::start(Value::Null, dock_model(), queue).await;
+    fx.app.wait_for("id:chat-thinking-accessory").unwrap();
+    assert!(fx.navigation_item("Thinking level").is_some());
+
+    fx.app.set_viewport(Size::new(px(844.), px(390.))).unwrap();
+    fx.app
+        .set_environment("landscape, keyboard closed", |env| {
+            env.safe_area.left = px(47.);
+            env.safe_area.right = px(47.);
+            env.safe_area.bottom = px(21.);
+            env.keyboard_height = px(0.);
+        })
+        .unwrap();
+    fx.app.wait_for("id:chat-composer-actions").unwrap();
+    assert!(fx.navigation_action("Thinking level").is_none());
+    assert!(fx.navigation_item("Usage & Details").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accessory_model_menu_remains_reachable_at_300_percent_dynamic_type() {
+    let mut fx = ComposerDockFixture::start(Value::Null, dock_model(), empty_queue()).await;
+    fx.app.set_viewport(Size::new(px(375.), px(812.))).unwrap();
+    fx.app
+        .set_environment("300% Dynamic Type", |env| {
+            env.font_scale = 3.0;
+            env.keyboard_height = px(280.);
+        })
+        .unwrap();
+    let model = "id:chat-keyboard-model";
+    let layout = fx.app.screen().layout(model).unwrap().unwrap();
+    assert!(
+        layout.bounds.size.width >= px(72.) && !layout.clipped,
+        "{layout:?}"
+    );
+    assert!(fx.app.screen().enabled(model).unwrap());
+    // UIKit owns the press and menu presentation; deliver its selection event.
+    fx.choose_model("Other model");
+    let (change, reply) = fx.call("selectBackend").await;
+    assert_eq!(change["backend"]["modelId"], "other");
+    fx.confirm_backend(reply, 2, change["backend"].clone());
+    fx.app
+        .wait_for("id:chat-keyboard-model >> text:Other model")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_goal_creation_uses_the_thinking_preference_saved_by_the_slider() {
+    let mut backend = dock_model();
+    backend["serviceTier"] = json!("fast");
+    backend["thinkingLevel"] = json!("high");
+    let mut fx = ComposerDockFixture::start(Value::Null, backend, empty_queue()).await;
+    let mut frame = fixture_recv(&mut fx.goal_watches).await;
+    frame["item"] = goal_view(Value::Null);
+    fx.app
+        .send_host_event("ios.subscriptionItem", frame)
+        .unwrap();
+
+    fx.choose_navigation("Thinking level");
+    fx.app.wait_for("id:chat-thinking-slider").unwrap();
+    fx.app.press("label:Minimal").unwrap();
+    let (input, receipt) = fx.call("selectBackend").await;
+    let confirmed = json!({"kind":"model","connectionId":"test","modelId":"model",
+        "serviceTier":"fast","thinkingLevel":"minimal"});
+    assert_eq!(input["backend"], confirmed);
+    let session = json!({"id":"chat","kind":"agent","title":"Dock Chat","revision":2,
+        "workspace":{"path":"/work"},"backend":confirmed,
+        "permissions":{"access":"read_only","requestPermissions":true},"boundaryRevision":12,
+        "binding":{"id":"00000000-0000-4000-8000-000000000001","permissionEpoch":3}});
+    *fx.observation.lock().unwrap() = json!({"session":session});
+    receipt.resolve(json!({"value":{"kind":"committed","session":session}}));
+    fx.app.wait_for("label:Thinking level · Minimal").unwrap();
+    fx.app.press("id:chat-thinking-backdrop").unwrap();
+
+    fx.choose_navigation("New Goal…");
+    fx.app.wait_for("id:chat-goal-sheet-scroll").unwrap();
+    enter_goal_text(
+        &mut fx.app,
+        "goal-objective",
+        "Check the selected thinking strength",
+    );
+    fx.app.press("id:goal-save").unwrap();
+    let (input, receipt) = fx.call("changeGoal").await;
+    assert_eq!(input["approval"]["backend"], confirmed);
+    assert_eq!(input["approval"]["target"]["sessionId"], "chat");
+    receipt.resolve(json!({"value":{"kind":"committed","goalId":GOAL_ID,"revision":1}}));
+    let (input, read) = fx.call("goal").await;
+    assert_eq!(input["sessionId"], "chat");
+    read.resolve(json!({"value":goal_view(goal_record("active",1))}));
+    fx.app.wait_for("text:Goal Details").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn details_distinguish_current_and_cached_usage_and_refresh_once_per_step_page() {
+    use std::sync::atomic::Ordering;
+
+    let executor = json!({"kind":"executor","selection":{"executor":"codex","settings":{"runtime":"cli","model":"external"}}});
+    let mut fx = ComposerDockFixture::start(dock_run(), executor, empty_queue()).await;
+    assert!(!fx.app.screen().matches("id:chat-details-scroll").unwrap());
+    fx.choose_navigation("Usage & Details");
+    fx.app.wait_for("text:No usage data yet").unwrap();
+    let mut metrics = json!({"modelId":"measured-model","connectionId":"other-connection",
+        "approximate":false,"contextLastKnown":false});
+    let cases = [
+        (
+            json!(89_599),
+            json!(128_000),
+            json!(31.4),
+            false,
+            false,
+            "89,599 / 128,000 tokens · 70%",
+            "31.4 tok/s",
+        ),
+        (
+            json!(96_000),
+            json!(128_000),
+            json!(31.4),
+            false,
+            false,
+            "96,000 / 128,000 tokens · 75%",
+            "31.4 tok/s",
+        ),
+        (
+            json!(115_200),
+            json!(128_000),
+            json!(0),
+            true,
+            false,
+            "≈115,200 / 128,000 tokens · ≈90%",
+            "0.0 tok/s",
+        ),
+        (
+            json!(160_000),
+            json!(128_000),
+            Value::Null,
+            false,
+            true,
+            "160,000 / 128,000 tokens · 125%",
+            "Not measured",
+        ),
+        (
+            json!(0),
+            json!(128_000),
+            Value::Null,
+            false,
+            false,
+            "0 / 128,000 tokens · 0%",
+            "Not measured",
+        ),
+        (
+            json!(1),
+            json!(128_000),
+            Value::Null,
+            true,
+            false,
+            "≈1 / 128,000 tokens · ≈<1%",
+            "Not measured",
+        ),
+        (
+            json!(123),
+            Value::Null,
+            Value::Null,
+            true,
+            false,
+            "≈123 tokens used",
+            "Not measured",
+        ),
+        (
+            Value::Null,
+            json!(128_000),
+            Value::Null,
+            false,
+            false,
+            "128,000 token window",
+            "Not measured",
+        ),
+        (
+            json!(123),
+            json!(0),
+            Value::Null,
+            false,
+            false,
+            "123 tokens used",
+            "Not measured",
+        ),
+    ];
+    for (index, (used, window, speed, approximate, last, usage, rate)) in
+        cases.into_iter().enumerate()
+    {
+        let through = index + 2;
+        metrics["contextTokens"] = used;
+        metrics["contextWindow"] = window;
+        metrics["outputTokensPerSecond"] = speed;
+        metrics["approximate"] = json!(approximate);
+        metrics["contextLastKnown"] = json!(last);
+        *fx.observation.lock().unwrap() = json!({"through":through,"metrics":metrics});
+        let before = fx.observes.load(Ordering::SeqCst);
+        fx.deliver(json!({"kind":"events","through":through,"events":[
+            {"runId":DOCK_RUN_ID,"fact":{"kind":"step_ended"}},
+            {"runId":DOCK_RUN_ID,"fact":{"kind":"step_ended"}}
+        ]}));
+        fx.app.wait_for(&format!("text:{usage}")).unwrap();
+        fx.app.wait_for(&format!("text:{rate}")).unwrap();
+        assert_eq!(fx.observes.load(Ordering::SeqCst), before + 1);
+        assert_eq!(
+            fx.app
+                .shows("Context from the last request. Newer content isn’t included."),
+            last
+        );
+    }
+    fx.app
+        .wait_for("text:measured-model · other-connection")
+        .unwrap();
+    fx.app
+        .send_host_event("ios.hostState", side_host_state(9, None))
+        .unwrap();
+    fx.app
+        .wait_for("text:measured-model · other-connection · Last synced")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_header_and_keyboard_model_keep_usage_and_settings_separate() {
+    use nsh_core::HeaderItemContent;
+    let mut fx = ComposerDockFixture::start(Value::Null, dock_model(), empty_queue()).await;
+    {
+        let config = fx.header.lock().unwrap();
+        let config = config.as_ref().unwrap();
+        assert!(config.right.is_none(), "custom iOS headerRight is mounted");
+        let symbols: Vec<_> = config
+            .right_items
+            .iter()
+            .map(|item| &item.content)
+            .collect();
+        assert_eq!(
+            symbols,
+            [
+                &HeaderItemContent::Symbol("folder".into()),
+                &HeaderItemContent::Symbol("ellipsis.circle".into()),
+            ]
+        );
+    }
+    let slider = "id:chat-thinking-slider";
+    let backdrop = "id:chat-thinking-backdrop";
+    fx.choose_navigation("Thinking level");
+    fx.app.wait_for(slider).unwrap();
+    fx.app.wait_for(backdrop).unwrap();
+    fx.app.set_viewport(Size::new(px(844.), px(390.))).unwrap();
+    fx.app
+        .set_environment("landscape keyboard", |env| {
+            env.safe_area.left = px(47.);
+            env.safe_area.right = px(47.);
+            env.safe_area.bottom = px(21.);
+            env.keyboard_height = px(240.);
+        })
+        .unwrap();
+    assert!(!fx.app.screen().matches(slider).unwrap());
+    assert!(!fx.app.screen().matches(backdrop).unwrap());
+    assert!(
+        !fx.app
+            .screen()
+            .enabled("id:chat-thinking-accessory")
+            .unwrap()
+    );
+    assert!(!fx.app.screen().matches("id:chat-details-scroll").unwrap());
+    fx.choose_model("Other model");
+    let (change, reply) = fx.call("selectBackend").await;
+    assert_eq!(change["backend"]["modelId"], "other");
+    let session = json!({"id":"chat","title":"Dock Chat","kind":"agent","revision":2,
+        "backend":change["backend"],"workspace":{"path":"/work"}});
+    fx.observation.lock().unwrap()["session"] = session.clone();
+    reply.resolve(json!({"value":{"kind":"committed","session":session}}));
+    fx.app
+        .wait_for("id:chat-keyboard-model >> text:Other model")
+        .unwrap();
+    assert!(
+        !fx.app
+            .screen()
+            .matches("id:chat-thinking-accessory")
+            .unwrap()
+    );
+    assert!(fx.navigation_item("Thinking level").is_none());
+    assert!(!fx.app.screen().matches("id:chat-details-scroll").unwrap());
+
+    fx.choose_navigation("Usage & Details");
+    fx.app.wait_for("id:chat-details-scroll").unwrap();
+    assert!(
+        !fx.app
+            .screen()
+            .matches("id:chat-details-scroll >> label:Model")
+            .unwrap()
+    );
+    assert!(
+        !fx.app
+            .screen()
+            .matches("id:chat-details-scroll >> label:Thinking level")
+            .unwrap()
+    );
+    assert_keyboard_target(&fx.app, "label:Done", 47., 797., 150.);
+    fx.app.press("label:Done").unwrap();
+
+    let room = ComposerDockFixture::start_room().await;
+    assert!(
+        !room
+            .app
+            .screen()
+            .matches("id:chat-thinking-accessory")
+            .unwrap()
+    );
+    assert!(room.navigation_item("Thinking level").is_none());
+    assert!(room.navigation_item("Usage & Details").is_none());
+}
+
+const CONTINUE_ACTION: &str = "label:Continue reply";
+
+fn stopped_source(state: &str) -> Value {
+    json!({"sessionId":"chat","runId":DOCK_RUN_ID,"turnId":"t1","highWater":7,"state":{"kind":state}})
+}
+
+async fn stopped_conversation(
+    queue: Value,
+    backend: Value,
+    tail_fallback: bool,
+) -> ComposerDockFixture {
+    let mut fx = ComposerDockFixture::start(dock_run(), backend, queue).await;
+    let mut last = quote_history_row(2, "assistant", "Interrupted answer");
+    last["runId"] = json!(DOCK_RUN_ID);
+    fx.history.lock().unwrap().push(last);
+    *fx.run.lock().unwrap() = Value::Null;
+    *fx.observation.lock().unwrap() = json!({"through":2,
+        "latestRunId":(!tail_fallback).then_some(DOCK_RUN_ID)});
+    fx.transcript_changed(2, "ended");
+    fx
+}
+
+async fn probe_continue_model(fx: &mut ComposerDockFixture, backend: &Value) -> HostCall {
+    let source = stopped_source("failed");
+    let (read, result) = fx.call("execution").await;
+    assert_eq!(read, json!({"sessionId":"chat","runId":DOCK_RUN_ID}));
+    assert!(!fx.app.screen().matches(CONTINUE_ACTION).unwrap());
+    result.resolve(json!({"value":{"kind":"found","execution":source}}));
+    let (read, result) = fx.call("continuationAvailability").await;
+    assert_eq!(read, json!({"sessionId":"chat","runId":DOCK_RUN_ID}));
+    result.resolve(json!({"value":{"kind":"ready","source":source}}));
+    let (read, result) = fx.call("model").await;
+    assert_eq!(&read["backend"], backend);
+    result
+}
+
+fn continue_model(backend: &Value) -> Value {
+    json!({"value":{"kind":"ready","choice":{"selection":backend,"label":"Dock model","sourceName":"Test",
+        "serviceTiers":[{"id":"fast","name":"Fast"}],"thinkingLevels":["off","minimal","high"]}}})
+}
+
+async fn verify_continue(fx: &mut ComposerDockFixture, backend: &Value) {
+    probe_continue_model(fx, backend)
+        .await
+        .resolve(continue_model(backend));
+    fx.app.wait_for(CONTINUE_ACTION).unwrap();
+}
+
+async fn tap_continue(fx: &mut ComposerDockFixture, backend: &Value) -> (Value, HostCall) {
+    fx.app.press(CONTINUE_ACTION).unwrap();
+    let (read, result) = fx.call("model").await;
+    assert_eq!(&read["backend"], backend);
+    result.resolve(continue_model(backend));
+    let (read, result) = fx.call("execution").await;
+    assert_eq!(read["runId"], DOCK_RUN_ID);
+    result.resolve(json!({"value":{"kind":"found","execution":stopped_source("failed")}}));
+    fx.call("continueRun").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_failure_settles_while_a_side_chat_is_on_top() {
+    for submitted in [false, true] {
+        let mut fx =
+            ComposerDockFixture::start_with_anchor(dock_run(), dock_model(), empty_queue(), true)
+                .await;
+        fx.app.press("label:Stop current reply").unwrap();
+        let (_, stop) = fx.call("stop").await;
+        fx.app.wait_for("label:Stopping reply…").unwrap();
+        fx.app
+            .press("label:Side questions (1) · Waiting for your response")
+            .unwrap();
+        fx.app.wait_for("text:Side Question · Dock Chat").unwrap();
+        if submitted {
+            stop.reject("Connection failed after confirm");
+        } else {
+            stop.resolve(json!({"notSubmitted":"Prepare refused"}));
+        }
+        assert!(fx.app.settle());
+        fx.app.press("label:Back").unwrap();
+
+        if submitted {
+            fx.app
+                .wait_for("label:Stop not confirmed. Refresh to check the reply.")
+                .unwrap();
+            assert!(fx.calls.try_recv().is_err());
+            fx.choose_navigation("Refresh");
+        }
+        fx.app.wait_for("label:Stop current reply").unwrap();
+        fx.app.press("label:Stop current reply").unwrap();
+        let (retry, stop) = fx.call("stop").await;
+        assert_eq!(retry["runId"], DOCK_RUN_ID);
+        stop.resolve(json!({"value":{"requested":false}}));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ended_queues_a_fresh_observe_even_if_step_snapshot_predates_backend_commit() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    fx.hold_observe.store(true, SeqCst);
+    fx.transcript_changed(2, "step_ended");
+    let (_, old_step) = fx.call("observe").await;
+    fx.choose_model("Other model");
+    let (change, commit) = fx.call("selectBackend").await;
+
+    let committed = json!({"id":"chat","kind":"agent","title":"Dock Chat","revision":2,
+        "workspace":{"path":"/work"},"backend":change["backend"]});
+    commit.resolve(json!({"value":{"kind":"committed","session":committed}}));
+    fx.app
+        .wait_for("id:chat-keyboard-model >> text:Other model")
+        .unwrap();
+    fx.app.wait_for("label:Stop current reply").unwrap();
+
+    *fx.run.lock().unwrap() = Value::Null;
+    *fx.observation.lock().unwrap() = json!({"session":committed,"through":3});
+    fx.transcript_changed(3, "ended");
+    let before = fx.observes.load(SeqCst);
+    old_step.resolve(
+        json!({"value":{"session":{"id":"chat","kind":"agent","revision":1,
+        "title":"Dock Chat","backend":dock_model()},"through":2,"run":dock_run()}}),
+    );
+    fx.app.wait_for("label:Send message").unwrap();
+    assert_eq!(fx.observes.load(SeqCst), before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observe_failure_keeps_the_queued_ended_read_but_does_not_retry_on_its_own() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    fx.hold_observe.store(true, SeqCst);
+    fx.transcript_changed(2, "step_ended");
+    let (_, read) = fx.call("observe").await;
+    let before = fx.observes.load(SeqCst);
+    read.reject("Unqueued observe failed");
+    fx.app.wait_for("text:/Unqueued observe failed/").unwrap();
+    assert!(fx.app.settle());
+    assert_eq!(fx.observes.load(SeqCst), before);
+    assert!(fx.app.screen().enabled("label:Stop current reply").unwrap());
+
+    fx.hold_observe.store(true, SeqCst);
+    fx.transcript_changed(3, "step_ended");
+    let (_, old) = fx.call("observe").await;
+    *fx.run.lock().unwrap() = Value::Null;
+    fx.observation.lock().unwrap()["through"] = json!(4);
+    fx.transcript_changed(4, "ended");
+    let before = fx.observes.load(SeqCst);
+    old.reject("Earlier step observe failed");
+
+    fx.app.wait_for("label:Send message").unwrap();
+    fx.app
+        .wait_for("text:/Earlier step observe failed/")
+        .unwrap();
+    assert_eq!(fx.observes.load(SeqCst), before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whitespace_draft_disables_send_instead_of_stopping_or_continuing() {
+    let mut working = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    working
+        .app
+        .type_text("label:Message composer", "\n  ")
+        .unwrap();
+    assert!(!working.app.screen().enabled("label:Send message").unwrap());
+    assert!(working.app.press("id:chat-primary-action").is_err());
+    assert!(working.calls.try_recv().is_err());
+
+    let backend = dock_model();
+    let mut stopped = stopped_conversation(empty_queue(), backend.clone(), false).await;
+    verify_continue(&mut stopped, &backend).await;
+    stopped
+        .app
+        .type_text("label:Message composer", "\n  ")
+        .unwrap();
+    assert!(!stopped.app.screen().enabled("label:Send message").unwrap());
+    assert!(stopped.app.press("id:chat-primary-action").is_err());
+    assert!(stopped.calls.try_recv().is_err());
+
+    stopped.app.clear("label:Message composer").unwrap();
+    stopped.app.press(CONTINUE_ACTION).unwrap();
+    let (_, model) = stopped.call("model").await;
+    stopped
+        .app
+        .type_text("label:Message composer", "\n  ")
+        .unwrap();
+    model.resolve(continue_model(&backend));
+    stopped.app.wait_for("label:Send message").unwrap();
+    assert!(!stopped.app.screen().enabled("label:Send message").unwrap());
+    assert!(stopped.calls.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuation_checks_explicit_tier_and_effort_both_times() {
+    let mut backend = dock_model();
+    backend["serviceTier"] = json!("fast");
+    backend["thinkingLevel"] = json!("high");
+    for (field, unsupported) in [
+        ("serviceTiers", json!([{"id":"slow","name":"Slow"}])),
+        ("thinkingLevels", json!(["minimal"])),
+    ] {
+        let mut fx = stopped_conversation(empty_queue(), backend.clone(), false).await;
+        let mut unsupported_model = continue_model(&backend);
+        unsupported_model["value"]["choice"][field] = unsupported;
+        probe_continue_model(&mut fx, &backend)
+            .await
+            .resolve(unsupported_model.clone());
+        assert!(fx.app.settle());
+        assert!(!fx.app.screen().matches(CONTINUE_ACTION).unwrap());
+        assert!(!fx.app.screen().enabled("id:chat-primary-action").unwrap());
+
+        fx.app
+            .send_host_event("ios.hostState", dock_host(2))
+            .unwrap();
+        verify_continue(&mut fx, &backend).await;
+        fx.app.press(CONTINUE_ACTION).unwrap();
+        let (_, model) = fx.call("model").await;
+        model.resolve(unsupported_model);
+        fx.app
+            .wait_for("text:The selected model is unavailable. Try again or choose another model.")
+            .unwrap();
+        assert!(!fx.app.screen().enabled("id:chat-primary-action").unwrap());
+        assert!(fx.calls.try_recv().is_err());
+    }
+
+    let mut fx = stopped_conversation(empty_queue(), backend.clone(), false).await;
+    verify_continue(&mut fx, &backend).await;
+    fx.app.press(CONTINUE_ACTION).unwrap();
+    let (_, model) = fx.call("model").await;
+    model.resolve(json!({"value":{"kind":"unavailable","message":"Host diagnostic in English"}}));
+    fx.app
+        .wait_for("text:The selected model is unavailable. Try again or choose another model.")
+        .unwrap();
+    assert!(!fx.app.shows("Host diagnostic in English"));
+    assert!(fx.calls.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuation_successor_can_be_steered_and_queued_while_history_is_loading() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let backend = dock_model();
+    let mut fx = stopped_conversation(empty_queue(), backend.clone(), false).await;
+    let mut choose = watch_native_menu_items(&mut fx.app, |_| {});
+    verify_continue(&mut fx, &backend).await;
+    let (_, result) = tap_continue(&mut fx, &backend).await;
+    let mut run = dock_run();
+    run["runId"] = json!("successor");
+    *fx.run.lock().unwrap() = run;
+    fx.hold_history.store(true, SeqCst);
+    let mut execution = stopped_source("admitted");
+    execution["runId"] = json!("successor");
+    result.resolve(json!({"value":{"kind":"started","execution":execution}}));
+    let (_, history) = fx.call("history").await;
+    fx.app.wait_for("label:Stop current reply").unwrap();
+
+    fx.app
+        .type_text("label:Message composer", "Follow up")
+        .unwrap();
+    assert!(fx.app.screen().enabled("label:Send message").unwrap());
+    choose(&mut fx.app, "Add to queue");
+    let (send, reply) = fx.call("send").await;
+    assert_eq!(send["delivery"], "queue");
+    assert_eq!(send["expectedRunId"], "successor");
+    reply.resolve(queued_result("follow-up", 1));
+    history.resolve(history_page(
+        2,
+        fx.history.lock().unwrap().clone(),
+        Value::Null,
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successor_finishing_before_its_continue_receipt_cannot_relock_the_composer() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let backend = dock_model();
+    let mut fx = stopped_conversation(empty_queue(), backend.clone(), false).await;
+    verify_continue(&mut fx, &backend).await;
+    let (_, late_receipt) = tap_continue(&mut fx, &backend).await;
+
+    let mut run = dock_run();
+    run["runId"] = json!("successor");
+    *fx.run.lock().unwrap() = run;
+    *fx.observation.lock().unwrap() = json!({"through":3});
+    fx.deliver(json!({"kind":"events","through":3,
+        "events":[{"runId":"successor","fact":{"kind":"opened"}}]}));
+    fx.app.wait_for("label:Stop current reply").unwrap();
+    let draft = "New draft while the old receipt is pending";
+    fx.app.type_text("label:Message composer", draft).unwrap();
+    assert!(fx.app.screen().enabled("label:Send message").unwrap());
+
+    *fx.run.lock().unwrap() = Value::Null;
+    fx.observation.lock().unwrap()["through"] = json!(4);
+    fx.hold_history.store(true, SeqCst);
+    fx.deliver(json!({"kind":"events","through":4,
+        "events":[{"runId":"successor","fact":{"kind":"ended"}}]}));
+    let (_, history) = fx.call("history").await;
+    // The successor projected no rows. Even if the old source is still
+    // offered by the eligibility reads, it cannot be submitted again.
+    history.resolve(history_page(
+        4,
+        fx.history.lock().unwrap().clone(),
+        Value::Null,
+    ));
+    probe_continue_model(&mut fx, &backend)
+        .await
+        .resolve(continue_model(&backend));
+    assert!(fx.app.settle());
+    assert!(fx.app.screen().enabled("label:Send message").unwrap());
+    assert_eq!(
+        fx.app
+            .screen()
+            .input_text("label:Message composer")
+            .unwrap(),
+        Some(draft)
+    );
+
+    fx.app.clear("label:Message composer").unwrap();
+    assert!(!fx.app.screen().matches(CONTINUE_ACTION).unwrap());
+    assert!(!fx.app.screen().enabled("id:chat-primary-action").unwrap());
+
+    fx.app.type_text("label:Message composer", draft).unwrap();
+    fx.app.press("label:Send message").unwrap();
+    let (send, reply) = fx.call("send").await;
+    assert_eq!(send["message"], draft);
+    assert!(send["expectedRunId"].is_null());
+    let mut execution = stopped_source("completed");
+    execution["runId"] = json!("successor");
+    late_receipt.resolve(json!({"value":{"kind":"started","execution":execution}}));
+    reply.resolve(queued_result("new-draft", 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_executor_alias_shows_its_effort_and_edits_the_canonical_model() {
+    let backend = json!({"kind":"executor","selection":{
+        "executor":"codex","settings":{"runtime":"cli","model":"opus-high"}}});
+    let mut fx = ComposerDockFixture::start(Value::Null, backend, empty_queue()).await;
+    fx.app
+        .wait_for("id:chat-thinking-accessory >> text:High")
+        .unwrap();
+    fx.choose_navigation("Thinking level");
+    let high = fx
+        .app
+        .screen()
+        .accessibility(Some("label:High"))
+        .unwrap()
+        .unwrap();
+    assert!(high.selected);
+    fx.app.press("label:Low").unwrap();
+    let (change, commit) = fx.call("selectBackend").await;
+    assert_eq!(
+        change["backend"],
+        json!({"kind":"executor","selection":{
+        "executor":"codex","settings":{"runtime":"cli","model":"opus","thinkingLevel":"low"}}})
+    );
+    let session = json!({"id":"chat","kind":"agent","title":"Dock Chat","workspace":{"path":"/work"},
+        "revision":2,"backend":change["backend"]});
+    fx.observation.lock().unwrap()["session"] = session.clone();
+    commit.resolve(json!({"value":{"kind":"committed","session":session}}));
+    fx.app
+        .wait_for("id:chat-thinking-accessory >> text:Low")
+        .unwrap();
+}
+
+fn detail_metrics(last_known: bool) -> Value {
+    json!({"modelId":"model","connectionId":"test","contextTokens":95_000,"contextWindow":100_000,
+        "approximate":false,"contextLastKnown":last_known,"outputTokensPerSecond":31.4})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_native_usage_menu_action_survives_step_telemetry() {
+    let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    fx.app.wait_for("label:Stop current reply").unwrap();
+    fx.app.wait_for("id:chat-thinking-accessory").unwrap();
+    assert!(fx.navigation_item("Thinking level").is_some());
+    let usage = fx.navigation_item("Usage & Details").unwrap();
+    *fx.observation.lock().unwrap() = json!({"through":2,"metrics":detail_metrics(false),
+        "session":{"id":"chat","title":"Dock Chat","kind":"agent","revision":1,
+            "backend":dock_model(),"workspace":{"path":"/work/step-two"}}});
+    fx.transcript_changed(2, "step_ended");
+    fx.app.wait_for("id:chat-context >> text:step-two").unwrap();
+    assert_eq!(fx.navigation_item("Usage & Details"), Some(usage));
+    select_header_item(&mut fx.app, usage);
+    fx.app
+        .wait_for("id:chat-details-scroll >> text:31.4 tok/s")
+        .unwrap();
+    assert_eq!(fx.navigation_item("Usage & Details"), Some(usage));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn details_fit_or_scroll_on_short_iphone_and_captions_are_readable() {
+    use nsh_core::{Color, MountItem, TransformKind, animation::Animator, platform::ColorScheme};
+
+    let mut fx = ComposerDockFixture::start(Value::Null, dock_model(), empty_queue()).await;
+    *fx.observation.lock().unwrap() = json!({"through":1,"metrics":detail_metrics(true)});
+    fx.app.set_viewport(Size::new(px(375.), px(667.))).unwrap();
+    fx.app
+        .set_environment("short portrait", |env| {
+            env.keyboard_height = px(0.);
+            env.safe_area.top = px(20.);
+            env.safe_area.bottom = px(34.);
+        })
+        .unwrap();
+    // Layout frames omit detent transforms. Include what the native animator
+    // actually presents, or a medium sheet's offscreen rows look visible.
+    let presentation = Arc::new(std::sync::Mutex::new((
+        Animator::default(),
+        BTreeMap::new(),
+    )));
+    let mounted = presentation.clone();
+    fx.app.observe(move |_, batch| {
+        let (animator, transforms) = &mut *mounted.lock().unwrap();
+        for item in &batch.items {
+            animator.apply(item);
+            if let MountItem::ViewStyle { id, style } = item {
+                transforms.insert(*id, style.transform);
+            }
+        }
+    });
+    fx.choose_navigation("Usage & Details");
+    fx.app.wait_for("text:Last request").unwrap();
+    let scroll = "id:chat-details-scroll";
+    let source = "text:model · test";
+    let layout = |app: &Headless, selector| app.screen().layout(selector).unwrap().unwrap();
+    let sheet_offset = {
+        let (animator, transforms) = &mut *presentation.lock().unwrap();
+        animator.tick(0.0);
+        animator.tick(5.0);
+        let nodes = fx.app.screen().layout_nodes();
+        let mut ancestors = Vec::new();
+        let mut id = fx.app.screen().id(scroll).unwrap();
+        while let Some(node) = nodes.iter().find(|node| node.id == id) {
+            ancestors.push(id);
+            id = node.parent;
+        }
+        let mut offset = 0.0;
+        animator.write(
+            |id| ancestors.contains(&id).then_some(id),
+            |id, values, _| {
+                if let Some(transform) = transforms.get(&id) {
+                    for (i, op) in transform.ops().iter().enumerate() {
+                        if op.kind == TransformKind::TranslateY {
+                            offset += values.transform[i].unwrap_or(op.value);
+                        }
+                    }
+                }
+            },
+        );
+        px(offset)
+    };
+    let visible = |app: &Headless, selector| {
+        let row = layout(app, selector);
+        !row.hidden && !row.clipped && row.bounds.bottom() + sheet_offset <= px(633.)
+    };
+    if !visible(&fx.app, source) {
+        fx.app.scroll(scroll, px(500.)).unwrap();
+    }
+    for selector in ["text:Output speed", source] {
+        assert!(
+            visible(&fx.app, selector),
+            "{selector} is outside the visible sheet"
+        );
+    }
+
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        fx.app
+            .set_environment("appearance", |env| env.color_scheme = scheme)
+            .unwrap();
+        let nodes = fx.app.screen().layout_nodes();
+        for selector in ["text:Usage", source, "text:Usage & Details"] {
+            let id = fx.app.screen().id(selector).unwrap();
+            let node = nodes.iter().find(|node| node.id == id).unwrap();
+            let foreground = node.text.as_ref().unwrap().text.spans[0].style.color;
+            let mut parent = node.parent;
+            let background = loop {
+                let style = fx
+                    .app
+                    .screen()
+                    .view_style(&format!("view:{parent}"))
+                    .unwrap()
+                    .unwrap();
+                if let Some(fill) = style.background_color {
+                    break Color(fill);
+                }
+                parent = nodes.iter().find(|node| node.id == parent).unwrap().parent;
+            };
+            assert_readable_colors(selector, foreground, background);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_uses_run_local_fence_and_cancels_a_press_during_ime_composition() {
+    use nsh_core::{EventKind, EventPayload};
+
+    let mut backend = dock_model();
+    backend["serviceTier"] = json!("fast");
+    backend["thinkingLevel"] = json!("high");
+    let held =
+        json!({"revision":1,"entries":[{"kind":"held","messageId":"held","preview":"Held"}]});
+    let mut fx = stopped_conversation(held, backend.clone(), true).await;
+    verify_continue(&mut fx, &backend).await;
+    assert_embedded_primary(&fx.app, CONTINUE_ACTION);
+    let id = fx.app.screen().id(CONTINUE_ACTION).unwrap();
+    let control = fx.app.engine().control();
+    control.dispatch_event(
+        id,
+        EventKind::PressDown,
+        EventPayload::Press(Default::default()),
+    );
+    assert!(fx.app.settle());
+    fx.app.compose("label:Message composer", "ni").unwrap();
+    fx.app.wait_for("label:Send message").unwrap();
+    control.dispatch_event(
+        id,
+        EventKind::Press,
+        EventPayload::Press(Default::default()),
+    );
+    assert!(fx.app.settle());
+    assert!(fx.calls.try_recv().is_err());
+    fx.app.compose("label:Message composer", "").unwrap();
+    fx.app.wait_for(CONTINUE_ACTION).unwrap();
+
+    let (request, result) = tap_continue(&mut fx, &backend).await;
+    assert_eq!(
+        request,
+        json!({"sessionId":"chat","sourceRunId":DOCK_RUN_ID,"sourceHighWater":7,
+        "model":{"connectionId":"test","modelId":"model","serviceTier":"fast"},"thinkingLevel":"high"})
+    );
+    assert!(!fx.app.screen().enabled("id:chat-primary-action").unwrap());
+    let mut run = dock_run();
+    run["runId"] = json!("continued-run");
+    *fx.run.lock().unwrap() = run;
+    let mut execution = stopped_source("admitted");
+    execution["runId"] = json!("continued-run");
+    result.resolve(json!({"value":{"kind":"started","execution":execution}}));
+    fx.app.wait_for("label:Stop current reply").unwrap();
+    assert!(!fx.app.screen().matches(CONTINUE_ACTION).unwrap());
+    assert!(
+        !fx.app
+            .screen()
+            .matches("id:chat-transcript >> text:Continue reply")
+            .unwrap()
+    );
+    assert!(fx.calls.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_blocks_runnable_queue_and_only_retries_a_known_unsubmitted_intent() {
+    let backend = dock_model();
+    let runnable = json!({"revision":1,"entries":[{"kind":"in_flight","messageId":"in-flight","preview":"Hidden"}]});
+    let mut fx = stopped_conversation(runnable, backend.clone(), false).await;
+    fx.app.wait_for("text:Interrupted answer").unwrap();
+    assert!(!fx.app.screen().matches(CONTINUE_ACTION).unwrap());
+    assert!(fx.calls.try_recv().is_err());
+    *fx.queue.lock().unwrap() = json!({"revision":2,"entries":[]});
+    fx.queue_item(json!({"revision":2,"entries":[]}));
+    verify_continue(&mut fx, &backend).await;
+    let (request, result) = tap_continue(&mut fx, &backend).await;
+    assert_eq!(request["thinkingLevel"], Value::Null);
+    result.resolve(json!({"notSubmitted":"The mutation was not confirmed"}));
+    fx.app.wait_for(CONTINUE_ACTION).unwrap();
+    let (_, result) = tap_continue(&mut fx, &backend).await;
+    fx.hold_observe
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    result.reject("The confirmation reply was lost");
+    fx.app
+        .wait_for("text:Continue not confirmed. Refresh to check the reply.")
+        .unwrap();
+    let (query, observed) = fx.call("observe").await;
+    assert_eq!(query, json!({"sessionId":"chat"}));
+    observed.resolve(
+        json!({"value":{"session":{"id":"chat","kind":"agent","revision":1,
+        "title":"Dock Chat","workspace":{"path":"/work"},"backend":backend},"through":2,"run":null,
+        "latestRunId":DOCK_RUN_ID}}),
+    );
+    fx.app.wait_for("label:Send message").unwrap();
+    assert!(!fx.app.screen().enabled("id:chat-primary-action").unwrap());
+    assert!(
+        fx.calls.try_recv().is_err(),
+        "an unknown result must only trigger reads, never resend"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuation_rejection_is_explained_and_old_generation_eligibility_is_ignored() {
+    let backend = dock_model();
+    let mut fx = stopped_conversation(empty_queue(), backend.clone(), false).await;
+    let (_, result) = fx.call("execution").await;
+    result.resolve(json!({"value":{"kind":"found","execution":stopped_source("completed")}}));
+    assert!(fx.app.settle());
+    assert!(!fx.app.screen().matches(CONTINUE_ACTION).unwrap());
+    assert!(fx.calls.try_recv().is_err());
+    fx.app
+        .send_host_event("ios.hostState", dock_host(2))
+        .unwrap();
+    verify_continue(&mut fx, &backend).await;
+    let (_, result) = tap_continue(&mut fx, &backend).await;
+    result.resolve(json!({"value":{"kind":"rejected","reason":"workspace_changed"}}));
+    fx.app
+        .wait_for("text:The workspace changed. Send a new message instead.")
+        .unwrap();
+    assert!(!fx.app.screen().matches(CONTINUE_ACTION).unwrap());
+
+    fx.app
+        .send_host_event("ios.hostState", dock_host(3))
+        .unwrap();
+    let (_, stale) = fx.call("execution").await;
+    let mut offline = side_host_state(4, None);
+    offline["connections"]["root"]["autoReconnect"] = json!(false);
+    fx.app.send_host_event("ios.hostState", offline).unwrap();
+    fx.app.wait_for("text:Host is offline").unwrap();
+    stale.resolve(json!({"value":{"kind":"found","execution":stopped_source("cancelled")}}));
+    assert!(fx.app.settle());
+    assert!(fx.calls.try_recv().is_err());
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuation_rechecks_the_entire_observed_backend_before_submitting() {
+    let mut backend = dock_model();
+    backend["serviceTier"] = json!("fast");
+    let mut fx = stopped_conversation(empty_queue(), backend.clone(), false).await;
+    let (_, execution) = fx.call("execution").await;
+    let source = stopped_source("cancelled");
+    execution.resolve(json!({"value":{"kind":"found","execution":source}}));
+    let (_, availability) = fx.call("continuationAvailability").await;
+    let mut stale = source.clone();
+    stale["highWater"] = json!(6);
+    availability.resolve(json!({"value":{"kind":"ready","source":stale}}));
+    assert!(fx.app.settle());
+    assert!(!fx.app.screen().matches(CONTINUE_ACTION).unwrap());
+    assert!(fx.calls.try_recv().is_err());
+
+    fx.app
+        .send_host_event("ios.hostState", dock_host(2))
+        .unwrap();
+    verify_continue(&mut fx, &backend).await;
+    backend["thinkingLevel"] = json!("minimal");
+    fx.observation.lock().unwrap()["session"] = json!({
+        "id":"chat","title":"Dock Chat","kind":"agent","revision":2,
+        "workspace":{"path":"/work"},"backend":backend
+    });
+    fx.app.press(CONTINUE_ACTION).unwrap();
+    // The first call after fresh observe must be a new eligibility read,
+    // not model resolution or a mutation using the previous preference.
+    verify_continue(&mut fx, &backend).await;
+    assert!(fx.calls.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3322,7 +4700,7 @@ async fn chat_native_steer_uses_the_current_run_and_waits_across_queue_drain() {
 async fn chat_executor_steer_that_falls_back_to_queue_hands_off_to_its_entry() {
     let mut run = dock_run();
     run["backend"] = json!("executor");
-    let backend = json!({"kind":"executor","selection":{"executor":"codex"}});
+    let backend = json!({"kind":"executor","selection":{"executor":"codex","settings":{}}});
     let mut fx = ComposerDockFixture::start(run, backend.clone(), empty_queue()).await;
     fx.app
         .type_text("label:Message composer", "Executor follow-up")
@@ -3345,6 +4723,24 @@ async fn chat_executor_steer_that_falls_back_to_queue_hands_off_to_its_entry() {
     assert_eq!(fx.app.screen().count("text:Executor follow-up").unwrap(), 1);
 }
 
+fn assert_embedded_primary(app: &Headless, label: &str) {
+    let id = app.screen().id(label).unwrap();
+    assert_eq!(id, app.screen().id("id:chat-primary-action").unwrap());
+    let capsule = app.screen().id("id:chat-composer-input").unwrap();
+    let nodes = app.screen().layout_nodes();
+    let action = nodes.iter().find(|node| node.id == id).unwrap();
+    let mut inner = action;
+    while inner.parent != capsule {
+        inner = nodes
+            .iter()
+            .find(|node| node.id == inner.parent)
+            .expect("action outside input pill");
+    }
+    let pill = nodes.iter().find(|node| node.id == capsule).unwrap().bounds;
+    assert!(action.bounds.right() < pill.right() && action.bounds.bottom() < pill.bottom());
+    assert_eq!(action.bounds.size, Size::new(px(36.), px(36.)));
+}
+
 fn assert_dock_touch_target(app: &Headless, selector: &str) {
     let size = app
         .screen()
@@ -3359,15 +4755,12 @@ fn assert_dock_touch_target(app: &Headless, selector: &str) {
     );
 }
 
-fn watch_native_menu_items<F>(
+fn native_menu_items(
     app: &mut Headless,
-    mut observe: F,
-) -> impl FnMut(&mut Headless, &str) + use<F>
-where
-    F: FnMut(&nsh_core::MountItem) + std::marker::Send + 'static,
-{
-    use nsh_core::{EventKind, EventPayload, MountItem};
-    let (menu_tx, mut menus) = mpsc::unbounded_channel();
+    mut observe: impl FnMut(&nsh_core::MountItem) + std::marker::Send + 'static,
+) -> mpsc::UnboundedReceiver<(String, (nsh_core::NodeId, Value))> {
+    use nsh_core::MountItem;
+    let (menu_tx, menus) = mpsc::unbounded_channel();
     app.observe(move |_, batch| {
         for item in &batch.items {
             observe(item);
@@ -3378,7 +4771,14 @@ where
                         .and_then(Value::as_array)
                 })
             {
-                for item in items {
+                let actions = items.iter().flat_map(|item| {
+                    item["items"]
+                        .as_array()
+                        .filter(|items| !items.is_empty())
+                        .map(|items| items.as_slice())
+                        .unwrap_or_else(|| std::slice::from_ref(item))
+                });
+                for item in actions {
                     if let Some(label) = item["label"].as_str() {
                         menu_tx
                             .send((label.to_owned(), (*id, item["id"].clone())))
@@ -3388,6 +4788,30 @@ where
             }
         }
     });
+    menus
+}
+
+fn select_native_item(app: &mut Headless, (menu, action): (nsh_core::NodeId, Value)) {
+    use nsh_core::{EventKind, EventPayload};
+    app.engine().control().dispatch_event(
+        menu,
+        EventKind::NativeEvent,
+        EventPayload::Native {
+            name: "select".into(),
+            data: action,
+        },
+    );
+    assert!(app.settle());
+}
+
+fn watch_native_menu_items<F>(
+    app: &mut Headless,
+    observe: F,
+) -> impl FnMut(&mut Headless, &str) + use<F>
+where
+    F: FnMut(&nsh_core::MountItem) + std::marker::Send + 'static,
+{
+    let mut menus = native_menu_items(app, observe);
     let mut items = BTreeMap::new();
     move |app, label| {
         // Headless has no UIKit presentation. Deliver the installed item
@@ -3395,18 +4819,11 @@ where
         while let Ok((label, action)) = menus.try_recv() {
             items.insert(label, action);
         }
-        let (menu, action) = items
-            .remove(label)
+        let item = items
+            .get(label)
+            .cloned()
             .unwrap_or_else(|| panic!("missing native menu item: {label}"));
-        app.engine().control().dispatch_event(
-            menu,
-            EventKind::NativeEvent,
-            EventPayload::Native {
-                name: "select".into(),
-                data: action,
-            },
-        );
-        assert!(app.settle());
+        select_native_item(app, item);
     }
 }
 
@@ -3847,7 +5264,6 @@ async fn compact_keyboard_keeps_pending_dock_and_quotes_out_of_the_composer_row(
     for selector in [
         "id:chat-composer-actions",
         "id:chat-composer-input",
-        "label:Stop Run",
         "label:Send message",
     ] {
         if selector != "label:Send message" {
@@ -4093,7 +5509,7 @@ async fn stopped_steer_recovers_the_snapshot_after_the_queue_revision_changes() 
     fx.app
         .type_text("label:Message composer", "Don't lose this")
         .unwrap();
-    fx.app.press("label:Send to Main Chat").unwrap();
+    fx.app.press("label:Send message").unwrap();
     let (original, receipt) = fx.call("send").await;
     assert_eq!(original["quotes"][0]["text"], "An earlier answer");
     assert_eq!(
@@ -4107,11 +5523,11 @@ async fn stopped_steer_recovers_the_snapshot_after_the_queue_revision_changes() 
     let waiting = "text:Steer · Waiting for next step";
     fx.app.wait_for(waiting).unwrap();
 
-    fx.app.press("label:Stop Run").unwrap();
+    fx.app.press("label:Stop current reply").unwrap();
     let (stop, reply) = fx.call("stop").await;
     assert_eq!(stop["runId"], DOCK_RUN_ID);
     *fx.run.lock().unwrap() = Value::Null;
-    reply.resolve(json!({"value":{"kind":"stopped"}}));
+    reply.resolve(json!({"value":{"requested":true}}));
     fx.queue_item(json!({"revision":2,"entries":[]}));
     fx.transcript_changed(2, "ended");
     let (probe, reply) = fx.call("queueMessage").await;
@@ -4171,9 +5587,7 @@ async fn send_does_not_retarget_when_the_run_ends_during_backend_preflight() {
     let (_, default_model) = fx.call("resolveModel").await;
     *fx.run.lock().unwrap() = Value::Null;
     fx.transcript_changed(2, "ended");
-    fx.app
-        .wait_for_gone("label:Stop Run", Duration::from_secs(2))
-        .unwrap();
+    assert!(fx.app.settle());
     default_model.resolve(json!({"value":{"kind":"ready","choice":{"selection":{"connectionId":"test","modelId":"model"}}}}));
 
     fx.app
@@ -4241,21 +5655,30 @@ async fn reopened_chat_checks_delivery_when_accepted_sends_are_outside_the_histo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chat_can_queue_from_the_side_question_quote_tray() {
+async fn quoted_multiline_draft_keeps_the_primary_send_and_its_menu() {
     let mut fx =
         ComposerDockFixture::start_with_anchor(dock_run(), dock_model(), empty_queue(), true).await;
     let mut choose_menu_item = watch_native_menu_items(&mut fx.app, |_| {});
     fx.app.press("role:button[Quote] >> nth=0").unwrap();
     fx.app.wait_for("label:Ask Side Question").unwrap();
-    fx.app.wait_for("label:Send to Main Chat").unwrap();
-    assert!(!fx.app.screen().matches("label:Send message").unwrap());
-    fx.app.long_press("label:Send to Main Chat").unwrap();
+    for width in [375., 390., 430.] {
+        fx.app.set_viewport(Size::new(px(width), px(844.))).unwrap();
+        assert_embedded_primary(&fx.app, "label:Send message");
+    }
+    fx.app
+        .type_text(
+            "label:Message composer",
+            "First line\nSecond line\nThird line",
+        )
+        .unwrap();
+    fx.app.long_press("label:Send message").unwrap();
     assert!(fx.calls.try_recv().is_err());
     choose_menu_item(&mut fx.app, "Add to queue");
     let (input, reply) = fx.call("send").await;
     assert_eq!(input["delivery"], "queue");
     assert_eq!(input["expectedRunId"], DOCK_RUN_ID);
     assert_eq!(input["quotes"][0]["text"], "An earlier answer");
+    assert_eq!(input["message"], "First line\nSecond line\nThird line");
     reply.resolve(queued_result("quote", 1));
 }
 
@@ -4280,15 +5703,15 @@ async fn stopped_steer_with_interrupted_verification_is_recoverable_and_can_be_r
     let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
     fx.app.press("role:button[Quote] >> nth=0").unwrap();
     accept_dock_steer(&mut fx).await;
-    fx.app.press("label:Stop Run").unwrap();
+    fx.app.press("label:Stop current reply").unwrap();
     let (_, stop) = fx.call("stop").await;
     *fx.run.lock().unwrap() = Value::Null;
-    stop.resolve(json!({"value":{"kind":"stopped"}}));
+    stop.resolve(json!({"value":{"requested":true}}));
     let drained = json!({"revision":2,"entries":[]});
     fx.queue_item(drained.clone());
     fx.transcript_changed(2, "ended");
     fx.app
-        .wait_for_gone("label:Stop Run", Duration::from_secs(2))
+        .wait_for_gone("label:Stop current reply", Duration::from_secs(2))
         .unwrap();
     let (probe, reply) = fx.call("queueMessage").await;
     assert_eq!(probe["expectedRevision"], 2);
@@ -4530,12 +5953,12 @@ async fn stopped_steer_recovers_when_the_conflicting_revision_cannot_be_loaded()
     use std::sync::atomic::Ordering::SeqCst;
     let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
     accept_dock_steer(&mut fx).await;
-    fx.app.press("label:Stop Run").unwrap();
+    fx.app.press("label:Stop current reply").unwrap();
     let (_, stop) = fx.call("stop").await;
     *fx.run.lock().unwrap() = Value::Null;
-    stop.resolve(json!({"value":{"kind":"stopped"}}));
+    stop.resolve(json!({"value":{"requested":true}}));
     fx.app
-        .wait_for_gone("label:Stop Run", Duration::from_secs(2))
+        .wait_for_gone("label:Stop current reply", Duration::from_secs(2))
         .unwrap();
 
     let drained = json!({"revision":2,"entries":[]});
@@ -4586,12 +6009,12 @@ async fn stopped_steer_recovers_when_the_conflicting_revision_cannot_be_loaded()
 async fn a_new_watch_revision_survives_the_old_conflict_refresh_failing() {
     let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
     accept_dock_steer(&mut fx).await;
-    fx.app.press("label:Stop Run").unwrap();
+    fx.app.press("label:Stop current reply").unwrap();
     let (_, stop) = fx.call("stop").await;
     *fx.run.lock().unwrap() = Value::Null;
-    stop.resolve(json!({"value":{"kind":"stopped"}}));
+    stop.resolve(json!({"value":{"requested":true}}));
     fx.app
-        .wait_for_gone("label:Stop Run", Duration::from_secs(2))
+        .wait_for_gone("label:Stop current reply", Duration::from_secs(2))
         .unwrap();
 
     fx.queue_item(json!({"revision":2,"entries":[]}));
@@ -4908,7 +6331,8 @@ async fn diff_and_file_quotes_join_the_composer_without_changing_text() {
     // Type an unsent draft before navigating to ProjectFiles -> DiffScreen.
     app.type_text("label:Message composer", "Please check this:")
         .unwrap();
-    app.press("label:Files & Changes").unwrap();
+    app.press("label:More").unwrap();
+    app.choose_menu_item("Files & Changes").unwrap();
     app.wait_for("text:Reading git workspace diff from Travel Mac.")
         .unwrap();
     app.send_host_event("ios.hostState", workspace_host_state(3, "Office Mac"))
@@ -5670,6 +7094,288 @@ fn mark_final(row: &mut Value) {
     row["foldedWork"] = json!({"thoughts":0,"tools":1,"messages":0,"imageCount":0,"images":[]});
 }
 
+fn thought_row(sequence: u64, text: &str) -> Value {
+    let mut row = quote_history_row(sequence, "assistant", text);
+    row["field"] = json!("thinking");
+    row
+}
+
+fn activity_tool_row(sequence: u64, id: &str, name: &str) -> Value {
+    let mut row = quote_history_row(sequence, "tool_call", "");
+    row["tool"] = json!({"toolUseId":id,"call":{"name":name}});
+    row
+}
+
+fn assert_activity_order(app: &mut Headless, labels: &[&str]) {
+    for label in labels {
+        app.wait_for(&format!("text:{label}")).unwrap();
+    }
+    let positions: Vec<_> = labels
+        .iter()
+        .map(|label| {
+            app.screen()
+                .layout(&format!("text:{label}"))
+                .unwrap()
+                .unwrap()
+                .bounds
+                .origin
+                .y
+                .0
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "expected {labels:?} in order, got y positions {positions:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_activity_keeps_tool_result_at_its_call() {
+    let mut thought = thought_row(2, "Café");
+    thought["totalBytes"] = json!("Café thought".len());
+    let mut suffix = thought.clone();
+    suffix["offset"] = json!(3);
+    suffix["text"] = json!("é thought");
+    let mut rows = vec![
+        quote_history_row(1, "user", "Inspect the files"),
+        thought.clone(),
+        suffix,
+        thought,
+        activity_tool_row(3, "a", "Read source"),
+        thought_row(4, "Second thought"),
+        activity_tool_row(5, "b", "Check tests"),
+        quote_history_row(7, "assistant", "Here are the findings"),
+    ];
+    let mut fx = ProjectionFixture::start(history_page(11, rows.clone(), Value::Null)).await;
+    fx.app.wait_for("label:Thought process · 2 tools").unwrap();
+    fx.app.press("label:Thought process · 2 tools").unwrap();
+    assert_activity_order(
+        &mut fx.app,
+        &[
+            "Café thought",
+            "Read source",
+            "Second thought",
+            "Check tests",
+        ],
+    );
+    assert_eq!(fx.app.screen().count("text:/^Café$/").unwrap(), 0);
+    let color = |app: &Headless, title: &str| {
+        let screen = app.screen();
+        let id = screen.id(&format!("text:{title}")).unwrap();
+        screen
+            .layout_nodes()
+            .into_iter()
+            .find(|node| node.id == id)
+            .unwrap()
+            .text
+            .unwrap()
+            .text
+            .spans[0]
+            .style
+            .color
+    };
+    let initial_color = color(&fx.app, "Read source");
+
+    let mut result = activity_tool_row(6, "a", "Read source");
+    result["role"] = json!("tool_result");
+    result["tool"]["call"]["title"] = json!({"fallback":"Could not read source"});
+    result["tool"]["result"] = json!({"isError":true});
+    rows.insert(rows.len() - 1, result);
+    fx.ended();
+    let (_, tail) = fixture_recv(&mut fx.queries).await;
+    tail.resolve(history_page(12, rows, Value::Null));
+    assert_activity_order(
+        &mut fx.app,
+        &[
+            "Café thought",
+            "Could not read source",
+            "Second thought",
+            "Check tests",
+        ],
+    );
+    assert_ne!(color(&fx.app, "Could not read source"), initial_color);
+    fx.app.wait_for("label:Thought process · 2 tools").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folded_activity_opens_before_its_visible_tail() {
+    let prompt = quote_history_row(1, "user", "Check the plan");
+    let first = thought_row(2, "Think through the inputs");
+    let tool_a = activity_tool_row(3, "a", "Read plan");
+    let mut group = first.clone();
+    group["text"] = json!("");
+    group["totalBytes"] = json!(0);
+    group["work"] = json!({"end":history_cursor(&tool_a),"kinds":[{"kind":"thought"}],
+        "last":{"kind":"tool"},"thoughts":1,"tools":1,"messages":0,"imageCount":0,"images":[]});
+    let middle = quote_history_row(4, "assistant", "The plan needs a second pass");
+    let second = thought_row(5, "Consider the edge cases");
+    let mut second_suffix = second.clone();
+    second_suffix["offset"] = json!("Consider the ".len());
+    second_suffix["text"] = json!("edge cases");
+    let tool_b = activity_tool_row(6, "b", "Validate plan");
+    let mut reply = quote_history_row(7, "assistant", "The plan is ready");
+    reply["finalOutput"] = json!(true);
+    let mut folded = reply.clone();
+    folded["foldedWork"] = json!({"thoughts":1,"tools":1,"messages":1,"imageCount":0,"images":[]});
+    let mut fx = ProjectionFixture::start(history_page(
+        11,
+        vec![prompt.clone(), second_suffix, tool_b.clone(), folded],
+        Value::Null,
+    ))
+    .await;
+    fx.app.wait_for("text:The plan is ready").unwrap();
+    assert!(!fx.app.shows("The plan needs a second pass"));
+    fx.app.press("label:Thought process · 2 tools").unwrap();
+    let (input, turn) = fixture_recv(&mut fx.queries).await;
+    assert_eq!(input["view"], "turn");
+    fx.app.wait_for("text:Loading…").unwrap();
+    turn.resolve(history_page(
+        11,
+        vec![prompt, group, middle, second, tool_b, reply],
+        Value::Null,
+    ));
+    let (input, steps) = fixture_recv(&mut fx.queries).await;
+    assert_eq!(input["view"], "steps");
+    assert_eq!(input["position"]["position"], first["position"]);
+    steps.resolve(history_page(11, vec![first, tool_a], Value::Null));
+    assert_activity_order(
+        &mut fx.app,
+        &[
+            "Think through the inputs",
+            "Read plan",
+            "The plan needs a second pass",
+            "Consider the edge cases",
+            "Validate plan",
+            "The plan is ready",
+        ],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn visible_prose_stays_between_work_groups_and_their_tool_is_counted_once() {
+    let first = thought_row(2, "Check the first step");
+    let mut parent = activity_tool_row(3, "parent", "Run Code Mode");
+    parent["tool"]["result"] = json!({"isError":false});
+    let mut tool = activity_tool_row(4, "a", "Read the first step");
+    tool["tool"]["call"]["origin"] = json!("code_mode");
+    tool["tool"]["call"]["ancestorToolUseIds"] = json!(["parent"]);
+    let middle = quote_history_row(5, "assistant", "Midway update");
+    let second = thought_row(6, "Check the next step");
+    let mut result = quote_history_row(7, "tool_result", "");
+    result["tool"] = tool["tool"].clone();
+    result["tool"]["call"]["position"] = tool["position"].clone();
+    result["tool"]["result"] = json!({"position":result["position"],"isError":false});
+    let group = |start: &Value, end: &Value, tools| {
+        let mut row = start.clone();
+        row["text"] = json!("");
+        row["totalBytes"] = json!(0);
+        row["work"] = json!({"end":history_cursor(end),"kinds":[{"kind":"thought"}],
+            "last":{"kind":"thought"},"thoughts":1,"tools":tools,"messages":0,"imageCount":0,"images":[]});
+        row
+    };
+    let mut reply = quote_history_row(8, "assistant", "Final update");
+    reply["finalOutput"] = json!(true);
+    let mut fx = ProjectionFixture::start(history_page(
+        11,
+        vec![
+            quote_history_row(1, "user", "Check both steps"),
+            group(&first, &tool, 1),
+            middle,
+            group(&second, &second, 0),
+            result,
+            reply,
+        ],
+        Value::Null,
+    ))
+    .await;
+    let summary = "label:Thought process · 1 tool";
+    fx.app.wait_for(summary).unwrap();
+    fx.app.wait_for("text:Midway update").unwrap();
+    let mut quote = watch_quote_menus(&mut fx.app);
+    fx.app.press(summary).unwrap();
+    let (input, read) = fixture_recv(&mut fx.queries).await;
+    assert_eq!(input["position"]["position"], first["position"]);
+    read.resolve(history_page(11, vec![first, parent, tool], Value::Null));
+    let (input, read) = fixture_recv(&mut fx.queries).await;
+    assert_eq!(input["position"]["position"], second["position"]);
+    read.resolve(history_page(11, vec![second], Value::Null));
+    assert_activity_order(
+        &mut fx.app,
+        &[
+            "Check the first step",
+            "Run Code Mode",
+            "Read the first step",
+            "Midway update",
+            "Check the next step",
+            "Final update",
+        ],
+    );
+    fx.app.wait_for(summary).unwrap();
+    assert!(quote(&mut fx.app, "text:Midway update", Some("Midway")));
+    fx.app.wait_for("label:Remove quote: Midway").unwrap();
+    fx.app.press("role:button[Copy reply]").unwrap();
+    assert_eq!(
+        fx.app.screen().clipboard(),
+        Some("Midway update\n\nFinal update")
+    );
+    fx.app.press(summary).unwrap();
+    fx.app.wait_for(summary).unwrap();
+    assert!(!fx.app.shows("text:Run Code Mode"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_preview_displays_thinking_and_tools_in_order() {
+    let mut fx = ProjectionFixture::start(history_page(11, vec![], Value::Null)).await;
+    let long_thought =
+        "Think about how the next file handles an empty response and whether it should retry";
+    let long_tool = "Open the next file and inspect how it handles an empty response from the workspace service";
+    let thought = |ordinal, started_at, text: &str| {
+        json!({"ordinal":ordinal,"startedAt":started_at,"text":text,"offset":0,"totalBytes":text.len(),
+            "field":{"kind":"text","textKind":"thinking"}})
+    };
+    let tool = |id, started_at, name| {
+        json!({"ordinal":null,"startedAt":started_at,"text":"","offset":0,"totalBytes":0,
+            "field":{"kind":"tool_input","toolUseId":id,"name":name}})
+    };
+    fx.watch["item"] = json!({"kind":"preview","page":{
+        "kind":"cut","hostEpoch":"ea","runId":"live","turnId":"t2","stepId":"s1","attemptId":"a1",
+        "revision":1,"dependsOn":11,"first":true,"last":true,
+        "parts":[
+            thought(0, 1, "Think about the first file"),
+            thought(2, 3, long_thought),
+            tool("a", 2, "Open first file"),
+            tool("b", 4, long_tool)
+        ]
+    }});
+    fx.app
+        .send_host_event("ios.subscriptionItem", fx.watch)
+        .unwrap();
+    fx.app
+        .wait_for("label:Thinking · 2 tools running…")
+        .unwrap();
+    fx.app.press("label:Thinking · 2 tools running…").unwrap();
+    assert_activity_order(
+        &mut fx.app,
+        &[
+            "Think about the first file",
+            "Open first file",
+            long_thought,
+            long_tool,
+        ],
+    );
+    for text in [long_thought, long_tool] {
+        let bounds = fx
+            .app
+            .screen()
+            .layout(&format!("text:{text}"))
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(bounds.origin.x.0 + bounds.size.width.0 <= 390.);
+        assert!(bounds.size.height.0 > 20., "{text:?} did not wrap");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_tail_supersedes_a_late_before_from_the_live_projection() {
     let prompt = quote_history_row(1, "user", "What changed?");
@@ -5937,8 +7643,13 @@ async fn expanded_user_headed_work_follows_new_steps_and_ignores_an_old_generati
             "events":[{"sequence":through,"runId":Uuid::nil(),"turnId":"t1","fact":{"kind":"tool_settled"}}]});
         app.send_host_event("ios.subscriptionItem", watch).unwrap();
     };
+    app.press("label:Used 1 tool").unwrap();
+    assert!(!app.shows("text:Read source"));
     deliver(&mut app, 2);
     app.wait_for("text:Working answer 2").unwrap();
+    app.wait_for("label:Used 2 tools").unwrap();
+    assert!(steps_rx.try_recv().is_err(), "collapsed work was reread");
+    app.press("label:Used 2 tools").unwrap();
     let (updated, first_page) = fixture_recv(&mut steps_rx).await;
     assert_eq!(updated["through"], 22);
     let mut partial = page(22, vec![message.clone(), first_tool.clone()]);
@@ -6082,6 +7793,7 @@ async fn chat_scroll_completes_previous_turn_and_keeps_the_visible_text_anchored
         ..Environment::default()
     };
     let mut app = Headless::start(config).unwrap();
+    let mut choose_menu = watch_native_menu_items(&mut app, |_| {});
     app.wait_for("label:Conversation: Paged Chat").unwrap();
     app.press("label:Conversation: Paged Chat").unwrap();
     app.wait_for("text:Newest paragraph").unwrap();
@@ -6091,7 +7803,7 @@ async fn chat_scroll_completes_previous_turn_and_keeps_the_visible_text_anchored
     );
     app.scroll("id:chat-transcript", px(-1600.)).unwrap();
     let (abandoned_input, abandoned) = fixture_recv(&mut history_rx).await;
-    app.press("label:Files & Changes").unwrap();
+    choose_menu(&mut app, "Files & Changes");
     app.wait_for("text:No uncommitted changes").unwrap();
     let mut older_fragment = visible.clone();
     older_fragment["offset"] = json!(0);
@@ -6249,7 +7961,10 @@ fn side_session(id: &str, title: &str, backend: &Value) -> Value {
 
 struct SideChatFixture {
     app: Headless,
+    header: Arc<std::sync::Mutex<Option<nsh_core::ScreenConfig>>>,
     mutations: mpsc::UnboundedReceiver<(Value, HostCall)>,
+    goal_reads: mpsc::UnboundedReceiver<(Value, HostCall)>,
+    goal_authority: Arc<std::sync::atomic::AtomicBool>,
     subscriptions: mpsc::UnboundedReceiver<Value>,
     unsubscribed: mpsc::UnboundedReceiver<Value>,
     main_removed: Arc<std::sync::atomic::AtomicBool>,
@@ -6302,6 +8017,67 @@ fn side_host_state(revision: u64, generation: Option<u64>) -> Value {
         "connections":{"root":connection}})
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ios_system_segments_filter_the_chat_list() {
+    use nsh_core::{EventKind, EventPayload, MountItem};
+
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| {
+        call.resolve(side_host_state(1, Some(7)))
+    });
+    channel.handle("ios.hostQuery", |mut call| {
+        let data = call.take_data();
+        let value = match data["method"].as_str().unwrap() {
+            "list" if data["input"]["filter"] == "needs_you" => {
+                json!({"sessions":[],"revision":"pending","needsYouCount":0})
+            }
+            "list" => json!({"sessions":[
+                {"id":"agent","kind":"agent","title":"Main Chat","revision":1,"activity":"idle"},
+                {"id":"room","kind":"room","title":"Room Chat","revision":1,"activity":"idle"}
+            ],"revision":"chats","needsYouCount":0}),
+            "botOutbox" => json!({"isBot":false}),
+            "history" => json!({"kind":"room","page":{"items":[],"through":0}}),
+            method => panic!("unexpected query: {method}"),
+        };
+        call.resolve(json!({"value":value}));
+    });
+    channel.handle("ios.subscribe", |mut call| {
+        let data = call.take_data();
+        call.resolve(json!({
+            "rootId":"root","generation":7,"subscriptionId":data["subscriptionId"],
+        }));
+    });
+    let mut config = engine_config(channel, tokio::runtime::Handle::current());
+    config.viewport = Size::new(px(390.), px(844.));
+    config.environment.os = Os::Ios;
+    config.environment.reduce_motion = true;
+    let mut app = Headless::start(config).unwrap();
+    let (segments, mut mounted) = mpsc::unbounded_channel();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Component { id, name } = item
+                && name.as_ref() == nsh_system_controls::SEGMENTED_CONTROL_COMPONENT
+            {
+                segments.send(*id).unwrap();
+            }
+        }
+    });
+    app.wait_for("label:Conversation: Main Chat").unwrap();
+    app.wait_for("label:Conversation: Room Chat").unwrap();
+    let id = mounted.try_recv().expect("iOS system segments are mounted");
+    app.engine().control().dispatch_event(
+        id,
+        EventKind::NativeEvent,
+        EventPayload::Native {
+            name: "change".into(),
+            data: json!(2),
+        },
+    );
+    app.wait_for_gone("label:Conversation: Main Chat", Duration::from_secs(3))
+        .unwrap();
+    app.wait_for("label:Conversation: Room Chat").unwrap();
+}
+
 fn side_chat_fixture(default_model: bool, missing_main: bool) -> SideChatFixture {
     side_chat_fixture_on(default_model, missing_main, Os::MacOs, 1)
 }
@@ -6326,7 +8102,7 @@ fn side_chat_fixture_on(
     let mut user = quote_history_row(11, "user", "A user message");
     user["order"] = json!({"path":[6, 1],"itemIndex":0});
     main_history.extend([late, user, provisional]);
-    side_chat_fixture_with_history(default_model, missing_main, os, main_history)
+    side_chat_fixture_with_history(default_model, missing_main, os, main_history, "/work")
 }
 
 fn side_chat_fixture_with_history(
@@ -6334,12 +8110,14 @@ fn side_chat_fixture_with_history(
     missing_main: bool,
     os: Os,
     main_history: Vec<Value>,
+    main_workspace: &str,
 ) -> SideChatFixture {
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     };
 
+    let main_workspace = main_workspace.to_owned();
     let channel = HostChannel::new();
     channel.handle("ios.bootstrap", |call| {
         call.resolve(side_host_state(1, Some(7)))
@@ -6357,6 +8135,9 @@ fn side_chat_fixture_with_history(
     let hold = hold_side_observe.clone();
     let (observe_tx, side_observations) = mpsc::unbounded_channel();
     let main_revision = AtomicU64::new(40);
+    let (goal_read_tx, goal_reads) = mpsc::unbounded_channel();
+    let goal_authority = Arc::new(AtomicBool::new(true));
+    let with_authority = goal_authority.clone();
     let (_, late) = side_history_rows();
     let mut saved_history: Vec<_> = (20..=45)
         .map(|n| {
@@ -6377,12 +8158,16 @@ fn side_chat_fixture_with_history(
         let backend = observed_backend.lock().unwrap().clone();
         let missing_main = removed.load(Ordering::Relaxed);
         let main = json!({"id":"main","title":"Main Chat","kind":"agent","activity":"idle",
-            "branch":null,"parentSessionId":null,"workspace":{"path":"/work"},"revision":2,
+            "branch":null,"parentSessionId":null,"workspace":{"path":main_workspace},"revision":2,
             "backend":backend});
         let room = json!({"id":"room","title":"Room Chat","kind":"room","activity":"idle",
             "branch":null,"parentSessionId":null,"workspace":{"path":"/work"},"revision":1});
         let saved = side_session("saved", "Saved side question", &backend);
         let value = match data["method"].as_str().unwrap() {
+            "goal" => {
+                goal_read_tx.send((data, call)).unwrap();
+                return;
+            }
             "list" if input["scope"]["kind"] == "side_questions" => {
                 assert_eq!(input["scope"]["sessionId"], "main");
                 assert_eq!(input["position"], json!({"kind":"after","revision":"sides-7","cursor":"older"}));
@@ -6422,6 +8207,14 @@ fn side_chat_fixture_with_history(
                     "new-side" => side_session("new-side", "A side question", &backend),
                     id => panic!("unexpected observe: {id}"),
                 };
+                let mut session = session;
+                if session["kind"] == "agent" && with_authority.load(Ordering::Relaxed) {
+                    session["binding"] = json!({
+                        "id":"00000000-0000-4000-8000-000000000001","permissionEpoch":3
+                    });
+                    session["permissions"] = json!({"access":"read_only","requestPermissions":true});
+                    session["boundaryRevision"] = json!(12);
+                }
                 json!({"session":session,"through":99,"run":null})
             }
             "history" if input["sessionId"] == "room" => json!({
@@ -6496,10 +8289,26 @@ fn side_chat_fixture_with_history(
         ..Environment::default()
     };
     let mut app = Headless::start(config).unwrap();
+    let header = Arc::new(Mutex::new(None));
+    if os == Os::Ios {
+        let mounted = header.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let nsh_core::MountItem::ScreenConfig { config, .. } = item
+                    && config.title.as_deref() == Some("Main Chat")
+                {
+                    *mounted.lock().unwrap() = Some((**config).clone());
+                }
+            }
+        });
+    }
     app.wait_for("label:Conversation: Room Chat").unwrap();
     SideChatFixture {
         app,
+        header,
         mutations,
+        goal_reads,
+        goal_authority,
         subscriptions,
         unsubscribed,
         main_removed,
@@ -6591,7 +8400,7 @@ async fn side_chat_uses_transcript_order_and_keeps_the_main_draft() {
         .unwrap();
     assert!(fx.mutations.try_recv().is_err());
 
-    fx.app.press("label:Send to Main Chat").unwrap();
+    fx.app.press("label:Send message").unwrap();
     let (payload, receipt) = fx.mutation("send").await;
     let main: Send = serde_json::from_value(payload).unwrap();
     assert_eq!(main.session_id, "main");
@@ -6975,6 +8784,22 @@ fn assert_contrast_in_both_schemes(app: &mut Headless, selectors: &[&str]) {
     }
 }
 
+fn assert_readable_colors(
+    selector: &str,
+    foreground: nsh_core::Color,
+    background: nsh_core::Color,
+) {
+    let luminance = |color: nsh_core::Color| {
+        let (r, g, b, a) = color.to_f64();
+        assert_eq!(a, 1.0, "{selector}: transparent color {color:?}");
+        relative_luminance([r, g, b])
+    };
+    let bg = luminance(background);
+    let fg = luminance(foreground);
+    let contrast = (bg.max(fg) + 0.05) / (bg.min(fg) + 0.05);
+    assert!(contrast >= 4.5, "{selector}: {contrast:.2}:1");
+}
+
 fn assert_chat_button_contrast(
     app: &mut Headless,
     selector: &str,
@@ -7091,9 +8916,12 @@ async fn quote_actions_and_sheet_done_keep_contrast_when_pressed() {
         fx.app
             .set_environment("appearance", |env| env.color_scheme = scheme)
             .unwrap();
-        for selector in ["label:Ask Side Question", "label:Send to Main Chat"] {
-            assert_chat_button_contrast(&mut fx.app, selector, None, button_text_color);
-        }
+        assert_chat_button_contrast(
+            &mut fx.app,
+            "label:Ask Side Question",
+            None,
+            button_text_color,
+        );
         assert_chat_button_contrast(
             &mut fx.app,
             "label:Clear all quotes",
@@ -7467,7 +9295,7 @@ async fn side_chat_actions_are_absent_in_rooms_and_from_live_preview() {
     fx.app.press("label:Conversation: Room Chat").unwrap();
     fx.app.wait_for("text:Room message").unwrap();
     assert!(!fx.app.shows("label:Ask Side Question"));
-    assert!(!fx.app.shows("label:More"));
+    assert!(!fx.app.screen().matches("id:chat-details-scroll").unwrap());
     fx.app.press("label:Chats").unwrap();
     while fx.subscriptions.try_recv().is_ok() {}
     fx.open_main();
@@ -7796,7 +9624,7 @@ async fn side_chat_blank_reply_context_menu_has_no_quote_action() {
 
     let mut blank = quote_history_row(1, "assistant", " \u{2003} ");
     blank["finalOutput"] = json!(true);
-    let mut fx = side_chat_fixture_with_history(false, false, Os::Ios, vec![blank]);
+    let mut fx = side_chat_fixture_with_history(false, false, Os::Ios, vec![blank], "/work");
     let (menu_tx, mut menus) = mpsc::unbounded_channel();
     fx.app.observe(move |_, batch| {
         for item in &batch.items {
@@ -7925,51 +9753,15 @@ async fn side_chat_cannot_bring_a_link_to_a_removed_main_conversation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn side_chat_waits_for_the_parent_model_selection_to_commit() {
-    use nsh_core::{EventKind, EventPayload, MountItem};
-
+async fn side_chat_uses_the_confirmed_parent_model_selection() {
     let mut fx = side_chat_fixture_on(false, false, Os::Ios, 1);
-    let (menu_tx, mut menus) = mpsc::unbounded_channel();
-    fx.app.observe(move |_, batch| {
-        for item in &batch.items {
-            if let MountItem::ComponentProps { id, props } = item {
-                for (name, value) in props {
-                    if name.as_ref() == "items"
-                        && let Some(items) = value.as_ref().and_then(Value::as_array)
-                        && let Some(model) =
-                            items.iter().find(|item| item["label"] == "New side model")
-                    {
-                        menu_tx.send((*id, model["id"].clone())).unwrap();
-                    }
-                }
-            }
-        }
-    });
+    let mut choose = watch_native_menu_items(&mut fx.app, |_| {});
     fx.open_main();
-    let (menu, model) = tokio::time::timeout(Duration::from_secs(2), menus.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    fx.app.engine().control().dispatch_event(
-        menu,
-        EventKind::NativeEvent,
-        EventPayload::Native {
-            name: "select".into(),
-            data: model,
-        },
-    );
-    fx.app.settle(); // The model RPC is intentionally still pending.
+    fx.app.wait_for("id:chat-keyboard-model").unwrap();
+    choose(&mut fx.app, "New side model");
     let (selection, commit) = fx.mutation("selectBackend").await;
-    fx.app.press("label:Quote >> nth=0").unwrap();
-    fx.app.press("label:Ask Side Question").unwrap();
-    fx.app
-        .type_text("label:Message composer", "Use the just-selected model")
-        .unwrap();
-    fx.app.press("label:Send message").unwrap();
-    assert!(
-        fx.mutations.try_recv().is_err(),
-        "forked before the model selection committed"
-    );
+    assert!(!fx.app.screen().enabled("id:chat-keyboard-model").unwrap());
+    assert!(fx.mutations.try_recv().is_err());
 
     let backend = selection["backend"].clone();
     *fx.backend.lock().unwrap() = backend.clone();
@@ -7977,8 +9769,16 @@ async fn side_chat_waits_for_the_parent_model_selection_to_commit() {
         "id":"main","title":"Main Chat","kind":"agent","revision":42,"backend":backend,
         "branch":null,"workspace":{"path":"/work"}
     }}}));
+    fx.app.wait_for("text:New side model").unwrap();
+    fx.app.press("label:Quote >> nth=0").unwrap();
+    fx.app.press("label:Ask Side Question").unwrap();
+    fx.app
+        .type_text("label:Message composer", "Use the just-selected model")
+        .unwrap();
+    fx.app.press("label:Send message").unwrap();
     let (input, fork) = fx.mutation("fork").await;
-    assert_eq!(input["expectedRevision"], 42);
+    // The fork re-observes after the model change.
+    assert_eq!(input["expectedRevision"], 43);
     fork.resolve(json!({"value":{"kind":"forked","session":side_session("new-side","Use the new model",&backend)}}));
     let (input, send) = fx.mutation("send").await;
     assert_eq!(input["backend"]["modelId"], "new-model");
@@ -10483,7 +12283,6 @@ async fn default_model_is_sent_on_create_and_recovers_unbound_conversations() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_waits_for_current_backend_and_send_preserves_the_next_draft() {
     use maka_agent_api::contract::{SelectBackend, Send, SendResult};
-    use nsh_core::{EventKind, EventPayload, MountItem};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     let channel = HostChannel::new();
@@ -10598,110 +12397,27 @@ async fn reconnect_waits_for_current_backend_and_send_preserves_the_next_draft()
     };
     let mut app = Headless::start(config).unwrap();
 
-    // Headless hosts the iOS view tree, not UIKit's native menu. Read the
-    // displayed items and return the chosen ID through the native select event.
-    let (menu_tx, mut menus) = mpsc::unbounded_channel();
-    let (header_tx, mut headers) = mpsc::unbounded_channel();
-    app.observe(move |_, batch| {
-        for item in &batch.items {
-            if let MountItem::ScreenConfig { config, .. } = item
-                && config.title.as_deref() == Some("Chat")
-            {
-                header_tx.send(config.clone()).unwrap();
-            }
-            if let MountItem::ComponentProps { id, props } = item {
-                for (name, value) in props {
-                    if name.as_ref() == "items"
-                        && let Some(items) = value.as_ref().and_then(Value::as_array)
-                        && items
-                            .iter()
-                            .any(|item| item["label"] == "Shared model · Second connector")
-                    {
-                        menu_tx.send((*id, items.clone())).unwrap();
-                    }
-                }
-            }
-        }
-    });
+    let mut choose = watch_native_menu_items(&mut app, |_| {});
     app.wait_for("label:Conversation: Chat").unwrap();
     app.set_viewport(Size::new(px(375.), px(812.))).unwrap();
     app.press("label:Conversation: Chat").unwrap();
     app.wait_for("text:work").unwrap();
-    let header = headers.try_recv().unwrap();
-    assert!(
-        header.title_view.is_none(),
-        "UIKit must fit the title to its actual buttons"
-    );
-    assert!(header.back_visible);
-    assert_eq!(header.right_items.len(), 2);
-    app.wait_for("text:Shared model · First connector").unwrap();
-    let (node, items) = std::iter::from_fn(|| menus.try_recv().ok()).last().unwrap();
-    let checked: Vec<_> = items
-        .iter()
-        .filter(|item| item["checked"] == true)
-        .map(|item| &item["label"])
-        .collect();
-    assert_eq!(checked, [&json!("Shared model · First connector")]);
-    let selected = items.iter().find(|item| item["checked"] == true).unwrap();
-    app.engine().control().dispatch_event(
-        node,
-        EventKind::NativeEvent,
-        EventPayload::Native {
-            name: "select".into(),
-            data: selected["id"].clone(),
-        },
-    );
-    assert!(app.settle());
+    app.wait_for("id:chat-keyboard-model").unwrap();
+    choose(&mut app, "Shared model · First connector");
     assert!(
         mutations.try_recv().is_err(),
-        "reselecting must not overwrite tier or thinking level"
+        "reselecting must preserve tier and thinking"
     );
-    let choose =
-        |app: &mut Headless, menus: &mut mpsc::UnboundedReceiver<(_, Vec<Value>)>, label| {
-            let (id, items) = std::iter::from_fn(|| menus.try_recv().ok()).last().unwrap();
-            assert_eq!(
-                items
-                    .iter()
-                    .map(|item| item["label"].as_str().unwrap())
-                    .collect::<Vec<_>>(),
-                [
-                    "Shared model · First connector",
-                    "Shared model · Second connector",
-                    "Unique model · Second connector",
-                    "Solo model",
-                    "Native agent"
-                ]
-            );
-            let item = items.iter().find(|item| item["label"] == label).unwrap();
-            if label == "Native agent" {
-                assert_eq!(item["checked"], true);
-            }
-            app.engine().control().dispatch_event(
-                id,
-                EventKind::NativeEvent,
-                EventPayload::Native {
-                    name: "select".into(),
-                    data: item["id"].clone(),
-                },
-            );
-            app.settle();
-        };
     *session.lock().unwrap() = row(2, model("first"));
     hold_observe.store(true, Ordering::SeqCst);
     generation.store(2, Ordering::SeqCst);
     app.send_host_event("ios.hostState", host_state(2, 2))
         .unwrap();
     let (observe, snapshot) = observations.try_recv().unwrap();
-    app.wait_for("text:Default").unwrap();
-    choose(&mut app, &mut menus, "Shared model · First connector");
-    assert!(mutations.try_recv().is_err());
+    app.wait_for("id:chat-keyboard-model >> text:Default")
+        .unwrap();
     observe.resolve(json!({"value":snapshot}));
-    assert!(app.settle());
-    assert!(
-        mutations.try_recv().is_err(),
-        "reselecting after observe must also be a no-op"
-    );
-
+    app.wait_for("text:Shared model · First connector").unwrap();
     app.type_text("label:Message composer", "Prior configured model")
         .unwrap();
     app.press("label:Send message").unwrap();
@@ -10714,7 +12430,7 @@ async fn reconnect_waits_for_current_backend_and_send_preserves_the_next_draft()
             session_id:"chat".into(), message_id:"prior".into(), revision:1, completion:None
         }}));
     assert!(app.settle());
-    app.type_text("label:Message composer", "First draft")
+    app.type_text("label:Message composer", "Wait for the fresh snapshot")
         .unwrap();
 
     *session.lock().unwrap() = row(3, model("first"));
@@ -10723,19 +12439,28 @@ async fn reconnect_waits_for_current_backend_and_send_preserves_the_next_draft()
     app.send_host_event("ios.hostState", host_state(3, 3))
         .unwrap();
     let (observe, snapshot) = observations.try_recv().unwrap();
-    hold_selection.store(true, Ordering::SeqCst);
-    choose(&mut app, &mut menus, "Shared model · Second connector");
-    assert!(
-        mutations.try_recv().is_err(),
-        "selected before the current observation"
-    );
     app.press("label:Send message").unwrap();
     assert!(
         mutations.try_recv().is_err(),
         "sent before the current observation"
     );
     observe.resolve(json!({"value":snapshot}));
-    app.settle();
+    assert!(app.settle());
+    let (refreshed_send, receipt) = mutations.try_recv().unwrap();
+    assert_eq!(refreshed_send["generation"], 3);
+    assert_eq!(refreshed_send["input"]["backend"], model("first"));
+    assert_eq!(
+        refreshed_send["input"]["message"],
+        "Wait for the fresh snapshot"
+    );
+    receipt.unwrap().resolve(queued_result("refreshed", 1));
+    assert!(app.settle());
+    app.type_text("label:Message composer", "First draft")
+        .unwrap();
+
+    hold_selection.store(true, Ordering::SeqCst);
+    choose(&mut app, "Shared model · Second connector");
+    assert!(!app.screen().enabled("id:chat-keyboard-model").unwrap());
     let (selection, commit) = mutations.try_recv().unwrap();
     assert_eq!(selection["method"], "selectBackend");
     assert_eq!(selection["generation"], 3);
@@ -10746,7 +12471,9 @@ async fn reconnect_waits_for_current_backend_and_send_preserves_the_next_draft()
     commit
         .unwrap()
         .resolve(json!({"value":{"kind":"committed","session":*session.lock().unwrap()}}));
-    app.settle();
+    app.wait_for("text:Shared model · Second connector")
+        .unwrap();
+    app.press("label:Send message").unwrap();
     let (call, receipt) = mutations.try_recv().unwrap();
     let send: Send = serde_json::from_value(call["input"].clone()).unwrap();
     assert_eq!(call["generation"], 3);
@@ -10765,10 +12492,10 @@ async fn reconnect_waits_for_current_backend_and_send_preserves_the_next_draft()
     assert!(app.settle());
     app.wait_for("text:Next draft").unwrap();
 
-    choose(&mut app, &mut menus, "Shared model · First connector");
+    choose(&mut app, "Shared model · First connector");
     let (first, _) = mutations.try_recv().unwrap();
     assert_eq!(first["input"]["backend"]["connectionId"], "first");
-    choose(&mut app, &mut menus, "Shared model · Second connector");
+    choose(&mut app, "Shared model · Second connector");
     let (second, _) = mutations.try_recv().unwrap();
     assert_eq!(second["method"], "selectBackend");
     let select: SelectBackend = serde_json::from_value(second["input"].clone()).unwrap();
@@ -10777,6 +12504,8 @@ async fn reconnect_waits_for_current_backend_and_send_preserves_the_next_draft()
     assert!(backend["serviceTier"].is_null());
     app.wait_for("text:Shared model · Second connector")
         .unwrap();
+
+    app.clear("label:Message composer").unwrap();
 
     // An ended watch event arriving while a stale running observe is in flight
     // must schedule a catch-up observe rather than sticking in the running state.
@@ -10814,14 +12543,16 @@ async fn reconnect_waits_for_current_backend_and_send_preserves_the_next_draft()
             "run": { "backend": "model", "runId": "r1", "turnId": "t1", "state": "running" }
         }
     }));
-    app.wait_for("label:Stop Run").unwrap();
+    app.wait_for("label:Stop current reply").unwrap();
     let (catch_up_observe, idle_snapshot) = observations
         .try_recv()
         .expect("ended event during an in-flight observe must schedule a catch-up observe");
+    let mut idle_snapshot = idle_snapshot;
+    idle_snapshot["through"] = json!(3);
     catch_up_observe.resolve(json!({ "value": idle_snapshot }));
     assert!(app.settle());
     assert!(
-        !app.shows("label:Stop Run"),
+        !app.screen().matches("label:Stop current reply").unwrap(),
         "catch-up observe after ended must clear the running state"
     );
     let executor = json!({"kind":"executor","selection":{"executor":"codex",
@@ -10831,7 +12562,7 @@ async fn reconnect_waits_for_current_backend_and_send_preserves_the_next_draft()
     app.send_host_event("ios.hostState", host_state(4, 4))
         .unwrap();
     app.wait_for("text:Native agent").unwrap();
-    choose(&mut app, &mut menus, "Native agent");
+    choose(&mut app, "Native agent");
     assert!(
         mutations.try_recv().is_err(),
         "reselecting the executor must not overwrite its settings"
@@ -11140,17 +12871,11 @@ async fn model_menus_work_without_permission_to_read_connections() {
     });
     app.wait_for("label:Conversation: Permission test").unwrap();
     app.press("label:Conversation: Permission test").unwrap();
-    app.wait_for("text:First model").unwrap();
-    let (id, choice) = std::iter::from_fn(|| menus.try_recv().ok()).last().unwrap();
-    app.engine().control().dispatch_event(
-        id,
-        EventKind::NativeEvent,
-        EventPayload::Native {
-            name: "select".into(),
-            data: choice,
-        },
-    );
-    app.wait_for("text:Second model").unwrap();
+    app.wait_for("id:chat-keyboard-model").unwrap();
+    let item = std::iter::from_fn(|| menus.try_recv().ok()).last().unwrap();
+    select_native_item(&mut app, item);
+    app.wait_for("id:chat-keyboard-model >> text:Second model")
+        .unwrap();
     assert_eq!(writes.try_recv().unwrap()["method"], "selectBackend");
     app.type_text("label:Message composer", "Send with restricted settings")
         .unwrap();
@@ -11292,4 +13017,885 @@ async fn model_settings_reload_after_reconnect_and_refresh_the_host_default_summ
     old.resolve(json!({"value":stale}));
     app.wait_for("label:New generation preset").unwrap();
     assert!(!app.shows("Old generation preset"));
+}
+
+const GOAL_ID: &str = "00000000-0000-4000-8000-000000000007";
+
+fn goal_record(status: &str, revision: u64) -> Value {
+    json!({
+        "id":GOAL_ID, "revision":revision, "objective":"Review database migrations", "status":status,
+        "iterations":3,"tokenBudget":2000,"consumed":{"known":1234,"missing":0},
+        "remainingTokens":766,"elapsedSeconds":45,"createdAt":1,"retryAt":null,
+        "pending":false,"dismissed":false,"note":"Reviewed the schema.","report":null
+    })
+}
+
+fn goal_view(current: Value) -> Value {
+    json!({"enabled":true,"current":current})
+}
+
+impl SideChatFixture {
+    fn open_native_goal(&mut self, label: &str) {
+        let id = {
+            let config = self.header.lock().unwrap();
+            config
+                .as_ref()
+                .and_then(|config| more_menu_action(config, label))
+                .filter(|action| action.enabled)
+                .unwrap_or_else(|| panic!("missing UIKit Goal menu item: {label}"))
+                .id
+        };
+        select_header_item(&mut self.app, id);
+        self.app.wait_for("id:chat-goal-sheet-scroll").unwrap();
+    }
+
+    fn goal_frame(&mut self, sub: &Value, item: Value) {
+        self.app
+            .send_host_event(
+                "ios.subscriptionItem",
+                json!({
+                    "subscriptionId":sub["subscriptionId"],"rootId":"root",
+                    "generation":sub["generation"],"item":item
+                }),
+            )
+            .unwrap();
+        assert!(self.app.settle());
+    }
+
+    async fn expect_goal_unsubscribe(&mut self, sub: &Value) {
+        loop {
+            let handle = fixture_recv(&mut self.unsubscribed).await;
+            if handle["subscriptionId"] == sub["subscriptionId"] {
+                assert_eq!(handle["generation"], sub["generation"]);
+                return;
+            }
+        }
+    }
+
+    async fn goal_read(&mut self, session: &str) -> HostCall {
+        let (data, call) = fixture_recv(&mut self.goal_reads).await;
+        assert_eq!(data["rootId"], "root");
+        assert_eq!(data["input"], json!({"sessionId":session}));
+        call
+    }
+
+    async fn goal_commit(&mut self, call: HostCall, record: Value) {
+        call.resolve(json!({"value":{"kind":"committed","goalId":record["id"],"revision":record["revision"]}}));
+        self.goal_read("main")
+            .await
+            .resolve(json!({"value":goal_view(record)}));
+        assert!(self.app.settle());
+    }
+}
+
+fn open_goal(app: &mut Headless, label: &str) {
+    app.press("label:More").unwrap();
+    app.choose_menu_item(label).unwrap();
+    app.wait_for("id:chat-goal-sheet-scroll").unwrap();
+}
+
+fn enter_goal_text(app: &mut Headless, id: &str, text: &str) {
+    let selector = format!("id:{id}");
+    app.clear(&selector).unwrap();
+    if !text.is_empty() {
+        app.type_text(&selector, text).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_capability_and_watches_follow_visible_agent_and_forked_side_chat() {
+    use nsh_core::platform::Lifecycle;
+
+    let mut fx = side_chat_fixture(false, false);
+    let mut native_quote = watch_quote_menus(&mut fx.app);
+    fx.app.press("label:Conversation: Room Chat").unwrap();
+    fx.app.wait_for("text:Room message").unwrap();
+    assert!(
+        !std::iter::from_fn(|| fx.subscriptions.try_recv().ok())
+            .any(|sub| sub["method"] == "watchGoal")
+    );
+    fx.app.press("label:More").unwrap();
+    assert!(fx.app.choose_menu_item("New Goal…").is_err());
+    fx.app.close_menu().unwrap();
+    fx.app.press("label:Chats").unwrap();
+
+    fx.open_main();
+    fx.app.press("label:More").unwrap();
+    assert!(
+        fx.app.choose_menu_item("New Goal…").is_err(),
+        "before the first frame"
+    );
+    fx.app.close_menu().unwrap();
+    let main = fx.subscription("watchGoal", None).await;
+    assert_eq!(main["input"], json!({"sessionId":"main"}));
+    fx.goal_frame(&main, json!({"enabled":false,"current":null}));
+    fx.app.press("label:More").unwrap();
+    assert!(
+        fx.app.choose_menu_item("New Goal…").is_err(),
+        "Host disabled it"
+    );
+    fx.app.close_menu().unwrap();
+    fx.goal_frame(
+        &main,
+        json!({"enabled":false,"current":goal_record("paused",1)}),
+    );
+    open_goal(&mut fx.app, "Goal Details…");
+    fx.app
+        .wait_for("text:Goals are turned off on this computer.")
+        .unwrap();
+    assert!(!fx.app.screen().matches("id:goal-toggle").unwrap());
+    fx.app.press("id:goal-close").unwrap();
+    assert!(fx.mutations.try_recv().is_err());
+
+    assert!(native_quote(
+        &mut fx.app,
+        "text:Later durable answer",
+        Some("Later durable answer")
+    ));
+    fx.app.press("label:Ask Side Question").unwrap();
+    fx.app.wait_for("text:Side Question").unwrap();
+    assert!(!fx.app.screen().matches("label:More").unwrap());
+    fx.expect_goal_unsubscribe(&main).await;
+    assert!(
+        !std::iter::from_fn(|| fx.subscriptions.try_recv().ok())
+            .any(|sub| sub["method"] == "watchGoal")
+    );
+
+    fx.app
+        .type_text("label:Message composer", "A separate question")
+        .unwrap();
+    fx.app.press("label:Send message").unwrap();
+    let (_, fork) = fx.mutation("fork").await;
+    let backend = json!({"kind":"model","connectionId":"selected","modelId":"selected-model","thinkingLevel":"high"});
+    *fx.backend.lock().unwrap() = backend.clone();
+    fork.resolve(json!({"value":{"kind":"forked","session":side_session("new-side","A separate question",&backend)}}));
+    let (input, send) = fx.mutation("send").await;
+    assert_eq!(input["sessionId"], "new-side");
+    send.resolve(
+        json!({"value":{"kind":"rejected","sessionId":"new-side","reason":"turn_stopped"}}),
+    );
+
+    let child = fx.subscription("watchGoal", None).await;
+    assert_eq!(child["input"], json!({"sessionId":"new-side"}));
+    fx.goal_frame(&child, goal_view(Value::Null));
+    open_goal(&mut fx.app, "New Goal…");
+    enter_goal_text(&mut fx.app, "goal-objective", "Child objective");
+    fx.app.press("id:goal-save").unwrap();
+    let (create, receipt) = fx.mutation("changeGoal").await;
+    assert_eq!(create["sessionId"], "new-side");
+    assert_eq!(create["approval"]["target"]["sessionId"], "new-side");
+    assert_eq!(create["approval"]["backend"], backend);
+    receipt.resolve(json!({"value":{"kind":"committed","goalId":GOAL_ID,"revision":1}}));
+    fx.goal_read("new-side")
+        .await
+        .resolve(json!({"value":goal_view(goal_record("active",1))}));
+    fx.app.wait_for("text:Review database migrations").unwrap();
+
+    fx.app
+        .set_environment("background", |env| env.lifecycle = Lifecycle::Background)
+        .unwrap();
+    fx.expect_goal_unsubscribe(&child).await;
+    fx.app.wait_for("text:Last synced · Read-only").unwrap();
+    fx.app
+        .set_environment("foreground", |env| env.lifecycle = Lifecycle::Active)
+        .unwrap();
+    let back = fx.subscription("watchGoal", None).await;
+    assert_eq!(back["input"], child["input"]);
+    assert_ne!(back["subscriptionId"], child["subscriptionId"]);
+    fx.goal_frame(&child, goal_view(goal_record("cancelled", 20)));
+    assert!(!fx.app.shows("text:Goal Cancelled"));
+    fx.goal_frame(&back, goal_view(goal_record("paused", 2)));
+    fx.app.wait_for("text:Goal Paused").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_create_validates_inputs_and_uses_observed_authority_without_touching_the_draft() {
+    use nsh_testing::DialogAnswer;
+
+    let mut fx = side_chat_fixture(false, false);
+    *fx.backend.lock().unwrap() = json!({
+        "kind":"model","connectionId":"chosen","modelId":"m","serviceTier":"priority","thinkingLevel":"high"
+    });
+    fx.open_main();
+    let sub = fx.subscription("watchGoal", None).await;
+    fx.goal_frame(&sub, goal_view(Value::Null));
+    fx.app
+        .type_text("label:Message composer", "Keep this as a chat draft")
+        .unwrap();
+    open_goal(&mut fx.app, "New Goal…");
+    assert_eq!(
+        fx.app.screen().input_text("id:goal-objective").unwrap(),
+        Some("")
+    );
+    enter_goal_text(&mut fx.app, "goal-objective", "\u{0085}\u{2003}");
+    assert!(fx.app.press("id:goal-save").is_err());
+    enter_goal_text(
+        &mut fx.app,
+        "goal-objective",
+        "\u{0085} Write the migration plan \u{2003}",
+    );
+    for invalid in ["0", "-1", "1.5", "1e3", "9007199254740992", "+3", "0x10"] {
+        enter_goal_text(&mut fx.app, "goal-budget", invalid);
+        assert!(fx.app.press("id:goal-save").is_err(), "{invalid}");
+    }
+    enter_goal_text(&mut fx.app, "goal-budget", "");
+    fx.app.press_key("escape").unwrap();
+    assert!(
+        fx.app.screen().matches("id:goal-objective").unwrap(),
+        "dirty edit stayed open"
+    );
+    fx.app.answer_dialogs_myself();
+    fx.app.press("id:goal-close").unwrap();
+    assert_eq!(
+        fx.app.pending_dialog().unwrap().title.as_deref(),
+        Some("Discard goal edits?")
+    );
+    fx.app
+        .answer_dialog(DialogAnswer::Press("Keep Editing".into()))
+        .unwrap();
+    assert!(fx.mutations.try_recv().is_err());
+
+    fx.app.compose("id:goal-objective", "qianyi").unwrap();
+    assert!(
+        fx.app.press("id:goal-save").is_err(),
+        "do not submit marked text"
+    );
+    assert!(fx.mutations.try_recv().is_err());
+    fx.app.compose("id:goal-objective", "").unwrap();
+    fx.app.press("id:goal-save").unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(
+        input,
+        json!({
+            "kind":"create","sessionId":"main","objective":"Write the migration plan","tokenBudget":null,"start":true,
+            "approval":{
+                "target":{"sessionId":"main","workspace":{"path":"/work"},
+                    "permissions":{"access":"read_only","requestPermissions":true},"boundaryRevision":12,
+                    "binding":{"id":"00000000-0000-4000-8000-000000000001","permissionEpoch":3}},
+                "backend":*fx.backend.lock().unwrap()
+            }
+        })
+    );
+    assert!(
+        fx.app.press("id:goal-save").is_err(),
+        "in-flight mutation disables submission"
+    );
+    let mut goal = goal_record("active", 1);
+    goal["objective"] = input["objective"].clone();
+    fx.goal_commit(call, goal).await;
+    fx.app.wait_for("text:Write the migration plan").unwrap();
+    assert!(!fx.app.screen().matches("id:goal-objective").unwrap());
+    fx.app.press("id:goal-close").unwrap();
+    assert_eq!(
+        fx.app
+            .screen()
+            .input_text("label:Message composer")
+            .unwrap(),
+        Some("Keep this as a chat draft")
+    );
+    assert!(
+        fx.mutations.try_recv().is_err(),
+        "closing does not send a mutation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_cannot_create_from_list_metadata_without_observed_authority() {
+    let mut fx = side_chat_fixture(false, false);
+    fx.goal_authority
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    fx.open_main();
+    let sub = fx.subscription("watchGoal", None).await;
+    fx.goal_frame(&sub, goal_view(Value::Null));
+    open_goal(&mut fx.app, "New Goal…");
+    enter_goal_text(&mut fx.app, "goal-objective", "A separate objective");
+    fx.app.press("id:goal-save").unwrap();
+    fx.app
+        .wait_for("text:Could not verify this chat’s settings. Review them and try again.")
+        .unwrap();
+    assert_eq!(
+        fx.app.screen().input_text("id:goal-objective").unwrap(),
+        Some("A separate objective")
+    );
+    assert!(fx.mutations.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_controls_use_host_revision_pending_and_budget_completeness() {
+    use nsh_testing::DialogAnswer;
+    let mut fx = side_chat_fixture(false, false);
+    fx.open_main();
+    let sub = fx.subscription("watchGoal", None).await;
+    fx.goal_frame(&sub, goal_view(goal_record("armed", 1)));
+    fx.app.wait_for("text:work · Goal Ready").unwrap();
+    open_goal(&mut fx.app, "Goal Details…");
+    fx.app.press("id:goal-toggle").unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(input["action"], "resume");
+    assert_eq!(input["revision"], 1);
+    assert_eq!(input["goalId"], GOAL_ID);
+    assert_eq!(input["approval"]["target"]["sessionId"], "main");
+    let mut active = goal_record("active", 2);
+    active["pending"] = json!(true);
+    active["retryAt"] = json!(4_000_000_000_000u64);
+    fx.goal_commit(call, active).await;
+    fx.app.wait_for("text:/Next attempt:/").unwrap();
+    assert!(!fx.app.screen().matches("id:goal-complete").unwrap());
+    fx.app.press("id:goal-toggle").unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(
+        input,
+        json!({"kind":"control","sessionId":"main","goalId":GOAL_ID,"revision":2,"action":"pause"})
+    );
+    let mut paused = goal_record("paused", 3);
+    paused["pending"] = json!(true);
+    fx.goal_commit(call, paused).await;
+    fx.app.wait_for("text:Goal Paused").unwrap();
+    fx.app.press("id:goal-toggle").unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(input["action"], "resume");
+    assert!(input.get("approval").is_none());
+    let mut blocked = goal_record("blocked", 4);
+    blocked["note"] = json!("A dependency is unavailable.");
+    fx.goal_commit(call, blocked.clone()).await;
+    fx.app
+        .wait_for("text:A dependency is unavailable.")
+        .unwrap();
+
+    fx.app.press("id:goal-edit-budget").unwrap();
+    enter_goal_text(&mut fx.app, "goal-budget", "3500");
+    fx.app.press("id:goal-save").unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(input["action"], "set_budget");
+    assert_eq!(input["budget"], json!({"tokenBudget":3500}));
+    assert!(input.get("approval").is_none());
+    blocked["revision"] = json!(5);
+    blocked["tokenBudget"] = json!(3500);
+    fx.goal_commit(call, blocked).await;
+    fx.app.wait_for("text:3,500 tokens").unwrap();
+
+    let mut limited = goal_record("budget_limited", 6);
+    limited["tokenBudget"] = json!(1234);
+    limited["remainingTokens"] = json!(0);
+    fx.goal_frame(&sub, goal_view(limited.clone()));
+    fx.app.wait_for("text:Goal Budget Limited").unwrap();
+    assert!(
+        !fx.app.screen().matches("id:goal-toggle").unwrap(),
+        "no bare resume"
+    );
+    fx.app.press("id:goal-adjust").unwrap();
+    assert_eq!(
+        fx.app.screen().input_text("id:goal-budget").unwrap(),
+        Some("1234")
+    );
+    assert!(
+        fx.app.press("id:goal-save").is_err(),
+        "the existing cap must not be removed implicitly"
+    );
+    assert!(fx.mutations.try_recv().is_err());
+    enter_goal_text(&mut fx.app, "goal-budget", "4321");
+    fx.app.press("id:goal-save").unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(input["action"], "resume");
+    assert_eq!(input["budget"], json!({"tokenBudget":4321}));
+    assert_eq!(input["revision"], 6);
+    limited["revision"] = json!(7);
+    limited["consumed"]["missing"] = json!(1);
+    limited["report"] = json!({"status":"progress","note":limited["note"]});
+    fx.goal_commit(call, limited.clone()).await;
+    fx.app.wait_for("text:At least 1,234 tokens").unwrap();
+    assert_eq!(
+        fx.app.screen().count("text:Reviewed the schema.").unwrap(),
+        1
+    );
+    fx.app.wait_for("text:Unknown · Incomplete usage").unwrap();
+    assert!(!fx.app.shows("text:0 tokens"));
+    assert!(!fx.app.screen().matches("id:goal-adjust").unwrap());
+
+    let mut older = goal_record("cancelled", 6);
+    older["objective"] = json!("Old goal");
+    fx.goal_frame(&sub, goal_view(older));
+    limited["consumed"]["known"] = json!(1235);
+    limited["elapsedSeconds"] = json!(51);
+    fx.goal_frame(&sub, goal_view(limited));
+    fx.app.wait_for("text:At least 1,235 tokens").unwrap();
+    fx.app.wait_for("text:51 s").unwrap();
+
+    fx.app.press("id:goal-remove-limit").unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(input["action"], "resume");
+    assert_eq!(input["budget"], json!({"tokenBudget":null}));
+    assert_eq!(input["revision"], 7);
+    let mut active = goal_record("active", 8);
+    active["consumed"]["missing"] = json!(1);
+    active["tokenBudget"] = Value::Null;
+    fx.goal_commit(call, active).await;
+    assert_eq!(fx.app.screen().count("text:Unlimited").unwrap(), 2);
+    fx.app.answer_dialogs_myself();
+    fx.app.press("id:goal-cancel").unwrap();
+    fx.app
+        .answer_dialog(DialogAnswer::Press("Keep Goal".into()))
+        .unwrap();
+    assert!(fx.mutations.try_recv().is_err());
+    fx.app.press("id:goal-cancel").unwrap();
+    fx.app
+        .answer_dialog(DialogAnswer::Press("Cancel Goal".into()))
+        .unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(input["action"], "cancel");
+    let mut cancelled = goal_record("cancelled", 9);
+    cancelled["pending"] = json!(true);
+    fx.goal_commit(call, cancelled.clone()).await;
+    fx.app
+        .wait_for("text:Waiting for this turn to finish.")
+        .unwrap();
+    assert!(fx.app.press("id:goal-new").is_err());
+    assert!(!fx.app.screen().matches("id:goal-dismiss").unwrap());
+    cancelled["pending"] = json!(false);
+    cancelled["revision"] = json!(10);
+    fx.goal_frame(&sub, goal_view(cancelled.clone()));
+    fx.app.press("id:goal-dismiss").unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(input["action"], "dismiss");
+    cancelled["dismissed"] = json!(true);
+    cancelled["revision"] = json!(11);
+    fx.goal_commit(call, cancelled).await;
+    assert!(!fx.app.screen().matches("id:goal-dismiss").unwrap());
+    fx.app.press("id:goal-close").unwrap();
+    assert!(!fx.app.shows("text:work · Goal Cancelled"));
+    // A new Host record, not a local "hidden" bit, owns the summary.
+    let mut next = goal_record("paused", 12);
+    next["id"] = json!("00000000-0000-4000-8000-000000000008");
+    fx.goal_frame(&sub, goal_view(next));
+    fx.app.wait_for("text:work · Goal Paused").unwrap();
+    open_goal(&mut fx.app, "Goal Details…");
+    fx.app.press("id:goal-complete").unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(input["action"], "complete");
+    let mut achieved = goal_record("achieved", 13);
+    achieved["id"] = input["goalId"].clone();
+    fx.goal_commit(call, achieved).await;
+    fx.app.wait_for("text:Goal Achieved").unwrap();
+    fx.app.press("id:goal-new").unwrap();
+    fx.app.wait_for("id:goal-objective").unwrap();
+    assert!(fx.mutations.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_conflict_rejections_and_disconnect_read_back_without_replaying_changes() {
+    let mut fx = side_chat_fixture(false, false);
+    use nsh_core::{Command, MountItem};
+    let (announcement_tx, mut announcements) = mpsc::unbounded_channel();
+    fx.app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                command: Command::Announce(message),
+                ..
+            } = item
+            {
+                announcement_tx.send(message.clone()).unwrap();
+            }
+        }
+    });
+    fx.open_main();
+    let sub = fx.subscription("watchGoal", None).await;
+    let active = goal_record("active", 4);
+    fx.goal_frame(&sub, goal_view(active.clone()));
+    open_goal(&mut fx.app, "Goal Details…");
+    fx.app.press("id:goal-toggle").unwrap();
+    let (_, call) = fx.mutation("changeGoal").await;
+    call.resolve(json!({"value":{"kind":"conflict","actual":5}}));
+    let query = fx.goal_read("main").await;
+    fx.goal_frame(&sub, goal_view(goal_record("blocked", 5)));
+    query.resolve(json!({"value":goal_view(active)}));
+    fx.app
+        .wait_for("text:The goal changed. Review it and try again.")
+        .unwrap();
+    fx.app.wait_for("text:Goal Blocked").unwrap();
+
+    assert_eq!(
+        fixture_recv(&mut announcements).await,
+        "The goal changed. Review it and try again."
+    );
+    let mut usage_update = goal_record("blocked", 5);
+    usage_update["elapsedSeconds"] = json!(46);
+    fx.goal_frame(&sub, goal_view(usage_update));
+    fx.app.wait_for("text:46 s").unwrap();
+    assert!(
+        announcements.try_recv().is_err(),
+        "meter updates must not interrupt VoiceOver"
+    );
+
+    for (reason, message) in [
+        (
+            "goal_current_unfinished",
+            "Finish or cancel the current goal first.",
+        ),
+        ("goal_disabled", "Goals are turned off on this computer."),
+        (
+            "goal_status_tool_unavailable",
+            "Enable Goal tools for this chat to start or resume a goal.",
+        ),
+        (
+            "scheduler_authorization_changed",
+            "Chat settings changed. Review them and try again.",
+        ),
+        (
+            "goal_authorization_changed",
+            "Chat settings changed. Review them and try again.",
+        ),
+        (
+            "future_reason",
+            "The computer rejected the goal change: future_reason",
+        ),
+    ] {
+        fx.app.press("id:goal-toggle").unwrap();
+        let (_, call) = fx.mutation("changeGoal").await;
+        call.resolve(json!({"value":{"kind":"rejected","reason":reason}}));
+        fx.goal_read("main")
+            .await
+            .resolve(json!({"value":goal_view(goal_record("blocked",5))}));
+        fx.app.wait_for(&format!("text:{message}")).unwrap();
+        assert_eq!(fixture_recv(&mut announcements).await, message);
+        assert!(fx.app.settle());
+    }
+
+    fx.app.press("id:goal-toggle").unwrap();
+    let (_, call) = fx.mutation("changeGoal").await;
+    fx.app
+        .send_host_event("ios.hostState", side_host_state(2, None))
+        .unwrap();
+    call.reject("Connection interrupted");
+    fx.app.wait_for("text:Last synced · Read-only").unwrap();
+    fx.app
+        .wait_for("text:Could not confirm the goal change. Check its status before trying again.")
+        .unwrap();
+    assert!(fx.app.press("id:goal-toggle").is_err());
+    fx.app
+        .send_host_event("ios.hostState", side_host_state(3, Some(8)))
+        .unwrap();
+    assert!(fx.app.settle());
+    let reconnected = fx.subscription("watchGoal", None).await;
+    fx.goal_frame(&sub, goal_view(goal_record("cancelled", 99)));
+    fx.goal_frame(&reconnected, goal_view(goal_record("active", 6)));
+    fx.app.wait_for("text:Goal in Progress").unwrap();
+    assert!(
+        fx.mutations.try_recv().is_err(),
+        "never reissued the lost mutation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_sheet_fits_landscape_ime_and_transcript_omits_the_internal_prompt() {
+    use nsh_core::platform::ColorScheme;
+
+    let mut continuation = quote_history_row(1, "user", "Internal continuation instructions");
+    continuation["origin"] =
+        json!({"kind":"goal","goalId":GOAL_ID,"objective":"Review database migrations"});
+    let (_, answer) = side_history_rows();
+    let subtitle = "production-schema-migration-review-for-november-release";
+    let mut fx = side_chat_fixture_with_history(
+        false,
+        false,
+        Os::Ios,
+        vec![continuation, answer],
+        &format!("/work/{subtitle}"),
+    );
+    fx.app.set_viewport(Size::new(px(600.), px(844.))).unwrap();
+    fx.open_main();
+    fx.app
+        .wait_for("label:Continuing goal: Review database migrations")
+        .unwrap();
+    assert!(!fx.app.shows("text:Internal continuation instructions"));
+    let sub = fx.subscription("watchGoal", None).await;
+    let mut compact = goal_record("paused", 1);
+    compact["objective"] = json!("A".repeat(150));
+    fx.goal_frame(&sub, goal_view(compact));
+    let context_label = |app: &Headless| {
+        let node = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|node| node.test_id.as_deref() == Some("chat-context-label"))
+            .unwrap();
+        (node.bounds, node.text.unwrap().text.text.to_string())
+    };
+    assert_eq!(
+        context_label(&fx.app).1,
+        format!("{subtitle} · Goal Paused")
+    );
+    fx.app.set_viewport(Size::new(px(375.), px(812.))).unwrap();
+    fx.app
+        .set_environment("larger type", |env| env.font_scale = 1.45)
+        .unwrap();
+    let (label_bounds, label) = context_label(&fx.app);
+    assert_eq!(label, subtitle);
+    let pill = fx
+        .app
+        .screen()
+        .layout("id:chat-context")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(pill.origin.x >= px(16.) && pill.origin.x + pill.size.width <= px(359.));
+    assert!(label_bounds.origin.x + label_bounds.size.width <= pill.origin.x + pill.size.width);
+    fx.open_native_goal("Goal Details…");
+    let sheet = "id:chat-goal-sheet-scroll";
+    fx.app.wait_for(sheet).unwrap();
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        fx.app
+            .set_environment("Goal appearance", |env| env.color_scheme = scheme)
+            .unwrap();
+        for selector in ["id:goal-close", "id:goal-toggle", "id:goal-cancel"] {
+            assert_dock_touch_target(&fx.app, selector);
+            assert_chat_button_contrast(&mut fx.app, selector, None, button_text_color);
+        }
+    }
+    fx.app.press("id:goal-close").unwrap();
+    fx.app.set_viewport(Size::new(px(844.), px(390.))).unwrap();
+    fx.app
+        .set_environment("landscape keyboard and safe area", |env| {
+            env.font_scale = 1.;
+            env.keyboard_height = px(240.);
+            env.safe_area.left = px(47.);
+            env.safe_area.right = px(47.);
+            env.safe_area.bottom = px(34.);
+        })
+        .unwrap();
+    let composer_before = fx
+        .app
+        .screen()
+        .layout("id:chat-composer")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert_eq!(
+        composer_before.origin.y + composer_before.size.height,
+        px(150.)
+    );
+    assert!(!fx.app.screen().matches("id:chat-context").unwrap());
+    fx.goal_frame(&sub, goal_view(goal_record("active", 2)));
+    assert_eq!(
+        fx.app
+            .screen()
+            .layout("id:chat-composer")
+            .unwrap()
+            .unwrap()
+            .bounds,
+        composer_before
+    );
+    fx.open_native_goal("Goal Details…");
+    fx.app.wait_for(sheet).unwrap();
+    reveal_sheet_target(&mut fx.app, sheet, "id:goal-toggle");
+    reveal_sheet_target(&mut fx.app, sheet, "id:goal-edit-budget");
+    fx.app.press("id:goal-edit-budget").unwrap();
+    reveal_sheet_target(&mut fx.app, sheet, "id:goal-budget");
+    assert_dock_touch_target(&fx.app, "id:goal-budget");
+    enter_goal_text(&mut fx.app, "goal-budget", "3000");
+    reveal_sheet_target(&mut fx.app, sheet, "id:goal-save");
+    assert_dock_touch_target(&fx.app, "id:goal-save");
+    assert!(fx.mutations.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_budget_limited_can_cancel_a_pending_turn_and_mark_a_settled_goal_complete() {
+    use nsh_testing::DialogAnswer;
+
+    let mut fx = side_chat_fixture(false, false);
+    fx.open_main();
+    let sub = fx.subscription("watchGoal", None).await;
+    let mut limited = goal_record("budget_limited", 1);
+    limited["pending"] = json!(true);
+    fx.goal_frame(&sub, goal_view(limited));
+    open_goal(&mut fx.app, "Goal Details…");
+    assert!(!fx.app.screen().matches("id:goal-complete").unwrap());
+    fx.app.answer_dialogs_myself();
+    fx.app.press("id:goal-cancel").unwrap();
+    fx.app
+        .answer_dialog(DialogAnswer::Press("Cancel Goal".into()))
+        .unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(input["action"], "cancel");
+    assert_eq!(input["revision"], 1);
+    fx.goal_commit(call, goal_record("cancelled", 2)).await;
+    fx.app.wait_for("text:Goal Cancelled").unwrap();
+
+    let mut next = goal_record("budget_limited", 3);
+    next["id"] = json!("00000000-0000-4000-8000-000000000008");
+    fx.goal_frame(&sub, goal_view(next));
+    fx.app.press("id:goal-complete").unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(input["action"], "complete");
+    assert_eq!(input["revision"], 3);
+    let mut achieved = goal_record("achieved", 4);
+    achieved["id"] = input["goalId"].clone();
+    fx.goal_commit(call, achieved).await;
+    fx.app.wait_for("text:Goal Achieved").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_continuations_do_not_appear_in_the_pending_dock_or_its_count() {
+    const INTERNAL: &str = "Continue using these internal Goal instructions";
+    let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    let goal = json!({
+        "messageId":"goal-continuation","kind":"followup","preview":INTERNAL,
+        "origin":{"kind":"goal","goalId":GOAL_ID,"objective":"Review database migrations"}
+    });
+    fx.queue_item(json!({"revision":1,"entries":[goal]}));
+    assert!(!fx.app.screen().matches("id:composer-pending-dock").unwrap());
+    assert!(!fx.app.shows("text:1 queued"));
+
+    fx.queue_item(json!({"revision":2,"entries":[goal,
+        {"messageId":"user-followup","kind":"followup","preview":"A user follow-up"}
+    ]}));
+    fx.app.press("label:Queued Messages (1)").unwrap();
+    fx.app.wait_for("text:A user follow-up").unwrap();
+    assert!(!fx.app.shows(&format!("text:{INTERNAL}")));
+    assert_eq!(
+        fx.app.screen().count("label:Edit queued message").unwrap(),
+        1
+    );
+    fx.app.press("label:Edit queued message").unwrap();
+    let (input, reply) = fx.call("queueMessage").await;
+    assert_eq!(input["messageId"], "user-followup");
+    reply.resolve(json!({"value":{"kind":"ready","revision":2,
+        "message":"A user follow-up","hasAttachments":false,"quotes":[]}}));
+    fx.app.wait_for("id:queue-message-editor").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_portrait_sheet_stays_below_the_notch_and_above_the_keyboard() {
+    let mut fx = side_chat_fixture_on(false, false, Os::Ios, 1);
+    fx.app.set_viewport(Size::new(px(375.), px(812.))).unwrap();
+    fx.open_main();
+    let sub = fx.subscription("watchGoal", None).await;
+    fx.goal_frame(&sub, goal_view(Value::Null));
+    fx.open_native_goal("New Goal…");
+    fx.app
+        .set_environment("portrait keyboard and safe area", |env| {
+            env.safe_area.top = px(47.);
+            env.safe_area.bottom = px(34.);
+            env.keyboard_height = px(320.);
+        })
+        .unwrap();
+    for selector in ["id:chat-goal-sheet-scroll", "id:goal-close"] {
+        assert_keyboard_target(&fx.app, selector, 16., 359., 492.);
+        let bounds = fx.app.screen().layout(selector).unwrap().unwrap().bounds;
+        assert!(bounds.origin.y >= px(47.), "{selector}: {bounds:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_late_readback_cannot_close_a_new_budget_editor() {
+    use nsh_testing::DialogAnswer;
+    let mut fx = side_chat_fixture(false, false);
+    fx.open_main();
+    let sub = fx.subscription("watchGoal", None).await;
+    fx.goal_frame(&sub, goal_view(goal_record("paused", 1)));
+    open_goal(&mut fx.app, "Goal Details…");
+    fx.app.press("id:goal-edit-budget").unwrap();
+    enter_goal_text(&mut fx.app, "goal-budget", "3000");
+    fx.app.press("id:goal-save").unwrap();
+    let (_, call) = fx.mutation("changeGoal").await;
+    call.resolve(json!({"value":{"kind":"committed","goalId":GOAL_ID,"revision":2}}));
+    let readback = fx.goal_read("main").await;
+    let mut committed = goal_record("paused", 2);
+    committed["tokenBudget"] = json!(3000);
+    fx.goal_frame(&sub, goal_view(committed.clone()));
+
+    fx.app.answer_dialogs_myself();
+    fx.app.press("id:goal-close").unwrap();
+    fx.app
+        .answer_dialog(DialogAnswer::Press("Discard Edits".into()))
+        .unwrap();
+    fx.app.press("id:goal-edit-budget").unwrap();
+    enter_goal_text(&mut fx.app, "goal-budget", "4050");
+
+    // A newer snapshot proves JS processed the held read, not just that the
+    // draft was still there before its promise settled.
+    committed["revision"] = json!(3);
+    readback.resolve(json!({"value":goal_view(committed)}));
+    fx.app
+        .wait_for("text:The goal changed. Close the editor to review it.")
+        .unwrap();
+    assert_eq!(
+        fx.app.screen().input_text("id:goal-budget").unwrap(),
+        Some("4050")
+    );
+    assert!(fx.mutations.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_watch_ack_keeps_the_submitted_budget_editor_read_only_until_readback() {
+    let mut fx = side_chat_fixture(false, false);
+    fx.open_main();
+    let sub = fx.subscription("watchGoal", None).await;
+    fx.goal_frame(&sub, goal_view(goal_record("paused", 1)));
+    open_goal(&mut fx.app, "Goal Details…");
+    fx.app.press("id:goal-edit-budget").unwrap();
+    enter_goal_text(&mut fx.app, "goal-budget", "3000");
+    fx.app.press("id:goal-save").unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(input["budget"], json!({"tokenBudget":3000}));
+    call.resolve(json!({"value":{"kind":"committed","goalId":GOAL_ID,"revision":2}}));
+    let readback = fx.goal_read("main").await;
+    let mut committed = goal_record("paused", 2);
+    committed["tokenBudget"] = json!(3000);
+    fx.goal_frame(&sub, goal_view(committed.clone()));
+
+    // The editor has seen the watch frame, but its own save has not returned.
+    fx.app
+        .wait_for("text:The goal changed. Close the editor to review it.")
+        .unwrap();
+    assert!(fx.app.type_text("id:goal-budget", "4050").is_err());
+    assert_eq!(
+        fx.app.screen().input_text("id:goal-budget").unwrap(),
+        Some("3000")
+    );
+
+    readback.resolve(json!({"value":goal_view(committed)}));
+    fx.app.wait_for("text:3,000 tokens").unwrap();
+    assert!(!fx.app.screen().matches("id:goal-budget").unwrap());
+    fx.app.press("id:goal-edit-budget").unwrap();
+    enter_goal_text(&mut fx.app, "goal-budget", "4050");
+    assert_eq!(
+        fx.app.screen().input_text("id:goal-budget").unwrap(),
+        Some("4050")
+    );
+    assert!(fx.mutations.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_sheet_can_reconnect_only_the_watch_without_losing_or_submitting_a_draft() {
+    let mut fx = side_chat_fixture(false, false);
+    fx.open_main();
+    let sub = fx.subscription("watchGoal", None).await;
+    fx.goal_frame(&sub, goal_view(Value::Null));
+    open_goal(&mut fx.app, "New Goal…");
+    enter_goal_text(&mut fx.app, "goal-objective", "Check the migration plan");
+    enter_goal_text(&mut fx.app, "goal-budget", "3400");
+    fx.app
+        .send_host_event(
+            "ios.subscriptionEnded",
+            json!({
+                "subscriptionId":sub["subscriptionId"],"rootId":"root",
+                "generation":sub["generation"],"error":"watch interrupted"
+            }),
+        )
+        .unwrap();
+    fx.app.wait_for("text:Last synced · Read-only").unwrap();
+    assert!(fx.app.press("id:goal-save").is_err());
+    fx.app.press("id:goal-reconnect").unwrap();
+    let reconnected = fx.subscription("watchGoal", None).await;
+    assert_ne!(reconnected["subscriptionId"], sub["subscriptionId"]);
+    assert_eq!(reconnected["input"], sub["input"]);
+    fx.goal_frame(&reconnected, goal_view(Value::Null));
+    assert!(fx.goal_reads.try_recv().is_err());
+    assert!(fx.mutations.try_recv().is_err());
+    fx.app.press("id:goal-save").unwrap();
+    let (input, call) = fx.mutation("changeGoal").await;
+    assert_eq!(input["objective"], "Check the migration plan");
+    assert_eq!(input["tokenBudget"], 3400);
+    fx.goal_commit(call, goal_record("active", 1)).await;
+    fx.app.wait_for("text:Goal Details").unwrap();
 }
