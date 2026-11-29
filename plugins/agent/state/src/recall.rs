@@ -303,36 +303,42 @@ impl RecallStore {
     ) -> Result<Batch, StoreError> {
         query.normalize()?;
         check(&stop)?;
-        let snapshot =
-            crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
-                self.data.query(CaptureSearchCuts(
-                    self.clone(),
-                    query.session_id.clone(),
-                    stop.clone(),
-                ))
-            })
-            .await?;
-        for (session, through) in &snapshot.lagging {
-            catch_up_session_batches(
-                &self.data,
-                &self.owner,
-                session,
-                Some(*through),
-                Some(&stop),
-            )
-            .await?;
-        }
-        crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
-            self.data.query(Search(
+        match crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
+            self.data.query(TrySearch(
                 self.clone(),
                 query.clone(),
-                snapshot.cuts.clone(),
                 before,
                 after,
                 stop.clone(),
             ))
         })
-        .await
+        .await?
+        {
+            SearchAttempt::Ready(batch) => Ok(batch),
+            SearchAttempt::NeedsCatchUp(snapshot) => {
+                for (session, through) in &snapshot.lagging {
+                    catch_up_session_batches(
+                        &self.data,
+                        &self.owner,
+                        session,
+                        Some(*through),
+                        Some(&stop),
+                    )
+                    .await?;
+                }
+                crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
+                    self.data.query(Search(
+                        self.clone(),
+                        query.clone(),
+                        snapshot.cuts.clone(),
+                        before,
+                        after,
+                        stop.clone(),
+                    ))
+                })
+                .await
+            }
+        }
     }
     #[cfg(test)]
     pub(crate) async fn search_at_cuts(
@@ -468,15 +474,16 @@ pub(crate) struct SearchSnapshot {
     pub cuts: BTreeMap<String, HistoryCut>,
     pub lagging: Vec<(String, u64)>,
 }
-struct CaptureSearchCuts(RecallStore, Option<String>, CancellationToken);
-impl Query for CaptureSearchCuts {
-    type Output = crate::session_history::snapshot::IndexedRead<SearchSnapshot>;
+pub(crate) enum SearchAttempt {
+    Ready(Batch),
+    NeedsCatchUp(SearchSnapshot),
+}
+struct TrySearch(RecallStore, SearchQuery, usize, usize, CancellationToken);
+impl Query for TrySearch {
+    type Output = crate::session_history::snapshot::IndexedRead<SearchAttempt>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        crate::session_history::snapshot::IndexedRead::from_result(query::capture_search_cuts(
-            c,
-            &self.0,
-            self.1.as_deref(),
-            &self.2,
+        crate::session_history::snapshot::IndexedRead::from_result(query::try_search_or_capture(
+            c, self,
         ))
     }
 }

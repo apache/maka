@@ -2825,7 +2825,7 @@ mod migration_tests {
         // Now run the search query directly against the earlier fixed cut_before_accept:
         // it must still recover the superseded LocalToolReturned row with 1 hit and 0 gaps.
         let mut fixed_cuts = std::collections::BTreeMap::new();
-        fixed_cuts.insert("ma_cut_sess_a".to_owned(), cut_before_accept);
+        fixed_cuts.insert("ma_cut_sess_a".to_owned(), cut_before_accept.clone());
         let q = crate::recall::SearchQuery {
             session_id: Some("ma_cut_sess_a".into()),
             terms: vec![needle.into()],
@@ -2851,6 +2851,76 @@ mod migration_tests {
             "fixed older cut must still find superseded LocalToolReturned row"
         );
         assert!(older_batch.gaps.is_empty(), "{:?}", older_batch.gaps);
+
+        // 4. If session A advances past its fixed cut and then enters removal before the final
+        //    owner search read, owner search with limit=1 must exclude A up front and return B
+        //    instead of failing with SessionNotFound or letting A crowd out B's limit slot.
+        let (run_b2, spec_b2, blobs_b2, ts_b2) = admit_msg(
+            "ma_cut_sess_b",
+            "t-b-shared",
+            "m-b-shared",
+            needle,
+            1_700_000_001_050,
+        );
+        store
+            .admit(Admission::with_identity(run_b2, spec_b2, ts_b2, blobs_b2))
+            .await
+            .unwrap();
+        // Catch up B so both A (at cut_before_accept) and B are indexed for the shared needle.
+        let _ = recall
+            .search(
+                crate::recall::SearchQuery {
+                    session_id: Some("ma_cut_sess_b".into()),
+                    terms: vec![needle.into()],
+                    since: None,
+                    until: None,
+                    exclude: None,
+                    limit: None,
+                    transcript_only: false,
+                },
+                0,
+                0,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let cut_b_shared = recall.capture("ma_cut_sess_b".into(), None).await.unwrap();
+        // Mark session A as removing (retired with remove_session = 1) while its Recall head
+        // is already ahead of cut_before_accept.
+        {
+            let db =
+                rusqlite::Connection::open(root_path.join(maka_event_log::root::ROOT_DATABASE))
+                    .unwrap();
+            db.execute(
+                "INSERT INTO session_retirements(session_id,remove_session,completed) VALUES(?1,1,0)",
+                ["ma_cut_sess_a"],
+            )
+            .unwrap();
+        }
+        let mut owner_cuts = std::collections::BTreeMap::new();
+        owner_cuts.insert("ma_cut_sess_a".to_owned(), cut_before_accept);
+        owner_cuts.insert("ma_cut_sess_b".to_owned(), cut_b_shared);
+        let owner_batch = recall
+            .search_at_cuts(
+                crate::recall::SearchQuery {
+                    session_id: None,
+                    terms: vec![needle.into()],
+                    since: None,
+                    until: None,
+                    exclude: None,
+                    limit: Some(1),
+                    transcript_only: false,
+                },
+                owner_cuts,
+                0,
+                0,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("removing session must not fail owner search with SessionNotFound");
+        assert_eq!(owner_batch.hits.len(), 1);
+        assert_eq!(owner_batch.hits[0].session.metadata.id, "ma_cut_sess_b");
+        assert!(owner_batch.gaps.is_empty(), "{:?}", owner_batch.gaps);
 
         drop((recall, store, data));
         root.close().await.unwrap();
