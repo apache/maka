@@ -28,6 +28,7 @@ import BaseSplitView from "./base-split-view";
 import BaseEditor from "./base-editor";
 import BaseEditorFonts from "./base-editor-fonts";
 import BaseHoverCard from "./base-hover-card";
+import BaseHostAccessibility from "./base-host-accessibility";
 import BaseLink from "./base-link";
 import BaseNavPage from "./base-nav-page";
 import BaseNavHeaderItems from "./base-nav-header-items";
@@ -55,9 +56,12 @@ import BaseRichEditorReadonlyInput from "./base-rich-editor-readonly-input";
 import BaseRichEditorNodeView from "./base-rich-editor-node-view";
 import BaseRichEditorSession from "./base-rich-editor-session";
 import BaseRichEditorTables from "./base-rich-editor-tables";
+import BaseRichEditorTaskCheckmark from "./base-rich-editor-task-checkmark";
+import BaseRichEditorTableFullWidth from "./base-rich-editor-table-full-width";
 import BaseRichEditorView from "./base-rich-editor-view";
 import BaseSafeAreaKeyboard from "./base-safe-area-keyboard";
 import BaseCombobox from "./base-combobox";
+import BaseCalendar from "./base-calendar";
 import BaseCommand from "./base-command";
 import BaseDatePicker from "./base-date-picker";
 import BaseEmojiPicker from "./base-emoji-picker";
@@ -101,6 +105,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-editor": BaseEditor,
   "base-editor-fonts": BaseEditorFonts,
   "base-hover-card": BaseHoverCard,
+  "base-host-accessibility": BaseHostAccessibility,
   "base-link": BaseLink,
   "base-nav-page": BaseNavPage,
   "base-nav-header-items": BaseNavHeaderItems,
@@ -130,6 +135,8 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-session": BaseRichEditorSession,
   "base-rich-editor-view": BaseRichEditorView,
   "base-rich-editor-tables": BaseRichEditorTables,
+  "base-rich-editor-task-checkmark": BaseRichEditorTaskCheckmark,
+  "base-rich-editor-table-full-width": BaseRichEditorTableFullWidth,
   "base-tabs": BaseTabs,
   "base-tabs-orientation": BaseTabsOrientation,
   "base-toggle": BaseToggle,
@@ -144,6 +151,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-progress": BaseProgress,
   "base-terminal": BaseTerminal,
   "base-combobox": BaseCombobox,
+  "base-calendar": BaseCalendar,
   "base-command": BaseCommand,
   "base-date-picker": BaseDatePicker,
   "base-emoji-picker": BaseEmojiPicker,

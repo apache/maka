@@ -1051,7 +1051,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_registerFont<'local>(
 }
 
 /// Whether a web view of the running app may navigate to `url`, with its
-/// `allowOrigin` `origin` (null: none), as the core wrote it.
+/// `allowOrigin` `origin` and its `allowNavigation` `hosts` (one pattern
+/// per line; null: none), as the core wrote them.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_allowsWebview(
     mut env: JNIEnv<'_>,
@@ -1059,6 +1060,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_allowsWebview(
     handle: jlong,
     url: JString<'_>,
     origin: JString<'_>,
+    hosts: JString<'_>,
 ) -> jboolean {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
@@ -1071,8 +1073,18 @@ extern "system" fn Java_com_longbridge_nsh_Native_allowsWebview(
         .then(|| env.get_string(&origin).ok().map(String::from))
         .flatten()
         .and_then(|o| nsh_core::access::WebOrigin::parse(&o).ok());
+    // Hosts that do not read narrow to nothing: refusing is the safe side.
+    let hosts = (!hosts.is_null())
+        .then(|| env.get_string(&hosts).ok().map(String::from))
+        .flatten()
+        .map(|h| {
+            let lines: Vec<&str> = h.lines().filter(|l| !l.is_empty()).collect();
+            nsh_core::access::WebHosts::parse(&lines).unwrap_or_default()
+        });
     let access = host.access.lock().expect("access").clone();
-    access.allows_webview_with(&url, origin.as_ref()).into()
+    access
+        .allows_webview_in(&url, origin.as_ref(), hosts.as_ref())
+        .into()
 }
 
 /// Whether the running app's web pages may capture `kind` (`"microphone"`,
@@ -1347,10 +1359,6 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     environment.os = nsh_engine::Os::Android;
     environment.notifications = true;
     environment.audio = true;
-    // A chooser over `ACTION_SEND` (`Share.java`).
-    environment.share = true;
-    // A Custom Tab, ended by the callback link (`AuthSession.java`).
-    environment.auth_session = true;
     // The app's details in the system's settings (`SystemUi.java`
     // `openAppSettings`).
     environment.app_settings = true;
@@ -2247,7 +2255,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_runMainThreadTasks(
         .unwrap_or_else(|e| e.into_inner())
         .pop_front();
     if let Some(task) = task {
-        task.run();
+        // A module's UI-thread function: this surface is current while it
+        // runs (`crate::native_view`, `crate::presenting_activity`).
+        crate::presenting::run_for(host.view.clone(), || task.run());
     }
 }
 
@@ -2257,32 +2267,42 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     mut env: JNIEnv<'_>,
     _: JClass<'_>,
     handle: jlong,
-    _frame_nanos: jlong,
+    frame_nanos: jlong,
 ) -> jfloatArray {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let mut anim_updates = Vec::new();
     let out = {
         let mut ui = host.ui.lock().expect("ui");
-        let changed = ui.tick(host.epoch.elapsed().as_secs_f64());
-        finish(host, &mut ui);
-        // A frame only shader views asked for: no bound value moved.
-        let mut out = if changed || ui.animating() {
-            let comps = host.components.lock().unwrap_or_else(|e| e.into_inner());
-            ui.outputs(|id, slot, value| {
-                if comps.has_instance(id) {
-                    anim_updates.push((id, slot, value));
-                    true
-                } else {
-                    false
-                }
-            })
+        let now = host.epoch.elapsed().as_secs_f64();
+        let vsync = if frame_nanos > 0 {
+            frame_nanos as f64 * 1e-9
         } else {
-            vec![0.0]
+            now
         };
-        let shading = ui.shaders.render(host.view.as_obj());
-        out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
-        out
+        if !ui.should_tick(vsync) {
+            vec![if ui.animating() { 1.0 } else { 0.0 }]
+        } else {
+            let changed = ui.tick(now, vsync);
+            finish(host, &mut ui);
+            // A frame only shader views asked for: no bound value moved.
+            let mut out = if changed || ui.animating() {
+                let comps = host.components.lock().unwrap_or_else(|e| e.into_inner());
+                ui.outputs(|id, slot, value| {
+                    if comps.has_instance(id) {
+                        anim_updates.push((id, slot, value));
+                        true
+                    } else {
+                        false
+                    }
+                })
+            } else {
+                vec![0.0]
+            };
+            let shading = ui.shaders.render(host.view.as_obj());
+            out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
+            out
+        }
     };
     crate::component::apply_animated_slots(&mut env, host, &anim_updates);
     floats(&env, &out)

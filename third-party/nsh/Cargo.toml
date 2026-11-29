@@ -62,6 +62,8 @@ thiserror = "2"
 clap = { version = "4.6", features = ["derive"] }
 crossbeam-channel = "0.5"
 notify = "8.2"
+# What Git ignores, which `nsh test` does not look for tests in.
+ignore = "0.4.34"
 log = "0.4"
 ordered-float = { version = "5", default-features = false }
 env_logger = "0.11"
@@ -94,7 +96,7 @@ ratex-types = "0.1.15"
 ratex-font = "0.1.15"
 # WOFF and WOFF2 fonts, decompressed to the TrueType / OpenType data the
 # text engines register (`nsh-core`'s `text::font_data`).
-wuff = "0.2.9"
+wuff = "0.2.10"
 oxc_sourcemap = "9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -357,15 +359,9 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
   "UIMenu",
   "UIMenuElement",
   "UIPreviewParameters",
-  "UISegmentedControl",
-  "UISwitch",
-  "UIDatePicker",
   "UISheetPresentationController",
   "UISplitViewController",
   "UIAlertController",
-  "UIActivity",
-  "UIActivityItemProvider",
-  "UIActivityViewController",
   "UIPopoverPresentationController",
   "UIPopoverSupport",
   "UIAccessibilityCustomAction",

@@ -49,6 +49,7 @@ use objc2_app_kit::{
     NSWindowDidMiniaturizeNotification, NSWindowDidMoveNotification,
     NSWindowDidResignKeyNotification, NSWindowDidResizeNotification,
     NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
+    NSWindowWillMiniaturizeNotification,
 };
 use objc2_core_graphics::{
     CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayUnitNumber, CGDisplayVendorNumber,
@@ -97,6 +98,9 @@ pub(crate) struct Watch {
     full_screen_on_show: Cell<bool>,
     /// Counts moves and resizes, so only the last one of a burst reports.
     settle: Cell<u64>,
+    /// AppKit's native content minimum is suspended during the minimize/restore
+    /// animation and restored after `NSWindowDidDeminiaturizeNotification`.
+    min_size_suspended: Cell<bool>,
 }
 
 impl Watch {
@@ -120,6 +124,14 @@ impl Watch {
         let result = event(&mut model);
         self.full_screen.set(model);
         result
+    }
+
+    fn suspend_min_size(&self) {
+        self.min_size_suspended.set(true);
+    }
+
+    fn take_min_size_restore(&self) -> bool {
+        self.min_size_suspended.replace(false)
     }
 }
 
@@ -257,6 +269,19 @@ impl FullScreenHide {
             Step::Wait
         }
     }
+
+    /// AppKit could not put it in full screen (`windowDidFailToEnterFullScreen:`):
+    /// it is still on its desktop, as if it had left.
+    fn failed_to_enter(&mut self) -> Step {
+        self.left()
+    }
+
+    /// AppKit could not take it out of full screen
+    /// (`windowDidFailToExitFullScreen:`): it is still in, as if it had
+    /// just entered (hidden, it tries to leave again).
+    fn failed_to_leave(&mut self) -> Step {
+        self.entered()
+    }
 }
 
 /// The app hides `window`, observed with `watch`: whether it is ordered
@@ -325,6 +350,12 @@ fn with_watch<R>(surface: &Surface, target: Target, f: impl FnOnce(&Watch) -> R)
     }
 }
 
+/// Suspends the native minimum immediately before a minimize/restore path.
+pub(crate) fn suspend_min_size(surface: &Surface, target: Target, window: &NSWindow) {
+    with_watch(surface, target, Watch::suspend_min_size);
+    window.setContentMinSize(NSSize::new(0.0, 0.0));
+}
+
 /// The root moved to a window (or out of one): observes that window.
 pub(crate) fn watch(surface: &Rc<Surface>) {
     let window = surface.root.ns().window();
@@ -342,10 +373,40 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
     watch.zooming.set(false);
     watch.full_screen.set(FullScreenHide::default());
     watch.full_screen_on_show.set(false);
+    watch.min_size_suspended.set(false);
     let Some(window) = window else {
         return;
     };
     let key = surface.key();
+    let will_miniaturize = RcBlock::new(move |_: NonNull<NSNotification>| {
+        if let Some(surface) = Surface::with_key(key) {
+            let window = with_watch(&surface, target, |watch| {
+                watch.suspend_min_size();
+                watch.window()
+            })
+            .flatten();
+            if let Some(window) = window {
+                window.setContentMinSize(NSSize::new(0.0, 0.0));
+            }
+        }
+    });
+    let did_miniaturize = RcBlock::new(move |_: NonNull<NSNotification>| {
+        if let Some(surface) = Surface::with_key(key)
+            && let Some(window) = with_watch(&surface, target, |watch| watch.window()).flatten()
+        {
+            suspend_min_size(&surface, target, &window);
+        }
+    });
+    let did_deminiaturize = RcBlock::new(move |_: NonNull<NSNotification>| {
+        if let Some(surface) = Surface::with_key(key) {
+            let restore = with_watch(&surface, target, Watch::take_min_size_restore);
+            if restore == Some(true)
+                && let Some(window) = with_watch(&surface, target, |watch| watch.window()).flatten()
+            {
+                crate::window::restore_min_size(&surface, target, &window);
+            }
+        }
+    });
     let changed_block = RcBlock::new(move |_: NonNull<NSNotification>| {
         if let Some(surface) = Surface::with_key(key) {
             if let Target::Own(_) = target {
@@ -389,61 +450,14 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
         }
     });
     let left_full_screen = RcBlock::new(move |_: NonNull<NSNotification>| {
-        let Some(surface) = Surface::with_key(key) else {
-            return;
-        };
-        let pending = with_watch(&surface, target, |w| {
-            (w.after_full_screen.take(), w.window())
-        });
-        if let Some((Some(placement), Some(window))) = pending {
-            with_watch(&surface, target, |w| {
-                apply_placement(w, &window, placement);
-            });
+        if let Some(surface) = Surface::with_key(key) {
+            left_full_screen(&surface, target, FullScreenHide::left);
         }
-        crate::window::left_full_screen(&surface, target);
-        report(&surface, target);
-        // Hidden in full screen: it goes now that it is back on the
-        // desktop it came from. Shown again on its way out, it enters the
-        // full screen asked for meanwhile.
-        let step = with_watch(&surface, target, |w| {
-            let step = w.full_screen_step(FullScreenHide::left);
-            if step != Step::OrderOut
-                && let Some(window) = w.window()
-            {
-                begin_held_full_screen(w, &window);
-            }
-            step
-        });
-        if step == Some(Step::OrderOut) {
-            crate::window::hidden_after_full_screen(&surface, target);
-        }
-        apply_held(key, target);
     });
     let entered_full_screen = RcBlock::new(move |_: NonNull<NSNotification>| {
-        let Some(surface) = Surface::with_key(key) else {
-            return;
-        };
-        // Hidden on its way into full screen: it leaves at once (on the
-        // main queue's next turn, as AppKit ignores `toggleFullScreen:`
-        // from within this notification), unless shown again meanwhile.
-        let leave = with_watch(&surface, target, |w| {
-            w.full_screen_step(FullScreenHide::entered) == Step::Leave
-        });
-        if leave == Some(true) {
-            DispatchQueue::main().exec_async(move || {
-                if let Some(surface) = Surface::with_key(key)
-                    && let Some(Some(window)) = with_watch(&surface, target, |w| {
-                        w.full_screen.get().hiding().then(|| w.window()).flatten()
-                    })
-                {
-                    window.toggleFullScreen(None);
-                }
-            });
-        } else {
-            apply_held(key, target);
+        if let Some(surface) = Surface::with_key(key) {
+            entered_full_screen(&surface, target, FullScreenHide::entered);
         }
-        report(&surface, target);
-        surface.follow_windows();
     });
     let will_enter = RcBlock::new(move |_: NonNull<NSNotification>| {
         if let Some(surface) = Surface::with_key(key) {
@@ -494,6 +508,9 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
     }
     // SAFETY: immutable AppKit constants.
     unsafe {
+        add(NSWindowWillMiniaturizeNotification, &will_miniaturize);
+        add(NSWindowDidMiniaturizeNotification, &did_miniaturize);
+        add(NSWindowDidDeminiaturizeNotification, &did_deminiaturize);
         add(NSWindowWillEnterFullScreenNotification, &will_enter);
         add(NSWindowDidEnterFullScreenNotification, &entered_full_screen);
         add(NSWindowWillExitFullScreenNotification, &will_leave);
@@ -503,6 +520,79 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
     watch
         .window
         .replace(Some(Weak::from_retained(&window.retain())));
+}
+
+/// `target`'s window is on its desktop again at the end of a transition:
+/// it left full screen, or AppKit could not put it in (`step`, which says
+/// which to [`FullScreenHide`]).
+fn left_full_screen(surface: &Surface, target: Target, step: fn(&mut FullScreenHide) -> Step) {
+    let key = surface.key();
+    let pending = with_watch(surface, target, |w| {
+        (w.after_full_screen.take(), w.window())
+    });
+    if let Some((Some(placement), Some(window))) = pending {
+        with_watch(surface, target, |w| {
+            apply_placement(w, &window, placement);
+        });
+    }
+    crate::window::left_full_screen(surface, target);
+    report(surface, target);
+    // Hidden in full screen: it goes now that it is back on the desktop it
+    // came from. Shown again on its way out, it enters the full screen
+    // asked for meanwhile.
+    let step = with_watch(surface, target, |w| {
+        let step = w.full_screen_step(step);
+        if step != Step::OrderOut
+            && let Some(window) = w.window()
+        {
+            begin_held_full_screen(w, &window);
+        }
+        step
+    });
+    if step == Some(Step::OrderOut) {
+        crate::window::hidden_after_full_screen(surface, target);
+    }
+    apply_held(key, target);
+}
+
+/// `target`'s window is in full screen at the end of a transition: it
+/// entered, or AppKit could not take it out (`step`).
+fn entered_full_screen(surface: &Surface, target: Target, step: fn(&mut FullScreenHide) -> Step) {
+    let key = surface.key();
+    // Hidden on its way into full screen: it leaves at once (on the main
+    // queue's next turn, as AppKit ignores `toggleFullScreen:` from within
+    // this notification), unless shown again meanwhile.
+    let leave = with_watch(surface, target, |w| w.full_screen_step(step) == Step::Leave);
+    if leave == Some(true) {
+        DispatchQueue::main().exec_async(move || {
+            if let Some(surface) = Surface::with_key(key)
+                && let Some(Some(window)) = with_watch(&surface, target, |w| {
+                    w.full_screen.get().hiding().then(|| w.window()).flatten()
+                })
+            {
+                window.toggleFullScreen(None);
+            }
+        });
+    } else {
+        apply_held(key, target);
+    }
+    report(surface, target);
+    surface.follow_windows();
+}
+
+/// AppKit could not put `target`'s window in full screen
+/// (`windowDidFailToEnterFullScreen:`, which only a window's delegate
+/// hears: there is no notification for it). The transition is over: a
+/// hide or a mode held through it goes ahead, and the window reports the
+/// mode it stayed in.
+pub(crate) fn failed_to_enter_full_screen(surface: &Surface, target: Target) {
+    left_full_screen(surface, target, FullScreenHide::failed_to_enter);
+}
+
+/// AppKit could not take `target`'s window out of full screen
+/// (`windowDidFailToExitFullScreen:`), as [`failed_to_enter_full_screen`].
+pub(crate) fn failed_to_leave_full_screen(surface: &Surface, target: Target) {
+    entered_full_screen(surface, target, FullScreenHide::failed_to_leave);
 }
 
 /// A full screen transition of `target`'s window ended: the last mode or
@@ -974,6 +1064,44 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_full_screen_transition_ends_it() {
+        let normal = Request::Mode(WindowMode::Normal);
+        let full = Request::Mode(WindowMode::FullScreen);
+        // AppKit could not put it in: the mode asked for meanwhile applies,
+        // and later ones go through at once.
+        let mut m = FullScreenHide::default();
+        assert_eq!(m.request(full), Some(full));
+        assert_eq!(m.will_enter(), Step::Wait);
+        assert_eq!(m.request(normal), None);
+        assert_eq!(m.failed_to_enter(), Step::Wait);
+        assert_eq!(m.take_held(), Some(normal));
+        assert_eq!(m.request(full), Some(full));
+
+        // Hidden on its way in, it is still on its desktop: it goes.
+        let mut m = FullScreenHide::default();
+        assert_eq!(m.will_enter(), Step::Wait);
+        assert_eq!(m.hide(false), Step::Wait);
+        assert_eq!(m.failed_to_enter(), Step::OrderOut);
+        assert!(m.idle());
+
+        // AppKit could not take it out: still in, requests go through, and
+        // a hide that waited tries to leave again.
+        let mut m = FullScreenHide::default();
+        assert_eq!(m.will_leave(), Step::Wait);
+        assert_eq!(m.request(full), None);
+        assert_eq!(m.failed_to_leave(), Step::Wait);
+        assert_eq!(m.take_held(), Some(full));
+        assert_eq!(m.request(normal), Some(normal));
+
+        let mut m = FullScreenHide::default();
+        assert_eq!(m.hide(true), Step::Leave);
+        assert_eq!(m.will_leave(), Step::Wait);
+        assert_eq!(m.failed_to_leave(), Step::Leave);
+        assert_eq!(m.will_leave(), Step::Wait);
+        assert_eq!(m.left(), Step::OrderOut);
+    }
+
+    #[test]
     fn screen_rectangles_flip_to_the_primary_screens_top() {
         // A window 600 tall whose top is 100 below a 900 tall primary
         // screen's top.
@@ -1001,5 +1129,14 @@ mod tests {
             centered(NSSize::new(400.0, 1000.0), area),
             NSPoint::new(300.0, -200.0)
         );
+    }
+
+    #[test]
+    fn a_min_size_is_suspended_once_until_deminiaturization_finishes() {
+        let watch = Watch::default();
+        assert!(!watch.take_min_size_restore());
+        watch.suspend_min_size();
+        assert!(watch.take_min_size_restore());
+        assert!(!watch.take_min_size_restore());
     }
 }
