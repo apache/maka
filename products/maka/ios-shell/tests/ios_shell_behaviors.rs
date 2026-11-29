@@ -3109,6 +3109,15 @@ impl ComposerDockFixture {
                     history_tx.send(()).unwrap();
                     return;
                 }
+                "skillCandidates" => {
+                    assert_eq!(data["rootId"], "root");
+                    assert_eq!(data["input"]["backend"], backend);
+                    assert_eq!(data["input"]["target"], json!({"kind":"session","sessionId":"chat"}));
+                    let skills = if data["input"]["query"] == "review" {
+                        json!([{"reference":"workspace:review","name":"Review","description":"Review these changes","invocation":"/skill:review"}])
+                    } else { json!([]) };
+                    json!({"revision":"fixture","skills":skills})
+                }
                 "queue" if hold_queue_read.swap(false, std::sync::atomic::Ordering::SeqCst) => {
                     query_tx.send((data, call)).unwrap();
                     return;
@@ -4584,6 +4593,27 @@ async fn continuation_rechecks_the_entire_observed_backend_before_submitting() {
     // not model resolution or a mutation using the previous preference.
     verify_continue(&mut fx, &backend).await;
     assert!(fx.calls.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_commands_preserve_the_draft_and_send_the_selected_skill_with_arguments() {
+    let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    let composer = "label:Message composer";
+    fx.app.type_text(composer, "Check the patch").unwrap();
+    fx.app.press("label:Commands").unwrap();
+    fx.app.press("label:/latest").unwrap();
+    fx.app.press("label:Commands").unwrap();
+    fx.app
+        .type_text("label:Search commands and skills", "review")
+        .unwrap();
+    fx.app.wait_for("label:/skill:review").unwrap();
+    fx.app.press("label:/skill:review").unwrap();
+    fx.app.type_text(composer, "diff").unwrap();
+    fx.app.press("label:Send message").unwrap();
+    let (input, reply) = fx.call("send").await;
+    assert_eq!(input["message"], "Check the patch /skill:review diff");
+    assert_eq!(input["delivery"], "steer");
+    reply.resolve(queued_result("review", 1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

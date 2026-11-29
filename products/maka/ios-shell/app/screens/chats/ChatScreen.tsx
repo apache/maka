@@ -125,6 +125,15 @@ import {
 
 import { ChatDetails } from './ChatDetails';
 import { ThinkingSlider } from './ThinkingSlider';
+import { navigationTriggers } from '../../../../../../plugins/agent/conversations/navigationTriggers';
+import {
+  completionToken,
+  referenceEdit,
+  validSelection,
+  type Selection,
+} from '../../../../../../plugins/agent/composer/ui/composerCompletionSyntax';
+import { matchComposerCommand } from '../../../../workbench/app/composerCommands';
+import { CommandSheet } from './CommandSheet';
 import { DraftQuoteStrip, HistoryQuotes, MessageBody, ReplyActions } from './ChatQuotes';
 import { ChatSheet } from './ChatSheet';
 import { ChatContextLabel, GoalContinuation, GoalSheet } from './GoalSheet';
@@ -659,6 +668,49 @@ export function ChatScreen(
   const quoteLimitReached = () => quotes().length >= quoteLimit;
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
+  const picker = signal<{
+    source: string;
+    range: Selection;
+    query: string;
+    generation: number;
+  } | null>(null);
+  let caret: Selection | undefined;
+  const openCommands = () => {
+    const generation = activeHostInfo(rootId)?.generation;
+    if (generation === undefined || composing()) return;
+    const source = composerText();
+    const end = source.length;
+    const range = caret && validSelection(source, caret) ? caret : { start: end, end };
+    const token = completionToken(source, range);
+    picker.set({
+      source,
+      range,
+      query: token && token.kind !== 'file' ? token.query : '',
+      generation,
+    });
+    inputRef?.blur();
+  };
+  const composerCommands = () => [
+    { trigger: navigationTriggers.files, title: tr('Files'), run: openFiles },
+    {
+      trigger: navigationTriggers.latest,
+      title: tr('Latest'),
+      run: () => scrollToBottom(!reduceMotion()),
+    },
+  ];
+  const chooseSkill = (invocation: string) => {
+    const source = composerText();
+    const end = source.length;
+    const target = picker();
+    if (!target || target.generation !== generation()) return;
+    const range = target.source === source ? target.range : { start: end, end };
+    const token = completionToken(source, range);
+    const edit = referenceEdit(source, range, token?.kind === 'file' ? null : token, invocation);
+    picker.set(null);
+    inputRef?.focus();
+    inputRef?.setSelection(edit.start, edit.end);
+    inputRef?.insertText(edit.text);
+  };
   const send = (
     delivery: SendDelivery,
     target?: NonNullable<ReturnType<typeof ctrl.runTarget>>,
@@ -1615,7 +1667,18 @@ export function ChatScreen(
       const action = primaryAction();
       switch (action.kind) {
         case 'send':
-          if (action.enabled) send('steer', action.run ?? undefined);
+          if (action.enabled) {
+            const command =
+              !sideDraft &&
+              !ctrl.isRoom() &&
+              !composing() &&
+              matchComposerCommand(composerCommands(), composerText());
+            if (command) {
+              editComposer('');
+              inputRef?.blur();
+              command.found.run();
+            } else send('steer', action.run ?? undefined);
+          }
           break;
         case 'stop':
           void ctrl.stopRun(action.run);
@@ -2178,6 +2241,17 @@ export function ChatScreen(
                   pointerEvents: 'box-none',
                 }}
               >
+                <If when={!sideDraft && !ctrl.isRoom()}>
+                  <ActionButton
+                    title="/"
+                    accessibilityLabel={tr('Commands')}
+                    compact
+                    minHeight={44}
+                    variant="glassSecondary"
+                    onPress={openCommands}
+                    disabled={composing()}
+                  />
+                </If>
                 <View
                   testID="chat-composer-input"
                   accessible={false}
@@ -2202,6 +2276,9 @@ export function ChatScreen(
                     multiline
                     accessibilityLabel={tr('Message composer')}
                     value={composerText()}
+                    onSelectionChange={({ start, end }) => {
+                      caret = { start, end };
+                    }}
                     placeholder={
                       sideDraft
                         ? tr('Your question')
@@ -2476,6 +2553,18 @@ export function ChatScreen(
               cached={!ctrl.observation() && !!ctrl.lastObservation()}
             />
           </ComposerSheet>
+        </If>
+
+        <If when={props.active() && picker() !== null && picker()!.generation === generation()}>
+          <CommandSheet
+            rootId={rootId}
+            sessionId={sessionId}
+            initialQuery={picker()!.query}
+            backend={ctrl.selectedBackend()}
+            commands={composerCommands()}
+            close={() => picker.set(null)}
+            chooseSkill={chooseSkill}
+          />
         </If>
 
         <If when={goalOpen()}>
