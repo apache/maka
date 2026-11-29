@@ -317,6 +317,12 @@ pub(crate) enum Format {
     /// Linux: a Flatpak manifest (Flathub) and, with `flatpak-builder`, a
     /// `.flatpak` bundle, besides the directory and `.tar.gz`.
     Flatpak,
+    /// Linux: a Debian package (`.deb`), besides the directory and
+    /// `.tar.gz` (`linux_pkg.rs`).
+    Deb,
+    /// Linux: an RPM package (`.rpm`), besides the directory and `.tar.gz`
+    /// (`linux_pkg.rs`).
+    Rpm,
     /// Windows: an MSIX package, for the Microsoft Store (`msix.rs`).
     Msix,
 }
@@ -328,13 +334,18 @@ impl Format {
             Format::Aab => "aab",
             Format::Appimage => "AppImage",
             Format::Flatpak => "flatpak",
+            Format::Deb => "deb",
+            Format::Rpm => "rpm",
             Format::Msix => "msix",
         }
     }
 
     /// A Linux format (`--target linux`).
     pub(crate) fn is_linux(self) -> bool {
-        matches!(self, Format::Appimage | Format::Flatpak)
+        matches!(
+            self,
+            Format::Appimage | Format::Flatpak | Format::Deb | Format::Rpm
+        )
     }
 }
 

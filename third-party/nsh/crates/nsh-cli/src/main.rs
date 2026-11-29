@@ -15,6 +15,7 @@ mod dev;
 mod dev_port;
 mod entry;
 mod init;
+mod linux_pkg;
 mod linux_store;
 mod logger;
 mod module_meta;
@@ -735,7 +736,8 @@ struct PackageArgs {
     abi: Vec<String>,
     /// What to write: on Android an APK (installed directly) or an Android
     /// App Bundle (`aab`, uploaded to Google Play); on Linux also an
-    /// AppImage (`appimage`) or a Flatpak (`flatpak`); on Windows also an
+    /// AppImage (`appimage`), a Flatpak (`flatpak`), a Debian package
+    /// (`deb`) or an RPM package (`rpm`); on Windows also an
     /// MSIX package (`msix`, the Microsoft Store), signed with `--sign
     /// <cert.pfx>` when given.
     #[arg(long, value_enum, default_value_t)]
