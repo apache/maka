@@ -821,22 +821,7 @@ mod tests {
         ModelWitness,
     )> {
         let temp = tempfile::tempdir()?;
-        let base = temp.path().to_path_buf();
-        let owner = tokio::task::spawn_blocking(move || {
-            RootOwner::create(
-                &base.join("root"),
-                &RootNamespaces {
-                    ownership: base.join("owners"),
-                    control: base.join("control"),
-                },
-            )
-        })
-        .await??;
-        let mut migrations = maka_event_log::ROOT_MIGRATIONS.to_vec();
-        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
-        let root = RootStore::open(Arc::new(owner), &migrations).await?;
-        let data = root.data_writer()?;
-        let store = Store::new(data.clone(), DriverDomain::new(data)?)?;
+        let (root, store) = fixture_root(temp.path(), RootOwner::create).await?;
         let mut policy = policy_view(None);
         let empty = ContentBlob::new(vec![]);
         let tool_selection = ContentBlob::json(&serde_json::json!({
@@ -904,6 +889,29 @@ mod tests {
         Ok((temp, root, store, claim, attempt, witness))
     }
 
+    async fn fixture_root(
+        path: &std::path::Path,
+        open: fn(&std::path::Path, &RootNamespaces) -> std::io::Result<RootOwner>,
+    ) -> TestResult<(RootStore, Store)> {
+        let base = path.to_path_buf();
+        let owner = tokio::task::spawn_blocking(move || {
+            open(
+                &base.join("root"),
+                &RootNamespaces {
+                    ownership: base.join("owners"),
+                    control: base.join("control"),
+                },
+            )
+        })
+        .await??;
+        let mut migrations = maka_event_log::ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root = RootStore::open(Arc::new(owner), &migrations).await?;
+        let data = root.data_writer()?;
+        let store = Store::new(data.clone(), DriverDomain::new(data)?)?;
+        Ok((root, store))
+    }
+
     async fn append(
         store: &Store,
         claim: &DriverClaim,
@@ -939,6 +947,284 @@ mod tests {
             },
         };
         (key, part)
+    }
+
+    async fn completed_main(witness: &ModelWitness, cleanup: bool) -> TestResult<()> {
+        use maka_agent_facts::context::ModelClosureProtocol;
+        let protocol = ModelClosureProtocol {
+            model_time_ms: None,
+            finish_reason: ModelFinishReason::ToolCalls,
+            provider_options: None,
+            cache_read_reported: None,
+            response_id: None,
+            model: None,
+            timestamp: None,
+            compaction: None,
+            summary: None,
+        };
+        witness
+            .closed(
+                Outcome::Success,
+                None,
+                Default::default(),
+                serde_json::to_value(protocol)?,
+                at(),
+            )
+            .await?;
+        if cleanup {
+            witness.cleanup(OperationCleanup::Confirmed, at()).await?;
+        }
+        Ok(())
+    }
+
+    async fn next_main(
+        store: &Store,
+        view: &maka_agent_state::fold::RunView,
+        estimated_input_tokens: u64,
+    ) -> TestResult<crate::ports::PreparedStep> {
+        use maka_agent_facts::history_snapshot::RequestSource;
+        let mut request = store.request(view.run, view.current_step.unwrap()).await?;
+        let history = store.session_history(view.spec.owner.clone(), view.spec.session_id.clone());
+        let source = RequestSource {
+            cut: history.capture_before(view.run).await?,
+            current: history.capture().await?,
+            current_revision: view.revision,
+        };
+        let capture = ContentBlob::json(&source)?;
+        let provenance = ContentBlob::json(&serde_json::json!({
+            "estimatedInputTokens": estimated_input_tokens,
+            "breakdown": maka_agent_facts::context::PreparedContextBreakdown::default(),
+            "modelContext": {"provider_id": "fixture", "declared_window": 100},
+            "previousCheckpointId": null,
+        }))?;
+        request.step = StepId::new();
+        request.source_capture = capture.reference().clone();
+        request.source_digest = source.cut.digest;
+        request.provenance = provenance.reference().clone();
+        Ok(crate::ports::PreparedStep {
+            request,
+            contents: vec![capture, provenance],
+            notifications: vec![],
+            steering: None,
+            prompt: None,
+        })
+    }
+
+    async fn stop(store: &Store, run: RunId) -> TestResult<()> {
+        let current = store.frontier(run).await?;
+        store
+            .control(
+                run,
+                Head::from(&current),
+                vec![Change::new(
+                    Fact::StopRequested {
+                        diagnostic: "user stopped the Run".into(),
+                        requester: StopRequester::Internal,
+                    },
+                    at(),
+                )],
+                vec![],
+            )
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ordinary_step_and_attempt_commit_together_and_keep_original_cuts() -> TestResult<()> {
+        use crate::reconcile::{Action, Live, next};
+        use maka_agent_facts::history_snapshot::RequestSource;
+
+        let (temp, root, store, claim, _, witness) = fixture(true).await?;
+        let run = claim.run();
+        let result = AssertUnwindSafe(async {
+            completed_main(&witness, true).await?;
+            let before = store.frontier(run).await?;
+            let history =
+                store.session_history(before.spec.owner.clone(), before.spec.session_id.clone());
+            let original = history.capture().await?;
+            let prepared = next_main(&store, &before, 20).await?;
+            let step = prepared.request.step;
+            let (batch, _) = PendingPublication::prepared_step(
+                &claim,
+                before,
+                &Live::default(),
+                prepared,
+                true,
+                None,
+                at(),
+            )?;
+            let commit = batch.submit(&store).await?;
+            let [step_fact, attempt_fact] = &commit.facts[..] else {
+                panic!("the Step and attempt must share one acknowledged write");
+            };
+            let Fact::ModelAttemptPrepared {
+                attempt,
+                step: attempted,
+            } = attempt_fact.fact
+            else {
+                panic!("the second fact must prepare the original attempt");
+            };
+            assert_eq!(attempted, step);
+            assert_eq!(attempt_fact.revision, step_fact.revision + 1);
+            let latest = history.capture().await?;
+            let step_sequence = history
+                .fact_sequence(&latest, run, step_fact.id)
+                .await?
+                .unwrap();
+            let step_cut = history.capture_at(step_sequence).await?;
+            assert_eq!(
+                history
+                    .fact_sequence(&step_cut, run, attempt_fact.id)
+                    .await?,
+                None
+            );
+            let request = history.request(&step_cut, run, step).await?;
+            let source: RequestSource =
+                serde_json::from_slice(&store.content(run, request.source_capture).await?)?;
+            assert_eq!(source.current, original);
+            assert_eq!(source.current_revision + 1, step_fact.revision);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(attempt)
+        })
+        .catch_unwind()
+        .await;
+        root.shutdown().await?;
+        let attempt = match result {
+            Ok(result) => result?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        drop((root, store, claim, witness));
+
+        let (root, store) = fixture_root(temp.path(), RootOwner::open).await?;
+        let result = AssertUnwindSafe(async {
+            let claim = store.claim(run).await?;
+            let post_prepare = store.frontier(run).await?;
+            let engine = Engine::new(store.clone());
+            let level = engine.model_level(&post_prepare, &[], false).await?;
+            assert!(matches!(
+                next(&post_prepare, &Live::default(), at(), Some(&level), false),
+                Action::Start(original) if original == attempt
+            ));
+            assert_eq!(post_prepare.attempts[&attempt].admission, None);
+            stop(&store, run).await?;
+            assert!(
+                !engine
+                    .publish(
+                        Some(&claim),
+                        &post_prepare,
+                        vec![Fact::ModelAttemptAdmitted {
+                            attempt,
+                            upstream: serde_json::Value::Null
+                        }],
+                        vec![],
+                        at(),
+                    )
+                    .await?
+            );
+            assert_eq!(
+                store.frontier(run).await?.attempts[&attempt].admission,
+                None
+            );
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        root.shutdown().await?;
+        match result {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_cleanup_waits_and_compaction_keep_the_step_separate() -> TestResult<()> {
+        use crate::ports::Preparation;
+        use crate::reconcile::{Action, CompactionLevel, Live, next};
+
+        for (cleanup, ready_wait, estimated) in
+            [(false, false, 20), (true, true, 20), (true, false, 100)]
+        {
+            let (_temp, root, store, claim, attempt, witness) = fixture(true).await?;
+            let result = AssertUnwindSafe(async {
+                let run = claim.run();
+                completed_main(&witness, cleanup && !ready_wait).await?;
+                let wait = WaitId::new();
+                if ready_wait {
+                    append(&store, &claim, vec![Fact::WaitRegistered {
+                        wait, reason: WaitReason::Model { attempt }, due_at: None,
+                    }], vec![]).await?;
+                    witness.cleanup(OperationCleanup::Confirmed, at()).await?;
+                }
+                let before = store.frontier(run).await?;
+                let prepared = next_main(&store, &before, estimated).await?;
+                let (batch, _) = PendingPublication::prepared_step(
+                    &claim, before, &Live::default(), prepared, true, None, at()
+                )?;
+                let commit = batch.submit(&store).await?;
+                assert!(matches!(commit.facts.as_slice(), [RecordedFact { fact: Fact::StepPrepared { .. }, .. }]));
+                let view = store.frontier(run).await?;
+                assert_eq!(view.current_attempt, Some(attempt));
+                let level = Engine::new(store.clone()).model_level(&view, &[], false).await?;
+                let action = next(&view, &Live::default(), at(), Some(&level), false);
+                if ready_wait {
+                    assert!(matches!(action, Action::Satisfy(id) if id == wait));
+                } else if cleanup {
+                    assert!(matches!(level.compaction, CompactionLevel::Fresh { adopt: true, .. }));
+                    assert!(matches!(action, Action::Prepare(Preparation::Summary)));
+                } else {
+                    assert!(matches!(action, Action::Wait(WaitReason::Model { attempt: waiting }, _) if waiting == attempt));
+                }
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            }).catch_unwind().await;
+            root.shutdown().await?;
+            match result {
+                Ok(result) => result?,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_before_the_batch_fences_both_preparations() -> TestResult<()> {
+        use crate::reconcile::Live;
+
+        let (_temp, root, store, claim, _, witness) = fixture(true).await?;
+        let result = AssertUnwindSafe(async {
+            let run = claim.run();
+            completed_main(&witness, true).await?;
+            let before = store.frontier(run).await?;
+            let revision = before.revision;
+            let prepared = next_main(&store, &before, 20).await?;
+            let (batch, _) = PendingPublication::prepared_step(
+                &claim,
+                before,
+                &Live::default(),
+                prepared,
+                true,
+                None,
+                at(),
+            )?;
+            stop(&store, run).await?;
+            assert!(matches!(
+                batch.submit(&store).await,
+                Err(StoreError::RevisionConflict { .. })
+            ));
+            assert!(matches!(
+                store.history(run, revision, 3).await?.as_slice(),
+                [RecordedFact {
+                    fact: Fact::StopRequested { .. },
+                    ..
+                }]
+            ));
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        root.shutdown().await?;
+        match result {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     #[tokio::test]

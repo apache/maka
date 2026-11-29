@@ -60,6 +60,12 @@ impl ContentBlob {
     pub fn reference(&self) -> &ContentRef {
         &self.reference
     }
+    pub fn memory_bytes(&self) -> Option<&[u8]> {
+        match &self.body {
+            Body::Memory(bytes) => Some(bytes),
+            Body::Prepared(_) => None,
+        }
+    }
     pub fn prepared(
         reference: ContentRef,
         body: Arc<dyn ImmutableContentBody>,

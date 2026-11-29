@@ -216,6 +216,136 @@ impl PendingPublication {
             }
         }
     }
+
+    fn prepared_step(
+        claim: &DriverClaim,
+        view: RunView,
+        live: &Live,
+        prepared: PreparedStep,
+        try_attempt: bool,
+        compaction: Option<Box<CompactionCommit>>,
+        now: UnixMillis,
+    ) -> Result<(Self, Option<PreparedStepPrompt>), RunError> {
+        let request = ContentBlob::json(&prepared.request)?;
+        let step = prepared.request.step;
+        let change = Change::new(
+            Fact::StepPrepared {
+                step,
+                request: request.reference().clone(),
+                adjudications: prepared
+                    .request
+                    .adjudications
+                    .iter()
+                    .map(|basis| basis.blocker)
+                    .collect(),
+            },
+            now,
+        );
+        let run = view.run;
+        let head = Head::from(&view);
+        let attempt = if try_attempt && compaction.is_none() {
+            attempt_after_step(view, live, &prepared, &change)
+        } else {
+            None
+        };
+        let mut changes = vec![change];
+        changes.extend(attempt);
+        let mut contents = prepared.contents;
+        contents.push(request);
+        if let Some(compaction) = compaction {
+            let CompactionCommit {
+                mut checkpoint,
+                baseline,
+                ..
+            } = *compaction;
+            checkpoint.at = now;
+            changes.insert(0, checkpoint);
+            contents.push(baseline);
+        }
+        for notice in prepared.notifications {
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: maka_agent_facts::cells::CellEvent::NotificationConsumed {
+                        cell: notice.cell,
+                        notification: notice.id,
+                        step,
+                    },
+                },
+                now,
+            ));
+        }
+        let prompt = prepared.prompt.map(|prompt| PreparedStepPrompt {
+            step,
+            request: prepared.request.request,
+            prompt,
+        });
+        Ok((
+            Self {
+                run,
+                claim: Some(claim.clone()),
+                head,
+                changes,
+                contents,
+                steering: prepared.steering,
+            },
+            prompt,
+        ))
+    }
+}
+
+fn attempt_after_step(
+    mut view: RunView,
+    live: &Live,
+    prepared: &PreparedStep,
+    step: &Change,
+) -> Option<Change> {
+    if !live.work.is_empty()
+        || live.preparation_failure.is_some()
+        || view.spec.budget.deadline.is_some()
+        || view.retry_pending.is_some()
+        || !view.replans.is_empty()
+        || !view.waits.is_empty()
+        || !prepared.request.adjudications.is_empty()
+        || !prepared.notifications.is_empty()
+        || prepared.steering.is_some()
+        || !compaction::ordinary_main(&view, prepared)
+    {
+        return None;
+    }
+    // For this plain Main the new request has no planner work of its own.
+    // Project only the new Step and let reconciliation order the existing work.
+    let recorded = RecordedFact {
+        schema_version: SCHEMA_VERSION,
+        id: step.id,
+        run: view.run,
+        revision: view.revision.checked_add(1)?,
+        at: step.at,
+        fact: step.fact.clone(),
+    };
+    view.apply(&recorded).ok()?;
+    let step_id = prepared.request.step;
+    if !matches!(reconcile::next(&view, live, step.at, None, false), Action::Attempt(next) if next == step_id)
+    {
+        return None;
+    }
+    let attempt = Change::new(
+        Fact::ModelAttemptPrepared {
+            attempt: ModelAttemptId::new(),
+            step: step_id,
+        },
+        step.at,
+    );
+    // Keep the standalone Step when the original fold would reject the next action.
+    view.apply(&RecordedFact {
+        schema_version: SCHEMA_VERSION,
+        id: attempt.id,
+        run: view.run,
+        revision: view.revision.checked_add(1)?,
+        at: attempt.at,
+        fact: attempt.fact.clone(),
+    })
+    .ok()?;
+    Some(attempt)
 }
 
 struct CompactionCommit {
@@ -264,6 +394,7 @@ enum Completion {
     },
     Prepared {
         control: u64,
+        try_attempt: bool,
         compaction: Option<Box<CompactionCommit>>,
         result: Result<PreparedStep, RunError>,
     },
@@ -835,6 +966,7 @@ impl Engine {
                                 async move {
                                     Completion::Prepared {
                                         control,
+                                        try_attempt: false,
                                         compaction: Some(compaction),
                                         result: ports.prepare_step(snapshot, preparation).await,
                                     }
@@ -852,6 +984,10 @@ impl Engine {
                             .await?;
                     }
                     Action::Prepare(preparation) => {
+                        let try_attempt = matches!(
+                            preparation,
+                            Preparation::Initial | Preparation::ToolContinuation { .. },
+                        );
                         live.work.insert(WorkKey::Prepare);
                         let ports = ports.clone();
                         let snapshot = view.clone();
@@ -860,6 +996,7 @@ impl Engine {
                             async move {
                                 Completion::Prepared {
                                     control,
+                                    try_attempt,
                                     compaction: None,
                                     result: ports.prepare_step(snapshot, preparation).await,
                                 }
@@ -1346,6 +1483,7 @@ impl Engine {
             }
             Completion::Prepared {
                 control,
+                try_attempt,
                 compaction,
                 result,
             } => {
@@ -1392,59 +1530,17 @@ impl Engine {
                     }
                     Err(error) => return self.port_failure(claim, &view, error, now).await,
                 };
-                let request = ContentBlob::json(&prepared.request)?;
-                let mut contents = prepared.contents;
-                contents.push(request.clone());
-                let mut publication = PendingPublication {
-                    run,
-                    claim: Some(claim.clone()),
-                    head: Head::from(&view),
-                    changes: vec![Change::new(
-                        Fact::StepPrepared {
-                            step: prepared.request.step,
-                            request: request.reference().clone(),
-                            adjudications: prepared
-                                .request
-                                .adjudications
-                                .iter()
-                                .map(|basis| basis.blocker)
-                                .collect(),
-                        },
-                        now,
-                    )],
-                    contents,
-                    steering: prepared.steering,
-                };
-                if let Some(compaction) = compaction {
-                    let CompactionCommit {
-                        mut checkpoint,
-                        baseline,
-                        ..
-                    } = *compaction;
-                    checkpoint.at = now;
-                    publication.changes.insert(0, checkpoint);
-                    publication.contents.push(baseline);
-                }
-                for notice in prepared.notifications {
-                    publication.changes.push(Change::new(
-                        Fact::Cell {
-                            event: maka_agent_facts::cells::CellEvent::NotificationConsumed {
-                                cell: notice.cell,
-                                notification: notice.id,
-                                step: prepared.request.step,
-                            },
-                        },
-                        now,
-                    ));
-                }
+                let (publication, prompt) = PendingPublication::prepared_step(
+                    claim,
+                    view,
+                    live,
+                    prepared,
+                    try_attempt,
+                    compaction,
+                    now,
+                )?;
                 match publication.submit(&self.store).await {
-                    Ok(_) => {
-                        live.prepared_prompt = prepared.prompt.map(|prompt| PreparedStepPrompt {
-                            step: prepared.request.step,
-                            request: prepared.request.request,
-                            prompt,
-                        });
-                    }
+                    Ok(_) => live.prepared_prompt = prompt,
                     Err(StoreError::RevisionConflict { .. }) => {}
                     Err(source)
                         if matches!(
