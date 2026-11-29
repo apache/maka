@@ -385,6 +385,7 @@
   "permissionGuide.restartHint": "如果已開啟開關，請重新啟動 Maka 讓權限生效。",
   "permissionGuide.switch": "如果列表中已有 {application}，請開啟其開關。",
   "permissionSettings.hostInfo": "Maka Host 是 Maka 內置的背景元件，電腦控制權限須在系統設定中單獨授予。",
+  "permissionSettings.notificationsPurpose": "顯示 Maka 對話提示。",
   "permissionSetup.closedBody": "此請求已不再等待授權。這裏不會再發起任何變更。",
   "permissionSetup.helpBody": "如果私隱列表中沒有此 App，請按「在 Finder 中顯示」，將選取的 App 拖入系統設定。",
   "permissionSetup.screenPurpose": "查看你分享的 App 和熒幕截圖。",

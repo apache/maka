@@ -47,6 +47,12 @@ async fn bot_controls_remain_visible_with_tool_discovery() -> TestResult<()> {
         let backend = json!({"kind":"model","connectionId":connection["connection"]["connectionId"],"modelId":"llama3.2"});
         let bot = call(client, "agent", "openBot", json!({})).await?;
         let bot_id = bot["sessionId"].as_str().ok_or("Bot Session missing")?;
+        let mut heads = client.call("agent", "watchBotOutbox".into(), json!({"limit":0}), Attachments::new()).await?;
+        heads.start().await?;
+        assert!(matches!(heads.receive().await?, Reply::Subscribed));
+        let Reply::Item { value: initial } = heads.pull().await? else { return Err("missing Bot head".into()); };
+        assert_eq!(initial["sessionId"], bot_id);
+        assert_eq!(initial["through"], 0);
         let sent = call(client, "agent", "send", json!({
             "sessionId":bot_id,"message":"Reply with hello.","backend":backend
         })).await?;
@@ -72,11 +78,24 @@ async fn bot_controls_remain_visible_with_tool_discovery() -> TestResult<()> {
         assert_eq!(outbox["through"], 1, "{outbox}");
         assert_eq!(outbox["messages"][0]["text"], "Hello.", "{outbox}");
 
+        let Reply::Item { value: unread } = heads.pull().await? else { return Err("missing SendUser update".into()); };
+        assert_eq!(unread["through"], 1);
+        assert_eq!(unread["readThrough"], 0);
+        assert_eq!(unread["preview"], "Hello.");
+        call(client, "agent", "markBotRead", json!({"sessionId":bot_id,"through":1})).await?;
+        let Reply::Item { value: read } = heads.pull().await? else { return Err("missing Bot acknowledgement".into()); };
+        assert_eq!(read["readThrough"], read["through"]);
+        heads.cancel().await?;
+        heads.close().await?;
+
         let ordinary = call(client, "agent", "create", json!({
             "title":"Ordinary session","automaticTitle":false,"labels":[],
             "workspace":{"kind":"directory","path":base.join("workspace")}
         })).await?;
         let session = ordinary["session"]["id"].as_str().ok_or("ordinary Session missing")?;
+        let mut catalog = client.call("agent", "catalog".into(), json!({"filter":"all","position":{"kind":"start"}}), Attachments::new()).await?;
+        catalog.start().await?;
+        assert!(matches!(catalog.receive().await?, Reply::Subscribed));
         let sent = call(client, "agent", "send", json!({
             "sessionId":session,"message":"Reply with hello.","backend":backend
         })).await?;
@@ -85,6 +104,20 @@ async fn bot_controls_remain_visible_with_tool_discovery() -> TestResult<()> {
         assert!(!has_tool(request, "SendUser") && !has_tool(request, "sleep"));
         respond.reply_text("Hello.");
         quiescent_message(client, session, &sent["messageId"]).await?;
+        let tail = loop {
+            let Reply::Item { value: page } = catalog.pull().await? else { return Err("catalog closed before ordinary reply".into()); };
+            if let Some(row) = page["sessions"].as_array().unwrap().iter().find(|row|
+                row["id"] == session && row["activity"] == "idle" && row["hasUnread"] == true
+            ) { break row["tailMessageId"].clone(); }
+        };
+        let history = call(client, "agent", "history", json!({"sessionId":session,"position":{"kind":"tail"},"view":"chat","includeThinking":false})).await?;
+        assert!(history["chunks"].as_array().unwrap().iter().any(|chunk|
+            chunk["messageId"] == tail && chunk["role"] == "assistant" && chunk["finalOutput"] == true && chunk["text"] == "Hello."
+        ), "{history}");
+        let read = call(client, "agent", "markRead", json!({"sessionId":session,"messageId":tail})).await?;
+        assert_eq!(read["session"]["hasUnread"], false);
+        catalog.cancel().await?;
+        catalog.close().await?;
         Ok(())
     }).await;
     provider.shutdown().await;

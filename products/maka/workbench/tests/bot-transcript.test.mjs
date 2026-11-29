@@ -41,6 +41,7 @@ const native = {
       read.set = next => { value = next; };
       return read;
     };
+    export const batch = fn => fn();
     export const effect = fn => { fn(); };
     export const cleanup = fn => { globalThis.__botWorkersCleanup?.(fn); };`,
   locale: `export const tr = key => key;`,
