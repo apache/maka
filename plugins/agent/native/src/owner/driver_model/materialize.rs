@@ -67,7 +67,7 @@ impl FrozenMaterializer {
             result=async{
                 maka_agent_authority::permissions::Access::live_configuration(self.access.as_ref()).await?;
                 let model=self.model_source.capture().await?;
-                self.access.authorize_request_tools(&self.request,&model,cancellation).await?;
+                self.access.authorize_request_tools(&self.request,&self.surface,&model,cancellation).await?;
                 let model=self.model_source.capture().await?;
                 validate_model_input_policy(&self.provenance,&model)?;
                 let recovery=&self.recovery;

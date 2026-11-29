@@ -468,7 +468,10 @@ impl RunAccess {
         }
     }
 
-    pub(crate) async fn check_context(&self, context: &ToolCallContext) -> Result<(), ToolError> {
+    pub(crate) async fn check_context(
+        &self,
+        context: &ToolCallContext,
+    ) -> Result<ResolvedConfiguration, ToolError> {
         if context.execution != self.execution
             || context
                 .custody
@@ -479,8 +482,7 @@ impl RunAccess {
                 "Tool call does not hold this driver's original work capability".into(),
             ));
         }
-        self.live_configuration().await?;
-        Ok(())
+        self.live_configuration().await
     }
 
     pub(crate) async fn require_execution(&self) -> Result<(), ToolError> {
@@ -495,9 +497,8 @@ impl RunAccess {
         &self,
         context: &ToolCallContext,
         name: &str,
-    ) -> Result<(), ToolError> {
-        self.check_context(context).await?;
-        let configuration = self.live_configuration().await?;
+    ) -> Result<ResolvedConfiguration, ToolError> {
+        let configuration = self.check_context(context).await?;
         if configuration
             .tools
             .as_ref()
@@ -507,7 +508,7 @@ impl RunAccess {
                 "Tool is outside this Run's current permission ceiling".into(),
             ));
         }
-        Ok(())
+        Ok(configuration)
     }
 
     pub(crate) async fn target_for_context(

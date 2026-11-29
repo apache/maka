@@ -538,8 +538,24 @@ impl NativeDriver {
         let code = matches!(&self.backend, NativeBackend::Model { cells: Some(_), .. });
         let current = self.access.live_configuration().await?;
         let (mcp, mode) = self.access.current_model_tools(&current.workspace)?;
+        let selection = self
+            .owner
+            .selection_snapshot(
+                &self.state,
+                self.access.execution().run_id,
+                &self.access.spec().tool_selection,
+            )
+            .await?;
         self.access
-            .validate_model_tools(request, &surface, &self.catalog, &bound.catalog, &mcp, mode)
+            .validate_model_tools(
+                request,
+                &surface,
+                &selection,
+                &self.catalog,
+                &bound.catalog,
+                &mcp,
+                mode,
+            )
             .await?;
         for original in &surface.tools {
             if code || original.name == maka_tools::availability::SEARCH {

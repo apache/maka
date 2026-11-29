@@ -1593,6 +1593,126 @@ async fn preset_role_and_request_survive_physical_rate_limit_retry() -> TestResu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_revocation_fences_service_execution_and_model_retry() -> TestResult<()> {
+    use super::bot_tools::has_tool;
+    use maka_agent_api::session::StoredSessionConfiguration;
+    use maka_event_log::sessions::SessionMutation;
+    use mcp_connection::{allow_service_approval, await_service_approval};
+
+    let mut rig = Rig::new()?;
+    let mut provider = Provider::start().await?;
+    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(90), async {
+        let base = rig.directory.path().to_path_buf();
+        let boot = bootstrap_with(&base, provider.server.base_url(), |config| {
+            config["tools"] = json!([{
+                "name":"Write","description":"Write a local file",
+                "target":{"kind":"import","name":"files"},"method":"write",
+                "nestable":true,"result":"json","confirmation":"required"
+            }]);
+        })
+        .await?;
+        attach(&mut rig, &boot).await?;
+        let client = rig.client.as_ref().unwrap();
+        let owner = rig.captured.lock().unwrap().clone().unwrap();
+        let model = model(client, &provider.server.base_url(), true).await?;
+        let revoke = async |id: &str| -> TestResult<()> {
+            let revision = owner.mutable_session(id).await?.revision;
+            let change = owner
+                .store
+                .update_session_metadata(id, revision, |config: &mut StoredSessionConfiguration| {
+                    config.tools = Some(vec![]);
+                    Ok(())
+                })
+                .await?;
+            assert!(matches!(change, SessionMutation::Committed(_)));
+            Ok(())
+        };
+        let session = create(client, &base, &model, None).await?;
+        let id = session["id"].as_str().unwrap();
+        let changed = call(client, "agent", "metadata", json!({
+            "sessionId":id,"expectedRevision":session["revision"],"title":"Service approval","labels":[],
+            "permissions":{"settings":{"access":"workspace_write","requestPermissions":false},"revokeGrants":true}
+        })).await?;
+        assert_eq!(changed["kind"], "committed", "{changed}");
+        for (filename, revoked) in [("allowed.txt", false), ("blocked.txt", true)] {
+            let sent = call(client, "agent", "send", json!({
+                "sessionId":id,"message":format!("Write {filename}")
+            })).await?;
+            let (request, reply) = provider.next().await?;
+            assert!(has_tool(&request, "exec"), "{request}");
+            let input = json!({"path":filename,"content":"approved write"});
+            reply.send_plan(tool_response("exec", json!({
+                "code":format!("text(await tools.Write({input}));"),"yield_time_ms":30000
+            })));
+            let approval = await_service_approval(client, id).await?;
+            if revoked {
+                revoke(id).await?;
+            }
+            allow_service_approval(client, id, approval["requestId"].as_str().unwrap()).await?;
+            let (request, reply) = provider.next().await?;
+            let path = base.join("workspace").join(filename);
+            if revoked {
+                let result = request["messages"].as_array().unwrap().iter().rev()
+                    .find(|message| message["role"] == "tool").ok_or("missing Write result")?;
+                assert!(result["content"].as_str().unwrap().contains(
+                    "Tool is outside this Run's current permission ceiling"
+                ), "{result}");
+                assert!(!tokio::fs::try_exists(path).await?);
+            } else {
+                assert_eq!(tokio::fs::read_to_string(path).await?, "approved write");
+            }
+            reply.reply_text("Done.");
+            quiescent_message(client, id, &sent["messageId"]).await?;
+        }
+
+        let session = create(client, &base, &model, None).await?;
+        let id = session["id"].as_str().unwrap();
+        call(client, "agent", "send", json!({
+            "sessionId":id,"message":"Keep the request open until tool access changes."
+        })).await?;
+        let (request, reply) = provider.next().await?;
+        assert!(has_tool(&request, "exec"), "{request}");
+        let redirect = || TurnPlan::http_error(
+            HttpErrorSpec::plain(307, "replay request").with_header("location", "/v1/chat/completions"),
+        );
+        reply.send_plan(redirect());
+        let (replayed, reply) = provider.next().await?;
+        assert_eq!(request, replayed);
+        let history = owner.durable.session_history(owner.run_owner(), id.into());
+        let cut = history.capture().await?;
+        let run = history.latest(&cut).await?.ok_or("missing replayed Run")?.run;
+        let attempt = history.view_at(&cut, run).await?.current_attempt.ok_or("missing replayed attempt")?;
+        let mut changes = owner.durable.subscribe()?;
+        revoke(id).await?;
+        reply.send_plan(redirect());
+        let interrupted = async {
+            loop {
+                let view = owner.durable.frontier(run).await?;
+                if let Some(diagnostic) = &view.attempts[&attempt].interrupted {
+                    assert!(diagnostic.contains("selected tool Write is outside current authority"), "{diagnostic}");
+                    assert_eq!(view.attempts[&attempt].cleanup, OperationCleanup::Confirmed);
+                    return Ok(());
+                }
+                changes.changed().await?;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = provider.requests.recv() => Err("revoked replay reached the provider".into()),
+            result = interrupted => result,
+        }
+    }))
+    .catch_unwind()
+    .await;
+    let cleanup = rig.finish().await;
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    match outcome {
+        Ok(result) => result?,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preset_role_survives_automatic_history_compaction() -> TestResult<()> {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)

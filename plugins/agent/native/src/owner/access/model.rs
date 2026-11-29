@@ -23,6 +23,7 @@ use crate::owner::driver::{
     same_tool_contract, source_authority_changed, tool_contract_digest, validate_tool_digest,
 };
 use maka_agent_engine::{PreparedModel, RunError};
+use maka_agent_facts::composition::CompositionSurface;
 use maka_agent_facts::durable::RequestSpec;
 use std::collections::BTreeMap;
 
@@ -63,23 +64,26 @@ impl RunAccess {
     pub(in crate::owner) async fn authorize_request_tools(
         self: &Arc<Self>,
         request: &RequestSpec,
+        surface: &CompositionSurface,
         model: &PreparedModel,
         cancellation: &CancellationToken,
     ) -> Result<(), RunError> {
-        self.owner()
-            .map_err(RunError::InvalidInput)?
+        let owner = self.owner().map_err(RunError::InvalidInput)?;
+        owner
             .require_execution(&self.execution.session_id)
             .await
             .map_err(RunError::InvalidInput)?;
-        let view = self.fresh().await.map_err(RunError::InvalidInput)?;
         let current = self.live_configuration().await?;
-        let owner = self.owner().map_err(RunError::InvalidInput)?;
         let selection = owner
-            .selection_snapshot(&owner.durable, view.run, &view.spec.tool_selection)
+            .selection_snapshot(
+                &owner.durable,
+                self.execution.run_id,
+                &self.spec.tool_selection,
+            )
             .await?;
         let (mcp, mode) = self.current_model_tools(&current.workspace)?;
         let catalog = owner.run_catalog(self.clone(), &mcp, &selection)?;
-        let catalog = Self::select_live_tools(&catalog, &current, view.spec.tool_discovery);
+        let catalog = Self::select_live_tools(&catalog, &current, self.spec.tool_discovery);
         let availability = maka_tools::availability::Availability::new(
             catalog.clone(),
             maka_tools::availability::LoadedTools::new(owner.durable.cells().reader(
@@ -96,10 +100,10 @@ impl RunAccess {
                 cancellation.clone(),
             )
             .await?;
-        self.validate_model_tools_with_selection(
+        self.validate_model_tools(
             request,
-            None,
-            Some(&selection),
+            surface,
+            &selection,
             &catalog,
             &bound.all(),
             &mcp,
@@ -218,69 +222,28 @@ impl RunAccess {
         ))
     }
 
-    pub(in crate::owner) async fn validate_model_tools(
-        self: &Arc<Self>,
-        request: &RequestSpec,
-        surface: &maka_agent_facts::composition::CompositionSurface,
-        raw: &maka_tools::ToolCatalog,
-        bound: &maka_tools::ToolCatalog,
-        mcp: &crate::mcp::Catalog,
-        mode: maka_agent_facts::execution::ToolMode,
-    ) -> Result<(), RunError> {
-        self.validate_model_tools_with_selection(
-            request,
-            Some(surface),
-            None,
-            raw,
-            bound,
-            mcp,
-            mode,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
-    async fn validate_model_tools_with_selection(
-        self: &Arc<Self>,
+    pub(in crate::owner) async fn validate_model_tools(
+        &self,
         request: &RequestSpec,
-        surface: Option<&maka_agent_facts::composition::CompositionSurface>,
-        selection: Option<&crate::tools::SelectionSnapshot>,
+        surface: &CompositionSurface,
+        selection: &crate::tools::SelectionSnapshot,
         raw: &maka_tools::ToolCatalog,
         bound: &maka_tools::ToolCatalog,
         mcp: &crate::mcp::Catalog,
         mode: maka_agent_facts::execution::ToolMode,
     ) -> Result<(), RunError> {
-        let view = self.fresh().await.map_err(RunError::InvalidInput)?;
         let owner = self.owner().map_err(RunError::InvalidInput)?;
-        let loaded_surface;
-        let surface = match surface {
-            Some(surface) => surface,
-            None => {
-                loaded_surface = owner
-                    .run_content(view.run, &request.composition.surface)
-                    .await?;
-                &loaded_surface
-            }
-        };
         validate_tool_digest(request, surface)?;
         let current = self.live_configuration().await?;
-        let loaded;
-        let selection = match selection {
-            Some(selection) => selection,
-            None => {
-                loaded = owner
-                    .selection_snapshot(&owner.durable, view.run, &view.spec.tool_selection)
-                    .await?;
-                &loaded
-            }
-        };
+        let run = self.execution.run_id;
         let code = mode == maka_agent_facts::execution::ToolMode::CodeMode;
         let contracts: BTreeMap<String, String> = if code {
             if let Some(reference) = &request.tool_contracts {
-                owner.run_content(view.run, reference).await?
+                owner.run_content(run, reference).await?
             } else {
                 let provenance: serde_json::Value =
-                    owner.run_content(view.run, &request.provenance).await?;
+                    owner.run_content(run, &request.provenance).await?;
                 match provenance.get("toolContracts") {
                     Some(value) => serde_json::from_value(value.clone()).map_err(RunError::Json)?,
                     // Empty tool contracts are omitted instead of writing an empty "{}" blob.
