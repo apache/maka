@@ -9851,7 +9851,7 @@ async fn side_chat_cannot_bring_a_link_to_a_removed_main_conversation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn side_chat_uses_the_confirmed_parent_model_selection() {
+async fn side_chat_waits_for_the_parent_model_selection_to_commit() {
     let mut fx = side_chat_fixture_on(false, false, Os::Ios, 1);
     let mut choose = watch_native_menu_items(&mut fx.app, |_| {});
     fx.open_main();
@@ -9861,19 +9861,23 @@ async fn side_chat_uses_the_confirmed_parent_model_selection() {
     assert!(!fx.app.screen().enabled("id:chat-keyboard-model").unwrap());
     assert!(fx.mutations.try_recv().is_err());
 
-    let backend = selection["backend"].clone();
-    *fx.backend.lock().unwrap() = backend.clone();
-    commit.resolve(json!({"value":{"kind":"committed","session":{
-        "id":"main","title":"Main Chat","kind":"agent","revision":42,"backend":backend,
-        "branch":null,"workspace":{"path":"/work"}
-    }}}));
-    fx.app.wait_for("text:New side model").unwrap();
     fx.app.press("label:Quote >> nth=0").unwrap();
     fx.app.press("label:Ask Side Question").unwrap();
     fx.app
         .type_text("label:Message composer", "Use the just-selected model")
         .unwrap();
     fx.app.press("label:Send message").unwrap();
+    assert!(
+        fx.mutations.try_recv().is_err(),
+        "forked before the model selection committed"
+    );
+
+    let backend = selection["backend"].clone();
+    *fx.backend.lock().unwrap() = backend.clone();
+    commit.resolve(json!({"value":{"kind":"committed","session":{
+        "id":"main","title":"Main Chat","kind":"agent","revision":42,"backend":backend,
+        "branch":null,"workspace":{"path":"/work"}
+    }}}));
     let (input, fork) = fx.mutation("fork").await;
     // The fork re-observes after the model change.
     assert_eq!(input["expectedRevision"], 43);
