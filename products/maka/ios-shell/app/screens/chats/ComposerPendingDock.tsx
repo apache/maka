@@ -314,13 +314,15 @@ export function ComposerPendingDock(props: {
                             </View>
                           </View>
                           <View style={actions}>
-                            <DockAction
-                              label={tr('Edit')}
-                              disabled={ctrl.sending()}
-                              onPress={() => {
-                                if (ctrl.editPendingSend(send().id)) props.focusComposer();
-                              }}
-                            />
+                            <If when={send().state === 'failed' || ctrl.isRoom()}>
+                              <DockAction
+                                label={tr('Edit')}
+                                disabled={ctrl.sending()}
+                                onPress={() => {
+                                  if (ctrl.editPendingSend(send().id)) props.focusComposer();
+                                }}
+                              />
+                            </If>
                             <If when={send().state === 'failed'}>
                               <DockAction
                                 label={tr('Retry')}

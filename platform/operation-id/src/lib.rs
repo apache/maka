@@ -17,15 +17,23 @@
  * under the License.
  */
 
-/// Derive the durable Room post ID from the compact JSON encoding of the
-/// admitted operation reference. The Host sends those same bytes in Prepared.
-pub fn room_post(session: &str, encoded_reference: &[u8]) -> Option<String> {
-    use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256};
 
+pub fn operation(session: &str, reference: &[u8]) -> Option<String> {
     let (namespace, local) = session.rsplit_once('_')?;
     if local.len() != 32 || !local.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    let digest = hex::encode(Sha256::digest(encoded_reference));
-    Some(format!("m_{namespace}_{}", &digest[..32]))
+    let digest = hex::encode(Sha256::digest(reference));
+    Some(format!("{namespace}_{}", &digest[..32]))
+}
+
+pub fn room_post(session: &str, reference: &[u8]) -> Option<String> {
+    Some(format!("m_{}", operation(session, reference)?))
+}
+
+/// Agent sends from the same operation can target different sessions.
+pub fn agent_send_key(operation: &str, session: &str) -> String {
+    let target = hex::encode(Sha256::digest(session.as_bytes()));
+    format!("{operation}_{}", &target[..16])
 }

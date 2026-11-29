@@ -353,14 +353,14 @@ export async function hostMutate<T = unknown>(
     generation,
     secret,
     progressId,
-    prepareRoomPost,
+    prepareMessage,
     onProgress,
   }: {
     rootId?: string;
     generation?: number;
     secret?: string;
     progressId?: string;
-    prepareRoomPost?: boolean;
+    prepareMessage?: 'agent' | 'room';
     onProgress?: ProgressListener;
   } = {},
 ): Promise<T> {
@@ -398,7 +398,7 @@ export async function hostMutate<T = unknown>(
         input,
         secret,
         progressId: onProgress ? progressId : undefined,
-        prepareRoomPost,
+        prepareMessage,
       },
       onProgress || chatMutation ? { timeout: 0 } : undefined,
     )) as { value: T } | { notSubmitted: string };

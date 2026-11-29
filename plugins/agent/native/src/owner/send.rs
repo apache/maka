@@ -443,8 +443,7 @@ impl Owner {
         operation: &maka_plugin_core::operation::RecoveryRef,
         target: &str,
     ) -> String {
-        let target = hex::encode(Sha256::digest(target.as_bytes()));
-        format!("{}_{}", self.operation_id(operation), &target[..16])
+        maka_operation_id::agent_send_key(&self.operation_id(operation), target)
     }
 
     pub(super) async fn prepare_agent_send(
