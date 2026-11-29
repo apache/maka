@@ -71,10 +71,10 @@ enum PhysicalCleanup {
 }
 
 struct OriginalBatch {
+    // The final change is the result or observation acknowledged to the driver.
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
     artifacts: Vec<maka_agent_facts::event::ProjectionArtifactWrite>,
-    fact: FactId,
     observation: Option<OperationReply>,
     attempted: std::sync::atomic::AtomicBool,
     local: Option<super::LocalCompletion>,
@@ -93,7 +93,6 @@ impl OriginalBatch {
             },
             at,
         );
-        let fact = observed.id;
         Ok(Self {
             changes: vec![
                 Change::new(
@@ -107,7 +106,6 @@ impl OriginalBatch {
             ],
             contents: content.into_iter().collect(),
             artifacts: vec![],
-            fact,
             observation: Some(reply),
             attempted: std::sync::atomic::AtomicBool::new(false),
             local: None,
@@ -118,7 +116,7 @@ impl OriginalBatch {
         &self,
         state: &maka_agent_state::Store,
         access: &RunAccess,
-    ) -> Result<(), RunError> {
+    ) -> Result<RecordedFact, RunError> {
         use std::sync::atomic::Ordering;
         let run = access.execution().run_id;
         let mut submit = !self.attempted.swap(true, Ordering::SeqCst);
@@ -148,7 +146,9 @@ impl OriginalBatch {
                     }
                 };
                 match committed {
-                    Ok(_) => return Ok(()),
+                    Ok(mut commit) => {
+                        return Ok(commit.facts.pop().expect("committed original evidence"));
+                    }
                     Err(error)
                         if matches!(
                             error.underlying(),
@@ -159,7 +159,7 @@ impl OriginalBatch {
             }
             // One FIFO barrier and one SQL snapshot for the complete original
             // batch. Mixing individual reads could manufacture a partial view.
-            let publication = state
+            let mut publication = state
                 .publication(
                     run,
                     self.changes.iter().map(|change| change.id).collect(),
@@ -185,7 +185,7 @@ impl OriginalBatch {
             {
                 return Err(StoreError::EventConflict.into());
             }
-            return Ok(());
+            return Ok(publication.facts.pop().expect("verified original evidence"));
         }
     }
 }
@@ -649,8 +649,7 @@ impl OriginalEffects {
         }
         material.observation = batch.observation.clone();
         material.batch = Some(batch);
-        self.publish_material(&mut material).await?;
-        let fact = material.batch.as_ref().expect("original T2 material").fact;
+        let committed = self.publish_material(&mut material).await?;
         material.acknowledged = true;
         let custody = if matches!(material.physical, PhysicalCleanup::Confirmed) {
             material.custody.take()
@@ -663,9 +662,14 @@ impl OriginalEffects {
         if released {
             self.release(&original);
         }
-        Ok(DispatchOutcome::Recorded { fact })
+        Ok(DispatchOutcome::Recorded {
+            original: committed,
+        })
     }
-    async fn publish_material(&self, material: &mut OriginalEffect) -> Result<(), RunError> {
+    async fn publish_material(
+        &self,
+        material: &mut OriginalEffect,
+    ) -> Result<RecordedFact, RunError> {
         let result = material
             .batch
             .as_ref()
@@ -957,8 +961,9 @@ async fn prepare_local_result(
     let at = UnixMillis(now().try_into().expect("Unix milliseconds"));
     let execution = execution.clone();
     let key = key.clone();
+    let operation_binding_confirmed = result.operation_binding_confirmed();
     // The original worker retains its physical leases across this CPU work.
-    let (changes, contents, artifacts, fact, observation) =
+    let (changes, contents, projection_artifacts, observation) =
         tokio::task::spawn_blocking(move || {
             let mut normalized = result
                 .into_durable(
@@ -1030,13 +1035,15 @@ async fn prepare_local_result(
             })?;
             let mut changes = vec![];
             if let Some(reply) = stored {
-                changes.push(Change::new(
-                    Fact::ToolOriginalBound {
-                        tool: key.clone(),
-                        reference: reply.reference.clone(),
-                    },
-                    at,
-                ));
+                if !operation_binding_confirmed {
+                    changes.push(Change::new(
+                        Fact::ToolOriginalBound {
+                            tool: key.clone(),
+                            reference: reply.reference.clone(),
+                        },
+                        at,
+                    ));
+                }
                 changes.push(Change::new(
                     Fact::OperationObserved {
                         tool: key.clone(),
@@ -1065,17 +1072,15 @@ async fn prepare_local_result(
                     at,
                 ));
             }
-            let fact = changes.last().expect("original return evidence").id;
             let contents = std::iter::once(blob).chain(content).collect();
-            Ok::<_, RunError>((changes, contents, normalized.artifacts, fact, observation))
+            Ok::<_, RunError>((changes, contents, normalized.artifacts, observation))
         })
         .await
         .map_err(|error| RunError::Internal(error.to_string()))??;
     Ok(OriginalBatch {
         changes,
         contents,
-        artifacts,
-        fact,
+        artifacts: projection_artifacts,
         observation,
         attempted: std::sync::atomic::AtomicBool::new(false),
         local: None,

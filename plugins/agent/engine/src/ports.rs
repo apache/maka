@@ -120,12 +120,12 @@ pub enum ToolValidation {
 }
 #[expect(
     clippy::large_enum_variant,
-    reason = "Dispatch transfers the original operation reply inline without a separate allocation per observation"
+    reason = "Dispatch transfers committed evidence and original replies without a separate allocation"
 )]
 pub enum DispatchOutcome {
     /// Original worker already committed its evidence, even if this observer was dropped.
     Recorded {
-        fact: FactId,
+        original: RecordedFact,
     },
     Original(OperationReply),
     /// Positive proof from this actual Host admission, not a timeout or absent row.

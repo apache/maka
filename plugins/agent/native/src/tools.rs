@@ -1040,7 +1040,7 @@ impl Service {
                 Some(approval) => (approval, (selection.method == "writeStdin").then_some(base)),
                 None => (base, None),
             };
-            let capsule = access
+            let (capsule, bound) = access
                 .native_call(
                     context.clone(),
                     selection.name.clone(),
@@ -1201,6 +1201,10 @@ impl Service {
                         observation,
                     })
                 }
+                (Ok(result), _) => Ok(match bound.tool_original_binding() {
+                    Some(reference) => result.with_confirmed_operation_binding(reference),
+                    None => result,
+                }),
                 (result, _) => result,
             }
         })

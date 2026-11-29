@@ -38,7 +38,7 @@ use maka_plugin_core::{
 };
 use tokio_util::sync::CancellationToken;
 
-struct BoundCall {
+pub(crate) struct BoundCall {
     access: Arc<RunAccess>,
     call: ToolCallContext,
     target: AuthorizationObligation,
@@ -55,7 +55,7 @@ impl RunAccess {
         file_approval_base: Option<maka_sandbox::Sandbox>,
         cancellation: CancellationToken,
         computer: bool,
-    ) -> Result<Arc<NativeCallContext>, ToolError> {
+    ) -> Result<(Arc<NativeCallContext>, Arc<BoundCall>), ToolError> {
         let target = self.target_for_context(&call).await?;
         self.check_tool(&call, &tool).await?;
         let bound = Arc::new(BoundCall {
@@ -67,11 +67,12 @@ impl RunAccess {
             cancellation,
             host_original: Default::default(),
         });
-        Ok(Arc::new(if computer {
-            NativeCallContext::Computer(bound)
+        let capsule = Arc::new(if computer {
+            NativeCallContext::Computer(bound.clone())
         } else {
-            NativeCallContext::Agent(bound)
-        }))
+            NativeCallContext::Agent(bound.clone())
+        });
+        Ok((capsule, bound))
     }
     pub(crate) async fn computer_output(&self, id: String) -> Result<Option<Vec<u8>>, ToolError> {
         let owner = self.owner().map_err(ToolError::Failed)?;
@@ -112,6 +113,13 @@ impl RunAccess {
     }
 }
 impl BoundCall {
+    pub(crate) fn tool_original_binding(&self) -> Option<&RecoveryRef> {
+        match &self.target {
+            AuthorizationObligation::Tool { .. } => self.host_original.get(),
+            _ => None,
+        }
+    }
+
     fn id(&self, action: &str, operation: &str) -> FactId {
         let digest = Sha256::digest(
             serde_json::to_vec(&(&self.call.execution, &self.target, action, operation))

@@ -1789,12 +1789,7 @@ impl Engine {
                         .await?;
                         live.observed.insert(key);
                     }
-                    Ok(DispatchOutcome::Recorded { fact }) => {
-                        let original = self.store.fact(run, fact).await?.ok_or_else(|| {
-                            RunError::Internal(
-                                "tool worker acknowledged an absent original fact".into(),
-                            )
-                        })?;
+                    Ok(DispatchOutcome::Recorded { original }) => {
                         let matches = match &original.fact {
                             Fact::LocalToolReturned { tool, .. }
                             | Fact::HostToolResultRecorded { tool, .. }
@@ -1802,7 +1797,7 @@ impl Engine {
                             | Fact::OperationObserved { tool, .. } => tool == &key,
                             _ => false,
                         };
-                        if !matches {
+                        if original.run != run || !matches {
                             return Err(RunError::Internal(
                                 "tool worker acknowledged evidence for another original operation"
                                     .into(),

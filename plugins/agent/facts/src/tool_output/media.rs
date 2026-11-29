@@ -25,6 +25,7 @@ use crate::{
     attachment::StorageRef,
     event::ProjectionArtifactWrite,
 };
+use maka_plugin_core::operation::RecoveryRef;
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -39,6 +40,7 @@ pub struct ToolSuccess {
     pub(crate) is_error: bool,
     loaded_tools: BTreeSet<String>,
     display_budget_chars: Option<usize>,
+    operation_binding_confirmed: bool,
 }
 
 #[derive(Debug)]
@@ -86,6 +88,7 @@ impl From<ToolSuccessValue> for ToolSuccess {
             is_error: false,
             loaded_tools: BTreeSet::new(),
             display_budget_chars: None,
+            operation_binding_confirmed: false,
         }
     }
 }
@@ -122,6 +125,23 @@ impl ToolSuccess {
     pub fn with_display_budget_chars(mut self, display_budget_chars: usize) -> Self {
         self.display_budget_chars = Some(display_budget_chars);
         self
+    }
+
+    /// Carry the worker's confirmed binding only for the exact operation in this result.
+    pub fn with_confirmed_operation_binding(mut self, reference: &RecoveryRef) -> Self {
+        let output = match &self.value {
+            ToolSuccessValue::Output(output)
+            | ToolSuccessValue::Projected { output, .. }
+            | ToolSuccessValue::Content { output, .. } => output,
+            ToolSuccessValue::Image { .. } => return self,
+        };
+        self.operation_binding_confirmed =
+            matches!(output, ToolOutput::Operation(reply) if &reply.reference == reference);
+        self
+    }
+
+    pub fn operation_binding_confirmed(&self) -> bool {
+        self.operation_binding_confirmed
     }
 
     /// The executor owns authorization and image-header/dimension validation.

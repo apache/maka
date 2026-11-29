@@ -1367,6 +1367,100 @@ async fn unknown_tool_effect_releases_followup_only_after_cleanup() {
     assert!(cleanup.is_empty(), "{cleanup:?}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn not_executed_result_binds_the_original_operation() -> TestResult<()> {
+    use maka_plugin_core::operation::{NotExecutedProof, RecoveryContract, RecoveryProtocol};
+
+    let mut rig = Rig::new()?;
+    let result = AssertUnwindSafe(async {
+        let session = rig.start().await?;
+        rig.assemble(&session).await?;
+        let attempt = rig.attempt().await?;
+        let (tool, _) = rig.tool(attempt, "Write", "prevented", json!({})).await?;
+        let driver = rig.driver.as_ref().unwrap();
+        let run = driver.access.execution().run_id;
+        let owner = &driver.state.frontier(run).await?.spec.owner;
+        let digest = format!("sha256-{}", "a".repeat(64));
+        let reference = RecoveryRef {
+            source: maka_plugin_core::deployment::DeploymentRef {
+                state_domain: "b".repeat(64),
+                deployment: owner.deployment,
+                revision: 1,
+            },
+            namespace: owner.namespace.clone(),
+            export: "files".into(),
+            method: "write".into(),
+            operation: Uuid::new_v4(),
+            fingerprint: digest.clone(),
+            contract: RecoveryContract {
+                name: "maka.workspace.Files".into(),
+                version: 1,
+                transport: maka_plugin_core::contract::Transport::Local,
+                digest,
+            },
+            recovery: RecoveryProtocol::JournalV1,
+        };
+        let prevented = |reference| {
+            ToolSuccess::from(ToolOutput::Operation(Box::new(OperationReply {
+                reference,
+                receipt: Receipt::Recorded {
+                    outcome: OperationOutcome::NotExecuted {
+                        proof: NotExecutedProof::ProviderPreventedBeforeStart,
+                    },
+                    cleanup: OperationCleanup::Confirmed,
+                },
+            })))
+            .reporting_error(true)
+        };
+        let fact = super::super::effects::publish_return_for_test(
+            &driver.state,
+            &driver.access,
+            &tool,
+            prevented(reference.clone()),
+            None,
+        )
+        .await?;
+        assert!(matches!(&fact, Fact::HostToolResultRecorded {
+            tool: returned, reference: original, is_error: true, ..
+        } if returned == &tool && original == &reference));
+        let other = RecoveryRef {
+            operation: Uuid::new_v4(),
+            ..reference.clone()
+        };
+        let conflict = super::super::effects::publish_return_for_test(
+            &driver.state,
+            &driver.access,
+            &tool,
+            prevented(other).with_confirmed_operation_binding(&reference),
+            None,
+        )
+        .await;
+        assert!(matches!(conflict, Err(RunError::Store(error))
+            if matches!(error.underlying(), maka_event_log::StoreError::EventConflict)));
+        let view = driver.state.frontier(run).await?;
+        let state = &view.tools[&tool_key(&tool)];
+        assert_eq!(state.original.as_ref(), Some(&reference));
+        assert!(matches!(
+            &state.receipt,
+            Some(Receipt::Recorded {
+                outcome: OperationOutcome::NotExecuted {
+                    proof: NotExecutedProof::ProviderPreventedBeforeStart,
+                },
+                cleanup: OperationCleanup::Confirmed,
+            })
+        ));
+        Ok(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.finish().await;
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 /// Both kinds of ended call: a local tool that returned OutcomeUnknown and a
 /// Host operation whose receipt is Unknown with confirmed cleanup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1409,19 +1503,21 @@ async fn ended_calls_with_unknown_results_reach_the_model_and_settle_the_run() {
             driver.original_effects.clone(),
             released.clone(),
         )?;
-        let DispatchOutcome::Recorded { fact } = rig.complete().await? else {
+        let DispatchOutcome::Recorded { original } = rig.complete().await? else {
             return Err("an unknown local result must be recorded".into());
         };
+        assert_eq!(original.run, run);
+        assert_eq!(
+            driver.state.fact(run, original.id).await?.as_ref(),
+            Some(&original)
+        );
         assert!(matches!(
-            driver
-                .state
-                .fact(run, fact)
-                .await?
-                .map(|recorded| recorded.fact),
-            Some(Fact::LocalToolReturned {
+            &original.fact,
+            Fact::LocalToolReturned {
+                tool,
                 settlement: ToolSettlement::Unknown,
                 ..
-            })
+            } if tool == &local
         ));
         // The call returned, so it holds no resources once its return is durable.
         assert!(released.load(Ordering::SeqCst));

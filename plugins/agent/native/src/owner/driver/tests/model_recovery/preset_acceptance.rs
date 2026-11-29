@@ -1039,6 +1039,19 @@ async fn read_only_writes_ask_for_permission() -> TestResult<()> {
         let notes = std::fs::read_to_string(workspace.join("notes.md"))
             .map_err(|error| format!("read notes.md: {error}; Write result: {write}"))?;
         assert_eq!(notes, "approved", "{write}");
+        let run = owner.durable.latest_run(id.into()).await?.ok_or("missing Write run")?;
+        let facts = owner.durable.history(run, 0, 256).await?;
+        let bindings: Vec<_> = facts.iter().filter_map(|fact| match &fact.fact {
+            Fact::ToolOriginalBound { tool, reference } => Some((fact.revision, tool, reference)),
+            _ => None,
+        }).collect();
+        let [(bound_at, tool, reference)] = bindings.as_slice() else {
+            return Err(format!("expected exactly one Write binding, got {bindings:?}").into());
+        };
+        assert!(facts.iter().any(|fact| fact.revision > *bound_at
+            && matches!(&fact.fact, Fact::HostToolResultRecorded {
+                tool: returned, reference: original, is_error: false, ..
+            } if returned == *tool && original == *reference)));
 
         // On Linux the sandbox must mount an existing target for an exact writable path.
         let shell_file = workspace.join("shell.txt");
