@@ -6179,8 +6179,8 @@ fn workspace_host_state(revision: u64, name: &str) -> Value {
     })
 }
 
-#[test]
-fn unified_diff_file_paths_follow_git_quoting_and_file_headers() {
+#[tokio::test]
+async fn unified_diff_file_paths_follow_git_quoting_and_file_headers() {
     let bundle = Bundle::source(include_str!(concat!(env!("OUT_DIR"), "/parse-diff.js")).into())
         .with_capabilities_json(Some(r#"{"host":true}"#))
         .unwrap();
@@ -6189,8 +6189,8 @@ fn unified_diff_file_paths_follow_git_quoting_and_file_headers() {
     channel.handle("test.diffFiles", move |mut call| {
         send.send(call.take_data()).unwrap();
     });
-    let mut config = EngineConfig::new(bundle);
-    config.host = channel;
+    let mut config = engine_config(channel, tokio::runtime::Handle::current());
+    config.app = bundle.into();
     let mut app = Headless::start(config).unwrap();
 
     let cases = [
