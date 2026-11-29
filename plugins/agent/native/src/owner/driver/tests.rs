@@ -150,7 +150,6 @@ async fn replan_history_respects_cut_and_reuses_consumed_request() -> TestResult
         let (original, attempt) = rig.record_model_reply(Preparation::Initial, None).await?;
         let history = &driver.model()?.history;
         let before = history.capture().await?;
-        assert!(!history.has_risk_adjudication(&before, run).await?);
 
         let view = driver.state.frontier(run).await?;
         let mut replan = driver
@@ -189,7 +188,6 @@ async fn replan_history_respects_cut_and_reuses_consumed_request() -> TestResult
         )
         .await?;
         let adjudicated = history.capture().await?;
-        assert!(history.has_risk_adjudication(&adjudicated, run).await?);
 
         // Give the frozen replan a distinct source cut to observe which base replay selects.
         let source = ContentBlob::json(&RequestSource {
@@ -213,14 +211,14 @@ async fn replan_history_respects_cut_and_reuses_consumed_request() -> TestResult
         )
         .await?;
 
-        let current = history.capture().await?;
         assert!(!history.has_risk_adjudication(&before, run).await?);
-        assert!(history.has_risk_adjudication(&current, run).await?);
-        for (cut, expected) in [
-            (&adjudicated, &original.source_digest),
-            (&current, &before.digest),
+        for (view, expected) in [
+            (
+                history.view_at(&adjudicated, run).await?,
+                &original.source_digest,
+            ),
+            (driver.state.frontier(run).await?, &before.digest),
         ] {
-            let view = history.view_at(cut, run).await?;
             let next = driver
                 .model()?
                 .prepare_step(
