@@ -525,9 +525,9 @@ function Overlay(props: {
           >
             <Text style={{ fontSize: 14, lineHeight: 20, color: C.text }}>
               {failure()!.permission
-                ? tr(
-                    'Allow Maka under Screen & System Audio Recording in System Settings, then take the screenshot again.',
-                  )
+                ? tr('permissionSetup.enable', {
+                    permission: tr('Screen & System Audio Recording'),
+                  })
                 : tr('The screenshot failed: {reason}', { reason: failure()!.message })}
             </Text>
             <If when={failure()!.permission}>

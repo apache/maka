@@ -29,6 +29,7 @@ export type DesktopStatus =
       supported: true;
       application: string;
       canReveal: boolean;
+      bundlePath?: string | null;
       canRestart: boolean;
       microphone: Microphone;
       accessibility: boolean;
