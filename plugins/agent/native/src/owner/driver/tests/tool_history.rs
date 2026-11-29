@@ -6140,7 +6140,7 @@ async fn recall_jump_anchors_verify_for_executor_deltas_and_hidden_facts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() {
-    use maka_agent_engine::preparation;
+    use maka_agent_engine::{RunError, preparation};
     use maka_agent_facts::model::prompt_source::source::{
         ContentRecipe, MessageRecipe, SourceBytes, ToolOutputRecipe, json as prompt_json,
     };
@@ -6252,7 +6252,8 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
         };
 
         // 1. Snapshot prompt with repeated image A (user + tool) and distinct image B.
-        let live_prompt = build_prompt("system-prefix-v1").await?;
+        let system_text = "a".repeat(8 * 32 * 1024) + &"b".repeat(2 * 32 * 1024);
+        let live_prompt = build_prompt(&system_text).await?;
         let live_model = live_prompt.model();
         let live_identity = live_model.identity().to_owned();
         let snap1 = preparation::snapshot_prompt(
@@ -6274,9 +6275,12 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
         assert_eq!(media1[0].reference(), &expected_ref_a);
         assert_eq!(media1[1].reference(), &expected_ref_b);
         let total_chunk_bytes: u64 = chunks1.iter().map(|c| c.reference().bytes).sum();
+        let metadata_bytes = total_chunk_bytes
+            .checked_sub(system_text.len() as u64)
+            .ok_or("snapshot lost system text bytes")?;
         assert!(
-            total_chunk_bytes < 8 * 1024,
-            "chunks must hold only compact refs, not base64 or raw images (got {total_chunk_bytes} bytes)"
+            metadata_bytes < 8 * 1024,
+            "snapshot metadata grew to {metadata_bytes} bytes"
         );
 
         // 2. Shifting an earlier system-prompt byte must keep media ContentRefs identical.
@@ -6376,6 +6380,8 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
         persist_blobs.extend(chunks1);
         persist_blobs.extend(media1);
         persist_blobs.extend(t_chunks);
+        let history = driver.state.session_history(owner, session.clone());
+        let before_step = history.capture().await?;
         driver
             .state
             .append(
@@ -6395,8 +6401,65 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
         cleanup1.await?;
         t_cleanup.await?;
 
-        let history = driver.state.session_history(owner, session.clone());
         let cut = history.capture().await?;
+        let cancel = CancellationToken::new();
+        let live = || preparation::ContentSource::Live {
+            history: &history,
+            cut: &cut,
+        };
+        preparation::verify_prompt_content(&resources, live(), run, &ref1, &chunk_refs1, &cancel)
+            .await?;
+
+        let mut wrong_length = chunk_refs1.clone();
+        wrong_length[7].bytes -= 1;
+        wrong_length[9].bytes += 1;
+        for (at_cut, source_run, refs) in [
+            (&before_step, run, chunk_refs1.as_slice()),
+            (&cut, RunId::new(), chunk_refs1.as_slice()),
+            (&cut, run, wrong_length.as_slice()),
+        ] {
+            let error = preparation::verify_prompt_content(
+                &resources,
+                preparation::ContentSource::Live { history: &history, cut: at_cut },
+                source_run,
+                &ref1,
+                refs,
+                &cancel,
+            )
+            .await
+            .expect_err("expected the chunk to be outside the requested source");
+            assert!(matches!(
+                error,
+                RunError::Store(maka_event_log::StoreError::InvalidTransition(ref message))
+                    if message == "content is not owned by this Run within the captured source cut"
+            ), "{error}");
+        }
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            preparation::verify_prompt_content(
+                &resources, live(), run, &ref1, &chunk_refs1, &cancelled,
+            ).await,
+            Err(RunError::Cancelled)
+        ));
+
+        let mut swapped_chunks = chunk_refs1.clone();
+        assert_eq!(swapped_chunks[1].bytes, swapped_chunks[9].bytes);
+        assert_ne!(swapped_chunks[1], swapped_chunks[9]);
+        swapped_chunks.swap(1, 9);
+        let swapped_error = preparation::restore_prompt(
+            io()?, resources.clone(), &history, &cut, run, &ref1,
+            &swapped_chunks, &media_refs1, &layout1, &cancel,
+        )
+        .await
+        .err()
+        .ok_or("restore accepted reordered chunks")?;
+        assert!(matches!(
+            swapped_error,
+            RunError::Preparation(ref cause)
+                if cause.to_string() == "frozen prompt content digest or length differs from its reference"
+        ), "{swapped_error}");
+
         let restored = preparation::restore_prompt(
             io()?,
             resources.clone(),
@@ -6419,6 +6482,10 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
         let budget = work.budget();
         let mut observed_media = Vec::new();
         let mut messages = restored.recipes().ok_or("restored recipes missing")?.open(0);
+        let Some(MessageRecipe::System { content, .. }) = messages.next().await? else {
+            return Err("expected ordered system text in restored prompt".into());
+        };
+        assert!(prompt_json::text_eq(&content, &system_text, budget.clone()).await?);
         while let Some(msg) = messages.next().await? {
             match msg {
                 MessageRecipe::User { content, .. } => {

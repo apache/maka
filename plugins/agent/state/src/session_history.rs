@@ -53,6 +53,8 @@ pub use metrics::{
     CurrentModelContext, ModelCalibrationSample, ModelRequestRetry, SessionModelMetrics,
 };
 
+pub const CONTENT_READ_BATCH_SIZE: usize = 8;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryScope {
@@ -776,6 +778,34 @@ impl SessionHistory {
             ))
             .await
     }
+    /// Stream a bounded batch in reference order under one read snapshot and cut check.
+    /// The `with_content` callback restrictions apply. Read each blob to EOF for
+    /// hash verification. A consumer error stops the batch and is returned
+    /// separately from store errors.
+    pub async fn with_content_batch<T: Send + 'static>(
+        &self,
+        cut: &HistoryCut,
+        run: RunId,
+        references: &[ContentRef],
+        state: T,
+        consume: impl FnMut(&mut T, &ContentRef, &mut dyn std::io::Read) -> std::io::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<std::io::Result<T>, StoreError> {
+        if !(1..=CONTENT_READ_BATCH_SIZE).contains(&references.len()) {
+            return Err(crate::store::invalid("invalid history content batch size"));
+        }
+        self.data
+            .query(StreamContentBatch {
+                history: self.namespace.clone(),
+                cut: cut.clone(),
+                run,
+                references: references.to_vec(),
+                state,
+                consume,
+            })
+            .await
+    }
     /// Newest-first keyset selection, returned in ascending canonical order.
     /// `next` is an exclusive before-sequence for the next older page.
     pub async fn previous_page(
@@ -957,6 +987,32 @@ where
         sql::with_content(c, &self.0.namespace, &self.1, self.2, &self.3, |blob| {
             (self.4)(blob)
         })
+    }
+}
+struct StreamContentBatch<T, F> {
+    history: HistoryNamespace,
+    cut: HistoryCut,
+    run: RunId,
+    references: Vec<ContentRef>,
+    state: T,
+    consume: F,
+}
+impl<T: Send + 'static, F> Query for StreamContentBatch<T, F>
+where
+    F: FnMut(&mut T, &ContentRef, &mut dyn std::io::Read) -> std::io::Result<()> + Send + 'static,
+{
+    type Output = std::io::Result<T>;
+
+    fn execute(mut self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let mut content = sql::RunContentAtCut::new(c, &self.history, &self.cut, self.run)?;
+        for reference in &self.references {
+            if let Err(error) = content.with_content(reference, |blob| {
+                Ok((self.consume)(&mut self.state, reference, blob))
+            })? {
+                return Ok(Err(error));
+            }
+        }
+        Ok(Ok(self.state))
     }
 }
 struct Previous(SessionHistory, HistoryCut, Option<u64>, u32);

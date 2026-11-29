@@ -1322,13 +1322,69 @@ pub(super) fn with_content<T>(
     reference: &ContentRef,
     consume: impl FnOnce(&mut CheckedBlob<'_, '_>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    let (owner, _) = check_cut(c, history, cut)?;
-    reference.validate().map_err(invalid)?;
-    let row: Option<i64> = c.prepare_cached("SELECT b.id FROM contents b WHERE b.content_sha256=?5 AND COALESCE(b.logical_bytes,length(b.payload))=?6 AND EXISTS(SELECT 1 FROM agent_history_content h WHERE h.owner=?1 AND h.session=?2 AND h.run=?3 AND h.content_id=b.id AND h.first_sequence<=?4 AND (h.inherited=1 OR EXISTS(SELECT 1 FROM agent_run_content p WHERE p.run=h.run AND p.content_id=b.id)))")?.query_row(params![owner,history.session,run.to_string(),bind_u64(cut.through_sequence)?,reference.digest,bind_u64(reference.bytes)?], |r|r.get(0)).optional()?;
-    let row = row.ok_or_else(|| {
-        invalid("content is not owned by this Run within the captured source cut")
-    })?;
-    read_blob(c, row, reference, consume)
+    RunContentAtCut::new(c, history, cut, run)?.with_content(reference, consume)
+}
+
+pub(super) struct RunContentAtCut<'a> {
+    connection: &'a Connection,
+    lookup: rusqlite::CachedStatement<'a>,
+    owner: String,
+    session: &'a str,
+    run: String,
+    through: i64,
+}
+
+impl<'a> RunContentAtCut<'a> {
+    pub(super) fn new(
+        c: &'a Connection,
+        history: &'a HistoryNamespace,
+        cut: &HistoryCut,
+        run: RunId,
+    ) -> Result<Self, StoreError> {
+        let (owner, _) = check_cut(c, history, cut)?;
+        let lookup = c.prepare_cached(
+            "SELECT b.id FROM contents b
+             WHERE b.content_sha256=?5 AND COALESCE(b.logical_bytes,length(b.payload))=?6
+               AND EXISTS(SELECT 1 FROM agent_history_content h
+                          WHERE h.owner=?1 AND h.session=?2 AND h.run=?3 AND h.content_id=b.id
+                            AND h.first_sequence<=?4 AND (h.inherited=1 OR EXISTS(
+                                SELECT 1 FROM agent_run_content p WHERE p.run=h.run AND p.content_id=b.id)))",
+        )?;
+        Ok(Self {
+            connection: c,
+            lookup,
+            owner,
+            session: &history.session,
+            run: run.to_string(),
+            through: bind_u64(cut.through_sequence)?,
+        })
+    }
+
+    pub(super) fn with_content<T>(
+        &mut self,
+        reference: &ContentRef,
+        consume: impl FnOnce(&mut CheckedBlob<'_, '_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        reference.validate().map_err(invalid)?;
+        let row: Option<i64> = self
+            .lookup
+            .query_row(
+                params![
+                    self.owner,
+                    self.session,
+                    self.run,
+                    self.through,
+                    reference.digest,
+                    bind_u64(reference.bytes)?
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let row = row.ok_or_else(|| {
+            invalid("content is not owned by this Run within the captured source cut")
+        })?;
+        read_blob(self.connection, row, reference, consume)
+    }
 }
 pub(super) struct CheckedBlob<'a, 'c> {
     blob: &'a mut maka_event_log::content::ContentReader<'c>,

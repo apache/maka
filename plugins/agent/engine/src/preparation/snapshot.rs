@@ -37,8 +37,9 @@ use maka_agent_facts::{
 };
 use maka_agent_state::{
     ContentBlob, ImmutableContentBody,
-    session_history::{HistoryCut, SessionHistory},
+    session_history::{CONTENT_READ_BATCH_SIZE, HistoryCut, SessionHistory},
 };
+use maka_event_log::StoreError;
 use maka_model::{DirectoryLease, ModelPreparationResources, prompt::Prompt};
 use sha2::{Digest, Sha256};
 use std::{
@@ -283,6 +284,20 @@ pub enum ContentSource<'a> {
     Snapshot(&'a maka_agent_state::session_history::snapshot::Snapshot),
 }
 
+impl ContentSource<'_> {
+    async fn with_content<T: Send + 'static>(
+        &self,
+        run: RunId,
+        reference: &ContentRef,
+        consume: impl FnOnce(&mut dyn Read) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        match self {
+            Self::Live { history, cut } => history.with_content(cut, run, reference, consume).await,
+            Self::Snapshot(snapshot) => snapshot.with_content(run, reference, consume).await,
+        }
+    }
+}
+
 pub async fn verify_prompt_content(
     resources: &ModelPreparationResources,
     source: ContentSource<'_>,
@@ -432,14 +447,7 @@ pub async fn restore_prompt_from(
                     })
                     .map(|()| (buffer, media_hash)))
             };
-            let copied = match &source {
-                ContentSource::Live { history, cut } => {
-                    history.with_content(cut, run, part, consume).await?
-                }
-                ContentSource::Snapshot(snapshot) => {
-                    snapshot.with_content(run, part, consume).await?
-                }
-            };
+            let copied = source.with_content(run, part, consume).await?;
             let (next_buffer, next_hash) = copied.map_err(RunError::preparation)?;
             buffer = next_buffer;
             let actual_digest: [u8; 32] = next_hash.finalize().into();
@@ -504,51 +512,62 @@ async fn transfer_prompt(
     run: RunId,
     reference: &ContentRef,
     chunks: &[ContentRef],
-    mut buffer: ChargedBuffer,
+    buffer: ChargedBuffer,
     arena: Option<&CaptureArena>,
     cancellation: &CancellationToken,
 ) -> Result<ChargedBuffer, RunError> {
-    let mut hash = Sha256::new();
+    let mut state = (buffer, Sha256::new());
     let mut bytes = 0u64;
     let parts = if chunks.is_empty() {
         std::slice::from_ref(reference)
     } else {
         chunks
     };
-    for part in parts {
+    let batch_size = match source {
+        ContentSource::Live { .. } => CONTENT_READ_BATCH_SIZE,
+        ContentSource::Snapshot(_) => 1,
+    };
+    for batch in parts.chunks(batch_size) {
         check(cancellation)?;
-        let arena = arena.cloned();
-        let expected = part.bytes;
-        let cancellation = cancellation.clone();
-        bytes = bytes.checked_add(expected).ok_or_else(overflow)?;
-        if bytes > reference.bytes {
-            return Err(invalid("frozen prompt chunks exceed the original length").into());
-        }
-        let consume = move |reader: &mut dyn Read| {
-            let mut copy = |writer: &mut dyn Write| {
-                copy_content(
-                    reader,
-                    writer,
-                    &mut buffer,
-                    expected,
-                    &mut hash,
-                    &cancellation,
-                )
-            };
-            let result = match arena {
-                Some(arena) => arena.with_writer_sync(|writer| copy(writer)),
-                None => copy(&mut io::sink()),
-            };
-            Ok(result.map(|()| (buffer, hash)))
-        };
-        let copied = match source {
-            ContentSource::Live { history, cut } => {
-                history.with_content(cut, run, part, consume).await?
+        for part in batch {
+            bytes = bytes.checked_add(part.bytes).ok_or_else(overflow)?;
+            if bytes > reference.bytes {
+                return Err(invalid("frozen prompt chunks exceed the original length").into());
             }
-            ContentSource::Snapshot(snapshot) => snapshot.with_content(run, part, consume).await?,
+        }
+        let arena = arena.cloned();
+        let cancellation = cancellation.clone();
+        let consume =
+            move |(buffer, hash): &mut (ChargedBuffer, Sha256), expected, reader: &mut dyn Read| {
+                let mut copy = |writer: &mut dyn Write| {
+                    copy_content(reader, writer, buffer, expected, hash, &cancellation)
+                };
+                match &arena {
+                    Some(arena) => arena.with_writer_sync(|writer| copy(writer)),
+                    None => copy(&mut io::sink()),
+                }
+            };
+        let copied = match source {
+            ContentSource::Live { history, cut } if batch.len() > 1 => {
+                history
+                    .with_content_batch(cut, run, batch, state, move |state, part, reader| {
+                        consume(state, part.bytes, reader)
+                    })
+                    .await?
+            }
+            _ => {
+                let part = &batch[0];
+                let expected = part.bytes;
+                source
+                    .with_content(run, part, move |reader| {
+                        Ok(consume(&mut state, expected, reader).map(|()| state))
+                    })
+                    .await?
+            }
         };
-        (buffer, hash) = copied.map_err(RunError::preparation)?;
+        state = copied.map_err(RunError::preparation)?;
     }
+    let (buffer, hash) = state;
     if bytes != reference.bytes
         || format!("sha256:{}", hex::encode(hash.finalize())) != reference.digest
     {
