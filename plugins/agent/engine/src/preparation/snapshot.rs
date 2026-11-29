@@ -144,69 +144,6 @@ pub async fn snapshot_prompt(
             builder.append_recipe(&message).await?;
         }
         let captured = builder.finish_captured().await?;
-        let work = tokio::select! {
-            biased;
-            _=cancellation.cancelled()=>return Err(RunError::Cancelled),
-            work=resources.acquire_work()=>work?,
-        };
-        let budget = work.budget();
-        let mut reader = captured.bytes.open(budget.clone());
-        let mut buffer = budget.allocate(32 * 1024).await?;
-        let mut hash = Sha256::new();
-        let mut bytes = 0u64;
-        let mut chunks = Vec::new();
-        let mut chunk_bytes = 0;
-        let mut chunk_hash = Sha256::new();
-        loop {
-            check(cancellation)?;
-            let read = reader.read_chunk(buffer).await?;
-            let mut input = &read.buffer.as_ref()[..read.bytes_read];
-            hash.update(input);
-            while !input.is_empty() {
-                let size = input.len().min(CHUNK_BYTES - chunk_bytes);
-                let (head, tail) = input.split_at(size);
-                chunk_hash.update(head);
-                chunk_bytes += size;
-                if chunk_bytes == CHUNK_BYTES {
-                    chunks.push(ContentRef {
-                        digest: format!(
-                            "sha256:{}",
-                            hex::encode(std::mem::take(&mut chunk_hash).finalize())
-                        ),
-                        bytes: chunk_bytes as u64,
-                    });
-                    chunk_bytes = 0;
-                }
-                input = tail;
-            }
-            bytes = bytes
-                .checked_add(read.bytes_read as u64)
-                .ok_or_else(overflow)?;
-            buffer = read.buffer;
-            if read.eof {
-                break;
-            }
-            if read.bytes_read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "frozen prompt source made no progress",
-                )
-                .into());
-            }
-        }
-        if bytes != captured.layout.byte_len {
-            return Err(invalid("frozen prompt length changed").into());
-        }
-        let reference = ContentRef {
-            digest: format!("sha256:{}", hex::encode(hash.finalize())),
-            bytes,
-        };
-        if chunk_bytes != 0 || chunks.is_empty() {
-            chunks.push(ContentRef {
-                digest: format!("sha256:{}", hex::encode(chunk_hash.finalize())),
-                bytes: chunk_bytes as u64,
-            });
-        }
         let (released, done) = tokio::sync::oneshot::channel();
         let cleanup_arena = arena.clone();
         let cleanup_media_arena = captured.media_arena.clone();
@@ -229,51 +166,189 @@ pub async fn snapshot_prompt(
             arena: arena.clone(),
             media_arena: captured.media_arena,
             access: Mutex::new(()),
-            _io: io,
-            _preparation: staging.preparation,
             _directory: staging.directory,
             _source: captured.bytes,
             released: Some(released),
         });
-        let mut start = 0;
-        let chunks = chunks
-            .into_iter()
-            .map(|chunk| {
-                let end = start + chunk.bytes;
-                let data = ArenaChunk {
-                    body: body.clone(),
-                    start,
-                    end,
-                    media: false,
-                };
-                start = end;
-                ContentBlob::prepared(chunk, Arc::new(data))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let media = captured
-            .media_entries
-            .into_iter()
-            .map(|entry| {
-                let data = ArenaChunk {
-                    body: body.clone(),
-                    start: entry.range.start,
-                    end: entry.range.end,
-                    media: true,
-                };
-                ContentBlob::prepared(entry.reference, Arc::new(data))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(FrozenPrompt {
-            reference,
-            chunks,
-            media,
-            layout: captured.layout,
+        freeze_arena(
+            body,
+            captured.layout,
+            captured.media_entries,
             cleanup,
-        })
+            &resources,
+            cancellation,
+        )
+        .await
     }
     .await;
     let media_arena = media_capture.current_arena();
     close_failed_arenas(&arena, media_arena.as_ref(), result).await
+}
+
+/// A sealed, text-only directory over the same arena used by the live request.
+pub struct SharedSnapshot {
+    layout: Layout,
+    arena: CaptureArena,
+}
+
+impl SharedSnapshot {
+    pub(crate) fn new(layout: Layout, arena: CaptureArena) -> Self {
+        Self { layout, arena }
+    }
+
+    pub async fn freeze(
+        self,
+        resources: &ModelPreparationResources,
+        cancellation: &CancellationToken,
+    ) -> Result<FrozenPrompt, RunError> {
+        check(cancellation)?;
+        let chunk_bytes = std::mem::size_of::<ContentBlob>()
+            + std::mem::size_of::<ArenaChunk>()
+            + 2 * std::mem::size_of::<usize>()
+            + "sha256:".len()
+            + 64;
+        let metadata = chunk_count(&self.layout)?
+            .checked_mul(chunk_bytes)
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    std::mem::size_of::<ArenaBody>() + std::mem::size_of::<ArenaReader<'static>>(),
+                )
+            })
+            .ok_or_else(overflow)?;
+        // Wire compilation already promoted the live request. Publication has its
+        // own short-lived staging charge for the chunk directory.
+        let staged = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(RunError::Cancelled),
+            staged = resources.reserve_staging(metadata) => staged?,
+        };
+        let directory = staged.directory(metadata)?;
+        let source = self.arena.pending(0..self.layout.byte_len);
+        let body = Arc::new(ArenaBody {
+            arena: self.arena,
+            media_arena: None,
+            access: Mutex::new(()),
+            _directory: directory,
+            _source: source,
+            released: None,
+        });
+        // Publication owns the chunk leases. The dispatch prompt owns explicit
+        // closure after publication, including its upload cleanup.
+        freeze_arena(
+            body,
+            self.layout,
+            Vec::new(),
+            Box::pin(async { Ok(()) }),
+            resources,
+            cancellation,
+        )
+        .await
+    }
+}
+
+async fn freeze_arena(
+    body: Arc<ArenaBody>,
+    layout: Layout,
+    media_entries: Vec<canonical_prompt::ExternalMediaEntry>,
+    cleanup: FrozenPromptCleanup,
+    resources: &ModelPreparationResources,
+    cancellation: &CancellationToken,
+) -> Result<FrozenPrompt, RunError> {
+    let work = tokio::select! {
+        biased;
+        _=cancellation.cancelled()=>return Err(RunError::Cancelled),
+        work=resources.acquire_work()=>work?,
+    };
+    let budget = work.budget();
+    let mut reader = body._source.open(budget.clone());
+    let mut buffer = budget.allocate(32 * 1024).await?;
+    let mut hash = Sha256::new();
+    let mut bytes = 0u64;
+    let mut chunks = Vec::with_capacity(chunk_count(&layout)?);
+    let mut start = 0;
+    let mut push_chunk = |hash: Sha256, bytes: usize| -> Result<(), RunError> {
+        let bytes = bytes as u64;
+        let end = start + bytes;
+        let data = ArenaChunk {
+            body: body.clone(),
+            start,
+            end,
+            media: false,
+        };
+        start = end;
+        let reference = ContentRef {
+            digest: format!("sha256:{}", hex::encode(hash.finalize())),
+            bytes,
+        };
+        chunks.push(ContentBlob::prepared(reference, Arc::new(data))?);
+        Ok(())
+    };
+    let mut chunk_bytes = 0;
+    let mut chunk_hash = Sha256::new();
+    loop {
+        check(cancellation)?;
+        let read = reader.read_chunk(buffer).await?;
+        let mut input = &read.buffer.as_ref()[..read.bytes_read];
+        hash.update(input);
+        while !input.is_empty() {
+            let size = input.len().min(CHUNK_BYTES - chunk_bytes);
+            let (head, tail) = input.split_at(size);
+            chunk_hash.update(head);
+            chunk_bytes += size;
+            if chunk_bytes == CHUNK_BYTES {
+                push_chunk(std::mem::take(&mut chunk_hash), chunk_bytes)?;
+                chunk_bytes = 0;
+            }
+            input = tail;
+        }
+        bytes = bytes
+            .checked_add(read.bytes_read as u64)
+            .ok_or_else(overflow)?;
+        buffer = read.buffer;
+        if read.eof {
+            break;
+        }
+        if read.bytes_read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "frozen prompt source made no progress",
+            )
+            .into());
+        }
+    }
+    if bytes != layout.byte_len {
+        return Err(invalid("frozen prompt length changed").into());
+    }
+    let reference = ContentRef {
+        digest: format!("sha256:{}", hex::encode(hash.finalize())),
+        bytes,
+    };
+    if chunk_bytes != 0 || bytes == 0 {
+        push_chunk(chunk_hash, chunk_bytes)?;
+    }
+    let media = media_entries
+        .into_iter()
+        .map(|entry| {
+            let data = ArenaChunk {
+                body: body.clone(),
+                start: entry.range.start,
+                end: entry.range.end,
+                media: true,
+            };
+            ContentBlob::prepared(entry.reference, Arc::new(data))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(FrozenPrompt {
+        reference,
+        chunks,
+        media,
+        layout,
+        cleanup,
+    })
+}
+
+fn chunk_count(layout: &Layout) -> io::Result<usize> {
+    usize::try_from(layout.byte_len.div_ceil(CHUNK_BYTES as u64).max(1)).map_err(|_| overflow())
 }
 
 pub enum ContentSource<'a> {
@@ -627,8 +702,6 @@ struct ArenaBody {
     arena: CaptureArena,
     media_arena: Option<CaptureArena>,
     access: Mutex<()>,
-    _io: PreparationIo,
-    _preparation: Arc<RequestPreparation>,
     _directory: DirectoryLease,
     _source: SourceBytes,
     released: Option<tokio::sync::oneshot::Sender<()>>,
@@ -637,11 +710,9 @@ impl Drop for ArenaBody {
     fn drop(&mut self) {
         // Borrowed readers cannot outlive this final content owner. CAS hits,
         // which need no reader at all, follow this same release boundary.
-        let _ = self
-            .released
-            .take()
-            .expect("live frozen prompt body")
-            .send(());
+        if let Some(released) = self.released.take() {
+            let _ = released.send(());
+        }
     }
 }
 struct ArenaChunk {
@@ -930,6 +1001,133 @@ mod tests {
         effects.settle().await.unwrap();
         lease.finish();
         std::fs::rename(renamed, marker).unwrap();
+        root.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_snapshot_preserves_system_and_tool_history_in_resident_and_backed_arenas() {
+        let (_dir, root, lease, effects) = open_io().await;
+        let resources = ModelPreparationResources::new(PreparationPolicy {
+            staging_bytes: 256 * 1024,
+            ..PreparationPolicy::default()
+        })
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let io = PreparationIo::new(&lease.store()).unwrap();
+        let system_text = Arc::new("Continue \"carefully\".\n工具".to_owned());
+        let system = crate::prepared_prompt::OwnedOverlay::system(system_text.clone());
+
+        for (output, stays_resident) in [
+            ("small result".into(), true),
+            ("payload\n".repeat(8192), false),
+        ] {
+            let body = [
+                Message::user("pinned context"),
+                Message::Assistant {
+                    content: vec![AssistantPart::ToolCall {
+                        tool_call_id: "call-1".into(),
+                        tool_name: "lookup".into(),
+                        input: serde_json::json!({"key": "雪"}).into(),
+                        provider_executed: None,
+                        provider_options: None,
+                    }],
+                    provider_options: None,
+                },
+                Message::tool("call-1", "lookup", ToolOutput::ErrorText(output)),
+            ];
+            let preparation = RequestPreparation::new(resources.reserve_staging(0).await.unwrap());
+            let resident = CaptureArena::reserve_prefix(&preparation, &resources).unwrap();
+            let arena = CaptureArena::new(io.clone(), resident).await.unwrap();
+            let mut builder = Builder::new(
+                arena.clone(),
+                resources.clone(),
+                preparation.clone(),
+                cancel.clone(),
+            )
+            .unwrap();
+            for (i, message) in body.iter().enumerate() {
+                builder.append(message.clone(), i == 0).await.unwrap();
+            }
+            let (captured, layout) = builder
+                .finish_with_system(Some(&system.recipe()))
+                .await
+                .unwrap();
+            assert_eq!(
+                arena.resident_capacity().await.unwrap() != 0,
+                stays_resident
+            );
+            let layout = layout.unwrap();
+            let mut prompt = PreparedPrompt::from_canonical(
+                captured.prompt,
+                arena.clone(),
+                resources.clone(),
+                preparation.clone(),
+                captured.resident_bytes,
+            );
+            prompt
+                .initialize_overlays(Some(system_text.clone()), false, None)
+                .await
+                .unwrap();
+            let (_, legacy_chunks, legacy_media, legacy_layout, legacy_cleanup) =
+                snapshot_prompt(io.clone(), resources.clone(), &prompt.model(), &cancel)
+                    .await
+                    .unwrap()
+                    .into_parts();
+            assert_eq!(layout.identity, legacy_layout.identity);
+            assert_eq!(layout.breakdown, legacy_layout.breakdown);
+            drop((legacy_chunks, legacy_media));
+            legacy_cleanup.await.unwrap();
+
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            assert!(matches!(
+                SharedSnapshot::new(layout.clone(), arena.clone())
+                    .freeze(&resources, &cancelled)
+                    .await,
+                Err(RunError::Cancelled)
+            ));
+            let (_, chunks, media, layout, cleanup) = SharedSnapshot::new(layout, arena.clone())
+                .freeze(&resources, &cancel)
+                .await
+                .unwrap()
+                .into_parts();
+            drop((chunks, media));
+            cleanup.await.unwrap();
+
+            let restored =
+                canonical_prompt::restore(arena.clone(), resources.clone(), layout, Arc::from([]))
+                    .await
+                    .unwrap();
+            let work = resources.acquire_work().await.unwrap();
+            let budget = work.budget();
+            let mut recipes = restored.recipes().unwrap().open(0);
+            let expected = std::iter::once(Message::System {
+                content: (*system_text).clone(),
+                provider_options: None,
+            })
+            .chain(body);
+            for (i, message) in expected.enumerate() {
+                let recipe = recipes.next().await.unwrap().unwrap();
+                assert_eq!(recipe.is_pinned_memory(), i == 1);
+                let mut json = Vec::new();
+                crate::history::serialize_source::message(
+                    &recipe,
+                    &budget,
+                    &cancel,
+                    &mut |bytes| json.write_all(bytes),
+                    &mut |_, _| unreachable!(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(serde_json::from_slice::<Message>(&json).unwrap(), message);
+            }
+            assert!(recipes.next().await.unwrap().is_none());
+            prompt.close().await.unwrap();
+        }
+        drop(io);
+        effects.seal().unwrap();
+        effects.settle().await.unwrap();
+        lease.finish();
         root.close().await.unwrap();
     }
 

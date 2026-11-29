@@ -5412,11 +5412,12 @@ mod model_recovery {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prepared_model_request_survives_package_rebuild_and_settles_on_rejection()
     -> TestResult<()> {
-        use maka_agent_engine::{DriverExit, Engine, ports::Preparation};
+        use maka_agent_engine::{DriverExit, Engine, ports::Preparation, preparation};
         use std::sync::atomic::AtomicUsize;
 
         for same_adapter in [true, false] {
             let mut rig = Rig::new()?;
+            rig.model_overrides = json!({"llama3.2":{"apiProtocol":"openai-chat-completions"}});
             let session = rig.start().await?;
             rig.assemble_model(
                 &session,
@@ -5431,13 +5432,15 @@ mod model_recovery {
             let driver = rig.driver.as_ref().unwrap();
             let run = driver.access.execution().run_id;
             let view = driver.state.frontier(run).await?;
+            let model = driver.model()?;
+            let before = model.history.capture().await?;
             let mut prepared = driver
                 .model()?
                 .prepare_step(
                     &view,
                     Preparation::Initial,
                     driver,
-                    PrepareStepFor::Publication,
+                    PrepareStepFor::Dispatch,
                 )
                 .await?;
             let step = prepared.request.step;
@@ -5452,6 +5455,35 @@ mod model_recovery {
                 prepared.contents,
             )
             .await?;
+            // Dispatch must rebuild the wire from the durable bytes after losing the live arena.
+            prepared
+                .prompt
+                .ok_or("live dispatch prompt missing")?
+                .close()
+                .await?;
+            let frozen: Value = serde_json::from_slice(
+                &driver.state.content(run, prepared.request.request).await?,
+            )?;
+            let denied = preparation::verify_prompt_content(
+                &model.resources,
+                preparation::ContentSource::Live {
+                    history: &model.history,
+                    cut: &before,
+                },
+                run,
+                &serde_json::from_value(frozen["prompt"].clone())?,
+                &serde_json::from_value::<Vec<_>>(frozen["promptChunks"].clone())?,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(
+                matches!(
+                    denied,
+                    Err(RunError::Store(maka_event_log::StoreError::InvalidTransition(ref message)))
+                        if message == "content is not owned by this Run within the captured source cut"
+                ),
+                "{denied:?}"
+            );
 
             let driver = Arc::get_mut(rig.driver.as_mut().unwrap())
                 .ok_or("driver shared before dispatch")?;

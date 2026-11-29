@@ -871,23 +871,6 @@ impl DriverModel {
             rendered.push_str(section);
         }
         let rendered = Arc::new(rendered);
-        let mut prompt = if purpose == ModelPurpose::Summary {
-            Box::pin(messages.finish()).await?
-        } else {
-            Box::pin(preparation::prepare_prompt(
-                messages,
-                &settings,
-                &self.cancellation,
-                Some(rendered.clone()),
-                purpose,
-                None,
-            ))
-            .await?
-        };
-        let continuation = match &input {
-            RunInput::Continuation { claim, .. } if view.steps.is_empty() => Some(claim),
-            _ => None,
-        };
         let mut retain_prompt = matches!(target, PrepareStepFor::Dispatch)
             && purpose == ModelPurpose::Main
             && matches!(
@@ -895,6 +878,32 @@ impl DriverModel {
                 maka_model::ProviderKind::OpenaiChatCompletions
                     | maka_model::ProviderKind::OpenaiCompatible { .. }
             );
+        let (mut prompt, shared_snapshot) = if retain_prompt {
+            Box::pin(preparation::prepare_dispatch_prompt(
+                messages,
+                &settings,
+                &self.cancellation,
+                rendered.clone(),
+            ))
+            .await?
+        } else if purpose == ModelPurpose::Summary {
+            (Box::pin(messages.finish()).await?, None)
+        } else {
+            let prompt = Box::pin(preparation::prepare_prompt(
+                messages,
+                &settings,
+                &self.cancellation,
+                Some(rendered.clone()),
+                purpose,
+                None,
+            ))
+            .await?;
+            (prompt, None)
+        };
+        let continuation = match &input {
+            RunInput::Continuation { claim, .. } if view.steps.is_empty() => Some(claim),
+            _ => None,
+        };
         let prepared = Box::pin(async {
             // The replay digest covers the logical prompt before tool-dependent wire preparation.
             let logical_prompt_digest = continuation
@@ -953,21 +962,26 @@ impl DriverModel {
                 .await?;
                 }
             }
-            let snapshot = preparation::snapshot_prompt(
-                self.preparation_io()?,
-                self.resources.clone(),
-                &request.request.prompt,
-                &self.cancellation,
-            )
-            .await?;
-            let (prompt_content, chunks, media, layout, cleanup) = snapshot.into_parts();
+            let shared = shared_snapshot.is_some();
+            let (prompt_content, chunks, media, layout, cleanup) = match shared_snapshot {
+                Some(snapshot) => snapshot.freeze(&self.resources, &self.cancellation).await?,
+                None => preparation::snapshot_prompt(
+                    self.preparation_io()?,
+                    self.resources.clone(),
+                    &request.request.prompt,
+                    &self.cancellation,
+                )
+                .await?,
+            }.into_parts();
             retain_prompt &= media.is_empty();
-            let cleanup_evidence = self.cleanup.clone();
-            self.workers.spawn(async move {
-                if let Err(error) = cleanup.await {
-                    cleanup_evidence.observe(&error);
-                }
-            });
+            if !shared {
+                let cleanup_evidence = self.cleanup.clone();
+                self.workers.spawn(async move {
+                    if let Err(error) = cleanup.await {
+                        cleanup_evidence.observe(&error);
+                    }
+                });
+            }
             let mut frozen = FrozenInput {
                 continuing: preflight.map(|_| self.source.accepted.clone()),
                 accepted: source.accepted.clone(),

@@ -467,6 +467,12 @@ fn invalid() -> io::Error {
     )
 }
 
+fn logical_prefix() -> Sha256 {
+    let mut prefix = Sha256::new();
+    prefix.update(b"maka.logical-prefix\0");
+    prefix
+}
+
 /// Positions describe bytes only. Storage custody and pinning belong to the caller.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layout {
@@ -534,8 +540,6 @@ impl Builder {
     ) -> io::Result<Self> {
         let owner: Arc<dyn Send + Sync> =
             Arc::new(preparation.plan_directory(Self::resident_bytes())?);
-        let mut prefix = Sha256::new();
-        prefix.update(b"maka.logical-prefix\0");
         Ok(Self {
             store: Store {
                 arena,
@@ -549,7 +553,7 @@ impl Builder {
             tail: u64::MAX,
             last_non_system_stable: None,
             mcp: McpSet::default(),
-            prefix,
+            prefix: logical_prefix(),
             breakdown: PreparedContextBreakdown::default(),
         })
     }
@@ -558,6 +562,9 @@ impl Builder {
     }
     pub fn needs_continuation_cue(&self) -> bool {
         self.last_non_system_stable == Some(false)
+    }
+    pub fn has_media(&self) -> bool {
+        self.breakdown.counts.media != 0
     }
     pub fn resident_bytes() -> usize {
         std::mem::size_of::<Self>() + std::mem::size_of::<Directory>() + 4096
@@ -686,26 +693,69 @@ impl Builder {
         Ok(())
     }
     pub async fn finish_captured(self) -> io::Result<CapturedPrompt> {
+        self.finish_with_system(None).await.map(|(body, _)| body)
+    }
+
+    pub async fn finish_with_system(
+        mut self,
+        system: Option<&MessageRecipe>,
+    ) -> io::Result<(CapturedPrompt, Option<Layout>)> {
         self.check()?;
         let count = self.count;
         let mut tail = self.tail;
+        let identity = hex::encode(self.prefix.clone().finalize());
+        let breakdown = self.breakdown.clone();
+        let system = if let Some(recipe) = system {
+            self.append_recipe(recipe).await?;
+            Some(self.tail)
+        } else {
+            None
+        };
+        let frozen_count = self.count;
         let cancellation = self.cancellation.clone();
-        let (index_offset, byte_len) = self
+        let (table, byte_len, frozen_identity) = self
             .store
             .arena
             .with_writer(move |writer| {
-                let bytes = (count as u64).checked_mul(8).ok_or_else(overflow)?;
+                let bytes = (frozen_count as u64).checked_mul(8).ok_or_else(overflow)?;
                 let table = writer.reserve_zeroed(bytes)?.start;
+                let body_offset = table + u64::from(system.is_some()) * 8;
                 for index in (0..count).rev() {
                     if cancellation.is_cancelled() {
                         return Err(crate::preparation_cancelled("prompt indexing cancelled"));
                     }
-                    writer.write_at(table + index as u64 * 8, &tail.to_le_bytes())?;
+                    writer.write_at(body_offset + index as u64 * 8, &tail.to_le_bytes())?;
                     let mut previous = [0; 8];
                     writer.read_exact_at(tail + 19 * 8, &mut previous)?;
                     tail = u64::from_le_bytes(previous);
                 }
-                Ok((table, writer.position()))
+                // Replay determines the System text. Its record is written last, but
+                // the frozen index and commitment chain put it first.
+                let frozen_identity = if let Some(system) = system {
+                    writer.write_at(table, &system.to_le_bytes())?;
+                    let mut prefix = logical_prefix();
+                    let mut previous = u64::MAX;
+                    for index in 0..frozen_count {
+                        if cancellation.is_cancelled() {
+                            return Err(crate::preparation_cancelled("prompt indexing cancelled"));
+                        }
+                        let mut offset = [0; 8];
+                        writer.read_exact_at(table + index as u64 * 8, &mut offset)?;
+                        let offset = u64::from_le_bytes(offset);
+                        let mut commitment = [0; 32];
+                        writer.read_exact_at(offset + 11 * 8, &mut commitment)?;
+                        prefix.update(commitment);
+                        let mut link = [0; 40];
+                        link[..32].copy_from_slice(&prefix.clone().finalize());
+                        link[32..].copy_from_slice(&previous.to_le_bytes());
+                        writer.write_at(offset + 15 * 8, &link)?;
+                        previous = offset;
+                    }
+                    Some(hex::encode(prefix.finalize()))
+                } else {
+                    None
+                };
+                Ok((table, writer.position(), frozen_identity))
             })
             .await?;
         self.store.arena.seal().await?;
@@ -723,12 +773,20 @@ impl Builder {
         };
         let layout = Layout {
             version,
-            message_count: self.count,
-            index_offset,
+            message_count: count,
+            index_offset: table + u64::from(system.is_some()) * 8,
             byte_len,
-            identity: hex::encode(self.prefix.finalize()),
-            breakdown: self.breakdown,
+            identity,
+            breakdown,
         };
+        let frozen_layout = frozen_identity.map(|identity| Layout {
+            version: 3,
+            message_count: frozen_count,
+            index_offset: table,
+            byte_len,
+            identity,
+            breakdown: self.breakdown,
+        });
         let mut store = self.store;
         store.inspection = false;
         let bytes = store.bytes(0..byte_len);
@@ -738,14 +796,17 @@ impl Builder {
             .checked_add(media_dir_bytes)
             .and_then(|bytes| bytes.checked_add(arena_bytes))
             .ok_or_else(overflow)?;
-        Ok(CapturedPrompt {
-            prompt,
-            layout,
-            bytes,
-            resident_bytes,
-            media_arena,
-            media_entries,
-        })
+        Ok((
+            CapturedPrompt {
+                prompt,
+                layout,
+                bytes,
+                resident_bytes,
+                media_arena,
+                media_entries,
+            },
+            frozen_layout,
+        ))
     }
 }
 /// Verify every external media record in the prompt directory against `expected_media`

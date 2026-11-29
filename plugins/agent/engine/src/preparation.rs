@@ -136,7 +136,16 @@ impl PromptBuilder {
     }
 
     pub async fn finish(self) -> Result<PreparedPrompt, RunError> {
-        let captured = match self.builder.finish_captured().await {
+        self.finish_with_system(None)
+            .await
+            .map(|(prompt, _)| prompt)
+    }
+
+    async fn finish_with_system(
+        self,
+        system: Option<&maka_agent_facts::model::prompt_source::source::MessageRecipe>,
+    ) -> Result<(PreparedPrompt, Option<SharedSnapshot>), RunError> {
+        let (captured, layout) = match self.builder.finish_with_system(system).await {
             Ok(captured) => captured,
             Err(error) => {
                 let original = RunError::from(error);
@@ -146,13 +155,15 @@ impl PromptBuilder {
                 });
             }
         };
-        Ok(PreparedPrompt::from_canonical(
+        let snapshot = layout.map(|layout| SharedSnapshot::new(layout, self.arena.clone()));
+        let prompt = PreparedPrompt::from_canonical(
             captured.prompt,
             self.arena,
             self.resources,
             self.preparation,
             captured.resident_bytes,
-        ))
+        );
+        Ok((prompt, snapshot))
     }
 }
 
@@ -164,7 +175,41 @@ pub async fn prepare_prompt(
     purpose: ModelPurpose,
     instruction: Option<Arc<String>>,
 ) -> Result<PreparedPrompt, RunError> {
-    let mut prompt = builder.finish().await?;
+    let prompt = builder.finish().await?;
+    initialize_prompt(prompt, settings, cancellation, system, purpose, instruction).await
+}
+
+/// Initial and tool-continuation Chat requests keep their capture through publication
+/// and dispatch. Text-only requests can also publish their frozen bytes from it.
+pub async fn prepare_dispatch_prompt(
+    builder: PromptBuilder,
+    settings: &PromptSettings<'_>,
+    cancellation: &CancellationToken,
+    system: Arc<String>,
+) -> Result<(PreparedPrompt, Option<SharedSnapshot>), RunError> {
+    let recipe = (!builder.builder.has_media())
+        .then(|| crate::prepared_prompt::OwnedOverlay::system(system.clone()).recipe());
+    let (prompt, snapshot) = builder.finish_with_system(recipe.as_ref()).await?;
+    let prompt = initialize_prompt(
+        prompt,
+        settings,
+        cancellation,
+        Some(system),
+        ModelPurpose::Main,
+        None,
+    )
+    .await?;
+    Ok((prompt, snapshot))
+}
+
+async fn initialize_prompt(
+    mut prompt: PreparedPrompt,
+    settings: &PromptSettings<'_>,
+    cancellation: &CancellationToken,
+    system: Option<Arc<String>>,
+    purpose: ModelPurpose,
+    instruction: Option<Arc<String>>,
+) -> Result<PreparedPrompt, RunError> {
     let result = async {
         prompt
             .initialize_overlays(system, purpose == ModelPurpose::Summary, instruction)
@@ -356,8 +401,8 @@ pub fn prepare_request(
 mod snapshot;
 pub use crate::history::canonical_prompt::Layout as FrozenPromptLayout;
 pub use snapshot::{
-    ContentSource, FrozenPrompt, restore_prompt, restore_prompt_from, snapshot_prompt,
-    verify_prompt_content,
+    ContentSource, FrozenPrompt, SharedSnapshot, restore_prompt, restore_prompt_from,
+    snapshot_prompt, verify_prompt_content,
 };
 mod media_source;
 pub use media_source::MediaSource;
