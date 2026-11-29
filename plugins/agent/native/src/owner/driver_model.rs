@@ -2680,7 +2680,7 @@ impl DriverModel {
         original_cells: &BTreeMap<maka_agent_facts::cells::CellId, FrozenCellKnowledge>,
         evidence: maka_agent_facts::tool_output::AcceptedToolResult,
         vision: bool,
-        archive: Option<(FactId, &maka_agent_facts::model::ModelToolCall)>,
+        inline_return: Option<&[u8]>,
     ) -> Result<maka_model::prompt::ToolOutput, RunError> {
         use maka_agent_facts::tool_output::AcceptedToolResult;
         use maka_model::prompt::ToolOutput;
@@ -2700,7 +2700,7 @@ impl DriverModel {
                 result: Some(result),
                 ..
             } => {
-                self.returned_projection(reader, view, through, &result, archive, vision)
+                self.returned_projection(reader, view, through, &result, inline_return, vision)
                     .await?
             }
             AcceptedToolResult::Operation {

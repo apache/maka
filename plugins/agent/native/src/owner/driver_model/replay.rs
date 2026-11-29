@@ -453,11 +453,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                     Ok(())
                 })
             }
-            Fact::ToolResultAccepted {
-                tool,
-                result,
-                outcome,
-            } => Box::pin(async move {
+            Fact::ToolResultAccepted { tool, outcome, .. } => Box::pin(async move {
                 let key = (driver.live_replay(reader, view.run)
                     && restriction.is_none()
                     && matches!(outcome, AcceptedResult::Succeeded | AcceptedResult::Failed))
@@ -486,16 +482,15 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 )) {
                             ToolOutput::Json(json!({"gap": FRESH_READ}))
                         } else {
-                            let evidence = reader.decode(view.run, result).await?;
                             driver
-                                .project_accepted(
+                                .project_accepted_fact(
                                     reader,
                                     view,
                                     after,
                                     original_cells,
-                                    evidence,
+                                    fact,
+                                    &call,
                                     vision,
-                                    Some((fact.id, &call)),
                                 )
                                 .await?
                         };

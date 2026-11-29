@@ -64,6 +64,7 @@ pub enum ToolResultSource {
     Provider(JsonSource),
 }
 pub struct ReturnedToolSource {
+    envelope: JsonSource,
     body: JsonSource,
     reader: Option<ToolResultReader>,
 }
@@ -194,6 +195,10 @@ impl ToolResultSource {
 }
 
 impl ReturnedToolSource {
+    pub fn into_envelope(self) -> JsonSource {
+        self.envelope
+    }
+
     /// Extract the compact v59 `Field::Receipt` string for a `StoredCellReturn`
     /// without materializing large inline results.
     pub async fn compact_cell_receipt(
@@ -833,7 +838,42 @@ impl ToolResultReader {
         reference: &ContentRef,
         budget: Arc<dyn SourceBudget>,
     ) -> io::Result<ToolResultSource> {
-        let mut source = self.source(reference).await?;
+        let source = self.source(reference).await?;
+        self.classify_result(fact, reference, source, None, budget)
+            .await
+    }
+
+    /// Classify the result and retain the original evidence for typed replay.
+    pub async fn result_for_replay(
+        &self,
+        fact: &Fact,
+        reference: &ContentRef,
+        inline_limit: usize,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<(JsonSource, ToolResultSource)> {
+        let original = self
+            .source_with_inline_limit(reference, Some(inline_limit))
+            .await?;
+        let selected = self
+            .classify_result(
+                fact,
+                reference,
+                original.clone(),
+                Some(inline_limit),
+                budget,
+            )
+            .await?;
+        Ok((original, selected))
+    }
+
+    async fn classify_result(
+        &self,
+        fact: &Fact,
+        reference: &ContentRef,
+        mut source: JsonSource,
+        inline_limit: Option<usize>,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<ToolResultSource> {
         let mut returned = matches!(
             fact,
             Fact::LocalToolReturned { .. }
@@ -913,7 +953,9 @@ impl ToolResultReader {
                 || json::text_eq(&kind, "host", budget.clone()).await?
             {
                 let reference = reference_value(present(result)?, &budget).await?;
-                source = self.source(&reference).await?;
+                source = self
+                    .source_with_inline_limit(&reference, inline_limit)
+                    .await?;
                 returned = true;
             } else if json::text_eq(&kind, "observed_operation", budget.clone()).await? {
                 source = self
@@ -926,7 +968,9 @@ impl ToolResultReader {
                     source = present(reply)?.source;
                 } else {
                     let reference = reference_value(result, &budget).await?;
-                    source = self.source(&reference).await?;
+                    source = self
+                        .source_with_inline_limit(&reference, inline_limit)
+                        .await?;
                     returned = true;
                 }
             } else if json::text_eq(&kind, "provider", budget.clone()).await? {
@@ -965,7 +1009,7 @@ impl ToolResultReader {
         }
         if returned {
             return Ok(ToolResultSource::Returned(
-                Self::read_return(&source, Some(self.clone()), budget).await?,
+                Self::read_return(source, Some(self.clone()), budget).await?,
             ));
         }
         Ok(ToolResultSource::Direct(source))
@@ -977,40 +1021,35 @@ impl ToolResultReader {
         budget: Arc<dyn SourceBudget>,
     ) -> io::Result<ToolResultSource> {
         Ok(ToolResultSource::Returned(
-            Self::read_return(&envelope, None, budget).await?,
+            Self::read_return(envelope, None, budget).await?,
         ))
     }
 
-    /// Keep a bounded original envelope available for both archive inspection and replay.
-    pub async fn returned_at(
+    async fn source_with_inline_limit(
         &self,
         reference: &ContentRef,
-        inline_limit: usize,
-        budget: Arc<dyn SourceBudget>,
-    ) -> io::Result<(ReturnedToolSource, JsonSource)> {
-        let envelope = if reference.bytes <= inline_limit as u64 {
-            let size = reference.bytes as usize;
-            let bytes = self
-                .with_content(reference, move |reader| {
-                    let mut bytes = vec![0; size];
-                    reader.read_exact(&mut bytes)?;
-                    Ok(bytes)
-                })
-                .await?;
-            JsonSource::new(SourceBytes::Inline(bytes.into()))
-        } else {
-            self.source(reference).await?
-        };
-        let returned = Self::read_return(&envelope, Some(self.clone()), budget).await?;
-        Ok((returned, envelope))
+        inline_limit: Option<usize>,
+    ) -> io::Result<JsonSource> {
+        if !inline_limit.is_some_and(|limit| reference.bytes <= limit as u64) {
+            return self.source(reference).await;
+        }
+        let size = reference.bytes as usize;
+        let bytes = self
+            .with_content(reference, move |reader| {
+                let mut bytes = vec![0; size];
+                reader.read_exact(&mut bytes)?;
+                Ok(bytes)
+            })
+            .await?;
+        Ok(JsonSource::new(SourceBytes::Inline(bytes.into())))
     }
 
     async fn read_return(
-        envelope: &JsonSource,
+        envelope: JsonSource,
         reader: Option<Self>,
         budget: Arc<dyn SourceBudget>,
     ) -> io::Result<ReturnedToolSource> {
-        let [version, body] = json::fields(envelope, &["schemaVersion", "body"], budget.clone())
+        let [version, body] = json::fields(&envelope, &["schemaVersion", "body"], budget.clone())
             .await?
             .try_into()
             .expect("one field per requested name");
@@ -1018,6 +1057,7 @@ impl ToolResultReader {
             return Err(invalid("unsupported canonical ToolReturn schema"));
         }
         Ok(ReturnedToolSource {
+            envelope,
             body: present(body)?.source,
             reader,
         })

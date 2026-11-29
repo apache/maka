@@ -33,46 +33,42 @@ use maka_agent_state::{
 };
 use maka_model::prompt::ToolOutput;
 
-const MAX_INLINE_RETURN_BYTES: usize = 8 * 1024;
+const MAX_INLINE_REPLAY_BYTES: usize = 8 * 1024;
 
 impl DriverModel {
-    pub(super) async fn returned_projection(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn project_accepted_fact(
         &self,
         reader: &HistorySource<'_>,
         view: &RunView,
         through: u64,
-        result: &ContentRef,
-        archive: Option<(FactId, &ModelToolCall)>,
+        original_cells: &BTreeMap<maka_agent_facts::cells::CellId, FrozenCellKnowledge>,
+        fact: &RecordedFact,
+        call: &ModelToolCall,
         vision: bool,
     ) -> Result<ToolOutput, RunError> {
-        let media = reader.media_source(
-            maka_agent_state::artifacts::ArtifactScope {
-                owner: view.spec.owner.clone(),
-                session: view.spec.session_id.clone(),
-                run: view.run,
-                through,
+        let Fact::ToolResultAccepted { result, .. } = &fact.fact else {
+            return Err(RunError::InvalidInput(
+                "archive source is not an accepted tool result".into(),
+            ));
+        };
+        let work = self.resources.acquire_work().await?;
+        let budget = work.budget();
+        let failed = |error: std::io::Error| {
+            if error.kind() == std::io::ErrorKind::Interrupted && self.cancellation.is_cancelled() {
+                RunError::Cancelled
+            } else {
+                RunError::Preparation(error)
             }
-            .into(),
-        );
-        let inline = if let Some((id, call)) = archive {
-            let work = self.resources.acquire_work().await?;
-            let budget = work.budget();
-            let failed = |error: std::io::Error| {
-                if error.kind() == std::io::ErrorKind::Interrupted
-                    && self.cancellation.is_cancelled()
-                {
-                    RunError::Cancelled
-                } else {
-                    RunError::Preparation(error)
-                }
-            };
-            // The byte limit only bounds the shared read. Referenced results and
-            // small display budgets still go through the original archive codec.
-            let (returned, envelope) = reader
-                .tool_result_reader(view.run, &self.cancellation)
-                .returned_at(result, MAX_INLINE_RETURN_BYTES, budget.clone())
-                .await
-                .map_err(failed)?;
+        };
+        // Legacy Operation evidence can embed a large receipt alongside the
+        // original return ref. Classify it before any typed decode.
+        let (original, selected) = reader
+            .tool_result_reader(view.run, &self.cancellation)
+            .result_for_replay(&fact.fact, result, MAX_INLINE_REPLAY_BYTES, budget.clone())
+            .await
+            .map_err(failed)?;
+        let inline = if let ToolResultSource::Returned(returned) = selected {
             let fields = returned.fields(budget.clone()).await.map_err(failed)?;
             let projection = fields
                 .projection(budget.clone())
@@ -90,20 +86,29 @@ impl DriverModel {
                 .await
                 .map_err(failed)?;
             let archived = prepare_source_projection(
-                id.to_string(),
+                fact.id.to_string(),
                 call.id.clone(),
                 call.name.clone(),
                 projection,
                 display_budget.unwrap_or(MAX_PAGE_CHARS),
-                budget,
+                budget.clone(),
                 &self.cancellation,
             )
             .await
             .map_err(failed)?;
-            drop(work);
             if let Some(archived) = archived {
+                drop(budget);
+                drop(work);
                 return preparation::project_durable_projection(
-                    media,
+                    reader.media_source(
+                        maka_agent_state::artifacts::ArtifactScope {
+                            owner: view.spec.owner.clone(),
+                            session: view.spec.session_id.clone(),
+                            run: view.run,
+                            through,
+                        }
+                        .into(),
+                    ),
                     &archived,
                     is_error,
                     view.spec.language,
@@ -113,15 +118,42 @@ impl DriverModel {
                 )
                 .await;
             }
-            match envelope.into_bytes() {
+            match returned.into_envelope().into_bytes() {
                 SourceBytes::Inline(bytes) => Some(bytes),
                 SourceBytes::Source(_) => None,
             }
         } else {
             None
         };
+        drop(budget);
+        drop(work);
+        let evidence = match original.into_bytes() {
+            SourceBytes::Inline(bytes) => serde_json::from_slice(&bytes).map_err(RunError::Json)?,
+            SourceBytes::Source(_) => reader.decode(view.run, result).await?,
+        };
+        self.project_accepted(
+            reader,
+            view,
+            through,
+            original_cells,
+            evidence,
+            vision,
+            inline.as_deref(),
+        )
+        .await
+    }
+
+    pub(super) async fn returned_projection(
+        &self,
+        reader: &HistorySource<'_>,
+        view: &RunView,
+        through: u64,
+        result: &ContentRef,
+        inline: Option<&[u8]>,
+        vision: bool,
+    ) -> Result<ToolOutput, RunError> {
         let returned: ToolReturn<StoredToolResult> = match inline {
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(RunError::Json)?,
+            Some(bytes) => serde_json::from_slice(bytes).map_err(RunError::Json)?,
             None => reader.decode(view.run, result).await?,
         };
         returned
@@ -147,7 +179,15 @@ impl DriverModel {
             }
         };
         preparation::project_returned_tool_from(
-            media,
+            reader.media_source(
+                maka_agent_state::artifacts::ArtifactScope {
+                    owner: view.spec.owner.clone(),
+                    session: view.spec.session_id.clone(),
+                    run: view.run,
+                    through,
+                }
+                .into(),
+            ),
             &body,
             view.spec.language,
             vision,
