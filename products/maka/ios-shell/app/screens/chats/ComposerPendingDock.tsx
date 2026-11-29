@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { trimHostWhitespace } from '../../hostText';
 import {
   Clipboard,
   createMotion,
@@ -31,13 +32,9 @@ import {
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Button, ContextMenu, Input } from 'nsh/base';
+import { Button, Input } from 'nsh/base';
 import { tr } from '../../locale';
-import {
-  sendPreview,
-  trimHostWhitespace,
-  type createConversationController,
-} from '../../state/chat';
+import { sendPreview, type createConversationController } from '../../state/chat';
 import { showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { motion, spacing, type } from '../../theme/tokens';
@@ -97,26 +94,6 @@ function DockAction(props: {
         {props.label}
       </Text>
     </Button>
-  );
-}
-
-export function QueueSendMenu(props: {
-  trigger: JSX.Element;
-  onQueue?: () => void;
-  disabled: boolean;
-}) {
-  return (
-    <If when={props.onQueue !== undefined} else={props.trigger}>
-      <ContextMenu
-        trigger={props.trigger}
-        items={[
-          { id: 'queue', label: tr('Add to queue'), icon: 'text.append', disabled: props.disabled },
-        ]}
-        onSelect={() => {
-          if (!props.disabled) props.onQueue?.();
-        }}
-      />
-    </If>
   );
 }
 

@@ -18,6 +18,7 @@
  */
 
 import { approvalOutcome, approvalRejectionError } from '../approval';
+import { trimHostWhitespace } from '../hostText';
 import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
 import {
   hostMutate,
@@ -40,6 +41,8 @@ import {
   type AgentQueueMutationResult,
   type AgentRun,
   type AgentObservation,
+  type AgentExecution,
+  type ServiceMethods,
   type AgentQueue,
   type AgentRoomMessage,
   type AgentSession,
@@ -52,6 +55,7 @@ import {
 } from '../bridge';
 import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
 import { activeHostInfo, hostById, showToast } from './hostPool';
+import { createGoalController } from './goal';
 import { dismissInboxRequest, refreshHostInbox } from './inbox';
 import { hapticNotification, hapticSelection } from './preferences';
 import { listHostModels, refreshHostSessions } from './sessions';
@@ -63,7 +67,33 @@ import {
   readDefaultModel,
 } from './settings/models';
 import { settingsRpc } from './settings/rpc';
-import { tr } from '../locale';
+import { tr, type MessageKey } from '../locale';
+
+type AgentOutput<M extends keyof ServiceMethods['agent']> = ServiceMethods['agent'][M]['output'];
+type RunTarget = {
+  rootId: string;
+  generation: number;
+  sessionId: string;
+  runId: AgentRun['runId'];
+};
+
+const continuationRejected: Record<
+  Extract<AgentOutput<'continueRun'>, { kind: 'rejected' }>['reason'],
+  MessageKey
+> = {
+  closed: 'Maka is shutting down. Try again after it restarts.',
+  archived: 'Restore this conversation to continue it.',
+  busy: 'Wait for the current reply and queue to finish.',
+  source_missing: 'There is no stopped reply to continue.',
+  source_changed: 'The conversation changed. Send a new message instead.',
+  source_not_terminal: 'Wait for this reply to finish before continuing.',
+  already_continued: 'This reply has already been continued.',
+  workspace_changed: 'The workspace changed. Send a new message instead.',
+  safety_check_failed: 'This reply can’t be continued safely. Send a new message instead.',
+};
+
+const isStoppedExecution = ({ state }: AgentExecution) =>
+  state.kind === 'failed' || state.kind === 'cancelled';
 import {
   consumeAttachments,
   conversationKey,
@@ -90,13 +120,19 @@ export const backendKey = (backend: AgentBackendPreference) =>
           backend.selection.executor,
           backend.selection.settings?.runtime ?? null,
           backend.selection.settings?.model ?? null,
+          backend.selection.settings?.thinkingLevel ?? null,
         ],
   );
 
 export const displayModelKey = (backend: AgentBackendPreference) =>
   backend.kind === 'model'
     ? JSON.stringify(['model', backend.connectionId, backend.modelId])
-    : backendKey(backend);
+    : JSON.stringify([
+        'executor',
+        backend.selection.executor,
+        backend.selection.settings.runtime ?? null,
+        backend.selection.settings.model ?? null,
+      ]);
 
 export function compareHistoryRows(
   a: Pick<AgentHistoryChunk, 'order'>,
@@ -117,6 +153,8 @@ export interface HistoryRow {
 }
 
 const chunkEnd = (chunk: AgentHistoryChunk) => chunk.offset + Buffer.byteLength(chunk.text, 'utf8');
+const historyOrderKey = (chunk: AgentHistoryChunk) =>
+  chunk.order.path.join('/') + ':' + String(chunk.order.itemIndex);
 
 function sameHistoryField(a: AgentHistoryChunk, b: AgentHistoryChunk) {
   return (
@@ -127,30 +165,42 @@ function sameHistoryField(a: AgentHistoryChunk, b: AgentHistoryChunk) {
 }
 
 export function assembleHistoryRows(chunks: readonly AgentHistoryChunk[]): HistoryRow[] {
-  const rows: HistoryRow[] = [];
-  for (const chunk of chunks) {
-    const row = rows.at(-1);
-    if (
-      row &&
-      chunk.offset > 0 &&
-      chunkEnd(row.last) === chunk.offset &&
-      sameHistoryField(row.first, chunk)
-    ) {
-      row.text += chunk.text;
-      row.last = chunk;
-    } else {
-      rows.push({
-        key:
-          row && sameHistoryField(row.first, chunk)
-            ? row.key + ':' + chunk.offset
-            : chunk.order.path.join('/') + ':' + String(chunk.order.itemIndex),
-        first: chunk,
-        last: chunk,
-        text: chunk.text,
-      });
+  return coalesceHistoryRows(
+    chunks.map((chunk) => ({
+      key: historyOrderKey(chunk),
+      first: chunk,
+      last: chunk,
+      text: chunk.text,
+    })),
+  );
+}
+
+export function coalesceHistoryRows(rows: HistoryRow[]): HistoryRow[] {
+  const compare = (a: HistoryRow, b: HistoryRow) =>
+    compareHistoryRows(a.first, b.first) || a.first.offset - b.first.offset;
+  if (rows.some((row, i) => i > 0 && compare(rows[i - 1], row) > 0)) rows.sort(compare);
+  const merged: HistoryRow[] = [];
+  for (const row of rows) {
+    const previous = merged.at(-1);
+    if (!previous || !sameHistoryField(previous.first, row.first)) {
+      merged.push(row);
+      continue;
+    }
+    const end = chunkEnd(previous.last);
+    const overlap = end - row.first.offset;
+    if (overlap < 0) {
+      merged.push({ ...row, key: historyOrderKey(row.first) + ':' + row.first.offset });
+    } else if (chunkEnd(row.last) > end) {
+      merged[merged.length - 1] = {
+        ...previous,
+        last: row.last,
+        text:
+          previous.text +
+          (overlap ? Buffer.from(row.text, 'utf8').subarray(overlap).toString('utf8') : row.text),
+      };
     }
   }
-  return rows;
+  return merged;
 }
 
 export function historyAddressKey(position: HistoryRowAddress): string {
@@ -421,11 +471,6 @@ function sessionInvocation({ id, title }: DraftLink): string {
   return `[@${label}](maka://session/${id})`;
 }
 
-// Rust str::trim uses Unicode White_Space, not JavaScript's trim set.
-export function trimHostWhitespace(text: string): string {
-  return text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
-}
-
 export function draftQuote(
   sourceKey: string,
   reference: QuoteRef,
@@ -494,37 +539,147 @@ export interface ParsedDiffFile {
   patch: string;
 }
 
+const gitEscapes: Record<string, string> = {
+  a: '\x07',
+  b: '\b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  v: '\v',
+};
+
+const pathUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function decodePathUtf8(bytes: Uint8Array): string | undefined {
+  try {
+    return pathUtf8.decode(bytes);
+  } catch (cause) {
+    if (!(cause instanceof TypeError)) throw cause;
+    return undefined; // Git paths may contain arbitrary non-UTF-8 bytes.
+  }
+}
+
+function escapePathText(text: string): string {
+  return text.replaceAll('\\', '\\\\');
+}
+
+// A shared path spelling for list keys and quote labels: literal backslashes
+// are doubled, so an octal escape always denotes an undecodable byte.
+export function formatFilePath(bytes: Uint8Array): string {
+  const text = decodePathUtf8(bytes);
+  if (text !== undefined) return escapePathText(text);
+
+  let path = '';
+  for (let i = 0; i < bytes.length; ) {
+    const first = bytes[i];
+    const width = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
+    const scalar = decodePathUtf8(bytes.subarray(i, i + width));
+    if (scalar === undefined) {
+      path += '\\' + first.toString(8).padStart(3, '0');
+      i += 1;
+    } else {
+      path += escapePathText(scalar);
+      i += width;
+    }
+  }
+  return path;
+}
+
+function quotedGitPath(text: string) {
+  const match = /^"((?:[^"\\]|\\.)*)"/.exec(text);
+  if (!match) return;
+  const body = match[1];
+  const rest = text.slice(match[0].length);
+  if (!body.includes('\\')) return { name: body, rest };
+  // Git escapes bytes, not Unicode code points. Decode after joining the octets.
+  const bytes = Array.from(body.matchAll(/([^\\]+)|\\([0-3][0-7]{2}|.)/g), ([, plain, escape]) =>
+    plain !== undefined
+      ? Buffer.from(plain)
+      : escape.length === 3
+        ? Buffer.from([Number.parseInt(escape, 8)])
+        : Buffer.from(gitEscapes[escape] ?? escape),
+  );
+  return { name: formatFilePath(Buffer.concat(bytes)), rest };
+}
+
+function gitPath(text: string) {
+  return text.startsWith('"') ? quotedGitPath(text)?.name : escapePathText(text) || undefined;
+}
+
+function gitHeaderPaths(text: string): [string | undefined, string | undefined] {
+  if (text.startsWith('"')) {
+    const first = quotedGitPath(text);
+    return [
+      first?.name.replace(/^a\//, ''),
+      gitPath(first?.rest.slice(1) ?? '')?.replace(/^b\//, ''),
+    ];
+  }
+  // Except for renames (which have explicit headers), both names are equal
+  // after stripping their prefixes, even with " b/" inside the filename.
+  const middle = Math.floor(text.length / 2);
+  const sameName =
+    text[middle] === ' ' &&
+    text.startsWith('b/', middle + 1) &&
+    text.slice(2, middle) === text.slice(middle + 3);
+  const quoted = text.indexOf(' "b/');
+  const separator = quoted >= 0 ? quoted : sameName ? middle : text.indexOf(' b/');
+  return separator < 0
+    ? [undefined, undefined]
+    : [
+        escapePathText(text.slice(0, separator)).replace(/^a\//, ''),
+        gitPath(text.slice(separator + 1))?.replace(/^b\//, ''),
+      ];
+}
+
+function patchPath(text: string, prefix: RegExp) {
+  const name = gitPath(text.split('\t', 1)[0]!);
+  return name === '/dev/null' ? null : name?.replace(prefix, '');
+}
+
 export function parseUnifiedDiffFiles(fullPatch: string): ParsedDiffFile[] {
-  if (!fullPatch.trim()) return [];
-  const sections = fullPatch.split(/(?=^diff --git )/m).filter((s) => s.trim().length > 0);
   const files: ParsedDiffFile[] = [];
-  for (const section of sections) {
-    const lines = section.split('\n');
+  for (const patch of fullPatch.split(/(?=^diff --git )/m)) {
+    const lines = patch.split(/\r?\n/);
     const header = lines[0] ?? '';
-    const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(header);
-    let path = match ? match[2] : '';
-    let oldPath = match && match[1] !== match[2] ? match[1] : undefined;
-    let status: ParsedDiffFile['status'] = oldPath ? 'renamed' : 'modified';
+    const [oldHeader, newHeader] = header.startsWith('diff --git ')
+      ? gitHeaderPaths(header.slice('diff --git '.length))
+      : [];
+    let oldName: string | null | undefined = oldHeader;
+    let newName: string | null | undefined = newHeader;
+    let status: ParsedDiffFile['status'] | undefined;
+    let inHunk = false;
     let added = 0;
     let deleted = 0;
     for (const line of lines) {
-      if (line.startsWith('new file mode')) status = 'added';
-      else if (line.startsWith('deleted file mode')) status = 'deleted';
-      else if (line.startsWith('rename to ')) {
-        status = 'renamed';
-        path = line.slice('rename to '.length).trim();
+      if (line.startsWith('@@ ')) inHunk = true;
+      if (inHunk) {
+        if (line.startsWith('+')) added += 1;
+        if (line.startsWith('-')) deleted += 1;
+      } else if (line.startsWith('new file mode ')) {
+        status = 'added';
+      } else if (line.startsWith('deleted file mode ')) {
+        status = 'deleted';
       } else if (line.startsWith('rename from ')) {
-        oldPath = line.slice('rename from '.length).trim();
-      } else if (line.startsWith('+++ b/') && !path) {
-        path = line.slice('+++ b/'.length).trim();
-      } else if (line.startsWith('+') && !line.startsWith('+++')) {
-        added += 1;
-      } else if (line.startsWith('-') && !line.startsWith('---')) {
-        deleted += 1;
+        oldName = gitPath(line.slice('rename from '.length)) ?? oldName;
+        status = 'renamed';
+      } else if (line.startsWith('rename to ')) {
+        newName = gitPath(line.slice('rename to '.length)) ?? newName;
+        status = 'renamed';
+      } else if (line.startsWith('--- ')) {
+        const path = patchPath(line.slice(4), /^a\//);
+        if (path !== undefined) oldName = path;
+      } else if (line.startsWith('+++ ')) {
+        const path = patchPath(line.slice(4), /^b\//);
+        if (path !== undefined) newName = path;
       }
     }
-    if (!path) path = 'changes.diff';
-    files.push({ path, oldPath, status, added, deleted, patch: section });
+    const oldPath = oldName && newName && oldName !== newName ? oldName : undefined;
+    const path = newName ?? oldName;
+    if (!path && !inHunk) continue; // A truncated header can have no complete path.
+    status ??=
+      oldName === null ? 'added' : newName === null ? 'deleted' : oldPath ? 'renamed' : 'modified';
+    files.push({ path: path ?? 'changes.diff', oldPath, status, added, deleted, patch });
   }
   return files;
 }
@@ -803,6 +958,7 @@ export function createConversationController(
     const current = observation();
     return current?.session.backend ?? current?.rememberedBackend ?? null;
   };
+  const lastObservation = () => observed()?.value ?? null;
   const chunks = signal<AgentHistoryChunk[] | null>(null);
   const roomMessages = signal<AgentRoomMessage[] | null>(null);
   const isRoom = signal(initialSession.kind === 'room');
@@ -831,7 +987,10 @@ export function createConversationController(
   const visibleQueue = computed(
     () =>
       queue()?.entries.filter(
-        (entry) => entry.kind !== 'in_flight' && entry.origin?.kind !== 'session_completion',
+        (entry) =>
+          entry.kind !== 'in_flight' &&
+          entry.origin?.kind !== 'session_completion' &&
+          entry.origin?.kind !== 'goal',
       ) ?? [],
   );
   const queuedMessages = computed(() =>
@@ -979,6 +1138,13 @@ export function createConversationController(
 
   let disposed = false;
   let lastThrough: number | null = null;
+  const knownTip = signal<{ generation: number; through: number }>();
+  const advanceTip = (generation: number, through: number) => {
+    const tip = untracked(knownTip);
+    if (tip?.generation !== generation || through > tip.through) {
+      knownTip.set({ generation, through });
+    }
+  };
   const historyFence = signal<HistoryFence>();
   let pageEpoch = 0;
   effect(() => {
@@ -1256,45 +1422,98 @@ export function createConversationController(
     }
   };
 
-  let observeFlight: { generation: number; dirty: boolean; promise: Promise<void> } | undefined;
+  let observeFlight:
+    | { generation: number; dirty: boolean; promise: Promise<AgentObservation | null> }
+    | undefined;
   const loadObserve = (fresh = true) => {
     const generation = activeHostInfo(rootId)?.generation;
-    if (generation === undefined || disposed) return Promise.resolve();
+    if (generation === undefined || disposed) return Promise.resolve(null);
     if (observeFlight?.generation === generation) {
       if (fresh) observeFlight.dirty = true;
       return observeFlight.promise;
     }
-    const flight = { generation, dirty: true, promise: Promise.resolve() };
+    const flight = {
+      generation,
+      dirty: true,
+      promise: Promise.resolve<AgentObservation | null>(null),
+    };
     flight.promise = (async () => {
       try {
-        while (flight.dirty && !disposed && activeHostInfo(rootId)?.generation === generation) {
+        while (flight.dirty && isCurrent(generation)) {
           flight.dirty = false;
-          const obs = await hostQuery<AgentObservation>(
-            'agent',
-            'observe',
-            { sessionId },
-            undefined,
-            rootId,
-          );
-          if (disposed || activeHostInfo(rootId)?.generation !== generation) return;
-          const current = observation();
-          if (current && obs.session.revision < current.session.revision) continue;
-          observed.set({ generation, value: obs });
-          if (obs.session?.kind === 'room') isRoom.set(true);
-          if (typeof obs.through === 'number') {
-            lastThrough = Math.max(lastThrough ?? 0, obs.through);
+          let obs: AgentObservation;
+          try {
+            obs = await hostQuery<AgentObservation>(
+              'agent',
+              'observe',
+              { sessionId },
+              undefined,
+              rootId,
+            );
+            if (obs.session.id !== sessionId)
+              throw new Error('Host observed a different conversation');
+          } catch (cause) {
+            if (!isCurrent(generation)) return null;
+            error.set(cause instanceof Error ? cause.message : String(cause));
+            // Only an already queued read can follow this failure.
+            if (flight.dirty) continue;
+            return null;
           }
+          if (!isCurrent(generation)) return null;
+          const current = observation();
+          if (
+            current &&
+            (obs.session.revision < current.session.revision || obs.through < current.through)
+          ) {
+            // A committed backend may have advanced the summary while this read
+            // was in flight. Watch events queued behind it still need a read.
+            if (flight.dirty) continue;
+            return null;
+          }
+          batch(() => {
+            observed.set({ generation, value: obs });
+            const request = pendingContinuation();
+            const observedRunId = obs.run?.runId ?? obs.latestRunId;
+            if (
+              request?.ownsComposer &&
+              observedRunId != null &&
+              observedRunId !== request.source.runId
+            ) {
+              continuationRequest.set({ ...request, ownsComposer: false });
+            }
+            if (obs.session.kind === 'room') isRoom.set(true);
+            if (typeof obs.through === 'number') {
+              lastThrough = Math.max(lastThrough ?? 0, obs.through);
+              advanceTip(generation, obs.through);
+            }
+          });
         }
-      } catch (cause) {
-        if (!disposed && activeHostInfo(rootId)?.generation === generation) {
-          error.set(cause instanceof Error ? cause.message : String(cause));
-        }
+        return isCurrent(generation) ? observation() : null;
       } finally {
         if (observeFlight === flight) observeFlight = undefined;
       }
     })();
     observeFlight = flight;
     return flight.promise;
+  };
+
+  const syncIdleTail = (snapshot: AgentObservation) => {
+    const fence = historyFence();
+    if (
+      snapshot === observation() &&
+      !snapshot.run &&
+      !isRoom() &&
+      fence?.generation === activeHostInfo(rootId)?.generation &&
+      fence?.through != null &&
+      fence.through < snapshot.through
+    ) {
+      void loadHistory();
+    }
+  };
+
+  const refreshDetails = async () => {
+    const snapshot = await loadObserve(false);
+    if (snapshot && !disposed) syncIdleTail(snapshot);
   };
 
   const startWatch = (gen: number) => {
@@ -1315,7 +1534,8 @@ export function createConversationController(
     !disposed && activeHostInfo(rootId)?.generation === generation;
 
   const applyQueue = (value: AgentQueue, generation: number) => {
-    if (!isCurrent(generation) || !(value.revision >= (queue()?.revision ?? -1))) return;
+    if (isRoom() || !isCurrent(generation) || !(value.revision >= (queue()?.revision ?? -1)))
+      return;
     batch(() => {
       queueSnapshot.set({ generation, value });
       observedSteering.update((previous) => {
@@ -1486,14 +1706,17 @@ export function createConversationController(
   const refreshAll = async () => {
     error.set(null);
     loading.set(true);
+    const stop = stoppingTarget();
     try {
-      await Promise.all([
+      const [snapshot] = await Promise.all([
         loadObserve(),
         loadHistory(),
         loadInteractions(),
         loadModels(),
         refreshQueue(),
       ]);
+      if (snapshot && stop?.phase === 'unknown' && stopRequest() === stop) stopRequest.set(null);
+      return snapshot;
     } finally {
       if (!disposed) loading.set(false);
     }
@@ -1568,12 +1791,9 @@ export function createConversationController(
 
   const draft = () => getDraft(rootId, sessionId);
   const sending = () => draft().sending;
-  const hasDraftContent = () =>
-    Boolean(
-      trimHostWhitespace(draft().input.text) ||
-        draftAttachments(key).length ||
-        (!isRoom() && (draft().quotes.length || draft().links.length)),
-    );
+  const hasDraftReferences = () => !isRoom() && !!(draft().quotes.length || draft().links.length);
+  const hasDraftEdits = () => draft().input.text.length > 0 || draftAttachments(key).length > 0 || hasDraftReferences();
+  const hasDraftContent = () => !!trimHostWhitespace(draft().input.text) || draftAttachments(key).length > 0 || hasDraftReferences();
 
   const canDeliver = () =>
     hasDraftContent() &&
@@ -1582,6 +1802,7 @@ export function createConversationController(
     draftAttachments(key).every((attachment) => attachment.kind === 'ready');
 
   const submit = async (snapshot: DraftContent, delivery: SendDelivery, retryId?: number) => {
+    if (runControlBusy()) return false;
     const room = isRoom();
     const content = room ? { ...snapshot, quotes: [], links: [] } : snapshot;
     if (sending() || !hasContent(content)) return false;
@@ -1724,8 +1945,8 @@ export function createConversationController(
     }
   };
 
-  const sendMessage = async (delivery: SendDelivery = 'steer') => {
-    if (!canDeliver()) return false;
+  const sendMessage = async (delivery: SendDelivery = 'steer', target?: RunTarget) => {
+    if (!active() || (target && !sameRun(target)) || !canDeliver()) return false;
     const snapshot = captureDraft(rootId, sessionId);
     return snapshot ? submit(snapshot, delivery) : false;
   };
@@ -1780,24 +2001,247 @@ export function createConversationController(
     if (send?.state === 'failed') return submit(send.draft, send.delivery, id);
   };
 
-  const stopRun = async () => {
+  const runTarget = computed<RunTarget | null>(() => {
+    const generation = activeHostInfo(rootId)?.generation;
     const run = observation()?.run;
-    if (!run) return;
+    return !isRoom() && run && generation !== undefined
+      ? { rootId, generation, sessionId, runId: run.runId }
+      : null;
+  });
+  const sameRun = (target: RunTarget) =>
+    target.rootId === rootId &&
+    target.sessionId === sessionId &&
+    isCurrent(target.generation) &&
+    runTarget()?.runId === target.runId;
+  const stopRequest = signal<{ target: RunTarget; phase: 'pending' | 'unknown' } | null>(null);
+  const stoppingTarget = () => {
+    const request = stopRequest();
+    return request && sameRun(request.target) ? request : null;
+  };
+  const stopRun = async (target: RunTarget) => {
+    if (!active() || !sameRun(target) || runControlBusy()) return;
+    const request = { target, phase: 'pending' } as const;
+    stopRequest.set(request);
     try {
-      await hostMutate('agent', 'stop', { sessionId, runId: run.runId }, { rootId });
-      hapticNotification('warning');
+      const result = await hostMutate<AgentOutput<'stop'>>(
+        'agent',
+        'stop',
+        { sessionId, runId: target.runId },
+        { rootId, generation: target.generation },
+      );
+      if (!isCurrent(target.generation)) return;
+      if (result.requested && active() && sameRun(target)) hapticNotification('warning');
+      await loadObserve();
+      if (!result.requested && stopRequest() === request) stopRequest.set(null);
+    } catch (cause) {
+      if (stopRequest() !== request || !sameRun(target)) return;
+      if (cause instanceof MutationNotSubmitted) {
+        stopRequest.set(null);
+        if (active()) showToast(tr('Could not stop the reply. Try again.'));
+      } else {
+        stopRequest.set({ target, phase: 'unknown' });
+        if (active()) showToast(tr('Stop not confirmed. Refresh to check the reply.'));
+        void loadObserve();
+      }
+    }
+  };
+
+  const watchObserveTip = signal<{ generation: number; through: number }>();
+  const continuationCandidate = () => {
+    const generation = activeHostInfo(rootId)?.generation;
+    const obs = observation();
+    const fence = historyFence();
+    const tip = knownTip();
+    const requiredObservation = watchObserveTip();
+    const backend = selectedBackend();
+    const rawQueue = queue();
+    if (
+      !enabled ||
+      !active() ||
+      isRoom() ||
+      generation === undefined ||
+      !obs ||
+      obs.session.archived ||
+      obs.run ||
+      (requiredObservation?.generation === generation &&
+        obs.through < requiredObservation.through) ||
+      fence?.generation !== generation ||
+      fence.through === null ||
+      (tip?.generation === generation && fence.through < tip.through) ||
+      !rawQueue ||
+      rawQueue.entries.some(({ kind }) => kind !== 'held') ||
+      selectingModel() ||
+      sending() ||
+      backend?.kind !== 'model'
+    )
+      return null;
+    const runId =
+      obs.latestRunId ??
+      chunks()?.findLast((row) => row.position.kind === 'live' && row.runId != null)?.runId;
+    if (!runId) return null;
+    return {
+      generation,
+      runId,
+      backend,
+      key: JSON.stringify([
+        generation,
+        runId,
+        fence.through,
+        obs.through,
+        obs.session.workspace,
+        backendKey(backend),
+      ]),
+    };
+  };
+  const continuationKey = computed(() => continuationCandidate()?.key ?? null);
+  type ResumeSource = NonNullable<ReturnType<typeof continuationCandidate>> & { highWater: number };
+  const verifiedContinuation = signal<ResumeSource | null>(null);
+  const continuationRequest = signal<{ source: ResumeSource; ownsComposer: boolean } | null>(null);
+  // An ambiguous receipt must not turn into a retry of the same durable source.
+  const settledContinuation = signal<Pick<ResumeSource, 'runId' | 'highWater'> | null>(null);
+  const pendingContinuation = () => {
+    const request = continuationRequest();
+    return request && isCurrent(request.source.generation) ? request : null;
+  };
+  // Receipt deduplication lasts until settlement; composer ownership does not
+  // come back after a successor has been observed.
+  const continueRequestBusy = () => pendingContinuation()?.ownsComposer === true;
+  const runControlBusy = () => !!stoppingTarget() || continueRequestBusy();
+  const availableContinuation = () => {
+    const source = verifiedContinuation();
+    const settled = settledContinuation();
+    return source &&
+      source.key === continuationKey() &&
+      !(settled?.runId === source.runId && settled.highWater === source.highWater)
+      ? source
+      : null;
+  };
+  const continuationReady = () => (pendingContinuation() ? null : availableContinuation());
+  const readExecution = (runId: ResumeSource['runId']) =>
+    hostQuery<AgentOutput<'execution'>>(
+      'agent',
+      'execution',
+      { sessionId, runId },
+      undefined,
+      rootId,
+    );
+  const matchesSource = (execution: AgentExecution, runId: ResumeSource['runId']) =>
+    execution.sessionId === sessionId && execution.runId === runId && isStoppedExecution(execution);
+  const modelSupportsContinuation = async (backend: ResumeSource['backend']) => {
+    const model = await hostQuery<AgentOutput<'model'>>(
+      'agent',
+      'model',
+      { backend },
+      undefined,
+      rootId,
+    );
+    return (
+      model.kind === 'ready' &&
+      (backend.serviceTier == null ||
+        model.choice.serviceTiers?.some(({ id }) => id === backend.serviceTier)) &&
+      (backend.thinkingLevel == null || model.choice.thinkingLevels.includes(backend.thinkingLevel))
+    );
+  };
+  const continueRun = async (source: ResumeSource, composerEmpty: () => boolean) => {
+    const eligible = () =>
+      isCurrent(source.generation) &&
+      availableContinuation() === source &&
+      !hasDraftEdits() &&
+      !sending() &&
+      composerEmpty();
+    if (!eligible() || pendingContinuation() || stoppingTarget()) return;
+    continuationRequest.set({ source, ownsComposer: true });
+    const current = () => continueRequestBusy() && eligible();
+    let submitted = false;
+    try {
+      const fresh = await loadObserve();
+      if (!fresh) return;
+      if (!current()) {
+        if (isCurrent(source.generation)) syncIdleTail(fresh);
+        return;
+      }
+      const supported = await modelSupportsContinuation(source.backend);
+      if (!current()) return;
+      if (!supported) {
+        verifiedContinuation.set(null);
+        showToast(tr('The selected model is unavailable. Try again or choose another model.'));
+        return;
+      }
+      const result = await readExecution(source.runId);
+      if (!current()) return;
+      if (
+        result.kind !== 'found' ||
+        !matchesSource(result.execution, source.runId) ||
+        result.execution.highWater !== source.highWater
+      ) {
+        verifiedContinuation.set(null);
+        showToast(tr('The conversation changed. Send a new message instead.'));
+        return;
+      }
+      const { connectionId, modelId, serviceTier, thinkingLevel } = source.backend;
+      submitted = true;
+      const receipt = await hostMutate<AgentOutput<'continueRun'>>(
+        'agent',
+        'continueRun',
+        {
+          sessionId,
+          sourceRunId: source.runId,
+          sourceHighWater: source.highWater,
+          model: { connectionId, modelId, ...(serviceTier != null && { serviceTier }) },
+          thinkingLevel: thinkingLevel ?? null,
+        },
+        { rootId, generation: source.generation },
+      );
+      if (receipt.kind === 'started') {
+        if (receipt.execution.sessionId !== sessionId || receipt.execution.runId === source.runId)
+          throw new Error('Host returned an unexpected continuation');
+        if (!disposed) settledContinuation.set(source);
+      }
+      if (!isCurrent(source.generation)) return;
+      if (receipt.kind === 'rejected') {
+        if (verifiedContinuation()?.runId === source.runId) verifiedContinuation.set(null);
+        showToast(tr(continuationRejected[receipt.reason]));
+        hapticNotification('error');
+      } else hapticSelection();
+      void loadHistory();
+      void refreshQueue(source.generation);
       await loadObserve();
     } catch (cause) {
-      showToast(cause instanceof Error ? cause.message : String(cause));
+      const unknown = submitted && !(cause instanceof MutationNotSubmitted);
+      if (unknown && !disposed) settledContinuation.set(source);
+      if (isCurrent(source.generation)) {
+        console.warn('Could not confirm continuation', cause);
+        showToast(
+          unknown
+            ? tr('Continue not confirmed. Refresh to check the reply.')
+            : tr('Could not continue the reply. Try again.'),
+        );
+        if (unknown) {
+          hapticNotification('warning');
+          void loadHistory();
+          void refreshQueue(source.generation);
+          await loadObserve();
+        } else hapticNotification('error');
+      }
+    } finally {
+      if (continuationRequest()?.source === source) continuationRequest.set(null);
     }
   };
 
   const selectModel = (backend: AgentBackendPreference) => {
     const generation = activeHostInfo(rootId)?.generation;
-    if (disposed || isRoom() || generation === undefined || selectingModel() || sending()) return;
+    if (
+      disposed ||
+      isRoom() ||
+      generation === undefined ||
+      selectingModel() ||
+      sending() ||
+      continueRequestBusy()
+    )
+      return;
     const alreadySelected = () => {
       const chosen = selectedBackend();
-      return chosen !== null && displayModelKey(chosen) === displayModelKey(backend);
+      return chosen !== null && backendKey(chosen) === backendKey(backend);
     };
     if (alreadySelected()) return;
     const done = (async () => {
@@ -1817,9 +2261,12 @@ export function createConversationController(
           throw new Error(tr('Could not change the model.'), { cause: result.kind });
         const current = observation()!;
         if (result.session.revision >= current.session.revision) {
-          observed.set({ generation, value: { ...current, session: result.session } });
+          observed.set({
+            generation,
+            value: { ...current, session: result.session, metrics: null },
+          });
+          void loadObserve();
         }
-        hapticSelection();
         return true;
       } catch (cause) {
         if (!disposed && activeHostInfo(rootId)?.generation === generation) {
@@ -1998,11 +2445,16 @@ export function createConversationController(
       return;
     }
     if (page.kind === 'events') {
-      if (typeof page.through === 'number') lastThrough = Math.max(lastThrough ?? 0, page.through);
+      if (typeof page.through === 'number') {
+        lastThrough = Math.max(lastThrough ?? 0, page.through);
+        advanceTip(generation, page.through);
+      }
       let needsHistory = false;
       let needsObserve = false;
+      let needsCatalog = false;
       for (const ev of page.events ?? []) {
         const fact = ev.fact;
+        if (fact.kind === 'step_ended') needsObserve = true;
         if (fact.kind === 'delta') {
           livePreview.set(accumulator.applyDelta(ev.runId, fact.text));
         } else if (
@@ -2020,15 +2472,20 @@ export function createConversationController(
           needsHistory = true;
         } else if (['opened', 'executor_started'].includes(fact.kind)) {
           needsObserve = true;
+          needsCatalog = true;
         } else if (fact.kind === 'ended') {
           needsHistory = true;
           needsObserve = true;
+          needsCatalog = true;
           livePreview.set(accumulator.beginHandoff());
         }
       }
       if (needsHistory) void loadHistory();
-      if (needsObserve) {
+      if (needsObserve || (!observation()?.run && needsHistory)) {
+        watchObserveTip.set({ generation, through: page.through });
         void loadObserve();
+      }
+      if (needsCatalog) {
         const hostName = hostById(rootId)?.hostName ?? rootId;
         void refreshHostSessions(rootId, hostName);
       }
@@ -2054,13 +2511,91 @@ export function createConversationController(
     });
   });
 
+  effect(() => {
+    const key = continuationKey();
+    const refreshing = loading();
+    untracked(() => {
+      verifiedContinuation.set(null);
+      const candidate = continuationCandidate();
+      if (!key || refreshing || !candidate) return;
+      let live = true;
+      cleanup(() => {
+        live = false;
+      });
+      const current = () => live && isCurrent(candidate.generation) && continuationKey() === key;
+      void (async () => {
+        try {
+          const result = await readExecution(candidate.runId);
+          if (
+            !current() ||
+            result.kind !== 'found' ||
+            !matchesSource(result.execution, candidate.runId)
+          )
+            return;
+          const availability = await hostQuery<AgentOutput<'continuationAvailability'>>(
+            'agent',
+            'continuationAvailability',
+            { sessionId, runId: candidate.runId },
+            undefined,
+            rootId,
+          );
+          if (
+            !current() ||
+            availability.kind !== 'ready' ||
+            !matchesSource(availability.source, candidate.runId) ||
+            availability.source.highWater !== result.execution.highWater
+          )
+            return;
+          const supported = await modelSupportsContinuation(candidate.backend);
+          if (current() && supported)
+            verifiedContinuation.set({ ...candidate, highWater: result.execution.highWater });
+        } catch (cause) {
+          if (current()) console.warn('Could not check whether the reply can continue', cause);
+        }
+      })();
+    });
+  });
+
   cleanup(() => {
     disposed = true;
     stopWatch();
   });
 
+  const goal = createGoalController({
+    rootId,
+    sessionId,
+    active: () => enabled && !isRoom() && active(),
+    approval: async (connection) => {
+      const selection = selectingModel();
+      if (selection && !(await selection.done)) return null;
+      if (!observation()) await loadObserve(false);
+      const observed = observation();
+      if (!isCurrent(connection.generation) || !observed || observed.session.kind === 'room')
+        return null;
+      const { id, workspace, permissions, boundaryRevision, binding } = observed.session;
+      if (id !== sessionId || !workspace || !permissions || boundaryRevision == null || !binding)
+        return null;
+      const selectionAtApproval = selectedBackend();
+      const backend = await sendBackend(rootId, connection, selectionAtApproval);
+      const selected = selectedBackend();
+      if (
+        !isCurrent(connection.generation) ||
+        observation()?.session.revision !== observed.session.revision ||
+        JSON.stringify(selected) !== JSON.stringify(selectionAtApproval)
+      )
+        return null;
+      return {
+        target: { sessionId, workspace, permissions, boundaryRevision, binding },
+        backend,
+      };
+    },
+  });
+
   return {
+    goal,
     observation,
+    lastObservation,
+    refreshDetails,
     selectedBackend,
     selectingModel,
     chunks: visibleChunks,
@@ -2074,6 +2609,7 @@ export function createConversationController(
     sending,
     hasDraftContent,
     canDeliver,
+    hasDraftEdits,
     error,
     queue,
     queuedMessages,
@@ -2095,7 +2631,13 @@ export function createConversationController(
     historyFence,
     readHistoryDetail,
     sendMessage,
+    runTarget,
+    stoppingTarget,
     stopRun,
+    continuationReady,
+    continueRequestBusy,
+    runControlBusy,
+    continueRun,
     selectModel,
     readQueuedMessage,
     promoteQueuedMessage: (messageId: string) => changeQueue({ kind: 'promote', messageId }),
