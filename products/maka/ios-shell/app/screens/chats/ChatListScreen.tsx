@@ -318,7 +318,9 @@ function SessionSection(props: {
   );
 }
 
-export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => void }) {
+export function ChatListScreen(props: {
+  onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
+}) {
   const insets = safeAreaInsets();
   const newChatOpen = signal(false);
   const renameLayout = sheetInsets();
@@ -327,20 +329,34 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
   const renamingBusy = signal(false);
 
   const category = signal(0);
-  const pagingScope = computed(() =>
+  const listScope = computed(() =>
     JSON.stringify([
       selectedScopeRootId(),
       showingArchivedSessions(),
       sessionSearchQuery(),
       category(),
+    ]),
+  );
+  const pagingScope = computed(() =>
+    JSON.stringify([
+      listScope(),
       connectedHosts().map(({ host, connection }) => [host.rootId, connection.generation]),
     ]),
   );
+  let selectionEpoch = 0;
   effect(() => {
-    pagingScope();
+    listScope();
+    selectionEpoch++;
     untracked(() => setCatalogBrowsing(false));
   });
-  cleanup(() => setCatalogBrowsing(false));
+  cleanup(() => {
+    selectionEpoch++;
+    setCatalogBrowsing(false);
+  });
+  const openRow = (item: ScopedSession) => {
+    const epoch = selectionEpoch;
+    props.onOpenSession(item, () => selectionEpoch === epoch);
+  };
   let pagingDrag: string | undefined;
   let lastCatalogScroll: { scope: string; height: number; viewport: number; y: number } | undefined;
   const viewportHeight = signal(0);
@@ -751,25 +767,25 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
           <SessionSection
             title={tr('Needs Attention')}
             items={inCategory(needsAttentionSessions())}
-            onOpen={props.onOpenSession}
+            onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
             title={tr('Running')}
             items={inCategory(workingSessions())}
-            onOpen={props.onOpenSession}
+            onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
             title={tr('Pinned')}
             items={inCategory(pinnedSessions())}
-            onOpen={props.onOpenSession}
+            onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
             title={showingArchivedSessions() ? tr('Archived') : tr('Recent')}
             items={inCategory(recentSessions())}
-            onOpen={props.onOpenSession}
+            onOpen={openRow}
             onRequestRename={openRename}
           />
 

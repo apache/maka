@@ -119,17 +119,17 @@ interface SessionSubscription {
   stopCatalog?: () => void;
   catalogWatchError: Signal<string | null>;
   stopBot: () => void;
-  pendingHead?: AgentSessionPage;
   headRequest?: object;
   botRequest?: object;
 }
 const activeSubscriptions = new Map<string, SessionSubscription>();
+const pendingHeads = new Map<string, AgentSessionPage>();
 let browsingScope: string | undefined;
 
-function publishPendingHead(rootId: string, sub: SessionSubscription) {
-  const page = sub.pendingHead;
+function publishPendingHead(rootId: string) {
+  const page = pendingHeads.get(rootId);
   if (!page) return;
-  sub.pendingHead = undefined;
+  pendingHeads.delete(rootId);
   const host = hostById(rootId);
   if (host) applySessionPage(rootId, host.hostName, page);
 }
@@ -138,12 +138,12 @@ export function setCatalogBrowsing(awayFromTop: boolean) {
   const scope = awayFromTop ? selectedScopeRootId() : undefined;
   if (scope === browsingScope) return;
   browsingScope = scope;
-  for (const [rootId, sub] of activeSubscriptions)
-    if (scope !== 'all' && rootId !== scope) publishPendingHead(rootId, sub);
+  for (const rootId of pendingHeads.keys())
+    if (scope !== 'all' && rootId !== scope) publishPendingHead(rootId);
 }
 
 export function catalogHeadDeferred(rootId: string) {
-  return Boolean(activeSubscriptions.get(rootId)?.pendingHead);
+  return pendingHeads.has(rootId);
 }
 
 let subSeq = 0;
@@ -159,10 +159,8 @@ export function setSessionSearchQuery(q: string) {
 
 export function setShowingArchivedSessions(archived: boolean) {
   if (showArchived() === archived) return;
-  for (const sub of activeSubscriptions.values()) {
-    sub.headRequest = undefined;
-    sub.pendingHead = undefined;
-  }
+  pendingHeads.clear();
+  for (const sub of activeSubscriptions.values()) sub.headRequest = undefined;
   sessionsByHost.set({});
   showArchived.set(archived);
   void refreshAllSessions();
@@ -426,8 +424,7 @@ export async function loadMoreSessions() {
     scopedWindows().map(({ host: { rootId, hostName }, window }) => {
       const snapshot = extendableSnapshot(window);
       if (!snapshot) return;
-      const sub = activeSubscriptions.get(rootId);
-      if (sub?.pendingHead) return publishPendingHead(rootId, sub);
+      if (pendingHeads.has(rootId)) return publishPendingHead(rootId);
       return extendSessionWindow(rootId, hostName, snapshot);
     }),
   );
@@ -445,6 +442,29 @@ export function retryFailedSessions() {
   }
 }
 
+function holdsCatalog(rootId: string) {
+  return browsingScope === 'all' || browsingScope === rootId;
+}
+
+function receiveCatalogHead(rootId: string, hostName: string, page: AgentSessionPage) {
+  const window = sessionsByHost()[rootId];
+  if (
+    holdsCatalog(rootId) &&
+    window?.snapshot &&
+    window.kind !== 'loadingHead' &&
+    window.snapshot.catalog.revision !== page.revision
+  ) {
+    // A browse spans transport generations. Keep the last complete head apart
+    // from its displayed predecessor until the reader leaves that window.
+    pendingHeads.set(rootId, page);
+    if (window.kind === 'extending')
+      setWindow(rootId, { kind: 'ready', snapshot: window.snapshot });
+    return;
+  }
+  pendingHeads.delete(rootId);
+  return applySessionPage(rootId, hostName, page);
+}
+
 function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubscription) {
   if (sub.stopCatalog) return;
   sub.stopCatalog = watchHost<AgentSessionPage>(
@@ -456,22 +476,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
     (page) => {
       if (showArchived()) return;
       sub.headRequest = undefined;
-      const window = sessionsByHost()[rootId];
-      const browsing = browsingScope === 'all' || browsingScope === rootId;
-      // Keep the committed revision under the reader. Retain only the latest
-      // head, never splice it into that revision's rows or advance its cursor.
-      if (browsing && window?.snapshot && window.kind !== 'loadingHead') {
-        if (window.snapshot.catalog.revision !== page.revision) {
-          sub.pendingHead = page;
-          if (window.kind === 'extending')
-            setWindow(rootId, { kind: 'ready', snapshot: window.snapshot });
-        } else {
-          sub.pendingHead = undefined;
-        }
-      } else {
-        sub.pendingHead = undefined;
-        void applySessionPage(rootId, hostName, page);
-      }
+      void receiveCatalogHead(rootId, hostName, page);
     },
     (cause) => {
       sub.stopCatalog = undefined;
@@ -484,7 +489,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
 export async function refreshHostSessions(rootId: string, hostName: string, retry = false) {
   const sub = activeSubscriptions.get(rootId);
   if (!sub) return;
-  publishPendingHead(rootId, sub);
+  if (retry) publishPendingHead(rootId);
   watchSessionCatalog(rootId, hostName, sub);
   const request = {};
   sub.headRequest = request;
@@ -493,7 +498,7 @@ export async function refreshHostSessions(rootId: string, hostName: string, retr
     activeSubscriptions.get(rootId) === sub &&
     activeHostInfo(rootId)?.generation === sub.connectionGeneration;
   const previous = sessionsByHost()[rootId];
-  if (previous?.kind !== 'extending') {
+  if (previous?.kind !== 'extending' && (retry || !previous?.snapshot || !holdsCatalog(rootId))) {
     const pending = pendingRetry(previous);
     setWindow(rootId, {
       kind: 'loadingHead',
@@ -509,7 +514,7 @@ export async function refreshHostSessions(rootId: string, hostName: string, retr
     listSessionPage(rootId, filter)
       .then((page) => {
         if (current() && sub.headRequest === request)
-          return applySessionPage(rootId, hostName, page);
+          return receiveCatalogHead(rootId, hostName, page);
       })
       .catch((cause) => {
         if (!current() || sub.headRequest !== request) return;
@@ -782,7 +787,6 @@ export function startSessionsStore() {
     );
     for (const [rootId, sub] of activeSubscriptions) {
       if (roots.has(rootId) && roots.get(rootId) === sub.connectionGeneration) continue;
-      untracked(() => publishPendingHead(rootId, sub));
       activeSubscriptions.delete(rootId);
       sub.stopCatalog?.();
       sub.stopBot();
@@ -798,6 +802,7 @@ export function startSessionsStore() {
     }
     // Keep the last catalog visible across transport loss; only unpairing forgets it.
     const saved = new Set(savedHosts().map(({ rootId }) => rootId));
+    for (const id of pendingHeads.keys()) if (!saved.has(id)) pendingHeads.delete(id);
     pruneForgottenHosts(sessionsByHost, saved);
     pruneForgottenHosts(botsByHost, saved);
     for (const {
