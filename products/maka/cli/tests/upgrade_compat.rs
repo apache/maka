@@ -753,6 +753,39 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "migration 58 left wrapped recap receipts on {rel}"
                 );
             }
+            if versions.contains(&68) {
+                let recap_rows: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM plugin_data WHERE package_id='maka.session-recap'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    recap_rows, 0,
+                    "migration 68 left session-recap plugin_data rows on {rel}"
+                );
+                let mut stmt = conn
+                    .prepare(r#"SELECT input_json FROM application_sources WHERE instr(input_json, '"recaps"') > 0"#)
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let raw: String = row.get(0).unwrap();
+                    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    if let Some(instances) = parsed.get("instances").and_then(|v| v.as_object()) {
+                        for node in instances.values() {
+                            if node.pointer("/package/id").and_then(|v| v.as_str())
+                                == Some("maka.agent")
+                            {
+                                assert!(
+                                    node.pointer("/configuration/values/recaps").is_none(),
+                                    "migration 68 left agent recaps config on {rel}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             if has_runs > 0 && versions.contains(&57) {
                 let body_text = if has_encoding {
                     "maka_content_text(b.payload, b.encoding)"

@@ -286,12 +286,12 @@ async fn freeze_and_reopen(rig: &mut Rig, provider: &mut Provider) -> TestResult
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recall_revocation_and_recap_visibility_follow_the_source_session() -> TestResult<()> {
+async fn recall_revocation_preserves_original_session_history() -> TestResult<()> {
     let mut rig = Rig::new()?;
     let mut provider = Provider::start().await?;
     let result = AssertUnwindSafe(tokio::time::timeout(
         Duration::from_secs(90),
-        recall_and_recap(&mut rig, &mut provider),
+        recall_revocation_and_history(&mut rig, &mut provider),
     ))
     .catch_unwind()
     .await;
@@ -304,13 +304,10 @@ async fn recall_revocation_and_recap_visibility_follow_the_source_session() -> T
     Ok(())
 }
 
-async fn recall_and_recap(rig: &mut Rig, provider: &mut Provider) -> TestResult<()> {
+async fn recall_revocation_and_history(rig: &mut Rig, provider: &mut Provider) -> TestResult<()> {
     let base = rig.directory.path().to_owned();
     let boot = bootstrap_with(&base, provider.server.base_url(), |cfg| {
         cfg["recall"] = json!(true);
-        cfg["recaps"] = json!(true);
-        cfg["tools"] = json!([{"name":"GetRecap","description":"Read a saved recap.","result":"json",
-            "confirmation":"preapproved","target":{"kind":"export","name":"agent"},"method":"recap"}]);
     })
     .await?;
     attach(rig, &boot).await?;
@@ -322,7 +319,6 @@ async fn recall_and_recap(rig: &mut Rig, provider: &mut Provider) -> TestResult<
         json!({"contextWindow":128000}),
     )
     .await?;
-    let owner = rig.captured.lock().unwrap().clone().unwrap();
     let preferences = call(client, "settings", "assistantPreferences", json!({})).await?;
     call(
         client,
@@ -399,146 +395,6 @@ async fn recall_and_recap(rig: &mut Rig, provider: &mut Provider) -> TestResult<
                 .is_some_and(|text| text.contains(marker))),
         "{original}"
     );
-    let generate = || {
-        call(
-            client,
-            "agent",
-            "generateRecap",
-            json!({"sessionId":session,"model":model}),
-        )
-    };
-    let (receipt, ()) = tokio::try_join!(generate(), async {
-        let (wire, reply) = provider.next().await?;
-        assert!(text_messages(&wire).contains("Look up the note"), "{wire}");
-        assert!(!wire["messages"].to_string().contains(marker), "{wire}");
-        reply.reply_text("Reviewed the note.");
-        Ok(())
-    })?;
-    assert_eq!(receipt["kind"], "ready", "{receipt}");
-    let unrelated = create(client, &base, &model, None).await?;
-    let (retried, ()) = tokio::try_join!(generate(), async {
-        let (first, reply) = provider.next().await?;
-        assert_eq!(first["stream_options"]["include_usage"], true, "{first}");
-        let archived = call(client, "agent", "changeSession", json!({
-            "sessionId":unrelated["id"], "expectedRevision":unrelated["revision"], "action":"archive"
-        })).await?;
-        assert_eq!(archived["kind"], "changed", "{archived}");
-        reply.send_plan(fatal("unsupported stream_options"));
-        let (wire, reply) = provider.next().await?;
-        assert!(wire.get("stream_options").is_none(), "{wire}");
-        assert!(text_messages(&wire).contains("Look up the note"), "{wire}");
-        reply.reply_text("Retried the recap.");
-        Ok(())
-    })?;
-    assert_eq!(retried["kind"], "ready", "{retried}");
-    assert!(provider.requests.try_recv().is_err());
-    let recap_turn = call(
-        client,
-        "agent",
-        "send",
-        json!({"sessionId":session,"message":"Find the saved recap"}),
-    )
-    .await?;
-    let (_, reply) = provider.next().await?;
-    reply.send_plan(tool_response(
-        "GetRecap",
-        json!({"sessionId":session,"operationId":receipt["operationId"]}),
-    ));
-    let (wire, reply) = provider.next().await?;
-    assert!(
-        wire["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| message["role"] == "tool"
-                && message["content"]
-                    .to_string()
-                    .contains("Reviewed the note.")),
-        "{wire}"
-    );
-    reply.reply_text("Finished reading.");
-    quiescent_message(client, session, &recap_turn["messageId"]).await?;
-    assert_eq!(
-        call(
-            client,
-            "agent",
-            "recap",
-            json!({"sessionId":session,
-        "operationId":receipt["operationId"]})
-        )
-        .await?,
-        receipt
-    );
-    let replay_turn = call(
-        client,
-        "agent",
-        "send",
-        json!({"sessionId":session,"message":"Continue the task"}),
-    )
-    .await?;
-    let (wire, reply) = provider.next().await?;
-    assert!(text_messages(&wire).contains("Finished reading."), "{wire}");
-    assert!(
-        !wire["messages"].to_string().contains("Reviewed the note."),
-        "{wire}"
-    );
-    reply.reply_text("Done");
-    quiescent_message(client, session, &replay_turn["messageId"]).await?;
-    let fork = call(
-        client,
-        "agent",
-        "fork",
-        json!({
-            "sessionId":session, "expectedRevision":owner.session(session).await?.revision,
-            "position":{"kind":"end"}, "title":"Archive copy", "labels":[]
-        }),
-    )
-    .await?;
-    let fork_id = fork["session"]["id"].as_str().ok_or("missing fork")?;
-    let removed = call(client, "agent", "changeSession", json!({
-        "sessionId":session, "expectedRevision":owner.session(session).await?.revision, "action":"remove"
-    })).await?;
-    assert_eq!(removed["kind"], "removed", "{removed}");
-    while owner
-        .durable
-        .latest_run(session.to_owned())
-        .await?
-        .is_some()
-    {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let human = call(
-        client,
-        "agent",
-        "history",
-        json!({
-            "sessionId":fork_id,"position":{"kind":"tail"},"view":"text"
-        }),
-    )
-    .await?;
-    assert!(
-        human["chunks"].to_string().contains("Reviewed the note."),
-        "{human}"
-    );
-    let (recap, ()) = tokio::try_join!(
-        call(
-            client,
-            "agent",
-            "generateRecap",
-            json!({"sessionId":fork_id,"model":model})
-        ),
-        async {
-            let (wire, reply) = provider.next().await?;
-            assert!(text_messages(&wire).contains("Finished reading."), "{wire}");
-            assert!(
-                !text_messages(&wire).contains("Reviewed the note."),
-                "{wire}"
-            );
-            reply.reply_text("Fork summary");
-            Ok(())
-        }
-    )?;
-    assert_eq!(recap["kind"], "ready", "{recap}");
     Ok(())
 }
 

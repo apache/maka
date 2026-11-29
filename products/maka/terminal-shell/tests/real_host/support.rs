@@ -245,7 +245,6 @@ impl Fixture {
                 .collect::<Vec<_>>()
         );
         configuration["agent"]["automaticTitles"] = json!(false);
-        configuration["agent"]["recaps"] = json!(false);
         configuration["agent"]["permissions"] =
             json!({"access":"read_only","requestPermissions":true});
 

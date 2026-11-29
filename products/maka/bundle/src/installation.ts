@@ -286,7 +286,6 @@ export function installation(
     bot: true,
     goals: true,
     automaticTitles: true,
-    recaps: true,
     tools,
     skillLibrary: 'skills',
   };

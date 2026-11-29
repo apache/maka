@@ -590,8 +590,6 @@ impl Rig {
                 "historyImages",
                 "tools",
                 "predictNextMessage",
-                "generateRecap",
-                "recap",
                 "changeSession",
                 "askQuickQuestion",
                 "import",

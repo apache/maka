@@ -54,8 +54,6 @@ mod todo;
 pub use todo::*;
 mod predictions;
 pub use predictions::*;
-mod recap;
-pub use recap::*;
 mod scheduler;
 pub use scheduler::*;
 mod bot;
@@ -116,9 +114,6 @@ pub struct Configuration {
     /// Generate a bounded auxiliary title for automatically named conversations.
     #[serde(default)]
     pub automatic_titles: bool,
-    /// Enable explicit, bounded session recap requests and cached reads.
-    #[serde(default)]
-    pub recaps: bool,
     /// Explicit access to this Agent’s earlier conversations for model tools.
     #[serde(default)]
     pub recall: bool,
@@ -2437,14 +2432,6 @@ pub fn contract() -> Contract {
                 (
                     "predictNextMessage".into(),
                     method::<PredictNextMessage, MessagePrediction>(MethodMode::Mutation),
-                ),
-                (
-                    "recap".into(),
-                    method::<RecapRead, Option<RecapReceipt>>(MethodMode::Query),
-                ),
-                (
-                    "generateRecap".into(),
-                    method::<RecapGenerate, RecapReceipt>(MethodMode::Mutation),
                 ),
                 (
                     "watchWorkerProgress".into(),

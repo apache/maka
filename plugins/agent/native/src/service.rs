@@ -809,9 +809,6 @@ impl Handler for Agent {
                     }
                 }
             }),
-            "recap" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(owner.recap(decode(input)?, context.scope()).await?)
-            }),
             "askQuickQuestion" => json_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 let (progress, mut updates) = tokio::sync::watch::channel(String::new());
@@ -846,22 +843,6 @@ impl Handler for Agent {
                 encode(
                     owner
                         .predict_next_message(
-                            decode(input)?,
-                            context.scope(),
-                            operation,
-                            context
-                                .operation_scope()
-                                .ok_or("agent_mutation_required")?
-                                .clone(),
-                        )
-                        .await?,
-                )
-            }),
-            "generateRecap" => json_rpc(&mut args, |owner, input, context| async move {
-                let operation = context.operation().ok_or("agent_mutation_required")?;
-                encode(
-                    owner
-                        .generate_recap(
                             decode(input)?,
                             context.scope(),
                             operation,

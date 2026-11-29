@@ -194,9 +194,6 @@ export type RuntimeProtocol =
   | AgentWorkerProgressFrame
   | AgentChecklistRead
   | AgentChecklist
-  | AgentRecapRead
-  | AgentRecapGenerate
-  | AgentRecapReceipt
   | AgentScheduleRead
   | AgentSchedules
   | AgentScheduleChange
@@ -2515,29 +2512,6 @@ export type AgentWorkerProgressKind =
   | 'form'
   | 'permission';
 export type AgentTodoStatus = 'pending' | 'in_progress' | 'completed';
-export type AgentRecapReceipt =
-  | {
-      kind: 'pending';
-      operationId: string;
-      through: number;
-    }
-  | {
-      kind: 'ready';
-      operationId: string;
-      through: number;
-      text: string;
-      modelId: string;
-    }
-  | {
-      kind: 'failed';
-      operationId: string;
-      through: number;
-      reason: AgentRecapFailure;
-    };
-export type AgentRecapFailure =
-  | 'empty_or_oversized_output'
-  | 'incomplete_output'
-  | 'model_unavailable';
 export type AgentScheduleRead =
   | {
       kind: 'preview_discovery';
@@ -5939,10 +5913,6 @@ export interface AgentConfiguration {
    */
   automaticTitles?: boolean;
   /**
-   * Enable explicit, bounded session recap requests and cached reads.
-   */
-  recaps?: boolean;
-  /**
    * Explicit access to this Agent’s earlier conversations for model tools.
    */
   recall?: boolean;
@@ -7736,14 +7706,6 @@ export interface AgentChecklist {
 export interface AgentTodoItem {
   content: string;
   status: AgentTodoStatus;
-}
-export interface AgentRecapRead {
-  sessionId: string;
-  operationId?: string | null;
-}
-export interface AgentRecapGenerate {
-  sessionId: string;
-  model: ModelSelection;
 }
 export interface AgentScheduledSummary {
   id: string;
