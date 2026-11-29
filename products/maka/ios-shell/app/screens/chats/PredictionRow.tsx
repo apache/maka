@@ -61,6 +61,8 @@ export function PredictionRow(props: {
     return (
       props.active &&
       !!obs &&
+      !ctrl.loading() &&
+      !ctrl.error() &&
       !obs.run &&
       !obs.session.archived &&
       !obs.session.parentSessionId &&

@@ -108,7 +108,6 @@ Inspect UI changes in the native desktop renderer across both light and dark the
 | --- | --- |
 | Settings hierarchy, menus, confirmations and new-chat sheet | Native navigation, menu and sheet transitions; system owns back gestures and dismissal |
 | Computer, room and inbox selection | Native segmented selection or shared pill color transition (150 ms); replace target-bound data without animating stale rows |
-| Predicted draft | A suggestion adds one measured row without moving focus. Typing hides it immediately; tapping it fills the editor without sending or opening the keyboard. Press feedback uses the composer tint in both motion modes. |
 | Drafts, progress and load failures | Keep form position, show progress/errors inline; no animation on streamed status updates |
 | First chat list, transcript, Pending and settings lists | Wait 150 ms before showing placeholders; one slow native opacity pulse per group, static under Reduce Motion. Swap to content without holding it back. |
 | Chats, transcript and Pending connection status | Inline text shimmer during dials and online backoff, solid under Reduce Motion; static offline state while waiting for a network. No transition or placeholder over cached chats. |
@@ -116,6 +115,7 @@ Inspect UI changes in the native desktop renderer across both light and dark the
 | Approval actions | Approval press at 0.96 scale with a short opacity transition; no scale under Reduce Motion |
 | Chat glass chrome | UIKit owns bar, menu and keyboard motion. The context pill does not intercept scroll gestures. The trailing bar items and More menu are native UIKit items. Composer, quote and sheet controls change fill without dimming their foregrounds. Jump to Latest scrolls, or jumps under Reduce Motion. |
 | Composer and transcript | Composer height, quotes, queue and live content reflow without a second animation. The composer and retained transcript rows follow NSH's keyboard transition when pinned to the tail. Keep the reading position otherwise. |
+| Predicted draft | A suggestion adds one measured row without moving focus. Typing hides it immediately; tapping it fills the editor without sending or opening the keyboard. Press feedback uses the composer tint in both motion modes. |
 | Short chat viewport | Context hides; quotes, pending sends, queue and Latest stay reachable in the composer menu. Sheets scroll above the keyboard and stay within the horizontal safe area. The quote sheet works offline. |
 
 Approvals stay in a fixed one-row layout, with short press feedback and the outcome replacing the card’s action row. Pending uses the system segmented control (pill fallback off iOS); settings disclosures use the existing grouped rows and native confirmation dialogs.
