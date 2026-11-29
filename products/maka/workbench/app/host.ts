@@ -241,6 +241,8 @@ export function createHost(application: UiHost) {
       nativeHost.observePermissionSetting(subject, grant) as Promise<
         import('./permissionSettingsState').Observation | null
       >,
+    cancelMicrophoneRequest: () => nativeHost.cancelMicrophoneRequest(),
+    revealPermissionApplication: (host: boolean) => nativeHost.revealPermissionApplication(host),
     performPermissionSetting: (subject: string, action: string, grant: string) =>
       nativeHost.performPermissionSetting(subject, action, grant),
     openSystemPermissionSetup: (sessionId: string, requestId: string) =>

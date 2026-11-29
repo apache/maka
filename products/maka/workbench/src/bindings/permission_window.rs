@@ -161,6 +161,7 @@ async fn configuration(
 #[derive(Clone)]
 pub struct PermissionGuide {
     pub id: Uuid,
+    pub(super) scope: Uuid,
     subject: String,
     grant: String,
     live: tokio::sync::watch::Sender<bool>,
@@ -169,10 +170,13 @@ pub struct PermissionGuide {
 
 impl PermissionGuide {
     pub fn active(&self) -> bool {
+        self.close_if_invalid();
+        *self.live.borrow()
+    }
+    pub(super) fn close_if_invalid(&self) {
         if !(self.valid)() {
             self.close();
         }
-        *self.live.borrow()
     }
     pub fn close(&self) {
         self.live.send_replace(false);
@@ -180,16 +184,18 @@ impl PermissionGuide {
     pub async fn closed(&self) {
         let _ = self.live.subscribe().wait_for(|live| !*live).await;
     }
-    pub(super) fn matches(&self, subject: &str, grant: &str) -> bool {
-        self.subject == subject && self.grant == grant
+    pub(super) fn matches(&self, scope: Uuid, subject: &str, grant: &str) -> bool {
+        self.scope == scope && self.subject == subject && self.grant == grant
     }
     pub(super) fn begin(
         slot: &StdMutex<Option<Self>>,
+        scope: Uuid,
         subject: &str,
         grant: &str,
         valid: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Self {
         let guide = Self {
+            scope,
             valid,
             id: Uuid::new_v4(),
             subject: subject.into(),
@@ -223,19 +229,19 @@ pub(super) async fn show_guide(
     .await?;
     if let Some(path) = application.clone() {
         let alive = guide.clone();
+        let runtime = owner.runtime.clone();
         config.host.handle("permissionGuide.reveal", move |call| {
             if !alive.active() {
                 call.reject("Permission guide expired");
                 return;
             }
-            match std::process::Command::new("/usr/bin/open")
-                .arg("-R")
-                .arg(&path)
-                .status()
-            {
-                Ok(status) if status.success() => call.resolve(JsonValue::Null),
-                _ => call.reject("Finder could not reveal the application"),
-            }
+            let path = path.clone();
+            runtime.spawn(async move {
+                match super::permission_settings::reveal(Some(path)).await {
+                    Ok(()) => call.resolve(JsonValue::Null),
+                    Err(error) => call.reject(error),
+                }
+            });
         });
     }
     if guide.active() {
@@ -255,14 +261,47 @@ pub(super) async fn show_guide(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn closing_an_unrelated_page_keeps_the_current_guide() {
+        let slot = StdMutex::default();
+        let first = tokio_util::sync::CancellationToken::new();
+        let second = tokio_util::sync::CancellationToken::new();
+        let scope = second.clone();
+        let guide = PermissionGuide::begin(
+            &slot,
+            Uuid::new_v4(),
+            "desktop",
+            "accessibility",
+            Arc::new(move || !scope.is_cancelled()),
+        );
+        assert!(!guide.matches(Uuid::new_v4(), "desktop", "accessibility"));
+        first.cancel();
+        guide.close_if_invalid();
+        assert!(guide.active());
+        second.cancel();
+        guide.close_if_invalid();
+        guide.closed().await;
+    }
+    #[tokio::test]
     async fn replacement_and_disconnect_invalidate_previous_drag_source() {
         let slot = StdMutex::default();
-        let first = PermissionGuide::begin(&slot, "host", "screen_recording", Arc::new(|| true));
-        let second = PermissionGuide::begin(&slot, "desktop", "accessibility", Arc::new(|| true));
+        let first = PermissionGuide::begin(
+            &slot,
+            Uuid::new_v4(),
+            "host",
+            "screen_recording",
+            Arc::new(|| true),
+        );
+        let second = PermissionGuide::begin(
+            &slot,
+            Uuid::new_v4(),
+            "desktop",
+            "accessibility",
+            Arc::new(|| true),
+        );
         first.closed().await;
         assert!(!first.active());
         assert!(second.active());
-        assert!(!second.matches("host", "accessibility"));
+        assert!(!second.matches(second.scope, "host", "accessibility"));
         slot.lock().unwrap().take().unwrap().close();
         second.closed().await;
         assert!(!second.active());

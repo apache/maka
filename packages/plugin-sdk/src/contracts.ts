@@ -20492,15 +20492,13 @@ export const contracts: {
             title: 'HostPermissionsRead',
             type: 'object',
             properties: {
-              grant: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/SystemPermissionGrant',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
+              grants: {
+                description:
+                  'Omit for all grants. An empty selection returns only the Host identity.',
+                type: ['array', 'null'],
+                items: {
+                  $ref: '#/$defs/SystemPermissionGrant',
+                },
               },
             },
             additionalProperties: false,
@@ -20557,15 +20555,12 @@ export const contracts: {
                   grant: {
                     $ref: '#/$defs/SystemPermissionGrant',
                   },
-                  effective: {
-                    type: 'boolean',
-                  },
-                  pendingHost: {
-                    type: 'boolean',
+                  state: {
+                    $ref: '#/$defs/HostPermissionState',
                   },
                 },
                 additionalProperties: false,
-                required: ['grant', 'effective'],
+                required: ['grant', 'state'],
               },
               SystemPermissionGrant: {
                 description:
@@ -20583,6 +20578,12 @@ export const contracts: {
                     const: 'screen_recording',
                   },
                 ],
+              },
+              HostPermissionState: {
+                description:
+                  'Effective in the resident Host, missing, or granted to a fresh process only.',
+                type: 'string',
+                enum: ['missing', 'effective', 'pendingHost'],
               },
             },
           },

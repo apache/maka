@@ -33,10 +33,12 @@ mount(() => {
         application: 'Remote Host',
         bundlePath: null,
         stateDomain: 'remote',
-        grants: [{ grant: 'accessibility', effective: true }],
+        grants: [{ grant: 'accessibility', state: 'effective' }],
       },
     }),
+    cancelMicrophoneRequest() {},
     observePermissionSetting: async () => null,
+    revealPermissionApplication: async () => {},
     performPermissionSetting: async () => {
       throw Error('unexpected permission action');
     },

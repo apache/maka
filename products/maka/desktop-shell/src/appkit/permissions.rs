@@ -279,9 +279,9 @@ fn open_guide(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
-    let fits = crate::permission_window::place_guide(&panel);
+    let placement = crate::permission_window::place_guide(&panel, false);
     view.load_with_config(config);
-    if fits {
+    if placement == Some(true) {
         panel.orderFrontRegardless();
     }
     let moved = Rc::new(std::cell::Cell::new(false));
@@ -296,27 +296,41 @@ fn open_guide(
             observer,
         })
     });
-    follow_settings(id);
+    follow_settings(id, placement.is_some());
 }
 
-fn follow_settings(id: uuid::Uuid) {
+// None ends the timer after a previously visible Settings window disappears.
+fn settings_presence(seen: bool, placement: Option<bool>) -> Option<bool> {
+    if seen && placement.is_none() {
+        None
+    } else {
+        Some(seen || placement.is_some())
+    }
+}
+
+fn follow_settings(id: uuid::Uuid, seen: bool) {
     let next = dispatch2::DispatchTime::NOW.time(350_000_000);
     if let Err(error) = dispatch2::DispatchQueue::main().after(next, move || {
         let panel = GUIDE.with(|slot| {
             let slot = slot.borrow();
             let window = slot.as_ref()?;
-            (window.lease.id == id && window.lease.active() && !window.moved.get())
-                .then(|| window.panel.clone())
+            (window.lease.id == id && window.lease.active())
+                .then(|| (window.panel.clone(), window.moved.get()))
         });
-        if let Some(panel) = panel {
-            let fits = crate::permission_window::place_guide(&panel);
+        if let Some((panel, moved)) = panel {
+            let placement = crate::permission_window::place_guide(&panel, moved);
+            let Some(seen) = settings_presence(seen, placement) else {
+                close_guide(Some(id));
+                return;
+            };
+            let fits = placement == Some(true);
             if fits && !panel.isVisible() {
                 panel.orderFrontRegardless();
             }
             if !fits && panel.isVisible() {
                 panel.orderOut(None);
             }
-            follow_settings(id);
+            follow_settings(id, seen);
         }
     }) {
         eprintln!("maka-desktop-shell: scheduling permission guide placement: {error:?}");
@@ -385,6 +399,16 @@ fn observe_interactive_move(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn waits_for_settings_then_ends_when_the_window_is_closed() {
+        let waiting = settings_presence(false, None).unwrap();
+        assert!(!waiting);
+        let seen = settings_presence(waiting, Some(false)).unwrap();
+        assert!(seen);
+        assert_eq!(settings_presence(seen, Some(true)), Some(true));
+        assert_eq!(settings_presence(seen, None), None);
+    }
+
     #[test]
     fn only_an_interactive_move_of_this_panel_disables_following() {
         use nsh_platform_macos::objc2_app_kit::NSWindowDidMoveNotification;

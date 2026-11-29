@@ -590,6 +590,13 @@ export type AgentHistoryRequestsOutput_AgentHistoryRequestRetry =
  * System Settings, not a Maka grant; the Host observes it and commits the outcome.
  */
 export type AgentHostPermissionsOutput_SystemPermissionGrant = 'accessibility' | 'screen_recording';
+/**
+ * Effective in the resident Host, missing, or granted to a fresh process only.
+ */
+export type AgentHostPermissionsOutput_HostPermissionState =
+  | 'missing'
+  | 'effective'
+  | 'pendingHost';
 export type AgentLoadHistoryCheckpointOutput_AgentCheckpointLoadState =
   | {
       kind: 'preparing';
@@ -3695,7 +3702,10 @@ export interface ServiceMethods {
     hostPermissions: {
       mode: 'query';
       input: {
-        grant?: Runtime.SystemPermissionGrant | null;
+        /**
+         * Omit for all grants. An empty selection returns only the Host identity.
+         */
+        grants?: Runtime.SystemPermissionGrant[] | null;
       };
       output: {
         stateDomain: string;
@@ -6437,8 +6447,7 @@ export interface AgentHistoryRequestsOutput_ModelUsage {
 }
 export interface AgentHostPermissionsOutput_HostGrantState {
   grant: AgentHostPermissionsOutput_SystemPermissionGrant;
-  effective: boolean;
-  pendingHost?: boolean;
+  state: AgentHostPermissionsOutput_HostPermissionState;
 }
 export interface AgentLoadHistoryCheckpointOutput_AgentHistoryCheckpointHead {
   revision: string;

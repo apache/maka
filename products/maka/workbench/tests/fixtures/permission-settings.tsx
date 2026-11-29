@@ -26,7 +26,8 @@ mount(() => {
   installWorkbenchLocaleCatalog();
   let microphone: 'notDetermined' | 'denied' = 'notDetermined';
   const owner = createPermissionSettings({
-    observePermissionSetting: async () => ({ effective: false, pendingHost: false }),
+    cancelMicrophoneRequest() {},
+    observePermissionSetting: async () => 'missing',
     desktopPermissionSettings: async () => ({
       supported: true,
       application: 'Maka Dev',
@@ -44,11 +45,12 @@ mount(() => {
         bundlePath: '/Remote.app',
         stateDomain: 'remote',
         grants: [
-          { grant: 'accessibility', effective: false },
-          { grant: 'screen_recording', effective: false, pendingHost: true },
+          { grant: 'accessibility', state: 'missing' },
+          { grant: 'screen_recording', state: 'pendingHost' },
         ],
       },
     }),
+    revealPermissionApplication: async () => {},
     performPermissionSetting: async (_subject, action, grant) => {
       if (action === 'request' && grant === 'microphone') {
         microphone = 'denied';

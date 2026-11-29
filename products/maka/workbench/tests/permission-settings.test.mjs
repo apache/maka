@@ -76,8 +76,8 @@ test('remote Host offers no local actions', async () => {
   const { owner, calls } = setup(false);
   owner.activate();
   await flush();
-  for (const action of ['open', 'reveal', 'request'])
-    await owner.act('host', action, 'accessibility');
+  await owner.reveal('host');
+  for (const action of ['open', 'request']) await owner.act('host', action, 'accessibility');
   assert.deepEqual(calls, ['desktop', 'host']);
 });
 test('file rows are settings-only and failed links name the manual path', async () => {
@@ -119,7 +119,7 @@ test('late observations cannot restore an old Host after leaving', async () => {
 test('only the selected grant is polled until effective or dismissed', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { owner, calls, client } = setup();
-  let result = { effective: false, pendingHost: false };
+  let result = 'missing';
   client.observePermissionSetting = async (subject, grant) => {
     calls.push(['observe', subject, grant]);
     return result;
@@ -138,10 +138,10 @@ test('only the selected grant is polled until effective or dismissed', async (t)
   t.mock.timers.tick(1250);
   await flush();
   assert.deepEqual(calls, [['observe', 'desktop', 'accessibility']]);
-  assert.equal(owner.restartHint(), 'accessibility');
+  assert.equal(owner.restartHint(), null);
   await owner.act('desktop', 'restart', 'accessibility');
-  assert.ok(calls.some((c) => Array.isArray(c) && c[1] === 'restart'));
-  result = { effective: true, pendingHost: false };
+  assert.ok(!calls.some((c) => Array.isArray(c) && c[1] === 'restart'));
+  result = 'effective';
   t.mock.timers.tick(1250);
   await flush();
   assert.equal(owner.restartHint(), null);
@@ -178,7 +178,7 @@ test('an already granted Settings guide survives foreground refresh and observat
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { owner, client, calls } = setup();
   client.desktopPermissionSettings = async () => ({ supported: true, accessibility: true });
-  client.observePermissionSetting = async () => ({ effective: true, pendingHost: false });
+  client.observePermissionSetting = async () => 'effective';
   owner.activate();
   await flush();
   await owner.act('desktop', 'open', 'accessibility');
@@ -188,10 +188,10 @@ test('an already granted Settings guide survives foreground refresh and observat
   assert.deepEqual(calls.filter(Array.isArray), [['desktop', 'open', 'accessibility']]);
   owner.deactivate();
 });
-test('a still ineffective request opens settings once using the current lease', async (t) => {
+test('an unanswered request never opens settings and releases its guide on expiry', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { owner, client, calls } = setup();
-  client.observePermissionSetting = async () => ({ effective: false, pendingHost: false });
+  client.observePermissionSetting = async () => 'missing';
   owner.activate();
   await flush();
   await owner.act('desktop', 'request', 'accessibility');
@@ -199,9 +199,13 @@ test('a still ineffective request opens settings once using the current lease', 
   await flush();
   t.mock.timers.tick(1250);
   await flush();
+  for (let i = 0; i < 32; i++) {
+    t.mock.timers.tick(1250);
+    await flush();
+  }
   assert.deepEqual(calls.filter(Array.isArray), [
     ['desktop', 'request', 'accessibility'],
-    ['desktop', 'guide', 'accessibility'],
+    ['desktop', 'end', 'accessibility'],
   ]);
   owner.deactivate();
 });
@@ -212,9 +216,11 @@ test('Host pending propagation keeps the guide until the resident Host observes 
   let effective = false;
   client.hostPermissionSettings = async () => ({
     local: true,
-    status: { grants: [{ grant: 'accessibility', effective }] },
+    status: {
+      grants: [{ grant: 'accessibility', state: effective ? 'effective' : 'pendingHost' }],
+    },
   });
-  client.observePermissionSetting = async () => ({ effective, pendingHost: !effective });
+  client.observePermissionSetting = async () => (effective ? 'effective' : 'pendingHost');
   owner.activate();
   await flush();
   await owner.act('host', 'open', 'accessibility');
@@ -237,4 +243,69 @@ test('unsupported desktops never open macOS file permission settings', async () 
   await owner.act('desktop', 'open', 'disk');
   assert.deepEqual(calls.filter(Array.isArray), []);
   owner.deactivate();
+});
+
+test('revealing the local Host never reads permission status', async () => {
+  const { owner, client, calls } = setup();
+  client.revealPermissionApplication = async (host) => calls.push(['reveal', host]);
+  owner.activate();
+  await flush();
+  calls.length = 0;
+  await owner.reveal('host');
+  assert.deepEqual(calls, [['reveal', true]]);
+  owner.deactivate();
+});
+
+test('leaving the page abandons an unanswered microphone request', async () => {
+  const { owner, client, calls } = setup();
+  let cancel;
+  client.performPermissionSetting = () =>
+    new Promise((_, reject) => {
+      cancel = reject;
+    });
+  client.cancelMicrophoneRequest = () => cancel(Error('closed'));
+  owner.activate();
+  await flush();
+  const request = owner.act('desktop', 'request', 'microphone');
+  owner.deactivate();
+  await request;
+  assert.equal(owner.busy(), false);
+  assert.equal(owner.actionError(), '');
+  assert.deepEqual(calls, ['desktop', 'host']);
+});
+
+test('repeat Host requests give the manual next step without opening Settings', async () => {
+  const { owner, calls } = setup();
+  owner.activate();
+  await flush();
+  await owner.act('host', 'request', 'accessibility');
+  await owner.act('host', 'request', 'accessibility');
+  assert.equal(owner.nextStep(), 'accessibility');
+  assert.ok(!calls.some((call) => Array.isArray(call) && call[1] === 'open'));
+  owner.deactivate();
+});
+
+test('an old guide finishes closing before the same grant opens again', async () => {
+  const { owner, client, calls } = setup();
+  let finish;
+  client.performPermissionSetting = async (...args) => {
+    calls.push(args);
+    if (args[1] === 'end')
+      await new Promise((resolve) => {
+        finish = resolve;
+      });
+  };
+  owner.activate();
+  await flush();
+  await owner.act('desktop', 'open', 'accessibility');
+  const again = owner.act('desktop', 'open', 'accessibility');
+  assert.deepEqual(calls.at(-1), ['desktop', 'end', 'accessibility']);
+  finish();
+  await again;
+  assert.deepEqual(
+    calls.filter(Array.isArray).map((call) => call[1]),
+    ['open', 'end', 'open'],
+  );
+  owner.deactivate();
+  finish();
 });

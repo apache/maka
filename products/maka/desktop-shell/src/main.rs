@@ -206,10 +206,6 @@ fn run() -> Result<(), String> {
         return launch();
     }
     let target = Target::from(|name| std::env::var_os(name))?;
-    #[cfg(target_os = "macos")]
-    if let Ok(shell) = std::env::current_exe().and_then(|path| path.canonicalize()) {
-        reopen_root(&shell, Some(&target.root));
-    }
     backend::start(target)
 }
 
@@ -264,24 +260,65 @@ fn launcher_path(shell: &std::path::Path) -> Result<PathBuf, String> {
         .map(|dir| dir.join(binary))
 }
 
-/// LaunchServices reopens the bundle without the CLI environment. Remember only the
-/// Root for this installation. The CLI discovers and verifies its current Host.
+/// Per-installation handoff in the user's Library/Caches, isolated from shared temporary directories.
 #[cfg(target_os = "macos")]
-fn reopen_root(shell: &std::path::Path, save: Option<&std::path::Path>) -> Option<PathBuf> {
-    use objc2_foundation::{NSString, NSURL, NSUserDefaults};
+fn reopen_marker(shell: &std::path::Path) -> Option<PathBuf> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    shell.hash(&mut hash);
+    Some(
+        std::env::home_dir()?
+            .join("Library/Caches")
+            .join(format!("org.apache.maka.reopen-{:016x}", hash.finish())),
+    )
+}
 
-    let installation = NSURL::from_file_path(shell)?.absoluteString()?;
-    let key = NSString::from_str(&format!("MakaDesktopRoot/{installation}"));
-    let defaults = NSUserDefaults::standardUserDefaults();
-    if let Some(root) = save {
-        let url = NSURL::from_directory_path(root)?;
-        defaults.setURL_forKey(Some(&url), &key);
-        return Some(root.to_owned());
+#[cfg(target_os = "macos")]
+fn record_settings_reopen(
+    marker: &std::path::Path,
+    root: &std::path::Path,
+    sender: Option<&str>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    if !matches!(
+        sender,
+        Some(
+            "com.apple.systempreferences"
+                | "com.apple.SecurityAgent"
+                | "com.apple.UserNotificationCenter"
+                | "com.apple.tccd"
+        )
+    ) {
+        return Ok(());
     }
-    defaults
-        .URLForKey(&key)?
-        .to_file_path()
-        .filter(|path| path.is_absolute())
+    let mut file = tempfile::NamedTempFile::new_in(marker.parent().unwrap())?;
+    file.write_all(root.as_os_str().as_encoded_bytes())?;
+    file.persist(marker)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn consume_reopen(marker: &std::path::Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    if !marker.exists() {
+        return None;
+    }
+    let claim = tempfile::NamedTempFile::new_in(marker.parent()?).ok()?;
+    // Rename claims the record for exactly one launching process.
+    std::fs::rename(marker, claim.path()).ok()?;
+    let age = std::fs::metadata(claim.path())
+        .ok()?
+        .modified()
+        .ok()?
+        .elapsed()
+        .ok()?;
+    if age > std::time::Duration::from_secs(30) {
+        return None;
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_vec(
+        std::fs::read(claim.path()).ok()?,
+    ));
+    (path.is_absolute() && path.is_dir()).then_some(path)
 }
 
 /// Runs `maka desktop` from the directory the launcher stages the shell in,
@@ -298,7 +335,9 @@ fn launch() -> Result<(), String> {
     command.args(std::env::args_os().skip(1));
     let root = std::env::var_os(maka_updater::RESTART_ROOT_ENV).filter(|root| !root.is_empty());
     #[cfg(target_os = "macos")]
-    let root = root.or_else(|| reopen_root(&shell, None).map(PathBuf::into_os_string));
+    let root = root.or(reopen_marker(&shell)
+        .and_then(|marker| consume_reopen(&marker))
+        .map(PathBuf::into_os_string));
     if command.get_args().len() == 1
         && let Some(root) = root
     {
@@ -348,27 +387,29 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn launchservices_reopen_restores_only_this_installations_root() {
-        use objc2_foundation::{NSString, NSURL, NSUserDefaults};
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let shell = dir.join("Maka Preview.app/Contents/MacOS/maka-desktop-shell");
-        let root = dir.join("isolated host");
-        assert_eq!(reopen_root(&shell, None), None);
-        reopen_root(&shell, Some(&root));
-        assert_eq!(reopen_root(&shell, None), Some(root));
-        assert_eq!(
-            reopen_root(
-                &dir.join("other/Maka Preview.app/Contents/MacOS/maka-desktop-shell"),
-                None
-            ),
-            None
-        );
-        let url = NSURL::from_file_path(&shell)
+    fn settings_reopen_is_scoped_to_quit_origin_and_consumed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let marker = dir.path().join("handoff");
+        std::fs::create_dir(&root).unwrap();
+        for sender in [None, Some("com.apple.dock")] {
+            record_settings_reopen(&marker, &root, sender).unwrap();
+            assert_eq!(consume_reopen(&marker), None);
+        }
+        let settings = Some("com.apple.systempreferences");
+        record_settings_reopen(&marker, &root, settings).unwrap();
+        assert_eq!(consume_reopen(&marker), Some(root.clone()));
+        assert_eq!(consume_reopen(&marker), None);
+        record_settings_reopen(&marker, &root, settings).unwrap();
+        std::fs::File::open(&marker)
             .unwrap()
-            .absoluteString()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(31))
             .unwrap();
-        NSUserDefaults::standardUserDefaults()
-            .removeObjectForKey(&NSString::from_str(&format!("MakaDesktopRoot/{url}")));
+        assert_eq!(consume_reopen(&marker), None);
+        record_settings_reopen(&marker, &root, settings).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(consume_reopen(&marker), None);
+        assert!(!marker.exists());
     }
 
     #[cfg(target_os = "macos")]

@@ -244,3 +244,26 @@ fn csh_login_shell_loads_cshrc_and_login() {
         "desktop\n/from-login:/from-cshrc:/usr/bin:/bin\nabsent\n"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_temporary_restart_root_does_not_leak_into_the_next_cold_launch() {
+    let staged = Staged::new("cold-root");
+    let temporary = tempfile::tempdir().unwrap();
+    let mut restart = staged.command();
+    restart
+        .env(maka_updater::RESTART_ROOT_ENV, temporary.path())
+        .env("MAKA_SKIP_SHELL_ENV", "1");
+    let (_, forwarded) = staged.run(restart);
+    assert_eq!(
+        forwarded.lines().next().unwrap(),
+        format!("desktop --root {}", temporary.path().display())
+    );
+    temporary.close().unwrap();
+    std::fs::remove_file(&staged.recorded).unwrap();
+    let mut cold = staged.command();
+    cold.env_remove(maka_updater::RESTART_ROOT_ENV)
+        .env("MAKA_SKIP_SHELL_ENV", "1");
+    let (_, forwarded) = staged.run(cold);
+    assert_eq!(forwarded.lines().next().unwrap(), "desktop");
+}

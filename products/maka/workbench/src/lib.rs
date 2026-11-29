@@ -566,9 +566,11 @@ mod tests {
         );
 
         assert_eq!(app.screen().count("text:Not enabled yet").unwrap(), 1);
-        app.wait_for("text:Permission granted. It hasn’t taken effect in Remote Host yet.")
+        app.wait_for("text:Restart Remote Host on the remote device, then check again.")
             .unwrap();
-        app.wait_for("role:button[Check again]").unwrap();
+        app.press("role:button[Check again]").unwrap();
+        app.wait_for("text:Restart Remote Host on the remote device, then check again.")
+            .unwrap();
         assert_eq!(
             app.screen().count("text:Check in System Settings").unwrap(),
             0

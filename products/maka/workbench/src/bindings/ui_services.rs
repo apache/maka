@@ -29,13 +29,7 @@ use maka_plugin_core::{
 use nsh_core::JsonValue;
 use nsh_core::prelude::*;
 use serde_json::json;
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
@@ -48,12 +42,14 @@ pub struct UiScope {
 }
 pub(super) struct Services {
     owner: Arc<Owner>,
+    pub(super) permission_scope: Uuid,
+    pub(super) microphone: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
     instance: InstanceId,
     definition_basis: String,
     imports: JsonValue,
     routes: BTreeMap<String, Selection>,
     binding: Mutex<Option<Binding>>,
-    closed: AtomicBool,
+    pub(super) closed: tokio_util::sync::CancellationToken,
     cleanup: OnceCell<Result<(), String>>,
 }
 struct Selection {
@@ -105,13 +101,15 @@ impl UiScope {
         Ok(Self {
             initial_session,
             services: Arc::new(Services {
+                permission_scope: Uuid::new_v4(),
+                microphone: Default::default(),
                 owner,
                 instance,
                 definition_basis,
                 imports: serde_json::to_value(imports).map_err(|error| error.to_string())?,
                 routes,
                 binding: Mutex::new(None),
-                closed: AtomicBool::new(false),
+                closed: Default::default(),
                 cleanup: OnceCell::new(),
             }),
         })
@@ -147,7 +145,7 @@ impl Services {
     }
 
     fn ensure_open(&self) -> Result<(), String> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.is_cancelled() {
             return Err("UI service scope is closed".into());
         }
         Ok(())
@@ -291,9 +289,9 @@ impl Services {
     }
 
     pub(super) async fn close(&self) -> Result<(), String> {
-        self.closed.store(true, Ordering::Release);
+        self.closed.cancel();
         if let Some(guide) = self.owner.guide.lock().unwrap().as_ref() {
-            guide.active();
+            guide.close_if_invalid();
         }
         self.cleanup
             .get_or_init(|| async {
@@ -316,7 +314,7 @@ impl Services {
 
 impl Drop for UiScope {
     fn drop(&mut self) {
-        self.services.closed.store(true, Ordering::Release);
+        self.services.closed.cancel();
         let services = self.services.clone();
         let _ = self
             .services

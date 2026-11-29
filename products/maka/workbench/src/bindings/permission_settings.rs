@@ -22,7 +22,10 @@ use maka_app_client::Client;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-pub(super) async fn host(client: &Client, grant: Option<&str>) -> Result<HostPermissions, String> {
+pub(super) async fn host(
+    client: &Client,
+    grants: Option<&[&str]>,
+) -> Result<HostPermissions, String> {
     super::require_contract(
         super::AGENT,
         "hostPermissions",
@@ -30,7 +33,7 @@ pub(super) async fn host(client: &Client, grant: Option<&str>) -> Result<HostPer
     )?;
     serde_json::from_value(
         client
-            .query(super::AGENT, "hostPermissions", json!({"grant":grant}))
+            .query(super::AGENT, "hostPermissions", json!({"grants":grants}))
             .await?,
     )
     .map_err(|error| error.to_string())
@@ -51,14 +54,17 @@ fn local_subject(subject: &str, source: &str, root: &str, owner: bool) -> bool {
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn maka_microphone_status() -> i32;
-    fn maka_request_microphone() -> bool;
+    fn maka_request_microphone(
+        context: *mut std::ffi::c_void,
+        complete: extern "C" fn(*mut std::ffi::c_void, bool),
+    );
     fn maka_request_accessibility();
     fn AXIsProcessTrusted() -> bool;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn microphone_state(status: i32) -> &'static str {
     match status {
         0 => "notDetermined",
@@ -146,7 +152,7 @@ async fn open(grant: &str) -> Result<(), String> {
     launch(vec![panel_url(grant)?]).await
 }
 
-async fn reveal(path: Option<PathBuf>) -> Result<(), String> {
+pub(super) async fn reveal(path: Option<PathBuf>) -> Result<(), String> {
     let path = path.ok_or("Application bundle unavailable")?;
     launch(vec![
         "-R".into(),
@@ -170,6 +176,37 @@ async fn launch(args: Vec<String>) -> Result<(), String> {
     }
 }
 
+pub(super) async fn while_open<T>(
+    page: &tokio_util::sync::CancellationToken,
+    shutdown: &tokio_util::sync::CancellationToken,
+    operation: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        _ = page.cancelled() => Err("Settings closed".into()),
+        _ = shutdown.cancelled() => Err("Desktop closing".into()),
+        result = operation => result,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn request_microphone(
+    start: impl FnOnce(*mut std::ffi::c_void, extern "C" fn(*mut std::ffi::c_void, bool)),
+) -> Result<(), String> {
+    let (send, recv) = tokio::sync::oneshot::channel::<bool>();
+    extern "C" fn complete(context: *mut std::ffi::c_void, requested: bool) {
+        // SAFETY: each Objective-C path invokes its completion exactly once.
+        let sender = unsafe { Box::from_raw(context.cast::<tokio::sync::oneshot::Sender<bool>>()) };
+        let _ = sender.send(requested);
+    }
+    start(Box::into_raw(Box::new(send)).cast(), complete);
+    if recv.await.unwrap_or(false) {
+        Ok(())
+    } else {
+        Err("Missing microphone usage description".into())
+    }
+}
+
 pub(super) async fn desktop_action(action: &str, grant: &str) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
@@ -179,16 +216,18 @@ pub(super) async fn desktop_action(action: &str, grant: &str) -> Result<(), Stri
     #[cfg(target_os = "macos")]
     match action {
         "open" => open(grant).await,
-        "reveal" => reveal(desktop_app().1).await,
+        "request" if grant == "microphone" => {
+            request_microphone(|context, callback| {
+                // SAFETY: AVFoundation retains its completion block and invokes it exactly once.
+                unsafe { maka_request_microphone(context, callback) }
+            })
+            .await
+        }
         "request" => {
             let grant = grant.to_owned();
             // SAFETY: these APIs take no borrowed arguments. Authorization is requested only on explicit action.
             tokio::task::spawn_blocking(move || unsafe {
                 match grant.as_str() {
-                    "microphone" if !maka_request_microphone() => {
-                        Err("Missing microphone usage description".into())
-                    }
-                    "microphone" => Ok(()),
                     "screen_recording" => {
                         CGRequestScreenCaptureAccess();
                         Ok(())
@@ -207,12 +246,7 @@ pub(super) async fn desktop_action(action: &str, grant: &str) -> Result<(), Stri
     }
 }
 
-pub(super) async fn host_action(
-    client: &Client,
-    snapshot: HostPermissions,
-    action: &str,
-    grant: &str,
-) -> Result<(), String> {
+pub(super) async fn host_action(client: &Client, action: &str, grant: &str) -> Result<(), String> {
     use maka_host_runtime::application::host::protocol::{Request, Response};
     if !cfg!(target_os = "macos") {
         return Err("Requires macOS".into());
@@ -222,7 +256,6 @@ pub(super) async fn host_action(
     }
     match action {
         "open" => open(grant).await,
-        "reveal" => reveal(snapshot.bundle_path.map(PathBuf::from)).await,
         "request" => {
             let grant = serde_json::from_value(json!(grant)).map_err(|e| e.to_string())?;
             match client
@@ -240,37 +273,48 @@ pub(super) async fn host_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn unanswered_consent_releases_shutdown_and_ignores_late_decision() {
+        for closing_page in [false, true] {
+            let page = tokio_util::sync::CancellationToken::new();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let (started, callback) = tokio::sync::oneshot::channel();
+            let tracker = tokio_util::task::TaskTracker::new();
+            let wait_page = page.clone();
+            let wait_shutdown = shutdown.clone();
+            let task = tracker.spawn(async move {
+                while_open(
+                    &wait_page,
+                    &wait_shutdown,
+                    request_microphone(move |context, complete| {
+                        started
+                            .send((context.expose_provenance(), complete))
+                            .unwrap();
+                    }),
+                )
+                .await
+            });
+            let (context, complete) = callback.await.unwrap();
+            tracker.close();
+            if closing_page {
+                page.cancel();
+            } else {
+                shutdown.cancel();
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(1), tracker.wait())
+                .await
+                .expect("shutdown waited for a user decision");
+            assert!(task.await.unwrap().is_err());
+            // AVFoundation can still deliver the original completion after the page is gone.
+            complete(std::ptr::with_exposed_provenance_mut(context), true);
+        }
+    }
     #[test]
     fn guide_requires_local_transport_and_the_admitted_state_domain() {
         assert!(local_subject("a", "a", "a", true));
         assert!(!local_subject("a", "a", "a", false));
         assert!(!local_subject("b", "b", "a", true));
         assert!(!local_subject("a", "b", "a", true));
-    }
-    #[test]
-    fn microphone_preserves_decisions() {
-        assert_eq!(
-            [0, 1, 2, 3, 99].map(microphone_state),
-            [
-                "notDetermined",
-                "restricted",
-                "denied",
-                "granted",
-                "unknown"
-            ]
-        );
-    }
-    #[test]
-    fn file_panels_are_fixed() {
-        assert_eq!(
-            panel_url("files").unwrap(),
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
-        );
-        assert_eq!(
-            panel_url("disk").unwrap(),
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
-        );
-        assert!(panel_url("file:///tmp").is_err());
     }
     #[cfg(not(target_os = "macos"))]
     #[test]

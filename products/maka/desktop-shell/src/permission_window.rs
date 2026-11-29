@@ -35,11 +35,11 @@ pub(crate) fn configure(window: &NSWindow) {
 }
 
 /// Called only for the nonactivating Settings guide, while its lease is live.
-pub(crate) fn place_guide(window: &NSWindow) -> bool {
+pub(crate) fn place_guide(window: &NSWindow, moved: bool) -> Option<bool> {
     let mtm = window.mtm();
     let screens = NSScreen::screens(mtm);
     let Some(primary) = screens.firstObject() else {
-        return false;
+        return None;
     };
     let fallback = NSScreen::mainScreen(mtm)
         .unwrap_or_else(|| primary.clone())
@@ -56,17 +56,23 @@ pub(crate) fn place_guide(window: &NSWindow) -> bool {
             .max_by(|a, b| area(*a).total_cmp(&area(*b)))
     })
     .map(|bounds| appkit_bounds(bounds, primary.frame().max().y));
+    let settings = settings?;
+    if moved {
+        return Some(true);
+    }
     let frame = guide_frame(
         window.frame().size,
         settings,
         screens.iter().map(|s| (s.frame(), s.visibleFrame())),
         fallback,
     );
-    let Some(frame) = frame else { return false };
+    let Some(frame) = frame else {
+        return Some(false);
+    };
     if window.frame() != frame {
         window.setFrame_display(frame, false);
     }
-    true
+    Some(true)
 }
 
 fn appkit_bounds(cg: NSRect, primary_top: f64) -> NSRect {
@@ -97,13 +103,10 @@ fn area(rect: NSRect) -> f64 {
 
 fn guide_frame(
     size: NSSize,
-    settings: Option<NSRect>,
+    settings: NSRect,
     screens: impl IntoIterator<Item = (NSRect, NSRect)>,
     fallback: NSRect,
 ) -> Option<NSRect> {
-    let Some(settings) = settings else {
-        return Some(corner(size, fallback));
-    };
     let screens: Vec<_> = screens.into_iter().collect();
     let overlap = |frame: NSRect| {
         let width = frame.max().x.min(settings.max().x) - frame.min().x.max(settings.min().x);
@@ -176,11 +179,11 @@ mod tests {
             (left, rect(-1024., 240., 1024., 700.)),
         ];
         assert_eq!(
-            guide_frame(PANEL, Some(rect(200., 340., 800., 440.)), screens, main),
+            guide_frame(PANEL, rect(200., 340., 800., 440.), screens, main),
             Some(rect(400., 152., 400., 180.))
         );
         assert_eq!(
-            guide_frame(PANEL, Some(rect(-520., 580., 680., 340.)), screens, main),
+            guide_frame(PANEL, rect(-520., 580., 680., 340.), screens, main),
             Some(rect(-400., 392., 400., 180.))
         );
     }
@@ -190,11 +193,11 @@ mod tests {
         let visible = rect(40., 60., 1160., 810.);
         let screens = [(screen, visible)];
         assert_eq!(
-            guide_frame(PANEL, Some(rect(900., 100., 400., 500.)), screens, visible),
+            guide_frame(PANEL, rect(900., 100., 400., 500.), screens, visible),
             Some(rect(800., 608., 400., 180.))
         );
         assert_eq!(
-            guide_frame(PANEL, Some(rect(-100., 100., 400., 720.)), screens, visible),
+            guide_frame(PANEL, rect(-100., 100., 400., 720.), screens, visible),
             Some(rect(308., 370., 400., 180.))
         );
     }
@@ -204,25 +207,15 @@ mod tests {
         assert_eq!(
             guide_frame(
                 PANEL,
-                Some(rect(420., 5., 770., 890.)),
+                rect(420., 5., 770., 890.),
                 [(visible, visible)],
                 visible
             ),
             Some(rect(12., 360., 400., 180.))
         );
         assert_eq!(
-            guide_frame(PANEL, Some(visible), [(visible, visible)], visible),
+            guide_frame(PANEL, visible, [(visible, visible)], visible),
             None
         );
-    }
-    #[test]
-    fn falls_back_to_the_visible_top_right_without_an_onscreen_settings_window() {
-        let visible = rect(-1280., 40., 1280., 800.);
-        for missing in [None, Some(rect(300., 400., 500., 300.))] {
-            assert_eq!(
-                guide_frame(PANEL, missing, [(visible, visible)], visible),
-                Some(rect(-416., 644., 400., 180.))
-            );
-        }
     }
 }

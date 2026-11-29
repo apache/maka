@@ -578,23 +578,14 @@ impl Handler for Agent {
                 let snapshot = tokio::task::spawn_blocking(move || {
                     let supported = os::supported();
                     let (application, bundle) = os::application();
-                    let mut grants = Vec::new();
-                    if supported {
-                        let required = input.grant.as_slice();
-                        let all = [Accessibility, ScreenRecording];
-                        let required = if required.is_empty() {
-                            &all[..]
-                        } else {
-                            required
-                        };
-                        grants.extend(os::states(required)?.into_iter().map(|(grant, state)| {
-                            HostGrantState {
-                                grant,
-                                effective: state == os::PermissionState::Effective,
-                                pending_host: state == os::PermissionState::PendingHost,
-                            }
-                        }));
-                    }
+                    let required = input
+                        .grants
+                        .as_deref()
+                        .unwrap_or(&[Accessibility, ScreenRecording]);
+                    let grants = os::states(required)?
+                        .into_iter()
+                        .map(|(grant, state)| HostGrantState { grant, state })
+                        .collect();
                     Ok::<_, String>(HostPermissions {
                         state_domain,
                         supported,

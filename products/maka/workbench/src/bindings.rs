@@ -69,6 +69,7 @@ struct Owner {
     restart: std::sync::OnceLock<RestartHandler>,
     client: Client,
     runtime: Handle,
+    stopping: tokio_util::sync::CancellationToken,
     tasks: StdMutex<Option<TaskTracker>>,
     plugins: plugins::Packages,
     reload: crate::reload::UiReload,
@@ -193,6 +194,7 @@ impl Bindings {
             owner: Arc::new(Owner {
                 client,
                 runtime,
+                stopping: Default::default(),
                 tasks: StdMutex::new(Some(TaskTracker::new())),
                 plugins: Default::default(),
                 reload: Default::default(),
@@ -261,6 +263,7 @@ impl Bindings {
         &self,
         close: impl std::future::Future<Output = Result<(), String>>,
     ) -> Result<(), String> {
+        self.owner.stopping.cancel();
         let tasks = self.owner.tasks.lock().unwrap().take();
         let (closed, ()) = tokio::join!(close, async move {
             if let Some(tasks) = tasks {
@@ -917,6 +920,40 @@ impl ApplicationHost {
         .await
     }
 
+    pub async fn reveal_permission_application(
+        this: Instance<Self>,
+        host: bool,
+    ) -> Result<(), String> {
+        let (owner, source) = this.with(|h| (h.owner.clone(), h.client.clone()));
+        drop(this);
+        execute(owner.clone(), async move {
+            let ApplicationClient::Ui(services) = &source else {
+                return Err("Requires Settings".into());
+            };
+            services.require_settings_page()?;
+            let path = if host {
+                let client = source.resolve(&owner).await?;
+                let identity = permission_settings::host(&client, Some(&[])).await?;
+                if !permission_settings::local(&client, &owner.client, &identity).await {
+                    return Err("Requires local Host".into());
+                }
+                identity.bundle_path.map(std::path::PathBuf::from)
+            } else {
+                permission_settings::desktop_app().1
+            };
+            permission_settings::reveal(path).await
+        })
+        .await
+    }
+
+    pub fn cancel_microphone_request(&self) {
+        if let ApplicationClient::Ui(services) = &self.client
+            && let Some(pending) = services.microphone.lock().unwrap().take()
+        {
+            pending.cancel();
+        }
+    }
+
     pub async fn perform_permission_setting(
         this: Instance<Self>,
         subject: String,
@@ -924,6 +961,18 @@ impl ApplicationHost {
         grant: String,
     ) -> Result<(), String> {
         let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
+        let mut page = None;
+        if subject == "desktop"
+            && action == "request"
+            && grant == "microphone"
+            && let ApplicationClient::Ui(services) = &source
+        {
+            let pending = services.closed.child_token();
+            if let Some(previous) = services.microphone.lock().unwrap().replace(pending.clone()) {
+                previous.cancel();
+            }
+            page = Some(pending);
+        }
         drop(this);
         execute(owner.clone(), async move {
             let ApplicationClient::Ui(services) = &source else {
@@ -950,7 +999,7 @@ impl ApplicationHost {
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .filter(|g| g.matches(&subject, &grant))
+                    .filter(|g| g.matches(services.permission_scope, &subject, &grant))
                 {
                     g.close();
                 }
@@ -958,16 +1007,10 @@ impl ApplicationHost {
             }
             let guiding = matches!(grant.as_str(), "accessibility" | "screen_recording")
                 && matches!(action.as_str(), "open" | "request");
-            let guide = if action == "guide" {
-                let lease = owner.guide.lock().unwrap().clone();
-                let Some(lease) = lease.filter(|g| g.matches(&subject, &grant) && g.active())
-                else {
-                    return Ok(());
-                };
-                Some(lease)
-            } else if guiding {
+            let guide = if guiding {
                 Some(PermissionGuide::begin(
                     &owner.guide,
+                    services.permission_scope,
                     &subject,
                     &grant,
                     services.guide_scope()?,
@@ -975,21 +1018,32 @@ impl ApplicationHost {
             } else {
                 None
             };
-            if guide.is_none() && action != "reveal" {
-                if let Some(old) = owner.guide.lock().unwrap().take() {
+            if guide.is_none() {
+                if let Some(old) = owner
+                    .guide
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|g| g.scope == services.permission_scope)
+                {
                     old.close();
                 }
             }
-            let action = if action == "guide" { "open" } else { &action };
+            let action = action.as_str();
             let application = if subject == "desktop" {
-                permission_settings::desktop_action(action, &grant).await?;
+                permission_settings::while_open(
+                    page.as_ref().unwrap_or(&services.closed),
+                    &owner.stopping,
+                    permission_settings::desktop_action(action, &grant),
+                )
+                .await?;
                 permission_settings::desktop_app()
             } else {
                 if subject != "host" {
                     return Err("Unknown permission subject".into());
                 }
                 let client = source.resolve(&owner).await?;
-                let snapshot = permission_settings::host(&client, Some(&grant)).await?;
+                let snapshot = permission_settings::host(&client, Some(&[])).await?;
                 if !permission_settings::local(&client, &owner.client, &snapshot).await {
                     return Err("Computer permission actions require the local Host".into());
                 }
@@ -997,7 +1051,7 @@ impl ApplicationHost {
                     snapshot.application.clone(),
                     snapshot.bundle_path.as_ref().map(std::path::PathBuf::from),
                 );
-                permission_settings::host_action(&client, snapshot, action, &grant).await?;
+                permission_settings::host_action(&client, action, &grant).await?;
                 application
             };
             if let Some(guide) = guide
@@ -1019,25 +1073,26 @@ impl ApplicationHost {
         let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
         drop(this);
         execute(owner.clone(), async move {
-            if let ApplicationClient::Ui(services) = &source {
-                services.require_settings_page()?;
-            } else {
+            let ApplicationClient::Ui(services) = &source else {
                 return Err("Requires Settings".into());
-            }
+            };
+            services.require_settings_page()?;
             let guide = owner.guide.lock().unwrap().clone();
-            let Some(guide) = guide.filter(|g| g.active() && g.matches(&subject, &grant)) else {
+            let Some(guide) = guide
+                .filter(|g| g.active() && g.matches(services.permission_scope, &subject, &grant))
+            else {
                 return Ok(JsonValue::Null);
             };
-            let (effective, pending_host) = if subject == "desktop" {
-                (
-                    tokio::task::spawn_blocking(move || permission_settings::desktop_grant(&grant))
-                        .await
-                        .map_err(|e| e.to_string())??,
-                    false,
-                )
+            use maka_agent_facts::interaction::HostPermissionState;
+            let state = if subject == "desktop" {
+                if permission_settings::desktop_grant(&grant)? {
+                    HostPermissionState::Effective
+                } else {
+                    HostPermissionState::Missing
+                }
             } else {
                 let client = source.resolve(&owner).await?;
-                let snapshot = permission_settings::host(&client, Some(&grant)).await?;
+                let snapshot = permission_settings::host(&client, Some(&[&grant])).await?;
                 if !permission_settings::local(&client, &owner.client, &snapshot).await {
                     guide.close();
                     return Ok(JsonValue::Null);
@@ -1046,12 +1101,12 @@ impl ApplicationHost {
                     .grants
                     .first()
                     .ok_or("Unsupported Host permission")?;
-                (item.effective, item.pending_host)
+                item.state
             };
             if !guide.active() {
                 return Ok(JsonValue::Null);
             }
-            Ok(serde_json::json!({"effective":effective,"pendingHost":pending_host}))
+            Ok(serde_json::json!(state))
         })
         .await
     }

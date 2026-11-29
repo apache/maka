@@ -146,7 +146,8 @@ pub struct RequestSystemPermission {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HostPermissionsRead {
-    pub grant: Option<maka_agent_facts::interaction::SystemPermissionGrant>,
+    /// Omit for all grants. An empty selection returns only the Host identity.
+    pub grants: Option<Vec<maka_agent_facts::interaction::SystemPermissionGrant>>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -164,7 +165,5 @@ pub struct HostPermissions {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostGrantState {
     pub grant: maka_agent_facts::interaction::SystemPermissionGrant,
-    pub effective: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pending_host: bool,
+    pub state: maka_agent_facts::interaction::HostPermissionState,
 }

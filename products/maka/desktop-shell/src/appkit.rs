@@ -68,6 +68,7 @@ pub(crate) fn start(target: crate::Target) -> Result<(), String> {
 
 pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String> {
     relaunch::remember_executable();
+    let admitted_root = root.path().to_owned();
     let directory = first
         .config
         .data_dir
@@ -144,6 +145,18 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         &options.components,
         MainThreadMarker::new().expect("the desktop shell runs on AppKit's main thread"),
     );
+    nsh_platform_macos::on_external_quit(MainThreadMarker::new().unwrap(), move |pid| {
+        if let Some(sender) =
+            objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                .and_then(|app| app.bundleIdentifier())
+            && let Ok(shell) = std::env::current_exe().and_then(|p| p.canonicalize())
+            && let Some(marker) = crate::reopen_marker(&shell)
+            && let Err(error) =
+                crate::record_settings_reopen(&marker, &admitted_root, Some(&sender.to_string()))
+        {
+            eprintln!("maka-desktop-shell: saving permission restart: {error}");
+        }
+    });
     let result = run_app_with_config(config, options, move |is_active| {
         active.send_replace(is_active);
     });

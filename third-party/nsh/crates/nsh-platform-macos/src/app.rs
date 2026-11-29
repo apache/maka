@@ -1158,6 +1158,7 @@ pub fn quit_app() {
             // the process. Only a system request uses AppKit termination;
             // ordinary Quit still returns ownership to run_app's caller.
             if system {
+                accepted_quit();
                 // Keep AppKit's event loop running to finish termination.
                 stop_running();
                 app.replyToApplicationShouldTerminate(true);
@@ -1168,20 +1169,14 @@ pub fn quit_app() {
     });
 }
 
-fn relaunch_allowed(asks_quit: bool, pending: Option<bool>) -> bool {
-    !asks_quit && pending.is_none()
-}
-
 /// Attempt a synchronous, ordinary quit for an embedding launcher that will relaunch
 /// only after a clean exit. If an application owns asynchronous quit confirmation,
 /// leave it running: that owner must coordinate the relaunch itself.
 pub fn try_quit_for_relaunch(mtm: MainThreadMarker) -> bool {
     let can_quit = RUNNING.with(|state| {
         state.borrow().as_ref().is_some_and(|running| {
-            relaunch_allowed(
-                running.view.surface().chrome.asks_quit.get(),
-                running.quit_requests.pending,
-            )
+            !running.view.surface().chrome.asks_quit.get()
+                && running.quit_requests.pending.is_none()
         })
     });
     if !can_quit {
@@ -1208,6 +1203,7 @@ pub(crate) fn restart_app() {
 /// Reports a standalone quit request without waiting for the engine.
 /// System requests keep AppKit's termination pending until answered.
 fn ask_quit(system: bool) -> Option<NSApplicationTerminateReply> {
+    QUIT_SENDER.set(quit_sender());
     let request = RUNNING.with(|running| {
         let mut running = running.borrow_mut();
         let running = running.as_mut()?;
@@ -1286,7 +1282,11 @@ pub(crate) fn cancel_quit_request(key: u64) {
     let system = RUNNING.with(|running| {
         let mut running = running.borrow_mut();
         running.as_mut().is_some_and(|running| {
-            running.view.surface().key() == key && running.quit_requests.take()
+            if running.view.surface().key() != key {
+                return false;
+            }
+            QUIT_SENDER.set(None);
+            running.quit_requests.take()
         })
     });
     if system {
@@ -1325,8 +1325,46 @@ fn system_quit() -> bool {
     reason.is_some()
 }
 
-/// Ends the standalone event loop, returning process ownership to its caller.
+thread_local! {
+    static QUIT_SENDER: Cell<Option<i32>> = const { Cell::new(None) };
+    static EXTERNAL_QUIT: RefCell<Option<Box<dyn FnOnce(i32)>>> = const { RefCell::new(None) };
+}
+
+/// Called on the main thread when the runner accepts an external quit Apple event.
+/// A deferred confirmation preserves the sender; cancelling it discards the sender.
+pub fn on_external_quit(_mtm: MainThreadMarker, handler: impl FnOnce(i32) + 'static) {
+    QUIT_SENDER.set(None);
+    EXTERNAL_QUIT.with(|slot| slot.replace(Some(Box::new(handler))));
+}
+
+fn accepted_quit() {
+    if let Some(sender) = QUIT_SENDER.take()
+        && let Some(handler) = EXTERNAL_QUIT.with(|slot| slot.take())
+    {
+        handler(sender);
+    }
+}
+
+fn quit_sender() -> Option<i32> {
+    let class = AnyClass::get(c"NSAppleEventManager")?;
+    // SAFETY: Foundation provides the current event during synchronous dispatch.
+    // keySenderPIDAttr is a read-only SInt32 populated by the Apple event manager.
+    unsafe {
+        let manager: Retained<AnyObject> = msg_send![class, sharedAppleEventManager];
+        let event: Option<Retained<AnyObject>> = msg_send![&manager, currentAppleEvent];
+        let event = event?;
+        let id: u32 = msg_send![&event, eventID];
+        if id != u32::from_be_bytes(*b"quit") {
+            return None;
+        }
+        let pid: Option<Retained<AnyObject>> =
+            msg_send![&event, attributeDescriptorForKeyword: u32::from_be_bytes(*b"spid")];
+        pid.map(|pid| msg_send![&pid, int32Value])
+    }
+}
+
 fn finish_running(app: &NSApplication) {
+    accepted_quit();
     let window = RUNNING.with(|running| {
         running
             .borrow()
@@ -1667,15 +1705,6 @@ fn secondary(frames: &[NSRect]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn relaunch_defers_to_async_or_pending_quit() {
-        assert!(super::relaunch_allowed(false, None));
-        assert!(!super::relaunch_allowed(true, None));
-        for pending in [Some(true), Some(false)] {
-            assert!(!super::relaunch_allowed(false, pending));
-        }
-    }
-
     use objc2_app_kit::NSApplicationActivationPolicy;
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 

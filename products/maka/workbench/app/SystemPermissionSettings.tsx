@@ -59,13 +59,14 @@ export function SystemPermissionSettings({
     const file = grant === 'files' || grant === 'disk';
     const value = () =>
       subject === 'host'
-        ? host()?.grants.find((g) => g.grant === grant)?.effective
+        ? host()?.grants.find((g) => g.grant === grant)?.state === 'effective'
         : grant === 'files' || grant === 'disk'
           ? undefined
           : desktop()?.[grant];
     const local = () => subject === 'desktop' || !!owner.host()?.local;
     const pendingHost = () =>
-      subject === 'host' && host()?.grants.some((g) => g.grant === grant && g.pendingHost);
+      subject === 'host' &&
+      host()?.grants.some((g) => g.grant === grant && g.state === 'pendingHost');
     const blocked = () => value() === 'denied' || value() === 'restricted';
     const showRestart = () =>
       subject === 'desktop' &&
@@ -80,9 +81,22 @@ export function SystemPermissionSettings({
         description={tr(purpose)}
         detail={
           <>
+            <If
+              when={subject === 'host' && owner.nextStep() === grant && !value() && !pendingHost()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                {tr('Open System Settings → Privacy & Security → {permission}.', {
+                  permission: tr(names[grant]),
+                })}{' '}
+                {tr('permissionGuide.switch', { application: host()?.application ?? '' })}
+              </Text>
+            </If>
             <If when={pendingHost()}>
               <Text style={{ ...captionTextStyle, color: C.warning }}>
-                {tr('permissionGuide.pending', { application: host()?.application ?? '' })}
+                {tr(
+                  owner.host()?.local ? 'permissionGuide.pending' : 'permissionGuide.pendingRemote',
+                  { application: host()?.application ?? '' },
+                )}
               </Text>
             </If>
             <If when={subject === 'desktop' && owner.restartHint() === grant && value() === false}>
@@ -161,7 +175,7 @@ export function SystemPermissionSettings({
       tone="quiet"
       label={tr('permissionSetup.finder')}
       disabled={owner.busy()}
-      onPress={() => void owner.act(subject, 'reveal', 'accessibility')}
+      onPress={() => void owner.reveal(subject)}
     />
   );
   return (
