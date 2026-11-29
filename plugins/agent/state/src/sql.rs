@@ -1204,6 +1204,58 @@ fn index_derived(c: &Connection, spec: &RunSpec, fact: &RecordedFact) -> Result<
     index_non_recall(c, spec, fact, sequence)?;
     index_recall(c, spec, fact, sequence, true)
 }
+
+fn tool_write_after_model_cleanup(
+    c: &Connection,
+    run: RunId,
+    expected: Head,
+    actual: Head,
+    changes: &[Change],
+) -> Result<bool, StoreError> {
+    if expected.control_version != actual.control_version
+        || actual.revision.checked_sub(1) != Some(expected.revision)
+    {
+        return Ok(false);
+    }
+    let tool = match changes {
+        [
+            Change {
+                fact:
+                    Fact::ToolDecided {
+                        tool,
+                        decision: ToolDecision::Approved { .. },
+                    }
+                    | Fact::ToolAdmitted { tool },
+                ..
+            },
+        ] => tool,
+        [
+            Change {
+                fact: Fact::ApprovalConsumed { tool, .. },
+                ..
+            },
+            Change {
+                fact: Fact::ToolAdmitted { tool: admitted },
+                ..
+            },
+        ] if tool == admitted => tool,
+        _ => return Ok(false),
+    };
+    // Confirmed cleanup can resolve an old obligation, but cannot revoke a
+    // tool's authority. Any other intervening fact still invalidates the plan.
+    Ok(matches!(
+        history(c, run, expected.revision, 1)?.as_slice(),
+        [RecordedFact {
+            revision,
+            fact: Fact::ModelCleanupObserved {
+                attempt,
+                cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+            },
+            ..
+        }] if *revision == actual.revision && *attempt == tool.attempt
+    ))
+}
+
 pub(crate) fn fact(
     c: &Connection,
     run: RunId,
@@ -1501,7 +1553,10 @@ pub(crate) fn append(
     }
     if let Some(expected) = expected {
         let actual = Head::from(&view);
-        if actual != expected {
+        if actual != expected
+            && !(matches!(mode, Mode::Driver(claim) if claim.purpose() == crate::store::DriverPurpose::Business)
+                && tool_write_after_model_cleanup(c, run, expected, actual, changes)?)
+        {
             return Err(StoreError::RevisionConflict {
                 expected: serde_json::to_string(&expected)?,
                 actual: serde_json::to_string(&actual)?,

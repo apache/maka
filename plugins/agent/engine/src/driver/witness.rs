@@ -86,9 +86,26 @@ impl ModelCleanupPublication {
         }
     }
 
-    pub async fn reconcile(&self) -> Result<FactId, RunError> {
-        match self.publication.reconcile(&self.store).await? {
-            PublicationResolution::Committed(_) => Ok(self.fact_id()),
+    pub async fn record(&self) -> Result<FactId, RunError> {
+        let result = match self.publication.submit(&self.store).await {
+            Ok(commit) => PublicationResolution::Committed(commit),
+            Err(source)
+                if matches!(
+                    source.underlying(),
+                    StoreError::CommitUnknown(_) | StoreError::OperationUnknown
+                ) =>
+            {
+                self.publication.reconcile(&self.store).await?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match result {
+            PublicationResolution::Committed(commit)
+                if self.publication.original_recorded(&commit.facts)? =>
+            {
+                Ok(self.fact_id())
+            }
+            PublicationResolution::Committed(_) => Err(StoreError::EventConflict.into()),
             PublicationResolution::NotCommitted => Err(RunError::Internal(
                 "model source cleanup observation unexpectedly fenced".into(),
             )),
@@ -923,6 +940,122 @@ mod tests {
         };
         (key, part)
     }
+
+    #[tokio::test]
+    async fn tool_admission_can_cross_only_confirmed_model_cleanup() -> TestResult<()> {
+        use maka_agent_facts::tools::ToolSemantics;
+
+        for (cleanup, stop, may_admit) in [
+            (OperationCleanup::Confirmed, false, true),
+            (
+                OperationCleanup::Failed {
+                    diagnostic: "source still owned".into(),
+                },
+                false,
+                false,
+            ),
+            (OperationCleanup::Confirmed, true, false),
+        ] {
+            let (_temp, root, store, claim, attempt, witness) = fixture(true).await?;
+            let result = AssertUnwindSafe(async {
+                let run = claim.run();
+                let tool = ToolKey {
+                    attempt,
+                    call: "local-read".into(),
+                };
+                let input = serde_json::json!({});
+                witness
+                    .part(
+                        0,
+                        ModelPart::ToolCall {
+                            call: ModelToolCall {
+                                id: tool.call.clone(),
+                                name: "read".into(),
+                                input: ToolInput::Json(input.clone()),
+                                provider_options: None,
+                                provider_executed: false,
+                            },
+                        },
+                        None,
+                        at(),
+                    )
+                    .await?;
+                let input = ContentBlob::json(&input)?;
+                append(
+                    &store,
+                    &claim,
+                    vec![Fact::ToolDecided {
+                        tool: tool.clone(),
+                        decision: ToolDecision::Approved {
+                            input: input.reference().clone(),
+                            resources: vec![],
+                            approval: None,
+                            display: Default::default(),
+                            semantics: ToolSemantics::Parallel,
+                        },
+                    }],
+                    vec![input],
+                )
+                .await?;
+                let before = store.frontier(run).await?;
+                let proof = witness.prepare_cleanup(cleanup.clone(), UnixMillis(2));
+                assert_eq!(proof.record().await?, proof.fact_id());
+                assert_eq!(proof.record().await?, proof.fact_id());
+                if stop {
+                    let current = store.frontier(run).await?;
+                    store
+                        .control(
+                            run,
+                            Head::from(&current),
+                            vec![Change::new(
+                                Fact::StopRequested {
+                                    diagnostic: "user stopped the Run".into(),
+                                    requester: StopRequester::Internal,
+                                },
+                                UnixMillis(3),
+                            )],
+                            vec![],
+                        )
+                        .await?;
+                }
+                let admitted = Engine::new(store.clone())
+                    .publish(
+                        Some(&claim),
+                        &before,
+                        vec![Fact::ToolAdmitted { tool: tool.clone() }],
+                        vec![],
+                        UnixMillis(4),
+                    )
+                    .await?;
+                assert_eq!(admitted, may_admit);
+                let history = store.history(run, before.revision, 3).await?;
+                assert_eq!(history.len(), if stop || may_admit { 2 } else { 1 });
+                assert_eq!(history[0].id, proof.fact_id());
+                assert_eq!(history[0].at, UnixMillis(2));
+                assert_eq!(history[0].revision, before.revision + 1);
+                assert_eq!(
+                    history[0].fact,
+                    Fact::ModelCleanupObserved { attempt, cleanup }
+                );
+                if may_admit {
+                    assert_eq!(history[1].fact, Fact::ToolAdmitted { tool: tool.clone() });
+                }
+                let current = store.frontier(run).await?;
+                assert_eq!(current.tools[&tool_key(&tool)].admitted, may_admit);
+                assert_eq!(current.stopped, stop);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            })
+            .catch_unwind()
+            .await;
+            root.shutdown().await?;
+            match result {
+                Ok(result) => result?,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn unobservable_provider_effect_fails_without_inventing_a_result() -> TestResult<()> {
         let (_temp, root, store, claim, attempt, witness) = fixture(true).await?;

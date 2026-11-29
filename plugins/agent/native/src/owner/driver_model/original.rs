@@ -318,7 +318,7 @@ impl OriginalModelCleanup {
         attempt: ModelAttemptId,
         pending: &PendingObservation,
     ) -> Result<FactId, Arc<RunError>> {
-        match pending.publication.reconcile().await {
+        match pending.publication.record().await {
             Ok(fact) => Ok(fact),
             Err(error) => {
                 let error = Arc::new(error);
