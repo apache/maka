@@ -31,8 +31,8 @@ use uuid::Uuid;
 
 use crate::guest::Metering;
 use crate::harbor::{
-    HarborRunOptions, SubjectConfig, TrialOutcome, parse_sandbox_mode, parse_thinking_level,
-    read_task_timeout_ms, run_trial, validate_subject, validate_verifier_env,
+    HarborRunOptions, SubjectConfig, TrialOutcome, default_sandbox_mode, parse_sandbox_mode,
+    parse_thinking_level, read_task_timeout_ms, run_trial, validate_subject, validate_verifier_env,
 };
 
 #[derive(Debug, Clone, clap::Args)]
@@ -391,8 +391,6 @@ fn execute_cell(
     let task = &plan.tasks[cell.task_idx];
     let subject = &plan.subjects[cell.subject_idx];
     let c_dir = cell_dir(out_dir, &task.name, &subject.id, cell.repeat);
-    std::fs::create_dir_all(&c_dir)
-        .map_err(|e| format!("failed to create {}: {e}", c_dir.display()))?;
     let log_prefix = format!("harbor-attempt-{}", cell.attempt);
     let run_opts = HarborRunOptions {
         task_path: task.path.clone(),
@@ -508,9 +506,7 @@ fn resolve_subjects(opts: &BatchCliOptions) -> Result<Vec<PlannedSubject>, Strin
                     .ok_or("missing --api-key-env (or --subjects-file)")?,
                 base_url: opts.base_url.clone(),
                 thinking_level: opts.thinking_level,
-                sandbox_mode: opts
-                    .sandbox_mode
-                    .unwrap_or(maka_sandbox::Mode::DangerFullAccess),
+                sandbox_mode: opts.sandbox_mode.unwrap_or_else(default_sandbox_mode),
                 max_steps: opts.max_steps,
                 timeout_ms: opts.timeout_ms,
             },
@@ -542,22 +538,32 @@ fn resolve_subjects(opts: &BatchCliOptions) -> Result<Vec<PlannedSubject>, Strin
 
 fn preflight(plan: &mut BatchPlan, scheduled: Option<&[ScheduledCell]>) -> Result<(), String> {
     let mut subject_indices = BTreeSet::new();
-    let mut task_needs_native_timeout = BTreeMap::<usize, bool>::new();
+    let mut task_overrides = BTreeMap::<usize, Option<NonZeroU64>>::new();
     match scheduled {
         None => {
             subject_indices.extend(0..plan.subjects.len());
-            let any_native = plan.subjects.iter().any(|s| s.config.timeout_ms.is_none());
+            let common_override = plan
+                .subjects
+                .iter()
+                .all(|s| s.config.timeout_ms.is_some())
+                .then(|| plan.subjects.first().and_then(|s| s.config.timeout_ms))
+                .flatten();
             for task_idx in 0..plan.tasks.len() {
-                task_needs_native_timeout.insert(task_idx, any_native);
+                task_overrides.insert(task_idx, common_override);
             }
         }
         Some(cells) => {
             for cell in cells {
                 subject_indices.insert(cell.subject_idx);
-                *task_needs_native_timeout
+                let sub_timeout = plan.subjects[cell.subject_idx].config.timeout_ms;
+                task_overrides
                     .entry(cell.task_idx)
-                    .or_insert(false) |=
-                    plan.subjects[cell.subject_idx].config.timeout_ms.is_none();
+                    .and_modify(|cur| {
+                        if sub_timeout.is_none() {
+                            *cur = None;
+                        }
+                    })
+                    .or_insert(sub_timeout);
             }
         }
     }
@@ -566,7 +572,7 @@ fn preflight(plan: &mut BatchPlan, scheduled: Option<&[ScheduledCell]>) -> Resul
         validate_subject(&mut subject.config)
             .map_err(|e| format!("subject '{}': {e}", subject.id))?;
     }
-    for (task_idx, needs_native) in task_needs_native_timeout {
+    for (task_idx, override_ms) in task_overrides {
         let task_toml = plan.tasks[task_idx].path.join("task.toml");
         if !task_toml.is_file() {
             return Err(format!(
@@ -574,7 +580,7 @@ fn preflight(plan: &mut BatchPlan, scheduled: Option<&[ScheduledCell]>) -> Resul
                 plan.tasks[task_idx].path.display()
             ));
         }
-        read_task_timeout_ms(&task_toml, (!needs_native).then_some(NonZeroU64::MIN))?;
+        read_task_timeout_ms(&task_toml, override_ms)?;
     }
     validate_verifier_env(&plan.verifier_env)
 }
@@ -660,7 +666,8 @@ fn summarize_subject(
         subject: subject_id.to_owned(),
         ..Default::default()
     };
-    let (mut reward_sum, mut total_wall_duration_ms) = (0.0_f64, 0_u64);
+    let (mut reward_sum, mut complete_cost_sum, mut total_wall_duration_ms) =
+        (0.0_f64, 0.0_f64, 0_u64);
 
     for slot in slots.iter().skip(subject_idx).step_by(num_subjects) {
         summary.total_trials += 1;
@@ -672,7 +679,7 @@ fn summarize_subject(
             TrialOutcome::Scored {
                 reward,
                 steps_observed,
-                settlement,
+                metering,
                 models,
                 tools,
                 ..
@@ -696,8 +703,10 @@ fn summarize_subject(
                     .known_output_tokens
                     .saturating_add(models.output.known);
                 summary.known_cost_usd += models.cost.known_usd;
-                match settlement.metering {
-                    Metering::Complete { cost_usd: Some(_) } => {}
+                match metering {
+                    Metering::Complete {
+                        cost_usd: Some(cost),
+                    } => complete_cost_sum += *cost,
                     Metering::Complete { cost_usd: None } => summary.unpriced_trials += 1,
                     Metering::LowerBound => summary.lower_bound_trials += 1,
                 }
@@ -711,7 +720,7 @@ fn summarize_subject(
         summary.mean_reward = Some(reward_sum / n);
         summary.mean_wall_duration_ms = Some(total_wall_duration_ms as f64 / n);
         if summary.unpriced_trials == 0 && summary.lower_bound_trials == 0 {
-            summary.complete_cost_usd = Some(summary.known_cost_usd);
+            summary.complete_cost_usd = Some(complete_cost_sum);
         }
     }
     summary
@@ -725,10 +734,10 @@ fn paired_side(
     };
     match &record.outcome {
         TrialOutcome::Scored {
-            reward, settlement, ..
+            reward, metering, ..
         } => {
-            let cost = match settlement.metering {
-                Metering::Complete { cost_usd } => cost_usd,
+            let cost = match metering {
+                Metering::Complete { cost_usd } => *cost_usd,
                 Metering::LowerBound => None,
             };
             ("scored", Some(*reward), cost, Some(record.wall_duration_ms))

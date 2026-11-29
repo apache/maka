@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::guest::{GuestEvidence, GuestRunResult, Metering, UsageSettlement};
+use crate::guest::{GuestEvidence, GuestRunResult, Metering};
 
 const HARBOR_AGENT_PLUGIN_PY: &str = include_str!("../harbor/maka_host_agent.py");
 const TEARDOWN_GRACE_SEC: f64 = 30.0;
@@ -42,18 +42,28 @@ struct VerifierEnvRef {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
+    tag = "guestStatus",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum GuestOutcome {
+    Completed,
+    SubjectStopped { stop_reason: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
     tag = "status",
     rename_all = "snake_case",
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum TrialOutcome {
     Scored {
-        guest_status: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stop_reason: Option<String>,
+        #[serde(flatten)]
+        guest: GuestOutcome,
         reward: f64,
         steps_observed: u32,
-        settlement: UsageSettlement,
+        metering: Metering,
         models: Box<ModelTotals>,
         tools: ToolTotals,
     },
@@ -62,7 +72,7 @@ pub(crate) enum TrialOutcome {
     },
 }
 
-fn default_sandbox_mode() -> maka_sandbox::Mode {
+pub(crate) fn default_sandbox_mode() -> maka_sandbox::Mode {
     maka_sandbox::Mode::DangerFullAccess
 }
 
@@ -160,10 +170,7 @@ pub(crate) fn validate_subject(subject: &mut SubjectConfig) -> Result<(), String
         .trim()
         .is_empty()
     {
-        return Err(format!(
-            "API key environment variable '{}' is unset or empty",
-            subject.api_key_env
-        ));
+        return Err("configured api-key-env variable is unset or empty".into());
     }
     Ok(())
 }
@@ -261,15 +268,13 @@ pub(crate) struct HarborRunOutcome {
     pub guest_result: Option<GuestRunResult>,
     pub guest_result_path: Option<PathBuf>,
     pub transcript_path: Option<PathBuf>,
-    pub harbor_result_path: Option<PathBuf>,
-    pub harbor_result_error: Option<String>,
+    pub harbor_result: Result<PathBuf, String>,
 }
 
 struct EvidencedOutcome<'a> {
-    guest_status: &'static str,
-    stop_reason: Option<&'a str>,
+    guest: GuestOutcome,
     evidence: &'a GuestEvidence,
-    settlement: &'a UsageSettlement,
+    metering: Metering,
     reward: f64,
 }
 
@@ -289,7 +294,7 @@ impl HarborRunOutcome {
             "guest": guest_json,
             "guestResultPath": self.guest_result_path,
             "transcriptPath": self.transcript_path,
-            "harborResultPath": self.harbor_result_path,
+            "harborResultPath": self.harbor_result.as_ref().ok(),
         });
         (summary, validation)
     }
@@ -297,11 +302,10 @@ impl HarborRunOutcome {
     pub(crate) fn settle_outcome(&self) -> TrialOutcome {
         match self.classify() {
             Ok(ev) => TrialOutcome::Scored {
-                guest_status: ev.guest_status.to_owned(),
-                stop_reason: ev.stop_reason.map(str::to_owned),
+                guest: ev.guest,
                 reward: ev.reward,
                 steps_observed: ev.evidence.steps_observed,
-                settlement: *ev.settlement,
+                metering: ev.metering,
                 models: Box::new(ev.evidence.host_usage.summary.models.clone()),
                 tools: ev.evidence.host_usage.summary.tools.clone(),
             },
@@ -310,7 +314,7 @@ impl HarborRunOutcome {
     }
 
     fn classify(&self) -> Result<EvidencedOutcome<'_>, String> {
-        let (guest_status, stop_reason, evidence, settlement) = match &self.guest_result {
+        let (guest, evidence, metering) = match &self.guest_result {
             None => {
                 return Err(check_harbor_outcome(self)
                     .err()
@@ -322,16 +326,21 @@ impl HarborRunOutcome {
             Some(GuestRunResult::Completed {
                 evidence,
                 settlement,
-            }) => ("completed", None, evidence.as_ref(), settlement),
+            }) => (
+                GuestOutcome::Completed,
+                evidence.as_ref(),
+                settlement.metering,
+            ),
             Some(GuestRunResult::SubjectStopped {
                 stop_reason,
                 evidence,
                 settlement,
             }) => (
-                "subjectStopped",
-                Some(stop_reason.as_str()),
+                GuestOutcome::SubjectStopped {
+                    stop_reason: stop_reason.clone(),
+                },
                 evidence.as_ref(),
-                settlement,
+                settlement.metering,
             ),
         };
         let reward = check_harbor_outcome(self)?;
@@ -342,10 +351,9 @@ impl HarborRunOutcome {
             ));
         }
         Ok(EvidencedOutcome {
-            guest_status,
-            stop_reason,
+            guest,
             evidence,
-            settlement,
+            metering,
             reward,
         })
     }
@@ -597,8 +605,7 @@ pub(crate) fn run_trial(
                 guest_result: None,
                 guest_result_path: None,
                 transcript_path: None,
-                harbor_result_path: None,
-                harbor_result_error: Some(err),
+                harbor_result: Err(err),
             });
         }
     };
@@ -649,13 +656,12 @@ pub(crate) fn run_trial(
         guest_result,
         guest_result_path,
         transcript_path,
-        harbor_result_path: Some(trial_result_path),
-        harbor_result_error: None,
+        harbor_result: Ok(trial_result_path),
     })
 }
 
 fn check_harbor_outcome(outcome: &HarborRunOutcome) -> Result<f64, String> {
-    if let Some(err) = &outcome.harbor_result_error {
+    if let Err(err) = &outcome.harbor_result {
         return Err(err.clone());
     }
     if let Some(exc) = &outcome.exception_info {
