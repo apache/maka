@@ -40,6 +40,7 @@ export function BotReply(props: {
   messages: () => BotTranscriptMessage[];
   bindToc?: BindTextViewToc;
   sessionId?: string;
+  imageSession?(target: string): string;
   metrics?(at: number): ReturnType<typeof replyMetrics>;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
@@ -147,13 +148,20 @@ export function BotReply(props: {
                                 renderImage={
                                   props.sessionId
                                     ? (image, context) => (
-                                        <MarkdownImageView
-                                          image={() => image}
-                                          sessionId={props.sessionId!}
-                                          linked={context.link != null}
-                                          flow={context.flow}
-                                          lineHeight={context.lineHeight}
-                                        />
+                                        <Each
+                                          of={[props.imageSession?.(image.src) ?? props.sessionId!]}
+                                          key={(id) => id}
+                                        >
+                                          {(id) => (
+                                            <MarkdownImageView
+                                              image={() => image}
+                                              sessionId={id()}
+                                              linked={context.link != null}
+                                              flow={context.flow}
+                                              lineHeight={context.lineHeight}
+                                            />
+                                          )}
+                                        </Each>
                                       )
                                     : undefined
                                 }

@@ -26,9 +26,11 @@ import {
   botTurnEnding,
   createBotTranscriptCore,
   reportedWorker,
+  reportedImageSession,
   activeWorkers,
   assembleChildren,
 } from '../app/botTranscriptCore.ts';
+import { HistoryRows } from '../app/history.ts';
 import { projectProcessGroups } from '../app/processGroups.ts';
 import { projectTrajectory, trajectoryRecordKey } from '../app/trajectory.ts';
 
@@ -134,6 +136,52 @@ function host({
   return { state, announce, host: { query, subscribe } };
 }
 const replies = (core, id) => core.forTurn(id).map((m) => m.text);
+
+test('a forwarded table image retains the reporting session after reopening the outbox', async () => {
+  const target = 'maka://runtime/attachments/tool-projection-example';
+  const table = '| Result |\n|---|\n| ![Preview](' + target + ') |';
+  const report = {
+    key: 'completion-message',
+    messageId: 'completion-message',
+    position: { kind: 'live', sequence: 1, itemIndex: 0, fact: 'completion' },
+    turnId: 'turn',
+    role: 'user',
+    field: 'body',
+    text: table,
+    origin: { kind: 'session_completion', sessionId: 'worker' },
+  };
+  const { host: h } = host({ messages: [message(1, 'turn', table)] });
+  for (let open = 0; open < 2; open++) {
+    const core = createBotTranscriptCore(h, SESSION, () => {});
+    await core.started;
+    await settle();
+    const [reply] = core.forTurn('turn');
+    const image = /!\[Preview\]\(([^)]+)\)/.exec(reply.text)[1];
+    const history = new HistoryRows();
+    history.put([structuredClone(report)]);
+    assert.equal(reportedImageSession(history.byTurn.get(reply.turnId), image), 'worker');
+    assert.equal(reportedImageSession(history.byTurn.get('other-turn') ?? [], image), undefined);
+    core.close();
+  }
+  // Bot uploads, remote images and relative paths keep their own resolution paths.
+  for (const other of [
+    'attachment:upload',
+    'https://example.org/image.png',
+    'screenshot.png',
+    'attachment:tool-projection-ex',
+  ]) {
+    assert.equal(reportedImageSession([report], other), undefined);
+  }
+  assert.equal(reportedImageSession([{ ...report, origin: undefined }], target), undefined);
+  assert.equal(reportedImageSession([{ ...report, role: 'assistant' }], target), undefined);
+  assert.equal(
+    reportedImageSession(
+      [report, { ...report, origin: { ...report.origin, sessionId: 'another-worker' } }],
+      target,
+    ),
+    undefined,
+  );
+});
 
 test('replies are grouped by the Turn that sent them and read in order across pages', async () => {
   const { state, host: h } = host({
