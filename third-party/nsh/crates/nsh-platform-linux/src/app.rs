@@ -385,7 +385,7 @@ impl AppView {
             login_item: self.login_item(&options),
         };
         crate::image::set_asset_base(&self.surface, options.asset_base.clone());
-        if !self.standalone.get() {
+        if !self.surface.standalone.get() {
             config.context = config.context.with(nsh_engine::EmbeddedHost);
         }
         self.surface
@@ -397,7 +397,7 @@ impl AppView {
     /// Loads the host's engine configuration unchanged except for the native
     /// viewport and environment. Its asset reader also serves image views.
     pub fn load_with_config(&self, mut config: EngineConfig) {
-        if !self.standalone.get() {
+        if !self.surface.standalone.get() {
             config.context = config.context.with(nsh_engine::EmbeddedHost);
         }
         let access = match &config.app {
