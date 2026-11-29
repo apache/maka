@@ -107,6 +107,8 @@ import {
   C,
   controlHoverStyle,
   floatingStyle,
+  inputBorderRadius,
+  inputTextStyle,
   lineWidth,
   menuDetailTextStyle,
   menuLabelStyle,
@@ -1150,23 +1152,40 @@ export function Launcher(props: {
                 <Text style={{ ...menuLabelStyle(), numberOfLines: 1, textOverflow: 'ellipsis' }}>
                   {rows()[selected()]?.title}
                 </Text>
-                <Input
-                  ref={actionInput.set}
-                  autoFocus
-                  accessibilityLabel={tr('Search actions')}
-                  placeholder={tr('Search actions')}
-                  value={actionQuery()}
-                  submitBehavior="submit"
-                  onChange={({ value }) => {
-                    actionQuery.set(value);
-                    activeAction.set(0);
-                  }}
-                  onCompositionChange={({ composing }) => actionComposing.set(composing)}
-                  onSubmit={() => {
-                    if (!actionComposing()) selectAction(visibleActions()[activeAction()]?.action);
-                  }}
-                  style={{ ...quickInputStyle(), height: 30, fontSize: 13 }}
-                />
+                <View style={{ justifyContent: 'center', marginBottom: 4 }}>
+                  <Input
+                    ref={actionInput.set}
+                    autoFocus
+                    accessibilityLabel={tr('Search actions')}
+                    placeholder={tr('Search actions')}
+                    value={actionQuery()}
+                    submitBehavior="submit"
+                    onChange={({ value }) => {
+                      actionQuery.set(value);
+                      activeAction.set(0);
+                    }}
+                    onCompositionChange={({ composing }) => actionComposing.set(composing)}
+                    onSubmit={() => {
+                      if (!actionComposing()) selectAction(visibleActions()[activeAction()]?.action);
+                    }}
+                    style={{
+                      ...inputTextStyle,
+                      height: 32,
+                      paddingLeft: 32 - lineWidth(),
+                      paddingRight: 8,
+                      color: C.text,
+                      placeholderColor: C.muted,
+                      backgroundColor: C.panel,
+                      borderWidth: lineWidth(),
+                      borderColor: C.line,
+                      borderRadius: inputBorderRadius(),
+                    }}
+                    focusStyle={{ borderColor: C.accent }}
+                  />
+                  <View style={{ position: 'absolute', left: 8, pointerEvents: 'none' }}>
+                    <Icon name="search" size={16} color={C.muted} />
+                  </View>
+                </View>
                 <If when={!visibleActions().length}>
                   <Text style={menuLabelStyle()}>{tr('No matches.')}</Text>
                 </If>
