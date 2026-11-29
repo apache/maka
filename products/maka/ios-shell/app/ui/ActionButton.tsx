@@ -136,7 +136,6 @@ export function ActionButton(props: {
           color: foregroundColor(),
           flexShrink: 1,
           textAlign: 'center',
-          flexShrink: 1,
         }}
       >
         {props.title}
