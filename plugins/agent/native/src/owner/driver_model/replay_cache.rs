@@ -290,20 +290,21 @@ fn json_heap_bytes(value: &Value) -> Option<usize> {
                 Some(bytes + json_heap_bytes(item)?)
             })?,
         Value::Object(fields) => {
-            // The map hides its capacity. With `preserve_order` (enabled through
-            // the provider protocol) it is an IndexMap whose entry and index
-            // tables keep at least three slots and grow by doubling, so charge
-            // two slots plus hash and index per entry, for at least two entries.
-            const MAP_ENTRY: usize = 2 * (size_of::<(String, Value)>() + 4 * size_of::<usize>());
-            fields
-                .iter()
-                .try_fold(fields.len().max(2) * MAP_ENTRY, |bytes, (key, value)| {
-                    Some(bytes + key.capacity() + json_heap_bytes(value)?)
-                })?
+            if fields.is_empty() {
+                0
+            } else {
+                // With `preserve_order`, serde_json::Map uses IndexMap: each entry holds
+                // (usize hash, String key, Value) plus hash-table index overhead.
+                const MAP_ENTRY: usize = size_of::<(String, Value)>() + 2 * size_of::<usize>();
+                fields
+                    .iter()
+                    .try_fold(fields.len() * MAP_ENTRY, |bytes, (key, value)| {
+                        Some(bytes + key.capacity() + json_heap_bytes(value)?)
+                    })?
+            }
         }
         // Under serde_json `arbitrary_precision`, a Number holds its decimal text in a String.
-        // Charge a conservative capacity upper bound so numeric JSON fields still cache.
-        Value::Number(number) => number.to_string().len().saturating_mul(2).max(16),
+        Value::Number(number) => number.to_string().len().max(8),
         Value::Null | Value::Bool(_) => 0,
     })
 }
@@ -576,6 +577,7 @@ mod tests {
                 is_error: false,
             },
         ];
+        let mut round_bytes = 0usize;
         for (i, fact) in facts.into_iter().enumerate() {
             let record = RecordedFact {
                 schema_version: SCHEMA_VERSION,
@@ -585,11 +587,19 @@ mod tests {
                 at: UnixMillis(1),
                 fact,
             };
-            assert!(
-                fact_cache_bytes(&record).is_some_and(|bytes| bytes > 0),
-                "fact variant must be accounted in live replay cache: {:?}",
-                record.fact.kind()
-            );
+            let bytes = fact_cache_bytes(&record).unwrap_or_else(|| {
+                panic!(
+                    "fact variant must be accounted in live replay cache: {:?}",
+                    record.fact.kind()
+                )
+            });
+            assert!(bytes > 0);
+            round_bytes += bytes;
         }
+        assert!(
+            round_bytes * 200 < MAX_BYTES,
+            "200 Host-tool rounds ({} B) must fit inside the {MAX_BYTES} B live replay budget",
+            round_bytes * 200
+        );
     }
 }
