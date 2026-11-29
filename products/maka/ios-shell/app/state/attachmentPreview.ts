@@ -65,6 +65,8 @@ function sourceKey(source: AgentAttachmentImageSource) {
   }
 }
 
+const pageWindow = 4;
+
 type Download = {
   data?: {
     digest: string;
@@ -129,32 +131,54 @@ async function readImage(
   sessionId: string,
   source: AgentAttachmentImageSource,
   download: Download,
+  epoch: number,
   current: () => boolean,
 ) {
   const expectedSource = JSON.stringify(sourceKey(source));
   let offset = 0;
-  for (let pages = 1; current(); pages++) {
-    const input = { sessionId, source, offset } satisfies AgentAttachmentImageRead;
-    const page = await hostQuery<AgentAttachmentImagePage>(
-      'agent',
-      'attachmentImage',
-      input,
-      undefined,
-      rootId,
+  let pages = 0;
+  let shortened = false;
+  while (current()) {
+    const count = Math.min(
+      offset && !shortened ? pageWindow : 1,
+      Math.ceil(((download.data?.bytes.length ?? pageBytes) - offset) / pageBytes),
+    );
+    const start = offset;
+    const batch = await Promise.all(
+      Array.from({ length: count }, (_, index) => {
+        const input = {
+          sessionId,
+          source,
+          offset: start + index * pageBytes,
+        } satisfies AgentAttachmentImageRead;
+        return hostQuery<AgentAttachmentImagePage>(
+          'agent',
+          'attachmentImage',
+          input,
+          undefined,
+          rootId,
+          epoch,
+        );
+      }),
     );
     if (!current()) return;
-
-    offset = acceptPage(download, page, expectedSource, offset);
-    const { bytes, digest, mimeType, hash } = download.data!;
-    if (offset === bytes.length) {
-      if ('sha256:' + hash.digest('hex') !== digest)
-        throw new Error('Attachment image digest mismatch');
-      return new Blob([bytes], { type: mimeType });
-    }
-    // The Host can shorten a page to fit its envelope, but an image should
-    // not take arbitrarily many round trips just because each page advances.
-    if (pages >= Math.ceil(bytes.length / pageBytes) + 64) {
-      throw new Error('Attachment image exceeded its page budget');
+    for (const page of batch) {
+      const before = offset;
+      offset = acceptPage(download, page, expectedSource, offset);
+      const { bytes, digest, mimeType, hash } = download.data!;
+      if (offset === bytes.length) {
+        if ('sha256:' + hash.digest('hex') !== digest)
+          throw new Error('Attachment image digest mismatch');
+        return new Blob([bytes], { type: mimeType });
+      }
+      if (++pages >= Math.ceil(bytes.length / pageBytes) + 64)
+        throw new Error('Attachment image exceeded its page budget');
+      // The Host may shorten a page to fit the envelope. Restart at the
+      // actual end, not the next speculative offset; never hash across a gap.
+      if (offset - before !== pageBytes) {
+        shortened = true;
+        break;
+      }
     }
   }
 }
@@ -215,11 +239,11 @@ export function createAttachmentPreview(
     const download: Download = {};
     downloading = download;
     state.set({ request: preview, kind: 'loading' });
-    // A Host query doesn't expose an abort handle. Stop at the in-flight
-    // page and discard its reply (including when reopening the same image).
+    // A Host query doesn't expose an abort handle. Stop after the in-flight
+    // window and discard its replies (including when reopening the same image).
     const current = () => downloading === download && active() && generation() === epoch;
     try {
-      const blob = await readImage(rootId, sessionId, location.source, download, current);
+      const blob = await readImage(rootId, sessionId, location.source, download, epoch, current);
       if (!blob || !current()) return;
       const url = URL.createObjectURL(blob);
       cache.set(key, { url, bytes: blob.size });

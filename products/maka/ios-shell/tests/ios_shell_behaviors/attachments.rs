@@ -1188,6 +1188,37 @@ fn observe_blob_urls(config: &mut EngineConfig, tx: mpsc::UnboundedSender<Value>
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_denial_stops_the_window_without_waiting_for_sibling_replies() {
+    let mut fx = ComposerDockFixture::start_room().await;
+    let mut post = room_post(1, "large", "Large photo");
+    post["content"]["attachments"] = json!([room_photo("large.png")]);
+    fx.history.lock().unwrap().push(post);
+    fx.deliver(json!({"kind":"room","through":1,"revision":1}));
+    fx.app.wait_for("label:Preview large.png").unwrap();
+    fx.app.press("label:Preview large.png").unwrap();
+
+    let source = room_image_source("large", 0);
+    let (input, first) = image_read(&mut fx, source.clone(), 0).await;
+    let mut page = photo_response(&input, &("AAAA".repeat(10922) + "AAA="));
+    page["value"]["totalBytes"] = json!(8 * 1024 * 1024);
+    first.resolve(page.clone());
+    let mut pending = Vec::new();
+    for index in 1..=4 {
+        let (_, call) = image_read(&mut fx, source.clone(), index * 32768).await;
+        pending.push(call);
+    }
+    pending.pop().unwrap().reject("access revoked");
+    fx.app.wait_for("text:Could not load image").unwrap();
+    for (i, call) in pending.into_iter().enumerate().rev() {
+        page["value"]["offset"] = json!((i + 1) * 32768);
+        call.resolve(page.clone());
+    }
+    assert!(fx.app.settle());
+    assert!(!fx.app.screen().matches(PREVIEW_IMAGE).unwrap());
+    assert!(fx.calls.try_recv().is_err(), "denied download kept reading");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preview_rejects_a_stream_of_tiny_pages_without_chasing_the_full_image() {
     let mut fx = ComposerDockFixture::start_room().await;
     let mut post = room_post(1, "tiny", "Too many pages");
