@@ -33026,6 +33026,11 @@ export const contracts: {
               AgentModelChoice: {
                 type: 'object',
                 properties: {
+                  providerId: {
+                    description:
+                      'Provider preset behind this connection, independent of its editable display name.',
+                    type: ['string', 'null'],
+                  },
                   serviceTiers: {
                     type: 'array',
                     items: {
@@ -33290,6 +33295,11 @@ export const contracts: {
               AgentModelChoice: {
                 type: 'object',
                 properties: {
+                  providerId: {
+                    description:
+                      'Provider preset behind this connection, independent of its editable display name.',
+                    type: ['string', 'null'],
+                  },
                   serviceTiers: {
                     type: 'array',
                     items: {
@@ -59401,6 +59411,11 @@ export const contracts: {
               AgentModelChoice: {
                 type: 'object',
                 properties: {
+                  providerId: {
+                    description:
+                      'Provider preset behind this connection, independent of its editable display name.',
+                    type: ['string', 'null'],
+                  },
                   serviceTiers: {
                     type: 'array',
                     items: {
@@ -73860,6 +73875,11 @@ export const contracts: {
               SettingsModelChoice: {
                 type: 'object',
                 properties: {
+                  providerId: {
+                    description:
+                      'Provider preset behind this connection, independent of its editable display name.',
+                    type: ['string', 'null'],
+                  },
                   tools: {
                     anyOf: [
                       {
@@ -75127,6 +75147,11 @@ export const contracts: {
               SettingsModelChoice: {
                 type: 'object',
                 properties: {
+                  providerId: {
+                    description:
+                      'Provider preset behind this connection, independent of its editable display name.',
+                    type: ['string', 'null'],
+                  },
                   tools: {
                     anyOf: [
                       {

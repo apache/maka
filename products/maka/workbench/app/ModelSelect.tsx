@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { ModelSourceIcon } from './BrandIcon';
 import {
   batch,
   cleanup,
@@ -579,7 +580,7 @@ function ModelMenu(props: {
                     focusStyle={menuRowHoverStyle()}
                     disabledStyle={saving() ? controlDisabledStyle : undefined}
                   >
-                    <Icon name="bot" color={C.secondary} />
+                    <ModelSourceIcon choice={choice()} />
                     <View
                       style={[
                         {

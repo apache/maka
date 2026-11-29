@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { inputAction } from 'nsh';
+import { BrandIcon } from './BrandIcon';
+import { computed, inputAction } from 'nsh';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import { settingsModelKey, type ModelSettingsOwner } from './settings';
 import { ConnectionAdvanced, ConnectionForm } from './ConnectionForm';
@@ -32,7 +33,6 @@ import {
   SettingsConfirm,
   SettingsDiscard,
   SettingsLede,
-  SettingsMonogram,
   SettingsProblem,
   SettingsRow,
   SettingsSearch,
@@ -95,6 +95,19 @@ function ConnectionList(props: {
       group: choice.connectionName,
     })),
   ];
+  const providerByModel = computed(
+    () =>
+      new Map(
+        owner
+          .modelChoices()
+          .map((choice) => [settingsModelKey(choice.selection), choice.providerId]),
+      ),
+  );
+  const preview = (value: string) => (
+    <If when={value}>
+      <BrandIcon id={providerByModel().get(value) ?? ''} size={16} />
+    </If>
+  );
   const empty = () =>
     !owner.loading() &&
     !props.externalAgents?.loading() &&
@@ -114,6 +127,8 @@ function ConnectionList(props: {
             description={tr('Used for new conversations.')}
             value={current()}
             choices={choices()}
+            choicePreview={preview}
+            preview={preview(current())}
             disabled={unavailable() || owner.loading()}
             placeholder={
               owner.defaultModel()?.kind === 'unavailable' ? tr('Unavailable') : tr('None')
@@ -150,7 +165,7 @@ function ConnectionList(props: {
                 status={
                   item().enabled && item().enabledModelCount === 0 ? tr('No models') : undefined
                 }
-                leading={<SettingsMonogram name={item().name} muted={!item().enabled} />}
+                leading={<BrandIcon id={item().provider.name} muted={!item().enabled} />}
                 detail={
                   <If when={item().enabled && item().usageLimits}>
                     <UsageLimits

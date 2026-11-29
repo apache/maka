@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { BrandIcon } from './BrandIcon';
 import { inputAction, Text } from 'nsh';
 import type { ModelSettingsOwner } from './settings';
 import { LoadingIndicator } from './Loading';
@@ -44,6 +45,7 @@ export function ConnectionLogin(props: { owner: ModelSettingsOwner; disabled: bo
     <SettingsSection title={tr('Account')}>
       <SettingsRow
         label={signedIn() ? tr('Signed in') : tr('Not signed in')}
+        leading={<BrandIcon id={owner.editor()!.provider.identity.name} />}
         description={providerLabel(owner.editor()!.provider.descriptor.label)}
         trailing={
           <If when={!owner.login.state()}>

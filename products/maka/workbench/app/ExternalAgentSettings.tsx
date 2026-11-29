@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { BrandIcon } from './BrandIcon';
 import { inputAction } from 'nsh';
 import type { AgentExternalRuntime } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
@@ -27,7 +28,6 @@ import {
   SettingsBody,
   SettingsButton,
   SettingsLede,
-  SettingsMonogram,
   SettingsProblem,
   SettingsSection,
   SettingsSwitch,
@@ -118,7 +118,7 @@ export function ExternalAgentSection(props: { owner: ExternalAgentSettingsOwner;
               <SettingsSwitch
                 label={runtime().name}
                 tone={runtime().enabled ? undefined : 'muted'}
-                leading={<SettingsMonogram name={runtime().name} muted={!runtime().enabled} />}
+                leading={<BrandIcon agent id={runtime().id} muted={!runtime().enabled} />}
                 description={runtimeDescription(owner, runtime().id, runtime().enabled)}
                 status={
                   runtime().enabled && owner.status(runtime().id)

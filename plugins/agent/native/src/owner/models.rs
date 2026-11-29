@@ -70,6 +70,7 @@ impl Owner {
                         model_id: id.clone(),
                         thinking_level: None,
                     },
+                    provider_id: Some(row.provider.name.clone()),
                     source_name: row.name.clone(),
                     service_tiers: metadata.info.service_tiers,
                     label: metadata.info.display_name.unwrap_or_else(|| id.clone()),
@@ -136,6 +137,7 @@ impl Owner {
                         ExecutorError::Provider(format!("agent_external_catalog_invalid: {error}"))
                     })?;
                 choices.push(ModelChoice {
+                    provider_id: None,
                     service_tiers: Vec::new(),
                     selection: external_selection(runtime_id, None, None),
                     aliases: Vec::new(),
@@ -166,6 +168,7 @@ impl Owner {
                     })?
                     .unwrap_or_default();
                 choices.push(ModelChoice {
+                    provider_id: None,
                     service_tiers: Vec::new(),
                     selection: external_selection(runtime_id, Some(id), None),
                     aliases: model

@@ -80,6 +80,7 @@ fn model_choice_from_metadata(
 ) -> ModelChoice {
     let info = metadata.info;
     ModelChoice {
+        provider_id: Some(row.provider.name.clone()),
         limits: Some(ModelLimitSettings {
             overrides: ModelLimits {
                 context_window: overrides.and_then(|value| value.context_window),
