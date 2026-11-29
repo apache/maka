@@ -69,7 +69,7 @@ impl Scope {
 pub(super) struct StepWirePrefix {
     scope: Scope,
     wire: ChatWirePrefix,
-    pub(super) step: StepId,
+    step: StepId,
     publication: ContentRef,
     source: RequestSource,
     logical_root: String,
@@ -91,6 +91,27 @@ impl StepWirePrefix {
             source,
             logical_root: layout.identity.clone(),
         })
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        let cut_bytes = |cut: &HistoryCut| {
+            cut.session.capacity()
+                + cut.digest.capacity()
+                + cut.owner.namespace.0.capacity() * size_of::<uuid::Uuid>()
+        };
+        cut_bytes(&self.scope.base)
+            + cut_bytes(&self.source.cut)
+            + cut_bytes(&self.source.current)
+            + self.scope.provider.capacity()
+            + self.scope.checkpoint.as_ref().map_or(0, String::capacity)
+            + self.scope.surface.digest.capacity()
+            + self
+                .scope
+                .tools
+                .as_ref()
+                .map_or(0, |tools| tools.digest.capacity())
+            + self.publication.digest.capacity()
+            + self.logical_root.capacity()
     }
 
     pub(super) async fn extend(

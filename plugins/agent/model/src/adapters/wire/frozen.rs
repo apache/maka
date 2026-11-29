@@ -1037,6 +1037,78 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn short_chat_runs_share_the_resident_pool_and_yield_it_to_dispatch() {
+        let resources = ModelPreparationResources::new(crate::PreparationPolicy {
+            resident_bytes: 64 * 1024,
+            ..Default::default()
+        })
+        .unwrap();
+        let provider = crate::ProviderConfig {
+            adapter: None,
+            capabilities: Default::default(),
+            image_input: None,
+            network: Default::default(),
+            kind: crate::ProviderKind::OpenaiChatCompletions,
+            model: "fixture".into(),
+            base_url: "https://example.invalid".into(),
+            auth: crate::ProviderAuth::ApiKey("fixture".into()),
+            headers: Default::default(),
+            body_overlay: None,
+        };
+        let encoding = WireEncoding::new(
+            maka_agent_facts::language::Language::EN,
+            &provider,
+            &serde_json::Value::Null,
+            &[],
+        )
+        .unwrap();
+        let mut slots = Vec::new();
+        for run in 0..8 {
+            let recipes = Arc::new(GeneratedMessages::new(&[Message::user(format!(
+                "run {run}"
+            ))]));
+            let (prefix, wire) =
+                ChatWirePrefix::prepare(&encoding, recipes, resources.clone(), None)
+                    .await
+                    .unwrap()
+                    .expect("the tiny retained wire fits");
+            drop(wire);
+            slots.push(resources.retain_idle(prefix, 0).unwrap());
+        }
+        assert!(slots.iter().all(|slot| slot.is_retained()));
+
+        let recipes = Arc::new(GeneratedMessages::new(&[Message::user("in flight")]));
+        let (prefix, wire) =
+            ChatWirePrefix::prepare(&encoding, recipes.clone(), resources.clone(), None)
+                .await
+                .unwrap()
+                .unwrap();
+        let slice = wire.source.open(0).next().await.unwrap().unwrap().bytes;
+        drop((wire, prefix));
+        let staged = resources.reserve_staging(0).await.unwrap();
+        let admission = staged.promote(resources.policy().resident_bytes);
+        tokio::pin!(admission);
+        assert!(futures_util::poll!(&mut admission).is_pending());
+        assert!(slots.into_iter().all(|slot| slot.take().is_none()));
+        assert!(
+            ChatWirePrefix::prepare(&encoding, recipes.clone(), resources.clone(), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(std::str::from_utf8(&slice).unwrap().contains("in flight"));
+        drop(slice);
+        let active = admission.await.unwrap();
+        assert!(
+            ChatWirePrefix::prepare(&encoding, recipes, resources, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(active.capacity(), 64 * 1024);
+    }
+
+    #[tokio::test]
     async fn chat_wire_prefix_opens_only_new_recipes_and_matches_full_wire() {
         use crate::prompt::{AssistantPart, ToolOutput};
         let provider = crate::ProviderConfig {
@@ -1155,16 +1227,25 @@ mod tests {
             items(full.source.open(3)).await,
         );
 
-        messages.push(Message::user("x".repeat(256 * 1024)));
-        let over_limit = ChatWirePrefix::prepare(
+        messages.push(Message::user("x".repeat(2 * 1024 * 1024)));
+        let (_, longer) = ChatWirePrefix::prepare(
             &encoding,
             Arc::new(GeneratedMessages::new(&messages)),
-            resources,
+            resources.clone(),
             Some(extended),
         )
         .await
+        .unwrap()
         .unwrap();
-        assert!(over_limit.is_none());
+        let full = encoding
+            .prepare_source(Arc::new(GeneratedMessages::new(&messages)), resources)
+            .await
+            .unwrap();
+        assert_eq!(longer.identity, full.identity);
+        assert_eq!(
+            items(longer.source.open(0)).await,
+            items(full.source.open(0)).await
+        );
         assert_eq!(items(appended.source.open(0)).await, baseline);
     }
 

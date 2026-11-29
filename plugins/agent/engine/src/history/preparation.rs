@@ -18,7 +18,7 @@
  */
 
 //! One source staging account promoted once to its complete logical request.
-use maka_capabilities::model_preparation::{ActivePreparation, StagedPreparation};
+use maka_capabilities::model_preparation::{ActivePreparation, StagedPreparation, TryPromotion};
 use std::{
     io,
     sync::{Arc, Mutex},
@@ -89,6 +89,25 @@ impl RequestPreparation {
             _ => None,
         }
     }
+    pub fn try_promote(&self, peak: usize) -> io::Result<bool> {
+        let mut phase = self.phase.lock().unwrap();
+        let (next, admitted) = match std::mem::replace(&mut *phase, Phase::Closed) {
+            Phase::Staged(staged) => match staged.try_promote(peak)? {
+                TryPromotion::Active(preparation) => (
+                    Phase::Active {
+                        preparation: Arc::new(preparation),
+                        peak,
+                    },
+                    true,
+                ),
+                TryPromotion::Staged(staged) => (Phase::Staged(staged), false),
+            },
+            current => (current, false),
+        };
+        *phase = next;
+        Ok(admitted)
+    }
+
     pub async fn promote(&self, peak: usize, cancellation: &CancellationToken) -> io::Result<()> {
         let _promotion = tokio::select! {
             biased;

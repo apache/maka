@@ -333,7 +333,17 @@ impl PreparedPrompt {
             .resident_bytes()
             .checked_add(self.overlay_bytes())
             .ok_or_else(|| std::io::Error::other("request source allocation overflow"))?;
-        self.promote(peak, cancellation).await?;
+        if cancellation.is_cancelled() {
+            return Err(crate::RunError::Cancelled);
+        }
+        if !self
+            .preparation
+            .as_ref()
+            .expect("shared snapshot has a staging account")
+            .try_promote(peak)?
+        {
+            return Ok(None);
+        }
         self.wire = Some(maka_agent_facts::model::prompt_source::PreparedWire {
             format: encoding.format(),
             codec: encoding.codec().into(),

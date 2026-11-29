@@ -5563,6 +5563,71 @@ mod model_recovery {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_history_resumes_at_the_byte_budget_and_preserves_the_old_cut() -> TestResult<()> {
+        let mut rig = Rig::new()?;
+        let session = rig.start().await?;
+        rig.assemble(&session).await?;
+        let outcome = AssertUnwindSafe(async {
+            let driver = rig.driver.as_ref().unwrap();
+            let model = driver.model()?;
+            let run = driver.access.execution().run_id;
+            let mut expected = Vec::new();
+            for _ in 0..32 {
+                let commit = rig
+                    .append(vec![Fact::BudgetCharged { tokens: 0 }; 256], vec![])
+                    .await?;
+                expected.extend(commit.facts);
+            }
+            let view = driver.state.frontier(run).await?;
+            let cut = model.history.capture().await?;
+            // Read once to warm the prefix, then append a fact beyond the old cut.
+            let mut after = 0;
+            while after < view.revision {
+                let page = model.replay_live_history_page(&cut, &view, after).await?;
+                after = page.last().expect("whole history through the cut").revision;
+            }
+            rig.append(vec![Fact::BudgetCharged { tokens: 0 }], vec![])
+                .await?;
+
+            let mut after = 0;
+            let mut cached_end = None;
+            let mut returned = Vec::new();
+            loop {
+                let page = model.replay_live_history_page(&cut, &view, after).await?;
+                if page.is_empty() {
+                    break;
+                }
+                after = page.last().unwrap().revision;
+                if page.len() < 256 && after < view.revision {
+                    cached_end = Some(after);
+                }
+                returned.extend(page.into_iter().map(|fact| (fact.revision, fact.id)));
+            }
+            assert!(cached_end.is_some_and(|revision| revision > 2048));
+            assert_eq!(after, view.revision);
+            assert_eq!(
+                returned
+                    .into_iter()
+                    .filter(|(rev, _)| *rev >= expected[0].revision)
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|fact| (fact.revision, fact.id))
+                    .collect::<Vec<_>>(),
+            );
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = rig.finish().await;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        match outcome {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn chat_wire_suffix_matches_full_preparation_at_the_same_tool_result_cut()
     -> TestResult<()> {
         use maka_agent_engine::{ModelSource, ports::Preparation, preparation};
@@ -5571,7 +5636,7 @@ mod model_recovery {
         };
         use maka_model::prompt::WireFormat;
 
-        for changed_control in [false, true] {
+        for (changed_control, resident_pressure) in [(false, false), (true, false), (false, true)] {
             let mut rig = Rig::new()?;
             rig.model_overrides = json!({"llama3.2":{"apiProtocol":"openai-chat-completions"}});
             let session = rig.start().await?;
@@ -5627,14 +5692,28 @@ mod model_recovery {
                 let oracle = model
                     .prepare_step(&view, mode.clone(), driver, PrepareStepFor::Publication)
                     .await?;
-                let mut hot = model
-                    .prepare_step(&view, mode, driver, PrepareStepFor::Dispatch)
-                    .await?;
+                let pressure = if resident_pressure {
+                    // The existing prefix fits, but the complete tool payload cannot be retained
+                    // in this headroom. Normal dispatch can evict this unrelated idle owner.
+                    let resources = &model.resources;
+                    let occupied = resources.policy().resident_bytes - 32 * 1024;
+                    let idle = resources.try_retain_resident(occupied).unwrap();
+                    let pressure = resources.retain_idle(idle, 0).unwrap();
+                    assert!(model.has_wire_prefix());
+                    Some(pressure)
+                } else {
+                    None
+                };
+                let mut hot = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    model.prepare_step(&view, mode, driver, PrepareStepFor::Dispatch),
+                )
+                .await??;
                 assert_eq!(
-                    model.wire_prefix_step(),
-                    (!changed_control).then_some(hot.request.step),
-                    "the ordinary continuation may extend only at the same control frontier"
+                    model.has_wire_prefix(),
+                    !changed_control && !resident_pressure
                 );
+                drop(pressure);
                 assert_eq!(hot.request.source_capture, oracle.request.source_capture);
                 assert_eq!(
                     hot.request.effective_source_digest,

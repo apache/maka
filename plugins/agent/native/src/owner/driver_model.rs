@@ -565,13 +565,13 @@ impl DriverModel {
     }
 
     #[cfg(test)]
-    pub(super) fn wire_prefix_step(&self) -> Option<StepId> {
+    pub(super) fn has_wire_prefix(&self) -> bool {
         self.replay_cache
             .wire
             .lock()
             .unwrap()
             .as_ref()
-            .map(|prefix| prefix.step)
+            .is_some_and(maka_capabilities::model_preparation::ResidentCache::is_retained)
     }
 
     async fn prepare_main_step(
@@ -950,7 +950,7 @@ impl DriverModel {
             let tool_contracts_blob = (!tool_contracts.is_empty())
                 .then(|| ContentBlob::json(&tool_contracts))
                 .transpose()?;
-            let previous_wire = if matches!(target, PrepareStepFor::Dispatch) {
+            let cached_wire = if matches!(target, PrepareStepFor::Dispatch) {
                 self.replay_cache.wire.lock().unwrap().take()
             } else {
                 None
@@ -970,9 +970,14 @@ impl DriverModel {
                     tool_contracts_blob.as_ref().map(ContentBlob::reference),
                     previous_checkpoint_id.as_deref(), model,
                 )?;
-                let prior = match (&mode, previous_wire) {
-                    (Preparation::ToolContinuation { attempt }, Some(previous)) => {
-                        previous.extend(self, &scope, view, *attempt, &source_evidence, snapshot).await?
+                let prior = match (&mode, cached_wire) {
+                    (Preparation::ToolContinuation { attempt }, Some(cached)) => {
+                        match cached.take() {
+                            Some((previous, _metadata)) => previous
+                                .extend(self, &scope, view, *attempt, &source_evidence, snapshot)
+                                .await?,
+                            None => None,
+                        }
                     }
                     _ => None,
                 };
@@ -984,6 +989,7 @@ impl DriverModel {
                     None
                 }
             } else {
+                drop(cached_wire);
                 None
             };
             preparation::prepare_wire(
@@ -1214,7 +1220,9 @@ impl DriverModel {
         if retain_prompt {
             prepared.prompt = Some(Box::new(prompt));
             if let Some(next_wire) = next_wire {
-                *self.replay_cache.wire.lock().unwrap() = Some(next_wire);
+                let bytes = next_wire.heap_bytes();
+                let cached = self.resources.retain_idle(next_wire, bytes);
+                *self.replay_cache.wire.lock().unwrap() = cached;
             }
         }
         Ok(prepared)

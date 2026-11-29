@@ -32,7 +32,6 @@ use std::{
 };
 
 const PAGE: u32 = 256;
-const MAX_ENTRIES: usize = 2_048;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 // Each driver owns a single live Run. The durable history can reconstruct all of
@@ -40,16 +39,144 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Default)]
 pub(in crate::owner) struct ReplayCache {
     history: Mutex<HistoryPrefix>,
-    steps: Mutex<BTreeMap<StepId, ModelPurpose>>,
     outputs: Mutex<ToolOutputs>,
-    pub(super) wire: Mutex<Option<super::wire_prefix::StepWirePrefix>>,
+    pub(super) wire: Mutex<
+        Option<
+            maka_capabilities::model_preparation::ResidentCache<super::wire_prefix::StepWirePrefix>,
+        >,
+    >,
 }
 
 #[derive(Default)]
 struct HistoryPrefix {
     facts: Vec<Arc<RecordedFact>>,
+    steps: BTreeMap<StepId, ModelPurpose>,
     bytes: usize,
     full: bool,
+}
+
+impl HistoryPrefix {
+    fn can_extend(&self, after: u64) -> bool {
+        !self.full && after == self.facts.len() as u64
+    }
+
+    fn extend(&mut self, facts: &[Arc<RecordedFact>], charges: Vec<usize>) {
+        let mut cached = 0;
+        for (fact, bytes) in facts.iter().zip(charges) {
+            if bytes > MAX_BYTES - self.bytes {
+                break;
+            }
+            self.facts.push(fact.clone());
+            self.bytes += bytes;
+            cached += 1;
+        }
+        // The revision indexes directly into this contiguous prefix.
+        self.full = cached < facts.len();
+    }
+}
+
+fn fact_cache_bytes(fact: &RecordedFact) -> Option<usize> {
+    use maka_agent_facts::{
+        durable::{Fact, ResourceRecovery, ToolDecision},
+        model::{ModelPart, ToolInput},
+    };
+    // Cover the Arc header and Vec spare slots, including its initial allocation.
+    const INLINE: usize = size_of::<RecordedFact>() + 6 * size_of::<usize>();
+    let heap = match &fact.fact {
+        Fact::BudgetCharged { .. }
+        | Fact::ModelAttemptPrepared { .. }
+        | Fact::ModelFirstTokenObserved { .. }
+        | Fact::ModelTransportSelected { .. } => 0,
+        Fact::ModelCleanupObserved { cleanup, .. } => match cleanup {
+            maka_plugin_core::operation::OperationCleanup::Failed { diagnostic } => {
+                diagnostic.capacity()
+            }
+            maka_plugin_core::operation::OperationCleanup::Unconfirmed
+            | maka_plugin_core::operation::OperationCleanup::Confirmed => 0,
+        },
+        Fact::RunAdmitted { spec } => spec.digest.capacity(),
+        Fact::StepPrepared {
+            request,
+            adjudications,
+            ..
+        } => {
+            request.digest.capacity()
+                + adjudications.capacity() * size_of::<maka_agent_facts::durable::BlockerId>()
+        }
+        Fact::ModelAttemptAdmitted { upstream, .. } => json_heap_bytes(upstream)?,
+        Fact::ModelClosed {
+            diagnostic,
+            protocol,
+            ..
+        } => diagnostic.as_ref().map_or(0, String::capacity) + json_heap_bytes(protocol)?,
+        Fact::ToolDecided {
+            tool,
+            decision:
+                ToolDecision::Approved {
+                    input,
+                    resources,
+                    display,
+                    ..
+                },
+        } => {
+            tool.call.capacity()
+                + input.digest.capacity()
+                + display.title.as_ref().map_or(0, String::capacity)
+                + display.presentation.as_ref().map_or(0, String::capacity)
+                + resources.capacity() * size_of::<ResourceRecovery>()
+                + resources
+                    .iter()
+                    .map(|resource| match resource {
+                        ResourceRecovery::Reference { descriptor } => descriptor.digest.capacity(),
+                        ResourceRecovery::Unavailable { diagnostic } => diagnostic.capacity(),
+                    })
+                    .sum::<usize>()
+        }
+        Fact::ToolAdmitted { tool } => tool.call.capacity(),
+        Fact::ToolResultAccepted { tool, result, .. } => {
+            tool.call.capacity() + result.digest.capacity()
+        }
+        Fact::LocalToolReturned {
+            tool,
+            result,
+            cell_observation,
+            ..
+        } => {
+            tool.call.capacity()
+                + result.digest.capacity()
+                + cell_observation
+                    .as_ref()
+                    .map_or(0, |reference| reference.digest.capacity())
+        }
+        Fact::ModelObserved {
+            part: ModelPart::ToolCall { call },
+            continuation,
+            ..
+        } => {
+            let input = match &call.input {
+                ToolInput::Json(value) => json_heap_bytes(value)?,
+                ToolInput::InvalidJson { raw } => raw.capacity(),
+            };
+            call.id.capacity()
+                + call.name.capacity()
+                + input
+                + call
+                    .provider_options
+                    .as_ref()
+                    .map_or(Some(0), json_heap_bytes)?
+                + continuation
+                    .as_ref()
+                    .map_or(0, |reference| reference.digest.capacity())
+        }
+        // Some decoded values, such as Rope text, have opaque heap storage.
+        _ => return None,
+    };
+    Some(INLINE + heap)
+}
+
+const fn tree_entry_bytes<K, V>() -> usize {
+    // Allow a full BTreeMap internal node per entry, including a sparse root.
+    12 * (size_of::<K>() + size_of::<V>() + size_of::<usize>()) + 4 * size_of::<usize>()
 }
 
 #[derive(Default)]
@@ -82,16 +209,19 @@ impl ReplayedTool {
         };
         let mut size = size_of::<Self>()
             + 2 * size_of::<usize>()
-            + size_of::<((FactId, bool), Arc<Self>)>()
+            + tree_entry_bytes::<(FactId, bool), Arc<Self>>()
             + content.capacity() * size_of::<ToolResult>()
-            + provider_options.as_ref().map_or(0, json_heap_bytes);
+            + provider_options.as_ref().map_or(Some(0), json_heap_bytes)?;
         for result in content {
             size += result.tool_call_id.capacity()
                 + result.tool_name.capacity()
-                + result.provider_options.as_ref().map_or(0, json_heap_bytes);
+                + result
+                    .provider_options
+                    .as_ref()
+                    .map_or(Some(0), json_heap_bytes)?;
             size += match &result.output {
                 ToolOutput::Text(text) | ToolOutput::ErrorText(text) => text.capacity(),
-                ToolOutput::Json(value) | ToolOutput::ErrorJson(value) => json_heap_bytes(value),
+                ToolOutput::Json(value) | ToolOutput::ErrorJson(value) => json_heap_bytes(value)?,
                 ToolOutput::Content(parts) => {
                     let mut bytes = parts.capacity() * size_of::<ContentPart>();
                     for part in parts {
@@ -101,7 +231,7 @@ impl ReplayedTool {
                                 provider_options,
                             } => {
                                 bytes += text.capacity()
-                                    + provider_options.as_ref().map_or(0, json_heap_bytes);
+                                    + provider_options.as_ref().map_or(Some(0), json_heap_bytes)?;
                             }
                             // Media remains bound to the live artifact read.
                             ContentPart::File { .. } => return None,
@@ -115,26 +245,32 @@ impl ReplayedTool {
     }
 }
 
-fn json_heap_bytes(value: &Value) -> usize {
-    match value {
+// These maps come from decoding durable JSON or projecting its fields. They
+// grow by insertion and do not retain storage from removed keys.
+fn json_heap_bytes(value: &Value) -> Option<usize> {
+    Some(match value {
         Value::String(text) => text.capacity(),
-        Value::Array(items) => {
-            items.capacity() * size_of::<Value>() + items.iter().map(json_heap_bytes).sum::<usize>()
-        }
+        Value::Array(items) => items
+            .iter()
+            .try_fold(items.capacity() * size_of::<Value>(), |bytes, item| {
+                Some(bytes + json_heap_bytes(item)?)
+            })?,
         Value::Object(fields) => {
             // The map hides its capacity. With `preserve_order` (enabled through
             // the provider protocol) it is an IndexMap whose entry and index
             // tables keep at least three slots and grow by doubling, so charge
             // two slots plus hash and index per entry, for at least two entries.
             const MAP_ENTRY: usize = 2 * (size_of::<(String, Value)>() + 4 * size_of::<usize>());
-            fields.len().max(2) * MAP_ENTRY
-                + fields
-                    .iter()
-                    .map(|(key, value)| key.capacity() + json_heap_bytes(value))
-                    .sum::<usize>()
+            fields
+                .iter()
+                .try_fold(fields.len().max(2) * MAP_ENTRY, |bytes, (key, value)| {
+                    Some(bytes + key.capacity() + json_heap_bytes(value)?)
+                })?
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-    }
+        // Arbitrary precision can keep a private allocation for a number.
+        Value::Number(_) => return None,
+        Value::Null | Value::Bool(_) => 0,
+    })
 }
 
 impl ReplayCache {
@@ -156,8 +292,7 @@ impl ReplayCache {
             && let Some(bytes) = output.cache_bytes()
         {
             let mut cache = self.outputs.lock().unwrap();
-            if cache.entries.len() < MAX_ENTRIES
-                && bytes <= MAX_BYTES - cache.bytes
+            if bytes <= MAX_BYTES - cache.bytes
                 && let std::collections::btree_map::Entry::Vacant(entry) = cache.entries.entry(key)
             {
                 entry.insert(output.clone());
@@ -185,14 +320,14 @@ impl DriverModel {
         }
         let limit = remaining.min(u64::from(PAGE)) as u32;
         let live = self.live_replay(reader, view.run);
-        let remaining_budget = if live {
+        let headroom = if live {
             let prefix = self.replay_cache.history.lock().unwrap();
             if after < prefix.facts.len() as u64 {
                 let start = after as usize;
                 let end = (start + limit as usize).min(prefix.facts.len());
                 return Ok(prefix.facts[start..end].to_vec());
             }
-            (!prefix.full && after == prefix.facts.len() as u64).then_some(MAX_BYTES - prefix.bytes)
+            prefix.can_extend(after).then_some(MAX_BYTES - prefix.bytes)
         } else {
             None
         };
@@ -204,24 +339,32 @@ impl DriverModel {
             .take_while(|fact| fact.revision <= view.revision)
             .map(Arc::new)
             .collect();
-        if let Some(mut remaining) = remaining_budget {
-            let mut retained = 0;
-            for fact in facts.iter().take(MAX_ENTRIES - after as usize) {
-                let bytes = serde_json::to_vec(&**fact).map_err(RunError::Json)?.len();
-                let Some(rest) = remaining.checked_sub(bytes) else {
-                    break;
-                };
-                remaining = rest;
-                retained += 1;
-            }
+        if let Some(mut headroom) = headroom {
+            let charges = facts
+                .iter()
+                .map_while(|fact| {
+                    let bytes = fact_cache_bytes(fact)?;
+                    headroom = headroom.checked_sub(bytes)?;
+                    Some(bytes)
+                })
+                .collect();
             let mut prefix = self.replay_cache.history.lock().unwrap();
-            if !prefix.full && after == prefix.facts.len() as u64 {
-                prefix.facts.extend(facts[..retained].iter().cloned());
-                prefix.bytes = MAX_BYTES - remaining;
-                prefix.full = retained < facts.len();
+            if prefix.can_extend(after) {
+                prefix.extend(&facts, charges);
             }
         }
         Ok(facts)
+    }
+
+    #[cfg(test)]
+    pub(in crate::owner) async fn replay_live_history_page(
+        &self,
+        cut: &maka_agent_facts::history_snapshot::HistoryCut,
+        view: &RunView,
+        after: u64,
+    ) -> Result<Vec<Arc<RecordedFact>>, RunError> {
+        self.replay_history(&HistorySource::live(&self.state, cut), view, after)
+            .await
     }
 
     pub(super) async fn replay_step(
@@ -231,7 +374,7 @@ impl DriverModel {
         step: StepId,
     ) -> Result<ReplayStep, RunError> {
         let live = self.live_replay(reader, run);
-        if live && let Some(&purpose) = self.replay_cache.steps.lock().unwrap().get(&step) {
+        if live && let Some(&purpose) = self.replay_cache.history.lock().unwrap().steps.get(&step) {
             return Ok(ReplayStep {
                 purpose,
                 steering: Vec::new(),
@@ -257,9 +400,13 @@ impl DriverModel {
             && replay.notifications.is_empty()
             && replay.recovered_cells.is_empty()
         {
-            let mut steps = self.replay_cache.steps.lock().unwrap();
-            if steps.len() < MAX_ENTRIES {
-                steps.insert(step, replay.purpose);
+            let mut cache = self.replay_cache.history.lock().unwrap();
+            const STEP_BYTES: usize = tree_entry_bytes::<StepId, ModelPurpose>();
+            if STEP_BYTES <= MAX_BYTES - cache.bytes
+                && let std::collections::btree_map::Entry::Vacant(entry) = cache.steps.entry(step)
+            {
+                entry.insert(replay.purpose);
+                cache.bytes += STEP_BYTES;
             }
         }
         Ok(replay)
