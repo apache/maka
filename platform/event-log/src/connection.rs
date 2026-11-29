@@ -759,9 +759,7 @@ impl WriterIngress {
         let off_thread = S::PREPARE_OFF_THREAD && statement.needs_prepare();
         let pending =
             crate::writeback::Pending::new(statement, commits, reply, self.failures.clone());
-        if off_thread
-            && let Some(preparations) = &self.preparations
-        {
+        if off_thread && let Some(preparations) = &self.preparations {
             let (prepared, ready) = oneshot::channel();
             self.jobs
                 .send(Envelope {

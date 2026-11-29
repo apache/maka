@@ -202,10 +202,7 @@ impl Owner {
                         session_id: selection.session_id.clone(),
                     })
                     .await?;
-                let data = owner
-                    .store
-                    .data_writer()
-                    .map_err(|e| e.to_string())?;
+                let data = owner.store.data_writer().map_err(|e| e.to_string())?;
                 maka_agent_state::recall::ensure_session_caught_up(
                     &data,
                     &owner.run_owner(),

@@ -934,10 +934,11 @@ pub fn put_encoded(
     {
         return Ok(id);
     }
-    Ok(connection.prepare_cached(INSERT)?.query_row(
-        params![digest, payload, encoding, logical_bytes],
-        |row| row.get(0),
-    )?)
+    Ok(connection
+        .prepare_cached(INSERT)?
+        .query_row(params![digest, payload, encoding, logical_bytes], |row| {
+            row.get(0)
+        })?)
 }
 
 /// Read immutable bytes by digest in the caller's already authorized Root view.

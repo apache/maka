@@ -583,8 +583,14 @@ fn load_with_admission(
     view.current_attempt = raw.current_attempt.map(identity).transpose()?;
     view.cancelled_by_risk = raw.cancelled_by_risk;
     view.replans = serde_json::from_str(&raw.replans)?;
-    view.baseline = raw.baseline.map(|body| serde_json::from_str(&body)).transpose()?;
-    view.external = raw.external.map(|body| serde_json::from_str(&body)).transpose()?;
+    view.baseline = raw
+        .baseline
+        .map(|body| serde_json::from_str(&body))
+        .transpose()?;
+    view.external = raw
+        .external
+        .map(|body| serde_json::from_str(&body))
+        .transpose()?;
     view.stop_request = raw.stop_request.map(identity).transpose()?;
     view.stop_assessed = raw.stop_assessed.map(identity).transpose()?;
     if !all

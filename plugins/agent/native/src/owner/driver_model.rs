@@ -3004,16 +3004,12 @@ impl DriverModel {
                     && launch.recovery_ref == input.request.recovery_contract
             });
         let result = async {
-            let fast_launch = match (
-                cached,
-                driver.installed_step_tools(input.request.step),
-            ) {
+            let fast_launch = match (cached, driver.installed_step_tools(input.request.step)) {
                 (Some(launch), Some(bound_catalog)) => {
-                    let current =
-                        maka_agent_authority::permissions::Access::live_configuration(
-                            driver.access.as_ref(),
-                        )
-                        .await?;
+                    let current = maka_agent_authority::permissions::Access::live_configuration(
+                        driver.access.as_ref(),
+                    )
+                    .await?;
                     let live_model = self.source.capture().await?;
                     if launch.config == current
                         && launch.tool_context == live_model.provider.tool_context()
@@ -3114,7 +3110,14 @@ impl DriverModel {
                     provenance,
                     ..
                 } = *launch;
-                (frozen, recovery, surface, provenance, Some(live_model), None)
+                (
+                    frozen,
+                    recovery,
+                    surface,
+                    provenance,
+                    Some(live_model),
+                    None,
+                )
             }
             None => {
                 let frozen: FrozenInput = serde_json::from_slice(&bytes)
@@ -4419,10 +4422,7 @@ async fn receive(
             publish_preview(&observation.preview, writer.snapshot());
         }
         if !private_summary
-            && matches!(
-                &observations[..],
-                [.., RawObservation::Part(_)]
-            )
+            && matches!(&observations[..], [.., RawObservation::Part(_)])
             && !saw_provider_tool
         {
             for event in &observations {

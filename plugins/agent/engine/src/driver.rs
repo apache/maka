@@ -427,8 +427,6 @@ fn attempt_after_step(
     })
 }
 
-
-
 struct CompactionCommit {
     checkpoint: Change,
     baseline: ContentBlob,
@@ -1787,8 +1785,7 @@ impl Engine {
                                 Err(source)
                                     if matches!(
                                         source.underlying(),
-                                        StoreError::CommitUnknown(_)
-                                            | StoreError::OperationUnknown
+                                        StoreError::CommitUnknown(_) | StoreError::OperationUnknown
                                     ) =>
                                 {
                                     return Err(RunError::PublicationUncertain {

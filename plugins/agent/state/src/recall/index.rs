@@ -928,9 +928,9 @@ fn supersede_completed_cell(
     };
 
     let apply_supersede = |row_id: i64,
-                               ref_start: Option<usize>,
-                               ref_end: usize,
-                               fts: &mut FtsSink<'_>|
+                           ref_start: Option<usize>,
+                           ref_end: usize,
+                           fts: &mut FtsSink<'_>|
      -> Result<(), StoreError> {
         fts.delete(c, row_id)?;
         let start_i64 = ref_start
@@ -1058,8 +1058,8 @@ fn clear_superseded_local_return(
     let body_len_i64 = i64::try_from(body.len()).map_err(|_| invalid("body_ref_end overflow"))?;
 
     let clear_and_repoint = |row_id: i64,
-                                 loc_seq: u64,
-                                 fts: &mut FtsSink<'_>|
+                             loc_seq: u64,
+                             fts: &mut FtsSink<'_>|
      -> Result<(), StoreError> {
         fts.delete(c, row_id)?;
         c.prepare_cached(
@@ -3778,8 +3778,10 @@ pub(super) fn rebuild_session_rows(
 }
 
 pub(crate) fn has_hidden_spans(c: &Connection) -> Result<bool, StoreError> {
-    Ok(c.prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_memory_hidden_spans LIMIT 1)")?
-        .query_row([], |r| r.get(0))?)
+    Ok(
+        c.prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_memory_hidden_spans LIMIT 1)")?
+            .query_row([], |r| r.get(0))?,
+    )
 }
 
 /// Fast read-only check: returns true when a session has authoritative
@@ -3843,7 +3845,9 @@ pub(crate) fn catch_up_session(
         return Ok(false);
     };
     let head_row: Option<(i64, String)> = c
-        .prepare_cached("SELECT sequence, digest FROM agent_recall_heads WHERE owner=? AND session=?")?
+        .prepare_cached(
+            "SELECT sequence, digest FROM agent_recall_heads WHERE owner=? AND session=?",
+        )?
         .query_row(params![owner, session], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let mut after = match head_row {
@@ -3852,7 +3856,9 @@ pub(crate) fn catch_up_session(
                 return Ok(false);
             }
             if seq > latest || seq < 0 {
-                return Err(invalid("Recall head exceeds canonical history; rebuild required"));
+                return Err(invalid(
+                    "Recall head exceeds canonical history; rebuild required",
+                ));
             }
             let expected_digest: Option<String> = c
                 .prepare_cached(
@@ -3872,7 +3878,9 @@ pub(crate) fn catch_up_session(
                 )?
                 .query_row([ns_id], |r| r.get(0))?;
             if orphaned {
-                return Err(invalid("Recall messages exist without head; rebuild required"));
+                return Err(invalid(
+                    "Recall messages exist without head; rebuild required",
+                ));
             }
             0
         }
@@ -3902,7 +3910,9 @@ pub(crate) fn catch_up_session(
         for (sequence, spec_id, digest, bytes) in headers {
             if cached_spec.as_ref().is_none_or(|(id, _)| *id != spec_id) {
                 let spec_bytes: Vec<u8> = c
-                    .prepare_cached("SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id=?")?
+                    .prepare_cached(
+                        "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id=?",
+                    )?
                     .query_row([spec_id], |r| r.get(0))?;
                 let spec: RunSpec = serde_json::from_slice(&spec_bytes)?;
                 if &spec.owner != expected_owner || spec.session_id != session {
@@ -3918,14 +3928,7 @@ pub(crate) fn catch_up_session(
             };
             let fact: RecordedFact = serde_json::from_slice(&bytes)?;
             let seq_u64 = unsigned(sequence)?;
-            index_fact_in_batch(
-                c,
-                spec,
-                &fact,
-                seq_u64,
-                Some(body_ref),
-                &mut pending_fts,
-            )?;
+            index_fact_in_batch(c, spec, &fact, seq_u64, Some(body_ref), &mut pending_fts)?;
             let index_step_sources = matches!(fact.fact, Fact::StepPrepared { .. })
                 && c.prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM agent_queue_events WHERE session=? AND id=?)",

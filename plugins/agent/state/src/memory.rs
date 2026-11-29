@@ -404,8 +404,15 @@ fn append_evidence(
     if state != "active" || current_assertion as u64 != assertion.0 {
         return Ok(MemoryResult::InvalidState);
     }
-    if let Ok(expected_owner) = serde_json::from_str::<maka_agent_facts::durable::RunOwner>(&scope.namespace) {
-        let _ = crate::recall::index::catch_up_session(c, &expected_owner, &scope.namespace, &reference.session_id)?;
+    if let Ok(expected_owner) =
+        serde_json::from_str::<maka_agent_facts::durable::RunOwner>(&scope.namespace)
+    {
+        let _ = crate::recall::index::catch_up_session(
+            c,
+            &expected_owner,
+            &scope.namespace,
+            &reference.session_id,
+        )?;
     }
     let (body, fact, observed_at) = evidence_source(
         c,

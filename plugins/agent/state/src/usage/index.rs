@@ -378,8 +378,12 @@ fn provider_tool(
 ) -> Result<String, StoreError> {
     let id = tool_id(run, key);
     let name: String = c
-        .prepare_cached("SELECT json_extract(body,'$.call.name') FROM agent_tools WHERE run=?1 AND key=?2")?
-        .query_row(params![run.to_string(), crate::fold::tool_key(key)], |r| r.get(0))?;
+        .prepare_cached(
+            "SELECT json_extract(body,'$.call.name') FROM agent_tools WHERE run=?1 AND key=?2",
+        )?
+        .query_row(params![run.to_string(), crate::fold::tool_key(key)], |r| {
+            r.get(0)
+        })?;
     let (step, model) = evidence(c, run, key.attempt)?;
     let origin = ToolUsageSource::Agent {
         execution: execution(spec, run),

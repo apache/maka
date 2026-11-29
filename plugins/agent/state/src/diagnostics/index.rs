@@ -152,7 +152,9 @@ pub(super) fn needs_catch_up_scope(c: &Connection, scope: &Scope) -> Result<bool
         match (cov_rev, cov_seq) {
             (None, None) => return Ok(true),
             (Some(r), Some(s)) if r == revision && s == sequence => {}
-            (Some(r), Some(s)) if r > 0 && r < revision && s > 0 && s < sequence => return Ok(true),
+            (Some(r), Some(s)) if r > 0 && r < revision && s > 0 && s < sequence => {
+                return Ok(true);
+            }
             _ => return Ok(false),
         }
     }

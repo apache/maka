@@ -488,12 +488,7 @@ mod tests {
         }
     }
 
-    fn make_req(
-        step: BatchStep,
-    ) -> (
-        Request,
-        oneshot::Receiver<Result<&'static str, StoreError>>,
-    ) {
+    fn make_req(step: BatchStep) -> (Request, oneshot::Receiver<Result<&'static str, StoreError>>) {
         let (tx, rx) = oneshot::channel();
         let req = Pending::new(
             step,

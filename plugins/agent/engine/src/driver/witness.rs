@@ -211,8 +211,10 @@ impl ModelWitness {
         protocol: Value,
         at: UnixMillis,
     ) -> Result<FactId, RunError> {
-        self.closed_material(None, parts, outcome, diagnostic, usage, protocol, None, None, at)
-            .await
+        self.closed_material(
+            None, parts, outcome, diagnostic, usage, protocol, None, None, at,
+        )
+        .await
     }
 
     /// Atomically commit optional first-token evidence, model parts, terminal closure,
@@ -256,8 +258,18 @@ impl ModelWitness {
         partial: Option<ContentBlob>,
         at: UnixMillis,
     ) -> Result<FactId, RunError> {
-        self.closed_material(None, vec![], outcome, diagnostic, usage, protocol, partial, None, at)
-            .await
+        self.closed_material(
+            None,
+            vec![],
+            outcome,
+            diagnostic,
+            usage,
+            protocol,
+            partial,
+            None,
+            at,
+        )
+        .await
     }
 
     /// Freeze the original partial fact and content once; its owner may retain
@@ -1904,15 +1916,26 @@ mod tests {
             ) -> futures_util::future::BoxFuture<'a, Result<(), RunError>> {
                 unreachable!()
             }
-            fn external(&self) -> Option<Arc<dyn crate::ports::ExternalPorts>> { None }
-            fn cells(&self) -> Option<Arc<dyn crate::ports::CellPorts>> { None }
-            fn publication(&self) -> Option<Arc<dyn crate::ports::ExternalPublicationPorts>> { None }
-            fn now(&self) -> UnixMillis { at() }
+            fn external(&self) -> Option<Arc<dyn crate::ports::ExternalPorts>> {
+                None
+            }
+            fn cells(&self) -> Option<Arc<dyn crate::ports::CellPorts>> {
+                None
+            }
+            fn publication(&self) -> Option<Arc<dyn crate::ports::ExternalPublicationPorts>> {
+                None
+            }
+            fn now(&self) -> UnixMillis {
+                at()
+            }
             fn prepare_step(
                 self: Arc<Self>,
                 _: maka_agent_state::fold::RunView,
                 _: crate::ports::Preparation,
-            ) -> futures_util::future::BoxFuture<'static, Result<crate::ports::PreparedStep, RunError>> {
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                Result<crate::ports::PreparedStep, RunError>,
+            > {
                 unreachable!()
             }
             fn assess_recovery<'a>(
@@ -1920,7 +1943,8 @@ mod tests {
                 _: &'a maka_agent_state::fold::RunView,
                 _: ModelAttemptId,
                 _: RequestSpec,
-            ) -> futures_util::future::BoxFuture<'a, Result<crate::ports::RecoveryEvidence, RunError>> {
+            ) -> futures_util::future::BoxFuture<'a, Result<crate::ports::RecoveryEvidence, RunError>>
+            {
                 unreachable!()
             }
             fn validate_transport_selection<'a>(
@@ -1937,7 +1961,8 @@ mod tests {
                 _: ModelAttemptId,
                 _: crate::ports::AdmittedModelInput,
                 _: ModelWitness,
-            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::ModelConnection, RunError>> {
+            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::ModelConnection, RunError>>
+            {
                 unreachable!()
             }
             fn observe_model(
@@ -1947,41 +1972,49 @@ mod tests {
                 _: ContentRef,
                 _: u64,
                 _: ModelWitness,
-            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::ModelConnection, RunError>> {
+            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::ModelConnection, RunError>>
+            {
                 unreachable!()
             }
             fn decide_tool<'a>(
                 &'a self,
                 _: &'a maka_agent_state::fold::RunView,
                 _: &'a maka_agent_state::fold::Tool,
-            ) -> futures_util::future::BoxFuture<'a, Result<crate::ports::PreparedDecision, RunError>> {
+            ) -> futures_util::future::BoxFuture<'a, Result<crate::ports::PreparedDecision, RunError>>
+            {
                 unreachable!()
             }
             fn validate_tool<'a>(
                 &'a self,
                 _: &'a maka_agent_state::fold::RunView,
                 _: &'a maka_agent_state::fold::Tool,
-            ) -> futures_util::future::BoxFuture<'a, Result<crate::ports::ToolValidation, RunError>> {
+            ) -> futures_util::future::BoxFuture<'a, Result<crate::ports::ToolValidation, RunError>>
+            {
                 unreachable!()
             }
             fn lookup_original(
                 &self,
                 _: RunId,
                 _: ToolKey,
-            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::OriginalLookup, RunError>> {
+            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::OriginalLookup, RunError>>
+            {
                 unreachable!()
             }
             fn dispatch_tool(
                 &self,
                 _: RunId,
                 _: maka_agent_state::fold::Tool,
-            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::DispatchOutcome, RunError>> {
+            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::DispatchOutcome, RunError>>
+            {
                 unreachable!()
             }
             fn observe_operation(
                 &self,
                 _: maka_plugin_core::operation::RecoveryRef,
-            ) -> futures_util::future::BoxFuture<'_, Result<maka_plugin_core::operation::OperationReply, RunError>> {
+            ) -> futures_util::future::BoxFuture<
+                '_,
+                Result<maka_plugin_core::operation::OperationReply, RunError>,
+            > {
                 unreachable!()
             }
             fn cancel_live(&self, _: RunId) {}
@@ -1995,7 +2028,8 @@ mod tests {
         }
 
         // (a) Pre-execution revocation: StopRequested fences 3-fact coalesced admission.
-        let (_temp_stop, root_stop, store_stop, claim_stop, _, witness_stop) = fixture(true).await?;
+        let (_temp_stop, root_stop, store_stop, claim_stop, _, witness_stop) =
+            fixture(true).await?;
         let stop_res = AssertUnwindSafe(async {
             let run = claim_stop.run();
             completed_main(&witness_stop, true).await?;
@@ -2067,12 +2101,15 @@ mod tests {
                 let ids: Vec<FactId> = batch.changes.iter().map(|c| c.id).collect();
                 // Unknown ACK when NOT yet on disk -> reconcile commits exact original 3 FactIds.
                 let PublicationResolution::Committed(first) = batch.reconcile(&store).await? else {
-                    panic!("reconcile on unfenced uncommitted 3-fact batch must commit original IDs");
+                    panic!(
+                        "reconcile on unfenced uncommitted 3-fact batch must commit original IDs"
+                    );
                 };
                 assert_eq!(first.facts.iter().map(|f| f.id).collect::<Vec<_>>(), ids);
                 assert_eq!(store.frontier(run).await?.revision, before_rev + 3);
                 // Unknown ACK when ALREADY on disk -> reconcile returns exact original 3 FactIds without duplicating.
-                let PublicationResolution::Committed(second) = batch.reconcile(&store).await? else {
+                let PublicationResolution::Committed(second) = batch.reconcile(&store).await?
+                else {
                     panic!("lost ACK reconciliation must recover exact original 3-fact batch");
                 };
                 assert!(batch.original_recorded(&second.facts)?);
@@ -2246,10 +2283,7 @@ mod tests {
             fixture_root(temp.path(), RootOwner::open_existing).await?;
         let cold_res = AssertUnwindSafe(async {
             let view = reopened_store.frontier(run).await?;
-            assert_eq!(
-                view.attempts[&attempt].cleanup,
-                OperationCleanup::Confirmed
-            );
+            assert_eq!(view.attempts[&attempt].cleanup, OperationCleanup::Confirmed);
             let k = maka_agent_state::fold::tool_key(&tool_key);
             assert!(view.tools[&k].admitted);
             assert!(matches!(

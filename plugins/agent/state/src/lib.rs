@@ -1097,7 +1097,9 @@ mod migration_tests {
             input::{MessageInput, RunInput},
             model::{ModelFinishReason, ModelPart, ModelToolCall, ToolInput},
             tool_call::ToolSettlement,
-            tool_output::{AcceptedToolResult, DurableToolProjection, StoredToolResult, ToolOutput},
+            tool_output::{
+                AcceptedToolResult, DurableToolProjection, StoredToolResult, ToolOutput,
+            },
             tools::ToolSemantics,
         };
         use maka_event_log::{
@@ -1131,10 +1133,9 @@ mod migration_tests {
         let (mut spec1, mut blobs1) = crate::store::stop_tests::spec();
         spec1.session_id = "ma_proto_session_1".into();
         {
-            let db = rusqlite::Connection::open(
-                root_path.join(maka_event_log::root::ROOT_DATABASE),
-            )
-            .unwrap();
+            let db =
+                rusqlite::Connection::open(root_path.join(maka_event_log::root::ROOT_DATABASE))
+                    .unwrap();
             db.execute(
                 "INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration) VALUES(?1,'fp',1,1,1,0,'{}')",
                 [&spec1.session_id],
@@ -1166,14 +1167,13 @@ mod migration_tests {
             .unwrap();
         let claim1 = store.claim(run1).await.unwrap();
         let view1 = store.frontier(run1).await.unwrap();
-        let empty_blob = crate::ContentBlob::json(
-            &maka_agent_facts::composition::CompositionSurface {
+        let empty_blob =
+            crate::ContentBlob::json(&maka_agent_facts::composition::CompositionSurface {
                 system_prompt: None,
                 tools: vec![],
                 sources: vec![],
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         let make_req_blob = |step: StepId| {
             let empty_ref = empty_blob.reference().clone();
             crate::ContentBlob::json(&maka_agent_facts::durable::RequestSpec {
@@ -1360,7 +1360,10 @@ mod migration_tests {
         assert_eq!(b4_commit.facts.len(), 2);
         let after_b4 = store.frontier(run1).await.unwrap();
         assert_eq!(after_b4.revision, b4_rev_before + 2);
-        assert!(after_b4.tools.is_empty(), "coalesced ToolResultAccepted must settle tool");
+        assert!(
+            after_b4.tools.is_empty(),
+            "coalesced ToolResultAccepted must settle tool"
+        );
 
         // Record a diagnostic-producing fact (SessionTitleFailed) + terminal.
         store
@@ -1389,27 +1392,31 @@ mod migration_tests {
 
         // Confirm hot writes left Recall & Diagnostics deferred (0 rows written on hot path!).
         {
-            let db = rusqlite::Connection::open(
-                root_path.join(maka_event_log::root::ROOT_DATABASE),
-            )
-            .unwrap();
+            let db =
+                rusqlite::Connection::open(root_path.join(maka_event_log::root::ROOT_DATABASE))
+                    .unwrap();
             let recall_rows: i64 = db
-                .query_row("SELECT COUNT(*) FROM agent_recall_messages", [], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM agent_recall_messages", [], |r| {
+                    r.get(0)
+                })
                 .unwrap();
             let diag_rows: i64 = db
                 .query_row("SELECT COUNT(*) FROM agent_diagnostics", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(recall_rows, 0, "Recall must stay deferred during hot writes");
-            assert_eq!(diag_rows, 0, "Diagnostics must stay deferred during hot writes");
+            assert_eq!(
+                recall_rows, 0,
+                "Recall must stay deferred during hot writes"
+            );
+            assert_eq!(
+                diag_rows, 0,
+                "Diagnostics must stay deferred during hot writes"
+            );
         }
 
         // Live visibility: RecallStore & DiagnosticsStore catch up automatically on read.
-        let recall = crate::recall::RecallStore::new(
-            data.clone(),
-            spec1.owner.clone(),
-            "ma_".into(),
-        )
-        .unwrap();
+        let recall =
+            crate::recall::RecallStore::new(data.clone(), spec1.owner.clone(), "ma_".into())
+                .unwrap();
         let search1 = recall
             .search(
                 crate::recall::SearchQuery {
@@ -1701,12 +1708,14 @@ mod migration_tests {
 
         // Corrupt recall head past authoritative history must still fail explicitly (no silent fallback).
         {
-            let db = rusqlite::Connection::open(
-                root_path.join(maka_event_log::root::ROOT_DATABASE),
+            let db =
+                rusqlite::Connection::open(root_path.join(maka_event_log::root::ROOT_DATABASE))
+                    .unwrap();
+            db.execute(
+                "UPDATE agent_recall_heads SET sequence = sequence + 9999",
+                [],
             )
             .unwrap();
-            db.execute("UPDATE agent_recall_heads SET sequence = sequence + 9999", [])
-                .unwrap();
         }
         let corrupt = reopened_recall
             .search(

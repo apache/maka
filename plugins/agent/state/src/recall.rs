@@ -47,9 +47,7 @@ pub(crate) mod terms;
 pub use find::{Find, FindPage, Found, Landmark};
 #[cfg(test)]
 pub(crate) use index::index_fact_v55;
-pub(crate) use index::{
-    index_fact, index_sources, migrate_external_effect_observations,
-};
+pub(crate) use index::{index_fact, index_sources, migrate_external_effect_observations};
 
 pub(crate) fn number(n: u64) -> Result<i64, StoreError> {
     i64::try_from(n).map_err(|_| invalid("Recall value exceeds SQLite range"))

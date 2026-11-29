@@ -1213,9 +1213,11 @@ impl DriverPorts for NativeDriver {
             let configuration = match self.access.live_configuration().await {
                 Ok(configuration) => configuration,
                 Err(error) => {
-                    return Ok(Some(PrevalidatedTool::Denied(ToolRejection::PolicyDenied {
-                        message: error.to_string(),
-                    })));
+                    return Ok(Some(PrevalidatedTool::Denied(
+                        ToolRejection::PolicyDenied {
+                            message: error.to_string(),
+                        },
+                    )));
                 }
             };
             let virtual_cell = matches!(tool.call.name.as_str(), "exec" | "wait")
@@ -1230,9 +1232,11 @@ impl DriverPorts for NativeDriver {
                     .as_ref()
                     .is_some_and(|names| !names.contains(&tool.call.name))
             {
-                return Ok(Some(PrevalidatedTool::Denied(ToolRejection::PolicyDenied {
-                    message: "tool is outside current selection".into(),
-                })));
+                return Ok(Some(PrevalidatedTool::Denied(
+                    ToolRejection::PolicyDenied {
+                        message: "tool is outside current selection".into(),
+                    },
+                )));
             }
             if resources
                 .iter()
@@ -1252,12 +1256,13 @@ impl DriverPorts for NativeDriver {
             else {
                 return Ok(None);
             };
-            let saved: serde_json::Value =
-                serde_json::from_slice(bytes).map_err(RunError::Json)?;
+            let saved: serde_json::Value = serde_json::from_slice(bytes).map_err(RunError::Json)?;
             if tool.call.input.as_json() != Some(&saved) {
-                return Ok(Some(PrevalidatedTool::Denied(ToolRejection::PolicyDenied {
-                    message: "tool input differs from its decided input".into(),
-                })));
+                return Ok(Some(PrevalidatedTool::Denied(
+                    ToolRejection::PolicyDenied {
+                        message: "tool input differs from its decided input".into(),
+                    },
+                )));
             }
             {
                 let prepared_map = self.prepared.lock().await;

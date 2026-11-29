@@ -44,11 +44,11 @@ pub(crate) use continuation::admit_continuation;
 pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,
 };
-pub(crate) use sql::{index_new_fact, index_queue, index_retained_known};
 #[cfg(test)]
 pub(crate) use sql::{index, index_retained};
 #[cfg(test)]
 pub(crate) use sql::{index_legacy_owner_session, recovery_diagnostic};
+pub(crate) use sql::{index_new_fact, index_queue, index_retained_known};
 
 pub use maka_agent_facts::history_snapshot::HistoryCut;
 pub use metrics::{

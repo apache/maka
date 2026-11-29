@@ -254,14 +254,7 @@ impl RunAccess {
             BTreeMap::new()
         };
         let selected = self.validate_model_tools_with_contracts(
-            surface,
-            selection,
-            raw,
-            bound,
-            mcp,
-            mode,
-            &current,
-            &contracts,
+            surface, selection, raw, bound, mcp, mode, &current, &contracts,
         )?;
         let current = self.live_configuration().await?;
         for original in selected {
