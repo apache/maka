@@ -780,3 +780,125 @@ test('groupThought, turnThought, and applyWorkTailThought keep active thoughts c
   const closedGroups = answering.entries.filter((entry) => entry.kind === 'process');
   assert.equal(turnThought(closedGroups, lookup([req, work2, streamingAnswer])), null);
 });
+
+test('cross-group paired tool results do not spawn duplicate process groups or keys', () => {
+  const rows = new HistoryRows();
+  const chunk = ({ key, ...rest }) => ({ ...rest, offset: 0, totalBytes: rest.text.length });
+  const put = (items, through) =>
+    rows.put(mergeHistoryPage(items, (key) => rows.byKey.get(key), false, through));
+
+  const callPos = row('', '', 10).position;
+  const group1Work = row(undefined, '', 10, {
+    role: 'tool_call',
+    field: 'body',
+    work: {
+      end: { position: callPos, field: 'body', offset: 0 },
+      last: { kind: 'tool', presentation: null },
+      firstToolUseId: 'clippy-1',
+      lastCall: null,
+      kinds: [{ kind: 'tool', presentation: null }],
+      thoughts: 0,
+      tools: 1,
+      messages: 0,
+      imageCount: 0,
+      images: [],
+    },
+  });
+  const commentary = row('msg-1', 'Running cargo clippy now.', 11, {
+    role: 'assistant',
+    field: 'body',
+  });
+  const crossGroupResult = row('clippy-res', 'error', 12, {
+    role: 'tool_result',
+    field: 'body',
+    tool: {
+      toolUseId: 'clippy-1',
+      call: {
+        position: callPos,
+        name: 'run_command',
+        origin: 'executor',
+        ancestorToolUseIds: [],
+        presentation: null,
+      },
+      result: { position: row('', '', 12).position, isError: true, image: false },
+    },
+  });
+  const thought = row('t2', 'Compilation succeeds across all crates.', 13, {
+    role: 'thinking',
+    field: 'thinking',
+  });
+  const group2Work = row(undefined, '', 13, {
+    role: 'thinking',
+    field: 'thinking',
+    work: {
+      end: { position: thought.position, field: 'thinking', offset: 0 },
+      last: { kind: 'thought' },
+      firstToolUseId: null,
+      lastCall: null,
+      kinds: [{ kind: 'thought' }],
+      thoughts: 1,
+      tools: 0,
+      messages: 0,
+      imageCount: 0,
+      images: [],
+    },
+  });
+
+  put(
+    [
+      chunk(group1Work),
+      chunk(commentary),
+      chunk(crossGroupResult),
+      chunk(group2Work),
+      chunk(thought),
+    ],
+    13,
+  );
+  const projected = projectProcessGroups({
+    rows: orderProcessRows(rows.ordered),
+    toolActivity: [],
+    activeTurnId: 'run',
+  });
+  const groups = projected.entries.filter((entry) => entry.kind === 'process');
+  assert.equal(groups.length, 2);
+  assert.notEqual(groups[0].key, groups[1].key);
+  assert.equal(groups[0].workRowId, stableRowId(group1Work));
+  assert.equal(groups[1].workRowId, stableRowId(group2Work));
+  assert.deepEqual(groups[1].rowIds, [stableRowId(thought)]);
+});
+
+test('HistoryRows.pendingTools tracks unsettled live tool calls and clears on settlement', () => {
+  const rows = new HistoryRows();
+  const chunk = ({ key, ...rest }) => ({ ...rest, offset: 0, totalBytes: rest.text.length });
+  const put = (items, through) =>
+    rows.put(mergeHistoryPage(items, (key) => rows.byKey.get(key), false, through));
+
+  const callPos = row('', '', 20).position;
+  const openCall = row('call-20', '', 20, {
+    role: 'tool_call',
+    field: 'body',
+    tool: {
+      toolUseId: 'probe-1',
+      call: {
+        position: callPos,
+        name: 'run_command',
+        origin: 'executor',
+        ancestorToolUseIds: [],
+        presentation: null,
+      },
+      result: null,
+    },
+  });
+  put([chunk(openCall)], 20);
+  assert.equal(rows.pendingTools.get('probe-1')?.position?.sequence, 20);
+
+  const settledCall = {
+    ...openCall,
+    tool: {
+      ...openCall.tool,
+      result: { position: row('', '', 22).position, isError: true, image: false },
+    },
+  };
+  put([chunk(settledCall)], 22);
+  assert.equal(rows.pendingTools.has('probe-1'), false);
+});

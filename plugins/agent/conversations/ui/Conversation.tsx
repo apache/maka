@@ -2125,6 +2125,7 @@ export function Conversation(props: ConversationProps) {
     hydrateAttachmentMetadata();
   };
   const executorTextChanges = new Set<string>();
+  const settledToolChanges = new Set<string>();
   const requestMetadata = (row: Pick<Row, 'position' | 'order' | 'field'> | undefined) => {
     if (!row?.position || !row.order) return;
     const next = { position: row.position, order: row.order, field: row.field };
@@ -2621,6 +2622,13 @@ export function Conversation(props: ConversationProps) {
             return row && row !== tail && row.position?.kind === 'live' ? [row] : [];
           });
           executorTextChanges.clear();
+          const settledRows = [...settledToolChanges].flatMap((key) => {
+            const row = historyRows().byKey.get(key);
+            return row && row.position?.kind === 'live' && row.tool?.call && !row.tool.result
+              ? [row]
+              : [];
+          });
+          settledToolChanges.clear();
           const windowStart =
             currentWindow.before && rows()[0] ? rootEventSequence(rows()[0]) : undefined;
           const snap = overlay.snapshot();
@@ -2642,6 +2650,21 @@ export function Conversation(props: ConversationProps) {
               if (page.after === null || matching.length !== page.chunks.length) break;
               position = { kind: 'after', cursor: page.after };
             }
+          }
+          // A tool started before an assistant message can settle in a later group.
+          for (const row of settledRows) {
+            const page = await history(fence, {
+              kind: 'row',
+              position: row.position!,
+              field: row.field as 'body' | 'thinking',
+            });
+            if (!ownsWindow(owner.identity)) return;
+            chunks.push(
+              ...page.chunks.filter(
+                (chunk) =>
+                  sameHistoryRow(chunk.position, row.position!) && chunk.field === row.field,
+              ),
+            );
           }
           const thoughtCursor: HistoryCursor | undefined =
             owner.view === 'chat' && initial.kind === 'after' && tail?.work?.lastThought
@@ -2809,13 +2832,18 @@ export function Conversation(props: ConversationProps) {
           break;
         case 'tool_input_ready':
         case 'tool_dispatched':
+        case 'executor_tool_start':
+          changed = true;
+          break;
         case 'tool_rejected':
         case 'tool_settled':
         case 'provider_tool_result':
-        case 'executor_tool_start':
-        case 'executor_tool_result':
+        case 'executor_tool_result': {
+          const pending = historyRows().pendingTools.get(fact.toolUseId);
+          if (pending?.position?.kind === 'live') settledToolChanges.add(pending.key);
           changed = true;
           break;
+        }
         case 'executor_text_changed': {
           const id = `${fact.messageId}/${fact.thinking ? 'thinking' : 'body'}`;
           if (atHistoryTail() || historyRows().byMessage.has(id)) executorTextChanges.add(id);

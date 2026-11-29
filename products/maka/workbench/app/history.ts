@@ -549,6 +549,7 @@ export class HistoryRows {
   readonly missingAttachments = new Set<string>();
   readonly senderIds = new Set<string>();
   readonly userRows = new Map<string, Row>();
+  readonly pendingTools = new Map<string, Row>();
   readonly #senderCounts = new Map<string, number>();
   readonly #byStableId = new Map<string, Row[]>();
 
@@ -610,6 +611,16 @@ export class HistoryRows {
           if (before < 0) turn.push(row);
           else turn.splice(before, 0, row);
         }
+      }
+      if (previous?.tool?.call && !previous.tool.result) {
+        if (this.pendingTools.get(previous.tool.toolUseId) === previous)
+          this.pendingTools.delete(previous.tool.toolUseId);
+      }
+      if (!row.work && row.position?.kind === 'live' && row.tool?.call) {
+        if (row.tool.result) this.pendingTools.delete(row.tool.toolUseId);
+        else this.pendingTools.set(row.tool.toolUseId, row);
+      } else if (row.tool?.result) {
+        this.pendingTools.delete(row.tool.toolUseId);
       }
       if (row.role === 'user' && row.field === 'body' && row.attachments === undefined)
         this.missingAttachments.add(row.key);
