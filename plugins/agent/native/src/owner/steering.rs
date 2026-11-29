@@ -61,7 +61,8 @@ impl Owner {
         origin: Option<MessageOrigin>,
         key: &str,
         target: &RunView,
-        basis: &CapturedRun,
+        configuration: &ResolvedConfiguration,
+        fallback: Result<CapturedRun, String>,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
         completion_request: Option<completions::CompletionRequest>,
@@ -80,24 +81,51 @@ impl Owner {
         {
             return Err("agent_steering_isolation_unavailable".into());
         }
-        if basis.workspace.path != target.spec.workspace {
-            return Ok(PreparedSend::Returned(SendResult::Rejected {
-                session_id: session.into(),
-                reason: SendRejection::WorkspaceUnavailable,
-                skills: None,
-            }));
+        if configuration.workspace.path != target.spec.workspace
+            || configuration.permission_basis() != target.spec.permission_basis
+        {
+            return Ok(PreparedSend::rejected(
+                session,
+                SendRejection::WorkspaceUnavailable,
+            ));
         }
-        let (message, required_tools) = match self
+        // Only the original tool snapshot describes what the target can consume;
+        // restoring a backend or opening MCP servers here is unnecessary.
+        let tools: Vec<_> = match &target.spec.backend {
+            BackendSpec::Executor { selection, .. } if selection.executor != "external" => {
+                Vec::new()
+            }
+            _ => self
+                .selection_snapshot(&self.durable, target.run, &target.spec.tool_selection)
+                .await
+                .map_err(public_error)?
+                .definitions
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect(),
+        };
+        let digest = unprepared
+            .content_digest()
+            .map_err(|_| "agent_message_invalid")?;
+        let source = |message| RootSourceMessage {
+            message: DeliveredMessage {
+                origin: origin.clone(),
+                message_id: format!("m_{key}"),
+                submitted_content_digest: digest.clone(),
+                content: message,
+            },
+            unprepared_content: unprepared.clone(),
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+        };
+        let (active_message, active_tools) = match self
             .prepare_skills(
                 unprepared.clone(),
-                basis.language,
-                Some(basis.workspace.clone()),
+                target.spec.language,
+                Some(configuration.workspace.clone()),
                 parent,
-                self.skill_tool_names(
-                    session,
-                    basis,
-                    basis.model.as_ref().and_then(|model| model.editing_tools),
-                )?,
+                tools,
             )
             .await?
         {
@@ -113,34 +141,73 @@ impl Owner {
                 }));
             }
         };
-        let source = RootSourceMessage {
-            message: DeliveredMessage {
-                origin,
-                message_id: format!("m_{key}"),
-                submitted_content_digest: unprepared
-                    .content_digest()
-                    .map_err(|_| "agent_message_invalid")?,
-                content: message,
-            },
-            unprepared_content: unprepared,
-            submitted_placement: Placement::CurrentTurn,
-            disposition: MessageDisposition::Steering,
-            submitted_intent: None,
+        let (request, mut contents) = super::capture::freeze_steering_cut(
+            &target.spec,
+            source(active_message),
+            active_tools,
+            key,
+            operation.fingerprint.clone(),
+        )?;
+        let on_miss = match fallback {
+            Ok(basis) => {
+                let input = self
+                    .prepare_skills(
+                        unprepared.clone(),
+                        basis.language,
+                        Some(basis.workspace.clone()),
+                        parent,
+                        self.skill_tool_names(session, &basis)?,
+                    )
+                    .await?;
+                match input {
+                    skills::Input::Ready {
+                        message,
+                        required_tools,
+                    } => {
+                        let (followup, blobs) = match self
+                            .freeze_request(
+                                session,
+                                source(message),
+                                &basis,
+                                required_tools,
+                                key,
+                                parent,
+                            )
+                            .await
+                        {
+                            Ok(request) => request,
+                            Err(error)
+                                if error == "agent_workspace_unavailable"
+                                    || error == "agent_workspace_binding_changed" =>
+                            {
+                                return Ok(PreparedSend::rejected(
+                                    session,
+                                    SendRejection::WorkspaceUnavailable,
+                                ));
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        contents.extend(blobs);
+                        durable_queue::SteeringMiss::Followup {
+                            request: Box::new(followup),
+                        }
+                    }
+                    skills::Input::Rejected { .. } => durable_queue::SteeringMiss::Failed {
+                        reason: "agent_skills_unavailable".into(),
+                    },
+                }
+            }
+            Err(reason) => durable_queue::SteeringMiss::Failed { reason },
         };
-        let (request, contents) = self
-            .freeze_request(session, source, basis, required_tools, key, parent)
-            .await?;
         let command_id = self.control_id(operation, &format!("{key}:steer_message"));
         let at = UnixMillis(now().try_into().expect("Unix milliseconds"));
         let Some(view) = self.session_run(session, target.run).await? else {
             return Err("agent_execution_unavailable".into());
         };
-        if view.stopped || view.terminal.is_some() {
-            return Ok(PreparedSend::Returned(SendResult::Rejected {
-                session_id: session.into(),
-                reason: SendRejection::TurnStopped,
-                skills: None,
-            }));
+        // A user Stop fences new input. Natural completion is a miss: commit
+        // the frozen follow-up or the failure against this same message ID.
+        if view.stopped {
+            return Ok(PreparedSend::rejected(session, SendRejection::TurnStopped));
         }
         let queue = self
             .durable
@@ -148,19 +215,20 @@ impl Owner {
             .read(session.into())
             .await
             .map_err(|error| error.to_string())?;
+        let message_id = request.message_id.clone();
         let command = durable_queue::QueueCommand {
             id: command_id,
             at,
             expected_revision: queue.revision,
-            edit: durable_queue::QueueEdit::Enqueue {
-                request: Box::new(request.clone()),
-                placement: durable_queue::Placement::Steering {
+            edit: durable_queue::QueueEdit::EnqueueSteering {
+                on_miss,
+                request: Box::new(request),
+                target: durable_queue::SteeringTarget {
                     run: target.run,
                     expected_head: Head::from(&view),
                 },
             },
         };
-        let source_message_id = request.message_id.clone();
         let completion = completion_request
             .as_ref()
             .map(|_| CompletionRegistration::Registered);
@@ -174,14 +242,14 @@ impl Owner {
                 work_fence: None,
             },
             completion: completion_request
-                .map(|request| self.completion_statement(session, &source_message_id, request))
+                .map(|request| self.completion_statement(session, &message_id, request))
                 .transpose()?,
         };
         Ok(PreparedSend::Ready {
             value: SendResult::Queued {
                 completion,
                 session_id: session.into(),
-                message_id: request.message_id,
+                message_id,
                 revision: queue
                     .revision
                     .checked_add(1)

@@ -53,8 +53,8 @@ use maka_config::{ConfigurationStore, access::PeerId};
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::{host::Client, transport::Reply};
 use maka_mock_ai::{
-    ControlPlaneConfig, FinishReason, MockAiBuilder, MockAiServer, ModelEntry, NormalizedRequest,
-    Protocol, TurnContext, TurnPlan, Usage,
+    ControlPlaneConfig, FinishReason, HttpErrorSpec, MockAiBuilder, MockAiServer, ModelEntry,
+    NormalizedRequest, Protocol, TurnContext, TurnPlan, Usage,
 };
 use maka_plugin_core::{
     contract::ResourceType,
@@ -83,6 +83,7 @@ const VERIFY_ENV: &str = "MAKA_COMPAT_VERIFY_CAPSULE";
 const BIN_ENV: &str = "MAKA_COMPAT_BIN";
 const ATTACHMENT_BYTES: &[u8] = "compat capsule attachment — 兼容性附件\n".as_bytes();
 const COMPACTION_PROMPT: &str = "Preserve upgrade compatibility markers across restarts.";
+const STEERING_MISS_RUN: &str = "Hold this turn for the steering-miss fixture.";
 const PRESET_NAME: &str = "Compat Reviewer";
 const COMPAT_PEER_GRANT: &str = "compat-host-publication";
 const COMPAT_PAIRING_HASH: [u8; 32] = [31; 32];
@@ -157,6 +158,8 @@ struct CapsuleManifest {
     primary_session_id: String,
     #[serde(default)]
     keyed_message_id: Option<String>,
+    #[serde(default)]
+    missed_steering_id: Option<String>,
     forked_session_id: String,
     /// Capsules sealed before side questions existed have none.
     #[serde(default)]
@@ -604,7 +607,7 @@ async fn start_mock_server(mode: MockMode) -> MockAiServer {
             models: vec![ModelEntry::simple("gpt-4.1")],
             ..Default::default()
         })
-        .handler_fn(move |req: &NormalizedRequest, _ctx: &TurnContext| {
+        .interactive_filtered(1, move |req: &NormalizedRequest, _ctx: &TurnContext| {
             assert_eq!(req.protocol, Protocol::OpenaiChatCompletions);
             let auth = req
                 .headers
@@ -615,7 +618,18 @@ async fn start_mock_server(mode: MockMode) -> MockAiServer {
                 auth, "Bearer compat-fixture-secret",
                 "persisted vault credential must be loaded and sent to provider"
             );
-            handle_model_request(&req.raw_body, &mode)
+            if matches!(mode, MockMode::Produce { .. })
+                && req.raw_body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| {
+                        m["role"] == "user" && m["content"].to_string().contains(STEERING_MISS_RUN)
+                    })
+            {
+                return None;
+            }
+            Some(handle_model_request(&req.raw_body, &mode))
         })
         .start()
         .await
@@ -759,10 +773,15 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 } else {
                     "CAST(b.payload AS TEXT)"
                 };
+                let released = if versions.contains(&68) {
+                    "on_miss IS NULL"
+                } else {
+                    "0"
+                };
                 let inconsistent: i64 = conn.query_row(
                     &format!(
                         "WITH pending AS (
-                           SELECT session,request,coalesce(entry_json->>'$.request.spec.memoryAdmission','unknown') AS admission
+                           SELECT session,request,{released} AS released,coalesce(entry_json->>'$.request.spec.memoryAdmission','unknown') AS admission
                            FROM agent_queue_items WHERE state='pending'
                          ), last_edit AS (
                            SELECT p.session,p.request,max(e.revision) AS revision
@@ -770,14 +789,17 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                            CROSS JOIN agent_queue_events e ON e.session=affected.session
                            CROSS JOIN contents b ON b.id=e.body_content_id
                            CROSS JOIN pending p ON p.session=e.session AND p.request={body_text}->>'$.edit.request.id'
-                           WHERE {body_text}->>'$.kind'='command' AND {body_text}->>'$.edit.kind' IN ('enqueue','update')
+                           WHERE {body_text}->>'$.kind'='command' AND {body_text}->>'$.edit.kind' IN ('enqueue','enqueue_steering','update')
                            GROUP BY p.session,p.request
                          )
                          SELECT count(*) FROM pending p LEFT JOIN last_edit l USING(session,request)
                          LEFT JOIN agent_queue_events e ON e.session=l.session AND e.revision=l.revision
                          LEFT JOIN contents b ON b.id=e.body_content_id
                          WHERE l.revision IS NULL OR p.admission IS NOT coalesce(
-                           e.memory_admission,{body_text}->>'$.edit.request.spec.memoryAdmission','unknown')"
+                           e.memory_admission,
+                           CASE WHEN p.released AND {body_text}->>'$.edit.kind'='enqueue_steering'
+                             THEN {body_text}->>'$.edit.on_miss.request.spec.memoryAdmission'
+                             ELSE {body_text}->>'$.edit.request.spec.memoryAdmission' END, 'unknown')"
                     ),
                     [],
                     |row| row.get(0),
@@ -1132,6 +1154,7 @@ struct QueuedBeforeUpgrade {
     session: String,
     request: String,
     at: i64,
+    legacy_steering: Vec<(String, String, Option<String>)>,
 }
 
 fn capture_queued_before_upgrade(root: &Path, session: &str) -> QueuedBeforeUpgrade {
@@ -1175,7 +1198,31 @@ fn capture_queued_before_upgrade(root: &Path, session: &str) -> QueuedBeforeUpgr
             .optional()
             .unwrap();
         if let Some((request, at)) = row {
+            let upgraded: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version=68 AND success)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let legacy_steering = if upgraded {
+                vec![]
+            } else {
+                conn.prepare(&format!(
+                    "SELECT q.session,q.request,
+                       CASE WHEN q.lane='steering' AND q.target_run=(
+                         SELECT {body_text}->>'$.edit.placement.run' FROM agent_history_queue_requests h
+                         JOIN agent_queue_events e USING(session,revision) JOIN contents b ON b.id=e.body_content_id
+                         WHERE h.session=q.session AND h.request=q.request AND {body_text}->>'$.edit.kind'='enqueue'
+                         ORDER BY h.revision LIMIT 1
+                       ) THEN q.target_run END
+                     FROM agent_queue_items q JOIN contents b ON b.content_sha256=q.entry_json->>'$.request.source.digest'
+                     WHERE q.state='pending' AND {body_text}->>'$.disposition'='steering'"
+                )).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+            };
             found.push(QueuedBeforeUpgrade {
+                legacy_steering,
                 db,
                 session: session.to_owned(),
                 request,
@@ -1198,6 +1245,27 @@ fn capture_queued_before_upgrade(root: &Path, session: &str) -> QueuedBeforeUpgr
 
 fn verify_queued_after_upgrade(item: &QueuedBeforeUpgrade) {
     let conn = Connection::open_with_flags(&item.db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    for (session, request, original) in &item.legacy_steering {
+        // Old steering carries no recoverable follow-up intent. Startup may
+        // already have consumed it on its original Run or settled the miss.
+        let safe: bool = conn
+            .query_row(
+                "SELECT CASE state
+               WHEN 'pending' THEN target_run=?3 AND lane='steering' AND on_miss->>'$.kind'='failed'
+                                   AND on_miss->>'$.reason'='agent_followup_basis_unrecorded'
+               WHEN 'delivered' THEN shared AND accepted_run=?3
+               WHEN 'cancelled' THEN ?3 IS NOT NULL
+               WHEN 'failed' THEN failure_reason='agent_followup_basis_unrecorded' END IS TRUE
+             FROM agent_queue_items WHERE session=?1 AND request=?2",
+                params![session, request, original],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            safe,
+            "legacy steering {session}/{request} escaped its original Run {original:?}"
+        );
+    }
     let (state, at, interrupted): (String, i64, Option<String>) = conn
         .query_row(
             "SELECT state,enqueued_at,interrupted_run FROM agent_queue_items WHERE session=? AND request=?",
@@ -1244,7 +1312,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
         .to_owned();
 
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let server = start_mock_server(MockMode::Produce {
+    let mut server = start_mock_server(MockMode::Produce {
         nonce: nonce.clone(),
         tool_called: Arc::new(AtomicBool::new(false)),
     })
@@ -1282,6 +1350,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
                         "name": "openai-compatible"
                     },
                     "configuration": { "baseUrl": base_url },
+                    "requestBodyOverlay": {"temperature": 0},
                     "enabled": true,
                     "enabledModelIds": ["gpt-4.1"],
                     "modelOverrides": {
@@ -1439,6 +1508,39 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
         .await;
         assert_eq!(forked["kind"], "forked", "{forked}");
         let forked_session_id = forked["session"]["id"].as_str().unwrap().to_owned();
+
+        // The overlay keeps steering at step boundaries. End the active request
+        // before the next step, with no admissible backend for an independent Run.
+        let start = call(
+            &client, "agent", "submitMessage",
+            json!({"sessionId": forked_session_id, "message": STEERING_MISS_RUN,
+                "backend": {"kind": "model", "connectionId": connection_id, "modelId": "gpt-4.1"}}),
+            Attachments::new(),
+        ).await;
+        assert_eq!(start["kind"], "queued", "{start}");
+        let held = tokio::time::timeout(Duration::from_secs(60), server.next_turn())
+            .await.expect("fork never reached the model").expect("mock server closed");
+        let steered = call(
+            &client, "agent", "send",
+            json!({"sessionId": forked_session_id, "delivery": "steer", "message": "Steer this run only.",
+                "backend": {"kind": "model", "connectionId": connection_id, "modelId": "not-enabled"}}),
+            Attachments::new(),
+        ).await;
+        assert_eq!(steered["kind"], "queued", "{steered}");
+        held.http_error(HttpErrorSpec::new(400, "invalid_request_error", "end the active run")).await;
+        let missed_steering_id = steered["messageId"].as_str().unwrap().to_owned();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let work = call(&client, "agent", "work",
+                    json!({"sessionId": forked_session_id, "target": {"kind":"message","messageId":missed_steering_id}}),
+                    Attachments::new()).await;
+                if work["kind"] != "pending" {
+                    assert_eq!(work, json!({"kind":"failed","reason":"agent_model_unavailable"}));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("steering never reached its terminal miss");
 
         // 3b. Side question (a fork whose lineage carries `side`).
         let observed = call(
@@ -1644,6 +1746,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             connection_id,
             connection_slug: "compat-loopback".into(),
             primary_session_id,
+            missed_steering_id: Some(missed_steering_id),
             keyed_message_id: Some(sent["messageId"].as_str().unwrap().to_owned()),
             forked_session_id,
             side_session_id: Some(side_session_id),
@@ -1757,7 +1860,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     let dirs = EnvDirs::in_base(&canonical_base);
     dirs.prepare();
 
-    // Snapshot the old canonical event before the Host runs migration 54.
+    // Snapshot the old enqueue time and any steering still pending before cold migration.
     let queued_before = capture_queued_before_upgrade(&dirs.root, &manifest.primary_session_id);
 
     let post_nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -1808,6 +1911,14 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         let (mut client, _) = host.ready().await.expect("Host ready");
 
         verify_queued_after_upgrade(&queued_before);
+        if let Some(message) = &manifest.missed_steering_id {
+            let work = call(
+                &client, "agent", "work",
+                json!({"sessionId": manifest.forked_session_id, "target": {"kind": "message", "messageId": message}}),
+                Attachments::new(),
+            ).await;
+            assert_eq!(work, json!({"kind":"failed","reason":"agent_model_unavailable"}));
+        }
         let found = call(
             &client, "agent", "lookupSubmission",
             json!({"sessionId":manifest.primary_session_id, "idempotencyKey":manifest.nonce}),

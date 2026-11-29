@@ -107,7 +107,6 @@ impl Owner {
         &self,
         session: &str,
         basis: &CapturedRun,
-        editing: Option<maka_agent_facts::execution::EditingTools>,
     ) -> Result<Vec<String>, String> {
         if basis
             .executor
@@ -116,7 +115,9 @@ impl Owner {
         {
             return Ok(Vec::new());
         }
-        Ok(self.selected_tools(session, basis, editing)?.names())
+        Ok(self
+            .selected_tools(session, basis, basis.editing_tools())?
+            .names())
     }
     pub(crate) async fn skill_candidates(
         &self,
@@ -365,11 +366,8 @@ impl Owner {
         if parent.cancellation.is_cancelled() {
             return Err("agent_skill_call_cancelled".into());
         }
-        let result = match result {
-            Ok(value) => serde_json::from_value::<Preparation>(value)
-                .map_err(|_| "agent_skill_preparation_invalid")?,
-            Err(_) => return reject(SendRejection::SkillsUnavailable, None),
-        };
+        let result = serde_json::from_value::<Preparation>(result?)
+            .map_err(|_| "agent_skill_preparation_invalid")?;
         let (text, record, required_tools) = match result {
             Preparation::Ready {
                 text,

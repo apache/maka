@@ -1252,6 +1252,7 @@ mod tests {
         .unwrap();
         // Seed queue events + content pins for both DeliveryTarget::Run and DeliveryTarget::Step.
         let q1 = ContentBlob::json(&Event::Command {
+            missed: None,
             expected_revision: 0,
             resume_after_interrupt: None,
             edit: QueueEdit::Enqueue {
@@ -1263,6 +1264,7 @@ mod tests {
         .store_legacy(&db)
         .unwrap();
         let q2 = ContentBlob::json(&Event::Consumed {
+            active_inputs: Default::default(),
             cut: Consume {
                 session: "sess-v57-upgrade".into(),
                 requests: vec![RequestId("req-run".into())],
@@ -1275,6 +1277,7 @@ mod tests {
         .store_legacy(&db)
         .unwrap();
         let q3 = ContentBlob::json(&Event::Command {
+            missed: None,
             expected_revision: 2,
             resume_after_interrupt: None,
             edit: QueueEdit::Enqueue {
@@ -1286,6 +1289,7 @@ mod tests {
         .store_legacy(&db)
         .unwrap();
         let q4 = ContentBlob::json(&Event::Consumed {
+            active_inputs: Default::default(),
             cut: Consume {
                 session: "sess-v57-upgrade".into(),
                 requests: vec![RequestId("req-step".into())],

@@ -26,6 +26,19 @@ use maka_agent_state::{
 };
 use maka_capabilities::call::Scope;
 
+impl CapturedRun {
+    pub(super) fn editing_tools(&self) -> Option<maka_agent_facts::execution::EditingTools> {
+        self.model
+            .as_ref()
+            .and_then(|model| model.editing_tools)
+            .or_else(|| {
+                self.executor
+                    .as_ref()
+                    .and_then(crate::executor::Accepted::editing_tools)
+            })
+    }
+}
+
 impl Owner {
     pub(super) async fn capture_sandbox(
         &self,
@@ -115,11 +128,7 @@ impl Owner {
         let budget = self
             .capture_budget(session_id, basis, &trigger, &source.message.message_id)
             .await?;
-        let input = RunInput::Message {
-            content: source.message.content.clone(),
-            request_fingerprint: fingerprint,
-            source_messages: vec![source.clone()],
-        };
+        let input = message_input(&source, fingerprint);
         let (spec, mut contents) = self
             .freeze_run_values(
                 session_id,
@@ -131,22 +140,7 @@ impl Owner {
                 parent,
             )
             .await?;
-        let source_blob = ContentBlob::json(&source).map_err(|error| error.to_string())?;
-        let resources = ContentBlob::json(&serde_json::json!({
-            "kind": "message_resources",
-            "attachments": source.message.content.attachments,
-            "reacquisition": {"kind": "immutable_user_uploads", "requiresAuthorization": true},
-        }))
-        .map_err(|error| error.to_string())?;
-        let request = PreparedRequest {
-            id: RequestId(key.into()),
-            message_id: source.message.message_id,
-            spec,
-            source: source_blob.reference().clone(),
-            resources: resources.reference().clone(),
-            required_tools,
-        };
-        contents.extend([source_blob, resources]);
+        let request = message_request(source, spec, required_tools, key, &mut contents)?;
         Ok((request, contents))
     }
 
@@ -262,20 +256,7 @@ impl Owner {
         if let Some(prompt) = &system_prompt {
             prompt.validate().map_err(|e| e.to_string())?;
         }
-        let catalog = self.selected_tools(
-            session_id,
-            basis,
-            basis
-                .model
-                .as_ref()
-                .and_then(|model| model.editing_tools)
-                .or_else(|| {
-                    basis
-                        .executor
-                        .as_ref()
-                        .and_then(crate::executor::Accepted::editing_tools)
-                }),
-        )?;
+        let catalog = self.selected_tools(session_id, basis, basis.editing_tools())?;
         let selection = crate::tools::SelectionSnapshot {
             definitions: catalog.definitions().cloned().collect(),
             direct_only: catalog.direct_only_names().into_iter().collect(),
@@ -373,4 +354,64 @@ impl Owner {
             namespace: self.data_source.namespace.clone(),
         }
     }
+}
+
+fn message_input(source: &RootSourceMessage, fingerprint: Option<String>) -> RunInput {
+    RunInput::Message {
+        content: source.message.content.clone(),
+        request_fingerprint: fingerprint,
+        source_messages: vec![source.clone()],
+    }
+}
+
+// A steering cut only consumes message inputs. Reuse the target's frozen
+// authority and tool snapshot; this request is never admitted as a new Run.
+pub(super) fn freeze_steering_cut(
+    target: &RunSpec,
+    source: RootSourceMessage,
+    required_tools: BTreeSet<String>,
+    key: &str,
+    fingerprint: String,
+) -> Result<(PreparedRequest, Vec<ContentBlob>), String> {
+    let input =
+        ContentBlob::json(&message_input(&source, Some(fingerprint))).map_err(|e| e.to_string())?;
+    let spec = RunSpec {
+        turn_id: format!("t_{key}"),
+        input: input.reference().clone(),
+        trigger: Trigger::Message {
+            message_id: source.message.message_id.clone(),
+        },
+        budget_basis: None,
+        memory_projection: None,
+        ..target.clone()
+    };
+    let mut contents = vec![input];
+    let request = message_request(source, spec, required_tools, key, &mut contents)?;
+    Ok((request, contents))
+}
+
+fn message_request(
+    source: RootSourceMessage,
+    spec: RunSpec,
+    required_tools: BTreeSet<String>,
+    key: &str,
+    contents: &mut Vec<ContentBlob>,
+) -> Result<PreparedRequest, String> {
+    let source_blob = ContentBlob::json(&source).map_err(|error| error.to_string())?;
+    let resources = ContentBlob::json(&serde_json::json!({
+        "kind": "message_resources",
+        "attachments": source.message.content.attachments,
+        "reacquisition": {"kind": "immutable_user_uploads", "requiresAuthorization": true},
+    }))
+    .map_err(|error| error.to_string())?;
+    let request = PreparedRequest {
+        id: RequestId(key.into()),
+        message_id: source.message.message_id,
+        spec,
+        source: source_blob.reference().clone(),
+        resources: resources.reference().clone(),
+        required_tools,
+    };
+    contents.extend([source_blob, resources]);
+    Ok(request)
 }

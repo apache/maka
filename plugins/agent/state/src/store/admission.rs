@@ -191,6 +191,7 @@ impl Query for ReadAdmission {
                     return Err(StoreError::EventConflict);
                 }
                 let expected = Event::Consumed {
+                    active_inputs: Default::default(),
                     cut,
                     run: self.run,
                     target: DeliveryTarget::Run,

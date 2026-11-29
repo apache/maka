@@ -48,7 +48,9 @@ Use `agent.submitMessage` to queue a message without steering the active turn. A
 
 To retry after a disconnect, reuse the key in the same session. If the original message is pending or has been delivered, the Host returns `duplicate` with its message ID and does not enqueue the retry. If the queued message was cancelled before delivery, retrying the key queues a new message with a fresh ID. `agent.lookupSubmission` requires a key and returns the pending or delivered message ID, or `null` if there is none.
 
-To withdraw a queued message, call `agent.withdrawSubmission` with its `sessionId` and `messageId`. A `cancelled` result means the message was cancelled before delivery. A `delivered` result means it was already delivered and cannot be recalled. An unknown message ID in that session is an error, not a successful cancellation.
+To withdraw a queued message, call `agent.withdrawSubmission` with its `sessionId` and `messageId`. A `cancelled` result means the message was cancelled before delivery. A `delivered` result means it was already delivered and cannot be recalled. If steering-only delivery already failed, withdrawal returns `failed` with the original reason. An unknown message ID in that session is an error, not a successful cancellation.
+
+To check delivery without withdrawing the message, call `agent.work({sessionId, target: {kind: "message", messageId}})`. A steering-only message that missed its turn returns `{kind: "failed", reason}`; it has no Run ID. Host freezes the next-turn backend at send time. While steering is pending against the original Run, withdraw and resend to change the message; an edit cannot replace only one of its two possible inputs.
 
 These are public Agent service methods, not an ACP-only privilege. The key is shared within the target session; it is not a secret or proof of caller identity. The Host checks method grants and session control and execution authority independently of the key. Custom Host publications with explicit method lists must grant each method they need.
 

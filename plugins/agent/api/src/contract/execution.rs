@@ -79,6 +79,9 @@ pub enum Work {
     Missing,
     Pending,
     Cancelled,
+    Failed {
+        reason: String,
+    },
     Changed,
     Delivered {
         shared: bool,

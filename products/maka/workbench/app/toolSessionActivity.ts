@@ -230,6 +230,8 @@ const workResult = fromRecord((result) => {
       return status('Message awaiting delivery');
     case 'cancelled':
       return status('Message cancelled');
+    case 'failed':
+      return [...status('Failed', 'error'), ...section('Details', result.reason)];
     case 'changed':
       return status('Work changed since the previous check', 'warning');
     case 'delivered': {

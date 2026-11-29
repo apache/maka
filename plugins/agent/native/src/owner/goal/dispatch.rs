@@ -157,6 +157,17 @@ impl Owner {
                                 .settled(Terminal::Cancelled, self.goal_meter(&session).await)?;
                             return self.goals.save(saved).await;
                         }
+                        MessageResolution::Failed { reason } => {
+                            saved
+                                .goal
+                                .settled(Terminal::Failed, self.goal_meter(&session).await)?;
+                            saved.goal.failed(maka_goal::goal::IterationFailure {
+                                diagnostic: Some(reason),
+                                retry_at: None,
+                                needs_user: false,
+                            });
+                            return self.goals.save(saved).await;
+                        }
                         MessageResolution::Pending => {
                             if saved.goal.status != Status::Active {
                                 let _ordered = self.runs.ordered(&session).await;

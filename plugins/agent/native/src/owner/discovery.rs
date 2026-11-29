@@ -143,6 +143,7 @@ impl CaptureError {
             Self::RouteChanged => Ok(MODEL_ROUTE_CHANGED),
             Self::AuthenticationRequired => Ok("agent_authentication_required"),
             Self::WorkspaceUnavailable => Ok("agent_workspace_unavailable"),
+            Self::ExecutorUnavailable => Err(self.into()),
             Self::Other(error) => Err(error),
         }
     }
@@ -781,6 +782,12 @@ impl Owner {
                 }
                 return Ok(None);
             }
+            MessageResolution::Failed { reason } => {
+                return self
+                    .settle_discovery(fire, revision, &job, Outcome::Blocked, &reason)
+                    .await
+                    .map(Some);
+            }
             MessageResolution::Cancelled => {
                 return self
                     .settle_discovery(
@@ -1092,7 +1099,8 @@ impl Owner {
             .resolve_message(job.bot.clone(), notification.message_id)
             .await
             .map_err(reason)?;
-        let (outcome, message) = match delivery {
+        let (outcome, message) = match &delivery {
+            MessageResolution::Failed { reason } => (Outcome::Blocked, reason.as_str()),
             MessageResolution::Pending | MessageResolution::Delivered { .. } => {
                 (Outcome::Ok, "Report admitted to Bot")
             }

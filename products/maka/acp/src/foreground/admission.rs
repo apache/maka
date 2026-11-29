@@ -156,6 +156,7 @@ impl Foreground {
                 Work::Delivered { execution, .. } => Ok::<_, Error>(Some(execution.run_id)),
                 Work::Cancelled => Err(agent_client_protocol::Error::request_cancelled().into()),
                 Work::Pending => Ok(None),
+                Work::Failed { reason } => Err(reason.into()),
                 Work::Missing | Work::Changed => Err("Submitted Agent input disappeared".into()),
             }
         };

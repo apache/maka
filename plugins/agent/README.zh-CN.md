@@ -48,7 +48,9 @@
 
 断线后，在同一会话重试时使用原键。如果原消息还在排队或已经送达，Host 返回 `duplicate` 和原消息 ID，不会重复入队。如果原消息在送达前被取消，用原键重试会重新入队，拿到新的消息 ID。`agent.lookupSubmission` 必须传键，只返回排队中或已送达的消息 ID；没有则返回 `null`。
 
-要撤回排队的消息，用 `sessionId` 和 `messageId` 调用 `agent.withdrawSubmission`。返回 `cancelled` 表示消息在送达前已取消，返回 `delivered` 表示已经送达、无法撤回。会话内找不到该消息 ID 会报错，不算取消成功。
+要撤回排队的消息，用 `sessionId` 和 `messageId` 调用 `agent.withdrawSubmission`。返回 `cancelled` 表示消息在送达前已取消，返回 `delivered` 表示已经送达、无法撤回。若只允许 steering 的消息已经投递失败，撤回会返回 `failed` 和原始原因。会话内找不到该消息 ID 会报错，不算取消成功。
+
+只查投递结果、不撤回消息，用原消息 ID 调 `agent.work({sessionId, target: {kind: "message", messageId}})`。只允许 steering 的消息错过目标轮次后会返回 `{kind: "failed", reason}`，没有 Run ID。Host 在发送时冻结下一轮的 backend。消息还在等原 Run 消费时，要改内容就撤回再发，不能只改在途输入、留下旧的 follow-up。
 
 这些方法是公开的 Agent service 接口，不是 ACP 专属权限。幂等键在目标会话内共享，不是密钥，也不能证明调用方身份。Host 独立检查方法 grant 和目标会话的控制、执行权限。自定义 Host 如果显式列举允许的方法，需要按需授权。
 

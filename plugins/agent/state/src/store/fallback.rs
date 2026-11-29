@@ -1076,7 +1076,7 @@ fn message_progress(
     current: &PreparedStep,
     through: i64,
 ) -> Result<Option<FactId>, StoreError> {
-    use crate::queue::{DeliveryTarget, Event, QueueEdit};
+    use crate::queue::{DeliveryTarget, Event};
     let mut statement=c.prepare_cached("SELECT h.sequence,h.fact_id,h.step,q.revision,b.content_sha256,maka_content_bytes(b.payload,b.encoding) FROM agent_session_history h INDEXED BY agent_session_history_kind JOIN agent_queue_events q ON q.session=? AND q.id=h.fact_id JOIN contents b ON b.id=q.body_content_id WHERE h.namespace_id=? AND h.kind='step_prepared' AND h.run=? AND h.sequence>? AND (h.sequence<=? OR h.sequence=?) ORDER BY h.sequence")?;
     let mut rows = statement.query(params![
         scope.session,
@@ -1107,6 +1107,7 @@ fn message_progress(
             cut,
             run,
             target: DeliveryTarget::Step { step: target },
+            active_inputs,
         } = serde_json::from_slice(&bytes)?
         else {
             continue;
@@ -1134,15 +1135,8 @@ fn message_progress(
                     "compaction message original queue request proof differs",
                 ));
             }
-            let Event::Command {
-                edit: QueueEdit::Enqueue { request, .. } | QueueEdit::Update { request },
-                ..
-            } = serde_json::from_slice(&body)?
-            else {
-                return Err(invalid(
-                    "compaction message source is not its original prepared queue request",
-                ));
-            };
+            let request = serde_json::from_slice::<Event>(&body)?
+                .consumed_request(scope.run, active_inputs.contains(&(position as u64)))?;
             if request.id != *id
                 || serde_json::to_string(&request.spec.owner)? != scope.owner
                 || request.spec.session_id != scope.session

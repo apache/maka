@@ -1038,6 +1038,7 @@ pub(crate) fn index_queue(c: &Connection, session: &str, revision: u64) -> Resul
         cut,
         run,
         target: DeliveryTarget::Run,
+        ..
     } = &event
     {
         if cut.session != session || cut.requests.is_empty() {
@@ -1046,7 +1047,10 @@ pub(crate) fn index_queue(c: &Connection, session: &str, revision: u64) -> Resul
         mark_message(c, session, *run, &id)?;
     }
     if let Event::Command {
-        edit: QueueEdit::Enqueue { request, .. } | QueueEdit::Update { request },
+        edit:
+            QueueEdit::Enqueue { request, .. }
+            | QueueEdit::EnqueueSteering { request, .. }
+            | QueueEdit::Update { request },
         ..
     } = event
     {
@@ -1062,7 +1066,14 @@ pub(crate) fn index_queue(c: &Connection, session: &str, revision: u64) -> Resul
     }
     Ok(())
 }
-type ConsumedEvent = (RunId, FactId, u64, crate::queue::Consume, DeliveryTarget);
+type ConsumedEvent = (
+    RunId,
+    FactId,
+    u64,
+    crate::queue::Consume,
+    DeliveryTarget,
+    std::collections::BTreeSet<u64>,
+);
 
 fn consumed(
     c: &Connection,
@@ -1088,6 +1099,7 @@ fn consumed(
         cut,
         run: consumed_run,
         target,
+        active_inputs,
     } = event
     else {
         return Err(invalid(
@@ -1097,7 +1109,7 @@ fn consumed(
     if consumed_run != run || cut.session != history.session {
         return Err(invalid("queue source consumption changed ownership"));
     }
-    Ok(Some((run, fact, revision, cut, target)))
+    Ok(Some((run, fact, revision, cut, target, active_inputs)))
 }
 pub(super) fn sources(
     c: &Connection,
@@ -1108,7 +1120,7 @@ pub(super) fn sources(
     size: u32,
 ) -> Result<QueueSourcePage, StoreError> {
     let size = limit(size)?;
-    let Some((run, _, consumed_revision, consumption, delivery)) =
+    let Some((run, _, consumed_revision, consumption, delivery, active_inputs)) =
         consumed(c, history, cut, sequence)?
     else {
         return Ok(QueueSourcePage {
@@ -1138,19 +1150,7 @@ pub(super) fn sources(
         })?;
         check_bytes(&bytes, &digest)?;
         let event: Event = serde_json::from_slice(&bytes)?;
-        let Event::Command {
-            edit:
-                QueueEdit::Enqueue {
-                    request: frozen, ..
-                }
-                | QueueEdit::Update { request: frozen },
-            ..
-        } = event
-        else {
-            return Err(invalid(
-                "history queue index does not address an immutable request snapshot",
-            ));
-        };
+        let frozen = event.consumed_request(run, active_inputs.contains(&position))?;
         if frozen.id != *id
             || frozen.spec.owner != history.owner
             || frozen.spec.session_id != history.session

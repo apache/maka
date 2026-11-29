@@ -1227,6 +1227,10 @@ export type AgentWork =
       kind: 'cancelled';
     }
   | {
+      kind: 'failed';
+      reason: string;
+    }
+  | {
       kind: 'changed';
     }
   | {
@@ -4692,7 +4696,7 @@ export type AgentQueueMessageResult =
       kind: 'missing';
       reason: AgentQueueMessageMissingReason;
     };
-export type AgentQueueMessageMissingReason = 'delivered' | 'cancelled' | 'unknown';
+export type AgentQueueMessageMissingReason = 'delivered' | 'cancelled' | 'failed' | 'unknown';
 export type AgentQueueAction =
   | {
       kind: 'retract';

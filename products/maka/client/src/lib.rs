@@ -1067,7 +1067,7 @@ impl Client {
         if previous.draft.is_none()
             || previous.method != "send"
             || (!journal::retryable_send(&previous)
-                && self.send_delivery(original).await? != SendDelivery::Cancelled)
+                && !self.send_delivery(original).await?.unsent())
         {
             return Err("original send must be confirmed unsent before retrying".into());
         }
@@ -1134,6 +1134,7 @@ impl Client {
                             Ok(SendDelivery::Delivered)
                         }
                         Some("cancelled") => Ok(SendDelivery::Cancelled),
+                        Some("failed") => Ok(SendDelivery::Failed),
                         Some("unknown") => Ok(SendDelivery::Unknown),
                         _ => Err("invalid message delivery reason".into()),
                     };
@@ -1158,7 +1159,7 @@ impl Client {
         if previous.draft.as_ref().map(|draft| &draft.key) != Some(&key)
             || previous.method != "send"
             || (!journal::retryable_send(&previous)
-                && self.send_delivery(original).await? != SendDelivery::Cancelled)
+                && !self.send_delivery(original).await?.unsent())
         {
             return Err("original send must be confirmed unsent before restoring".into());
         }
@@ -1528,7 +1529,14 @@ pub enum SendDelivery {
     Accepted,
     Delivered,
     Cancelled,
+    Failed,
     Unknown,
+}
+
+impl SendDelivery {
+    fn unsent(self) -> bool {
+        matches!(self, Self::Cancelled | Self::Failed)
+    }
 }
 
 /// A locally frozen send. Its lease prevents recovery from abandoning a live preparation.

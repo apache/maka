@@ -66,13 +66,14 @@ enum WorkObservation {
     Pending,
     Delivered { execution: Execution, shared: bool },
     Cancelled,
+    Failed(String),
 }
 
 impl WorkObservation {
     fn execution(&self) -> Option<&Execution> {
         match self {
             Self::Delivered { execution, .. } => Some(execution),
-            Self::Pending | Self::Cancelled => None,
+            Self::Pending | Self::Cancelled | Self::Failed(_) => None,
         }
     }
 
@@ -80,7 +81,7 @@ impl WorkObservation {
         match self {
             Self::Pending => false,
             Self::Delivered { execution, .. } => terminal(&execution.state),
-            Self::Cancelled => true,
+            Self::Cancelled | Self::Failed(_) => true,
         }
     }
 }
@@ -112,6 +113,7 @@ impl Foreground {
             } => WorkObservation::Delivered { execution, shared },
             Work::Pending => WorkObservation::Pending,
             Work::Cancelled => WorkObservation::Cancelled,
+            Work::Failed { reason } => WorkObservation::Failed(reason),
             Work::Missing | Work::Changed => {
                 return Err("Original accepted Agent work is unavailable or changed".into());
             }
@@ -483,6 +485,9 @@ impl Foreground {
         let refresh_tools = self.projection.unsettled_tool_positions().collect();
         self.catchup(observation.through, catchup_from, refresh_tools, None)
             .await?;
+        if let WorkObservation::Failed(reason) = &self.work {
+            return Err(reason.clone().into());
+        }
         if matches!(self.work, WorkObservation::Cancelled) {
             return Ok(Completion::Cancelled);
         }
