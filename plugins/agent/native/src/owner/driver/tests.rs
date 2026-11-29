@@ -8262,6 +8262,46 @@ async fn run_result_extracts_last_message_and_failure_without_tail_rolloff_narra
             .fact_sequence(&cut, run1, committed.facts[1].id)
             .await?
             .ok_or("missing final reply address")?;
+        let mut watch = rig
+            .client
+            .as_ref()
+            .unwrap()
+            .call(
+                "agent",
+                "watch".into(),
+                json!({"sessionId": session, "after": sequence}),
+                Attachments::new(),
+            )
+            .await?;
+        watch.start().await?;
+        assert!(matches!(watch.receive().await?, Reply::Subscribed));
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let Reply::Item { value } = watch.pull().await? else {
+                    return Err("watch ended before replaying the event page".into());
+                };
+                if let crate::contract::DeliveryPage::Events { events, .. } =
+                    serde_json::from_value(value)?
+                {
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(events);
+                }
+            }
+        })
+        .await??;
+        watch.cancel().await?;
+        let mut turns = events
+            .iter()
+            .map(|event| (event.run_id, event.turn_id.as_str()))
+            .collect::<Vec<_>>();
+        turns.dedup();
+        assert_eq!(
+            turns,
+            [
+                (run1, view1.spec.turn_id.as_str()),
+                (run2, view2.spec.turn_id.as_str())
+            ]
+        );
+
         tool_history::suppress_history_quotes(&rig, &session, &[(sequence, 0, "BEGIN_MARKER")])
             .await?;
         let model = owner
