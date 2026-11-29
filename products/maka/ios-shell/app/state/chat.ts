@@ -1792,8 +1792,12 @@ export function createConversationController(
   const draft = () => getDraft(rootId, sessionId);
   const sending = () => draft().sending;
   const hasDraftReferences = () => !isRoom() && !!(draft().quotes.length || draft().links.length);
-  const hasDraftEdits = () => draft().input.text.length > 0 || draftAttachments(key).length > 0 || hasDraftReferences();
-  const hasDraftContent = () => !!trimHostWhitespace(draft().input.text) || draftAttachments(key).length > 0 || hasDraftReferences();
+  const hasDraftEdits = () =>
+    draft().input.text.length > 0 || draftAttachments(key).length > 0 || hasDraftReferences();
+  const hasDraftContent = () =>
+    !!trimHostWhitespace(draft().input.text) ||
+    draftAttachments(key).length > 0 ||
+    hasDraftReferences();
 
   const canDeliver = () =>
     hasDraftContent() &&
