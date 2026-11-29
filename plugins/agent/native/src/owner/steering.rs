@@ -17,13 +17,10 @@
  * under the License.
  */
 
-use super::send::{CaptureError, PinCapture, PreparedAgentSend, PreparedSend};
+use super::send::{PreparedAgentSend, PreparedSend};
 use super::*;
 use crate::executor::ActiveDelivery;
-use maka_agent_facts::{
-    durable::{BackendSpec, UnixMillis},
-    memory::MemoryAdmission,
-};
+use maka_agent_facts::durable::{BackendSpec, UnixMillis};
 use maka_agent_state::{Head, fold::RunView, queue as durable_queue};
 
 impl Owner {
@@ -64,8 +61,7 @@ impl Owner {
         origin: Option<MessageOrigin>,
         key: &str,
         target: &RunView,
-        backend: Option<BackendPreference>,
-        memory_admission: MemoryAdmission,
+        basis: &CapturedRun,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
         completion_request: Option<completions::CompletionRequest>,
@@ -84,55 +80,23 @@ impl Owner {
         {
             return Err("agent_steering_isolation_unavailable".into());
         }
-        let current = self.mutable_session(session).await?;
-        if current.archived {
-            return Err("agent_session_configuration_changed".into());
-        }
-        if current.configuration.workspace.path != target.spec.workspace
-            || workspace::validate(
-                &self.workspace_roots,
-                &current.configuration.workspace,
-                &self.managed_worktrees,
-            )
-            .await
-            .is_err()
-        {
+        if basis.workspace.path != target.spec.workspace {
             return Ok(PreparedSend::Returned(SendResult::Rejected {
                 session_id: session.into(),
                 reason: SendRejection::WorkspaceUnavailable,
                 skills: None,
             }));
         }
-        let live_basis = self
-            .runs
-            .state()
-            .await
-            .controls
-            .get(session)
-            .filter(|control| control.execution.run_id == target.run)
-            .map(|control| Arc::clone(&control.basis));
-        let active_basis = match live_basis {
-            Some(basis) => basis,
-            None => Arc::new(
-                self.restored_data(target)
-                    .await
-                    .map_err(|error| public_error(error.cause))?
-                    .0,
-            ),
-        };
         let (message, required_tools) = match self
             .prepare_skills(
                 unprepared.clone(),
-                active_basis.language,
-                Some(active_basis.workspace.clone()),
+                basis.language,
+                Some(basis.workspace.clone()),
                 parent,
                 self.skill_tool_names(
                     session,
-                    &active_basis,
-                    active_basis
-                        .model
-                        .as_ref()
-                        .and_then(|model| model.editing_tools),
+                    basis,
+                    basis.model.as_ref().and_then(|model| model.editing_tools),
                 )?,
             )
             .await?
@@ -163,49 +127,8 @@ impl Owner {
             disposition: MessageDisposition::Steering,
             submitted_intent: None,
         };
-        // A steering cut takes only the message; the frozen spec is for a
-        // later run if the target terminates before consuming it.
-        let mut basis = match self
-            .capture_current_run(
-                session,
-                backend,
-                operation.fingerprint.clone(),
-                PinCapture::Queued,
-                parent,
-            )
-            .await
-        {
-            Ok(basis) => {
-                if basis.workspace != active_basis.workspace
-                    || basis.binding != active_basis.binding
-                {
-                    return Err("agent_workspace_binding_changed".into());
-                }
-                basis
-            }
-            // Steering an already accepted run does not require a usable next-turn model.
-            Err(CaptureError::ModelUnavailable | CaptureError::AuthenticationRequired) => {
-                let mut basis = (*active_basis).clone();
-                basis.fingerprint = operation.fingerprint.clone();
-                basis.background = None;
-                basis.background_kind = BackgroundKind::Interactive;
-                basis.background_sandbox_ceiling = None;
-                basis.memory = None;
-                basis
-            }
-            Err(error) => return Err(error.into()),
-        };
-        basis.memory_admission = memory_admission;
         let (request, contents) = self
-            .freeze_request(
-                session,
-                source,
-                &basis,
-                required_tools,
-                key,
-                operation,
-                parent,
-            )
+            .freeze_request(session, source, basis, required_tools, key, parent)
             .await?;
         let command_id = self.control_id(operation, &format!("{key}:steer_message"));
         let at = UnixMillis(now().try_into().expect("Unix milliseconds"));

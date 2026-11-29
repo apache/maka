@@ -5935,7 +5935,7 @@ mod model_recovery {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn native_steer_uses_active_model_until_released_to_next_turn() {
+    async fn native_steer_requires_an_admissible_followup_and_freezes_its_backend() {
         let mut rig = Rig::new().unwrap();
         let mut server = MockAiBuilder::new().interactive(3).start().await.unwrap();
         let mut second = MockAiBuilder::new().interactive(2).start().await.unwrap();
@@ -5945,13 +5945,17 @@ mod model_recovery {
             attach(&mut rig, &boot).await?;
             let client = rig.client.as_ref().unwrap();
             let mut backends = Vec::new();
-            for (slug, url) in [("running", server.base_url()), ("next-turn", second.base_url())] {
+            for (slug, provider, url) in [
+                ("running", "ollama", server.base_url()),
+                ("next-turn", "ollama", second.base_url()),
+                ("missing-key", "new-api", second.base_url()),
+            ] {
                 let catalog = call(client, "settings", "connections", json!({"kind":"start"})).await?;
                 let connection = call(client, "settings", "create", json!({
                     "expectedCatalogRevision": catalog["revision"],
                     "connection": {
                         "slug": slug, "name": slug,
-                        "provider": {"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"ollama"},
+                        "provider": {"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":provider},
                         // An overlay disables mid-stream interruption; steering can still land between steps.
                         "requestBodyOverlay": {"temperature":0},
                         "configuration": {"baseUrl": url}, "enabled": true, "enabledModelIds": ["llama3.2"],
@@ -5976,26 +5980,29 @@ mod model_recovery {
             let steer = |text| json!({
                 "sessionId":session, "message":text, "backend":null, "delivery":"steer", "expectedRunId":run
             });
+            let before = call(client, "agent", "queue", json!({"sessionId":session})).await?;
             let unbound = call(client, "agent", "send", steer("Steer while unbound.")).await?;
-            assert_eq!(unbound["kind"], "queued");
+            assert_eq!(unbound["kind"], "rejected");
+            assert_eq!(unbound["reason"], "model_unavailable");
+
+            let selected = call(client, "agent", "selectBackend", json!({
+                "sessionId":session, "backend":backends[2]
+            })).await?;
+            assert_eq!(selected["session"]["backend"]["connectionId"], backends[2]["connectionId"]);
+            let error = call(client, "agent", "send", steer("Do not route around a missing key.")).await.unwrap_err();
+            assert!(error.to_string().contains("agent_authentication_required"), "{error}");
+            assert_eq!(call(client, "agent", "queue", json!({"sessionId":session})).await?, before);
 
             let selected = call(client, "agent", "selectBackend", json!({
                 "sessionId":session, "backend":backends[1]
             })).await?;
             assert_eq!(selected["session"]["backend"]["connectionId"], backends[1]["connectionId"]);
-            let mut unavailable = steer("Steer despite unavailable next-turn model.");
-            unavailable["backend"] = backends[1].clone();
-            unavailable["backend"]["modelId"] = json!("not-enabled");
-            let accepted = call(client, "agent", "send", unavailable).await?;
-            assert_eq!(accepted["kind"], "queued");
             let switched = call(client, "agent", "send", steer("Steer after switching next-turn model.")).await?;
             assert_eq!(switched["kind"], "queued");
 
             step.reply_text_with_usage("Continuing.", Usage::new(10, 5));
             let next = server.next_turn().await.ok_or("missing steered model request")?;
             let request = next.body().to_string();
-            assert!(request.contains("Steer while unbound."), "{request}");
-            assert!(request.contains("Steer despite unavailable next-turn model."), "{request}");
             assert!(request.contains("Steer after switching next-turn model."), "{request}");
             let missed = call(client, "agent", "send", steer("Deliver this in a follow-up.")).await?;
             assert_eq!(missed["kind"], "queued");

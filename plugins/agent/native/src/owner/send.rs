@@ -551,21 +551,6 @@ impl Owner {
         } else {
             maka_agent_facts::memory::MemoryAdmission::Excluded
         };
-        if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
-            return self
-                .steer_message(
-                    unprepared,
-                    origin,
-                    key,
-                    view,
-                    backend,
-                    queued_eligibility,
-                    operation,
-                    parent,
-                    completion_request,
-                )
-                .await;
-        }
         let mut backend = backend;
         let followup = active.as_ref().map(|view| {
             if handoff.is_some() || matches!(active_delivery, ActiveDelivery::InterruptResume) {
@@ -609,6 +594,21 @@ impl Owner {
             }
             Err(error) => return Err(error.into()),
         };
+        if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
+            basis.memory_admission = queued_eligibility;
+            return self
+                .steer_message(
+                    unprepared,
+                    origin,
+                    key,
+                    view,
+                    &basis,
+                    operation,
+                    parent,
+                    completion_request,
+                )
+                .await;
+        }
         // Check known fixed inputs for immediate feedback. The queue carries only
         // eligibility; the scheduler freezes the projection for the actual Run.
         self.check_pinned_model(&id, &basis)?;
@@ -662,7 +662,7 @@ impl Owner {
         };
         let message_id = source.message.message_id.clone();
         let (request, contents) = self
-            .freeze_request(&id, source, &basis, required_tools, key, operation, parent)
+            .freeze_request(&id, source, &basis, required_tools, key, parent)
             .await?;
         let revision = self
             .durable
