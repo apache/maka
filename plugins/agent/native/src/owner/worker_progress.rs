@@ -73,6 +73,12 @@ impl State {
             return (*kind, "");
         }
         if let Some(tool) = self.tools.last() {
+            if tool.hint.0 == Kind::Command
+                && tool.hint.1.is_empty()
+                && let Some(plan) = self.todo.as_deref()
+            {
+                return (Kind::Summary, plan);
+            }
             return (tool.hint.0, &tool.hint.1);
         }
         if let Some(text) = self.todo.as_deref().or(self.commentary.as_deref()) {
@@ -340,19 +346,41 @@ impl Drop for Run {
         });
     }
 }
-pub(super) fn tool(name: &str, input: &Value) -> Hint {
-    for key in ["toolSummary", "description", "Description", "title"] {
-        if let Some(text) = input[key].as_str().map(short).filter(|s| !s.is_empty()) {
-            return (Kind::Summary, text);
-        }
+// Only action identifiers enter the progress stream.
+fn command_action(command: &str) -> &'static str {
+    if !command
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" _./:=@-,".contains(&b))
+    {
+        return "";
     }
+    let mut words = command.split_ascii_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some("cargo" | "go"), Some("test"), _)
+        | (Some("node"), Some("--test"), _)
+        | (Some("pytest"), _, _)
+        | (Some("npm" | "pnpm" | "yarn"), Some("test"), _) => "test",
+        (Some("cargo" | "go"), Some("build"), _)
+        | (Some("npm" | "pnpm" | "yarn"), Some("run"), Some("build")) => "build",
+        (Some("git"), Some("diff" | "log" | "show" | "status"), _) => "inspect",
+        _ => "",
+    }
+}
+pub(super) fn tool(name: &str, input: &Value) -> Hint {
     use maka_agent_ports::session::history::ExternalToolTarget;
     let (_, target) = crate::service::delivery::executor_tool_display(
         if name == "Shell" { "shell" } else { name },
         input,
     );
+    if let Some(ExternalToolTarget::Command { command, .. }) = &target {
+        return (Kind::Command, command_action(command).into());
+    }
+    for key in ["toolSummary", "description", "Description", "title"] {
+        if let Some(text) = input[key].as_str().map(short).filter(|s| !s.is_empty()) {
+            return (Kind::Summary, text);
+        }
+    }
     match target {
-        Some(ExternalToolTarget::Command { command, .. }) => (Kind::Command, short(&command)),
         Some(ExternalToolTarget::File { path }) => (
             if matches!(
                 name,
@@ -422,6 +450,22 @@ pub(crate) mod tests {
         }
     }
     #[test]
+    fn command_labels_only_identify_simple_invocations() {
+        for (command, action) in [
+            ("cargo test -p unit case", "test"),
+            ("npm run build", "build"),
+            ("git diff --stat", "inspect"),
+            ("cargo test && cargo build", ""),
+            ("deploy --token=example", ""),
+            ("sh -c 'go test'", ""),
+        ] {
+            assert_eq!(
+                tool("Shell", &json!({"command":command,"title":command})),
+                (Kind::Command, action.into())
+            );
+        }
+    }
+    #[test]
     fn native_and_executor_tools_fall_back_without_output_noise() {
         let registry = Registry::default();
         let group = registry.group("bot");
@@ -456,7 +500,7 @@ pub(crate) mod tests {
                 "run_command",
                 json!({"CommandLine":"cargo fmt","toolSummary":"Checking format"}),
                 Kind::Summary,
-                "Checking format",
+                "Full test suite",
             ),
             (
                 "WebSearch",
@@ -470,7 +514,12 @@ pub(crate) mod tests {
                 Kind::Edit,
                 "a.rs…",
             ),
-            ("Bash", json!({"command":"pwd"}), Kind::Command, "pwd"),
+            (
+                "Bash",
+                json!({"command":"pwd"}),
+                Kind::Summary,
+                "Full test suite",
+            ),
         ] {
             run.output(&Output::ToolStart {
                 tool_call_id: "external".into(),
@@ -501,7 +550,7 @@ pub(crate) mod tests {
                 text: "result".into(),
                 details: None,
             });
-            assert_eq!(rx.borrow()["child"].detail, "cargo test");
+            assert_eq!(rx.borrow()["child"].detail, "test");
         }
         let mut record = InteractionRecord {
             execution: run.execution.clone(),

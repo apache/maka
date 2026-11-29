@@ -1729,7 +1729,9 @@ export function Conversation(props: ConversationProps) {
       // A worker that is running, or waiting for the user's approval or answer, has not
       // ended its run, so the Bot has nothing to say about it yet; Chat is where the user
       // would look for it.
-      if (activeWorkers(botWorkers.sessions(), sessionId).length > 0)
+      if (
+        activeWorkers(botWorkers.sessions(), sessionId, undefined, botWorkers.receipts()).length > 0
+      )
         result.push({ kind: 'botWaiting', key: 'bot/waiting' });
     }
     return result;
@@ -5503,7 +5505,12 @@ export function Conversation(props: ConversationProps) {
           if (initial.kind === 'botWaiting') {
             // Progress changes only invalidate the status rows, even in a long Bot transcript.
             const workers = computed(() =>
-              activeWorkers(botWorkers.sessions(), sessionId, botWorkers.progress()),
+              activeWorkers(
+                botWorkers.sessions(),
+                sessionId,
+                botWorkers.progress(),
+                botWorkers.receipts(),
+              ),
             );
             return <BotWaiting workers={workers} open={canOpenWorker() ? openWorker : undefined} />;
           }

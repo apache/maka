@@ -20,55 +20,75 @@
 import type { tr as translate } from './locale';
 import type { ActiveWorker } from './botTranscriptCore';
 
-export function workerLabel(worker: ActiveWorker, tr: typeof translate) {
-  const { title, activity, progress } = worker;
-  const kind = progress?.kind;
-  const detail = progress?.detail ?? '';
-  if (activity === 'waiting') {
-    const status =
-      kind === 'approval'
-        ? tr('Waiting for approval')
-        : kind === 'form'
-          ? tr('Awaiting form')
-          : kind === 'permission'
-            ? tr('Awaiting permission')
-            : tr('Awaiting reply');
-    return `${title} · ${status}`;
+export function workerStatus(worker: ActiveWorker, tr: typeof translate) {
+  const { activity, progress } = worker;
+  const detail = progress?.detail;
+  switch (activity) {
+    case 'completed':
+      return tr('Completed');
+    case 'failed':
+      return tr('Failed');
+    case 'cancelled':
+      return tr('Run cancelled');
+    case 'retrying':
+      return tr('Waiting to retry');
+    case 'awaitingAccess':
+      return tr('Waiting for access to be restored');
+    case 'blocked':
+      return tr('Worker blocked');
+    case 'waiting':
+      switch (progress?.kind) {
+        case 'approval':
+          return tr('Waiting for approval');
+        case 'form':
+          return tr('Awaiting form');
+        case 'permission':
+          return tr('Awaiting permission');
+        case 'question':
+          return tr('Awaiting reply');
+        default:
+          return tr('Waiting');
+      }
   }
-  const status = `${title} · ${tr('Worker running')}`;
-  if (!detail && kind !== 'thinking' && kind !== 'generating') return status;
-  let action = '';
-  switch (kind) {
+  switch (progress?.kind) {
     case 'thinking':
-      action = tr('Worker thinking');
-      break;
+      return tr('Worker thinking');
     case 'generating':
-      action = tr('Generating answer…');
-      break;
+      return tr('Generating answer…');
     case 'command':
+      switch (detail) {
+        case 'test':
+          return tr('Running tests');
+        case 'build':
+          return tr('Building');
+        case 'inspect':
+          return tr('Inspecting repository');
+        default:
+          return tr('Running a command');
+      }
     case 'tool':
-      action = tr('Running {detail}', { detail });
+      if (detail) return tr('Running {detail}', { detail });
       break;
     case 'edit':
-      action = tr('Editing {detail}', { detail });
+      if (detail) return tr('Editing {detail}', { detail });
       break;
     case 'read':
-      action = tr('Reading {detail}', { detail });
+      if (detail) return tr('Reading {detail}', { detail });
       break;
     case 'summary':
-      action = detail;
+      if (detail) return detail;
       break;
   }
-  return action ? `${status} · ${action}` : status;
+  return tr('Worker running');
+}
+
+export function workerLabel(worker: ActiveWorker, tr: typeof translate) {
+  const status = workerStatus(worker, tr);
+  return worker.title.trim() && worker.title.trim() !== status
+    ? [worker.title.trim(), status].join(' · ')
+    : status;
 }
 
 export function shownWorkers(workers: readonly ActiveWorker[], expanded: boolean) {
   return expanded ? workers : workers.slice(0, 2);
-}
-export function workerPulse(
-  activity: ActiveWorker['activity'],
-  terminal: boolean,
-  reduced: boolean,
-) {
-  return activity === 'working' && !terminal && !reduced ? 'pulse' : 'none';
 }
