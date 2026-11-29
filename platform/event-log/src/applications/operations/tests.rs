@@ -476,3 +476,51 @@ async fn coalesced_outcome_and_cleanup_rejects_active_work_and_survives_cold_reo
     }
     reopened.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn coalesced_outcome_and_cleanup_enforces_handler_start_fence() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = open(directory.path(), true).await;
+    let original = request(&log).await;
+    let reference = original.reference().unwrap();
+    let claim = admit(&log, original).await;
+
+    let err = log
+        .record_operation_outcome_and_cleanup(&claim, returned(42), OperationCleanup::Confirmed)
+        .await
+        .expect_err("coalesced Returned must reject when handler has not started");
+    assert!(
+        err.to_string()
+            .contains("original operation handler has not started"),
+        "{err}"
+    );
+    let err = log
+        .record_operation_outcome_and_cleanup(
+            &claim,
+            OperationOutcome::NotExecuted {
+                proof: NotExecutedProof::ProviderPreventedBeforeStart,
+            },
+            OperationCleanup::Confirmed,
+        )
+        .await
+        .expect_err("coalesced NotExecuted must reject without a no-start fence");
+    assert!(err.to_string().contains("no-start fence"), "{err}");
+
+    let observed = log
+        .operation_observation(&reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.outcome, OperationOutcome::Unresolved);
+    assert_eq!(observed.cleanup, OperationCleanup::Unconfirmed);
+
+    log.start_operation(&claim).unwrap();
+    let settled = log
+        .record_operation_outcome_and_cleanup(&claim, returned(42), OperationCleanup::Confirmed)
+        .await
+        .unwrap();
+    assert_eq!(settled.outcome, returned(42));
+    assert_eq!(settled.cleanup, OperationCleanup::Confirmed);
+    drop(claim);
+    log.close().await.unwrap();
+}

@@ -465,35 +465,50 @@ fn density(
     };
     Ok((matched, score))
 }
-fn ensure_session_cut(
+pub(super) fn capture_search_cuts(
     c: &Connection,
     store: &RecallStore,
-    session: &str,
-    cuts: &mut BTreeMap<String, HistoryCut>,
-    gaps: &mut BTreeMap<String, String>,
-) -> Result<bool, StoreError> {
-    if gaps.contains_key(session) {
-        return Ok(false);
-    }
-    if !cuts.contains_key(session) {
+    session_id: Option<&str>,
+    stop: &CancellationToken,
+) -> Result<BTreeMap<String, HistoryCut>, crate::session_history::snapshot::IndexedReadError> {
+    check(stop)?;
+    let mut cuts = BTreeMap::new();
+    if let Some(session) = session_id {
+        store.session(session)?;
+        record(c, store, session)?;
         let cut = crate::session_history::capture_at(c, &store.owner, session, None)?;
-        match checked_cut(c, store, &cut) {
-            Ok(()) => {
-                cuts.insert(session.to_owned(), cut);
-            }
-            Err(error)
-                if matches!(
-                    error,
-                    StoreError::InvalidTransition(_) | StoreError::EventConflict
-                ) =>
-            {
-                gaps.insert(session.to_owned(), error.to_string());
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
-        }
+        cuts.insert(session.to_owned(), cut);
+        return Ok(cuts);
     }
-    Ok(true)
+    let owner = store.key()?;
+    let mut stmt = c.prepare_cached(
+        "SELECT DISTINCT r.session
+         FROM agent_run_specs r
+         JOIN session_control s ON s.id=r.session
+         JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+         WHERE r.owner=? AND r.session>=? AND r.session<? AND substr(r.session,1,length(?))=?
+           AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)
+           AND EXISTS(SELECT 1 FROM agent_facts f WHERE f.run=r.run)
+         ORDER BY r.session",
+    )?;
+    let sessions: Vec<String> = stmt
+        .query_map(
+            params![
+                owner,
+                store.prefix,
+                format!("{}\u{10ffff}", store.prefix),
+                store.prefix,
+                store.prefix,
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<Result<_, _>>()?;
+    for session in sessions {
+        check(stop)?;
+        let cut = crate::session_history::capture_at(c, &store.owner, &session, None)?;
+        cuts.insert(session, cut);
+    }
+    Ok(cuts)
 }
 
 fn consider_candidate(
@@ -541,7 +556,7 @@ pub(super) fn search(
     c: &Connection,
     input: Search,
 ) -> Result<Batch, crate::session_history::snapshot::IndexedReadError> {
-    let Search(store, query, before, after, stop) = input;
+    let Search(store, query, fixed_cuts, before, after, stop) = input;
     check(&stop)?;
     if let Some(session) = &query.session_id {
         store.session(session)?;
@@ -552,41 +567,24 @@ pub(super) fn search(
     let mut ranked: BTreeMap<(String, String), Candidate> = BTreeMap::new();
     let mut cuts = BTreeMap::new();
     let mut gaps = BTreeMap::new();
-    // Detect missing indexes even when they yield no FTS candidate.
-    let mut failures=c.prepare_cached("SELECT DISTINCT r.session FROM agent_run_specs r JOIN session_control s ON s.id=r.session JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1 WHERE r.owner=? AND r.session>=? AND r.session<? AND substr(r.session,1,length(?))=? AND (? IS NULL OR r.session=?) AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1) AND EXISTS(SELECT 1 FROM agent_facts f WHERE f.run=r.run) AND (COALESCE((SELECT sequence FROM agent_recall_heads x WHERE x.owner=r.owner AND x.session=r.session),0)<>(SELECT MAX((SELECT f.sequence FROM agent_facts f WHERE f.run=spec.run ORDER BY f.revision DESC LIMIT 1)) FROM agent_run_specs spec WHERE spec.owner=r.owner AND spec.session=r.session) OR COALESCE((SELECT digest FROM agent_recall_heads x WHERE x.owner=r.owner AND x.session=r.session),'')<>COALESCE((SELECT prefix_digest FROM agent_session_history h WHERE h.namespace_id=(SELECT id FROM agent_namespaces ns WHERE ns.owner=r.owner AND ns.session=r.session) ORDER BY h.sequence DESC LIMIT 1),''))")?;
-    let mut failed = failures.query(params![
-        owner,
-        store.prefix,
-        format!("{}\u{10ffff}", store.prefix),
-        store.prefix,
-        store.prefix,
-        query.session_id,
-        query.session_id
-    ])?;
-    while let Some(row) = failed.next()? {
+    // Validate each fixed session cut captured before catch-up; later appends
+    // beyond a captured cut must not invalidate it or drop existing hits.
+    for (session, cut) in fixed_cuts {
         check(&stop)?;
-        gaps.insert(
-            row.get::<_, String>(0)?,
-            "Recall index is incomplete; explicit rebuild required".into(),
-        );
-    }
-    let mut unreadable=c.prepare_cached("SELECT DISTINCT g.session,g.sequence,g.reason FROM agent_recall_gaps g JOIN session_control s ON s.id=g.session JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1 WHERE g.owner=? AND g.session>=? AND g.session<? AND substr(g.session,1,length(?))=? AND (? IS NULL OR g.session=?) AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1) ORDER BY g.session,g.sequence")?;
-    let mut unread = unreadable.query(params![
-        owner,
-        store.prefix,
-        format!("{}\u{10ffff}", store.prefix),
-        store.prefix,
-        store.prefix,
-        query.session_id,
-        query.session_id
-    ])?;
-    while let Some(row) = unread.next()? {
-        check(&stop)?;
-        gaps.entry(row.get::<_, String>(0)?).or_insert(format!(
-            "Recall source {} unreadable: {}",
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?
-        ));
+        match checked_cut(c, &store, &cut) {
+            Ok(()) => {
+                cuts.insert(session, cut);
+            }
+            Err(error)
+                if matches!(
+                    error,
+                    StoreError::InvalidTransition(_) | StoreError::EventConflict
+                ) =>
+            {
+                gaps.insert(session, error.to_string());
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     let (settlement_col, transcript_filter) = if query.transcript_only {
         (
@@ -662,24 +660,10 @@ pub(super) fn search(
             let ns_id: crate::namespace::NamespaceId = row.get(18)?;
             let session: String = row.get(19)?;
             cursor = row.get(20)?;
-            if !cuts.contains_key(&session) && !gaps.contains_key(&session) {
-                let cut = crate::session_history::capture_at(c, &store.owner, &session, None)?;
-                match checked_cut(c, &store, &cut) {
-                    Ok(()) => {
-                        cuts.insert(session.clone(), cut);
-                    }
-                    Err(error)
-                        if matches!(
-                            error,
-                            StoreError::InvalidTransition(_) | StoreError::EventConflict
-                        ) =>
-                    {
-                        gaps.insert(session.clone(), error.to_string());
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            if gaps.contains_key(&session) {
+            let Some(cut) = cuts.get(&session) else {
+                continue;
+            };
+            if unsigned(row.get(1)?)? > cut.through_sequence {
                 continue;
             }
             let needs_settlement_check: bool = row.get(21)?;
@@ -761,7 +745,7 @@ pub(super) fn search(
                 |r| r.get(0),
             )?;
             if visible
-                && ensure_session_cut(c, &store, &excl.session_id, &mut cuts, &mut gaps)?
+                && cuts.contains_key(&excl.session_id)
                 && let Some(excl_ns_id) = crate::namespace::find_id(c, &owner, &excl.session_id)?
             {
                 let since = query.since.map(number).transpose()?;
@@ -861,12 +845,10 @@ pub(super) fn search(
             .collect::<Result<_, _>>()?;
         for (ns_id, session) in active_sessions {
             check(&stop)?;
-            if gaps.contains_key(&session)
-                || !ensure_session_cut(c, &store, &session, &mut cuts, &mut gaps)?
-            {
+            let Some(cut) = cuts.get(&session) else {
                 continue;
-            }
-            let through = cuts[&session].through_sequence;
+            };
+            let through = cut.through_sequence;
             for seg in index::unsealed_external_segment_headers(c, ns_id, through, 0)? {
                 check(&stop)?;
                 if seg.is_thinking

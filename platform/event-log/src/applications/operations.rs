@@ -802,6 +802,24 @@ impl EventLog {
     /// Prepare outside the SQL transaction; execute composes with other pure
     /// state statements in the same Root/partition transaction. No result write
     /// releases the original physical custody, even when the result is known.
+    fn check_outcome_preconditions(
+        status: &DispatchStatus,
+        outcome: &OperationOutcome,
+    ) -> Result<(), StoreError> {
+        match outcome {
+            OperationOutcome::Unresolved => Err(invalid("outcome update must add knowledge")),
+            OperationOutcome::Returned { .. } if status.handler != HandlerStart::Started => {
+                Err(invalid("original operation handler has not started"))
+            }
+            OperationOutcome::NotExecuted { .. } if status.handler != HandlerStart::Prevented => {
+                Err(invalid(
+                    "original operation lacks a provider no-start fence",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn prepare_operation_outcome(
         &self,
         claim: &DispatchClaim,
@@ -810,22 +828,7 @@ impl EventLog {
         self.check_operation_claim(claim)?;
         {
             let mut status = claim.dispatch.status.lock().unwrap();
-            match &outcome {
-                OperationOutcome::Unresolved => {
-                    return Err(invalid("outcome update must add knowledge"));
-                }
-                OperationOutcome::Returned { .. } if status.handler != HandlerStart::Started => {
-                    return Err(invalid("original operation handler has not started"));
-                }
-                OperationOutcome::NotExecuted { .. }
-                    if status.handler != HandlerStart::Prevented =>
-                {
-                    return Err(invalid(
-                        "original operation lacks a provider no-start fence",
-                    ));
-                }
-                _ => {}
-            }
+            Self::check_outcome_preconditions(&status, &outcome)?;
             status.admission.close();
         }
         Ok(WriteOutcome {
@@ -872,14 +875,12 @@ impl EventLog {
         cleanup: OperationCleanup,
     ) -> Result<OperationObservation, StoreError> {
         self.check_operation_claim(claim)?;
-        if matches!(outcome, OperationOutcome::Unresolved) {
-            return Err(invalid("outcome update must add knowledge"));
-        }
         if matches!(cleanup, OperationCleanup::Unconfirmed) {
             return Err(invalid("cleanup update must add knowledge"));
         }
         let custody = {
             let mut status = claim.dispatch.status.lock().unwrap();
+            Self::check_outcome_preconditions(&status, &outcome)?;
             let confirmed = matches!(cleanup, OperationCleanup::Confirmed);
             if confirmed
                 && (status.active != 0 || status.admission == DispatchAdmission::Quarantined)
@@ -1345,6 +1346,34 @@ fn preencode_outcome(outcome: &OperationOutcome) -> Result<Option<PreencodedRetu
     }))
 }
 
+fn encode_stored_outcome(
+    connection: &Connection,
+    outcome: &OperationOutcome,
+    preencoded: Option<PreencodedReturned>,
+) -> Result<(StoredOutcome, Option<i64>), StoreError> {
+    match outcome {
+        OperationOutcome::Unresolved => unreachable!("checked update"),
+        OperationOutcome::Unknown { diagnostic } => Ok((
+            StoredOutcome::Unknown {
+                diagnostic: diagnostic.clone(),
+            },
+            None,
+        )),
+        OperationOutcome::NotExecuted { proof } => Ok((
+            StoredOutcome::NotExecuted {
+                proof: proof.clone(),
+            },
+            None,
+        )),
+        OperationOutcome::Returned { result } => Ok((
+            StoredOutcome::Returned {
+                result_version: RESULT_CODEC_VERSION,
+            },
+            Some(store_returned_content(connection, result, preencoded)?),
+        )),
+    }
+}
+
 fn store_returned_content(
     connection: &Connection,
     result: &OperationResult,
@@ -1407,27 +1436,8 @@ impl crate::writeback::Statement for WriteOutcome {
             }
         };
         if changed {
-            let (stored, value) = match &self.outcome {
-                OperationOutcome::Unresolved => unreachable!("checked update"),
-                OperationOutcome::Unknown { diagnostic } => (
-                    StoredOutcome::Unknown {
-                        diagnostic: diagnostic.clone(),
-                    },
-                    None,
-                ),
-                OperationOutcome::NotExecuted { proof } => (
-                    StoredOutcome::NotExecuted {
-                        proof: proof.clone(),
-                    },
-                    None,
-                ),
-                OperationOutcome::Returned { result } => (
-                    StoredOutcome::Returned {
-                        result_version: RESULT_CODEC_VERSION,
-                    },
-                    Some(store_returned_content(connection, result, self.preencoded)?),
-                ),
-            };
+            let (stored, value) =
+                encode_stored_outcome(connection, &self.outcome, self.preencoded)?;
             connection
                 .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=? WHERE deployment=? AND namespace=? AND operation=?")?
                 .execute(params![serde_json::to_string(&stored)?, value, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
@@ -1572,27 +1582,8 @@ impl crate::writeback::Statement for WriteOutcomeAndCleanup {
         let outcome_changed = advance_outcome(&observation.outcome, &self.outcome)?;
         let cleanup_changed = advance_cleanup(&observation.cleanup, &self.cleanup)?;
         if outcome_changed {
-            let (stored, value) = match &self.outcome {
-                OperationOutcome::Unresolved => unreachable!("checked update"),
-                OperationOutcome::Unknown { diagnostic } => (
-                    StoredOutcome::Unknown {
-                        diagnostic: diagnostic.clone(),
-                    },
-                    None,
-                ),
-                OperationOutcome::NotExecuted { proof } => (
-                    StoredOutcome::NotExecuted {
-                        proof: proof.clone(),
-                    },
-                    None,
-                ),
-                OperationOutcome::Returned { result } => (
-                    StoredOutcome::Returned {
-                        result_version: RESULT_CODEC_VERSION,
-                    },
-                    Some(store_returned_content(connection, result, self.preencoded)?),
-                ),
-            };
+            let (stored, value) =
+                encode_stored_outcome(connection, &self.outcome, self.preencoded)?;
             if cleanup_changed {
                 connection
                     .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=?, cleanup_json=? WHERE deployment=? AND namespace=? AND operation=?")?

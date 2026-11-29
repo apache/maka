@@ -394,27 +394,6 @@ impl ContentSource<'_> {
     }
 }
 
-pub async fn verify_prompt_content(
-    resources: &ModelPreparationResources,
-    source: ContentSource<'_>,
-    run: RunId,
-    reference: &ContentRef,
-    chunks: &[ContentRef],
-    cancellation: &CancellationToken,
-) -> Result<(), RunError> {
-    reference
-        .validate()
-        .map_err(|reason| RunError::InvalidInput(reason.into()))?;
-    let work = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => return Err(RunError::Cancelled),
-        work = resources.acquire_work() => work?,
-    };
-    let buffer = work.budget().allocate(32 * 1024).await?;
-    transfer_prompt(&source, run, reference, chunks, buffer, None, cancellation).await?;
-    Ok(())
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "Restoration requires the original history cut, content identity, chunks, media refs, layout, I/O owner and cancellation as independent inputs"
@@ -509,7 +488,7 @@ pub async fn restore_prompt_from(
             reference,
             chunks,
             buffer,
-            Some(&arena),
+            &arena,
             cancellation,
         )
         .await?;
@@ -609,7 +588,7 @@ async fn transfer_prompt(
     reference: &ContentRef,
     chunks: &[ContentRef],
     buffer: ChargedBuffer,
-    arena: Option<&CaptureArena>,
+    arena: &CaptureArena,
     cancellation: &CancellationToken,
 ) -> Result<ChargedBuffer, RunError> {
     let mut state = (buffer, Sha256::new());
@@ -631,17 +610,13 @@ async fn transfer_prompt(
                 return Err(invalid("frozen prompt chunks exceed the original length").into());
             }
         }
-        let arena = arena.cloned();
+        let arena = arena.clone();
         let cancellation = cancellation.clone();
         let consume =
             move |(buffer, hash): &mut (ChargedBuffer, Sha256), expected, reader: &mut dyn Read| {
-                let mut copy = |writer: &mut dyn Write| {
+                arena.with_writer_sync(|writer| {
                     copy_content(reader, writer, buffer, expected, hash, &cancellation)
-                };
-                match &arena {
-                    Some(arena) => arena.with_writer_sync(|writer| copy(writer)),
-                    None => copy(&mut io::sink()),
-                }
+                })
             };
         let copied = match source {
             ContentSource::Live { history, cut } if batch.len() > 1 => {
@@ -1623,8 +1598,9 @@ mod tests {
         cleanup1.await.unwrap();
 
         let mut step2 =
-            PromptBuilder::from_prefix(io.clone(), resources.clone(), &cancel, &prefix1)
+            PromptBuilder::try_from_prefix(io.clone(), resources.clone(), &cancel, &prefix1)
                 .await
+                .unwrap()
                 .unwrap();
         for msg in &round_messages[3..] {
             step2.append(msg.clone()).await.unwrap();

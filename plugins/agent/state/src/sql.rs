@@ -1556,23 +1556,6 @@ fn index_non_recall(
     Ok(())
 }
 
-fn index_recall(
-    c: &Connection,
-    spec: &RunSpec,
-    fact: &RecordedFact,
-    sequence: u64,
-    index_step_sources: bool,
-) -> Result<(), StoreError> {
-    crate::recall::index_fact(c, spec, fact, sequence)?;
-    crate::recall::index_sources(c, spec, fact, sequence, index_step_sources)
-}
-
-fn index_derived(c: &Connection, spec: &RunSpec, fact: &RecordedFact) -> Result<(), StoreError> {
-    let sequence = fact_sequence(c, fact)?;
-    index_non_recall(c, spec, fact, sequence)?;
-    index_recall(c, spec, fact, sequence, true)
-}
-
 fn tool_write_after_model_cleanup(
     c: &Connection,
     run: RunId,
@@ -2437,7 +2420,8 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
             break;
         }
         for recorded in page {
-            index_derived(c, &view.spec, &recorded)?;
+            let sequence = fact_sequence(c, &recorded)?;
+            index_non_recall(c, &view.spec, &recorded, sequence)?;
             after = recorded.revision;
         }
     }

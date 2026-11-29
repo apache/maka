@@ -1885,6 +1885,7 @@ impl Owner {
                                 }
                             };
                             if let Some(stream) = stream { stream.close(); }
+                            let mut deferred_outcome = None;
                             if let Some(claim) = &claim {
                                 let store = operation_store.as_ref().expect("original operation store");
                                 let state_commit = if let Some(state) = state {
@@ -1915,10 +1916,12 @@ impl Owner {
                                     };
                                 }
                                 let persisted_outcome = operation_outcome(&handler);
-                                let coalesce_outcome = state_commit.is_none()
+                                if state_commit.is_none()
                                     && !scope.resources.has_pending()
-                                    && persisted_outcome.is_some();
-                                if !coalesce_outcome {
+                                    && persisted_outcome.is_some()
+                                {
+                                    deferred_outcome = persisted_outcome;
+                                } else {
                                     let recorded = match state_commit {
                                         Some(Ok(observation)) => Ok(observation),
                                         Some(Err(error)) if super::completion::state_conflict(&error) => Err(error),
@@ -1934,11 +1937,6 @@ impl Owner {
                                     )));
                                 }
                             }
-                            let deferred_outcome = if claim.is_some() && receipt.is_none() {
-                                operation_outcome(&handler)
-                            } else {
-                                None
-                            };
                             if is_mutation && historical.is_none() && deferred_outcome.is_none() {
                                 let receipt = receipt.get_or_insert_with(|| Err("operation receipt unavailable; read original reference".into()));
                                 if let Some(output) = output.as_mut() {

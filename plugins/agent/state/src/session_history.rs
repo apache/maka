@@ -504,10 +504,8 @@ pub struct StepPrepareSnapshot {
 struct PrepareStepSnapshot {
     history: SessionHistory,
     run: RunId,
-    root: RunId,
     view_revision: u64,
     prev_prefix: Option<(HistoryCut, u64)>,
-    include_calibration: bool,
 }
 
 impl Query for PrepareStepSnapshot {
@@ -518,21 +516,15 @@ impl Query for PrepareStepSnapshot {
             crate::queue::read_queue(c, &self.history.namespace.session, Some(self.run))?;
         let notifications = crate::cells::read_notifications(c, self.run, None, 128)?;
         let current = sql::capture(c, &self.history.namespace, None)?;
-        let cut = sql::capture(c, &self.history.namespace, Some(self.root))?;
+        let cut = sql::capture(c, &self.history.namespace, Some(self.run))?;
         let has_risk_adjudication =
             sql::has_risk_adjudication(c, &self.history.namespace, &current, self.run)?;
         let has_memory_reads = crate::memory::reads::has_reads(c, self.run)?;
-        let calibration = if self.include_calibration {
-            match snapshot::navigation::IndexedRead::from_result(metrics::read_calibration(
-                c,
-                &self.history,
-                &current,
-            ))? {
-                snapshot::navigation::IndexedRead::Ready(sample) => Some(sample),
-                snapshot::navigation::IndexedRead::NeedsRebuild(_) => None,
-            }
-        } else {
-            Some(None)
+        let calibration = match snapshot::navigation::IndexedRead::from_result(
+            metrics::read_calibration(c, &self.history, &current),
+        )? {
+            snapshot::navigation::IndexedRead::Ready(sample) => Some(sample),
+            snapshot::navigation::IndexedRead::NeedsRebuild(_) => None,
         };
         let (prev_cut_matches, delta_after) = if let Some((prev_cut, prev_rev)) = self.prev_prefix {
             if prev_cut.through_sequence <= current.through_sequence
@@ -542,8 +534,7 @@ impl Query for PrepareStepSnapshot {
                     &self.history.namespace.owner,
                     &self.history.namespace.session,
                     Some(prev_cut.through_sequence),
-                )
-                .is_ok_and(|captured| captured == prev_cut)
+                )? == prev_cut
             {
                 (true, prev_rev)
             } else {
@@ -579,19 +570,15 @@ impl SessionHistory {
     pub async fn prepare_step_snapshot(
         &self,
         run: RunId,
-        root: RunId,
         view_revision: u64,
         prev_prefix: Option<(HistoryCut, u64)>,
-        include_calibration: bool,
     ) -> Result<StepPrepareSnapshot, StoreError> {
         self.data
             .query(PrepareStepSnapshot {
                 history: self.clone(),
                 run,
-                root,
                 view_revision,
                 prev_prefix,
-                include_calibration,
             })
             .await
     }

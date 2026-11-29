@@ -1978,6 +1978,7 @@ mod migration_tests {
                 &owner,
                 &owner_json,
                 "ma_recall_cold_a",
+                None,
             )
             .unwrap();
             assert!(step.changed);
@@ -2067,6 +2068,356 @@ mod migration_tests {
         );
         stop_res.unwrap();
         assert!(store.frontier(run_b).await.unwrap().stopped);
+
+        drop((recall, store, data));
+        root.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_rebuild_preserves_earlier_run_visibility_in_recall() {
+        use crate::{Admission, Change};
+        use maka_agent_facts::{
+            durable::{Fact, RunId, Terminal, UnixMillis},
+            input::{MessageInput, RunInput},
+        };
+        use maka_event_log::{
+            RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let namespaces = RootNamespaces {
+            ownership: dir.path().join("owners"),
+            control: dir.path().join("control"),
+        };
+        let root_path = dir.path().join("root");
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(super::MIGRATIONS)
+            .copied()
+            .collect();
+        let root_owner = Arc::new(RootOwner::create(&root_path, &namespaces).unwrap());
+        let root = RootStore::open(root_owner, &catalog).await.unwrap();
+        let data = root.data_writer().unwrap();
+        let store = crate::Store::new(
+            data.clone(),
+            crate::DriverDomain::new(data.clone()).unwrap(),
+        )
+        .unwrap();
+
+        let session_id = "ma_rebuild_recall_session";
+        {
+            let db =
+                rusqlite::Connection::open(root_path.join(maka_event_log::root::ROOT_DATABASE))
+                    .unwrap();
+            db.execute(
+                "INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration) VALUES(?1,'fp',1,1,1,0,'{}')",
+                [session_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_creations(session_id,creation_id,fingerprint,command,ready,visible) VALUES(?1,?2,'fp',NULL,1,1)",
+                rusqlite::params![session_id, uuid::Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        }
+
+        let (base_spec, _) = crate::store::stop_tests::spec();
+        let owner = base_spec.owner.clone();
+
+        // Admit Run A with a unique marker (kept cold in Recall) and terminate it.
+        let (mut spec_a, mut blobs_a) = crate::store::stop_tests::spec();
+        spec_a.owner = owner.clone();
+        spec_a.session_id = session_id.into();
+        spec_a.turn_id = "turn-a".into();
+        spec_a.trigger = maka_agent_facts::durable::Trigger::Message {
+            message_id: "msg-run-a".into(),
+        };
+        let input_a = crate::ContentBlob::json(&RunInput::Message {
+            content: MessageInput::from("run-a-unique-recall-marker"),
+            request_fingerprint: None,
+            source_messages: vec![],
+        })
+        .unwrap();
+        spec_a.input = input_a.reference().clone();
+        blobs_a.push(input_a);
+        let run_a = RunId::new();
+        store
+            .admit(Admission::with_identity(
+                run_a,
+                spec_a,
+                UnixMillis(1_700_000_000_000),
+                blobs_a,
+            ))
+            .await
+            .unwrap();
+        let claim_a = store.claim(run_a).await.unwrap();
+        let view_a = store.frontier(run_a).await.unwrap();
+        store
+            .append(
+                &claim_a,
+                (&view_a).into(),
+                vec![Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis(1_700_000_000_010),
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        // Admit Run B in the same Session, then call Store::rebuild(run_b).
+        let (mut spec_b, mut blobs_b) = crate::store::stop_tests::spec();
+        spec_b.owner = owner.clone();
+        spec_b.session_id = session_id.into();
+        spec_b.turn_id = "turn-b".into();
+        spec_b.trigger = maka_agent_facts::durable::Trigger::Message {
+            message_id: "msg-run-b".into(),
+        };
+        let input_b = crate::ContentBlob::json(&RunInput::Message {
+            content: MessageInput::from("run-b-message"),
+            request_fingerprint: None,
+            source_messages: vec![],
+        })
+        .unwrap();
+        spec_b.input = input_b.reference().clone();
+        blobs_b.push(input_b);
+        let run_b = RunId::new();
+        store
+            .admit(Admission::with_identity(
+                run_b,
+                spec_b,
+                UnixMillis(1_700_000_001_000),
+                blobs_b,
+            ))
+            .await
+            .unwrap();
+
+        // Rebuilding Run B alone must not advance Session-level Recall head past Run A.
+        store.rebuild(run_b).await.unwrap();
+
+        let recall =
+            crate::recall::RecallStore::new(data.clone(), owner.clone(), "ma_".into()).unwrap();
+        let batch = recall
+            .search(
+                crate::recall::SearchQuery {
+                    session_id: Some(session_id.into()),
+                    terms: vec!["run-a-unique-recall-marker".into()],
+                    since: None,
+                    until: None,
+                    exclude: None,
+                    limit: None,
+                    transcript_only: false,
+                },
+                0,
+                0,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch.hits.len(), 1, "Run A marker must stay searchable");
+        assert!(batch.gaps.is_empty(), "{:?}", batch.gaps);
+
+        drop((recall, store, data));
+        root.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recall_search_and_context_keep_existing_hits_across_concurrent_admit() {
+        use crate::{Admission, Change};
+        use maka_agent_facts::{
+            durable::{Fact, RunId, Terminal, UnixMillis},
+            input::{MessageInput, RunInput},
+        };
+        use maka_event_log::{
+            RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let namespaces = RootNamespaces {
+            ownership: dir.path().join("owners"),
+            control: dir.path().join("control"),
+        };
+        let root_path = dir.path().join("root");
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(super::MIGRATIONS)
+            .copied()
+            .collect();
+        let root_owner = Arc::new(RootOwner::create(&root_path, &namespaces).unwrap());
+        let root = RootStore::open(root_owner, &catalog).await.unwrap();
+        let data = root.data_writer().unwrap();
+        let store = crate::Store::new(
+            data.clone(),
+            crate::DriverDomain::new(data.clone()).unwrap(),
+        )
+        .unwrap();
+
+        let session_id = "ma_recall_concurrent_admit";
+        {
+            let db =
+                rusqlite::Connection::open(root_path.join(maka_event_log::root::ROOT_DATABASE))
+                    .unwrap();
+            db.execute(
+                "INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration) VALUES(?1,'fp',1,1,1,0,'{}')",
+                [session_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_creations(session_id,creation_id,fingerprint,command,ready,visible) VALUES(?1,?2,'fp',NULL,1,1)",
+                rusqlite::params![session_id, uuid::Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        }
+
+        let (base_spec, _) = crate::store::stop_tests::spec();
+        let owner = base_spec.owner.clone();
+
+        // Seed Run 1 containing the search needle.
+        let (mut spec1, mut blobs1) = crate::store::stop_tests::spec();
+        spec1.owner = owner.clone();
+        spec1.session_id = session_id.into();
+        spec1.turn_id = "turn-1".into();
+        spec1.trigger = maka_agent_facts::durable::Trigger::Message {
+            message_id: "msg-initial-hit".into(),
+        };
+        let input1 = crate::ContentBlob::json(&RunInput::Message {
+            content: MessageInput::from("stable-concurrent-recall-needle"),
+            request_fingerprint: None,
+            source_messages: vec![],
+        })
+        .unwrap();
+        spec1.input = input1.reference().clone();
+        blobs1.push(input1);
+        let run1 = RunId::new();
+        store
+            .admit(Admission::with_identity(
+                run1,
+                spec1,
+                UnixMillis(1_700_000_000_000),
+                blobs1,
+            ))
+            .await
+            .unwrap();
+        let claim1 = store.claim(run1).await.unwrap();
+        let view1 = store.frontier(run1).await.unwrap();
+        store
+            .append(
+                &claim1,
+                (&view1).into(),
+                vec![Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis(1_700_000_000_010),
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        let recall =
+            crate::recall::RecallStore::new(data.clone(), owner.clone(), "ma_".into()).unwrap();
+
+        // Continuously admit new runs while concurrently running search() and context(cut=None).
+        let writer_store = store.clone();
+        let writer_owner = owner.clone();
+        let writer = tokio::spawn(async move {
+            for i in 0..20 {
+                let (mut spec, mut blobs) = crate::store::stop_tests::spec();
+                spec.owner = writer_owner.clone();
+                spec.session_id = session_id.into();
+                spec.turn_id = format!("turn-concurrent-{i}");
+                spec.trigger = maka_agent_facts::durable::Trigger::Message {
+                    message_id: format!("msg-concurrent-{i}"),
+                };
+                let input = crate::ContentBlob::json(&RunInput::Message {
+                    content: MessageInput::from(format!("concurrent-admit-{i}")),
+                    request_fingerprint: None,
+                    source_messages: vec![],
+                })
+                .unwrap();
+                spec.input = input.reference().clone();
+                blobs.push(input);
+                let run = RunId::new();
+                writer_store
+                    .admit(Admission::with_identity(
+                        run,
+                        spec,
+                        UnixMillis(1_700_000_001_000 + i * 10),
+                        blobs,
+                    ))
+                    .await
+                    .unwrap();
+                let claim = writer_store.claim(run).await.unwrap();
+                let view = writer_store.frontier(run).await.unwrap();
+                writer_store
+                    .append(
+                        &claim,
+                        (&view).into(),
+                        vec![Change::new(
+                            Fact::RunTerminated {
+                                terminal: Terminal::Completed,
+                                diagnostic: None,
+                            },
+                            UnixMillis(1_700_000_001_005 + i * 10),
+                        )],
+                        vec![],
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        while !writer.is_finished() {
+            let batch = recall
+                .search(
+                    crate::recall::SearchQuery {
+                        session_id: Some(session_id.into()),
+                        terms: vec!["stable-concurrent-recall-needle".into()],
+                        since: None,
+                        until: None,
+                        exclude: None,
+                        limit: None,
+                        transcript_only: false,
+                    },
+                    0,
+                    0,
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(batch.hits.len(), 1, "existing hit must never disappear");
+            assert!(
+                batch.gaps.is_empty(),
+                "concurrent admit must not produce gaps: {:?}",
+                batch.gaps
+            );
+
+            let ctx = recall
+                .context(
+                    session_id.into(),
+                    "msg-initial-hit".into(),
+                    crate::recall::ContextWindow {
+                        before: 1,
+                        after: 1,
+                    },
+                    None,
+                    None,
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .expect("context(cut=None) must stay valid across concurrent admits");
+            assert_eq!(ctx.anchor.message_id, "msg-initial-hit");
+        }
+        writer.await.unwrap();
 
         drop((recall, store, data));
         root.close().await.unwrap();

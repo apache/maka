@@ -219,13 +219,13 @@ impl PendingPublication {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Preparation publication threads optional ports for coalesced pre-model admission"
+        reason = "Preparation publication threads optional model admission for coalesced pre-model dispatch"
     )]
     fn prepared_step(
         claim: &DriverClaim,
         view: RunView,
         live: &Live,
-        ports: Option<&dyn DriverPorts>,
+        model_admission: Option<ModelAdmissionFn<'_>>,
         prepared: PreparedStep,
         try_attempt: bool,
         compaction: Option<Box<CompactionCommit>>,
@@ -249,7 +249,7 @@ impl PendingPublication {
         let run = view.run;
         let head = Head::from(&view);
         let paired = if try_attempt && compaction.is_none() {
-            attempt_after_step(view, live, ports, &prepared, &change)
+            attempt_after_step(view, live, model_admission, &prepared, &change)
         } else {
             None
         };
@@ -338,10 +338,13 @@ struct PairedAttempt {
     admitted: Option<(ModelAttemptId, Change)>,
 }
 
+type ModelAdmissionFn<'a> =
+    &'a dyn Fn(RunId, ModelAttemptId, &RequestSpec) -> Result<serde_json::Value, RunError>;
+
 fn attempt_after_step(
     mut view: RunView,
     live: &Live,
-    ports: Option<&dyn DriverPorts>,
+    model_admission: Option<ModelAdmissionFn<'_>>,
     prepared: &PreparedStep,
     step: &Change,
 ) -> Option<PairedAttempt> {
@@ -400,9 +403,7 @@ fn attempt_after_step(
             return None;
         }
         view.check_effect_admission().ok()?;
-        let upstream = ports?
-            .model_admission(view.run, attempt_id, &prepared.request)
-            .ok()?;
+        let upstream = model_admission?(view.run, attempt_id, &prepared.request).ok()?;
         let admitted_change = Change::new(
             Fact::ModelAttemptAdmitted {
                 attempt: attempt_id,
@@ -1629,11 +1630,13 @@ impl Engine {
                     }
                     Err(error) => return self.port_failure(claim, &view, error, now).await,
                 };
+                let admit =
+                    |run, attempt, req: &RequestSpec| ports.model_admission(run, attempt, req);
                 let (publication, prompt, launch) = PendingPublication::prepared_step(
                     claim,
                     view,
                     live,
-                    Some(ports.as_ref()),
+                    Some(&admit),
                     prepared,
                     try_attempt,
                     compaction,

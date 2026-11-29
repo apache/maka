@@ -6404,11 +6404,8 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
 
         let cut = history.capture().await?;
         let cancel = CancellationToken::new();
-        let live = || preparation::ContentSource::Live {
-            history: &history,
-            cut: &cut,
-        };
-        preparation::verify_prompt_content(&resources, live(), run, &ref1, &chunk_refs1, &cancel)
+        history
+            .verify_prompt_refs(&cut, run, &ref1, &chunk_refs1)
             .await?;
 
         let mut wrong_length = chunk_refs1.clone();
@@ -6419,30 +6416,16 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
             (&cut, RunId::new(), chunk_refs1.as_slice()),
             (&cut, run, wrong_length.as_slice()),
         ] {
-            let error = preparation::verify_prompt_content(
-                &resources,
-                preparation::ContentSource::Live { history: &history, cut: at_cut },
-                source_run,
-                &ref1,
-                refs,
-                &cancel,
-            )
-            .await
-            .expect_err("expected the chunk to be outside the requested source");
+            let error = history
+                .verify_prompt_refs(at_cut, source_run, &ref1, refs)
+                .await
+                .expect_err("expected the chunk to be outside the requested source");
             assert!(matches!(
                 error,
-                RunError::Store(maka_event_log::StoreError::InvalidTransition(ref message))
+                maka_event_log::StoreError::InvalidTransition(ref message)
                     if message == "content is not owned by this Run within the captured source cut"
             ), "{error}");
         }
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        assert!(matches!(
-            preparation::verify_prompt_content(
-                &resources, live(), run, &ref1, &chunk_refs1, &cancelled,
-            ).await,
-            Err(RunError::Cancelled)
-        ));
 
         let mut swapped_chunks = chunk_refs1.clone();
         assert_eq!(swapped_chunks[1].bytes, swapped_chunks[9].bytes);

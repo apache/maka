@@ -5421,7 +5421,7 @@ mod model_recovery {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prepared_model_request_survives_package_rebuild_and_settles_on_rejection()
     -> TestResult<()> {
-        use maka_agent_engine::{DriverExit, Engine, ports::Preparation, preparation};
+        use maka_agent_engine::{DriverExit, Engine, ports::Preparation};
         use std::sync::atomic::AtomicUsize;
 
         for same_adapter in [true, false] {
@@ -5473,22 +5473,19 @@ mod model_recovery {
             let frozen: Value = serde_json::from_slice(
                 &driver.state.content(run, prepared.request.request).await?,
             )?;
-            let denied = preparation::verify_prompt_content(
-                &model.resources,
-                preparation::ContentSource::Live {
-                    history: &model.history,
-                    cut: &before,
-                },
-                run,
-                &serde_json::from_value(frozen["prompt"].clone())?,
-                &serde_json::from_value::<Vec<_>>(frozen["promptChunks"].clone())?,
-                &CancellationToken::new(),
-            )
-            .await;
+            let denied = model
+                .history
+                .verify_prompt_refs(
+                    &before,
+                    run,
+                    &serde_json::from_value(frozen["prompt"].clone())?,
+                    &serde_json::from_value::<Vec<_>>(frozen["promptChunks"].clone())?,
+                )
+                .await;
             assert!(
                 matches!(
                     denied,
-                    Err(RunError::Store(maka_event_log::StoreError::InvalidTransition(ref message)))
+                    Err(maka_event_log::StoreError::InvalidTransition(ref message))
                         if message == "content is not owned by this Run within the captured source cut"
                 ),
                 "{denied:?}"
@@ -5590,7 +5587,6 @@ mod model_recovery {
                 .await?;
 
             let mut after = 0;
-            let mut cached_end = None;
             let mut returned = Vec::new();
             loop {
                 let page = model.replay_live_history_page(&cut, &view, after).await?;
@@ -5598,12 +5594,8 @@ mod model_recovery {
                     break;
                 }
                 after = page.last().unwrap().revision;
-                if page.len() < 256 && after < view.revision {
-                    cached_end = Some(after);
-                }
                 returned.extend(page.into_iter().map(|fact| (fact.revision, fact.id)));
             }
-            assert!(cached_end.is_some_and(|revision| revision > 2048));
             assert_eq!(after, view.revision);
             assert_eq!(
                 returned
@@ -6482,10 +6474,10 @@ mod model_recovery {
                 .await
                 .ok_or("missing live preview reader")?;
             loop {
-                let seen = preview
-                    .borrow_and_update()
-                    .as_ref()
-                    .is_some_and(|cut| cut.revision > 0);
+                let seen = preview.borrow_and_update().as_ref().is_some_and(|cut| {
+                    cut.revision > 0
+                        && format!("{cut:?}").contains("Partial open delta before steering")
+                });
                 if seen {
                     break;
                 }

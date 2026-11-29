@@ -3171,6 +3171,7 @@ fn head(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn index_fact(
     c: &Connection,
     spec: &RunSpec,
@@ -3275,24 +3276,6 @@ fn index_fact_with_sink(
         Err(e) => return Err(e),
     }
     head(c, spec, sequence, layout)
-}
-
-pub(crate) fn index_sources(
-    c: &Connection,
-    spec: &RunSpec,
-    fact: &RecordedFact,
-    sequence: u64,
-    index_step_sources: bool,
-) -> Result<(), StoreError> {
-    index_sources_with_layout(
-        c,
-        spec,
-        fact,
-        sequence,
-        index_step_sources,
-        MessageLayout::Current,
-        &mut FtsSink::Immediate,
-    )
 }
 
 pub(crate) fn index_sources_in_batch(
@@ -3785,11 +3768,13 @@ pub(crate) fn has_hidden_spans(c: &Connection) -> Result<bool, StoreError> {
 }
 
 /// Fast read-only check: returns true when a session has authoritative
-/// session-history facts past its durable `agent_recall_heads` watermark.
+/// session-history facts past its durable `agent_recall_heads` watermark
+/// (bounded by `through` when provided), or has an out-of-range watermark.
 pub(crate) fn needs_catch_up_session(
     c: &Connection,
     owner: &str,
     session: &str,
+    through: Option<u64>,
 ) -> Result<bool, StoreError> {
     let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
         return Ok(false);
@@ -3800,11 +3785,19 @@ pub(crate) fn needs_catch_up_session(
     let Some(latest) = latest else {
         return Ok(false);
     };
+    let target = match through {
+        Some(0) => 0,
+        Some(t) => number(t)?.min(latest),
+        None => latest,
+    };
     let indexed: Option<i64> = c
         .prepare_cached("SELECT sequence FROM agent_recall_heads WHERE owner=? AND session=?")?
         .query_row(params![owner, session], |r| r.get(0))
         .optional()?;
-    Ok(indexed.is_none_or(|seq| seq != latest))
+    Ok(match indexed {
+        None => target > 0,
+        Some(seq) => seq < 0 || seq > latest || seq < target,
+    })
 }
 
 /// Fast read-only check: returns true when any session under `owner` has
@@ -3843,6 +3836,7 @@ fn catch_up_session_inner(
     expected_owner: &RunOwner,
     owner: &str,
     session: &str,
+    through: Option<u64>,
     batch_limit: Option<usize>,
 ) -> Result<CatchUpStep, StoreError> {
     let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
@@ -3860,6 +3854,10 @@ fn catch_up_session_inner(
             has_more: false,
         });
     };
+    let stop_at = match through {
+        Some(t) => number(t)?.min(latest),
+        None => latest,
+    };
     let head_row: Option<(i64, String)> = c
         .prepare_cached(
             "SELECT sequence, digest FROM agent_recall_heads WHERE owner=? AND session=?",
@@ -3868,12 +3866,6 @@ fn catch_up_session_inner(
         .optional()?;
     let mut after = match head_row {
         Some((seq, digest)) => {
-            if seq == latest {
-                return Ok(CatchUpStep {
-                    changed: false,
-                    has_more: false,
-                });
-            }
             if seq > latest || seq < 0 {
                 return Err(invalid(
                     "Recall head exceeds canonical history; rebuild required",
@@ -3888,6 +3880,12 @@ fn catch_up_session_inner(
             if expected_digest.as_deref() != Some(digest.as_str()) {
                 return Err(invalid("Recall head digest mismatch; rebuild required"));
             }
+            if seq >= stop_at {
+                return Ok(CatchUpStep {
+                    changed: false,
+                    has_more: false,
+                });
+            }
             seq
         }
         None => {
@@ -3900,6 +3898,12 @@ fn catch_up_session_inner(
                 return Err(invalid(
                     "Recall messages exist without head; rebuild required",
                 ));
+            }
+            if stop_at == 0 {
+                return Ok(CatchUpStep {
+                    changed: false,
+                    has_more: false,
+                });
             }
             0
         }
@@ -3917,11 +3921,11 @@ fn catch_up_session_inner(
                  JOIN agent_facts f ON f.sequence = h.sequence
                  JOIN agent_run_specs r ON r.run = h.run
                  JOIN contents b ON b.id = f.body_content_id
-                 WHERE h.namespace_id = ? AND h.sequence > ?
+                 WHERE h.namespace_id = ? AND h.sequence > ? AND h.sequence <= ?
                  ORDER BY h.sequence
                  LIMIT ?",
             )?
-            .query_map(params![ns_id, after, page_limit], |r| {
+            .query_map(params![ns_id, after, stop_at, page_limit], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<Result<_, _>>()?;
@@ -3975,7 +3979,7 @@ fn catch_up_session_inner(
     flush_pending_fts(c, &mut pending_fts)?;
     Ok(CatchUpStep {
         changed: any,
-        has_more: after < latest,
+        has_more: after < stop_at,
     })
 }
 
@@ -3987,21 +3991,24 @@ pub(crate) fn catch_up_session(
     owner: &str,
     session: &str,
 ) -> Result<bool, StoreError> {
-    Ok(catch_up_session_inner(c, expected_owner, owner, session, None)?.changed)
+    Ok(catch_up_session_inner(c, expected_owner, owner, session, None, None)?.changed)
 }
 
-/// Project at most one bounded batch of lagging facts for one session.
+/// Project at most one bounded batch of lagging facts for one session, optionally
+/// bounded by `through`.
 pub(crate) fn catch_up_session_step(
     c: &Connection,
     expected_owner: &RunOwner,
     owner: &str,
     session: &str,
+    through: Option<u64>,
 ) -> Result<CatchUpStep, StoreError> {
     catch_up_session_inner(
         c,
         expected_owner,
         owner,
         session,
+        through,
         Some(CATCH_UP_BATCH_LIMIT),
     )
 }
@@ -4034,7 +4041,7 @@ pub(crate) fn catch_up_owner_step(
             has_more: false,
         });
     };
-    let step = catch_up_session_step(c, expected_owner, &owner, first)?;
+    let step = catch_up_session_step(c, expected_owner, &owner, first, None)?;
     Ok(CatchUpStep {
         changed: step.changed,
         has_more: step.has_more || sessions.len() > 1,

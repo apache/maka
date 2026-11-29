@@ -1897,135 +1897,9 @@ mod tests {
     #[tokio::test]
     async fn coalesced_prepared_step_fences_stop_reconciles_unknown_ack_and_recovers_after_cold_reopen()
     -> TestResult<()> {
-        struct AdmissionPorts;
-        impl crate::ports::DriverPorts for AdmissionPorts {
-            fn model_admission(
-                &self,
-                _run: RunId,
-                attempt: ModelAttemptId,
-                request: &RequestSpec,
-            ) -> Result<Value, RunError> {
-                Ok(serde_json::json!({"request": request.request, "attempt": attempt}))
-            }
-            fn handoff_checkpoint<'a>(
-                &'a self,
-                _: &'a maka_agent_state::fold::RunView,
-                _: ContentBlob,
-                _: maka_agent_facts::configuration::ModelSelection,
-                _: Option<maka_agent_facts::context::SummaryOrigin>,
-            ) -> futures_util::future::BoxFuture<'a, Result<(), RunError>> {
-                unreachable!()
-            }
-            fn external(&self) -> Option<Arc<dyn crate::ports::ExternalPorts>> {
-                None
-            }
-            fn cells(&self) -> Option<Arc<dyn crate::ports::CellPorts>> {
-                None
-            }
-            fn publication(&self) -> Option<Arc<dyn crate::ports::ExternalPublicationPorts>> {
-                None
-            }
-            fn now(&self) -> UnixMillis {
-                at()
-            }
-            fn prepare_step(
-                self: Arc<Self>,
-                _: maka_agent_state::fold::RunView,
-                _: crate::ports::Preparation,
-            ) -> futures_util::future::BoxFuture<
-                'static,
-                Result<crate::ports::PreparedStep, RunError>,
-            > {
-                unreachable!()
-            }
-            fn assess_recovery<'a>(
-                &'a self,
-                _: &'a maka_agent_state::fold::RunView,
-                _: ModelAttemptId,
-                _: RequestSpec,
-            ) -> futures_util::future::BoxFuture<'a, Result<crate::ports::RecoveryEvidence, RunError>>
-            {
-                unreachable!()
-            }
-            fn validate_transport_selection<'a>(
-                &'a self,
-                _: &'a maka_agent_state::fold::RunView,
-                _: ModelAttemptId,
-                _: maka_agent_facts::model::retry_transport::RetryTransportPhase,
-            ) -> futures_util::future::BoxFuture<'a, Result<(), RunError>> {
-                unreachable!()
-            }
-            fn start_model(
-                &self,
-                _: RunId,
-                _: ModelAttemptId,
-                _: crate::ports::AdmittedModelInput,
-                _: ModelWitness,
-            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::ModelConnection, RunError>>
-            {
-                unreachable!()
-            }
-            fn observe_model(
-                &self,
-                _: RunId,
-                _: ModelAttemptId,
-                _: ContentRef,
-                _: u64,
-                _: ModelWitness,
-            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::ModelConnection, RunError>>
-            {
-                unreachable!()
-            }
-            fn decide_tool<'a>(
-                &'a self,
-                _: &'a maka_agent_state::fold::RunView,
-                _: &'a maka_agent_state::fold::Tool,
-            ) -> futures_util::future::BoxFuture<'a, Result<crate::ports::PreparedDecision, RunError>>
-            {
-                unreachable!()
-            }
-            fn validate_tool<'a>(
-                &'a self,
-                _: &'a maka_agent_state::fold::RunView,
-                _: &'a maka_agent_state::fold::Tool,
-            ) -> futures_util::future::BoxFuture<'a, Result<crate::ports::ToolValidation, RunError>>
-            {
-                unreachable!()
-            }
-            fn lookup_original(
-                &self,
-                _: RunId,
-                _: ToolKey,
-            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::OriginalLookup, RunError>>
-            {
-                unreachable!()
-            }
-            fn dispatch_tool(
-                &self,
-                _: RunId,
-                _: maka_agent_state::fold::Tool,
-            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::DispatchOutcome, RunError>>
-            {
-                unreachable!()
-            }
-            fn observe_operation(
-                &self,
-                _: maka_plugin_core::operation::RecoveryRef,
-            ) -> futures_util::future::BoxFuture<
-                '_,
-                Result<maka_plugin_core::operation::OperationReply, RunError>,
-            > {
-                unreachable!()
-            }
-            fn cancel_live(&self, _: RunId) {}
-            fn cancel_model(
-                &self,
-                _: RunId,
-                _: ModelAttemptId,
-            ) -> futures_util::future::BoxFuture<'_, Result<(), RunError>> {
-                unreachable!()
-            }
-        }
+        let admit = |_run: RunId, attempt: ModelAttemptId, request: &RequestSpec| {
+            Ok(serde_json::json!({"request": request.request, "attempt": attempt}))
+        };
 
         // (a) Pre-execution revocation: StopRequested fences 3-fact coalesced admission.
         let (_temp_stop, root_stop, store_stop, claim_stop, _, witness_stop) =
@@ -2043,7 +1917,7 @@ mod tests {
                 &claim_stop,
                 before,
                 &super::super::Live::default(),
-                Some(&AdmissionPorts),
+                Some(&admit),
                 prepared,
                 true,
                 None,
@@ -2090,7 +1964,7 @@ mod tests {
                     &claim,
                     before,
                     &super::super::Live::default(),
-                    Some(&AdmissionPorts),
+                    Some(&admit),
                     prepared,
                     true,
                     None,

@@ -107,15 +107,23 @@ impl PromptBuilder {
             preparation,
         })
     }
-    pub async fn from_prefix(
+    /// Try to hydrate a prompt builder from a cached prefix without blocking on
+    /// staging admission. Returning `Ok(None)` lets the caller release the optional
+    /// resident cache permit before falling back to ordinary preparation.
+    pub async fn try_from_prefix(
         io: PreparationIo,
         resources: maka_model::ModelPreparationResources,
         cancellation: &CancellationToken,
         prefix: &PromptPrefixState,
-    ) -> Result<Self, RunError> {
+    ) -> Result<Option<Self>, RunError> {
+        if cancellation.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
         let metadata = crate::history::capture_arena::CaptureArena::metadata_bytes()
             + crate::history::preparation::RequestPreparation::metadata_bytes();
-        let staged = tokio::select! {biased;_=cancellation.cancelled()=>return Err(RunError::Cancelled),staged=resources.reserve_staging(metadata)=>staged?};
+        let Some(staged) = resources.try_reserve_staging(metadata)? else {
+            return Ok(None);
+        };
         let preparation = crate::history::preparation::RequestPreparation::new(staged);
         use crate::history::capture_arena::CaptureArena;
         let desired = prefix.bytes.len().saturating_add(256 * 1024);
@@ -139,12 +147,12 @@ impl PromptBuilder {
                 });
             }
         };
-        Ok(Self {
+        Ok(Some(Self {
             builder,
             arena,
             resources,
             preparation,
-        })
+        }))
     }
     pub async fn snapshot_prefix(&self) -> Result<Option<PromptPrefixState>, RunError> {
         Ok(self.builder.snapshot_prefix().await?)
@@ -448,7 +456,7 @@ mod snapshot;
 pub use crate::history::canonical_prompt::Layout as FrozenPromptLayout;
 pub use snapshot::{
     ContentSource, FrozenPrompt, SharedSnapshot, restore_prompt, restore_prompt_from,
-    snapshot_prompt, verify_prompt_content,
+    snapshot_prompt,
 };
 mod media_source;
 pub use media_source::MediaSource;

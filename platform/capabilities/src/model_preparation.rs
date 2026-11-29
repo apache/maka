@@ -106,7 +106,22 @@ impl ModelPreparationResources {
             .acquire_many_owned(bytes as u32)
             .await
             .map_err(closed)?;
-        Ok(StagedPreparation {
+        Ok(self.staged_preparation(charge, bytes))
+    }
+
+    /// Try to reserve the source envelope without blocking, so callers holding
+    /// an optional resident cache permit can drop it instead of waiting across pools.
+    pub fn try_reserve_staging(&self, bytes: usize) -> io::Result<Option<StagedPreparation>> {
+        check_envelope(bytes, self.policy.staging_bytes)?;
+        match self.staging.clone().try_acquire_many_owned(bytes as u32) {
+            Ok(charge) => Ok(Some(self.staged_preparation(charge, bytes))),
+            Err(TryAcquireError::NoPermits) => Ok(None),
+            Err(error) => Err(closed(error)),
+        }
+    }
+
+    fn staged_preparation(&self, charge: OwnedSemaphorePermit, bytes: usize) -> StagedPreparation {
+        StagedPreparation {
             account: Arc::new(Account {
                 state: Mutex::new(AccountState {
                     charge,
@@ -118,7 +133,7 @@ impl ModelPreparationResources {
             staging_capacity: self.policy.staging_bytes,
             full: self.resident.clone(),
             full_capacity: self.policy.resident_bytes,
-        })
+        }
     }
 
     /// Claim resident bytes for optional retained data without joining admission.
@@ -796,6 +811,20 @@ mod tests {
         assert_eq!(value.len(), 1024);
         drop((value, metadata));
         assert_eq!(admission.await.unwrap().capacity(), 2048);
+    }
+
+    #[tokio::test]
+    async fn try_reserve_staging_returns_none_without_blocking_when_pool_is_full() {
+        let resources = ModelPreparationResources::new(PreparationPolicy {
+            staging_bytes: 64,
+            resident_bytes: 2048,
+            ..Default::default()
+        })
+        .unwrap();
+        let held = resources.reserve_staging(64).await.unwrap();
+        assert!(resources.try_reserve_staging(1).unwrap().is_none());
+        drop(held);
+        assert!(resources.try_reserve_staging(64).unwrap().is_some());
     }
 
     #[tokio::test]

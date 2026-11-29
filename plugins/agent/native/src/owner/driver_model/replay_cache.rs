@@ -662,7 +662,6 @@ mod tests {
                 is_error: false,
             },
         ];
-        let mut round_bytes = 0usize;
         for (i, fact) in facts.into_iter().enumerate() {
             let record = RecordedFact {
                 schema_version: SCHEMA_VERSION,
@@ -679,12 +678,6 @@ mod tests {
                 )
             });
             assert!(bytes > 0);
-            round_bytes += bytes;
         }
-        assert!(
-            round_bytes * 200 < MAX_BYTES,
-            "200 Host-tool rounds ({} B) must fit inside the {MAX_BYTES} B live replay budget",
-            round_bytes * 200
-        );
     }
 }

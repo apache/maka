@@ -45,9 +45,9 @@ mod query;
 pub(crate) use query::checked_source_cut;
 pub(crate) mod terms;
 pub use find::{Find, FindPage, Found, Landmark};
+pub(crate) use index::migrate_external_effect_observations;
 #[cfg(test)]
-pub(crate) use index::index_fact_v55;
-pub(crate) use index::{index_fact, index_sources, migrate_external_effect_observations};
+pub(crate) use index::{index_fact, index_fact_v55};
 
 pub(crate) fn number(n: u64) -> Result<i64, StoreError> {
     i64::try_from(n).map_err(|_| invalid("Recall value exceeds SQLite range"))
@@ -238,8 +238,14 @@ impl RecallStore {
         limit: u32,
         stop: CancellationToken,
     ) -> Result<Vec<RowPosition>, StoreError> {
-        ensure_session_caught_up_cancellable(&self.data, &self.owner, &cut.session, Some(&stop))
-            .await?;
+        ensure_session_caught_up_through(
+            &self.data,
+            &self.owner,
+            &cut.session,
+            Some(cut.through_sequence),
+            Some(&stop),
+        )
+        .await?;
         self.data
             .query(find::ReadPositions(
                 self.clone(),
@@ -258,8 +264,14 @@ impl RecallStore {
         input: Find,
         stop: CancellationToken,
     ) -> Result<FindPage, StoreError> {
-        ensure_session_caught_up_cancellable(&self.data, &self.owner, &cut.session, Some(&stop))
-            .await?;
+        ensure_session_caught_up_through(
+            &self.data,
+            &self.owner,
+            &cut.session,
+            Some(cut.through_sequence),
+            Some(&stop),
+        )
+        .await?;
         self.data
             .query(find::ReadFind(self.clone(), cut, input, stop))
             .await
@@ -270,8 +282,14 @@ impl RecallStore {
         limit: u32,
         stop: CancellationToken,
     ) -> Result<Vec<Landmark>, StoreError> {
-        ensure_session_caught_up_cancellable(&self.data, &self.owner, &cut.session, Some(&stop))
-            .await?;
+        ensure_session_caught_up_through(
+            &self.data,
+            &self.owner,
+            &cut.session,
+            Some(cut.through_sequence),
+            Some(&stop),
+        )
+        .await?;
         self.data
             .query(find::ReadLandmarks(self.clone(), cut, limit, stop))
             .await
@@ -284,16 +302,32 @@ impl RecallStore {
         stop: CancellationToken,
     ) -> Result<Batch, StoreError> {
         query.normalize()?;
-        if let Some(session) = query.session_id.as_deref() {
-            ensure_session_caught_up_cancellable(&self.data, &self.owner, session, Some(&stop))
+        check(&stop)?;
+        let cuts = crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
+            self.data.query(CaptureSearchCuts(
+                self.clone(),
+                query.session_id.clone(),
+                stop.clone(),
+            ))
+        })
+        .await?;
+        for (session, cut) in &cuts {
+            if cut.through_sequence > 0 {
+                ensure_session_caught_up_through(
+                    &self.data,
+                    &self.owner,
+                    session,
+                    Some(cut.through_sequence),
+                    Some(&stop),
+                )
                 .await?;
-        } else {
-            ensure_owner_caught_up_cancellable(&self.data, &self.owner, Some(&stop)).await?;
+            }
         }
         crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
             self.data.query(Search(
                 self.clone(),
                 query.clone(),
+                cuts.clone(),
                 before,
                 after,
                 stop.clone(),
@@ -310,8 +344,22 @@ impl RecallStore {
         exclude: Option<ExcludedTail>,
         stop: CancellationToken,
     ) -> Result<Context, StoreError> {
-        ensure_session_caught_up_cancellable(&self.data, &self.owner, &session, Some(&stop))
+        check(&stop)?;
+        self.session(&session)?;
+        let cut = match cut {
+            Some(cut) => cut,
+            None => self.capture(session.clone(), None).await?,
+        };
+        if cut.through_sequence > 0 {
+            ensure_session_caught_up_through(
+                &self.data,
+                &self.owner,
+                &session,
+                Some(cut.through_sequence),
+                Some(&stop),
+            )
             .await?;
+        }
         crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
             self.data.query(ReadContext(
                 self.clone(),
@@ -319,7 +367,7 @@ impl RecallStore {
                 anchor.clone(),
                 window.before,
                 window.after,
-                cut.clone(),
+                Some(cut.clone()),
                 exclude.clone(),
                 stop.clone(),
             ))
@@ -390,7 +438,26 @@ impl Query for Capture {
         crate::session_history::capture_at(c, &self.0.owner, &self.1, self.2)
     }
 }
-struct Search(RecallStore, SearchQuery, usize, usize, CancellationToken);
+struct CaptureSearchCuts(RecallStore, Option<String>, CancellationToken);
+impl Query for CaptureSearchCuts {
+    type Output = crate::session_history::snapshot::IndexedRead<BTreeMap<String, HistoryCut>>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        crate::session_history::snapshot::IndexedRead::from_result(query::capture_search_cuts(
+            c,
+            &self.0,
+            self.1.as_deref(),
+            &self.2,
+        ))
+    }
+}
+struct Search(
+    RecallStore,
+    SearchQuery,
+    BTreeMap<String, HistoryCut>,
+    usize,
+    usize,
+    CancellationToken,
+);
 impl Query for Search {
     type Output = crate::session_history::snapshot::IndexedRead<Batch>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
@@ -420,17 +487,22 @@ impl Query for Exclusion {
         query::exclusion(c, &self.0, self.1)
     }
 }
-async fn ensure_session_caught_up_cancellable(
+async fn ensure_session_caught_up_through(
     data: &DataWriter,
     owner: &RunOwner,
     session: &str,
+    through: Option<u64>,
     stop: Option<&CancellationToken>,
 ) -> Result<(), StoreError> {
     if let Some(stop) = stop {
         check(stop)?;
     }
     let needs = data
-        .query(NeedsCatchUpSession(owner.clone(), session.to_owned()))
+        .query(NeedsCatchUpSession(
+            owner.clone(),
+            session.to_owned(),
+            through,
+        ))
         .await?;
     if !needs {
         return Ok(());
@@ -440,7 +512,7 @@ async fn ensure_session_caught_up_cancellable(
             check(stop)?;
         }
         let has_more = data
-            .write(CatchUpSession(owner.clone(), session.to_owned()))
+            .write(CatchUpSession(owner.clone(), session.to_owned(), through))
             .await?;
         if !has_more {
             break;
@@ -481,8 +553,8 @@ pub fn ensure_session_caught_up<'a>(
     owner: &'a RunOwner,
     session: &'a str,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StoreError>> + Send + 'a>> {
-    Box::pin(ensure_session_caught_up_cancellable(
-        data, owner, session, None,
+    Box::pin(ensure_session_caught_up_through(
+        data, owner, session, None, None,
     ))
 }
 
@@ -517,12 +589,12 @@ pub fn ensure_owner_caught_up_if_hidden_spans<'a>(
     })
 }
 
-struct NeedsCatchUpSession(RunOwner, String);
+struct NeedsCatchUpSession(RunOwner, String, Option<u64>);
 impl Query for NeedsCatchUpSession {
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<bool, StoreError> {
         let owner = serde_json::to_string(&self.0)?;
-        index::needs_catch_up_session(c, &owner, &self.1)
+        index::needs_catch_up_session(c, &owner, &self.1, self.2)
     }
 }
 
@@ -547,13 +619,13 @@ impl Query for NeedsCatchUpOwnerIfHiddenSpans {
     }
 }
 
-struct CatchUpSession(RunOwner, String);
+struct CatchUpSession(RunOwner, String, Option<u64>);
 impl Statement for CatchUpSession {
     type Value = bool;
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
         let owner = serde_json::to_string(&self.0)?;
-        let step = index::catch_up_session_step(c, &self.0, &owner, &self.1)?;
+        let step = index::catch_up_session_step(c, &self.0, &owner, &self.1, self.2)?;
         Ok(Prepared {
             value: step.has_more,
             changed: step.changed,
