@@ -3742,7 +3742,7 @@ async fn native_goal_creation_uses_the_thinking_preference_saved_by_the_slider()
 
     fx.choose_navigation("Thinking level");
     fx.app.wait_for("id:chat-thinking-slider").unwrap();
-    fx.app.press("label:Minimal").unwrap();
+    tap_thinking_stop(&mut fx.app, "High", 2. / 3.);
     let (input, receipt) = fx.call("selectBackend").await;
     let confirmed = json!({"kind":"model","connectionId":"test","modelId":"model",
         "serviceTier":"fast","thinkingLevel":"minimal"});
