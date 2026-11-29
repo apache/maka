@@ -4902,8 +4902,24 @@ class Player {
       a.y += dy;
       if (a.at) a.at = [a.at[0] + dx, a.at[1] + dy];
     }
-    el.scrollLeft += dx;
-    el.scrollTop += dy;
+    // From where the last of these put it, not from the offset the
+    // browser reports back: that is rounded (to pixels), and several in
+    // one frame each adding to a rounded offset leave the list short of
+    // where the core put it by more than its slack. A list following its
+    // end then takes itself for scrolled up and stops following.
+    const [x, y] = this.scrollAim(el);
+    el.scrollLeft = x + dx;
+    el.scrollTop = y + dy;
+    el._aim = [x + dx, y + dy];
+  }
+
+  /** Where the core's last `ScrollBy` put `el`, while the browser's offset
+   * is that one rounded; else (the user or another scroll moved it since)
+   * the browser's. */
+  scrollAim(el) {
+    const [x, y] = el._aim ?? [NaN, NaN];
+    const near = (aim, at) => Math.abs(aim - at) < 1;
+    return [near(x, el.scrollLeft) ? x : el.scrollLeft, near(y, el.scrollTop) ? y : el.scrollTop];
   }
 
   op_sbh([, id, behavior]) {
@@ -10548,6 +10564,16 @@ class Player {
    * text): the mouse events the browser makes of the touch would take the
    * focus to the pressable, and close the keyboard as it opens. */
   mouseDown(e) {
+    // A tap whose press focused a field (a focus command or `autoFocus`,
+    // `pressFocus`) keeps it, wherever the finger was: the mousedown the
+    // browser makes of the tap would move the focus to the view tapped,
+    // selectable text too (a terminal's rows), and the keyboard the focus
+    // raised would close as it opens. A tap on another field takes it.
+    if (this.lastPointer === "touch" && this.pressFocus && this.pressFocus === document.activeElement
+        && !e.target?.closest?.(".nsh-field")) {
+      e.preventDefault();
+      return;
+    }
     if (this.editable(e.target)) return;
     // A press on an input around its field (its padding) is the field's,
     // as on Linux and Windows: it takes the focus there, from a click as it

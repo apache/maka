@@ -365,6 +365,9 @@ pub(crate) struct Held {
     backdrop: RefCell<Option<Retained<NSVisualEffectView>>>,
     /// Its title bar.
     pub(crate) title_bar: TitleBar,
+    /// The requested content minimum while AppKit suspends its native
+    /// constraint during a minimize/restore animation.
+    min_size: Cell<NSSize>,
     /// The main window's close press waiting for the app's turn: its
     /// serial and whether it closes the window.
     pending_close: Cell<Option<(u64, bool)>>,
@@ -391,6 +394,7 @@ impl Default for Held {
             transparent: Cell::new(false),
             backdrop: RefCell::new(None),
             title_bar: TitleBar::default(),
+            min_size: Cell::new(NSSize::new(0.0, 0.0)),
             pending_close: Cell::new(None),
             serial: Cell::new(0),
             focused: Cell::new(false),
@@ -406,6 +410,7 @@ impl Held {
         self.close_on_escape.set(false);
         self.close_on_blur.set(false);
         self.activate.set(true);
+        self.min_size.set(NSSize::new(0.0, 0.0));
         self.pending_close.set(None);
         // `serial` stays: a queued reply may belong to the old app.
     }
@@ -927,7 +932,13 @@ fn apply(
         crate::chrome::set_title_bar(surface, id, &held.title_bar, window, title_bar);
     }
     if let Some(min) = a.min_size {
-        window.setContentMinSize(min.map_or(NSSize::new(0.0, 0.0), ns_size));
+        let min = min.map_or(NSSize::new(0.0, 0.0), ns_size);
+        held.min_size.set(min);
+        // Keep the native constraint out of the Dock's restore transaction.
+        // It is restored after AppKit finishes deminiaturizing the window.
+        if !window.isMiniaturized() {
+            window.setContentMinSize(min);
+        }
     }
     if let Some(max) = a.max_size {
         window.setContentMaxSize(max.map_or(NSSize::new(f64::MAX, f64::MAX), ns_size));
@@ -1236,6 +1247,12 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
         }
         WindowRequest::Restore => {
             if window.isMiniaturized() {
+                let target = if id == ROOT_ID {
+                    Target::Main
+                } else {
+                    Target::Own(id)
+                };
+                crate::window_state::suspend_min_size(surface, target, &window);
                 window.deminiaturize(None);
             }
         }
@@ -1353,6 +1370,7 @@ fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
     // keyboard, unless the app focuses it.
     order_front(
         surface,
+        id,
         window,
         activate,
         focus || (focusable && activate),
@@ -1365,16 +1383,40 @@ fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
     });
 }
 
+/// Whether focus needs an explicit deminiaturization before ordering a
+/// window front. A key-capable window's `makeKeyAndOrderFront:` already owns
+/// that restore, so calling `deminiaturize:` first can overlap AppKit's Dock
+/// restore animation (#3624).
+fn needs_explicit_deminiaturize(focus: bool, key: bool, can_become_key: bool) -> bool {
+    focus && !(key && can_become_key)
+}
+
 /// Orders `window` front: the app activates first when it may (ordering a
 /// window front in an inactive app leaves it behind the front app's), the
 /// window becomes key when it may.
-fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, focus: bool) {
+fn order_front(
+    surface: &Surface,
+    id: NodeId,
+    window: &NSWindow,
+    activate: bool,
+    key: bool,
+    focus: bool,
+) {
     let app = NSApplication::sharedApplication(surface.mtm);
-    if focus && window.isMiniaturized() {
+    if window.isMiniaturized() {
+        let target = if id == ROOT_ID {
+            Target::Main
+        } else {
+            Target::Own(id)
+        };
+        crate::window_state::suspend_min_size(surface, target, window);
+    }
+    let can_become_key = window.canBecomeKeyWindow();
+    if needs_explicit_deminiaturize(focus, key, can_become_key) && window.isMiniaturized() {
         window.deminiaturize(None);
     }
     activation(app.isActive(), in_background(surface.mtm), activate, focus).apply(&app);
-    if key && window.canBecomeKeyWindow() {
+    if key && can_become_key {
         window.makeKeyAndOrderFront(None);
         became_key(surface, window);
     } else {
@@ -1767,7 +1809,7 @@ fn first_frame(surface: &Surface, id: NodeId) {
     let key = focus || (window.canBecomeKeyWindow() && activate);
     // The root has held the keyboard since the window was made (a field
     // the app focused meanwhile keeps it).
-    order_front(surface, &window, activate, key, focus);
+    order_front(surface, id, &window, activate, key, focus);
     with_watch(surface, id, |watch| {
         crate::window_state::shown(watch, &window)
     });
@@ -1851,6 +1893,18 @@ pub(crate) fn main_shown(surface: &Surface) {
     if let Some(window) = surface.root.ns().window() {
         crate::window_state::shown(&surface.window, &window);
     }
+}
+
+/// Restores the current content minimum after AppKit finishes
+/// deminiaturizing a window.
+pub(crate) fn restore_min_size(surface: &Surface, target: Target, window: &NSWindow) {
+    let id = match target {
+        Target::Main => ROOT_ID,
+        Target::Own(id) => id,
+    };
+    let min =
+        with_held(surface, id, |held| held.min_size.get()).unwrap_or_else(|| NSSize::new(0.0, 0.0));
+    window.setContentMinSize(min);
 }
 
 // --- Reports ------------------------------------------------------------------------------
@@ -2903,6 +2957,16 @@ mod tests {
             assert_eq!(activation(false, true, true, focus), Activation::None);
             assert_eq!(activation(false, false, false, focus), Activation::None);
         }
+    }
+
+    #[test]
+    fn key_capable_focus_uses_make_key_and_order_front_for_restore() {
+        // `makeKeyAndOrderFront:` restores a key-capable minimized window;
+        // an explicit `deminiaturize:` would overlap that Dock transaction.
+        assert!(!needs_explicit_deminiaturize(true, true, true));
+        assert!(needs_explicit_deminiaturize(true, false, true));
+        assert!(needs_explicit_deminiaturize(true, true, false));
+        assert!(!needs_explicit_deminiaturize(false, true, true));
     }
 
     #[test]

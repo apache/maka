@@ -38,7 +38,8 @@ pub(crate) enum PackageTarget {
     /// Linux (GTK): a directory with the runner, the bundle, a `.desktop`
     /// file and AppStream metainfo, and the same as a `.tar.gz`; with
     /// `--format appimage` also an AppImage, with `--format flatpak` a
-    /// Flatpak manifest (and bundle, with `flatpak-builder`).
+    /// Flatpak manifest (and bundle, with `flatpak-builder`), with
+    /// `--format deb` or `rpm` a Debian or RPM package.
     Linux,
     /// macOS (AppKit): a signed `.app` (ad hoc without `--sign`).
     Macos,
@@ -1525,7 +1526,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         }
     } else if options.format.is_linux() {
         if options.target != PackageTarget::Linux {
-            bail!("--format appimage and flatpak only apply to --target linux");
+            bail!("--format appimage, flatpak, deb and rpm only apply to --target linux");
         }
         if options.run {
             bail!(
@@ -2152,6 +2153,16 @@ fn package_linux(
                     ui::path(&options.out.join("flatpak").join(format!("{id}.yml")))
                 )),
             }
+        }
+        crate::android::Format::Deb => {
+            let step = ui::Step::start(format!("making the Debian package of {name}"));
+            let deb = crate::linux_pkg::deb(&dir, options.out, &store_app)?;
+            step.done(format!("packaged {}", ui::path(&deb)));
+        }
+        crate::android::Format::Rpm => {
+            let step = ui::Step::start(format!("making the RPM package of {name}"));
+            let rpm = crate::linux_pkg::rpm(&dir, options.out, &store_app)?;
+            step.done(format!("packaged {}", ui::path(&rpm)));
         }
         _ => {}
     }

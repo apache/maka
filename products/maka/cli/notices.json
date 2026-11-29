@@ -791,7 +791,7 @@
     "cargo:nsh-package@0.7.2 https://github.com/longbridge/nsh#3f8ecd8b3c55ad6274c6babbf7ee55c4cd4ae359 (adapted; third-party/nsh/crates/nsh-package)": "9cfa68b79426c72d163e6e8ce0ecfa86df848a6000a5d694c82903c42df9df41",
     "cargo:nsh-platform-apple@0.7.2 https://github.com/longbridge/nsh#708105de3c4e94eac4c7c49e2e931b0c3af55124 (adapted; third-party/nsh/crates/nsh-platform-apple)": "5ed3139cf0cae44551d007029e4e92ea18184ce82d4046643f37b4c4c5d0d536",
     "cargo:nsh-platform-linux@0.7.2 https://github.com/longbridge/nsh#708105de3c4e94eac4c7c49e2e931b0c3af55124 (adapted; third-party/nsh/crates/nsh-platform-linux)": "cae02cc37f542513a2ca1a7da4a0bc6bfc62a00a25a7418fa112be7288d0de40",
-    "cargo:nsh-platform-macos@0.7.2 https://github.com/longbridge/nsh#708105de3c4e94eac4c7c49e2e931b0c3af55124 (adapted; third-party/nsh/crates/nsh-platform-macos)": "cc1246523f2b14e0bd6eedb45e8ac09efaf93f07c8397b05e8b5592ecd38524f",
+    "cargo:nsh-platform-macos@0.7.2 https://github.com/longbridge/nsh#6556aa6b89a02cc867fa518f9153526ba5bf7eac (adapted; third-party/nsh/crates/nsh-platform-macos)": "0f37912d4c1eed2c70494ecc137dc52edcb33580db0046b099ccc4d54602379d",
     "cargo:nsh-platform-tui@0.7.2 https://github.com/longbridge/nsh#d01cd3cce6645391c65a379d6230c2d2e651d55f (adapted; third-party/nsh/crates/nsh-platform-tui)": "d6db8df5cf338323fde2cde93618146543f9f38842ce5676a46c9e31998f8457",
     "cargo:nsh-platform-windows@0.7.2 https://github.com/longbridge/nsh#708105de3c4e94eac4c7c49e2e931b0c3af55124 (adapted; third-party/nsh/crates/nsh-platform-windows)": "ba41d9b85d73e2a768021a6bb9ae3224e40b16d213af151fd39bc87192faf76b",
     "cargo:nsh-updater@0.7.2 https://github.com/longbridge/nsh#d01cd3cce6645391c65a379d6230c2d2e651d55f (adapted; third-party/nsh/crates/nsh-updater)": "526ea8a85017e80d9fbfcfabdc531c7810dee40c7b53e146d7c8174a4a61cc39",
@@ -1596,5 +1596,5 @@
     "npm:preact@11.0.0-beta.0 https://registry.npmjs.org/preact/-/preact-11.0.0-beta.0.tgz sha512-IcODoASASYwJ9kxz7+MJeiJhvLriwSb4y4mHIyxdgaRZp6kPUud7xytrk/6GZw8U3y6EFJaRb5wi9SrEK+8+lg==": "da4f7ecf86f57891c776c0bef60deac13ff94c989832f12b1b5df88826fdf5eb",
     "npm:zod@4.6.7 https://registry.npmjs.org/zod/-/zod-4.6.7.tgz sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==": "8d405b2be44c8f37150acc9a7b5f1cf6103ddc26b043e56d34625b1c45d3a2ff"
   },
-  "sha256": "d308271b481933430a79b33057d46527bbdf88f205ac4f57722f66f314ba9be0"
+  "sha256": "84f2374faeb50b9d81f7dac4e8b88993b4c1586bbe8894dbbd9892840e80c5a6"
 }
