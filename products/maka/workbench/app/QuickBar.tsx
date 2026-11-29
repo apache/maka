@@ -210,14 +210,16 @@ export function QuickFooter(props: {
       <Text style={{ ...hint(), flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: 'ellipsis' }}>
         {props.title}
       </Text>
-      <If when={props.onAction} else={<Text style={hint()}>{`${props.action} ↵`}</Text>}>
-        <Button
-          accessibilityLabel={props.action}
-          onPress={() => props.onAction?.()}
-          style={{ paddingHorizontal: 8, height: 26, justifyContent: 'center' }}
-        >
-          <Text style={{ ...hint(), color: C.secondary }}>{`${props.action} ↵`}</Text>
-        </Button>
+      <If when={props.action}>
+        <If when={props.onAction} else={<Text style={hint()}>{`${props.action} ↵`}</Text>}>
+          <Button
+            accessibilityLabel={props.action}
+            onPress={() => props.onAction?.()}
+            style={{ paddingHorizontal: 8, height: 26, justifyContent: 'center' }}
+          >
+            <Text style={{ ...hint(), color: C.secondary }}>{`${props.action} ↵`}</Text>
+          </Button>
+        </If>
       </If>
       {props.menu}
     </View>

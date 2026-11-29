@@ -398,6 +398,7 @@ export function QuickToolsSettings(props: {
   quick: QuickTools;
   input: SettingsPageInput | undefined;
   initialTool?: UiContributionRef | null;
+  exitTool?: (() => void) | undefined;
 }): JSX.Element {
   const { quick } = props;
   const selected = signal<UiContributionRef | null>(props.initialTool ?? null);
@@ -410,7 +411,7 @@ export function QuickToolsSettings(props: {
     list.select(item.key);
     selected.set(item);
   };
-  const close = () => tool.leave(() => selected.set(null));
+  const close = () => tool.leave(props.exitTool ?? (() => selected.set(null)));
   const parent = props.input?.settings;
   if (parent)
     cleanup(

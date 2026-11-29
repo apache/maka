@@ -2633,6 +2633,8 @@ mod tests {
         app.press_key("down").unwrap();
         app.press_key("mod+k").unwrap();
         app.wait_for("label:Search actions and settings").unwrap();
+        app.wait_for("label:Search tools or ask Maka").unwrap();
+        app.wait_for("text:Alpha Two").unwrap();
         app.press_key("down").unwrap();
         app.press_key("enter").unwrap();
         app.wait_for("label:Search quick tools").unwrap();
@@ -2642,16 +2644,23 @@ mod tests {
         app.press_key("enter").unwrap();
         app.wait_for("id:settings-highlight-BetaTwo").unwrap();
         app.press_key("escape").unwrap();
-        app.wait_for("label:Search tools or ask Maka").unwrap();
+        app.wait_for("label:Search actions and settings").unwrap();
         app.wait_for("text:Alpha").unwrap();
-        app.press_key("mod+k").unwrap();
         app.type_text("label:Search actions and settings", "gamma two")
             .unwrap();
         app.wait_for("label:Gamma › Gamma Two").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("id:settings-highlight-GammaTwo").unwrap();
         app.press_key("escape").unwrap();
-        app.wait_for("label:Search actions and settings").unwrap();
+        app.wait_for("label:Gamma › Gamma Two").unwrap();
         app.press_key("escape").unwrap();
-        app.wait_for("label:Search tools or ask Maka").unwrap();
+        assert!(
+            !app.screen()
+                .matches("label:Search actions and settings")
+                .unwrap()
+        );
+        app.press_key("z").unwrap();
+        app.wait_for("text:Alphaz").unwrap();
     }
 
     #[test]

@@ -28,6 +28,7 @@ import {
   View,
   type InputRef,
   type ViewRef,
+  type Signal,
 } from 'nsh';
 import { Button } from 'nsh/base';
 import { SettingsSearch } from './SettingsPage';
@@ -49,14 +50,15 @@ export function QuickActionSearch(props: {
   actions(): readonly PickerAction[];
   search?(): readonly PickerAction[];
   compact?: boolean;
+  palette?: { query: Signal<string>; active: Signal<string | null>; listHeight(): number };
   suspended?(): boolean;
   exit(): void;
 }) {
-  const query = signal('');
+  const query = props.palette?.query ?? signal('');
   const composing = signal(false);
   const blocked = () => composing() || props.suspended?.() || hasOpenModalSurface();
   const browsing = signal(false);
-  const active = signal<string | null>(null);
+  const active = props.palette?.active ?? signal<string | null>(null);
   const input = signal<InputRef | null>(null);
   const nodes = new Map<string, ViewRef>();
   const showing = () => !props.compact || browsing() || Boolean(query().trim());
@@ -90,11 +92,11 @@ export function QuickActionSearch(props: {
   };
   const pick = (row: PickerAction | undefined) => {
     if (!row || blocked()) return;
-    clear();
+    if (!props.palette) clear();
     row.run();
   };
   const escape = () => {
-    if (query() || browsing()) {
+    if (!props.palette && (query() || browsing())) {
       clear();
       input()?.focus();
     } else props.exit();
@@ -114,7 +116,7 @@ export function QuickActionSearch(props: {
   let focused = false;
   return (
     <View
-      style={{ paddingHorizontal: 12, paddingVertical: 6, gap: 4 }}
+      style={{ paddingHorizontal: props.palette ? 2 : 12, paddingVertical: 6, gap: 4 }}
       onLayout={() => {
         if (!focused) {
           focused = true;
@@ -135,7 +137,15 @@ export function QuickActionSearch(props: {
         onSubmit={() => pick(hits()[index()])}
       />
       <If when={showing()}>
-        <Scroll style={{ height: Math.min(220, Math.max(32, hits().length * 32)) }}>
+        <Scroll
+          style={{
+            height: Math.min(
+              props.palette?.listHeight() ?? 220,
+              220,
+              Math.max(32, hits().length * 32),
+            ),
+          }}
+        >
           <Each of={hits()} key={(row) => row.id}>
             {(row, i) => (
               <Button
