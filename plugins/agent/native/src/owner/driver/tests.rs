@@ -3849,7 +3849,7 @@ mod source_recovery {
             drop(exclusive);
             scheduler.changed().await?;
             let revision = owner.durable.frontier(run).await?.revision;
-            let waits = owner
+            let (waits, _) = owner
                 .schedule_ready_at(at(), ReadyCause::CapabilitySourceChanged)
                 .await?;
             assert!(waits.is_empty(), "busy recovery should not wait for admission");

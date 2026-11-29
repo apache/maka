@@ -17,13 +17,14 @@
  * under the License.
  */
 
-use super::super::scheduler::BackgroundGrant;
+use super::super::scheduler::{BackgroundGrant, Retry};
 use super::*;
 use maka_agent_facts::durable::{Fact, Terminal, UnixMillis};
 use maka_agent_state::{
     Change, Head,
     queue::{MessageResolution, QueueCommand, QueueEdit, RequestId},
 };
+use tokio::time::Instant;
 
 impl Owner {
     pub(in crate::owner) fn start_goals(self: &Arc<Self>) {
@@ -36,6 +37,7 @@ impl Owner {
             let mut queue = owner.store.subscribe_topic(maka_event_log::CommitTopic::Queue);
             let mut runs = owner.store.subscribe_topic(maka_event_log::CommitTopic::RunScheduling);
             let mut previous_error = None;
+            let mut retry: Option<Retry> = None;
             loop {
                 changes.borrow_and_update();
                 queue.borrow_and_update();
@@ -50,10 +52,18 @@ impl Owner {
                         (None, Some(error))
                     }
                 };
+                // A failed tick and a per-Goal error both leave no future deadline,
+                // so retain a bounded retry instead of letting select! sleep forever.
+                retry = if error.is_some() {
+                    Some(Retry::after_failure(retry, Instant::now()))
+                } else {
+                    None
+                };
                 if let Some(error) = &error
                     && previous_error.as_ref() != Some(error) { eprintln!("Goal: {error}"); }
                 previous_error = error;
                 drop(producer);
+                let retry_at = retry.map(Retry::at);
                 tokio::select! {
                     biased;
                     () = owner.stop.cancelled() => return,
@@ -64,6 +74,11 @@ impl Owner {
                     () = async {
                         if let Some(at) = deadline {
                             tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))).await;
+                        } else { std::future::pending::<()>().await; }
+                    } => {},
+                    () = async {
+                        if let Some(at) = retry_at {
+                            tokio::time::sleep_until(at).await;
                         } else { std::future::pending::<()>().await; }
                     } => {},
                 }

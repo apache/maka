@@ -44,6 +44,26 @@ impl Statement for Sql {
     }
 }
 
+struct Rows(&'static str);
+impl Statement for Rows {
+    type Value = usize;
+    type Output = usize;
+    fn execute(self, c: &rusqlite::Connection) -> Result<Prepared<usize>, StoreError> {
+        let changed = c.execute(self.0, [])?;
+        Ok(Prepared {
+            value: changed,
+            changed: changed > 0,
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(changed: usize) -> usize {
+        changed
+    }
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+
 async fn stop(rig: &Rig, session: &str, run: RunId) -> TestResult<Value> {
     let mut call = rig
         .client
@@ -702,5 +722,76 @@ async fn background_wakeups_and_continuation_preserve_inherited_skill_catalog() 
         Err(panic) => std::panic::resume_unwind(panic),
     }
     assert!(cleanup.is_empty(), "{cleanup:?}");
+    Ok(())
+}
+
+async fn wait_until(deadline: Duration, condition: impl Fn() -> bool) -> TestResult<()> {
+    let start = tokio::time::Instant::now();
+    while !condition() {
+        if start.elapsed() >= deadline {
+            return Err("condition was not met before the deadline".into());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+/// A corrupt derived schedule record makes `tick_goals` fail. Repairing it with raw
+/// SQL emits no notification, so only the producer's own retry timer can observe the
+/// recovery and release the retirement hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_goal_schedule_read_failure_retries_until_the_store_recovers() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let outcome = AssertUnwindSafe(tokio::time::timeout(
+        Duration::from_secs(30),
+        goal_retry_recovery(&mut rig),
+    ))
+    .catch_unwind()
+    .await;
+    let cleanup = rig.finish().await;
+    assert!(matches!(&outcome, Ok(Ok(Ok(())))), "{outcome:?}");
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    Ok(())
+}
+
+async fn goal_retry_recovery(rig: &mut Rig) -> TestResult<()> {
+    let session = rig
+        .start_configured(None, |config| config["goals"] = json!(true))
+        .await?;
+    rig.assemble(&session).await?;
+    let owner = rig
+        .captured
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("owner missing")?;
+    // The producer's first successful tick materializes the derived schedule record
+    // and clears the retirement hint.
+    wait_until(Duration::from_secs(5), || !owner.goals.keeps_host_awake()).await?;
+
+    let writer = rig.store.as_ref().unwrap().data_writer()?;
+    let corrupted = writer
+        .write(Rows(
+            "UPDATE plugin_data SET value_json='{}' \
+             WHERE package_id='maka.agent.goal' AND scope_id='profile' AND key LIKE '%schedule'",
+        ))
+        .await?;
+    assert_eq!(corrupted, 1, "expected exactly one Goal schedule record");
+    // Wake the producer without touching the retirement hint itself.
+    rig.store
+        .as_ref()
+        .unwrap()
+        .owned_root()?
+        .control_source_changed();
+    wait_until(Duration::from_secs(5), || owner.goals.keeps_host_awake()).await?;
+
+    let repaired = writer
+        .write(Rows(
+            "UPDATE plugin_data SET value_json='{\"sessions\":{}}' \
+             WHERE package_id='maka.agent.goal' AND scope_id='profile' AND key LIKE '%schedule'",
+        ))
+        .await?;
+    assert_eq!(repaired, 1, "expected exactly one Goal schedule record");
+    wait_until(Duration::from_secs(10), || !owner.goals.keeps_host_awake()).await?;
     Ok(())
 }
