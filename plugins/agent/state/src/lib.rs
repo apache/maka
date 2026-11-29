@@ -42,9 +42,9 @@ pub mod usage;
 pub use store::{
     Admission, AdmissionGuard, AnswerPage, CallerFence, CallerStatus, Change, CleanupFrontier,
     Commit, ContentBlob, DriverClaim, DriverDomain, DriverPurpose, Head, ImmutableContentBody,
-    LocalResult, ModelCleanupItem, NotificationAttention, NotificationState, PublicationRead,
-    ReadyCause, ReadyRun, RunObservation, SessionObligation, SessionQuiescence,
-    SessionQuiescenceGuard, StopOutcome, StopRun, Store,
+    LiveAuthority, LocalResult, ModelCleanupItem, NotificationAttention, NotificationState,
+    ProviderToolLookup, PublicationRead, ReadyCause, ReadyRun, RunObservation, SessionObligation,
+    SessionQuiescence, SessionQuiescenceGuard, StopOutcome, StopRun, Store,
 };
 
 pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[

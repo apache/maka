@@ -159,6 +159,10 @@ impl OpenOptions {
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.set_prepared_statement_cache_capacity(100);
         crate::content::register_sql_functions(&connection)?;
+        if !self.local() {
+            let cache_kib: i64 = if self.read_only { -4096 } else { -16384 };
+            connection.pragma_update(None, "cache_size", cache_kib)?;
+        }
         for (name, value) in &self.pragmas {
             connection.pragma_update(None, name, value)?;
         }

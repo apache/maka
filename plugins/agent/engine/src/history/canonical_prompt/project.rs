@@ -847,10 +847,10 @@ async fn decoded_json(
 }
 
 /// The only cross-message replay state is an arena-backed hash set of MCP ids.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct McpSet {
-    buckets: List,
-    len: usize,
+    pub(super) buckets: List,
+    pub(super) len: usize,
 }
 impl McpSet {
     async fn head(&self, store: &Store, key: [u8; 32]) -> io::Result<(usize, u64)> {

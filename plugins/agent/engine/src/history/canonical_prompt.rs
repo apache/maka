@@ -512,6 +512,25 @@ pub(crate) struct CapturedPrompt {
     pub media_arena: Option<CaptureArena>,
     pub media_entries: Vec<ExternalMediaEntry>,
 }
+
+/// Self-contained pre-system canonical prompt arena snapshot that can seed a
+/// successor step in O(1) without re-indexing prior messages.
+pub struct PromptPrefixState {
+    pub(crate) bytes: Arc<Vec<u8>>,
+    count: usize,
+    tail: u64,
+    last_non_system_stable: Option<bool>,
+    mcp: McpSet,
+    prefix: Sha256,
+    breakdown: PreparedContextBreakdown,
+}
+
+impl PromptPrefixState {
+    pub fn heap_bytes(&self) -> usize {
+        self.bytes.capacity() + std::mem::size_of::<Self>()
+    }
+}
+
 pub(crate) struct Builder {
     store: Store,
     cancellation: CancellationToken,
@@ -586,6 +605,40 @@ impl Builder {
     }
     pub fn has_media(&self) -> bool {
         self.breakdown.counts.media != 0
+    }
+    pub async fn snapshot_prefix(&self) -> io::Result<Option<PromptPrefixState>> {
+        if self.has_media() || !matches!(self.store.media, MediaBacking::None) || self.count == 0 {
+            return Ok(None);
+        }
+        let Some(bytes) = self.store.arena.snapshot_resident().await? else {
+            return Ok(None);
+        };
+        Ok(Some(PromptPrefixState {
+            bytes,
+            count: self.count,
+            tail: self.tail,
+            last_non_system_stable: self.last_non_system_stable,
+            mcp: self.mcp,
+            prefix: self.prefix.clone(),
+            breakdown: self.breakdown.clone(),
+        }))
+    }
+    pub async fn from_prefix(
+        arena: CaptureArena,
+        resources: ModelPreparationResources,
+        preparation: Arc<RequestPreparation>,
+        cancellation: CancellationToken,
+        state: &PromptPrefixState,
+    ) -> io::Result<Self> {
+        arena.append_prefix_bytes(state.bytes.clone()).await?;
+        let mut builder = Self::new(arena, resources, preparation, cancellation)?;
+        builder.count = state.count;
+        builder.tail = state.tail;
+        builder.last_non_system_stable = state.last_non_system_stable;
+        builder.mcp = state.mcp;
+        builder.prefix = state.prefix.clone();
+        builder.breakdown = state.breakdown.clone();
+        Ok(builder)
     }
     pub fn resident_bytes() -> usize {
         std::mem::size_of::<Self>() + std::mem::size_of::<Directory>() + 4096

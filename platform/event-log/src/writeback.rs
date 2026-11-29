@@ -326,23 +326,26 @@ pub(crate) fn commit(
     })
 }
 
+fn exec_cached(connection: &Connection, sql: &str) -> Result<(), rusqlite::Error> {
+    connection.prepare_cached(sql)?.execute([])?;
+    Ok(())
+}
+
 fn transaction(
     connection: &Connection,
     requests: &mut [Request],
     validate: &(impl Fn() -> Result<(), StoreError> + Sync),
 ) -> Result<bool, Aborted> {
     validate().map_err(Aborted::rejected)?;
-    connection
-        .execute_batch("BEGIN IMMEDIATE")
-        .map_err(|error| Aborted {
-            cause: Arc::new(error.into()),
-            unknown: false,
-            reusable: connection.is_autocommit() && validate().is_ok(),
-        })?;
+    exec_cached(connection, "BEGIN IMMEDIATE").map_err(|error| Aborted {
+        cause: Arc::new(error.into()),
+        unknown: false,
+        reusable: connection.is_autocommit() && validate().is_ok(),
+    })?;
     let prepared =
         panic::catch_unwind(AssertUnwindSafe(|| prepare(connection, requests, validate)));
     match prepared {
-        Ok(Ok(true)) => match connection.execute_batch("COMMIT") {
+        Ok(Ok(true)) => match exec_cached(connection, "COMMIT") {
             Ok(()) => Ok(true),
             Err(error) => Err(abort(
                 connection,
@@ -374,7 +377,7 @@ fn transaction(
 
 fn rollback(connection: &Connection) -> Result<(), rusqlite::Error> {
     if !connection.is_autocommit() {
-        connection.execute_batch("ROLLBACK")?;
+        exec_cached(connection, "ROLLBACK")?;
     }
     Ok(())
 }
@@ -411,19 +414,19 @@ fn prepare(
     let isolate = requests.len() > 1;
     for request in requests.iter_mut() {
         if isolate {
-            connection.execute_batch("SAVEPOINT durable_request")?;
+            exec_cached(connection, "SAVEPOINT durable_request")?;
         }
         match request.prepare(connection) {
             Ok(written) => {
                 if isolate {
-                    connection.execute_batch("RELEASE durable_request")?;
+                    exec_cached(connection, "RELEASE durable_request")?;
                 }
                 changed |= written;
             }
             Err(error) if request.isolated_rejection(&error) => {
                 if isolate {
-                    connection
-                        .execute_batch("ROLLBACK TO durable_request; RELEASE durable_request")?;
+                    exec_cached(connection, "ROLLBACK TO durable_request")?;
+                    exec_cached(connection, "RELEASE durable_request")?;
                 }
                 request.reject(error, isolate);
             }

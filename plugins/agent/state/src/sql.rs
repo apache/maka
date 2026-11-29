@@ -32,7 +32,19 @@ pub(crate) use model_evidence::validate_envelope as validate_private_partial_env
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::collections::BTreeSet;
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
+
+thread_local! {
+    static SPEC_CACHE: RefCell<HashMap<(String, u64), Arc<RunSpec>>> =
+        RefCell::new(HashMap::new());
+    static SURFACE_CACHE: RefCell<
+        HashMap<(String, u64), Arc<maka_agent_facts::composition::CompositionSurface>>,
+    > = RefCell::new(HashMap::new());
+}
 
 pub(crate) const HEADER_SCHEMA_VERSION: u32 = 2;
 
@@ -108,6 +120,8 @@ fn limit(limit: u32) -> Result<u32, StoreError> {
     }
     Ok(limit)
 }
+type BatchBlobs = HashMap<String, (i64, u64, Option<Arc<[u8]>>)>;
+
 fn put(c: &Connection, blob: &ContentBlob) -> Result<i64, StoreError> {
     blob.store(c)
 }
@@ -120,18 +134,45 @@ fn content_id(c: &Connection, reference: &ContentRef) -> Result<i64, StoreError>
         .optional()?
         .ok_or_else(|| invalid("missing canonical content"))
 }
-pub(crate) fn pin(c: &Connection, run: RunId, reference: &ContentRef) -> Result<(), StoreError> {
+fn content_id_cached(
+    c: &Connection,
+    batch: &BatchBlobs,
+    reference: &ContentRef,
+) -> Result<i64, StoreError> {
+    reference.validate().map_err(invalid)?;
+    if let Some(&(id, bytes, _)) = batch.get(&reference.digest)
+        && bytes == reference.bytes
+    {
+        return Ok(id);
+    }
+    content_id(c, reference)
+}
+fn pin_id(c: &Connection, run: RunId, id: i64) -> Result<(), StoreError> {
     c.prepare_cached(
         "INSERT INTO agent_content_pins(run,content_id) VALUES(?,?) ON CONFLICT DO NOTHING",
     )?
-    .execute(params![run.to_string(), content_id(c, reference)?])?;
+    .execute(params![run.to_string(), id])?;
     Ok(())
 }
-fn insert_blobs(c: &Connection, blobs: Vec<ContentBlob>) -> Result<(), StoreError> {
+pub(crate) fn pin(c: &Connection, run: RunId, reference: &ContentRef) -> Result<(), StoreError> {
+    pin_id(c, run, content_id(c, reference)?)
+}
+fn pin_cached(
+    c: &Connection,
+    batch: &BatchBlobs,
+    run: RunId,
+    reference: &ContentRef,
+) -> Result<(), StoreError> {
+    pin_id(c, run, content_id_cached(c, batch, reference)?)
+}
+fn insert_blobs(c: &Connection, blobs: Vec<ContentBlob>) -> Result<BatchBlobs, StoreError> {
+    let mut inserted = HashMap::with_capacity(blobs.len());
     for blob in blobs {
-        put(c, &blob)?;
+        let id = put(c, &blob)?;
+        let raw = blob.memory_arc();
+        inserted.insert(blob.reference.digest, (id, blob.reference.bytes, raw));
     }
-    Ok(())
+    Ok(inserted)
 }
 pub(super) fn decode<T: DeserializeOwned>(
     c: &Connection,
@@ -141,6 +182,41 @@ pub(super) fn decode<T: DeserializeOwned>(
     let bytes =
         content::read(c, &reference.digest)?.ok_or_else(|| invalid("missing canonical bytes"))?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+fn decode_cached<T: DeserializeOwned>(
+    c: &Connection,
+    batch: &BatchBlobs,
+    reference: &ContentRef,
+) -> Result<T, StoreError> {
+    reference.validate().map_err(invalid)?;
+    if let Some((_, bytes, Some(raw))) = batch.get(&reference.digest)
+        && *bytes == reference.bytes
+    {
+        return Ok(serde_json::from_slice(raw)?);
+    }
+    decode(c, reference)
+}
+fn decode_surface_cached(
+    c: &Connection,
+    batch: &BatchBlobs,
+    reference: &ContentRef,
+) -> Result<Arc<maka_agent_facts::composition::CompositionSurface>, StoreError> {
+    content_id_cached(c, batch, reference)?;
+    let key = (reference.digest.clone(), reference.bytes);
+    if let Some(cached) = SURFACE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Ok(cached);
+    }
+    let value: maka_agent_facts::composition::CompositionSurface =
+        decode_cached(c, batch, reference)?;
+    let value = Arc::new(value);
+    SURFACE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&value));
+    });
+    Ok(value)
 }
 /// Fail-closed extraction of `payload.instructionsRef` from an owned external task descriptor.
 /// Absent or `null` `payload` / `instructionsRef` returns `Ok(None)`; malformed JSON or a
@@ -242,19 +318,129 @@ fn with_owned_content_sql<T>(
     consume(bytes)
 }
 
-fn spec(c: &Connection, run: RunId) -> Result<(RunSpec, ContentRef), StoreError> {
-    let (v,digest,bytes):(u32,String,Vec<u8>)=c.prepare_cached("SELECT r.schema_version,c.content_sha256,maka_content_bytes(c.payload,c.encoding) FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?")?.query_row([run.to_string()],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(||invalid("Run not found"))?;
+pub(crate) fn spec(c: &Connection, run: RunId) -> Result<(RunSpec, ContentRef), StoreError> {
+    let run_str = run.to_string();
+    let (v, digest, logical_bytes): (u32, String, i64) = c
+        .prepare_cached(
+            "SELECT r.schema_version,c.content_sha256,COALESCE(c.logical_bytes,length(c.payload))
+             FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
+        )?
+        .query_row([&run_str], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?
+        .ok_or_else(|| invalid("Run not found"))?;
     version(v)?;
+    let bytes_len = u64::try_from(logical_bytes)
+        .map_err(|_| invalid("canonical content length exceeds u64"))?;
+    let key = (digest.clone(), bytes_len);
+    if let Some(cached) = SPEC_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Ok((
+            (*cached).clone(),
+            ContentRef {
+                digest,
+                bytes: bytes_len,
+            },
+        ));
+    }
+    let bytes: Vec<u8> = c
+        .prepare_cached(
+            "SELECT maka_content_bytes(c.payload,c.encoding)
+             FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
+        )?
+        .query_row([&run_str], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| invalid("Run not found"))?;
+    let actual_len =
+        u64::try_from(bytes.len()).map_err(|_| invalid("canonical content length exceeds u64"))?;
+    if actual_len != bytes_len {
+        return Err(invalid("canonical spec byte length mismatch"));
+    }
     let value: RunSpec = serde_json::from_slice(&bytes)?;
     version(value.schema_version)?;
+    SPEC_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, Arc::new(value.clone()));
+    });
     Ok((
         value,
         ContentRef {
             digest,
-            bytes: u64::try_from(bytes.len())
-                .map_err(|_| invalid("canonical content length exceeds u64"))?,
+            bytes: actual_len,
         },
     ))
+}
+
+pub(crate) fn check_live_header(
+    c: &Connection,
+    run: RunId,
+    allow_stopped: bool,
+    expected_spec: Option<&ContentRef>,
+) -> Result<Option<(RunSpec, ContentRef)>, StoreError> {
+    let run_str = run.to_string();
+    let header: Option<(u32, bool, bool, Option<String>)> = c
+        .prepare_cached(
+            "SELECT schema_version, local, stopped, terminal FROM agent_runs WHERE run=?",
+        )?
+        .query_row([&run_str], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let (schema_version, local, stopped, terminal) =
+        header.ok_or_else(|| invalid("Run indexes are absent; explicit rebuild required"))?;
+    if schema_version != HEADER_SCHEMA_VERSION {
+        return Err(invalid(
+            "Run indexes have an old projection schema; rebuild required",
+        ));
+    }
+    if !local || (!allow_stopped && stopped) || terminal.is_some() {
+        return Err(invalid("Run is no longer executable"));
+    }
+    if let Some(expected) = expected_spec {
+        let meta: Option<(u32, String, u64)> = c
+            .prepare_cached(
+                "SELECT r.schema_version, c.content_sha256, COALESCE(c.logical_bytes, length(c.payload))
+                 FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
+            )?
+            .query_row([&run_str], |r| Ok((r.get(0)?, r.get(1)?, column_u64(r, 2)?)))
+            .optional()?;
+        let (v, digest, bytes) = meta.ok_or_else(|| invalid("Run not found"))?;
+        version(v)?;
+        if digest == expected.digest && bytes == expected.bytes {
+            return Ok(None);
+        }
+    }
+    let (loaded_spec, spec_ref) = spec(c, run)?;
+    if !matches!(loaded_spec.origin, RunOrigin::Local) {
+        return Err(invalid("Run is no longer executable"));
+    }
+    Ok(Some((loaded_spec, spec_ref)))
+}
+
+pub(crate) fn read_provider_tool_state(
+    c: &Connection,
+    run: RunId,
+    attempt: ModelAttemptId,
+    call_id: &str,
+) -> Result<(Option<Attempt>, Option<Tool>), StoreError> {
+    let run_str = run.to_string();
+    let attempt_body: Option<String> = c
+        .prepare_cached("SELECT body FROM agent_attempts WHERE run=? AND key=?")?
+        .query_row(params![&run_str, attempt.to_string()], |row| row.get(0))
+        .optional()?;
+    let loaded_attempt = attempt_body
+        .map(|body| serde_json::from_str::<Attempt>(&body))
+        .transpose()?;
+    let tool_key = format!("{attempt}:{call_id}");
+    let tool_body: Option<String> = c
+        .prepare_cached("SELECT body FROM agent_tools WHERE run=? AND key=?")?
+        .query_row(params![&run_str, tool_key], |row| row.get(0))
+        .optional()?;
+    let loaded_tool = tool_body
+        .map(|body| serde_json::from_str::<Tool>(&body))
+        .transpose()?;
+    Ok((loaded_attempt, loaded_tool))
 }
 pub(crate) fn exists(c: &Connection, run: RunId) -> Result<bool, StoreError> {
     Ok(
@@ -904,6 +1090,7 @@ fn persist_known(
 }
 fn validate_request(
     c: &Connection,
+    batch: &BatchBlobs,
     view: &RunView,
     step: StepId,
     reference: &ContentRef,
@@ -914,18 +1101,17 @@ fn validate_request(
         .prepare_cached("SELECT run,content_id FROM agent_request_specs WHERE step=?")?
         .query_row([step.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    let id = content_id(c, reference)?;
+    let id = content_id_cached(c, batch, reference)?;
     if existing
         .as_ref()
         .is_some_and(|(run, content)| *run != view.run.to_string() || *content != id)
     {
         return Err(StoreError::EventConflict);
     }
-    let request: RequestSpec = decode(c, reference)?;
+    let request: RequestSpec = decode_cached(c, batch, reference)?;
     version(request.schema_version)?;
     request.accounting.validate().map_err(invalid)?;
-    let surface: maka_agent_facts::composition::CompositionSurface =
-        decode(c, &request.composition.surface)?;
+    let surface = decode_surface_cached(c, batch, &request.composition.surface)?;
     request.composition.validate(&surface).map_err(invalid)?;
     let fallback = if proactive {
         compaction::validate_proactive_request(c, view, &request, &surface)?;
@@ -987,7 +1173,7 @@ fn validate_request(
         }
     }
     for reference in request.content_refs() {
-        pin(c, view.run, reference)?;
+        pin_cached(c, batch, view.run, reference)?;
     }
     if !proactive
         && adjudications.is_empty()
@@ -1100,10 +1286,13 @@ fn validate_request_lineage(
     use maka_agent_facts::context::ModelPurpose;
     crate::store::fallback::validate_codex_fallback(c, view, incoming)?;
     let previous = view.current_step.map(|step| {
-        let (schema, original, purpose, recovery): (u32, String, String, Option<String>) = c.query_row(
-            "SELECT json_extract(maka_content_text(b.payload,b.encoding),'$.schemaVersion'),json_extract(maka_content_text(b.payload,b.encoding),'$.step'),json_extract(maka_content_text(b.payload,b.encoding),'$.accounting.purpose'),json_extract(maka_content_text(b.payload,b.encoding),'$.compactionRecovery') FROM agent_request_specs r JOIN contents b ON b.id=r.content_id WHERE r.run=? AND r.step=?",
-            params![view.run.to_string(), step.to_string()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
-        )?;
+        let (schema, original, purpose, recovery): (u32, String, String, Option<String>) = c
+            .prepare_cached(
+                "SELECT json_extract(maka_content_text(b.payload,b.encoding),'$.schemaVersion'),json_extract(maka_content_text(b.payload,b.encoding),'$.step'),json_extract(maka_content_text(b.payload,b.encoding),'$.accounting.purpose'),json_extract(maka_content_text(b.payload,b.encoding),'$.compactionRecovery') FROM agent_request_specs r JOIN contents b ON b.id=r.content_id WHERE r.run=? AND r.step=?",
+            )?
+            .query_row(params![view.run.to_string(), step.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
         version(schema)?;
         if identity::<StepId>(original)? != step { return Err(invalid("current request belongs to another Step")); }
         let purpose: ModelPurpose = identity(purpose)?;
@@ -1265,33 +1454,45 @@ fn validate_cell_recovery(
     }
     Ok(())
 }
+#[allow(clippy::too_many_arguments)]
 fn record_known(
     c: &Connection,
+    batch: &BatchBlobs,
     spec: &RunSpec,
     owner_json: &str,
     admission_sequence: Option<u64>,
     fact: &RecordedFact,
+    precomputed: Option<&ContentBlob>,
+    attempts: Option<&std::collections::BTreeMap<ModelAttemptId, Attempt>>,
+    history_cursor: &mut Option<crate::session_history::HistoryBatchCursor>,
 ) -> Result<u64, StoreError> {
-    let body = ContentBlob::json(fact)?;
-    let id = put(c, &body)?;
+    let owned_body;
+    let body = match precomputed {
+        Some(blob) => blob,
+        None => {
+            owned_body = ContentBlob::json(fact)?;
+            &owned_body
+        }
+    };
+    let id = put(c, body)?;
     c.prepare_cached("INSERT INTO agent_facts(id,run,revision,schema_version,at,body_content_id) VALUES(?,?,?,?,?,?)")?.execute(params![fact.id.to_string(),fact.run.to_string(),signed(fact.revision)?,fact.schema_version,fact.at.0,id])?;
     let sequence = u64::try_from(c.last_insert_rowid())
         .map_err(|_| invalid("canonical fact sequence exceeds u64"))?;
     let admission_seq = admission_sequence.unwrap_or(sequence);
-    pin(c, fact.run, &body.reference)?;
+    pin_id(c, fact.run, id)?;
     for reference in fact.fact.content_refs() {
-        pin(c, fact.run, reference)?;
+        pin_cached(c, batch, fact.run, reference)?;
     }
     if let Fact::ExternalTaskPrepared { descriptor, .. }
     | Fact::ExternalTaskBound { descriptor, .. } = &fact.fact
         && let Some(instr_ref) = external_task_instructions_ref(c, fact.run, descriptor)?
     {
-        pin(c, fact.run, &instr_ref)?;
+        pin_cached(c, batch, fact.run, &instr_ref)?;
     }
     if let Fact::StepPrepared { step, request, .. }
     | Fact::ProactiveSummaryPrepared { step, request, .. } = &fact.fact
     {
-        c.prepare_cached("INSERT INTO agent_request_specs(step,run,content_id) VALUES(?,?,?) ON CONFLICT(step) DO NOTHING")?.execute(params![step.to_string(),fact.run.to_string(),content_id(c,request)?])?;
+        c.prepare_cached("INSERT INTO agent_request_specs(step,run,content_id) VALUES(?,?,?) ON CONFLICT(step) DO NOTHING")?.execute(params![step.to_string(),fact.run.to_string(),content_id_cached(c,batch,request)?])?;
     }
     if let Fact::ModelAttemptPrepared { attempt, step }
     | Fact::ProactiveSummaryPrepared { attempt, step, .. } = &fact.fact
@@ -1331,6 +1532,8 @@ fn record_known(
         sequence,
         &body.reference.digest,
         fact,
+        attempts,
+        history_cursor,
     )?;
     Ok(sequence)
 }
@@ -1340,16 +1543,6 @@ fn fact_sequence(c: &Connection, fact: &RecordedFact) -> Result<u64, StoreError>
             column_u64(row, 0)
         })
         .map_err(StoreError::from)
-}
-
-fn index_catalog_only(
-    c: &Connection,
-    spec: &RunSpec,
-    fact: &RecordedFact,
-    sequence: u64,
-) -> Result<(), StoreError> {
-    crate::session_catalog::index_fact(c, spec, fact, sequence)?;
-    Ok(())
 }
 
 fn index_non_recall(
@@ -1507,12 +1700,12 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
     if let Some(guard) = &admission.guard {
         guard.validate(c, admission.run, &view.spec)?;
     }
-    insert_blobs(c, admission.contents)?;
+    let batch_blobs = insert_blobs(c, admission.contents)?;
     let id = put(c, &blob)?;
     let owner_json = serde_json::to_string(&view.spec.owner)?;
     c.prepare_cached("INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,?,?,?,?)")?.execute(params![admission.run.to_string(),SCHEMA_VERSION,&owner_json,view.spec.session_id,id])?;
     for reference in view.spec.content_refs() {
-        pin(c, view.run, reference)?;
+        pin_cached(c, &batch_blobs, view.run, reference)?;
     }
     let recorded = RecordedFact {
         schema_version: SCHEMA_VERSION,
@@ -1523,7 +1716,18 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         fact: expected,
     };
     view.apply(&recorded)?;
-    let sequence = record_known(c, &view.spec, &owner_json, None, &recorded)?;
+    let mut history_cursor = None;
+    let sequence = record_known(
+        c,
+        &batch_blobs,
+        &view.spec,
+        &owner_json,
+        None,
+        &recorded,
+        None,
+        Some(&view.attempts),
+        &mut history_cursor,
+    )?;
     crate::artifacts::admit(c, view.run, &view.spec, recorded.id)?;
     crate::session_history::index_retained_known(
         c,
@@ -1544,7 +1748,13 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
             admission.at,
         )?;
     }
-    index_catalog_only(c, &view.spec, &recorded, sequence)?;
+    crate::session_catalog::index_batch(
+        c,
+        &view.spec,
+        &owner_json,
+        sequence,
+        &[(&recorded, sequence)],
+    )?;
     persist_known(c, &view, sequence, &owner_json)?;
     crate::usage::index_fact(c, &view.spec, &recorded, sequence)?;
     // A compaction or handoff continues earlier work; what waits after a user
@@ -1570,6 +1780,7 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
 }
 pub(crate) struct AppendMaterial<'a> {
     pub contents: Vec<ContentBlob>,
+    pub precomputed_facts: Vec<(u64, ContentBlob)>,
     pub artifacts: &'a crate::artifacts::ArtifactBatch,
 }
 
@@ -1584,6 +1795,7 @@ pub(crate) fn append(
 ) -> Result<(Commit, bool), StoreError> {
     let AppendMaterial {
         contents,
+        precomputed_facts,
         artifacts,
     } = material;
     if changes.is_empty() {
@@ -1774,12 +1986,13 @@ pub(crate) fn append(
         }
     }
     crate::external_publication::validate_batch(&view, changes)?;
-    insert_blobs(c, contents)?;
+    let batch_blobs = insert_blobs(c, contents)?;
     let owner_json = serde_json::to_string(&view.spec.owner)?;
-    let mut facts = Vec::new();
-    let mut sequences = Vec::new();
-    let mut persisted_external = Vec::new();
+    let mut facts = Vec::with_capacity(changes.len());
+    let mut sequences = Vec::with_capacity(changes.len());
+    let mut persisted_external = Vec::with_capacity(changes.len());
     let mut consumed_steering = None;
+    let mut history_cursor = None;
     for (index, change) in changes.iter().enumerate() {
         if change.fact.is_admission() {
             view.check_effect_admission()?;
@@ -1873,7 +2086,7 @@ pub(crate) fn append(
         } = &change.fact
         {
             let (prepared, fallback) =
-                validate_request(c, &view, *step, request, adjudications, false)?;
+                validate_request(c, &batch_blobs, &view, *step, request, adjudications, false)?;
             if let Some(consume) = steering {
                 if prepared.summary_repair_of.is_some() || fallback.is_some() {
                     return Err(invalid(
@@ -1890,7 +2103,7 @@ pub(crate) fn append(
             }
         }
         if let Fact::ProactiveSummaryPrepared { step, request, .. } = &change.fact {
-            validate_request(c, &view, *step, request, &[], true)?;
+            validate_request(c, &batch_blobs, &view, *step, request, &[], true)?;
         }
         if let Fact::ToolResultAccepted {
             result,
@@ -1914,12 +2127,20 @@ pub(crate) fn append(
             fact: change.fact.clone(),
         };
         view.apply(&recorded)?;
+        let precomputed = precomputed_facts
+            .get(index)
+            .filter(|(rev, _)| *rev == recorded.revision)
+            .map(|(_, blob)| blob);
         let sequence = record_known(
             c,
+            &batch_blobs,
             &view.spec,
             &owner_json,
             Some(admission_sequence),
             &recorded,
+            precomputed,
+            Some(&view.attempts),
+            &mut history_cursor,
         )?;
         match &recorded.fact {
             Fact::StopRequested { diagnostic, .. } => {
@@ -1968,6 +2189,7 @@ pub(crate) fn append(
         return Err(invalid("steering consumption requires StepPrepared"));
     }
     crate::artifacts::append(c, run, &facts, artifacts)?;
+    let mut catalog_items = Vec::with_capacity(facts.len());
     for ((fact, &sequence), external) in facts
         .iter()
         .zip(sequences.iter())
@@ -1981,8 +2203,15 @@ pub(crate) fn append(
             sequence,
             external.as_ref(),
         )?;
-        index_catalog_only(c, &view.spec, fact, sequence)?;
+        catalog_items.push((fact, sequence));
     }
+    crate::session_catalog::index_batch(
+        c,
+        &view.spec,
+        &owner_json,
+        admission_sequence,
+        &catalog_items,
+    )?;
     persist_known(c, &view, admission_sequence, &owner_json)?;
     for ((fact, &sequence), external) in facts
         .iter()
@@ -2160,10 +2389,12 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
                 adjudications,
             } = &recorded.fact
             {
-                validate_request(c, &view, *step, request, adjudications, false)?;
+                let empty_blobs = BatchBlobs::new();
+                validate_request(c, &empty_blobs, &view, *step, request, adjudications, false)?;
             }
             if let Fact::ProactiveSummaryPrepared { step, request, .. } = &recorded.fact {
-                validate_request(c, &view, *step, request, &[], true)?;
+                let empty_blobs = BatchBlobs::new();
+                validate_request(c, &empty_blobs, &view, *step, request, &[], true)?;
             }
             model_evidence::validate_control(c, &view, &recorded.fact)?;
             model_evidence::validate_partial(c, &view, &recorded)?;

@@ -117,7 +117,7 @@ pub(super) fn owned_content(
         }
     }
 }
-pub(super) fn notifications(
+pub(crate) fn notifications(
     c: &Connection,
     run: RunId,
     after: Option<FactId>,

@@ -52,6 +52,7 @@ pub(super) struct FrozenMaterializer {
     pub provider: maka_model::ProviderConfig,
     pub budget: maka_agent_facts::context::PreparedContextBreakdown,
     pub memory: Option<Arc<maka_agent_facts::memory::MemoryProjection>>,
+    pub tool_digest_checked: std::sync::OnceLock<()>,
 }
 impl FrozenMaterializer {
     pub async fn authorize_current(
@@ -65,10 +66,48 @@ impl FrozenMaterializer {
             biased;
             _=cancellation.cancelled()=>Err(RunError::Cancelled),
             result=async{
-                maka_agent_authority::permissions::Access::live_configuration(self.access.as_ref()).await?;
-                let model=self.model_source.capture().await?;
-                self.access.authorize_request_tools(&self.request,&self.surface,&model,cancellation).await?;
-                let model=self.model_source.capture().await?;
+                let owner = self.access.owner().map_err(RunError::InvalidInput)?;
+                owner
+                    .require_execution(&self.access.execution().session_id)
+                    .await
+                    .map_err(RunError::InvalidInput)?;
+                let (current, authority) = self
+                    .access
+                    .live_authority_fast(
+                        false,
+                        None,
+                        true,
+                        Some(self.access.spec().tool_selection.clone()),
+                    )
+                    .await?;
+                let selection = match owner.cached_selection_snapshot(&self.access.spec().tool_selection) {
+                    Some(snapshot) => snapshot,
+                    None => {
+                        owner
+                            .selection_snapshot(
+                                &owner.durable,
+                                self.access.execution().run_id,
+                                &self.access.spec().tool_selection,
+                            )
+                            .await?
+                    }
+                };
+                if self.tool_digest_checked.get().is_none() {
+                    crate::owner::driver::validate_tool_digest(&self.request, &self.surface)?;
+                    let _ = self.tool_digest_checked.set(());
+                }
+                let model = self.model_source.capture().await?;
+                self.access
+                    .authorize_request_tools_with_live(
+                        &self.request,
+                        &self.surface,
+                        &model,
+                        &current,
+                        selection,
+                        true,
+                        cancellation,
+                    )
+                    .await?;
                 validate_model_input_policy(&self.provenance,&model)?;
                 let recovery=&self.recovery;
                 let binding=self.executor.binding(&model.provider)?;
@@ -79,7 +118,18 @@ impl FrozenMaterializer {
                     ||recovery.contract!=original_recovery_contract(&binding,&model.provider,&self.surface.tools,self.frozen.operation){
                     return Err(unsupported("current-frozen-model-dispatch-contract"));
                 }
-                self.access.authorize_request_memory(&self.request,&model,&self.budget, self.memory.as_deref()).await
+                let reads = authority
+                    .memory_reads
+                    .ok_or_else(|| crate::owner::driver::source_authority_changed("missing memory read check"))?;
+                self.access
+                    .authorize_request_memory_with_reads(
+                        &self.request,
+                        &model,
+                        &self.budget,
+                        self.memory.as_deref(),
+                        reads,
+                    )
+                    .await
             }=>result,
         };
         match result {
@@ -107,24 +157,37 @@ impl FrozenMaterializer {
         prepared: Option<Box<PreparedPrompt>>,
     ) -> Result<(PreparedPrompt, ModelRequest), RunError> {
         let mut prompt = prepared.map(|prepared| *prepared);
+        let had_prepared = prompt.is_some();
         let result = async {
-            self.authorize_current(cancellation).await?;
+            if had_prepared {
+                // The caller immediately enters executor.stream_with_source, which runs
+                // source.frozen.authorize() before auth resolution and before any network I/O.
+                if cancellation.is_cancelled() {
+                    return Err(RunError::Cancelled);
+                }
+            } else {
+                self.authorize_current(cancellation).await?;
+            }
             let source = preparation::ContentSource::Live {
                 history: &self.history,
                 cut: &self.cut,
             };
             if prompt.is_some() {
                 // The same publication produced these text-only bytes and the retained
-                // wire. Authenticate them without staging a second prompt under active quota.
-                preparation::verify_prompt_content(
-                    &self.resources,
-                    source,
-                    self.run,
-                    &self.frozen.prompt,
-                    &self.frozen.prompt_chunks,
-                    cancellation,
-                )
-                .await?;
+                // wire. Authenticate its durable refs without decompressing every chunk
+                // back out of SQLite; wire identity and budget are checked below.
+                self.frozen
+                    .prompt
+                    .validate()
+                    .map_err(|reason| RunError::InvalidInput(reason.into()))?;
+                self.history
+                    .verify_prompt_refs(
+                        &self.cut,
+                        self.run,
+                        &self.frozen.prompt,
+                        &self.frozen.prompt_chunks,
+                    )
+                    .await?;
             } else {
                 prompt = Some(
                     self.frozen
@@ -178,7 +241,9 @@ impl FrozenMaterializer {
             if rebuilt.context_breakdown != self.budget {
                 return Err(unsupported("frozen-budget-signature"));
             }
-            self.authorize_current(cancellation).await?;
+            if !had_prepared {
+                self.authorize_current(cancellation).await?;
+            }
             Ok(rebuilt.request)
         }
         .await;

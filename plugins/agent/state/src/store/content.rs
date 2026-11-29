@@ -39,10 +39,13 @@ pub struct ContentBlob {
     pub(crate) reference: ContentRef,
     body: Body,
 }
+const RETAIN_RAW_DECODE_MAX_BYTES: usize = 16 * 1024;
+
 #[derive(Clone)]
 enum Body {
     Memory(Arc<[u8]>),
     Encoded {
+        raw: Option<Arc<[u8]>>,
         payload: Arc<[u8]>,
         encoding: i64,
         logical_bytes: Option<i64>,
@@ -68,7 +71,17 @@ impl ContentBlob {
     pub fn memory_bytes(&self) -> Option<&[u8]> {
         match &self.body {
             Body::Memory(bytes) => Some(bytes),
-            Body::Encoded { .. } | Body::Prepared(_) => None,
+            Body::Encoded {
+                raw: Some(bytes), ..
+            } => Some(bytes),
+            Body::Encoded { raw: None, .. } | Body::Prepared(_) => None,
+        }
+    }
+    pub(crate) fn memory_arc(&self) -> Option<Arc<[u8]>> {
+        match &self.body {
+            Body::Memory(bytes) => Some(bytes.clone()),
+            Body::Encoded { raw, .. } => raw.clone(),
+            Body::Prepared(_) => None,
         }
     }
     pub(crate) fn needs_encode(&self) -> bool {
@@ -86,7 +99,13 @@ impl ContentBlob {
             std::borrow::Cow::Borrowed(_) => bytes.clone(),
             std::borrow::Cow::Owned(owned) => owned.into(),
         };
+        let raw = if bytes.len() <= RETAIN_RAW_DECODE_MAX_BYTES {
+            Some(bytes.clone())
+        } else {
+            None
+        };
         self.body = Body::Encoded {
+            raw,
             payload,
             encoding: encoded.encoding,
             logical_bytes: encoded.logical_bytes,
@@ -129,6 +148,7 @@ impl ContentBlob {
         match &self.body {
             Body::Memory(bytes) => content::put(connection, &self.reference.digest, bytes),
             Body::Encoded {
+                raw: _,
                 payload,
                 encoding,
                 logical_bytes,

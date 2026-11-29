@@ -34,6 +34,57 @@ use std::{
 const PAGE: u32 = 256;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
+pub(super) struct StepPromptPrefix {
+    pub run: RunId,
+    pub control_version: u64,
+    pub source: maka_agent_engine::preparation::RequestSource,
+    pub input_ref: ContentRef,
+    pub target_digest: String,
+    pub supports_vision: bool,
+    pub language: maka_agent_facts::language::Language,
+    pub system: Option<maka_agent_facts::execution::SystemPrompt>,
+    pub previous_checkpoint_id: Option<String>,
+    pub recorded: super::recovered::RecordedInputs,
+    pub allowed_attempts: std::collections::BTreeSet<maka_agent_facts::durable::ModelAttemptId>,
+    pub last_emitted_attempt: Option<maka_agent_facts::durable::ModelAttemptId>,
+    pub prompt: maka_agent_engine::preparation::PromptPrefixState,
+}
+
+impl StepPromptPrefix {
+    pub(super) fn heap_bytes(&self) -> usize {
+        let cut_bytes = |cut: &maka_agent_facts::history_snapshot::HistoryCut| {
+            cut.session.capacity()
+                + cut.digest.capacity()
+                + cut.owner.namespace.0.capacity() * size_of::<uuid::Uuid>()
+        };
+        let system_bytes = self.system.as_ref().map_or(0, |system| {
+            system.text.capacity()
+                + system.sources.capacity()
+                    * size_of::<maka_agent_facts::composition::SourceRevision>()
+        });
+        size_of::<Self>()
+            + self.prompt.heap_bytes()
+            + cut_bytes(&self.source.cut)
+            + cut_bytes(&self.source.current)
+            + self.input_ref.digest.capacity()
+            + self.target_digest.capacity()
+            + system_bytes
+            + self
+                .previous_checkpoint_id
+                .as_ref()
+                .map_or(0, String::capacity)
+            + self.recorded.step_purposes.len() * tree_entry_bytes::<StepId, ModelPurpose>()
+            + self.recorded.attempt_steps.len()
+                * tree_entry_bytes::<maka_agent_facts::durable::ModelAttemptId, StepId>()
+            + self.allowed_attempts.len()
+                * tree_entry_bytes::<maka_agent_facts::durable::ModelAttemptId, ()>()
+            + self.recorded.steering.len() * (tree_entry_bytes::<(RunId, String), ()>() + 64)
+            + self.recorded.notifications.len() * tree_entry_bytes::<(RunId, FactId), ()>()
+    }
+}
+
+pub(super) type ChunkKey = (String, u64);
+
 // Each driver owns a single live Run. The durable history can reconstruct all of
 // these entries after a restart. Historical cuts and snapshots use their own reads.
 #[derive(Default)]
@@ -45,6 +96,25 @@ pub(in crate::owner) struct ReplayCache {
             maka_capabilities::model_preparation::ResidentCache<super::wire_prefix::StepWirePrefix>,
         >,
     >,
+    pub(super) prompt_prefix:
+        Mutex<Option<maka_capabilities::model_preparation::ResidentCache<StepPromptPrefix>>>,
+    pub(super) spec_input: Mutex<Option<(ContentRef, Arc<maka_agent_facts::input::RunInput>)>>,
+    pub(super) spec_system: Mutex<
+        Option<(
+            ContentRef,
+            Option<maka_agent_facts::execution::SystemPrompt>,
+        )>,
+    >,
+    pub(super) ancestry_root: Mutex<Option<(RunId, RunId)>>,
+    pub(super) last_step: Mutex<
+        Option<(
+            StepId,
+            ModelPurpose,
+            Option<maka_agent_facts::durable::ModelAttemptId>,
+        )>,
+    >,
+    pub(super) pending_chunks: Mutex<Option<(StepId, Vec<ChunkKey>)>>,
+    pub(super) committed_chunks: Mutex<std::collections::HashSet<ChunkKey>>,
     pub(super) launch: Mutex<Option<Box<super::PreparedStepLaunch>>>,
 }
 
@@ -386,6 +456,21 @@ impl ReplayCache {
 impl DriverModel {
     pub(super) fn live_replay(&self, reader: &HistorySource<'_>, run: RunId) -> bool {
         run == self.execution.run_id && reader.as_snapshot().is_none()
+    }
+
+    pub(super) async fn replay_history_prefetched(
+        &self,
+        reader: &HistorySource<'_>,
+        view: &RunView,
+        after: u64,
+        prefetched: Option<(u64, &[Arc<RecordedFact>])>,
+    ) -> Result<Vec<Arc<RecordedFact>>, RunError> {
+        if let Some((p_after, p_facts)) = prefetched
+            && after == p_after
+        {
+            return Ok(p_facts.to_vec());
+        }
+        self.replay_history(reader, view, after).await
     }
 
     pub(super) async fn replay_history(

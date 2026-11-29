@@ -87,11 +87,14 @@ impl Store {
                 append: Append {
                     run: claim.run(),
                     expected: Some(head),
+                    hint_revision: None,
+                    slot: Some(claim.ticket.slot.clone()),
                     changes: vec![original],
                     contents,
                     steering: None,
                     mode: Mode::Driver(claim.clone()),
                     artifacts: crate::artifacts::ArtifactBatch::new(normalized_artifacts),
+                    precomputed_facts: Vec::new(),
                 },
                 business,
             })

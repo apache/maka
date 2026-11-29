@@ -63,6 +63,7 @@ pub(crate) struct RunAccess {
     pub(super) progress: std::sync::OnceLock<std::sync::Weak<super::worker_progress::Run>>,
     execution: ExecutionIdentity,
     spec: Arc<RunSpec>,
+    spec_ref: std::sync::OnceLock<ContentRef>,
     claim: DriverClaim,
     _work: SessionStore,
     custody: Arc<dyn WorkCustody>,
@@ -104,6 +105,7 @@ impl Owner {
                 run_id: claim.run(),
             },
             spec,
+            spec_ref: Default::default(),
             claim,
             _work: work,
             custody,
@@ -388,10 +390,28 @@ impl RunAccess {
         Ok(view)
     }
 
-    pub(super) async fn observation_configuration(
+    pub(super) async fn live_authority_fast(
         &self,
-    ) -> Result<ResolvedConfiguration, ToolError> {
+        allow_stopped: bool,
+        provider_tool: Option<maka_agent_state::ProviderToolLookup>,
+        check_memory_reads: bool,
+        verify_owned: Option<ContentRef>,
+    ) -> Result<
+        (
+            ResolvedConfiguration,
+            maka_agent_state::LiveAuthority<StoredSessionConfiguration>,
+        ),
+        ToolError,
+    > {
         let owner = self.owner().map_err(ToolError::Failed)?;
+        if !allow_stopped
+            && owner
+                .store
+                .checkpoint_execution()
+                .is_some_and(|e| e.cancellation().is_cancelled())
+        {
+            return Err(ToolError::Failed("Session execution is draining".into()));
+        }
         if owner.stop.is_cancelled() {
             return Err(ToolError::Failed("agent_run_owner_closed".into()));
         }
@@ -399,22 +419,42 @@ impl RunAccess {
             .store
             .session_for_work(self.custody.as_ref(), &self.execution.session_id)
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        let view = owner
+        if !owner.owns(&self.execution.session_id) {
+            return Err(ToolError::Failed("agent_session_unavailable".into()));
+        }
+        let mut authority = owner
             .durable
-            .original_driver_frontier(&self.claim)
+            .check_live_authority::<StoredSessionConfiguration>(
+                &self.claim,
+                allow_stopped,
+                self.spec_ref.get().cloned(),
+                self.execution.session_id.clone(),
+                provider_tool,
+                check_memory_reads,
+                verify_owned,
+            )
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        if view.spec != *self.spec {
-            return Err(ToolError::Failed("agent_run_spec_mismatch".into()));
+        if let Some((spec, spec_ref)) = authority.verified_spec.take() {
+            if spec != *self.spec {
+                return Err(ToolError::Failed("agent_run_spec_mismatch".into()));
+            }
+            let _ = self.spec_ref.set(spec_ref);
         }
-        self.current_configuration().await
+        let session = authority
+            .session
+            .take()
+            .ok_or_else(|| ToolError::Failed("agent_session_unavailable".into()))?;
+        let session = resolve_session(session).map_err(ToolError::Failed)?;
+        let current = self.apply_session_configuration(&owner, session)?;
+        Ok((current, authority))
     }
-    async fn current_configuration(&self) -> Result<ResolvedConfiguration, ToolError> {
-        let owner = self.owner().map_err(ToolError::Failed)?;
-        let session = owner
-            .session(&self.execution.session_id)
-            .await
-            .map_err(ToolError::Failed)?;
+
+    fn apply_session_configuration(
+        &self,
+        owner: &Owner,
+        session: SessionRecord<ResolvedConfiguration>,
+    ) -> Result<ResolvedConfiguration, ToolError> {
         if session.archived {
             return Err(ToolError::Failed("Run session is archived".into()));
         }
@@ -443,6 +483,22 @@ impl RunAccess {
                 intersect_tools(current.tools, execution.grant().permissions.tools.clone());
         }
         Ok(current)
+    }
+
+    pub(super) async fn observation_configuration(
+        &self,
+    ) -> Result<ResolvedConfiguration, ToolError> {
+        self.live_authority_fast(true, None, false, None)
+            .await
+            .map(|(current, _)| current)
+    }
+    async fn current_configuration(&self) -> Result<ResolvedConfiguration, ToolError> {
+        let owner = self.owner().map_err(ToolError::Failed)?;
+        let session = owner
+            .session(&self.execution.session_id)
+            .await
+            .map_err(ToolError::Failed)?;
+        self.apply_session_configuration(&owner, session)
     }
 
     pub(super) fn select_live_tools(
@@ -509,6 +565,81 @@ impl RunAccess {
             ));
         }
         Ok(configuration)
+    }
+
+    pub(super) async fn check_call_origin_fast(
+        &self,
+        context: &ToolCallContext,
+        tool_name: Option<&str>,
+    ) -> Result<(AuthorizationObligation, ResolvedConfiguration), ToolError> {
+        use maka_agent_facts::tool_call::ToolOrigin;
+        if context.execution != self.execution
+            || context
+                .custody
+                .as_ref()
+                .is_none_or(|custody| !Arc::ptr_eq(custody, &self.custody))
+        {
+            return Err(ToolError::Failed(
+                "Tool call does not hold this driver's original work capability".into(),
+            ));
+        }
+        if let ToolOrigin::Provider { link } = &context.call.origin {
+            if link.run != self.execution.run_id {
+                return Err(ToolError::Failed("agent_tool_origin_mismatch".into()));
+            }
+            let tool = ToolKey {
+                attempt: link.attempt,
+                call: context.call.tool_call_id.clone(),
+            };
+            let operation = format!("{}:{}", tool.attempt, tool.call);
+            if context.operation_id != operation {
+                return Err(ToolError::Failed(
+                    "agent_obligation_operation_mismatch".into(),
+                ));
+            }
+            let (current, authority) = self
+                .live_authority_fast(
+                    false,
+                    Some(maka_agent_state::ProviderToolLookup {
+                        attempt: link.attempt,
+                        call_id: context.call.tool_call_id.clone(),
+                    }),
+                    false,
+                    None,
+                )
+                .await?;
+            if let Some(name) = tool_name
+                && current
+                    .tools
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.iter().any(|allowed_name| allowed_name == name))
+            {
+                return Err(ToolError::Failed(
+                    "Tool is outside this Run's current permission ceiling".into(),
+                ));
+            }
+            let (attempt, original) = authority
+                .provider_tool
+                .ok_or_else(|| ToolError::Failed("agent_tool_obligation_missing".into()))?;
+            if attempt.is_none_or(|attempt| attempt.step != link.step) {
+                return Err(ToolError::Failed("agent_tool_origin_mismatch".into()));
+            }
+            let original = original
+                .ok_or_else(|| ToolError::Failed("agent_tool_obligation_missing".into()))?;
+            if original.accepted.is_some()
+                || original.prohibited_before_host.is_some()
+                || matches!(original.decision, Some(ToolDecision::Rejected { .. }))
+            {
+                return Err(ToolError::Failed("agent_tool_obligation_settled".into()));
+            }
+            return Ok((AuthorizationObligation::Tool { tool }, current));
+        }
+        if let Some(name) = tool_name {
+            self.check_tool(context, name).await?;
+        }
+        let target = self.target_for_context(context).await?;
+        let current = self.live_configuration().await?;
+        Ok((target, current))
     }
 
     pub(crate) async fn target_for_context(
@@ -1082,8 +1213,9 @@ impl Access for RunAccess {
     }
     fn live_configuration(&self) -> BoxFuture<'_, Result<ResolvedConfiguration, ToolError>> {
         Box::pin(async move {
-            self.fresh().await.map_err(ToolError::Failed)?;
-            self.current_configuration().await
+            self.live_authority_fast(false, None, false, None)
+                .await
+                .map(|(current, _)| current)
         })
     }
     fn permission_grants<'a>(

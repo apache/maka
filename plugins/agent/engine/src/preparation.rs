@@ -72,6 +72,7 @@ pub struct PromptSettings<'a> {
     pub tool_choice: maka_model::ToolChoiceMode,
 }
 
+pub use crate::history::canonical_prompt::PromptPrefixState;
 pub use crate::history::preparation_io::PreparationIo;
 
 pub struct PromptBuilder {
@@ -105,6 +106,51 @@ impl PromptBuilder {
             resources,
             preparation,
         })
+    }
+    pub async fn from_prefix(
+        io: PreparationIo,
+        resources: maka_model::ModelPreparationResources,
+        cancellation: &CancellationToken,
+        prefix: &PromptPrefixState,
+    ) -> Result<Self, RunError> {
+        let metadata = crate::history::capture_arena::CaptureArena::metadata_bytes()
+            + crate::history::preparation::RequestPreparation::metadata_bytes();
+        let staged = tokio::select! {biased;_=cancellation.cancelled()=>return Err(RunError::Cancelled),staged=resources.reserve_staging(metadata)=>staged?};
+        let preparation = crate::history::preparation::RequestPreparation::new(staged);
+        use crate::history::capture_arena::CaptureArena;
+        let desired = prefix.bytes.len().saturating_add(256 * 1024);
+        let resident = CaptureArena::reserve_prefix_with_min(&preparation, &resources, desired)?;
+        let arena = CaptureArena::new(io, resident).await?;
+        let builder = match crate::history::canonical_prompt::Builder::from_prefix(
+            arena.clone(),
+            resources.clone(),
+            preparation.clone(),
+            cancellation.clone(),
+            prefix,
+        )
+        .await
+        {
+            Ok(builder) => builder,
+            Err(error) => {
+                let original = RunError::from(error);
+                return Err(match arena.close().await {
+                    Ok(()) => original,
+                    Err(close) => preparation_cleanup_error(original, close),
+                });
+            }
+        };
+        Ok(Self {
+            builder,
+            arena,
+            resources,
+            preparation,
+        })
+    }
+    pub async fn snapshot_prefix(&self) -> Result<Option<PromptPrefixState>, RunError> {
+        Ok(self.builder.snapshot_prefix().await?)
+    }
+    pub fn has_media(&self) -> bool {
+        self.builder.has_media()
     }
     pub async fn append(&mut self, message: maka_model::prompt::Message) -> Result<(), RunError> {
         self.builder

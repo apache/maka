@@ -1551,4 +1551,129 @@ mod tests {
         lease.finish();
         root.close().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn prompt_prefix_snapshot_matches_full_replay_bit_for_bit() {
+        use crate::preparation::PromptBuilder;
+        use maka_model::prompt::{AssistantPart, Message, ToolOutput};
+
+        let (_dir, root, lease, _effects) = open_io().await;
+        let resources = ModelPreparationResources::new(PreparationPolicy::default()).unwrap();
+        let cancel = CancellationToken::new();
+        let io = PreparationIo::new(&lease.store()).unwrap();
+
+        let system = Arc::new("System instructions for bit-exact prefix test.".to_owned());
+        let system_recipe = crate::prepared_prompt::OwnedOverlay::system(system.clone()).recipe();
+
+        let round_messages: Vec<Message> = vec![
+            Message::user("Initial user request"),
+            Message::Assistant {
+                content: vec![
+                    AssistantPart::Text {
+                        text: "Calling read tool".into(),
+                        provider_options: None,
+                    },
+                    AssistantPart::ToolCall {
+                        tool_call_id: "call-1".into(),
+                        tool_name: "read".into(),
+                        input: serde_json::json!({"path": "a.txt"}).into(),
+                        provider_options: None,
+                        provider_executed: None,
+                    },
+                ],
+                provider_options: None,
+            },
+            Message::tool("call-1", "read", ToolOutput::Text("A".repeat(70_000))),
+            Message::Assistant {
+                content: vec![AssistantPart::ToolCall {
+                    tool_call_id: "call-2".into(),
+                    tool_name: "write".into(),
+                    input: serde_json::json!({"path": "b.txt", "content": "B".repeat(20_000)})
+                        .into(),
+                    provider_options: None,
+                    provider_executed: None,
+                }],
+                provider_options: None,
+            },
+            Message::tool("call-2", "write", ToolOutput::Text("ok".repeat(16_384))),
+        ];
+
+        // Build incrementally across two prefix snapshots.
+        let mut step1 = PromptBuilder::new(io.clone(), resources.clone(), &cancel)
+            .await
+            .unwrap();
+        for msg in &round_messages[..3] {
+            step1.append(msg.clone()).await.unwrap();
+        }
+        let prefix1 = step1
+            .snapshot_prefix()
+            .await
+            .unwrap()
+            .expect("resident prefix");
+        let (p1, snap1) = step1
+            .finish_with_system(Some(&system_recipe))
+            .await
+            .unwrap();
+        let snap1 = snap1.expect("shared snapshot");
+        let frozen1 = snap1.freeze(&resources, &cancel).await.unwrap();
+        let (ref1, chunks1, _, _layout1, cleanup1) = frozen1.into_parts();
+        let chunk_refs1: Vec<_> = chunks1.iter().map(|c| c.reference().clone()).collect();
+        drop(chunks1);
+        p1.close().await.unwrap();
+        cleanup1.await.unwrap();
+
+        let mut step2 =
+            PromptBuilder::from_prefix(io.clone(), resources.clone(), &cancel, &prefix1)
+                .await
+                .unwrap();
+        for msg in &round_messages[3..] {
+            step2.append(msg.clone()).await.unwrap();
+        }
+        let prefix2 = step2
+            .snapshot_prefix()
+            .await
+            .unwrap()
+            .expect("resident prefix");
+        let (p2, snap2) = step2
+            .finish_with_system(Some(&system_recipe))
+            .await
+            .unwrap();
+        let snap2 = snap2.expect("shared snapshot");
+        let frozen2 = snap2.freeze(&resources, &cancel).await.unwrap();
+        let (ref2, chunks2, _, layout2, cleanup2) = frozen2.into_parts();
+        let chunk_refs2: Vec<_> = chunks2.iter().map(|c| c.reference().clone()).collect();
+        drop(chunks2);
+        p2.close().await.unwrap();
+        cleanup2.await.unwrap();
+
+        // Build full sequence from scratch and assert exact identity, digest, and chunk equality.
+        let mut full = PromptBuilder::new(io.clone(), resources.clone(), &cancel)
+            .await
+            .unwrap();
+        for msg in &round_messages {
+            full.append(msg.clone()).await.unwrap();
+        }
+        let (pf, snapf) = full.finish_with_system(Some(&system_recipe)).await.unwrap();
+        let snapf = snapf.expect("shared snapshot");
+        let frozenf = snapf.freeze(&resources, &cancel).await.unwrap();
+        let (reff, chunksf, _, layoutf, cleanupf) = frozenf.into_parts();
+        let chunk_refsf: Vec<_> = chunksf.iter().map(|c| c.reference().clone()).collect();
+        drop(chunksf);
+        pf.close().await.unwrap();
+        cleanupf.await.unwrap();
+
+        assert_eq!(layout2.identity, layoutf.identity);
+        assert_eq!(layout2.message_count, layoutf.message_count);
+        assert_eq!(layout2.index_offset, layoutf.index_offset);
+        assert_eq!(layout2.breakdown, layoutf.breakdown);
+        assert_eq!(ref2, reff);
+        assert_eq!(chunk_refs2, chunk_refsf);
+        // Full middle 32 KiB chunks after message 0 (chunk 1) must be bit-for-bit identical between steps.
+        assert!(chunk_refs1.len() >= 3 && chunk_refs2.len() > chunk_refs1.len());
+        assert_eq!(chunk_refs1[1], chunk_refs2[1]);
+        assert_ne!(ref1, ref2);
+        drop((p1, p2, pf, prefix1, prefix2, io));
+        lease.finish();
+        root.close().await.unwrap();
+    }
 }

@@ -61,29 +61,24 @@ impl RunAccess {
             *mode,
         ))
     }
-    pub(in crate::owner) async fn authorize_request_tools(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Live tool authorization reuses the already-verified snapshot, model and selection"
+    )]
+    pub(in crate::owner) async fn authorize_request_tools_with_live(
         self: &Arc<Self>,
         request: &RequestSpec,
         surface: &CompositionSurface,
         model: &PreparedModel,
+        current: &maka_agent_api::session::ResolvedConfiguration,
+        selection: Arc<crate::tools::SelectionSnapshot>,
+        skip_digest: bool,
         cancellation: &CancellationToken,
     ) -> Result<(), RunError> {
         let owner = self.owner().map_err(RunError::InvalidInput)?;
-        owner
-            .require_execution(&self.execution.session_id)
-            .await
-            .map_err(RunError::InvalidInput)?;
-        let current = self.live_configuration().await?;
-        let selection = owner
-            .selection_snapshot(
-                &owner.durable,
-                self.execution.run_id,
-                &self.spec.tool_selection,
-            )
-            .await?;
         let (mcp, mode) = self.current_model_tools(&current.workspace)?;
         let catalog = owner.run_catalog(self.clone(), &mcp, &selection)?;
-        let catalog = Self::select_live_tools(&catalog, &current, self.spec.tool_discovery);
+        let catalog = Self::select_live_tools(&catalog, current, self.spec.tool_discovery);
         let availability = maka_tools::availability::Availability::new(
             catalog.clone(),
             maka_tools::availability::LoadedTools::new(owner.durable.cells().reader(
@@ -96,30 +91,67 @@ impl RunAccess {
                 Some(model.provider.tool_context()),
                 self.execution.clone(),
                 Some(self.custody.clone()),
-                current.workspace.path,
+                current.workspace.path.clone(),
                 cancellation.clone(),
             )
             .await?;
-        self.validate_model_tools(
-            request,
+        if !skip_digest {
+            validate_tool_digest(request, surface)?;
+        }
+        let run = self.execution.run_id;
+        let code = mode == maka_agent_facts::execution::ToolMode::CodeMode;
+        let contracts: BTreeMap<String, String> = if code {
+            if let Some(reference) = &request.tool_contracts {
+                owner.run_content(run, reference).await?
+            } else {
+                let provenance: serde_json::Value =
+                    owner.run_content(run, &request.provenance).await?;
+                match provenance.get("toolContracts") {
+                    Some(value) => serde_json::from_value(value.clone()).map_err(RunError::Json)?,
+                    // Empty tool contracts are omitted instead of writing an empty "{}" blob.
+                    None => BTreeMap::new(),
+                }
+            }
+        } else {
+            BTreeMap::new()
+        };
+        let selected = self.validate_model_tools_with_contracts(
             surface,
             &selection,
             &catalog,
             &bound.all(),
             &mcp,
             mode,
-        )
-        .await
+            current,
+            &contracts,
+        )?;
+        if code {
+            let current = self.live_configuration().await?;
+            for original in selected {
+                if current
+                    .tools
+                    .as_ref()
+                    .is_some_and(|names| !names.contains(&original.name))
+                {
+                    return Err(source_authority_changed(format!(
+                        "selected tool {} is outside current authority",
+                        original.name
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
-    pub(in crate::owner) async fn authorize_request_memory(
+    pub(in crate::owner) async fn authorize_request_memory_with_reads(
         &self,
         request: &RequestSpec,
         model: &PreparedModel,
         budget: &maka_agent_facts::context::PreparedContextBreakdown,
         memory: Option<&MemoryProjection>,
+        reads: Result<maka_agent_state::memory::reads::ReadAuthority, String>,
     ) -> Result<(), RunError> {
-        use maka_agent_state::memory::{pinned::Authorize, reads::CheckReads};
+        use maka_agent_state::memory::pinned::Authorize;
 
         fn memory_read_failure(error: maka_event_log::StoreError) -> RunError {
             match error {
@@ -130,16 +162,13 @@ impl RunAccess {
             }
         }
 
-        let run = self.execution.run_id;
-        let data = self.data_writer().map_err(source_authority_changed)?;
-        let reads = data
-            .query(CheckReads(run))
-            .await
-            .map_err(memory_read_failure)?;
+        let reads = reads.map_err(RunError::FrozenMemoryDenied)?;
         let spec = self.spec();
         if spec.memory_projection.is_none() && !reads.facts {
             return Ok(());
         }
+        let run = self.execution.run_id;
+        let data = self.data_writer().map_err(source_authority_changed)?;
 
         let owner = self.owner().map_err(RunError::InvalidInput)?;
         // The policy and the Run ledger live in separate databases. An unchanged

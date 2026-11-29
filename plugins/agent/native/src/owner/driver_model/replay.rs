@@ -186,6 +186,16 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         }
     }
 
+    pub(super) fn with_prefix_state(
+        mut self,
+        last_emitted_attempt: Option<ModelAttemptId>,
+        allowed_attempts: BTreeSet<ModelAttemptId>,
+    ) -> Self {
+        self.assistant.last_emitted_attempt = last_emitted_attempt;
+        self.allowed_attempts = allowed_attempts;
+        self
+    }
+
     pub(super) fn apply<'b>(
         &'b mut self,
         fact: &'b RecordedFact,
@@ -555,15 +565,22 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         Ok(Some(work))
     }
 
-    pub(super) async fn finish(mut self) -> Result<ReplayedTail, RunError> {
+    pub(super) async fn finish_with_state(
+        mut self,
+    ) -> Result<(ReplayedTail, RecordedInputs, BTreeSet<ModelAttemptId>), RunError> {
         self.assistant
             .flush(self.view, self.prefix_attempt, self.messages)
             .await?;
-        Ok(ReplayedTail {
-            cells: self.recorded.cells.into_values().collect(),
-            compaction_request: self.compaction_request,
-            last_emitted_attempt: self.assistant.last_emitted_attempt,
-        })
+        let cells = self.recorded.cells.values().cloned().collect();
+        Ok((
+            ReplayedTail {
+                cells,
+                compaction_request: self.compaction_request,
+                last_emitted_attempt: self.assistant.last_emitted_attempt,
+            },
+            self.recorded,
+            self.allowed_attempts,
+        ))
     }
 }
 

@@ -517,7 +517,9 @@ impl ModelExecutor {
             {
                 return Err(error.clone());
             }
-            if let Some(source) = &source {
+            if let Some(source) = &source
+                && (authenticated.is_err() || matches!(authenticated, Ok(true)))
+            {
                 source.frozen.authorize(cancellation.clone()).await?;
             }
             authenticated?;
