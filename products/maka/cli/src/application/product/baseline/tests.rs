@@ -185,4 +185,30 @@ async fn explicit_flat_sources_do_not_opt_into_product_baselines() {
         .is_none()
     );
     assert!(input.base.is_none());
+    assert!(!is_current(&input, &[], &f.release).unwrap());
+}
+
+#[tokio::test]
+async fn is_current_matches_release_and_helper_without_rebuilding() {
+    let f = Fixture::new().await;
+    let input = wrapped(&f.package);
+    let installed = [f.package.clone()];
+    assert!(is_current(&input, &installed, &f.release).unwrap());
+    assert!(!is_current(&input, &installed, "next-release").unwrap());
+    assert!(is_current(&input, &[], &f.release).is_err());
+
+    let mut env = metadata(&f.package).unwrap().environment;
+    env.helper = PathBuf::from("/nonexistent/other/maka");
+    let (_, moved) = generate(
+        env,
+        f.deployment,
+        metadata(&f.package).unwrap().identities,
+        &f.bundled,
+        &f.source,
+        &f.release,
+    )
+    .await
+    .unwrap();
+    let moved_input = wrapped(&moved);
+    assert!(!is_current(&moved_input, &[moved], &f.release).unwrap());
 }

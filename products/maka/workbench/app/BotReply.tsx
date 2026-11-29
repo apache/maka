@@ -30,7 +30,7 @@ import { tr } from './locale';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
-import { ShimmerText, ThinkingMark } from './Loading';
+export { BotWorking } from './BotWorking';
 import { splitSpecMarkdown } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
 import { C, bodyTextStyle, captionTextStyle } from './ui';
@@ -321,29 +321,6 @@ export function BotWaiting(props: {
         >
           <Text style={captionTextStyle}>{toggleLabel()}</Text>
         </Button>
-      </If>
-    </View>
-  );
-}
-
-/** Shown at the end of Chat while a Turn is at work and has no header of its own yet. */
-export function BotWorking(props: { detail: () => string }) {
-  const text = () => (props.detail() ? `${tr('Working…')} · ${props.detail()}` : tr('Working…'));
-  return (
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 8 }}>
-      <If
-        when={platform.idiom === 'terminal'}
-        else={
-          <>
-            <ThinkingMark />
-            <ShimmerText text={text()} style={captionTextStyle} />
-          </>
-        }
-      >
-        <Icon name="activity" color={C.accentText} />
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
-          {text()}
-        </Text>
       </If>
     </View>
   );

@@ -212,6 +212,7 @@ fn compile_ui(
         "TerminalGrid",
         "UploadIntake",
         "iosAttachments",
+        "workbenchLocales",
     ]);
     let base = nsh_base::registry();
     let ui_sets = base

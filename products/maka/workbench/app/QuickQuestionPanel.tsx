@@ -22,7 +22,7 @@ import { Button, Menu, MenuItem } from 'nsh/base';
 import { compactTranscriptSize, CompactInputBar } from './QuickBar';
 import type { createQuickQuestion } from './quickQuestion';
 import { MessageRow } from './MessageRow';
-import { BotWorking } from './BotReply';
+import { BotWorking } from './BotWorking';
 import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';
 import { tr } from './locale';
