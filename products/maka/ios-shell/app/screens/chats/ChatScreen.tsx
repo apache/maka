@@ -36,7 +36,6 @@ import {
   token,
   windowSize,
   type Accessor,
-  type JSX,
   type InputRef,
   type JSX,
   type ListRef,
@@ -1612,7 +1611,6 @@ export function ChatScreen(
       </MenuButton>
     </View>
   );
-
 
   return (
     <NavPage
