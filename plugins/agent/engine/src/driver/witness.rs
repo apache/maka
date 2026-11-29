@@ -211,8 +211,40 @@ impl ModelWitness {
         protocol: Value,
         at: UnixMillis,
     ) -> Result<FactId, RunError> {
-        self.closed_material(parts, outcome, diagnostic, usage, protocol, None, at)
+        self.closed_material(None, parts, outcome, diagnostic, usage, protocol, None, None, at)
             .await
+    }
+
+    /// Atomically commit optional first-token evidence, model parts, terminal closure,
+    /// budget charge, and (when transport + prompt cleanup are already confirmed)
+    /// ModelCleanupObserved in one durable batch with stable original FactIds.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Coalesced clean model closure publishes first-token, parts, closure, usage and cleanup in one atomic commit"
+    )]
+    pub async fn closed_with_all(
+        &self,
+        first_token_at: Option<UnixMillis>,
+        parts: Vec<(u64, ModelPart, Option<ContentBlob>)>,
+        outcome: Outcome,
+        diagnostic: Option<String>,
+        usage: ModelUsage,
+        protocol: Value,
+        cleanup: Option<OperationCleanup>,
+        at: UnixMillis,
+    ) -> Result<FactId, RunError> {
+        self.closed_material(
+            first_token_at,
+            parts,
+            outcome,
+            diagnostic,
+            usage,
+            protocol,
+            None,
+            cleanup,
+            at,
+        )
+        .await
     }
 
     pub async fn closed_with_private(
@@ -224,7 +256,7 @@ impl ModelWitness {
         partial: Option<ContentBlob>,
         at: UnixMillis,
     ) -> Result<FactId, RunError> {
-        self.closed_material(vec![], outcome, diagnostic, usage, protocol, partial, at)
+        self.closed_material(None, vec![], outcome, diagnostic, usage, protocol, partial, None, at)
             .await
     }
 
@@ -293,12 +325,14 @@ impl ModelWitness {
     )]
     async fn closed_material(
         &self,
+        first_token_at: Option<UnixMillis>,
         parts: Vec<(u64, ModelPart, Option<ContentBlob>)>,
         outcome: Outcome,
         diagnostic: Option<String>,
         usage: ModelUsage,
         protocol: Value,
         partial: Option<ContentBlob>,
+        cleanup: Option<OperationCleanup>,
         at: UnixMillis,
     ) -> Result<FactId, RunError> {
         let tokens = usage
@@ -306,8 +340,16 @@ impl ModelWitness {
             .unwrap_or(0)
             .checked_add(usage.output_tokens.unwrap_or(0))
             .ok_or_else(|| RunError::Internal("model usage overflow".into()))?;
-        let mut changes = Vec::with_capacity(parts.len() + 2);
+        let mut changes = Vec::with_capacity(parts.len() + 5);
         let mut contents = Vec::new();
+        if let Some(first_at) = first_token_at {
+            changes.push(Change::new(
+                Fact::ModelFirstTokenObserved {
+                    attempt: self.attempt,
+                },
+                first_at,
+            ));
+        }
         for (index, part, continuation) in parts {
             changes.push(Change::new(
                 Fact::ModelObserved {
@@ -343,6 +385,15 @@ impl ModelWitness {
             contents.push(partial);
         }
         changes.push(Change::new(Fact::BudgetCharged { tokens }, at));
+        if let Some(cleanup) = cleanup {
+            changes.push(Change::new(
+                Fact::ModelCleanupObserved {
+                    attempt: self.attempt,
+                    cleanup,
+                },
+                at,
+            ));
+        }
         self.observe(changes, contents).await?;
         Ok(id)
     }
@@ -1044,10 +1095,11 @@ mod tests {
             let original = history.capture().await?;
             let prepared = next_main(&store, &before, 20).await?;
             let step = prepared.request.step;
-            let (batch, _) = PendingPublication::prepared_step(
+            let (batch, _, _) = PendingPublication::prepared_step(
                 &claim,
                 before,
                 &Live::default(),
+                None,
                 prepared,
                 true,
                 None,
@@ -1156,8 +1208,8 @@ mod tests {
                 }
                 let before = store.frontier(run).await?;
                 let prepared = next_main(&store, &before, estimated).await?;
-                let (batch, _) = PendingPublication::prepared_step(
-                    &claim, before, &Live::default(), prepared, true, None, at()
+                let (batch, _, _) = PendingPublication::prepared_step(
+                    &claim, before, &Live::default(), None, prepared, true, None, at()
                 )?;
                 let commit = batch.submit(&store).await?;
                 assert!(matches!(commit.facts.as_slice(), [RecordedFact { fact: Fact::StepPrepared { .. }, .. }]));
@@ -1195,10 +1247,11 @@ mod tests {
             let before = store.frontier(run).await?;
             let revision = before.revision;
             let prepared = next_main(&store, &before, 20).await?;
-            let (batch, _) = PendingPublication::prepared_step(
+            let (batch, _, _) = PendingPublication::prepared_step(
                 &claim,
                 before,
                 &Live::default(),
+                None,
                 prepared,
                 true,
                 None,
@@ -1826,6 +1879,395 @@ mod tests {
         match result {
             Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_prepared_step_fences_stop_reconciles_unknown_ack_and_recovers_after_cold_reopen()
+    -> TestResult<()> {
+        struct AdmissionPorts;
+        impl crate::ports::DriverPorts for AdmissionPorts {
+            fn model_admission(
+                &self,
+                _run: RunId,
+                attempt: ModelAttemptId,
+                request: &RequestSpec,
+            ) -> Result<Value, RunError> {
+                Ok(serde_json::json!({"request": request.request, "attempt": attempt}))
+            }
+            fn handoff_checkpoint<'a>(
+                &'a self,
+                _: &'a maka_agent_state::fold::RunView,
+                _: ContentBlob,
+                _: maka_agent_facts::configuration::ModelSelection,
+                _: Option<maka_agent_facts::context::SummaryOrigin>,
+            ) -> futures_util::future::BoxFuture<'a, Result<(), RunError>> {
+                unreachable!()
+            }
+            fn external(&self) -> Option<Arc<dyn crate::ports::ExternalPorts>> { None }
+            fn cells(&self) -> Option<Arc<dyn crate::ports::CellPorts>> { None }
+            fn publication(&self) -> Option<Arc<dyn crate::ports::ExternalPublicationPorts>> { None }
+            fn now(&self) -> UnixMillis { at() }
+            fn prepare_step(
+                self: Arc<Self>,
+                _: maka_agent_state::fold::RunView,
+                _: crate::ports::Preparation,
+            ) -> futures_util::future::BoxFuture<'static, Result<crate::ports::PreparedStep, RunError>> {
+                unreachable!()
+            }
+            fn assess_recovery<'a>(
+                &'a self,
+                _: &'a maka_agent_state::fold::RunView,
+                _: ModelAttemptId,
+                _: RequestSpec,
+            ) -> futures_util::future::BoxFuture<'a, Result<crate::ports::RecoveryEvidence, RunError>> {
+                unreachable!()
+            }
+            fn validate_transport_selection<'a>(
+                &'a self,
+                _: &'a maka_agent_state::fold::RunView,
+                _: ModelAttemptId,
+                _: maka_agent_facts::model::retry_transport::RetryTransportPhase,
+            ) -> futures_util::future::BoxFuture<'a, Result<(), RunError>> {
+                unreachable!()
+            }
+            fn start_model(
+                &self,
+                _: RunId,
+                _: ModelAttemptId,
+                _: crate::ports::AdmittedModelInput,
+                _: ModelWitness,
+            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::ModelConnection, RunError>> {
+                unreachable!()
+            }
+            fn observe_model(
+                &self,
+                _: RunId,
+                _: ModelAttemptId,
+                _: ContentRef,
+                _: u64,
+                _: ModelWitness,
+            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::ModelConnection, RunError>> {
+                unreachable!()
+            }
+            fn decide_tool<'a>(
+                &'a self,
+                _: &'a maka_agent_state::fold::RunView,
+                _: &'a maka_agent_state::fold::Tool,
+            ) -> futures_util::future::BoxFuture<'a, Result<crate::ports::PreparedDecision, RunError>> {
+                unreachable!()
+            }
+            fn validate_tool<'a>(
+                &'a self,
+                _: &'a maka_agent_state::fold::RunView,
+                _: &'a maka_agent_state::fold::Tool,
+            ) -> futures_util::future::BoxFuture<'a, Result<crate::ports::ToolValidation, RunError>> {
+                unreachable!()
+            }
+            fn lookup_original(
+                &self,
+                _: RunId,
+                _: ToolKey,
+            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::OriginalLookup, RunError>> {
+                unreachable!()
+            }
+            fn dispatch_tool(
+                &self,
+                _: RunId,
+                _: maka_agent_state::fold::Tool,
+            ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::DispatchOutcome, RunError>> {
+                unreachable!()
+            }
+            fn observe_operation(
+                &self,
+                _: maka_plugin_core::operation::RecoveryRef,
+            ) -> futures_util::future::BoxFuture<'_, Result<maka_plugin_core::operation::OperationReply, RunError>> {
+                unreachable!()
+            }
+            fn cancel_live(&self, _: RunId) {}
+            fn cancel_model(
+                &self,
+                _: RunId,
+                _: ModelAttemptId,
+            ) -> futures_util::future::BoxFuture<'_, Result<(), RunError>> {
+                unreachable!()
+            }
+        }
+
+        // (a) Pre-execution revocation: StopRequested fences 3-fact coalesced admission.
+        let (_temp_stop, root_stop, store_stop, claim_stop, _, witness_stop) = fixture(true).await?;
+        let stop_res = AssertUnwindSafe(async {
+            let run = claim_stop.run();
+            completed_main(&witness_stop, true).await?;
+            let before = store_stop.frontier(run).await?;
+            let rev = before.revision;
+            let mut prepared = next_main(&store_stop, &before, 20).await?;
+            let body_blob = ContentBlob::json(&serde_json::json!({"body": "frozen-stop"}))?;
+            prepared.request.request = body_blob.reference().clone();
+            prepared.contents.push(body_blob);
+            let (batch, _, launch) = PendingPublication::prepared_step(
+                &claim_stop,
+                before,
+                &super::super::Live::default(),
+                Some(&AdmissionPorts),
+                prepared,
+                true,
+                None,
+                at(),
+            )?;
+            assert_eq!(batch.changes.len(), 3);
+            assert!(launch.is_some());
+            stop(&store_stop, run).await?;
+            assert!(matches!(
+                batch.submit(&store_stop).await,
+                Err(StoreError::RevisionConflict { .. })
+            ));
+            assert!(matches!(
+                batch.reconcile(&store_stop).await?,
+                PublicationResolution::NotCommitted
+            ));
+            let after = store_stop.history(run, rev, 10).await?;
+            assert_eq!(after.len(), 1);
+            assert!(matches!(after[0].fact, Fact::StopRequested { .. }));
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        root_stop.shutdown().await?;
+        match stop_res {
+            Ok(r) => r?,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+
+        // (b) Lost/unknown ACK reconciliation by exact original FactIds + (c) cold reopen recovery.
+        let (temp, root, store, claim, _, witness) = fixture(true).await?;
+        let run = claim.run();
+        let (expected_step, expected_attempt, original_ids) = {
+            let res = AssertUnwindSafe(async {
+                completed_main(&witness, true).await?;
+                let before = store.frontier(run).await?;
+                let before_rev = before.revision;
+                let mut prepared = next_main(&store, &before, 20).await?;
+                let body_blob = ContentBlob::json(&serde_json::json!({"body": "frozen-ok"}))?;
+                prepared.request.request = body_blob.reference().clone();
+                prepared.contents.push(body_blob);
+                let step = prepared.request.step;
+                let (batch, _, launch) = PendingPublication::prepared_step(
+                    &claim,
+                    before,
+                    &super::super::Live::default(),
+                    Some(&AdmissionPorts),
+                    prepared,
+                    true,
+                    None,
+                    at(),
+                )?;
+                let launch = launch.expect("coalesced launch");
+                assert_eq!(batch.changes.len(), 3);
+                let ids: Vec<FactId> = batch.changes.iter().map(|c| c.id).collect();
+                // Unknown ACK when NOT yet on disk -> reconcile commits exact original 3 FactIds.
+                let PublicationResolution::Committed(first) = batch.reconcile(&store).await? else {
+                    panic!("reconcile on unfenced uncommitted 3-fact batch must commit original IDs");
+                };
+                assert_eq!(first.facts.iter().map(|f| f.id).collect::<Vec<_>>(), ids);
+                assert_eq!(store.frontier(run).await?.revision, before_rev + 3);
+                // Unknown ACK when ALREADY on disk -> reconcile returns exact original 3 FactIds without duplicating.
+                let PublicationResolution::Committed(second) = batch.reconcile(&store).await? else {
+                    panic!("lost ACK reconciliation must recover exact original 3-fact batch");
+                };
+                assert!(batch.original_recorded(&second.facts)?);
+                assert_eq!(second.facts.iter().map(|f| f.id).collect::<Vec<_>>(), ids);
+                assert_eq!(store.frontier(run).await?.revision, before_rev + 3);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((step, launch.attempt, ids))
+            })
+            .catch_unwind()
+            .await;
+            drop((store, claim, witness));
+            root.close().await?;
+            match res {
+                Ok(r) => r?,
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        };
+
+        // Cold reopen from disk must recover exact original admitted step & attempt.
+        let (reopened_root, reopened_store) =
+            fixture_root(temp.path(), RootOwner::open_existing).await?;
+        let cold_res = AssertUnwindSafe(async {
+            let view = reopened_store.frontier(run).await?;
+            assert_eq!(view.current_step, Some(expected_step));
+            assert_eq!(view.current_attempt, Some(expected_attempt));
+            assert!(view.attempts[&expected_attempt].admission.is_some());
+            let hist = reopened_store.history(run, 0, 64).await?;
+            for id in &original_ids {
+                assert!(
+                    hist.iter().any(|f| &f.id == id),
+                    "cold reopen missing original coalesced fact {id}"
+                );
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        reopened_root.shutdown().await?;
+        match cold_res {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_closed_with_all_and_tool_admit_fence_stop_reconcile_and_survive_cold_reopen()
+    -> TestResult<()> {
+        use maka_agent_facts::context::ModelClosureProtocol;
+        use maka_agent_facts::tools::ToolSemantics;
+
+        let (temp, root, store, claim, attempt, witness) = fixture(true).await?;
+        let run = claim.run();
+        let tool_key = ToolKey {
+            attempt,
+            call: "call-coalesced".into(),
+        };
+        let (closed_ids, tool_ids) = {
+            let res = AssertUnwindSafe(async {
+                let before_rev = store.frontier(run).await?.revision;
+                let part = ModelPart::ToolCall {
+                    call: ModelToolCall {
+                        id: tool_key.call.clone(),
+                        name: "read_file".into(),
+                        input: ToolInput::Json(serde_json::json!({"path": "a.txt"})),
+                        provider_options: None,
+                        provider_executed: false,
+                    },
+                };
+                let protocol = serde_json::to_value(ModelClosureProtocol {
+                    model_time_ms: Some(12),
+                    finish_reason: ModelFinishReason::ToolCalls,
+                    provider_options: None,
+                    cache_read_reported: None,
+                    response_id: Some("resp-1".into()),
+                    model: Some("test".into()),
+                    timestamp: None,
+                    compaction: None,
+                    summary: None,
+                })?;
+                witness
+                    .closed_with_all(
+                        Some(at()),
+                        vec![(0, part, None)],
+                        Outcome::Success,
+                        None,
+                        ModelUsage {
+                            input_tokens: Some(10),
+                            output_tokens: Some(5),
+                            ..Default::default()
+                        },
+                        protocol,
+                        Some(OperationCleanup::Confirmed),
+                        at(),
+                    )
+                    .await?;
+                let after_close = store.frontier(run).await?;
+                // 5 facts atomically committed: FirstToken + Observed + Closed + BudgetCharged + CleanupObserved
+                assert_eq!(after_close.revision, before_rev + 5);
+                assert_eq!(
+                    after_close.attempts[&attempt].cleanup,
+                    OperationCleanup::Confirmed
+                );
+                let closed_facts = store.history(run, before_rev, 10).await?;
+                let closed_ids: Vec<FactId> = closed_facts.iter().map(|f| f.id).collect();
+                assert_eq!(closed_ids.len(), 5);
+
+                // Boundary 3: coalesced [ToolDecided(Approved), ToolAdmitted]
+                let input_blob = ContentBlob::json(&serde_json::json!({"path": "a.txt"}))?;
+                let tool_batch = PendingPublication {
+                    run,
+                    claim: Some(claim.clone()),
+                    head: (&after_close).into(),
+                    changes: vec![
+                        Change::new(
+                            Fact::ToolDecided {
+                                tool: tool_key.clone(),
+                                decision: ToolDecision::Approved {
+                                    semantics: ToolSemantics::Parallel,
+                                    input: input_blob.reference().clone(),
+                                    resources: vec![],
+                                    approval: None,
+                                    display: Default::default(),
+                                },
+                            },
+                            at(),
+                        ),
+                        Change::new(Fact::ToolAdmitted { tool: tool_key.clone() }, at()),
+                    ],
+                    contents: vec![input_blob],
+                    steering: None,
+                };
+                let tool_ids: Vec<FactId> = tool_batch.changes.iter().map(|c| c.id).collect();
+                let pre_tool_rev = after_close.revision;
+                // Unknown ACK before commit -> reconcile commits exact original 2 FactIds once.
+                let PublicationResolution::Committed(committed) =
+                    tool_batch.reconcile(&store).await?
+                else {
+                    panic!("reconcile on unfenced [ToolDecided, ToolAdmitted] must commit original IDs");
+                };
+                assert_eq!(committed.facts.len(), 2);
+                assert_eq!(
+                    committed.facts.iter().map(|f| f.id).collect::<Vec<_>>(),
+                    tool_ids
+                );
+                assert_eq!(store.frontier(run).await?.revision, pre_tool_rev + 2);
+                // Second reconcile (lost ACK when already committed) -> exact original IDs, zero duplicates.
+                let PublicationResolution::Committed(reconciled) =
+                    tool_batch.reconcile(&store).await?
+                else {
+                    panic!("lost ACK reconciliation must recover exact original [ToolDecided, ToolAdmitted]");
+                };
+                assert!(tool_batch.original_recorded(&reconciled.facts)?);
+                assert_eq!(
+                    reconciled.facts.iter().map(|f| f.id).collect::<Vec<_>>(),
+                    tool_ids
+                );
+                assert_eq!(store.frontier(run).await?.revision, pre_tool_rev + 2);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((closed_ids, tool_ids))
+            })
+            .catch_unwind()
+            .await;
+            drop((store, claim, witness));
+            root.close().await?;
+            match res {
+                Ok(r) => r?,
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        };
+
+        // Cold reopen must recover closed attempt + confirmed cleanup + admitted tool.
+        let (reopened_root, reopened_store) =
+            fixture_root(temp.path(), RootOwner::open_existing).await?;
+        let cold_res = AssertUnwindSafe(async {
+            let view = reopened_store.frontier(run).await?;
+            assert_eq!(
+                view.attempts[&attempt].cleanup,
+                OperationCleanup::Confirmed
+            );
+            let k = maka_agent_state::fold::tool_key(&tool_key);
+            assert!(view.tools[&k].admitted);
+            assert!(matches!(
+                view.tools[&k].decision,
+                Some(ToolDecision::Approved { .. })
+            ));
+            let hist = reopened_store.history(run, 0, 64).await?;
+            for id in closed_ids.iter().chain(tool_ids.iter()) {
+                assert!(hist.iter().any(|f| &f.id == id));
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        reopened_root.shutdown().await?;
+        match cold_res {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
         }
     }
 }

@@ -285,26 +285,54 @@ fn projection_rows<T: DeserializeOwned>(
     keys: &BTreeSet<String>,
     all: bool,
 ) -> Result<Vec<(String, T)>, StoreError> {
-    let query = if all {
-        format!("SELECT key,body FROM {table} WHERE run=?1")
-    } else {
-        format!(
-            "SELECT key,body FROM {table} WHERE run=?1 AND pending=1 UNION ALL SELECT key,body FROM {table} WHERE run=?1 AND key IN (SELECT value FROM json_each(?2)) AND pending=0"
-        )
-    };
-    let mut statement = c.prepare_cached(&query)?;
-    let keys = serde_json::to_string(keys)?;
-    let mut rows = if all {
-        statement.query(params![run.to_string()])?
-    } else {
-        statement.query(params![run.to_string(), keys])?
-    };
+    let run_str = run.to_string();
     let mut result = Vec::new();
-    while let Some(row) = rows.next()? {
-        result.push((
-            row.get(0)?,
-            serde_json::from_str(&row.get::<_, String>(1)?)?,
-        ));
+    if all {
+        let query = format!("SELECT key,body FROM {table} WHERE run=?1");
+        let mut statement = c.prepare_cached(&query)?;
+        let mut rows = statement.query(params![run_str])?;
+        while let Some(row) = rows.next()? {
+            result.push((
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            ));
+        }
+    } else if keys.is_empty() {
+        let query = format!("SELECT key,body FROM {table} WHERE run=?1 AND pending=1");
+        let mut statement = c.prepare_cached(&query)?;
+        let mut rows = statement.query(params![run_str])?;
+        while let Some(row) = rows.next()? {
+            result.push((
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            ));
+        }
+    } else if keys.len() == 1 {
+        let only = keys.iter().next().expect("single key");
+        let query = format!(
+            "SELECT key,body FROM {table} WHERE run=?1 AND pending=1 UNION ALL SELECT key,body FROM {table} WHERE run=?1 AND key=?2 AND pending=0"
+        );
+        let mut statement = c.prepare_cached(&query)?;
+        let mut rows = statement.query(params![run_str, only])?;
+        while let Some(row) = rows.next()? {
+            result.push((
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            ));
+        }
+    } else {
+        let query = format!(
+            "SELECT key,body FROM {table} WHERE run=?1 AND pending=1 UNION ALL SELECT key,body FROM {table} WHERE run=?1 AND key IN (SELECT value FROM json_each(?2)) AND pending=0"
+        );
+        let mut statement = c.prepare_cached(&query)?;
+        let keys = serde_json::to_string(keys)?;
+        let mut rows = statement.query(params![run_str, keys])?;
+        while let Some(row) = rows.next()? {
+            result.push((
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            ));
+        }
     }
     Ok(result)
 }
@@ -463,47 +491,102 @@ pub(crate) fn load(
     facts: &[&Fact],
     all: bool,
 ) -> Result<RunView, StoreError> {
+    load_with_admission(c, run, facts, all).map(|(view, _)| view)
+}
+
+fn load_with_admission(
+    c: &Connection,
+    run: RunId,
+    facts: &[&Fact],
+    all: bool,
+) -> Result<(RunView, u64), StoreError> {
     let (spec, spec_ref) = spec(c, run)?;
     let mut view = RunView::admitted(run, spec)?;
     view.spec_ref = Some(spec_ref);
-    let raw=c.prepare_cached("SELECT schema_version,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed FROM agent_runs WHERE run=?")?.query_row([run.to_string()],|r| Ok((r.get::<_,u32>(0)?,column_u64(r,1)?,column_u64(r,2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,column_u64(r,5)?,r.get::<_,u32>(6)?,r.get::<_,Option<i64>>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<String>>(9)?,r.get::<_,Option<String>>(10)?,r.get::<_,bool>(11)?,r.get::<_,String>(12)?,r.get::<_,Option<String>>(13)?,r.get::<_,Option<String>>(14)?,r.get::<_,Option<String>>(15)?,r.get::<_,Option<String>>(16)?))).optional()?.ok_or_else(||invalid("Run indexes are absent; explicit rebuild required"))?;
-    if raw.0 != HEADER_SCHEMA_VERSION {
+    struct HeaderRow {
+        schema_version: u32,
+        admission_sequence: u64,
+        revision: u64,
+        control_version: u64,
+        stopped: bool,
+        terminal: Option<String>,
+        tokens: u64,
+        retries: u32,
+        retry_due_at: Option<i64>,
+        retry_pending: Option<String>,
+        current_step: Option<String>,
+        current_attempt: Option<String>,
+        cancelled_by_risk: bool,
+        replans: String,
+        baseline: Option<String>,
+        external: Option<String>,
+        stop_request: Option<String>,
+        stop_assessed: Option<String>,
+        retry_phase: String,
+        finish_requested: bool,
+        proactive_summary: Option<String>,
+        output_limit_continuations: u32,
+        retry_streak: String,
+    }
+    let raw = c
+        .prepare_cached(
+            "SELECT schema_version,admission_sequence,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed,retry_phase,finish_requested,proactive_summary,output_limit_continuations,retry_streak FROM agent_runs WHERE run=?",
+        )?
+        .query_row([run.to_string()], |r| {
+            Ok(HeaderRow {
+                schema_version: r.get(0)?,
+                admission_sequence: column_u64(r, 1)?,
+                revision: column_u64(r, 2)?,
+                control_version: column_u64(r, 3)?,
+                stopped: r.get(4)?,
+                terminal: r.get(5)?,
+                tokens: column_u64(r, 6)?,
+                retries: r.get(7)?,
+                retry_due_at: r.get(8)?,
+                retry_pending: r.get(9)?,
+                current_step: r.get(10)?,
+                current_attempt: r.get(11)?,
+                cancelled_by_risk: r.get(12)?,
+                replans: r.get(13)?,
+                baseline: r.get(14)?,
+                external: r.get(15)?,
+                stop_request: r.get(16)?,
+                stop_assessed: r.get(17)?,
+                retry_phase: r.get(18)?,
+                finish_requested: r.get(19)?,
+                proactive_summary: r.get(20)?,
+                output_limit_continuations: r.get(21)?,
+                retry_streak: r.get(22)?,
+            })
+        })
+        .optional()?
+        .ok_or_else(|| invalid("Run indexes are absent; explicit rebuild required"))?;
+    if raw.schema_version != HEADER_SCHEMA_VERSION {
         return Err(invalid(
             "Run indexes have an old projection schema; rebuild required",
         ));
     }
-    let (phase, finish, proactive_summary, output_limit_continuations, retry_streak): (
-        String,
-        bool,
-        Option<String>,
-        u32,
-        String,
-    ) = c.query_row(
-        "SELECT retry_phase,finish_requested,proactive_summary,output_limit_continuations,retry_streak FROM agent_runs WHERE run=?",
-        [run.to_string()],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
-    view.retry_phase = identity(phase)?;
-    view.finish_requested = finish;
-    view.proactive_summary = proactive_summary.map(identity).transpose()?;
-    view.output_limit_continuations = output_limit_continuations;
-    view.retry_streak = serde_json::from_str(&retry_streak)?;
-    view.revision = raw.1;
-    view.control_version = raw.2;
-    view.stopped = raw.3;
-    view.terminal = raw.4.map(|v| serde_json::from_str(&v)).transpose()?;
-    view.tokens = raw.5;
-    view.retries = raw.6;
-    view.retry_due_at = raw.7.map(UnixMillis);
-    view.retry_pending = raw.8.map(identity).transpose()?;
-    view.current_step = raw.9.map(identity).transpose()?;
-    view.current_attempt = raw.10.map(identity).transpose()?;
-    view.cancelled_by_risk = raw.11;
-    view.replans = serde_json::from_str(&raw.12)?;
-    view.baseline = raw.13.map(|body| serde_json::from_str(&body)).transpose()?;
-    view.external = raw.14.map(|body| serde_json::from_str(&body)).transpose()?;
-    view.stop_request = raw.15.map(identity).transpose()?;
-    view.stop_assessed = raw.16.map(identity).transpose()?;
+    view.retry_phase = identity(raw.retry_phase)?;
+    view.finish_requested = raw.finish_requested;
+    view.proactive_summary = raw.proactive_summary.map(identity).transpose()?;
+    view.output_limit_continuations = raw.output_limit_continuations;
+    view.retry_streak = serde_json::from_str(&raw.retry_streak)?;
+    view.revision = raw.revision;
+    view.control_version = raw.control_version;
+    view.stopped = raw.stopped;
+    view.terminal = raw.terminal.map(|v| serde_json::from_str(&v)).transpose()?;
+    view.tokens = raw.tokens;
+    view.retries = raw.retries;
+    view.retry_due_at = raw.retry_due_at.map(UnixMillis);
+    view.retry_pending = raw.retry_pending.map(identity).transpose()?;
+    view.current_step = raw.current_step.map(identity).transpose()?;
+    view.current_attempt = raw.current_attempt.map(identity).transpose()?;
+    view.cancelled_by_risk = raw.cancelled_by_risk;
+    view.replans = serde_json::from_str(&raw.replans)?;
+    view.baseline = raw.baseline.map(|body| serde_json::from_str(&body)).transpose()?;
+    view.external = raw.external.map(|body| serde_json::from_str(&body)).transpose()?;
+    view.stop_request = raw.stop_request.map(identity).transpose()?;
+    view.stop_assessed = raw.stop_assessed.map(identity).transpose()?;
     if !all
         && !facts.is_empty()
         && facts.iter().all(|fact| {
@@ -518,7 +601,7 @@ pub(crate) fn load(
         {
             view.blockers.insert(identity(key)?, value);
         }
-        return Ok(view);
+        return Ok((view, raw.admission_sequence));
     }
     if let Some(task) = &mut view.external {
         task.effects = crate::external_effects::load_run(c, run, facts, all)?;
@@ -558,21 +641,25 @@ pub(crate) fn load(
     {
         targets.attempts.insert(attempt.to_string());
     }
-    let charged: Vec<String> = match crate::namespace::find_owner_id(c, &view.spec.owner, &view.spec.session_id)? {
-        Some(namespace_id) => c
-            .prepare_cached("SELECT attempt FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='retry_charged' AND run=? AND sequence>=(SELECT sequence FROM agent_facts WHERE run=? AND revision=1) AND sequence<=(SELECT sequence FROM agent_facts WHERE run=? AND revision=?) ORDER BY sequence")?
-            .query_map(
-                params![
-                    namespace_id,
-                    run.to_string(),
-                    run.to_string(),
-                    run.to_string(),
-                    signed(view.revision)?
-                ],
-                |r| r.get(0),
-            )?
-            .collect::<Result<_, _>>()?,
-        None => Vec::new(),
+    let charged: Vec<String> = if view.retries == 0 {
+        Vec::new()
+    } else {
+        match crate::namespace::find_owner_id(c, &view.spec.owner, &view.spec.session_id)? {
+            Some(namespace_id) => c
+                .prepare_cached("SELECT attempt FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='retry_charged' AND run=? AND sequence>=? AND sequence<=(SELECT sequence FROM agent_facts WHERE run=? AND revision=?) ORDER BY sequence")?
+                .query_map(
+                    params![
+                        namespace_id,
+                        run.to_string(),
+                        signed(raw.admission_sequence)?,
+                        run.to_string(),
+                        signed(view.revision)?
+                    ],
+                    |r| r.get(0),
+                )?
+                .collect::<Result<_, _>>()?,
+            None => Vec::new(),
+        }
     };
     targets.attempts.extend(charged);
     for (id, replan) in &view.replans {
@@ -638,7 +725,7 @@ pub(crate) fn load(
     {
         view.approvals.insert(identity(key)?, value);
     }
-    Ok(view)
+    Ok((view, raw.admission_sequence))
 }
 fn upsert<T: Serialize>(
     c: &Connection,
@@ -684,22 +771,77 @@ fn persist(c: &Connection, view: &RunView) -> Result<(), StoreError> {
     let admission_sequence: u64 = c
         .prepare_cached("SELECT sequence FROM agent_facts WHERE run=? AND revision=1")?
         .query_row([view.run.to_string()], |r| column_u64(r, 0))?;
-    c.prepare_cached("INSERT INTO agent_runs(run,schema_version,owner,session,admission_sequence,local,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(run) DO UPDATE SET schema_version=excluded.schema_version,revision=excluded.revision,control_version=excluded.control_version,stopped=excluded.stopped,terminal=excluded.terminal,tokens=excluded.tokens,retries=excluded.retries,retry_due_at=excluded.retry_due_at,retry_pending=excluded.retry_pending,current_step=excluded.current_step,current_attempt=excluded.current_attempt,cancelled_by_risk=excluded.cancelled_by_risk,replans=excluded.replans,baseline=excluded.baseline,external=excluded.external,stop_request=excluded.stop_request,stop_assessed=excluded.stop_assessed")?.execute(params![view.run.to_string(),HEADER_SCHEMA_VERSION,serde_json::to_string(&view.spec.owner)?,view.spec.session_id,signed(admission_sequence)?,matches!(view.spec.origin,RunOrigin::Local),signed(view.revision)?,signed(view.control_version)?,view.stopped,view.terminal.as_ref().map(serde_json::to_string).transpose()?,signed(view.tokens)?,view.retries,view.retry_due_at.map(|t|t.0),view.retry_pending.map(|v|v.to_string()),view.current_step.map(|v|v.to_string()),view.current_attempt.map(|v|v.to_string()),view.cancelled_by_risk,serde_json::to_string(&view.replans)?,view.baseline.as_ref().map(serde_json::to_string).transpose()?,view.external.as_ref().map(external_header).transpose()?,view.stop_request.map(|id|id.to_string()),view.stop_assessed.map(|id|id.to_string())])?;
-    c.execute(
-        "UPDATE agent_runs SET retry_phase=?,finish_requested=?,proactive_summary=?,output_limit_continuations=?,retry_streak=? WHERE run=?",
-        params![
-            match view.retry_phase {
-                maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary => "primary",
-                maka_agent_facts::model::retry_transport::RetryTransportPhase::Fallback =>
-                    "fallback",
-            },
-            view.finish_requested(),
-            view.proactive_summary.map(|attempt| attempt.to_string()),
-            view.output_limit_continuations,
-            serde_json::to_string(&view.retry_streak)?,
-            view.run.to_string()
-        ],
-    )?;
+    let owner_json = serde_json::to_string(&view.spec.owner)?;
+    persist_known(c, view, admission_sequence, &owner_json)
+}
+
+fn persist_known(
+    c: &Connection,
+    view: &RunView,
+    admission_sequence: u64,
+    owner_json: &str,
+) -> Result<(), StoreError> {
+    let run_str = view.run.to_string();
+    let retry_phase = match view.retry_phase {
+        maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary => "primary",
+        maka_agent_facts::model::retry_transport::RetryTransportPhase::Fallback => "fallback",
+    };
+    c.prepare_cached(
+        "INSERT INTO agent_runs(run,schema_version,owner,session,admission_sequence,local,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed,retry_phase,finish_requested,proactive_summary,output_limit_continuations,retry_streak)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(run) DO UPDATE SET
+           schema_version=excluded.schema_version,
+           revision=excluded.revision,
+           control_version=excluded.control_version,
+           stopped=excluded.stopped,
+           terminal=excluded.terminal,
+           tokens=excluded.tokens,
+           retries=excluded.retries,
+           retry_due_at=excluded.retry_due_at,
+           retry_pending=excluded.retry_pending,
+           current_step=excluded.current_step,
+           current_attempt=excluded.current_attempt,
+           cancelled_by_risk=excluded.cancelled_by_risk,
+           replans=excluded.replans,
+           baseline=excluded.baseline,
+           external=excluded.external,
+           stop_request=excluded.stop_request,
+           stop_assessed=excluded.stop_assessed,
+           retry_phase=excluded.retry_phase,
+           finish_requested=excluded.finish_requested,
+           proactive_summary=excluded.proactive_summary,
+           output_limit_continuations=excluded.output_limit_continuations,
+           retry_streak=excluded.retry_streak",
+    )?
+    .execute(params![
+        run_str,
+        HEADER_SCHEMA_VERSION,
+        owner_json,
+        view.spec.session_id,
+        signed(admission_sequence)?,
+        matches!(view.spec.origin, RunOrigin::Local),
+        signed(view.revision)?,
+        signed(view.control_version)?,
+        view.stopped,
+        view.terminal.as_ref().map(serde_json::to_string).transpose()?,
+        signed(view.tokens)?,
+        view.retries,
+        view.retry_due_at.map(|t| t.0),
+        view.retry_pending.map(|v| v.to_string()),
+        view.current_step.map(|v| v.to_string()),
+        view.current_attempt.map(|v| v.to_string()),
+        view.cancelled_by_risk,
+        serde_json::to_string(&view.replans)?,
+        view.baseline.as_ref().map(serde_json::to_string).transpose()?,
+        view.external.as_ref().map(external_header).transpose()?,
+        view.stop_request.map(|id| id.to_string()),
+        view.stop_assessed.map(|id| id.to_string()),
+        retry_phase,
+        view.finish_requested(),
+        view.proactive_summary.map(|attempt| attempt.to_string()),
+        view.output_limit_continuations,
+        serde_json::to_string(&view.retry_streak)?,
+    ])?;
     for (key, value) in &view.steps {
         upsert(c, "agent_steps", view.run, key, false, value)?;
     }
@@ -1117,10 +1259,19 @@ fn validate_cell_recovery(
     }
     Ok(())
 }
-fn record(c: &Connection, fact: &RecordedFact) -> Result<(), StoreError> {
+fn record_known(
+    c: &Connection,
+    spec: &RunSpec,
+    owner_json: &str,
+    admission_sequence: Option<u64>,
+    fact: &RecordedFact,
+) -> Result<u64, StoreError> {
     let body = ContentBlob::json(fact)?;
     let id = put(c, &body)?;
     c.prepare_cached("INSERT INTO agent_facts(id,run,revision,schema_version,at,body_content_id) VALUES(?,?,?,?,?,?)")?.execute(params![fact.id.to_string(),fact.run.to_string(),signed(fact.revision)?,fact.schema_version,fact.at.0,id])?;
+    let sequence = u64::try_from(c.last_insert_rowid())
+        .map_err(|_| invalid("canonical fact sequence exceeds u64"))?;
+    let admission_seq = admission_sequence.unwrap_or(sequence);
     pin(c, fact.run, &body.reference)?;
     for reference in fact.fact.content_refs() {
         pin(c, fact.run, reference)?;
@@ -1166,8 +1317,16 @@ fn record(c: &Connection, fact: &RecordedFact) -> Result<(), StoreError> {
         }
         c.prepare_cached("INSERT INTO agent_operation_pins(run,tool,reference_json) VALUES(?,?,?) ON CONFLICT DO NOTHING")?.execute(params![fact.run.to_string(),key,encoded])?;
     }
-    crate::session_history::index(c, fact)?;
-    Ok(())
+    crate::session_history::index_new_fact(
+        c,
+        spec,
+        owner_json,
+        admission_seq,
+        sequence,
+        &body.reference.digest,
+        fact,
+    )?;
+    Ok(sequence)
 }
 fn fact_sequence(c: &Connection, fact: &RecordedFact) -> Result<u64, StoreError> {
     c.prepare_cached("SELECT sequence FROM agent_facts WHERE id=? AND run=?")?
@@ -1175,6 +1334,16 @@ fn fact_sequence(c: &Connection, fact: &RecordedFact) -> Result<u64, StoreError>
             column_u64(row, 0)
         })
         .map_err(StoreError::from)
+}
+
+fn index_catalog_only(
+    c: &Connection,
+    spec: &RunSpec,
+    fact: &RecordedFact,
+    sequence: u64,
+) -> Result<(), StoreError> {
+    crate::session_catalog::index_fact(c, spec, fact, sequence)?;
+    Ok(())
 }
 
 fn index_non_recall(
@@ -1334,7 +1503,8 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
     }
     insert_blobs(c, admission.contents)?;
     let id = put(c, &blob)?;
-    c.prepare_cached("INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,?,?,?,?)")?.execute(params![admission.run.to_string(),SCHEMA_VERSION,serde_json::to_string(&view.spec.owner)?,view.spec.session_id,id])?;
+    let owner_json = serde_json::to_string(&view.spec.owner)?;
+    c.prepare_cached("INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,?,?,?,?)")?.execute(params![admission.run.to_string(),SCHEMA_VERSION,&owner_json,view.spec.session_id,id])?;
     for reference in view.spec.content_refs() {
         pin(c, view.run, reference)?;
     }
@@ -1347,9 +1517,16 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         fact: expected,
     };
     view.apply(&recorded)?;
-    record(c, &recorded)?;
+    let sequence = record_known(c, &view.spec, &owner_json, None, &recorded)?;
     crate::artifacts::admit(c, view.run, &view.spec, recorded.id)?;
-    crate::session_history::index_retained(c, &recorded)?;
+    crate::session_history::index_retained_known(
+        c,
+        &view.spec.owner,
+        &view.spec.session_id,
+        &recorded,
+        sequence,
+        None,
+    )?;
     crate::session_history::admit_continuation(c, &view, &recorded)?;
     if let Some(consume) = &admission.queue {
         crate::queue::consume(
@@ -1361,9 +1538,8 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
             admission.at,
         )?;
     }
-    let sequence = fact_sequence(c, &recorded)?;
-    index_non_recall(c, &view.spec, &recorded, sequence)?;
-    persist(c, &view)?;
+    index_catalog_only(c, &view.spec, &recorded, sequence)?;
+    persist_known(c, &view, sequence, &owner_json)?;
     crate::usage::index_fact(c, &view.spec, &recorded, sequence)?;
     // A compaction or handoff continues earlier work; what waits after a user
     // Stop waits for a Run that starts new work.
@@ -1378,9 +1554,6 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
     {
         crate::queue::deliver_held(c, &view, admission.id, admission.at)?;
     }
-    // Keep Recall FTS5 writes last so preceding ON CONFLICT upserts do not
-    // open implicit statement savepoints that force mid-statement fts5IndexFlush.
-    index_recall(c, &view.spec, &recorded, sequence, false)?;
     Ok((
         Commit {
             head: Head::from(&view),
@@ -1403,21 +1576,6 @@ pub(crate) fn append(
     mode: &Mode,
     steering: Option<&crate::queue::Consume>,
 ) -> Result<(Commit, bool), StoreError> {
-    let (commit, changed, mut pending_fts) =
-        append_with_pending_fts(c, run, expected, changes, material, mode, steering)?;
-    crate::recall::flush_pending_fts(c, &mut pending_fts)?;
-    Ok((commit, changed))
-}
-
-pub(crate) fn append_with_pending_fts(
-    c: &Connection,
-    run: RunId,
-    expected: Option<Head>,
-    changes: &[Change],
-    material: AppendMaterial<'_>,
-    mode: &Mode,
-    steering: Option<&crate::queue::Consume>,
-) -> Result<(Commit, bool, Vec<crate::recall::PendingFtsOp>), StoreError> {
     let AppendMaterial {
         contents,
         artifacts,
@@ -1521,7 +1679,7 @@ pub(crate) fn append_with_pending_fts(
             }
     }
     let targets: Vec<_> = changes.iter().map(|c| &c.fact).collect();
-    let mut view = load(c, run, &targets, false)?;
+    let (mut view, admission_sequence) = load_with_admission(c, run, &targets, false)?;
     if matches!(mode, Mode::Historical)
         && (matches!(view.spec.origin, RunOrigin::Local)
             || !matches!(view.spec.backend, BackendSpec::Historical { .. }))
@@ -1561,7 +1719,6 @@ pub(crate) fn append_with_pending_fts(
                 facts: originals,
             },
             false,
-            Vec::new(),
         ));
     }
     if !originals.is_empty() {
@@ -1589,9 +1746,32 @@ pub(crate) fn append_with_pending_fts(
     {
         return Err(invalid("terminal run has no business driver authority"));
     }
+    if expected.is_none()
+        && matches!(mode, Mode::Driver(_))
+        && changes
+            .iter()
+            .any(|change| matches!(change.fact, Fact::ToolResultAccepted { .. }))
+    {
+        let fenced = view.stopped
+            || view.cancelled_by_risk
+            || view.finish_requested()
+            || view.recovery_failure().is_some()
+            || !view.blockers.is_empty()
+            || changes.iter().any(|change| match &change.fact {
+                Fact::ToolResultAccepted { tool, .. } => view.model_steered(tool.attempt),
+                _ => false,
+            });
+        if fenced {
+            return Err(invalid(
+                "coalesced tool acceptance fenced by live control state",
+            ));
+        }
+    }
     crate::external_publication::validate_batch(&view, changes)?;
     insert_blobs(c, contents)?;
+    let owner_json = serde_json::to_string(&view.spec.owner)?;
     let mut facts = Vec::new();
+    let mut sequences = Vec::new();
     let mut persisted_external = Vec::new();
     let mut consumed_steering = None;
     for (index, change) in changes.iter().enumerate() {
@@ -1728,7 +1908,13 @@ pub(crate) fn append_with_pending_fts(
             fact: change.fact.clone(),
         };
         view.apply(&recorded)?;
-        record(c, &recorded)?;
+        let sequence = record_known(
+            c,
+            &view.spec,
+            &owner_json,
+            Some(admission_sequence),
+            &recorded,
+        )?;
         match &recorded.fact {
             Fact::StopRequested { diagnostic, .. } => {
                 crate::queue::stop_completions(c, &view.spec.session_id, run, recorded.at)?;
@@ -1769,44 +1955,35 @@ pub(crate) fn append_with_pending_fts(
             crate::cells::apply_tools_loaded(c, &view.spec.session_id, &recorded, changes)?;
         }
         facts.push(recorded);
+        sequences.push(sequence);
         persisted_external.push(external);
     }
     if steering.is_some() && consumed_steering.is_none() {
         return Err(invalid("steering consumption requires StepPrepared"));
     }
     crate::artifacts::append(c, run, &facts, artifacts)?;
-    let mut indexed = Vec::with_capacity(facts.len());
-    for (fact, external) in facts.iter().zip(persisted_external.iter()) {
-        crate::session_history::index_retained_with_external(c, fact, external.as_ref())?;
-        let sequence = fact_sequence(c, fact)?;
-        index_non_recall(c, &view.spec, fact, sequence)?;
-        indexed.push((fact, sequence, external.as_ref()));
-    }
-    persist(c, &view)?;
-    for &(fact, sequence, external) in &indexed {
-        crate::usage::index_fact_with_external(c, &view.spec, fact, sequence, external)?;
-    }
-    // Collect Recall FTS5 writes so batched writeback flushes them once outside
-    // per-request savepoints instead of triggering fts5IndexFlush on every RELEASE.
-    let mut pending_fts = Vec::new();
-    for &(fact, sequence, _) in &indexed {
-        let index_step_sources = consumed_steering == Some(fact.id);
-        crate::recall::index_fact_in_batch(
+    for ((fact, &sequence), external) in facts
+        .iter()
+        .zip(sequences.iter())
+        .zip(persisted_external.iter())
+    {
+        crate::session_history::index_retained_known(
             c,
-            &view.spec,
+            &view.spec.owner,
+            &view.spec.session_id,
             fact,
             sequence,
-            None,
-            &mut pending_fts,
+            external.as_ref(),
         )?;
-        crate::recall::index_sources_in_batch(
-            c,
-            &view.spec,
-            fact,
-            sequence,
-            index_step_sources,
-            &mut pending_fts,
-        )?;
+        index_catalog_only(c, &view.spec, fact, sequence)?;
+    }
+    persist_known(c, &view, admission_sequence, &owner_json)?;
+    for ((fact, &sequence), external) in facts
+        .iter()
+        .zip(sequences.iter())
+        .zip(persisted_external.iter())
+    {
+        crate::usage::index_fact_with_external(c, &view.spec, fact, sequence, external.as_ref())?;
     }
     Ok((
         Commit {
@@ -1814,7 +1991,6 @@ pub(crate) fn append_with_pending_fts(
             facts,
         },
         true,
-        pending_fts,
     ))
 }
 pub(crate) fn history(

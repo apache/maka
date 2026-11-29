@@ -126,6 +126,132 @@ pub(crate) fn index_fact(
     Ok(())
 }
 
+pub(super) fn needs_catch_up_scope(c: &Connection, scope: &Scope) -> Result<bool, StoreError> {
+    let owner = serde_json::to_string(&scope.owner)?;
+    let mut statement = c.prepare_cached(
+        "SELECT s.run, s.schema_version, v.revision, v.sequence
+         FROM agent_run_specs s INDEXED BY agent_run_specs_diagnostics_cover
+         LEFT JOIN agent_diagnostic_coverage v ON v.run=s.run
+         WHERE s.owner=? AND s.session=?",
+    )?;
+    let mut rows = statement.query(params![owner, scope.session])?;
+    while let Some(row) = rows.next()? {
+        let run: String = row.get(0)?;
+        let Some((revision, sequence, schema)) = super::read::tail(c, &run)? else {
+            return Ok(false);
+        };
+        if row.get::<_, u32>(1)? != SCHEMA_VERSION
+            || schema != SCHEMA_VERSION
+            || revision <= 0
+            || sequence <= 0
+        {
+            return Ok(false);
+        }
+        let cov_rev: Option<i64> = row.get(2)?;
+        let cov_seq: Option<i64> = row.get(3)?;
+        match (cov_rev, cov_seq) {
+            (None, None) => return Ok(true),
+            (Some(r), Some(s)) if r == revision && s == sequence => {}
+            (Some(r), Some(s)) if r > 0 && r < revision && s > 0 && s < sequence => return Ok(true),
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn catch_up_scope(c: &Connection, scope: &Scope) -> Result<bool, StoreError> {
+    let owner = serde_json::to_string(&scope.owner)?;
+    let mut statement = c.prepare_cached(
+        "SELECT s.run, s.schema_version, v.revision, v.sequence,
+                maka_content_bytes(b.payload, b.encoding), b.content_sha256,
+                COALESCE(b.logical_bytes, length(b.payload))
+         FROM agent_run_specs s INDEXED BY agent_run_specs_diagnostics_cover
+         LEFT JOIN agent_diagnostic_coverage v ON v.run=s.run
+         LEFT JOIN contents b ON b.id=s.spec_content_id
+         WHERE s.owner=? AND s.session=?
+         ORDER BY s.run",
+    )?;
+    let mut runs = statement.query(params![owner, scope.session])?;
+    let mut to_index = Vec::new();
+    while let Some(row) = runs.next()? {
+        let run_str: String = row.get(0)?;
+        let Some((tail_rev, tail_seq, tail_schema)) = super::read::tail(c, &run_str)? else {
+            return Err(invalid("diagnostic catch-up has no canonical source head"));
+        };
+        if row.get::<_, u32>(1)? != SCHEMA_VERSION
+            || tail_schema != SCHEMA_VERSION
+            || tail_rev <= 0
+            || tail_seq <= 0
+        {
+            return Err(invalid("diagnostic catch-up has unsupported source schema"));
+        }
+        let cov_rev: Option<i64> = row.get(2)?;
+        let cov_seq: Option<i64> = row.get(3)?;
+        let after_rev = match (cov_rev, cov_seq) {
+            (Some(r), Some(s)) if r == tail_rev && s == tail_seq => continue,
+            (None, None) => 0i64,
+            (Some(r), Some(s)) if r > 0 && r < tail_rev && s > 0 && s < tail_seq => {
+                let valid_prefix: bool = c
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM agent_facts WHERE sequence=? AND run=? AND revision=? AND schema_version=?)",
+                    )?
+                    .query_row(params![s, &run_str, r, SCHEMA_VERSION], |row| row.get(0))?;
+                if !valid_prefix {
+                    return Err(invalid(
+                        "diagnostic coverage is not a valid canonical prefix; rebuild required",
+                    ));
+                }
+                r
+            }
+            _ => {
+                return Err(invalid(
+                    "diagnostic coverage is not a valid canonical prefix; rebuild required",
+                ));
+            }
+        };
+        let bytes: Vec<u8> = row.get(4)?;
+        if content_digest(&bytes) != row.get::<_, String>(5)?
+            || u64::try_from(bytes.len()).ok() != Some(unsigned(row.get(6)?)?)
+        {
+            return Err(invalid("diagnostic catch-up RunSpec content hash differs"));
+        }
+        let spec: RunSpec = serde_json::from_slice(&bytes)?;
+        if spec.owner != scope.owner || spec.session_id != scope.session {
+            return Err(StoreError::EventConflict);
+        }
+        to_index.push((run_str, after_rev, spec));
+    }
+    drop(runs);
+    drop(statement);
+    if to_index.is_empty() {
+        return Ok(false);
+    }
+    let mut fact_stmt = c.prepare_cached(
+        "SELECT f.sequence, f.revision, f.schema_version, maka_content_bytes(b.payload, b.encoding)
+         FROM agent_facts f
+         JOIN contents b ON b.id=f.body_content_id
+         WHERE f.run=? AND f.revision>?
+         ORDER BY f.revision",
+    )?;
+    for (run_str, after_rev, spec) in to_index {
+        let mut fact_rows = fact_stmt.query(params![run_str, after_rev])?;
+        while let Some(row) = fact_rows.next()? {
+            let sequence = unsigned(row.get(0)?)?;
+            let revision = unsigned(row.get(1)?)?;
+            if row.get::<_, u32>(2)? != SCHEMA_VERSION {
+                return Err(invalid("unsupported diagnostic fact schema"));
+            }
+            let bytes: Vec<u8> = row.get(3)?;
+            let fact: RecordedFact = serde_json::from_slice(&bytes)?;
+            if fact.revision != revision {
+                return Err(invalid("diagnostic catch-up fact revision mismatch"));
+            }
+            index_fact(c, &spec, &fact, sequence)?;
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn rebuild(c: &Connection, scope: &Scope) -> Result<(), StoreError> {
     let owner = serde_json::to_string(&scope.owner)?;
     c.execute(

@@ -51,7 +51,7 @@ impl ProviderTool {
 }
 
 /// Non-secret, frozen model facts supplied at logical request capture.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelToolContext {
     pub model: String,

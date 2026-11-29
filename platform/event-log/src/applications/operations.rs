@@ -797,6 +797,49 @@ impl EventLog {
             .await
     }
 
+    /// Atomically commit an operation's outcome and settled physical cleanup in one transaction.
+    pub async fn record_operation_outcome_and_cleanup(
+        &self,
+        claim: &DispatchClaim,
+        outcome: OperationOutcome,
+        cleanup: OperationCleanup,
+    ) -> Result<OperationObservation, StoreError> {
+        self.check_operation_claim(claim)?;
+        if matches!(outcome, OperationOutcome::Unresolved) {
+            return Err(invalid("outcome update must add knowledge"));
+        }
+        if matches!(cleanup, OperationCleanup::Unconfirmed) {
+            return Err(invalid("cleanup update must add knowledge"));
+        }
+        let custody = {
+            let mut status = claim.dispatch.status.lock().unwrap();
+            let confirmed = matches!(cleanup, OperationCleanup::Confirmed);
+            if confirmed
+                && (status.active != 0 || status.admission == DispatchAdmission::Quarantined)
+            {
+                return Err(invalid("original operation work has not drained"));
+            }
+            status.admission.close();
+            CleanupCustody(if confirmed {
+                status.retained.take()
+            } else {
+                None
+            })
+        };
+        self.connection
+            .write(
+                WriteOutcomeAndCleanup {
+                    reference: claim.reference.clone(),
+                    outcome,
+                    cleanup,
+                    custody,
+                    dispatch: claim.dispatch.clone(),
+                },
+                self.commits.notice(),
+            )
+            .await
+    }
+
     /// Only explicit physical confirmation releases custody. Failed cleanup
     /// keeps the operation isolated; a later trusted confirmation may advance it.
     pub async fn record_operation_cleanup(
@@ -1104,7 +1147,9 @@ impl crate::writeback::Statement for WriteOutcome {
                     )
                 }
             };
-            connection.execute("UPDATE application_operations SET outcome_json=?, outcome_content_id=? WHERE deployment=? AND namespace=? AND operation=?", params![serde_json::to_string(&stored)?, value, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
+            connection
+                .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=? WHERE deployment=? AND namespace=? AND operation=?")?
+                .execute(params![serde_json::to_string(&stored)?, value, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
             observation.outcome = self.outcome;
         }
         Ok(crate::writeback::Prepared {
@@ -1191,7 +1236,9 @@ impl crate::writeback::Statement for WriteCleanup {
             }
         };
         if changed {
-            connection.execute("UPDATE application_operations SET cleanup_json=? WHERE deployment=? AND namespace=? AND operation=?", params![serde_json::to_string(&self.cleanup)?, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
+            connection
+                .prepare_cached("UPDATE application_operations SET cleanup_json=? WHERE deployment=? AND namespace=? AND operation=?")?
+                .execute(params![serde_json::to_string(&self.cleanup)?, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
             observation.cleanup = self.cleanup;
         }
         Ok(crate::writeback::Prepared {
@@ -1201,6 +1248,110 @@ impl crate::writeback::Statement for WriteCleanup {
                 _dispatch: dispatch,
             },
             changed,
+            notification: crate::writeback::Notification::METADATA,
+        })
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value.observation
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        matches!(
+            error,
+            StoreError::EventConflict | StoreError::InvalidTransition(_)
+        )
+    }
+}
+
+pub(crate) struct WriteOutcomeAndCleanup {
+    reference: RecoveryRef,
+    outcome: OperationOutcome,
+    cleanup: OperationCleanup,
+    custody: CleanupCustody,
+    dispatch: Arc<DispatchState>,
+}
+impl crate::writeback::Statement for WriteOutcomeAndCleanup {
+    type Value = CleanupValue;
+    type Output = OperationObservation;
+    fn execute(
+        self,
+        connection: &Connection,
+    ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
+        let mut observation = read(connection, &self.reference)?
+            .ok_or_else(|| invalid("original dispatch missing"))?
+            .observation;
+        let outcome_changed = advance_outcome(&observation.outcome, &self.outcome)?;
+        let cleanup_changed = advance_cleanup(&observation.cleanup, &self.cleanup)?;
+        if outcome_changed {
+            let (stored, value) = match &self.outcome {
+                OperationOutcome::Unresolved => unreachable!("checked update"),
+                OperationOutcome::Unknown { diagnostic } => (
+                    StoredOutcome::Unknown {
+                        diagnostic: diagnostic.clone(),
+                    },
+                    None,
+                ),
+                OperationOutcome::NotExecuted { proof } => (
+                    StoredOutcome::NotExecuted {
+                        proof: proof.clone(),
+                    },
+                    None,
+                ),
+                OperationOutcome::Returned { result } => {
+                    let bytes = serde_json::to_vec(result)?;
+                    let digest = {
+                        use sha2::Digest;
+                        format!("sha256:{}", hex::encode(sha2::Sha256::digest(&bytes)))
+                    };
+                    (
+                        StoredOutcome::Returned {
+                            result_version: RESULT_CODEC_VERSION,
+                        },
+                        Some(crate::content::put(connection, &digest, &bytes)?),
+                    )
+                }
+            };
+            if cleanup_changed {
+                connection
+                    .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=?, cleanup_json=? WHERE deployment=? AND namespace=? AND operation=?")?
+                    .execute(params![
+                        serde_json::to_string(&stored)?,
+                        value,
+                        serde_json::to_string(&self.cleanup)?,
+                        self.reference.source.deployment.to_string(),
+                        serde_json::to_string(&self.reference.namespace)?,
+                        self.reference.operation.to_string(),
+                    ])?;
+                observation.cleanup = self.cleanup;
+            } else {
+                connection
+                    .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=? WHERE deployment=? AND namespace=? AND operation=?")?
+                    .execute(params![
+                        serde_json::to_string(&stored)?,
+                        value,
+                        self.reference.source.deployment.to_string(),
+                        serde_json::to_string(&self.reference.namespace)?,
+                        self.reference.operation.to_string(),
+                    ])?;
+            }
+            observation.outcome = self.outcome;
+        } else if cleanup_changed {
+            connection
+                .prepare_cached("UPDATE application_operations SET cleanup_json=? WHERE deployment=? AND namespace=? AND operation=?")?
+                .execute(params![
+                    serde_json::to_string(&self.cleanup)?,
+                    self.reference.source.deployment.to_string(),
+                    serde_json::to_string(&self.reference.namespace)?,
+                    self.reference.operation.to_string(),
+                ])?;
+            observation.cleanup = self.cleanup;
+        }
+        Ok(crate::writeback::Prepared {
+            value: CleanupValue {
+                observation,
+                _custody: self.custody,
+                _dispatch: Some(self.dispatch),
+            },
+            changed: outcome_changed || cleanup_changed,
             notification: crate::writeback::Notification::METADATA,
         })
     }

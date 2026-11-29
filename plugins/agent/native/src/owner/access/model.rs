@@ -253,6 +253,46 @@ impl RunAccess {
         } else {
             BTreeMap::new()
         };
+        let selected = self.validate_model_tools_with_contracts(
+            surface,
+            selection,
+            raw,
+            bound,
+            mcp,
+            mode,
+            &current,
+            &contracts,
+        )?;
+        let current = self.live_configuration().await?;
+        for original in selected {
+            if current
+                .tools
+                .as_ref()
+                .is_some_and(|names| !names.contains(&original.name))
+            {
+                return Err(source_authority_changed(format!(
+                    "selected tool {} is outside current authority",
+                    original.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::owner) fn validate_model_tools_with_contracts<'a>(
+        &self,
+        surface: &'a CompositionSurface,
+        selection: &'a crate::tools::SelectionSnapshot,
+        raw: &maka_tools::ToolCatalog,
+        bound: &maka_tools::ToolCatalog,
+        mcp: &crate::mcp::Catalog,
+        mode: maka_agent_facts::execution::ToolMode,
+        current: &maka_agent_api::session::ResolvedConfiguration,
+        contracts: &BTreeMap<String, String>,
+    ) -> Result<Vec<&'a maka_agent_facts::tools::ToolDefinition>, RunError> {
+        let owner = self.owner().map_err(RunError::InvalidInput)?;
+        let code = mode == maka_agent_facts::execution::ToolMode::CodeMode;
         let selected: Vec<_> = if code {
             contracts
                 .keys()
@@ -344,19 +384,6 @@ impl RunAccess {
                 )));
             }
         }
-        let current = self.live_configuration().await?;
-        for original in selected {
-            if current
-                .tools
-                .as_ref()
-                .is_some_and(|names| !names.contains(&original.name))
-            {
-                return Err(source_authority_changed(format!(
-                    "selected tool {} is outside current authority",
-                    original.name
-                )));
-            }
-        }
-        Ok(())
+        Ok(selected)
     }
 }

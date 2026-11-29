@@ -83,6 +83,13 @@ impl DiagnosticsStore {
             scope: Scope { owner, session },
         })
     }
+    async fn ensure_caught_up(&self) -> Result<(), StoreError> {
+        let needs = self.data.query(NeedsCatchUp(self.scope.clone())).await?;
+        if needs {
+            Box::pin(self.data.write(CatchUp(self.scope.clone()))).await?;
+        }
+        Ok(())
+    }
     pub async fn page(
         &self,
         through: Option<u64>,
@@ -93,6 +100,7 @@ impl DiagnosticsStore {
         if !(1..=128).contains(&limit) || !(1..=MAX_BYTES).contains(&max_bytes) {
             return Err(invalid("invalid diagnostic page limit or JSON budget"));
         }
+        self.ensure_caught_up().await?;
         self.data
             .query_barrier(ReadPage {
                 scope: self.scope.clone(),
@@ -104,6 +112,7 @@ impl DiagnosticsStore {
             .await
     }
     pub async fn head(&self) -> Result<DiagnosticHead, StoreError> {
+        self.ensure_caught_up().await?;
         self.data.query_barrier(ReadHead(self.scope.clone())).await
     }
     pub async fn rebuild(&self) -> Result<(), StoreError> {
@@ -128,6 +137,33 @@ impl Query for ReadHead {
     type Output = DiagnosticHead;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         read::head(c, self.0)
+    }
+}
+struct NeedsCatchUp(Scope);
+impl Query for NeedsCatchUp {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        index::needs_catch_up_scope(c, &self.0)
+    }
+}
+struct CatchUp(Scope);
+impl Statement for CatchUp {
+    type Value = ();
+    type Output = ();
+    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        let changed = index::catch_up_scope(c, &self.0)?;
+        Ok(Prepared {
+            value: (),
+            changed,
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(_: ()) {}
+    fn isolated_rejection(error: &StoreError) -> bool {
+        matches!(
+            error,
+            StoreError::InvalidTransition(_) | StoreError::EventConflict
+        )
     }
 }
 struct Rebuild(Scope);

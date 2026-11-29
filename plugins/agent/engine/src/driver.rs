@@ -217,15 +217,20 @@ impl PendingPublication {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preparation publication threads optional ports for coalesced pre-model admission"
+    )]
     fn prepared_step(
         claim: &DriverClaim,
         view: RunView,
         live: &Live,
+        ports: Option<&dyn DriverPorts>,
         prepared: PreparedStep,
         try_attempt: bool,
         compaction: Option<Box<CompactionCommit>>,
         now: UnixMillis,
-    ) -> Result<(Self, Option<PreparedStepPrompt>), RunError> {
+    ) -> Result<(Self, Option<PreparedStepPrompt>, Option<AdmittedLaunch>), RunError> {
         let request = ContentBlob::json(&prepared.request)?;
         let step = prepared.request.step;
         let change = Change::new(
@@ -243,14 +248,27 @@ impl PendingPublication {
         );
         let run = view.run;
         let head = Head::from(&view);
-        let attempt = if try_attempt && compaction.is_none() {
-            attempt_after_step(view, live, &prepared, &change)
+        let paired = if try_attempt && compaction.is_none() {
+            attempt_after_step(view, live, ports, &prepared, &change)
         } else {
             None
         };
         let mut changes = vec![change];
-        changes.extend(attempt);
+        let mut admitted_attempt = None;
+        if let Some(paired) = paired {
+            changes.push(paired.prepared);
+            if let Some((attempt_id, admitted_change)) = paired.admitted {
+                changes.push(admitted_change);
+                admitted_attempt = Some(attempt_id);
+            }
+        }
         let mut contents = prepared.contents;
+        let frozen_request_bytes = admitted_attempt.and_then(|_| {
+            contents
+                .iter()
+                .find(|blob| blob.reference() == &prepared.request.request)
+                .and_then(|blob| blob.memory_bytes().map(ToOwned::to_owned))
+        });
         contents.push(request);
         if let Some(compaction) = compaction {
             let CompactionCommit {
@@ -274,11 +292,27 @@ impl PendingPublication {
                 now,
             ));
         }
-        let prompt = prepared.prompt.map(|prompt| PreparedStepPrompt {
-            step,
-            request: prepared.request.request,
-            prompt,
-        });
+        let (prompt, launch) = match (admitted_attempt, frozen_request_bytes) {
+            (Some(attempt), Some(bytes)) => (
+                None,
+                Some(AdmittedLaunch {
+                    attempt,
+                    input: AdmittedModelInput {
+                        request: prepared.request,
+                        bytes,
+                        prompt: prepared.prompt,
+                    },
+                }),
+            ),
+            _ => (
+                prepared.prompt.map(|prompt| PreparedStepPrompt {
+                    step,
+                    request: prepared.request.request,
+                    prompt,
+                }),
+                None,
+            ),
+        };
         Ok((
             Self {
                 run,
@@ -289,16 +323,28 @@ impl PendingPublication {
                 steering: prepared.steering,
             },
             prompt,
+            launch,
         ))
     }
+}
+
+struct AdmittedLaunch {
+    attempt: ModelAttemptId,
+    input: AdmittedModelInput,
+}
+
+struct PairedAttempt {
+    prepared: Change,
+    admitted: Option<(ModelAttemptId, Change)>,
 }
 
 fn attempt_after_step(
     mut view: RunView,
     live: &Live,
+    ports: Option<&dyn DriverPorts>,
     prepared: &PreparedStep,
     step: &Change,
-) -> Option<Change> {
+) -> Option<PairedAttempt> {
     if !live.work.is_empty()
         || live.preparation_failure.is_some()
         || view.spec.budget.deadline.is_some()
@@ -328,9 +374,10 @@ fn attempt_after_step(
     {
         return None;
     }
+    let attempt_id = ModelAttemptId::new();
     let attempt = Change::new(
         Fact::ModelAttemptPrepared {
-            attempt: ModelAttemptId::new(),
+            attempt: attempt_id,
             step: step_id,
         },
         step.at,
@@ -345,8 +392,42 @@ fn attempt_after_step(
         fact: attempt.fact.clone(),
     })
     .ok()?;
-    Some(attempt)
+    // Coalesce ModelAttemptAdmitted into the exact same atomic pre-model authority
+    // fence when the planner would immediately dispatch this attempt and admission succeeds.
+    let admitted = (|| {
+        if !matches!(reconcile::next(&view, live, step.at, None, false), Action::Start(next) if next == attempt_id)
+        {
+            return None;
+        }
+        view.check_effect_admission().ok()?;
+        let upstream = ports?
+            .model_admission(view.run, attempt_id, &prepared.request)
+            .ok()?;
+        let admitted_change = Change::new(
+            Fact::ModelAttemptAdmitted {
+                attempt: attempt_id,
+                upstream,
+            },
+            step.at,
+        );
+        view.apply(&RecordedFact {
+            schema_version: SCHEMA_VERSION,
+            id: admitted_change.id,
+            run: view.run,
+            revision: view.revision.checked_add(1)?,
+            at: admitted_change.at,
+            fact: admitted_change.fact.clone(),
+        })
+        .ok()?;
+        Some((attempt_id, admitted_change))
+    })();
+    Some(PairedAttempt {
+        prepared: attempt,
+        admitted,
+    })
 }
+
+
 
 struct CompactionCommit {
     checkpoint: Change,
@@ -406,6 +487,7 @@ enum Completion {
         key: ToolKey,
         control: u64,
         result: Result<PreparedDecision, RunError>,
+        prevalidated: Option<Result<PrevalidatedTool, RunError>>,
     },
     Looked {
         key: ToolKey,
@@ -1154,10 +1236,29 @@ impl Engine {
                                 let result = ports
                                     .decide_tool(&snapshot, &snapshot.tools[&tool_key(&key)])
                                     .await;
+                                let prevalidated = match &result {
+                                    Ok(prepared)
+                                        if matches!(
+                                            prepared.decision,
+                                            ToolDecision::Approved { approval: None, .. }
+                                        ) =>
+                                    {
+                                        ports
+                                            .prevalidate_decided_tool(
+                                                &snapshot,
+                                                &snapshot.tools[&tool_key(&key)],
+                                                prepared,
+                                            )
+                                            .await
+                                            .transpose()
+                                    }
+                                    _ => None,
+                                };
                                 Completion::Decided {
                                     key,
                                     control: snapshot.control_version,
                                     result,
+                                    prevalidated,
                                 }
                             }
                             .boxed(),
@@ -1530,17 +1631,38 @@ impl Engine {
                     }
                     Err(error) => return self.port_failure(claim, &view, error, now).await,
                 };
-                let (publication, prompt) = PendingPublication::prepared_step(
+                let (publication, prompt, launch) = PendingPublication::prepared_step(
                     claim,
                     view,
                     live,
+                    Some(ports.as_ref()),
                     prepared,
                     try_attempt,
                     compaction,
                     now,
                 )?;
                 match publication.submit(&self.store).await {
-                    Ok(_) => live.prepared_prompt = prompt,
+                    Ok(_) => {
+                        live.prepared_prompt = prompt;
+                        if let Some(launch) = launch {
+                            let attempt = launch.attempt;
+                            live.work.insert(WorkKey::Model(attempt));
+                            let ports = ports.clone();
+                            let witness =
+                                ModelWitness::new(self.store.clone(), claim.clone(), attempt);
+                            work.push(
+                                async move {
+                                    Completion::Connected {
+                                        attempt,
+                                        result: ports
+                                            .start_model(run, attempt, launch.input, witness)
+                                            .await,
+                                    }
+                                }
+                                .boxed(),
+                            );
+                        }
+                    }
                     Err(StoreError::RevisionConflict { .. }) => {}
                     Err(source)
                         if matches!(
@@ -1594,6 +1716,7 @@ impl Engine {
                 key,
                 control,
                 result,
+                prevalidated,
             } => {
                 live.work.remove(&WorkKey::Tool(key.clone()));
                 if retiring {
@@ -1612,6 +1735,99 @@ impl Engine {
                     Ok(value) => value,
                     Err(error) => return self.port_failure(claim, &view, error, now).await,
                 };
+                if let Some(prevalidated) = prevalidated {
+                    match prevalidated {
+                        Ok(PrevalidatedTool::Allowed)
+                            if !live.recovering_tools(&view)
+                                && !matches!(reconcile::tool_incomplete(&view, &key), Ok(true)) =>
+                        {
+                            if let Err(reason) = reconcile::tool_incomplete(&view, &key) {
+                                return self.block(claim, &view, *reason, now).await;
+                            }
+                            let mut tool = view.tools[&tool_key(&key)].clone();
+                            let publication = PendingPublication {
+                                run,
+                                claim: Some(claim.clone()),
+                                head: Head::from(&view),
+                                changes: vec![
+                                    Change::new(
+                                        Fact::ToolDecided {
+                                            tool: key.clone(),
+                                            decision: decision.decision.clone(),
+                                        },
+                                        now,
+                                    ),
+                                    Change::new(Fact::ToolAdmitted { tool: key.clone() }, now),
+                                ],
+                                contents: decision.contents,
+                                steering: None,
+                            };
+                            match publication.submit(&self.store).await {
+                                Ok(_) => {
+                                    live.looked_up.remove(&key);
+                                    tool.decision = Some(decision.decision);
+                                    tool.admitted = true;
+                                    live.work.insert(WorkKey::Dispatch(key.clone()));
+                                    let ports = ports.clone();
+                                    work.push(
+                                        async move {
+                                            Completion::Dispatched {
+                                                key,
+                                                result: ports.dispatch_tool(run, tool).await,
+                                            }
+                                        }
+                                        .boxed(),
+                                    );
+                                    return Ok(());
+                                }
+                                Err(StoreError::RevisionConflict { .. }) => {
+                                    // Pre-execution control/Stop fence tripped; re-read authoritative frontier.
+                                    return Ok(());
+                                }
+                                Err(source)
+                                    if matches!(
+                                        source.underlying(),
+                                        StoreError::CommitUnknown(_)
+                                            | StoreError::OperationUnknown
+                                    ) =>
+                                {
+                                    return Err(RunError::PublicationUncertain {
+                                        publication: Box::new(publication),
+                                        source,
+                                    });
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                        Ok(PrevalidatedTool::Denied(rejection)) => {
+                            let display = decision.decision.display().clone();
+                            self.publish(
+                                Some(claim),
+                                &view,
+                                vec![Fact::ToolDecided {
+                                    tool: key,
+                                    decision: ToolDecision::Rejected { rejection, display },
+                                }],
+                                vec![],
+                                now,
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        Ok(PrevalidatedTool::Blocked(reason))
+                        | Ok(PrevalidatedTool::LookupBlocked(reason)) => {
+                            self.block(claim, &view, reason, now).await?;
+                            return Ok(());
+                        }
+                        Ok(PrevalidatedTool::Found) | Ok(PrevalidatedTool::Allowed) => {
+                            // Fall through to standalone ToolDecided so recovery or existing
+                            // tool-ordering rules run cleanly on the authoritative frontier.
+                        }
+                        Err(error) => {
+                            return self.port_failure(claim, &view, error, now).await;
+                        }
+                    }
+                }
                 self.publish(
                     Some(claim),
                     &view,

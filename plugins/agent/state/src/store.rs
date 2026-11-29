@@ -928,6 +928,30 @@ impl Store {
             })
             .await
     }
+    /// Atomically commit a completed tool's original return/observation together
+    /// with its canonical ToolResultAccepted under a live driver claim.
+    /// Rejects cleanly if Stop, steering, risk cancellation, finish, or blockers raced.
+    pub async fn append_driver_result(
+        &self,
+        claim: &DriverClaim,
+        changes: Vec<Change>,
+        contents: Vec<ContentBlob>,
+    ) -> Result<Commit, StoreError> {
+        if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
+            return Err(invalid("foreign driver claim"));
+        }
+        self.data
+            .write(Append {
+                run: claim.run(),
+                expected: None,
+                changes,
+                contents,
+                steering: None,
+                artifacts: Default::default(),
+                mode: Mode::Driver(claim.clone()),
+            })
+            .await
+    }
     pub async fn append_steering(
         &self,
         claim: &DriverClaim,
@@ -1131,7 +1155,7 @@ struct Handoff {
     next: Admit,
 }
 impl Statement for Handoff {
-    type Value = Vec<crate::recall::PendingFtsOp>;
+    type Value = ();
     type Output = ();
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut held = self.close.retain();
@@ -1142,13 +1166,10 @@ impl Statement for Handoff {
         let closed = self.close.execute(c)?;
         let admitted = self.next.execute(c)?;
         Ok(Prepared {
-            value: closed.value.1,
+            value: (),
             changed: true,
             notification: closed.notification.combine(admitted.notification),
         })
-    }
-    fn finalize_batch(value: &mut Self::Value, connection: &Connection) -> Result<(), StoreError> {
-        crate::recall::flush_pending_fts(connection, value)
     }
     fn committed(_: Self::Value) {}
     fn isolated_rejection(error: &StoreError) -> bool {
@@ -1250,10 +1271,20 @@ struct Append {
     artifacts: crate::artifacts::ArtifactBatch,
 }
 impl Statement for Append {
+    const PREPARE_OFF_THREAD: bool = true;
+    fn needs_prepare(&self) -> bool {
+        self.contents.iter().any(ContentBlob::needs_encode)
+    }
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        for blob in &mut self.contents {
+            blob.prepare_encoded()?;
+        }
+        Ok(self)
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![Arc::new(self.contents.clone())]
     }
-    type Value = (Commit, Vec<crate::recall::PendingFtsOp>);
+    type Value = Commit;
     type Output = Commit;
     fn execute(self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         // The per-Run slot lock orders takeover with SQL admission without serializing other Runs.
@@ -1268,7 +1299,7 @@ impl Statement for Append {
             _ => None,
         };
         let steering = self.steering.is_some();
-        let (value, changed, pending_fts) = sql::append_with_pending_fts(
+        let (value, changed) = sql::append(
             connection,
             self.run,
             self.expected,
@@ -1314,16 +1345,13 @@ impl Statement for Append {
             }
         }
         Ok(Prepared {
-            value: (value, pending_fts),
+            value,
             changed,
             notification,
         })
     }
-    fn finalize_batch(value: &mut Self::Value, connection: &Connection) -> Result<(), StoreError> {
-        crate::recall::flush_pending_fts(connection, &mut value.1)
-    }
     fn committed(value: Self::Value) -> Commit {
-        value.0
+        value
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         Admit::isolated_rejection(error)
@@ -1591,13 +1619,11 @@ impl Statement for ObserveArtifacts {
     }
     fn prepare(mut self) -> Result<Self, StoreError> {
         self.0.artifacts = self.0.artifacts.prepare()?;
+        self.0 = self.0.prepare()?;
         Ok(self)
     }
     fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.0.execute(c)
-    }
-    fn finalize_batch(value: &mut Self::Value, connection: &Connection) -> Result<(), StoreError> {
-        Append::finalize_batch(value, connection)
     }
     fn committed(value: Self::Value) -> Commit {
         Append::committed(value)

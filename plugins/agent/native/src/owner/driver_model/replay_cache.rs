@@ -45,6 +45,7 @@ pub(in crate::owner) struct ReplayCache {
             maka_capabilities::model_preparation::ResidentCache<super::wire_prefix::StepWirePrefix>,
         >,
     >,
+    pub(super) launch: Mutex<Option<Box<super::PreparedStepLaunch>>>,
 }
 
 #[derive(Default)]

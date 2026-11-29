@@ -1845,29 +1845,54 @@ impl Owner {
                                         HandlerOutcome::Unknown(diagnostic)
                                     };
                                 }
-                                let recorded = match state_commit {
-                                    Some(Ok(observation)) => Ok(observation),
-                                    Some(Err(error)) if super::completion::state_conflict(&error) => Err(error),
-                                    _ => match &handler {
-                                        HandlerOutcome::Computed => unreachable!("computed completion must settle on its original claim"),
-                                        HandlerOutcome::NotInvoked(_) => store.prevent_operation_before_start(claim).await,
-                                        HandlerOutcome::Returned(result) => {
-                                            let result = match result {
-                                                Ok(value) => OperationResult::Success { value: value.clone() },
-                                                Err(error) => OperationResult::Failure { diagnostic: diagnostic(error) },
-                                            };
-                                            store.record_operation_outcome(claim, OperationOutcome::Returned { result }).await
-                                        }
-                                        HandlerOutcome::Unknown(error) => store.record_operation_outcome(claim, OperationOutcome::Unknown {
-                                            diagnostic: diagnostic(error),
-                                        }).await,
-                                    },
-                                };
-                                receipt = Some(recorded.map_err(|error| operation_failure(
-                                    "operation_outcome", &error, claim.reference(), execution.id(),
-                                )));
+                                let coalesce_outcome = state_commit.is_none()
+                                    && !scope.resources.has_pending()
+                                    && matches!(
+                                        &handler,
+                                        HandlerOutcome::Returned(_) | HandlerOutcome::Unknown(_)
+                                    );
+                                if !coalesce_outcome {
+                                    let recorded = match state_commit {
+                                        Some(Ok(observation)) => Ok(observation),
+                                        Some(Err(error)) if super::completion::state_conflict(&error) => Err(error),
+                                        _ => match &handler {
+                                            HandlerOutcome::Computed => unreachable!("computed completion must settle on its original claim"),
+                                            HandlerOutcome::NotInvoked(_) => store.prevent_operation_before_start(claim).await,
+                                            HandlerOutcome::Returned(result) => {
+                                                let result = match result {
+                                                    Ok(value) => OperationResult::Success { value: value.clone() },
+                                                    Err(error) => OperationResult::Failure { diagnostic: diagnostic(error) },
+                                                };
+                                                store.record_operation_outcome(claim, OperationOutcome::Returned { result }).await
+                                            }
+                                            HandlerOutcome::Unknown(error) => store.record_operation_outcome(claim, OperationOutcome::Unknown {
+                                                diagnostic: diagnostic(error),
+                                            }).await,
+                                        },
+                                    };
+                                    receipt = Some(recorded.map_err(|error| operation_failure(
+                                        "operation_outcome", &error, claim.reference(), execution.id(),
+                                    )));
+                                }
                             }
-                            if is_mutation && historical.is_none() {
+                            let deferred_outcome = if claim.is_some() && receipt.is_none() {
+                                match &handler {
+                                    HandlerOutcome::Returned(result) => {
+                                        let result = match result {
+                                            Ok(value) => OperationResult::Success { value: value.clone() },
+                                            Err(error) => OperationResult::Failure { diagnostic: diagnostic(error) },
+                                        };
+                                        Some(OperationOutcome::Returned { result })
+                                    }
+                                    HandlerOutcome::Unknown(error) => Some(OperationOutcome::Unknown {
+                                        diagnostic: diagnostic(error),
+                                    }),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if is_mutation && historical.is_none() && deferred_outcome.is_none() {
                                 let receipt = receipt.get_or_insert_with(|| Err("operation receipt unavailable; read original reference".into()));
                                 output.publish_receipt(receipt);
                             }
@@ -1887,18 +1912,33 @@ impl Owner {
                                     Ok(()) => OperationCleanup::Confirmed,
                                     Err(error) => OperationCleanup::Failed { diagnostic: diagnostic(error) },
                                 };
-                                let recorded = operation_store.as_ref().expect("original operation store")
-                                    .record_operation_cleanup(claim, settled_cleanup).await
-                                    .map_err(|error| operation_failure(
-                                        "operation_cleanup", &error, claim.reference(), execution.id(),
-                                    ));
-                                // Do not hide an earlier failed/uncertain outcome write with a
-                                // successful cleanup write. Both errors remain observable.
-                                receipt = Some(match (receipt.take().expect("original outcome attempt"), recorded) {
-                                    (Ok(_), recorded) => recorded,
-                                    (Err(error), Ok(_)) => Err(error),
-                                    (Err(outcome), Err(cleanup)) => Err(format!("{outcome}; {cleanup}")),
-                                });
+                                let store = operation_store.as_ref().expect("original operation store");
+                                if let Some(outcome) = deferred_outcome {
+                                    let recorded = store
+                                        .record_operation_outcome_and_cleanup(claim, outcome, settled_cleanup)
+                                        .await
+                                        .map_err(|error| operation_failure(
+                                            "operation_outcome", &error, claim.reference(), execution.id(),
+                                        ));
+                                    receipt = Some(recorded);
+                                    if is_mutation && historical.is_none() {
+                                        let receipt = receipt.get_or_insert_with(|| Err("operation receipt unavailable; read original reference".into()));
+                                        output.publish_receipt(receipt);
+                                    }
+                                } else {
+                                    let recorded = store
+                                        .record_operation_cleanup(claim, settled_cleanup).await
+                                        .map_err(|error| operation_failure(
+                                            "operation_cleanup", &error, claim.reference(), execution.id(),
+                                        ));
+                                    // Do not hide an earlier failed/uncertain outcome write with a
+                                    // successful cleanup write. Both errors remain observable.
+                                    receipt = Some(match (receipt.take().expect("original outcome attempt"), recorded) {
+                                        (Ok(_), recorded) => recorded,
+                                        (Err(error), Ok(_)) => Err(error),
+                                        (Err(outcome), Err(cleanup)) => Err(format!("{outcome}; {cleanup}")),
+                                    });
+                                }
                             }
                             Done::Called { parent, execution, result, historical, consumer, caller: Box::new(caller),
                                 scope: Box::new(scope), cleanup, receipt: receipt.map(Box::new), reply: output, _bytes: bytes, attachments, _resources: resources, confirmation }

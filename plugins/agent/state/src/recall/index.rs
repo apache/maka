@@ -3776,3 +3776,202 @@ pub(super) fn rebuild_session_rows(
     }
     Ok(())
 }
+
+pub(crate) fn has_hidden_spans(c: &Connection) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_memory_hidden_spans LIMIT 1)")?
+        .query_row([], |r| r.get(0))?)
+}
+
+/// Fast read-only check: returns true when a session has authoritative
+/// session-history facts past its durable `agent_recall_heads` watermark.
+pub(crate) fn needs_catch_up_session(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
+        return Ok(false);
+    };
+    let latest: Option<i64> = c
+        .prepare_cached("SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=?")?
+        .query_row([ns_id], |r| r.get(0))?;
+    let Some(latest) = latest else {
+        return Ok(false);
+    };
+    let indexed: Option<i64> = c
+        .prepare_cached("SELECT sequence FROM agent_recall_heads WHERE owner=? AND session=?")?
+        .query_row(params![owner, session], |r| r.get(0))
+        .optional()?;
+    Ok(indexed.is_none_or(|seq| seq != latest))
+}
+
+/// Fast read-only check: returns true when any session under `owner` has
+/// authoritative history facts past its durable `agent_recall_heads` watermark.
+pub(crate) fn needs_catch_up_owner(c: &Connection, owner: &str) -> Result<bool, StoreError> {
+    let lagging: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM agent_namespaces ns
+                LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
+                WHERE ns.owner=?1
+                  AND COALESCE(rh.sequence, 0) != COALESCE(
+                    (SELECT MAX(sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
+                    0
+                  )
+            )",
+        )?
+        .query_row([owner], |r| r.get(0))?;
+    Ok(lagging)
+}
+
+/// Incrementally project authoritative facts past `agent_recall_heads` for one session.
+/// Corrupt or diverged heads remain explicit errors rather than being silently overwritten.
+pub(crate) fn catch_up_session(
+    c: &Connection,
+    expected_owner: &RunOwner,
+    owner: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
+        return Ok(false);
+    };
+    let latest: Option<i64> = c
+        .prepare_cached("SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=?")?
+        .query_row([ns_id], |r| r.get(0))?;
+    let Some(latest) = latest else {
+        return Ok(false);
+    };
+    let head_row: Option<(i64, String)> = c
+        .prepare_cached("SELECT sequence, digest FROM agent_recall_heads WHERE owner=? AND session=?")?
+        .query_row(params![owner, session], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let mut after = match head_row {
+        Some((seq, digest)) => {
+            if seq == latest {
+                return Ok(false);
+            }
+            if seq > latest || seq < 0 {
+                return Err(invalid("Recall head exceeds canonical history; rebuild required"));
+            }
+            let expected_digest: Option<String> = c
+                .prepare_cached(
+                    "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
+                )?
+                .query_row(params![ns_id, seq], |r| r.get(0))
+                .optional()?;
+            if expected_digest.as_deref() != Some(digest.as_str()) {
+                return Err(invalid("Recall head digest mismatch; rebuild required"));
+            }
+            seq
+        }
+        None => {
+            let orphaned: bool = c
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM agent_recall_messages WHERE namespace_id=? LIMIT 1)",
+                )?
+                .query_row([ns_id], |r| r.get(0))?;
+            if orphaned {
+                return Err(invalid("Recall messages exist without head; rebuild required"));
+            }
+            0
+        }
+    };
+    let mut cached_spec: Option<(i64, RunSpec)> = None;
+    let mut pending_fts = Vec::new();
+    let mut any = false;
+    loop {
+        let headers: Vec<(i64, i64, String, Vec<u8>)> = c
+            .prepare_cached(
+                "SELECT h.sequence, r.spec_content_id, b.content_sha256, maka_content_bytes(b.payload, b.encoding)
+                 FROM agent_session_history h
+                 JOIN agent_facts f ON f.sequence = h.sequence
+                 JOIN agent_run_specs r ON r.run = h.run
+                 JOIN contents b ON b.id = f.body_content_id
+                 WHERE h.namespace_id = ? AND h.sequence > ?
+                 ORDER BY h.sequence
+                 LIMIT 256",
+            )?
+            .query_map(params![ns_id, after], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        if headers.is_empty() {
+            break;
+        }
+        for (sequence, spec_id, digest, bytes) in headers {
+            if cached_spec.as_ref().is_none_or(|(id, _)| *id != spec_id) {
+                let spec_bytes: Vec<u8> = c
+                    .prepare_cached("SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id=?")?
+                    .query_row([spec_id], |r| r.get(0))?;
+                let spec: RunSpec = serde_json::from_slice(&spec_bytes)?;
+                if &spec.owner != expected_owner || spec.session_id != session {
+                    return Err(StoreError::EventConflict);
+                }
+                cached_spec = Some((spec_id, spec));
+            }
+            let spec = &cached_spec.as_ref().expect("loaded canonical RunSpec").1;
+            let body_ref = ContentRef {
+                digest,
+                bytes: u64::try_from(bytes.len())
+                    .map_err(|_| invalid("Recall fact payload exceeds u64"))?,
+            };
+            let fact: RecordedFact = serde_json::from_slice(&bytes)?;
+            let seq_u64 = unsigned(sequence)?;
+            index_fact_in_batch(
+                c,
+                spec,
+                &fact,
+                seq_u64,
+                Some(body_ref),
+                &mut pending_fts,
+            )?;
+            let index_step_sources = matches!(fact.fact, Fact::StepPrepared { .. })
+                && c.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM agent_queue_events WHERE session=? AND id=?)",
+                )?
+                .query_row(params![spec.session_id, fact.id.to_string()], |r| {
+                    r.get::<_, bool>(0)
+                })?;
+            index_sources_in_batch(
+                c,
+                spec,
+                &fact,
+                seq_u64,
+                index_step_sources,
+                &mut pending_fts,
+            )?;
+            after = sequence;
+            any = true;
+        }
+    }
+    flush_pending_fts(c, &mut pending_fts)?;
+    Ok(any)
+}
+
+/// Incrementally project all lagging sessions for `expected_owner`.
+pub(crate) fn catch_up_owner(
+    c: &Connection,
+    expected_owner: &RunOwner,
+) -> Result<bool, StoreError> {
+    let owner = serde_json::to_string(expected_owner)?;
+    let sessions: Vec<String> = c
+        .prepare_cached(
+            "SELECT ns.session
+             FROM agent_namespaces ns
+             LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
+             WHERE ns.owner=?1
+               AND EXISTS(
+                 SELECT 1 FROM agent_session_history h
+                 WHERE h.namespace_id=ns.id
+                   AND h.sequence > COALESCE(rh.sequence, 0)
+               )",
+        )?
+        .query_map([&owner], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut any = false;
+    for session in sessions {
+        any |= catch_up_session(c, expected_owner, &owner, &session)?;
+    }
+    Ok(any)
+}

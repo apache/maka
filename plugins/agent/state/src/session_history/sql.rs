@@ -646,6 +646,78 @@ fn fact_scope_with_cell_encoding(
         .transpose()
         .map(|s| s.unwrap_or_default())
 }
+/// Fast path for freshly inserted canonical facts whose `sequence`, body digest,
+/// owner/session, and `admission_sequence` are already known in memory.
+pub(crate) fn index_new_fact(
+    c: &Connection,
+    spec_value: &RunSpec,
+    owner_json: &str,
+    admission_sequence: u64,
+    sequence: u64,
+    body_digest: &str,
+    record: &RecordedFact,
+) -> Result<(crate::namespace::NamespaceId, String), StoreError> {
+    let ns_id = crate::namespace::ensure_id(c, owner_json, &spec_value.session_id)?;
+    let previous: Option<(u64, String)> = c
+        .prepare_cached("SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=? ORDER BY sequence DESC LIMIT 1")?
+        .query_row([ns_id], |r| Ok((read_u64(r, 0)?, r.get(1)?)))
+        .optional()?;
+    let previous = match previous {
+        Some((prior, digest)) if prior < sequence => digest,
+        Some(_) => return Err(invalid("history index requires canonical commit order")),
+        None => {
+            let earlier: bool = c
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_run_specs s JOIN agent_facts f ON f.run=s.run WHERE s.owner=? AND s.session=? AND f.sequence<? LIMIT 1)")?
+                .query_row(params![owner_json, &spec_value.session_id, bind_u64(sequence)?], |row| row.get(0))?;
+            if earlier {
+                return Err(invalid(
+                    "session history prefix index missing; explicit rebuild required",
+                ));
+            }
+            seed(&spec_value.owner, &spec_value.session_id)?
+        }
+    };
+    let prefix = chain(&previous, sequence, body_digest)?;
+    let scope = fact_scope(c, record)?;
+    let locator = tool_locator(record);
+    let historical = if let Fact::RunAdmitted { spec: expected } = &record.fact {
+        let (value, reference) = spec(
+            c,
+            &HistoryNamespace {
+                owner: spec_value.owner.clone(),
+                session: spec_value.session_id.clone(),
+            },
+            record.run,
+        )?;
+        if &reference != expected {
+            return Err(invalid("history admission names another Run specification"));
+        }
+        historical_backend(&value)?
+    } else {
+        false
+    };
+    c.prepare_cached(
+        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    )?
+    .execute(params![
+        ns_id,
+        bind_u64(sequence)?,
+        record.run.to_string(),
+        bind_u64(admission_sequence)?,
+        scope.step.map(|v| v.to_string()),
+        scope.attempt.map(|v| v.to_string()),
+        record.fact.kind(),
+        &prefix,
+        locator.as_ref().map(|value| value.0.as_str()),
+        locator.as_ref().is_some_and(|value| value.1),
+        false,
+        record.id.to_string(),
+        result_source(&record.fact),
+        historical,
+    ])?;
+    Ok((ns_id, prefix))
+}
+
 /// Called after canonical insertion and immutable Step/attempt registration in
 /// the same transaction. Only index data is written; no new semantic fact.
 pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreError> {
@@ -868,6 +940,17 @@ pub(crate) fn index_retained_with_external(
         sequence,
         external,
     )
+}
+
+pub(crate) fn index_retained_known(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+    record: &RecordedFact,
+    sequence: u64,
+    external: Option<&crate::external_effects::PersistedExternalEffect>,
+) -> Result<(), StoreError> {
+    index_refs(c, owner, session, record, sequence, external)
 }
 fn index_refs(
     c: &Connection,

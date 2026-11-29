@@ -65,7 +65,9 @@ fn evidence(
     run: RunId,
     attempt: ModelAttemptId,
 ) -> Result<(StepId, ModelEvidence), StoreError> {
-    let (step,body):(String,String)=c.query_row("SELECT a.step,json_extract(maka_content_text(b.payload,b.encoding),'$.accounting') FROM agent_attempt_ids a JOIN agent_request_specs r ON r.step=a.step AND r.run=a.run JOIN contents b ON b.id=r.content_id WHERE a.run=? AND a.attempt=?",params![run.to_string(),attempt.to_string()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (step, body): (String, String) = c
+        .prepare_cached("SELECT a.step,json_extract(maka_content_text(b.payload,b.encoding),'$.accounting') FROM agent_attempt_ids a JOIN agent_request_specs r ON r.step=a.step AND r.run=a.run JOIN contents b ON b.id=r.content_id WHERE a.run=?1 AND a.attempt=?2")?
+        .query_row(params![run.to_string(), attempt.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok((
         StepId::try_from(Uuid::parse_str(&step).map_err(|e| invalid(e.to_string()))?)
             .map_err(invalid)?,
@@ -109,7 +111,8 @@ fn insert_model(
         .as_ref()
         .map(|q| intern_usage_json(c, &json(q)?))
         .transpose()?;
-    c.execute("INSERT INTO agent_usage_calls(request,source,kind,namespace_id,standalone_session,run,admission_sequence,started_at,model_id,provider_id,purpose,binding_id,quote_id,origin_json) VALUES(?,?,'model',?,NULL,?,?,?,?,?,?,?,?,?)",params![id,source,ns_id,run.map(|r|r.to_string()),integer(sequence)?,at.0,evidence.model_id,evidence.quote.as_ref().map(|q|q.provider_id.as_str()),json(&evidence.purpose)?,binding_id,quote_id,json(origin)?])?;
+    c.prepare_cached("INSERT INTO agent_usage_calls(request,source,kind,namespace_id,standalone_session,run,admission_sequence,started_at,model_id,provider_id,purpose,binding_id,quote_id,origin_json) VALUES(?1,?2,'model',?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11,?12)")?
+        .execute(params![id,source,ns_id,run.map(|r|r.to_string()),integer(sequence)?,at.0,evidence.model_id,evidence.quote.as_ref().map(|q|q.provider_id.as_str()),json(&evidence.purpose)?,binding_id,quote_id,json(origin)?])?;
     Ok(())
 }
 fn insert_tool(
@@ -138,7 +141,8 @@ fn insert_tool(
     let binding_id = binding
         .map(|b| intern_usage_json(c, &json(b)?))
         .transpose()?;
-    c.execute("INSERT INTO agent_usage_calls(request,source,kind,namespace_id,standalone_session,run,admission_sequence,started_at,name,binding_id,origin_json) VALUES(?,?,'tool',?,?,?,?,?,?,?,?) ON CONFLICT(request) DO NOTHING",params![id,source,ns_id,standalone_session,run.map(|r|r.to_string()),integer(sequence)?,at.0,name,binding_id,json(origin)?])?;
+    c.prepare_cached("INSERT INTO agent_usage_calls(request,source,kind,namespace_id,standalone_session,run,admission_sequence,started_at,name,binding_id,origin_json) VALUES(?1,?2,'tool',?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(request) DO NOTHING")?
+        .execute(params![id,source,ns_id,standalone_session,run.map(|r|r.to_string()),integer(sequence)?,at.0,name,binding_id,json(origin)?])?;
     Ok(())
 }
 #[derive(Default)]
@@ -163,7 +167,10 @@ fn previous(c: &Connection, id: &str) -> Result<ResultVersion, StoreError> {
         Option<f64>,
         Option<String>,
     );
-    let raw:Option<UsageResultRow>=c.query_row("SELECT completed_at,outcome,rejection,input,output,cache_read,cache_write,reasoning,cost_usd,cleanup_json FROM agent_usage_results WHERE request=? ORDER BY sequence DESC LIMIT 1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?))).optional()?;
+    let raw: Option<UsageResultRow> = c
+        .prepare_cached("SELECT completed_at,outcome,rejection,input,output,cache_read,cache_write,reasoning,cost_usd,cleanup_json FROM agent_usage_results WHERE request=?1 ORDER BY sequence DESC LIMIT 1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))
+        .optional()?;
     raw.map(|r| {
         Ok(ResultVersion {
             completed_at: r.0,
@@ -189,18 +196,19 @@ fn version(
     sequence: u64,
     mut result: ResultVersion,
 ) -> Result<(), StoreError> {
-    let quote: Option<String> = c.query_row(
-        "SELECT q.body FROM agent_usage_calls c LEFT JOIN agent_usage_json_blobs q ON q.id=c.quote_id WHERE c.request=?",
-        [id],
-        |r| r.get(0),
-    )?;
+    let quote: Option<String> = c
+        .prepare_cached(
+            "SELECT q.body FROM agent_usage_calls c LEFT JOIN agent_usage_json_blobs q ON q.id=c.quote_id WHERE c.request=?1",
+        )?
+        .query_row([id], |r| r.get(0))?;
     result.cost = quote
         .map(|body| serde_json::from_str::<maka_agent_facts::pricing::Quote>(&body))
         .transpose()?
         .map(|quote| quote.estimate(&result.usage).map_err(invalid))
         .transpose()?
         .flatten();
-    c.execute("INSERT INTO agent_usage_results(request,sequence,completed_at,outcome,rejection,input,output,cache_read,cache_write,reasoning,cost_usd,cleanup_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![id,integer(sequence)?,result.completed_at,result.outcome,result.rejection,result.usage.input_tokens.map(integer).transpose()?,result.usage.output_tokens.map(integer).transpose()?,result.usage.cache_read_tokens.map(integer).transpose()?,result.usage.cache_write_tokens.map(integer).transpose()?,result.usage.reasoning_tokens.map(integer).transpose()?,result.cost,result.cleanup.as_ref().map(json).transpose()?])?;
+    c.prepare_cached("INSERT INTO agent_usage_results(request,sequence,completed_at,outcome,rejection,input,output,cache_read,cache_write,reasoning,cost_usd,cleanup_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)")?
+        .execute(params![id,integer(sequence)?,result.completed_at,result.outcome,result.rejection,result.usage.input_tokens.map(integer).transpose()?,result.usage.output_tokens.map(integer).transpose()?,result.usage.cache_read_tokens.map(integer).transpose()?,result.usage.cache_write_tokens.map(integer).transpose()?,result.usage.reasoning_tokens.map(integer).transpose()?,result.cost,result.cleanup.as_ref().map(json).transpose()?])?;
     Ok(())
 }
 fn outcome(value: Outcome) -> &'static str {
@@ -369,11 +377,9 @@ fn provider_tool(
     at: UnixMillis,
 ) -> Result<String, StoreError> {
     let id = tool_id(run, key);
-    let name: String = c.query_row(
-        "SELECT json_extract(body,'$.call.name') FROM agent_tools WHERE run=? AND key=?",
-        params![run.to_string(), crate::fold::tool_key(key)],
-        |r| r.get(0),
-    )?;
+    let name: String = c
+        .prepare_cached("SELECT json_extract(body,'$.call.name') FROM agent_tools WHERE run=?1 AND key=?2")?
+        .query_row(params![run.to_string(), crate::fold::tool_key(key)], |r| r.get(0))?;
     let (step, model) = evidence(c, run, key.attempt)?;
     let origin = ToolUsageSource::Agent {
         execution: execution(spec, run),

@@ -434,3 +434,45 @@ async fn provider_prevention_is_an_actual_no_start_fence_not_a_missing_receipt()
     }
     reopened.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn coalesced_outcome_and_cleanup_rejects_active_work_and_survives_cold_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = open(directory.path(), true).await;
+    let original = request(&log).await;
+    let reference = original.reference().unwrap();
+    let claim = admit(&log, original.clone()).await;
+    log.start_operation(&claim).unwrap();
+
+    // Active scope must block confirmed cleanup in the coalesced commit.
+    let scope = claim.auxiliary_scope();
+    let work = scope.acquire(&log, &reference).unwrap();
+    assert!(
+        log.record_operation_outcome_and_cleanup(&claim, returned(42), OperationCleanup::Confirmed)
+            .await
+            .is_err(),
+        "coalesced outcome+cleanup must reject while active operation scope has not drained"
+    );
+    drop((work, scope));
+
+    let settled = log
+        .record_operation_outcome_and_cleanup(&claim, returned(42), OperationCleanup::Confirmed)
+        .await
+        .unwrap();
+    assert_eq!(settled.outcome, returned(42));
+    assert_eq!(settled.cleanup, OperationCleanup::Confirmed);
+    drop(claim);
+    log.close().await.unwrap();
+
+    // Cold reopen must observe the exact settled outcome + confirmed cleanup without replay.
+    let reopened = open(directory.path(), false).await;
+    assert_eq!(
+        reopened.operation_observation(&reference).await.unwrap(),
+        Some(settled.clone())
+    );
+    match reopened.dispatch_operation(original).await.unwrap() {
+        Dispatch::Existing(observation) => assert_eq!(observation, settled),
+        Dispatch::New(_) => panic!("coalesced outcome+cleanup must survive cold reopen"),
+    }
+    reopened.close().await.unwrap();
+}

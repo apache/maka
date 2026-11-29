@@ -345,6 +345,19 @@ impl OperationStore {
             .record_operation_outcome(claim, outcome)
             .await
     }
+    pub async fn record_operation_outcome_and_cleanup(
+        &self,
+        claim: &DispatchClaim,
+        outcome: OperationOutcome,
+        cleanup: OperationCleanup,
+    ) -> Result<OperationObservation, StoreError> {
+        self.check(claim.reference())?;
+        let owner = self.log.upgrade().ok_or(StoreError::ConnectionClosed)?;
+        owner
+            .scoped(owner.clone())
+            .record_operation_outcome_and_cleanup(claim, outcome, cleanup)
+            .await
+    }
     pub async fn record_operation_cleanup(
         &self,
         claim: &DispatchClaim,

@@ -851,6 +851,13 @@ mod migration_tests {
         assert_eq!(&slice, &artifact_bytes[50..114]);
         reader.close().unwrap();
 
+        crate::recall::index::catch_up_session(
+            &db,
+            &spec.owner,
+            &serde_json::to_string(&spec.owner).unwrap(),
+            &spec.session_id,
+        )
+        .unwrap();
         let failed_rows: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM agent_memory_failed_terminations WHERE run=?",
@@ -1075,5 +1082,653 @@ mod migration_tests {
             migrated["instances"]["other"]["configuration"]["values"]["recaps"],
             true
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_projections_stay_off_hot_path_and_catch_up_live_and_after_cold_reopen() {
+        use crate::{Admission, Change};
+        use maka_agent_facts::{
+            artifact::ToolReturn,
+            diagnostics::TitleFailureCause,
+            durable::{
+                AcceptedResult, Fact, ModelAttemptId, RunId, StepId, StopRequester, Terminal,
+                ToolDecision, ToolKey, UnixMillis,
+            },
+            input::{MessageInput, RunInput},
+            model::{ModelFinishReason, ModelPart, ModelToolCall, ToolInput},
+            tool_call::ToolSettlement,
+            tool_output::{AcceptedToolResult, DurableToolProjection, StoredToolResult, ToolOutput},
+            tools::ToolSemantics,
+        };
+        use maka_event_log::{
+            RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let namespaces = RootNamespaces {
+            ownership: dir.path().join("owners"),
+            control: dir.path().join("control"),
+        };
+        let root_path = dir.path().join("root");
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(super::MIGRATIONS)
+            .copied()
+            .collect();
+
+        let owner = Arc::new(RootOwner::create(&root_path, &namespaces).unwrap());
+        let root = RootStore::open(owner, &catalog).await.unwrap();
+        let data = root.data_writer().unwrap();
+        let store = crate::Store::new(
+            data.clone(),
+            crate::DriverDomain::new(data.clone()).unwrap(),
+        )
+        .unwrap();
+
+        // Run 1: full Model -> Tool (coalesced Boundary 4) -> Diagnostic fact on hot path.
+        let (mut spec1, mut blobs1) = crate::store::stop_tests::spec();
+        spec1.session_id = "ma_proto_session_1".into();
+        {
+            let db = rusqlite::Connection::open(
+                root_path.join(maka_event_log::root::ROOT_DATABASE),
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration) VALUES(?1,'fp',1,1,1,0,'{}')",
+                [&spec1.session_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_creations(session_id,creation_id,fingerprint,command,ready,visible) VALUES(?1,?2,'fp',NULL,1,1)",
+                rusqlite::params![&spec1.session_id, uuid::Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        }
+        let input1 = crate::ContentBlob::json(&RunInput::Message {
+            content: MessageInput::from("alpha-live-recall-needle"),
+            request_fingerprint: None,
+            source_messages: vec![],
+        })
+        .unwrap();
+        spec1.input = input1.reference().clone();
+        blobs1.push(input1);
+        let run1 = RunId::new();
+        store
+            .admit(Admission::with_identity(
+                run1,
+                spec1.clone(),
+                UnixMillis(1_700_000_001_000),
+                blobs1,
+            ))
+            .await
+            .unwrap();
+        let claim1 = store.claim(run1).await.unwrap();
+        let view1 = store.frontier(run1).await.unwrap();
+        let empty_blob = crate::ContentBlob::json(
+            &maka_agent_facts::composition::CompositionSurface {
+                system_prompt: None,
+                tools: vec![],
+                sources: vec![],
+            },
+        )
+        .unwrap();
+        let make_req_blob = |step: StepId| {
+            let empty_ref = empty_blob.reference().clone();
+            crate::ContentBlob::json(&maka_agent_facts::durable::RequestSpec {
+                memory_replay: Default::default(),
+                schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
+                step,
+                composition: maka_agent_facts::composition::RequestComposition {
+                    surface: empty_ref.clone(),
+                    dynamic_context: vec![],
+                    tool_catalog_digest: empty_ref.digest.clone(),
+                    provider_options: None,
+                    max_output_tokens: None,
+                },
+                summary_repair_of: None,
+                compaction_recovery: None,
+                source_capture: empty_ref.clone(),
+                source_digest: empty_ref.digest.clone(),
+                effective_source_digest: empty_ref.digest.clone(),
+                provenance: empty_ref.clone(),
+                tool_contracts: None,
+                projection: None,
+                adjudications: vec![],
+                steering: vec![],
+                request: empty_ref.clone(),
+                protocol: "test".into(),
+                protocol_version: 1,
+                recovery_contract: empty_ref,
+                request_contents: vec![],
+                accounting: maka_agent_facts::accounting::ModelEvidence {
+                    purpose: maka_agent_facts::context::ModelPurpose::Main,
+                    model_id: "test-model".into(),
+                    binding: maka_agent_facts::execution::ModelBinding {
+                        connection_id: "conn-1".into(),
+                        connection_slug: "test".into(),
+                        model: "test-model".into(),
+                    },
+                    quote: None,
+                },
+            })
+            .unwrap()
+        };
+        let step1 = StepId::new();
+        let attempt1 = ModelAttemptId::new();
+        let req_blob = make_req_blob(step1);
+        let tool_key = ToolKey {
+            attempt: attempt1,
+            call: "call-b4".into(),
+        };
+        let tool_input = crate::ContentBlob::json(&serde_json::json!({"k": 1})).unwrap();
+        store
+            .append(
+                &claim1,
+                (&view1).into(),
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step: step1,
+                            request: req_blob.reference().clone(),
+                            adjudications: vec![],
+                        },
+                        UnixMillis(1_700_000_001_010),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared {
+                            attempt: attempt1,
+                            step: step1,
+                        },
+                        UnixMillis(1_700_000_001_010),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt: attempt1,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(1_700_000_001_010),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt: attempt1,
+                            index: 0,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: tool_key.call.clone(),
+                                    name: "read".into(),
+                                    input: ToolInput::Json(serde_json::json!({"k": 1})),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                            continuation: None,
+                        },
+                        UnixMillis(1_700_000_001_020),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt: attempt1,
+                            outcome: maka_agent_facts::accounting::Outcome::Success,
+                            diagnostic: None,
+                            usage: Default::default(),
+                            protocol: serde_json::json!({"finishReason": ModelFinishReason::ToolCalls}),
+                        },
+                        UnixMillis(1_700_000_001_020),
+                    ),
+                    Change::new(
+                        Fact::ModelCleanupObserved {
+                            attempt: attempt1,
+                            cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                        },
+                        UnixMillis(1_700_000_001_020),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: tool_key.clone(),
+                            decision: ToolDecision::Approved {
+                                semantics: ToolSemantics::Parallel,
+                                input: tool_input.reference().clone(),
+                                resources: vec![],
+                                approval: None,
+                                display: Default::default(),
+                            },
+                        },
+                        UnixMillis(1_700_000_001_030),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: tool_key.clone(),
+                        },
+                        UnixMillis(1_700_000_001_030),
+                    ),
+                ],
+                vec![empty_blob.clone(), req_blob, tool_input],
+            )
+            .await
+            .unwrap();
+
+        // Boundary 4: coalesced [LocalToolReturned, ToolResultAccepted] via append_driver_result.
+        let ret_blob = crate::ContentBlob::json(&ToolReturn {
+            schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
+            artifacts: vec![],
+            body: StoredToolResult::from_local(
+                ToolOutput::Json(serde_json::json!({"ok": true})),
+                None,
+                DurableToolProjection::Json {
+                    value: serde_json::json!({"ok": true}),
+                },
+                false,
+                Default::default(),
+                None,
+            ),
+        })
+        .unwrap();
+        let acc_blob = crate::ContentBlob::json(&AcceptedToolResult::Local {
+            result: ret_blob.reference().clone(),
+        })
+        .unwrap();
+        let b4_rev_before = store.frontier(run1).await.unwrap().revision;
+        let b4_commit = store
+            .append_driver_result(
+                &claim1,
+                vec![
+                    Change::new(
+                        Fact::LocalToolReturned {
+                            tool: tool_key.clone(),
+                            result: ret_blob.reference().clone(),
+                            is_error: false,
+                            settlement: ToolSettlement::Returned,
+                            cell_observation: None,
+                        },
+                        UnixMillis(1_700_000_001_040),
+                    ),
+                    Change::new(
+                        Fact::ToolResultAccepted {
+                            tool: tool_key.clone(),
+                            result: acc_blob.reference().clone(),
+                            outcome: AcceptedResult::Succeeded,
+                        },
+                        UnixMillis(1_700_000_001_040),
+                    ),
+                ],
+                vec![ret_blob, acc_blob],
+            )
+            .await
+            .unwrap();
+        assert_eq!(b4_commit.facts.len(), 2);
+        let after_b4 = store.frontier(run1).await.unwrap();
+        assert_eq!(after_b4.revision, b4_rev_before + 2);
+        assert!(after_b4.tools.is_empty(), "coalesced ToolResultAccepted must settle tool");
+
+        // Record a diagnostic-producing fact (SessionTitleFailed) + terminal.
+        store
+            .append(
+                &claim1,
+                (&after_b4).into(),
+                vec![
+                    Change::new(
+                        Fact::SessionTitleFailed {
+                            cause: TitleFailureCause::InvalidOutput,
+                        },
+                        UnixMillis(1_700_000_001_050),
+                    ),
+                    Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(1_700_000_001_055),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        // Confirm hot writes left Recall & Diagnostics deferred (0 rows written on hot path!).
+        {
+            let db = rusqlite::Connection::open(
+                root_path.join(maka_event_log::root::ROOT_DATABASE),
+            )
+            .unwrap();
+            let recall_rows: i64 = db
+                .query_row("SELECT COUNT(*) FROM agent_recall_messages", [], |r| r.get(0))
+                .unwrap();
+            let diag_rows: i64 = db
+                .query_row("SELECT COUNT(*) FROM agent_diagnostics", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(recall_rows, 0, "Recall must stay deferred during hot writes");
+            assert_eq!(diag_rows, 0, "Diagnostics must stay deferred during hot writes");
+        }
+
+        // Live visibility: RecallStore & DiagnosticsStore catch up automatically on read.
+        let recall = crate::recall::RecallStore::new(
+            data.clone(),
+            spec1.owner.clone(),
+            "ma_".into(),
+        )
+        .unwrap();
+        let search1 = recall
+            .search(
+                crate::recall::SearchQuery {
+                    session_id: Some(spec1.session_id.clone()),
+                    terms: vec!["alpha-live-recall-needle".into()],
+                    since: None,
+                    until: None,
+                    exclude: None,
+                    limit: None,
+                    transcript_only: false,
+                },
+                0,
+                0,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !search1.hits.is_empty(),
+            "live RecallStore::search must catch up and return Run 1 message"
+        );
+        let diag = crate::diagnostics::DiagnosticsStore::new(
+            data.clone(),
+            spec1.owner.clone(),
+            spec1.session_id.clone(),
+        )
+        .unwrap();
+        let diag_page1 = diag.page(None, None, 16, 48 * 1024).await.unwrap();
+        assert_eq!(diag_page1.entries.len(), 1);
+
+        // Run 2: test Boundary 4 Stop fence + cold reopen deferred projection visibility.
+        let (mut spec2, mut blobs2) = crate::store::stop_tests::spec();
+        spec2.session_id = spec1.session_id.clone();
+        spec2.turn_id = "turn-2".into();
+        spec2.trigger = maka_agent_facts::durable::Trigger::Message {
+            message_id: "message-2".into(),
+        };
+        spec2.owner = spec1.owner.clone();
+        let input2 = crate::ContentBlob::json(&RunInput::Message {
+            content: MessageInput::from("beta-cold-reopen-recall-needle"),
+            request_fingerprint: None,
+            source_messages: vec![],
+        })
+        .unwrap();
+        spec2.input = input2.reference().clone();
+        blobs2.push(input2);
+        let run2 = RunId::new();
+        store
+            .admit(Admission::with_identity(
+                run2,
+                spec2.clone(),
+                UnixMillis(1_700_000_002_000),
+                blobs2,
+            ))
+            .await
+            .unwrap();
+        let claim2 = store.claim(run2).await.unwrap();
+        let v2 = store.frontier(run2).await.unwrap();
+        let step2 = StepId::new();
+        let attempt2 = ModelAttemptId::new();
+        let req2 = make_req_blob(step2);
+        let key2 = ToolKey {
+            attempt: attempt2,
+            call: "call-stop-fence".into(),
+        };
+        let in2 = crate::ContentBlob::json(&serde_json::json!({})).unwrap();
+        store
+            .append(
+                &claim2,
+                (&v2).into(),
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step: step2,
+                            request: req2.reference().clone(),
+                            adjudications: vec![],
+                        },
+                        UnixMillis(1_700_000_002_010),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared {
+                            attempt: attempt2,
+                            step: step2,
+                        },
+                        UnixMillis(1_700_000_002_010),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt: attempt2,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(1_700_000_002_010),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt: attempt2,
+                            index: 0,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: key2.call.clone(),
+                                    name: "read".into(),
+                                    input: ToolInput::Json(serde_json::json!({})),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                            continuation: None,
+                        },
+                        UnixMillis(1_700_000_002_020),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt: attempt2,
+                            outcome: maka_agent_facts::accounting::Outcome::Success,
+                            diagnostic: None,
+                            usage: Default::default(),
+                            protocol: serde_json::json!({"finishReason": ModelFinishReason::ToolCalls}),
+                        },
+                        UnixMillis(1_700_000_002_020),
+                    ),
+                    Change::new(
+                        Fact::ModelCleanupObserved {
+                            attempt: attempt2,
+                            cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                        },
+                        UnixMillis(1_700_000_002_020),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: key2.clone(),
+                            decision: ToolDecision::Approved {
+                                semantics: ToolSemantics::Parallel,
+                                input: in2.reference().clone(),
+                                resources: vec![],
+                                approval: None,
+                                display: Default::default(),
+                            },
+                        },
+                        UnixMillis(1_700_000_002_030),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted { tool: key2.clone() },
+                        UnixMillis(1_700_000_002_030),
+                    ),
+                ],
+                vec![empty_blob, req2, in2],
+            )
+            .await
+            .unwrap();
+        // Race StopRequested before coalesced Boundary 4 acceptance!
+        let v2_pre_stop = store.frontier(run2).await.unwrap();
+        store
+            .control(
+                run2,
+                (&v2_pre_stop).into(),
+                vec![Change::new(
+                    Fact::StopRequested {
+                        diagnostic: "user-stop".into(),
+                        requester: StopRequester::User,
+                    },
+                    UnixMillis(1_700_000_002_035),
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+        let ret2 = crate::ContentBlob::json(&ToolReturn {
+            schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
+            artifacts: vec![],
+            body: StoredToolResult::from_local(
+                ToolOutput::Json(serde_json::json!({"ok": 2})),
+                None,
+                DurableToolProjection::Json {
+                    value: serde_json::json!({"ok": 2}),
+                },
+                false,
+                Default::default(),
+                None,
+            ),
+        })
+        .unwrap();
+        let acc2 = crate::ContentBlob::json(&AcceptedToolResult::Local {
+            result: ret2.reference().clone(),
+        })
+        .unwrap();
+        let orig_return = Change::new(
+            Fact::LocalToolReturned {
+                tool: key2.clone(),
+                result: ret2.reference().clone(),
+                is_error: false,
+                settlement: ToolSettlement::Returned,
+                cell_observation: None,
+            },
+            UnixMillis(1_700_000_002_040),
+        );
+        let orig_return_id = orig_return.id;
+        // Coalesced Boundary 4 MUST reject on stopped run!
+        let fenced = store
+            .append_driver_result(
+                &claim2,
+                vec![
+                    orig_return.clone(),
+                    Change::new(
+                        Fact::ToolResultAccepted {
+                            tool: key2.clone(),
+                            result: acc2.reference().clone(),
+                            outcome: AcceptedResult::Succeeded,
+                        },
+                        UnixMillis(1_700_000_002_040),
+                    ),
+                ],
+                vec![ret2.clone(), acc2],
+            )
+            .await;
+        assert!(
+            fenced.is_err(),
+            "Boundary 4 coalesced ToolResultAccepted must reject after StopRequested"
+        );
+        // Late fallback with exact same original FactId succeeds without ToolResultAccepted.
+        let late = store
+            .observe_artifacts(run2, vec![orig_return], vec![ret2], vec![])
+            .await
+            .unwrap();
+        assert_eq!(late.facts.len(), 1);
+        assert_eq!(late.facts[0].id, orig_return_id);
+
+        // Add Run 2 diagnostic fact, then close RootStore COLD without reading Recall/Diagnostics.
+        let v2_after = store.frontier(run2).await.unwrap();
+        store
+            .append(
+                &claim2,
+                (&v2_after).into(),
+                vec![Change::new(
+                    Fact::SessionTitleFailed {
+                        cause: TitleFailureCause::EmptyOutput,
+                    },
+                    UnixMillis(1_700_000_002_050),
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+        drop((recall, diag, claim1, claim2, store, data));
+        root.close().await.unwrap();
+
+        // Cold reopen with ZERO extra writes: both Recall and Diagnostics must catch up & see Run 2!
+        let reopened_owner = Arc::new(RootOwner::open_existing(&root_path, &namespaces).unwrap());
+        let reopened_root = RootStore::open(reopened_owner, &catalog).await.unwrap();
+        let reopened_data = reopened_root.data_writer().unwrap();
+        let reopened_recall = crate::recall::RecallStore::new(
+            reopened_data.clone(),
+            spec2.owner.clone(),
+            "ma_".into(),
+        )
+        .unwrap();
+        let search2 = reopened_recall
+            .search(
+                crate::recall::SearchQuery {
+                    session_id: Some(spec2.session_id.clone()),
+                    terms: vec!["beta-cold-reopen-recall-needle".into()],
+                    since: None,
+                    until: None,
+                    exclude: None,
+                    limit: None,
+                    transcript_only: false,
+                },
+                0,
+                0,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !search2.hits.is_empty(),
+            "cold reopen RecallStore::search must catch up and return Run 2 without extra writes"
+        );
+        let reopened_diag = crate::diagnostics::DiagnosticsStore::new(
+            reopened_data.clone(),
+            spec2.owner.clone(),
+            spec2.session_id.clone(),
+        )
+        .unwrap();
+        let diag_page2 = reopened_diag.page(None, None, 16, 48 * 1024).await.unwrap();
+        assert_eq!(
+            diag_page2.entries.len(),
+            2,
+            "cold reopen DiagnosticsStore must see both Run 1 and Run 2 diagnostics"
+        );
+
+        // Corrupt recall head past authoritative history must still fail explicitly (no silent fallback).
+        {
+            let db = rusqlite::Connection::open(
+                root_path.join(maka_event_log::root::ROOT_DATABASE),
+            )
+            .unwrap();
+            db.execute("UPDATE agent_recall_heads SET sequence = sequence + 9999", [])
+                .unwrap();
+        }
+        let corrupt = reopened_recall
+            .search(
+                crate::recall::SearchQuery {
+                    session_id: Some(spec2.session_id.clone()),
+                    terms: vec!["beta-cold-reopen-recall-needle".into()],
+                    since: None,
+                    until: None,
+                    exclude: None,
+                    limit: None,
+                    transcript_only: false,
+                },
+                0,
+                0,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            corrupt.is_err(),
+            "corrupt recall watermark must fail explicitly rather than silently falling back"
+        );
+        drop((reopened_recall, reopened_diag, reopened_data));
+        reopened_root.close().await.unwrap();
     }
 }

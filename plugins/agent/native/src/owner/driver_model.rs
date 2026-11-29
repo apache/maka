@@ -428,6 +428,21 @@ enum PrefixBasis {
     },
 }
 
+pub(super) struct PreparedStepLaunch {
+    step: StepId,
+    request_ref: ContentRef,
+    surface_ref: ContentRef,
+    provenance_ref: ContentRef,
+    recovery_ref: ContentRef,
+    frozen: FrozenInput,
+    recovery: FrozenRecovery,
+    surface: CompositionSurface,
+    provenance: Value,
+    tool_contracts: std::collections::BTreeMap<String, String>,
+    tool_context: maka_agent_facts::tools::ModelToolContext,
+    config: maka_agent_api::session::ResolvedConfiguration,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FrozenRecovery {
@@ -601,11 +616,11 @@ impl DriverModel {
         let source = previous.map_or(self.source.as_ref(), |(source, _)| source);
         let model = previous.map_or(&model, |(_, model)| model);
         let preflight = switch.as_ref().map(|plan| &plan.evidence);
-        let (definitions, catalog) = if summary {
-            (Vec::new(), None)
+        let (definitions, catalog, bound_config) = if summary {
+            (Vec::new(), None, None)
         } else {
             let bound = driver.bind_step_tools(view, model, false).await?;
-            (bound.definitions, Some(bound.catalog))
+            (bound.definitions, Some(bound.catalog), Some(bound.config))
         };
         let definitions: Vec<_> = definitions.into_iter().map(Arc::new).collect();
         let queue = self.state.queue();
@@ -938,11 +953,12 @@ impl DriverModel {
             revisions.push(adapter.source().clone());
             revisions.push(model.revision.clone());
             let frozen_system = system.clone();
-            let surface = ContentBlob::json(&CompositionSurface {
+            let surface_value = CompositionSurface {
                 system_prompt: system.map(|value| value.text),
                 tools: definitions.clone(),
                 sources: revisions,
-            })?;
+            };
+            let surface = ContentBlob::json(&surface_value)?;
             let tool_contracts = match catalog.as_ref() {
                 Some(catalog) => driver.tool_contracts(catalog, &definitions)?,
                 None => std::collections::BTreeMap::new(),
@@ -1079,7 +1095,7 @@ impl DriverModel {
                 system_text: None,
             };
             let (body, texts) = frozen.seal()?;
-            let recovery_contract = ContentBlob::json(&FrozenRecovery {
+            let recovery_value = FrozenRecovery {
                 protocol: format!("{PROTOCOL}/recovery"),
                 version: VERSION,
                 request: body.reference().clone(),
@@ -1090,7 +1106,8 @@ impl DriverModel {
                     &definitions,
                     frozen.operation,
                 ),
-            })?;
+            };
+            let recovery_contract = ContentBlob::json(&recovery_value)?;
             let capture = ContentBlob::json(&source_evidence)?;
             let projection = ContentBlob::json(&json!({
                 "execution": self.execution, "canonicalRevision": source_evidence.current_revision,
@@ -1106,7 +1123,7 @@ impl DriverModel {
             let compaction_request = compaction_request.filter(|key| summary || matches!(mode,
                 Preparation::ToolContinuation { attempt } | Preparation::Notifications { attempt } | Preparation::Steering { attempt } if attempt == key.attempt
             ));
-            let provenance = ContentBlob::json(&json!({
+            let provenance_value = json!({
                 "inputDigest": request.input_digest,
                 "compactionRequest": compaction_request,
                 "resumeModel": summary_options.resume_model,
@@ -1118,7 +1135,8 @@ impl DriverModel {
                 "codexPreflight": preflight,
                 "previousCheckpointId":previous_checkpoint_id,
                 "steering": steering_evidence,
-            }))?;
+            });
+            let provenance = ContentBlob::json(&provenance_value)?;
             let tool_catalog_digest = maka_agent_engine::digest(&definitions)?;
             let composition = RequestComposition {
                 surface: surface.reference().clone(),
@@ -1171,6 +1189,23 @@ impl DriverModel {
             let next_wire = reusable_wire.map(|(scope, wire)| {
                 wire_prefix::StepWirePrefix::new(scope, wire, source_evidence, &spec, &frozen.layout)
             }).transpose()?;
+            let step_launch = match (summary, matches!(target, PrepareStepFor::Dispatch), bound_config) {
+                (false, true, Some(config)) => Some(Box::new(PreparedStepLaunch {
+                    step: spec.step,
+                    request_ref: spec.request.clone(),
+                    surface_ref: spec.composition.surface.clone(),
+                    provenance_ref: spec.provenance.clone(),
+                    recovery_ref: spec.recovery_contract.clone(),
+                    frozen,
+                    recovery: recovery_value,
+                    surface: surface_value,
+                    provenance: provenance_value,
+                    tool_contracts,
+                    tool_context: model.provider.tool_context(),
+                    config,
+                })),
+                _ => None,
+            };
             Ok((PreparedStep {
                 prompt: None,
                 notifications,
@@ -1194,10 +1229,10 @@ impl DriverModel {
                     contents
                 },
                 steering,
-            }, next_wire))
+            }, next_wire, step_launch))
         })
         .await;
-        let (mut prepared, next_wire) = if retain_prompt && prepared.is_ok() {
+        let (mut prepared, next_wire, step_launch) = if retain_prompt && prepared.is_ok() {
             prepared
         } else {
             match prompt.close().await {
@@ -1225,6 +1260,7 @@ impl DriverModel {
                 *self.replay_cache.wire.lock().unwrap() = cached;
             }
         }
+        *self.replay_cache.launch.lock().unwrap() = step_launch;
         Ok(prepared)
     }
 
@@ -2954,10 +2990,64 @@ impl DriverModel {
         let work = self.original_cleanup.work(attempt, &self.cancellation);
         let _activation = work.activate()?;
         self.original_cleanup.own(attempt, witness.clone());
+        let cached = self
+            .replay_cache
+            .launch
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|launch| {
+                launch.step == input.request.step
+                    && launch.request_ref == input.request.request
+                    && launch.surface_ref == input.request.composition.surface
+                    && launch.provenance_ref == input.request.provenance
+                    && launch.recovery_ref == input.request.recovery_contract
+            });
         let result = async {
-            driver.catalog_for_request(view, &input.request).await?;
-            self.start_admitted_model(attempt, input, witness, &driver.access, &work)
-                .await
+            let fast_launch = match (
+                cached,
+                driver.installed_step_tools(input.request.step),
+            ) {
+                (Some(launch), Some(bound_catalog)) => {
+                    let current =
+                        maka_agent_authority::permissions::Access::live_configuration(
+                            driver.access.as_ref(),
+                        )
+                        .await?;
+                    let live_model = self.source.capture().await?;
+                    if launch.config == current
+                        && launch.tool_context == live_model.provider.tool_context()
+                    {
+                        driver
+                            .validate_cached_step_catalog(
+                                &input.request,
+                                &launch.surface,
+                                &launch.tool_contracts,
+                                &bound_catalog,
+                                &current,
+                            )
+                            .await?;
+                        Some((launch, live_model))
+                    } else {
+                        driver.catalog_for_request(view, &input.request).await?;
+                        None
+                    }
+                }
+                _ => {
+                    driver.catalog_for_request(view, &input.request).await?;
+                    None
+                }
+            };
+            self.start_admitted_model(
+                view,
+                attempt,
+                input,
+                witness,
+                &driver.access,
+                &work,
+                fast_launch,
+            )
+            .await
         }
         .await;
         let error = match result {
@@ -2988,13 +3078,16 @@ impl DriverModel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_admitted_model(
         &self,
+        caller_view: &RunView,
         attempt: ModelAttemptId,
         input: AdmittedModelInput,
         witness: maka_agent_engine::ModelWitness,
         access: &Arc<super::access::RunAccess>,
         work: &original::ModelWork,
+        fast_launch: Option<(Box<PreparedStepLaunch>, maka_agent_engine::PreparedModel)>,
     ) -> Result<Option<ModelConnection>, RunError> {
         let AdmittedModelInput {
             request,
@@ -3012,16 +3105,35 @@ impl DriverModel {
                 "frozen model input changed".into(),
             ));
         }
-        let frozen: FrozenInput = serde_json::from_slice(&bytes)
-            .map_err(|_| unsupported("frozen-input-manifest-schema"))?;
-        let frozen = hydrate_frozen_input(frozen, |reference| async move {
-            self.decode(run, &reference).await
-        })
-        .await?;
+        let (frozen, recovery, surface, provenance, live_model, owned_view) = match fast_launch {
+            Some((launch, live_model)) => {
+                let PreparedStepLaunch {
+                    frozen,
+                    recovery,
+                    surface,
+                    provenance,
+                    ..
+                } = *launch;
+                (frozen, recovery, surface, provenance, Some(live_model), None)
+            }
+            None => {
+                let frozen: FrozenInput = serde_json::from_slice(&bytes)
+                    .map_err(|_| unsupported("frozen-input-manifest-schema"))?;
+                let frozen = hydrate_frozen_input(frozen, |reference| async move {
+                    self.decode(run, &reference).await
+                })
+                .await?;
+                let recovery: FrozenRecovery = self
+                    .protocol_data(run, &request.recovery_contract, "recovery-contract-schema")
+                    .await?;
+                let surface: CompositionSurface =
+                    self.decode(run, &request.composition.surface).await?;
+                let provenance: Value = self.decode(run, &request.provenance).await?;
+                let view = self.state.frontier(run).await?;
+                (frozen, recovery, surface, provenance, None, Some(view))
+            }
+        };
         let source = self.request_source(&frozen)?;
-        let recovery: FrozenRecovery = self
-            .protocol_data(run, &request.recovery_contract, "recovery-contract-schema")
-            .await?;
         if recovery.protocol != format!("{PROTOCOL}/recovery")
             || recovery.version != VERSION
             || recovery.request != request.request
@@ -3029,8 +3141,6 @@ impl DriverModel {
         {
             return Err(unsupported("admitted-recovery-contract"));
         }
-        let surface: CompositionSurface = self.decode(run, &request.composition.surface).await?;
-        let provenance: Value = self.decode(run, &request.provenance).await?;
         let context_evidence: maka_agent_facts::context::RequestContextEvidence =
             serde_json::from_value(provenance.clone()).map_err(RunError::Json)?;
         let expected_breakdown: maka_agent_facts::context::PreparedContextBreakdown =
@@ -3044,7 +3154,7 @@ impl DriverModel {
         if request.request_contents != frozen.content_refs() {
             return Err(unsupported("frozen-input-content-dependencies"));
         }
-        let view = self.state.frontier(run).await?;
+        let view = owned_view.as_ref().unwrap_or(caller_view);
         if view
             .attempts
             .get(&attempt)
@@ -3106,13 +3216,18 @@ impl DriverModel {
             let mut stream_opened = false;
             let mut late_cleanup = None;
             let mut private_cut = None;
+            let mut pending_first_token: Option<UnixMillis> = None;
+            let mut cleanup_already_published = false;
             let mut materialization: Option<maka_agent_engine::prepared_prompt::PreparedPrompt> =
                 None;
             let result = async {
                 if cancellation.is_cancelled() {
                     return Err(RunError::Cancelled);
                 }
-                let prepared = source.capture().await?;
+                let prepared = match live_model {
+                    Some(prepared) => prepared,
+                    None => source.capture().await?,
+                };
                 validate_model_input_policy(&provenance, &prepared)?;
                 let binding = executor.binding(&prepared.provider)?;
                 if !same_adapter(binding.source(), &frozen.adapter) {
@@ -3220,7 +3335,7 @@ impl DriverModel {
                     }
                 };
                 stream_opened = true;
-                let received = AssertUnwindSafe(receive(
+                let mut received = AssertUnwindSafe(receive(
                     &mut stream,
                     &mut writer,
                     item_acceptance,
@@ -3228,10 +3343,15 @@ impl DriverModel {
                     &send,
                     &cancellation,
                     &log,
+                    &mut pending_first_token,
                 ))
                 .catch_unwind()
                 .await;
-                if !matches!(&received, Ok(Ok(ReceiveOutcome::Completed))) {
+                let completed_turn = match &mut received {
+                    Ok(Ok(ReceiveOutcome::Completed(turn))) => turn.take(),
+                    _ => None,
+                };
+                if !matches!(&received, Ok(Ok(ReceiveOutcome::Completed(_)))) {
                     let cut = writer.snapshot();
                     if cut.binding.purpose == ModelPurpose::Main && cut.revision > 0 {
                         private_cut = Some(cut);
@@ -3287,6 +3407,61 @@ impl DriverModel {
                 let settled = stream.cancel_and_wait().await;
                 let source_settled = settled.is_ok();
                 let terminal_publication = async {
+                    if let Some(turn) = completed_turn {
+                        let prompt_closed = if source_settled {
+                            match materialization.as_ref() {
+                                Some(prompt) => match prompt.close().await {
+                                    Ok(()) => {
+                                        materialization = None;
+                                        true
+                                    }
+                                    Err(_) => false,
+                                },
+                                None => true,
+                            }
+                        } else {
+                            false
+                        };
+                        #[cfg(test)]
+                        let cleanup_barrier =
+                            std::env::var_os("MAKA_TEST_MODEL_CLEANUP_BARRIER").is_some();
+                        #[cfg(not(test))]
+                        let cleanup_barrier = false;
+                        let coalesced_cleanup = (prompt_closed && !cleanup_barrier)
+                            .then_some(maka_plugin_core::operation::OperationCleanup::Confirmed);
+                        let fact = witness
+                            .closed_with_all(
+                                turn.first_token_at,
+                                turn.parts,
+                                maka_agent_facts::accounting::Outcome::Success,
+                                None,
+                                turn.usage,
+                                turn.protocol,
+                                coalesced_cleanup.clone(),
+                                witnessed_at()?,
+                            )
+                            .await?;
+                        if coalesced_cleanup.is_some() {
+                            original_cleanup.mark_confirmed(attempt);
+                            cleanup_already_published = true;
+                        }
+                        emit(
+                            &send,
+                            &cancellation,
+                            Ok(ModelObservation::Recorded { fact }),
+                        )
+                        .await;
+                        return Ok::<(), RunError>(());
+                    }
+                    if let Some(first_at) = pending_first_token.take() {
+                        let fact = witness.first_token(first_at).await?;
+                        emit(
+                            &send,
+                            &cancellation,
+                            Ok(ModelObservation::Recorded { fact }),
+                        )
+                        .await;
+                    }
                     let partial = || {
                         if source_settled {
                             private_cut.as_deref().map(private_partial_blob).transpose()
@@ -3439,39 +3614,44 @@ impl DriverModel {
                         .to_string(),
                 };
             }
-            let cleanup_confirmed =
-                cleanup_state == maka_plugin_core::operation::OperationCleanup::Confirmed;
-            let cleanup_publication = async {
-                let fact = if cleanup_confirmed {
-                    original_cleanup
-                        .publish_confirmed(attempt, witnessed_at()?)
+            let cleanup_confirmed = cleanup_already_published
+                || cleanup_state == maka_plugin_core::operation::OperationCleanup::Confirmed;
+            let cleanup_recorded = if cleanup_already_published {
+                true
+            } else {
+                let cleanup_publication = async {
+                    let fact = if cleanup_confirmed {
+                        original_cleanup
+                            .publish_confirmed(attempt, witnessed_at()?)
+                            .await
+                            .map_err(|error| {
+                                RunError::ReconciliationRequired(format!(
+                                    "original model cleanup metadata unresolved: {error}"
+                                ))
+                            })?
+                    } else {
+                        witness.cleanup(cleanup_state, witnessed_at()?).await?
+                    };
+                    Ok::<_, RunError>(fact)
+                }
+                .await;
+                let recorded = cleanup_publication.is_ok();
+                match cleanup_publication {
+                    Ok(fact) => {
+                        emit(
+                            &send,
+                            &cancellation,
+                            Ok(ModelObservation::Recorded { fact }),
+                        )
                         .await
-                        .map_err(|error| {
-                            RunError::ReconciliationRequired(format!(
-                                "original model cleanup metadata unresolved: {error}"
-                            ))
-                        })?
-                } else {
-                    witness.cleanup(cleanup_state, witnessed_at()?).await?
-                };
-                Ok::<_, RunError>(fact)
-            }
-            .await;
-            let cleanup_recorded = cleanup_publication.is_ok();
-            match cleanup_publication {
-                Ok(fact) => {
-                    emit(
-                        &send,
-                        &cancellation,
-                        Ok(ModelObservation::Recorded { fact }),
-                    )
-                    .await
+                    }
+                    Err(error) => {
+                        cleanup.observe(&error);
+                        emit(&send, &cancellation, Err(error)).await;
+                    }
                 }
-                Err(error) => {
-                    cleanup.observe(&error);
-                    emit(&send, &cancellation, Err(error)).await;
-                }
-            }
+                recorded
+            };
             if let Some(observer) = late_cleanup {
                 original_cleanup.follow(
                     attempt,
@@ -4095,61 +4275,16 @@ impl ObservationProtocol {
         publish_preview(&self.preview, writer.snapshot());
         Ok(replayable)
     }
-    async fn recorded_batch(
-        &self,
-        first: u64,
-        end: u64,
-        writer: &mut maka_agent_facts::model::assembly::AttemptWriter,
-    ) -> Result<(), RunError> {
-        if first == end {
-            return Ok(());
-        }
-        let cut = self.history.capture().await?;
-        let mut next = first;
-        while next < end {
-            let parts = self
-                .state
-                .model_items(
-                    self.run,
-                    self.attempt,
-                    next.checked_sub(1),
-                    (end - next).min(256) as u32,
-                )
-                .await?;
-            if parts.is_empty() {
-                return Err(RunError::ReconciliationRequired(
-                    "committed buffered parts are missing from the original model index".into(),
-                ));
-            }
-            for part in parts {
-                let Fact::ModelObserved { index, .. } = part.fact else {
-                    unreachable!("model_items returns canonical parts")
-                };
-                let sequence = self
-                    .history
-                    .fact_sequence(&cut, self.run, part.id)
-                    .await?
-                    .ok_or_else(|| {
-                        RunError::ReconciliationRequired(
-                            "committed buffered part has no canonical sequence".into(),
-                        )
-                    })?;
-                writer.recorded(maka_agent_facts::model::assembly::PartReceipt {
-                    part: maka_agent_facts::model::recorded::RecordedPartRef {
-                        event_id: part.id.to_string(),
-                        ordinal: index,
-                    },
-                    sequence,
-                });
-                next = index + 1;
-            }
-        }
-        publish_preview(&self.preview, writer.snapshot());
-        Ok(())
-    }
 }
+struct CompletedModelTurn {
+    first_token_at: Option<UnixMillis>,
+    parts: Vec<(u64, maka_agent_facts::model::ModelPart, Option<ContentBlob>)>,
+    usage: maka_agent_facts::model::ModelUsage,
+    protocol: Value,
+}
+
 enum ReceiveOutcome {
-    Completed,
+    Completed(Option<Box<CompletedModelTurn>>),
     Steered,
 }
 
@@ -4168,6 +4303,10 @@ async fn pending_steering(log: &SessionStore, state: &Store, run: RunId) -> Resu
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Stream receiver tracks optional deferred first-token timestamp across fallback paths"
+)]
 async fn receive(
     stream: &mut maka_model::ModelStream,
     writer: &mut maka_agent_facts::model::assembly::AttemptWriter,
@@ -4176,12 +4315,14 @@ async fn receive(
     send: &mpsc::Sender<Result<ModelObservation, RunError>>,
     cancellation: &CancellationToken,
     log: &SessionStore,
+    pending_first_token: &mut Option<UnixMillis>,
 ) -> Result<ReceiveOutcome, RunError> {
     use maka_agent_facts::model::{ModelEvent, recorded::ModelObservation as RawObservation};
     let private_summary = observation.scope.purpose == ModelPurpose::Summary;
     let mut pending = BTreeMap::new();
     let mut emitted = 0u64;
     let mut saw_token = false;
+    let mut saw_provider_tool = false;
     let mut clock = crate::model_time::ModelTime::new();
     let mut provider_inputs = std::collections::BTreeSet::new();
     let mut can_steer = !private_summary && observation.contract.is_some();
@@ -4190,11 +4331,29 @@ async fn receive(
     loop {
         // Only poll steering between complete event observations. Dropping a
         // partially published item could leave its tool or replay proof orphaned.
+        // If parts were buffered for coalesced closure and the stream pauses for
+        // >25ms (slow streaming response or mid-stream interruption), flush them
+        // durably so partial output remains crash-recoverable and live-observable.
+        let has_buffered = !pending.is_empty();
         let next = tokio::select! {
+            biased;
             next = stream.next() => next,
             result = &mut steering, if can_steer => {
                 result?;
                 return Ok(ReceiveOutcome::Steered);
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(25)), if has_buffered => {
+                if let Some(first_at) = pending_first_token.take() {
+                    let fact = observation.witness.first_token(first_at).await?;
+                    emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
+                }
+                while let Some(part) = pending.remove(&emitted) {
+                    can_steer &= observation
+                        .part(part, emitted, writer, send, cancellation)
+                        .await?;
+                    emitted += 1;
+                }
+                continue;
             }
         };
         let Some(next) = next else { break };
@@ -4259,13 +4418,34 @@ async fn receive(
         if !private_summary {
             publish_preview(&observation.preview, writer.snapshot());
         }
+        if !private_summary
+            && matches!(
+                &observations[..],
+                [.., RawObservation::Part(_)]
+            )
+            && !saw_provider_tool
+        {
+            for event in &observations {
+                if let RawObservation::Part(record) = event
+                    && matches!(
+                        record.part.as_ref(),
+                        maka_agent_facts::model::ModelPart::ToolCall { call }
+                            if call.provider_executed
+                    )
+                {
+                    saw_provider_tool = true;
+                }
+            }
+        }
         if first_token {
-            let fact = observation
-                .witness
-                .first_token(observation_time(at)?)
-                .await?;
+            let first_at = observation_time(at)?;
             saw_token = true;
-            emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
+            if private_summary || saw_provider_tool {
+                let fact = observation.witness.first_token(first_at).await?;
+                emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
+            } else {
+                *pending_first_token = Some(first_at);
+            }
         }
         if item_acceptance && !private_summary && !finished {
             for event in observations {
@@ -4273,11 +4453,17 @@ async fn receive(
                     pending.insert(record.ordinal, record.part.as_ref().clone());
                 }
             }
-            while let Some(part) = pending.remove(&emitted) {
-                can_steer &= observation
-                    .part(part, emitted, writer, send, cancellation)
-                    .await?;
-                emitted += 1;
+            if saw_provider_tool {
+                if let Some(first_at) = pending_first_token.take() {
+                    let fact = observation.witness.first_token(first_at).await?;
+                    emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
+                }
+                while let Some(part) = pending.remove(&emitted) {
+                    can_steer &= observation
+                        .part(part, emitted, writer, send, cancellation)
+                        .await?;
+                    emitted += 1;
+                }
             }
         }
         if finished {
@@ -4294,7 +4480,6 @@ async fn receive(
                     observation.progress_part(&part);
                     let continuation = observation.continuation(record.ordinal, &part)?;
                     buffered.push((record.ordinal, part, continuation));
-                    emitted = record.ordinal + 1;
                 }
             }
             let summary = if private_summary {
@@ -4325,6 +4510,16 @@ async fn receive(
                 summary,
             })
             .map_err(RunError::Json)?;
+            if !private_summary {
+                return Ok(ReceiveOutcome::Completed(Some(Box::new(
+                    CompletedModelTurn {
+                        first_token_at: pending_first_token.take(),
+                        parts: buffered,
+                        usage: step.usage,
+                        protocol,
+                    },
+                ))));
+            }
             let fact = observation
                 .witness
                 .closed_with_parts(
@@ -4336,13 +4531,8 @@ async fn receive(
                     witnessed_at()?,
                 )
                 .await?;
-            if !private_summary {
-                observation
-                    .recorded_batch(first_buffered, emitted, writer)
-                    .await?;
-            }
             emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
-            return Ok(ReceiveOutcome::Completed);
+            return Ok(ReceiveOutcome::Completed(None));
         }
     }
     Err(maka_model::ModelError::Adapter(

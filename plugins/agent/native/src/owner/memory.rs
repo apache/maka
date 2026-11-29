@@ -202,11 +202,18 @@ impl Owner {
                         session_id: selection.session_id.clone(),
                     })
                     .await?;
-                owner
+                let data = owner
                     .store
                     .data_writer()
-                    .map_err(|e| e.to_string())?
-                    .query(stored::CaptureEvidence { scope, selection })
+                    .map_err(|e| e.to_string())?;
+                maka_agent_state::recall::ensure_session_caught_up(
+                    &data,
+                    &owner.run_owner(),
+                    &selection.session_id,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                data.query(stored::CaptureEvidence { scope, selection })
                     .await
                     .map_err(|e| e.to_string())
             })

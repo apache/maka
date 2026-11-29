@@ -206,9 +206,14 @@ impl Recall {
             .map(|(scope, _)| scope)
             .unwrap_or(&personal)
             .clone();
-        let mut page = self
-            .data(call)
-            .map_err(|e| e.to_string())?
+        let data = self.data(call).map_err(|e| e.to_string())?;
+        maka_agent_state::recall::ensure_owner_caught_up_if_hidden_spans(
+            &data,
+            &self.owner,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut page = data
             .query(maka_agent_state::memory::recall::SearchFacts {
                 personal,
                 project,

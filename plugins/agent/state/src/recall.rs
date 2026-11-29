@@ -48,8 +48,7 @@ pub use find::{Find, FindPage, Found, Landmark};
 #[cfg(test)]
 pub(crate) use index::index_fact_v55;
 pub(crate) use index::{
-    PendingFtsOp, flush_pending_fts, index_fact, index_fact_in_batch, index_sources,
-    index_sources_in_batch, migrate_external_effect_observations,
+    index_fact, index_sources, migrate_external_effect_observations,
 };
 
 pub(crate) fn number(n: u64) -> Result<i64, StoreError> {
@@ -241,6 +240,7 @@ impl RecallStore {
         limit: u32,
         stop: CancellationToken,
     ) -> Result<Vec<RowPosition>, StoreError> {
+        ensure_session_caught_up(&self.data, &self.owner, &cut.session).await?;
         self.data
             .query(find::ReadPositions(
                 self.clone(),
@@ -259,6 +259,7 @@ impl RecallStore {
         input: Find,
         stop: CancellationToken,
     ) -> Result<FindPage, StoreError> {
+        ensure_session_caught_up(&self.data, &self.owner, &cut.session).await?;
         self.data
             .query(find::ReadFind(self.clone(), cut, input, stop))
             .await
@@ -269,6 +270,7 @@ impl RecallStore {
         limit: u32,
         stop: CancellationToken,
     ) -> Result<Vec<Landmark>, StoreError> {
+        ensure_session_caught_up(&self.data, &self.owner, &cut.session).await?;
         self.data
             .query(find::ReadLandmarks(self.clone(), cut, limit, stop))
             .await
@@ -281,6 +283,11 @@ impl RecallStore {
         stop: CancellationToken,
     ) -> Result<Batch, StoreError> {
         query.normalize()?;
+        if let Some(session) = query.session_id.as_deref() {
+            ensure_session_caught_up(&self.data, &self.owner, session).await?;
+        } else {
+            ensure_owner_caught_up(&self.data, &self.owner).await?;
+        }
         crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
             self.data.query(Search(
                 self.clone(),
@@ -301,6 +308,7 @@ impl RecallStore {
         exclude: Option<ExcludedTail>,
         stop: CancellationToken,
     ) -> Result<Context, StoreError> {
+        ensure_session_caught_up(&self.data, &self.owner, &session).await?;
         crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
             self.data.query(ReadContext(
                 self.clone(),
@@ -409,6 +417,127 @@ impl Query for Exclusion {
         query::exclusion(c, &self.0, self.1)
     }
 }
+#[inline(never)]
+pub fn ensure_session_caught_up<'a>(
+    data: &'a DataWriter,
+    owner: &'a RunOwner,
+    session: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StoreError>> + Send + 'a>> {
+    Box::pin(async move {
+        let needs = data
+            .query(NeedsCatchUpSession(owner.clone(), session.to_owned()))
+            .await?;
+        if needs {
+            data.write(CatchUpSession(owner.clone(), session.to_owned()))
+                .await?;
+        }
+        Ok(())
+    })
+}
+
+#[inline(never)]
+pub fn ensure_owner_caught_up<'a>(
+    data: &'a DataWriter,
+    owner: &'a RunOwner,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StoreError>> + Send + 'a>> {
+    Box::pin(async move {
+        let needs = data.query(NeedsCatchUpOwner(owner.clone())).await?;
+        if needs {
+            data.write(CatchUpOwner(owner.clone())).await?;
+        }
+        Ok(())
+    })
+}
+
+#[inline(never)]
+pub fn ensure_owner_caught_up_if_hidden_spans<'a>(
+    data: &'a DataWriter,
+    owner: &'a RunOwner,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StoreError>> + Send + 'a>> {
+    Box::pin(async move {
+        let needs = data
+            .query(NeedsCatchUpOwnerIfHiddenSpans(owner.clone()))
+            .await?;
+        if needs {
+            data.write(CatchUpOwner(owner.clone())).await?;
+        }
+        Ok(())
+    })
+}
+
+struct NeedsCatchUpSession(RunOwner, String);
+impl Query for NeedsCatchUpSession {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        let owner = serde_json::to_string(&self.0)?;
+        index::needs_catch_up_session(c, &owner, &self.1)
+    }
+}
+
+struct NeedsCatchUpOwner(RunOwner);
+impl Query for NeedsCatchUpOwner {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        let owner = serde_json::to_string(&self.0)?;
+        index::needs_catch_up_owner(c, &owner)
+    }
+}
+
+struct NeedsCatchUpOwnerIfHiddenSpans(RunOwner);
+impl Query for NeedsCatchUpOwnerIfHiddenSpans {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        if !index::has_hidden_spans(c)? {
+            return Ok(false);
+        }
+        let owner = serde_json::to_string(&self.0)?;
+        index::needs_catch_up_owner(c, &owner)
+    }
+}
+
+struct CatchUpSession(RunOwner, String);
+impl Statement for CatchUpSession {
+    type Value = ();
+    type Output = ();
+    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        let owner = serde_json::to_string(&self.0)?;
+        let changed = index::catch_up_session(c, &self.0, &owner, &self.1)?;
+        Ok(Prepared {
+            value: (),
+            changed,
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(_: ()) {}
+    fn isolated_rejection(e: &StoreError) -> bool {
+        matches!(
+            e,
+            StoreError::InvalidTransition(_) | StoreError::EventConflict | StoreError::Json(_)
+        )
+    }
+}
+
+struct CatchUpOwner(RunOwner);
+impl Statement for CatchUpOwner {
+    type Value = ();
+    type Output = ();
+    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        let changed = index::catch_up_owner(c, &self.0)?;
+        Ok(Prepared {
+            value: (),
+            changed,
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(_: ()) {}
+    fn isolated_rejection(e: &StoreError) -> bool {
+        matches!(
+            e,
+            StoreError::InvalidTransition(_) | StoreError::EventConflict | StoreError::Json(_)
+        )
+    }
+}
+
 struct Rebuild(RecallStore, String);
 impl Statement for Rebuild {
     type Value = ();

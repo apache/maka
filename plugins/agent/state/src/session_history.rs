@@ -44,7 +44,9 @@ pub(crate) use continuation::admit_continuation;
 pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,
 };
-pub(crate) use sql::{index, index_queue, index_retained, index_retained_with_external};
+pub(crate) use sql::{index_new_fact, index_queue, index_retained_known};
+#[cfg(test)]
+pub(crate) use sql::{index, index_retained};
 #[cfg(test)]
 pub(crate) use sql::{index_legacy_owner_session, recovery_diagnostic};
 
@@ -500,6 +502,8 @@ impl SessionHistory {
         &self,
         addresses: Vec<maka_agent_facts::history::HistoryRowAddress>,
     ) -> Result<crate::memory::recall::RestrictionMap, StoreError> {
+        crate::recall::ensure_owner_caught_up_if_hidden_spans(&self.data, &self.namespace.owner)
+            .await?;
         self.data
             .query(crate::memory::recall::ReadRestrictions {
                 owner: self.namespace.owner.clone(),
@@ -511,6 +515,8 @@ impl SessionHistory {
         &self,
         facts: Vec<FactId>,
     ) -> Result<std::collections::BTreeMap<usize, Vec<(u64, u64)>>, StoreError> {
+        crate::recall::ensure_owner_caught_up_if_hidden_spans(&self.data, &self.namespace.owner)
+            .await?;
         self.data
             .query(FactBodyRestrictions(self.namespace.owner.clone(), facts))
             .await
@@ -701,6 +707,12 @@ impl SessionHistory {
         cut: &HistoryCut,
         id: &str,
     ) -> Result<Option<maka_agent_facts::history::RowPosition>, StoreError> {
+        crate::recall::ensure_session_caught_up(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+        )
+        .await?;
         self.data
             .query(ToolPosition(self.clone(), cut.clone(), id.into()))
             .await
@@ -712,6 +724,12 @@ impl SessionHistory {
         after: u64,
         limit: u32,
     ) -> Result<HistoryPage, StoreError> {
+        crate::recall::ensure_session_caught_up(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+        )
+        .await?;
         self.data
             .query(ToolPage(self.clone(), cut.clone(), id.into(), after, limit))
             .await
