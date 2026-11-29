@@ -1734,6 +1734,11 @@ impl DriverModel {
         reader: &HistorySource<'_>,
         view: &RunView,
     ) -> Result<Option<(u64, RequestSpec)>, RunError> {
+        if let HistorySource::Live { history, cut, .. } = reader
+            && !history.has_risk_adjudication(cut, view.run).await?
+        {
+            return Ok(None);
+        }
         let mut after = 0;
         let mut latest = None;
         loop {

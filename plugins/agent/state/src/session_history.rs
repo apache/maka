@@ -803,6 +803,15 @@ impl SessionHistory {
             ))
             .await
     }
+    pub async fn has_risk_adjudication(
+        &self,
+        cut: &HistoryCut,
+        run: RunId,
+    ) -> Result<bool, StoreError> {
+        self.data
+            .query(HasRiskAdjudication(self.clone(), cut.clone(), run))
+            .await
+    }
     /// Exact queue snapshots consumed by the fact at sequence, in original
     /// source order. Pending/unconsumed follow-ups are never historical input.
     pub async fn sources(
@@ -1136,6 +1145,14 @@ impl Query for RunRevisionThrough {
     type Output = u64;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::run_revision_through(c, &self.0.namespace, &self.1, self.2, self.3)
+    }
+}
+
+struct HasRiskAdjudication(SessionHistory, HistoryCut, RunId);
+impl Query for HasRiskAdjudication {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::has_risk_adjudication(c, &self.0.namespace, &self.1, self.2)
     }
 }
 

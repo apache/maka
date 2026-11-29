@@ -1527,6 +1527,28 @@ pub(super) fn run_revision_through(
     Ok(run_fact_through(c, &run, through)?.map_or(0, |(_, revision)| revision))
 }
 
+pub(super) fn has_risk_adjudication(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+) -> Result<bool, StoreError> {
+    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+        return Ok(false);
+    };
+    Ok(c.prepare_cached(
+        "SELECT EXISTS (
+            SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run
+            WHERE run=?1 AND step IS NULL AND kind='risk_adjudicated'
+              AND sequence<=?2 AND namespace_id=?3
+        )",
+    )?
+    .query_row(
+        params![run.to_string(), bind_u64(cut.through_sequence)?, ns_id],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn capture_at(
     c: &Connection,
     owner: &RunOwner,

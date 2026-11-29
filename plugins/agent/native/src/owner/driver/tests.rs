@@ -137,6 +137,113 @@ async fn preview_evidence_keeps_an_observed_part_visible_at_its_original_cut() -
     Ok(())
 }
 
+#[tokio::test]
+async fn replan_history_respects_cut_and_reuses_consumed_request() -> TestResult<()> {
+    use maka_agent_facts::history_snapshot::RequestSource;
+
+    let mut rig = Rig::new()?;
+    let result = AssertUnwindSafe(async {
+        let session = rig.start().await?;
+        rig.assemble(&session).await?;
+        let driver = rig.driver.as_ref().unwrap();
+        let run = driver.access.execution().run_id;
+        let (original, attempt) = rig.record_model_reply(Preparation::Initial, None).await?;
+        let history = &driver.model()?.history;
+        let before = history.capture().await?;
+        assert!(!history.has_risk_adjudication(&before, run).await?);
+
+        let view = driver.state.frontier(run).await?;
+        let mut replan = driver
+            .model()?
+            .prepare_step(
+                &view,
+                Preparation::Initial,
+                driver,
+                PrepareStepFor::Publication,
+            )
+            .await?;
+        assert_eq!(replan.request.source_digest, original.source_digest);
+        let blocker = BlockerId::new();
+        let evidence = view.spec.input.clone();
+        rig.append(
+            vec![
+                Fact::Blocked {
+                    blocker,
+                    reason: BlockerKind::UnsupportedProtocol {
+                        protocol: "test-replan".into(),
+                        version: 1,
+                    },
+                },
+                Fact::RiskAdjudicated {
+                    blocker,
+                    decision: RiskDecision::AuthorizeReplan {
+                        evidence: evidence.clone(),
+                    },
+                    scope: RiskActionScope::ModelReplan {
+                        attempt,
+                        base_step: original.step,
+                    },
+                },
+            ],
+            vec![],
+        )
+        .await?;
+        let adjudicated = history.capture().await?;
+        assert!(history.has_risk_adjudication(&adjudicated, run).await?);
+
+        // Give the frozen replan a distinct source cut to observe which base replay selects.
+        let source = ContentBlob::json(&RequestSource {
+            cut: before.clone(),
+            current: before.clone(),
+            current_revision: view.revision,
+        })?;
+        replan.request.source_capture = source.reference().clone();
+        replan.request.source_digest = before.digest.clone();
+        replan.request.projection = None;
+        replan.request.adjudications = vec![AdjudicationBasis { blocker, evidence }];
+        let request = ContentBlob::json(&replan.request)?;
+        replan.contents.extend([source, request.clone()]);
+        rig.append(
+            vec![Fact::StepPrepared {
+                step: replan.request.step,
+                request: request.reference().clone(),
+                adjudications: vec![blocker],
+            }],
+            replan.contents,
+        )
+        .await?;
+
+        let current = history.capture().await?;
+        assert!(!history.has_risk_adjudication(&before, run).await?);
+        assert!(history.has_risk_adjudication(&current, run).await?);
+        for (cut, expected) in [
+            (&adjudicated, &original.source_digest),
+            (&current, &before.digest),
+        ] {
+            let view = history.view_at(cut, run).await?;
+            let next = driver
+                .model()?
+                .prepare_step(
+                    &view,
+                    Preparation::Initial,
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            assert_eq!(&next.request.source_digest, expected);
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.finish().await;
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 fn package(
     id: &str,
     definition: NativeDefinition,
