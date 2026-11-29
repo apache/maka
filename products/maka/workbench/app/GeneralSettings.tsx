@@ -88,10 +88,7 @@ const avatarChoices = [
 export function GeneralSettings(props: { owner: GeneralSettingsOwner; addConnection: () => void }) {
   const owner = props.owner;
   return (
-    <If
-      when={!owner.discarding.asking()}
-      else={<SettingsDiscard onDiscard={owner.discarding.discard} onKeep={owner.discarding.keep} />}
-    >
+    <>
       <Each of={[owner.action()]} key={(request) => JSON.stringify(request)}>
         {(action) => {
           const request = action();
@@ -106,7 +103,14 @@ export function GeneralSettings(props: { owner: GeneralSettingsOwner; addConnect
           return <PreferenceEditor owner={owner} request={request} />;
         }}
       </Each>
-    </If>
+      <If when={owner.discarding.asking()}>
+        <SettingsDiscard
+          name={owner.title()}
+          onDiscard={owner.discarding.discard}
+          onKeep={owner.discarding.keep}
+        />
+      </If>
+    </>
   );
 }
 

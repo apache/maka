@@ -68,6 +68,9 @@ const WIDTHS = { alert: 400, form: 520, editor: 720 } as const;
  */
 export function ModalDialog(props: {
   size: keyof typeof WIDTHS;
+  role?: 'dialog' | 'alertdialog';
+  accessibilityLabel?: string;
+  accessibilityDescription?: string;
   height?: number;
   launcher?: boolean;
   onOpen?(): void;
@@ -80,6 +83,9 @@ export function ModalDialog(props: {
   return (
     <WindowDialog
       animation="none"
+      role={props.role}
+      accessibilityLabel={props.accessibilityLabel}
+      accessibilityDescription={props.accessibilityDescription}
       closeOnEscape={false}
       closeOnBackdropPress={false}
       closeOnSwipe={false}
@@ -128,12 +134,15 @@ export const dialogCardStyle = () => ({
 });
 
 /** The decision and its object as the title; `detail` adds only what changes it. */
-export function DialogHeader(props: { title: string; detail?: string }) {
+export function DialogHeader(props: { title: string; detail?: string; wrapTitle?: boolean }) {
   return (
     <View style={{ gap: 8 }}>
       <Text
         role="header"
-        style={[{ ...textStyle, fontWeight: '600', color: C.text }, { numberOfLines: 2 }]}
+        style={[
+          { ...textStyle, fontWeight: '600', color: C.text },
+          props.wrapTitle ? undefined : { numberOfLines: 2 },
+        ]}
       >
         {props.title}
       </Text>

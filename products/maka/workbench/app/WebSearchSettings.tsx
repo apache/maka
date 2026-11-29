@@ -31,8 +31,8 @@ import { SettingsSkeleton } from './Loading';
 import { tr } from './locale';
 import {
   SettingsBody,
-  SettingsButton,
   SettingsDiscard,
+  SettingsFormFooter,
   SettingsInput,
   SettingsProblem,
   SettingsRow,
@@ -52,10 +52,7 @@ const backendChoices = [
 
 export function WebSearchSettings({ owner }: { owner: WebSearchSettingsOwner }) {
   return (
-    <If
-      when={!owner.discarding.asking()}
-      else={<SettingsDiscard onDiscard={owner.discarding.discard} onKeep={owner.discarding.keep} />}
-    >
+    <>
       <If
         when={owner.draft() && owner.snapshot()}
         else={
@@ -67,7 +64,7 @@ export function WebSearchSettings({ owner }: { owner: WebSearchSettingsOwner }) 
                   message={
                     owner.supported() ? undefined : tr('Web search is unavailable on this Host.')
                   }
-                  retry={owner.supported() ? inputAction(owner.load, undefined) : undefined}
+                  retry={owner.supported() ? owner.load : undefined}
                 />
               }
             >
@@ -82,7 +79,14 @@ export function WebSearchSettings({ owner }: { owner: WebSearchSettingsOwner }) 
       >
         <WebSearchForm owner={owner} />
       </If>
-    </If>
+      <If when={owner.discarding.asking()}>
+        <SettingsDiscard
+          name={owner.title()}
+          onDiscard={owner.discarding.discard}
+          onKeep={owner.discarding.keep}
+        />
+      </If>
+    </>
   );
 }
 
@@ -125,12 +129,13 @@ function WebSearchForm({ owner }: { owner: WebSearchSettingsOwner }) {
     <SettingsBody
       footerShown={owner.dirty()}
       footer={
-        <SettingsButton
-          label={tr('Save')}
-          tone="primary"
-          accessibilityLabel={tr('Save web search settings')}
-          disabled={disabled()}
-          onPress={inputAction(owner.save, undefined)}
+        <SettingsFormFooter
+          section={owner.title()}
+          discard={owner.discard}
+          saveLabel={tr('Save web search settings')}
+          save={owner.save}
+          canSave={!disabled()}
+          busy={disabled()}
         />
       }
     >

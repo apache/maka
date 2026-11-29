@@ -224,6 +224,7 @@ export function createSkillSettings(
     document,
     deleting,
     busy: scope.busy,
+    error: operations.error,
     back,
     refresh: () => {
       if (screen() !== 'library' || deleting() || scope.busy()) return;

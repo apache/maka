@@ -242,6 +242,7 @@ export function createPresetSettings(
     query,
     busy,
     discarding,
+    error: operations.error,
     change,
     open,
     save,

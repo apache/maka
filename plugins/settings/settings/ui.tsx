@@ -31,7 +31,10 @@ import { BrandIcon } from '../../../products/maka/workbench/app/BrandIcon';
 import { ModelSettings } from '../../../products/maka/workbench/app/ModelSettings';
 import { dictationPreferences } from '../../../products/maka/workbench/app/dictationPreferences';
 import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
-import { SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
+import {
+  SettingsDraftFocus,
+  SettingsProblem,
+} from '../../../products/maka/workbench/app/SettingsPage';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
 import { GeneralSettings } from '../../../products/maka/workbench/app/GeneralSettings';
 import { SystemPermissionSettings } from '../../../products/maka/workbench/app/SystemPermissionSettings';
@@ -219,7 +222,12 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       else mounted.set(id, remaining);
       if (remaining === 0) owner.deactivate();
     });
-    return <HostProvider value={host}>{render()}</HostProvider>;
+    const focus = {};
+    return (
+      <HostProvider value={host}>
+        <SettingsDraftFocus.Provider value={focus}>{render()}</SettingsDraftFocus.Provider>
+      </HostProvider>
+    );
   };
   const recover = () =>
     operations.recover(async (original, value) => {
@@ -490,19 +498,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 }
               },
               action: () =>
-                connections.page() === 'connections' &&
-                !connections.confirmation() &&
-                !externalAgents.confirmation()
+                connections.page() === 'connections' && !externalAgents.confirmation()
                   ? {
                       label: tr('Add connection'),
                       run: connections.newConnection,
                       disabled: connections.loading(),
                     }
                   : null,
-              nested: () =>
-                connections.page() !== 'connections' ||
-                !!connections.confirmation() ||
-                !!externalAgents.confirmation(),
+              nested: () => connections.page() !== 'connections' || !!externalAgents.confirmation(),
               navigation: modelsOwner.navigation,
               back: modelsOwner.back,
               returnToRoot: () => connections.reset(),
@@ -568,10 +571,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                     ? (skills.document()?.entry.name ?? tr('Skill details'))
                     : tr('Skills'),
               action: () =>
-                skills.screen() === 'library' && !skills.deleting() && skills.page()?.writable
+                skills.screen() === 'library' && skills.page()?.writable
                   ? { label: tr('Add skills'), run: skills.add, disabled: skills.loading() }
                   : null,
-              nested: () => skills.screen() !== 'library' || !!skills.deleting(),
+              nested: () => skills.screen() !== 'library',
               navigation: skills.navigation,
               back: skills.back,
               returnToRoot: () => {
@@ -599,14 +602,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                     : tr('Add MCP server')
                   : tr('MCP servers'),
               action: () =>
-                !mcp.editor() && !mcp.deleting()
+                !mcp.editor()
                   ? {
                       label: tr('Add MCP server'),
                       run: () => mcp.open(null),
                       disabled: mcp.loading() || !mcp.inventory()?.locations.length,
                     }
                   : null,
-              nested: () => !!mcp.editor() || !!mcp.deleting(),
+              nested: () => !!mcp.editor(),
               navigation: mcp.navigation,
               back: mcp.back,
               returnToRoot: () => mcp.cancel(),
@@ -686,7 +689,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             props,
             {
               title: () => tr('Remote Access'),
-              nested: () => !!remoteAccess.confirming() || remoteAccess.discarding.asking(),
+              nested: () => false,
               navigation: remoteAccess.navigation,
               back: remoteAccess.back,
               returnToRoot: () => remoteAccess.cancelRevoke(),

@@ -42,7 +42,7 @@ import { C } from './ui';
 export function SkillSettings(props: { owner: SkillSettingsOwner }) {
   const owner = props.owner;
   return (
-    <If when={!owner.deleting()} else={<Removal owner={owner} />}>
+    <>
       <If when={owner.screen() === 'library'}>
         <Library owner={owner} />
       </If>
@@ -52,7 +52,10 @@ export function SkillSettings(props: { owner: SkillSettingsOwner }) {
       <If when={owner.screen() === 'detail'}>
         <Detail owner={owner} />
       </If>
-    </If>
+      <If when={owner.deleting()}>
+        <Removal owner={owner} />
+      </If>
+    </>
   );
 }
 
@@ -339,6 +342,7 @@ function Removal(props: { owner: SkillSettingsOwner }) {
     <SettingsConfirm
       title={tr('Delete skill directory?')}
       body={entry().path}
+      error={owner.error()}
       confirm={tr('Delete')}
       destructive
       disabled={owner.busy() || owner.loading()}

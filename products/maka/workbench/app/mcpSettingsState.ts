@@ -355,6 +355,7 @@ export function createMcpSettings(
     deleting,
     query,
     busy: scope.busy,
+    error: operations.error,
     rows,
     open,
     change,

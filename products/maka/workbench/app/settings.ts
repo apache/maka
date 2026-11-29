@@ -1250,13 +1250,13 @@ export function createModelSettings(
       const form = editor();
       if (!form?.baseline) return;
       const kind = confirmation();
-      confirmation.set(null);
       if (kind === 'connection') {
         const result = await mutate('settings', 'remove', {
           expected: basis(form.baseline),
         });
         if (result.kind !== 'committed') throw rejection(result);
         if (alive) {
+          confirmation.set(null);
           editor.set(null);
           model.set(null);
           page.set('connections');
@@ -1270,6 +1270,7 @@ export function createModelSettings(
           expectedConnection: form.baseline.target,
         });
         if (result.kind !== 'committed') throw rejection(result);
+        confirmation.set(null);
         invalidateUsageLimits(host, {
           kind: 'connection',
           connectionId: form.baseline.target.connectionId,
@@ -1292,6 +1293,7 @@ export function createModelSettings(
           },
         });
         if (result.kind !== 'committed' || !result.connection) throw rejection(result);
+        confirmation.set(null);
         await adopt(result.connection, form.instance);
         if (alive) {
           model.set(null);
@@ -1501,6 +1503,7 @@ export function createModelSettings(
     },
     keepEditing: clearDiscard,
     leave(next: () => void) {
+      if (discardTarget() || confirmation()) return;
       const target =
         page() === 'model' && modelDirty()
           ? 'model'

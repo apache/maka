@@ -450,7 +450,7 @@ function ConnectionFooter(props: { owner: ModelSettingsOwner; note?: string }) {
       </If>
       <If when={form().baseline}>
         <SettingsButton
-          label={tr('Discard')}
+          label={tr('Discard changes')}
           accessibilityLabel={tr('Discard changes and reload')}
           tone="quiet"
           disabled={blocked(owner)}

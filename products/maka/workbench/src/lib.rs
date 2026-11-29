@@ -2457,6 +2457,16 @@ mod tests {
         app.wait_for("text:Save or discard the connection changes before editing models.")
             .unwrap();
         assert_eq!(y_of(&app, "label:Edit model gpt-4.1"), model_row_y);
+        app.press("label:Back to app").unwrap();
+        app.wait_for("role:alertdialog[Discard unsaved changes?]")
+            .unwrap();
+        app.press_key("escape").unwrap();
+        app.next_frame(std::time::Duration::from_secs(1)).unwrap();
+        app.press_key("x").unwrap();
+        assert_eq!(
+            app.screen().input_text("label:API key").unwrap().as_deref(),
+            Some("sk-testx")
+        );
         app.press("label:Discard changes and reload").unwrap();
         app.wait_for("label:Edit model gpt-4.1").unwrap();
 
@@ -2772,6 +2782,29 @@ mod tests {
     }
 
     #[test]
+    fn web_search_footer_saves_and_discards_in_place() {
+        let mut app = fixture("web-search-settings.tsx");
+        app.set_viewport(Size::new(px(960.0), px(700.0))).unwrap();
+        let toggle = "role:switch[Web tools]";
+        let save = "role:button[Save web search settings]";
+        let discard = "role:button[Discard changes to Web search settings]";
+        app.wait_for(toggle).unwrap();
+        app.press(toggle).unwrap();
+        app.press(save).unwrap();
+        assert!(app.settle());
+        assert!(!app.screen().matches(save).unwrap());
+        app.press(toggle).unwrap();
+        app.press(discard).unwrap();
+        assert!(app.settle());
+        assert_eq!(
+            app.screen().accessibility_state(toggle).unwrap().checked,
+            Some(nsh_core::Checked::False)
+        );
+        assert!(!app.screen().matches(discard).unwrap());
+        assert!(!app.screen().matches("role:alertdialog").unwrap());
+    }
+
+    #[test]
     fn settings_search_protects_drafts_and_opens_a_result_from_the_keyboard() {
         let mut app = fixture("models-settings.tsx");
         app.set_viewport(Size::new(px(1040.0), px(900.0))).unwrap();
@@ -2829,16 +2862,38 @@ mod tests {
         app.press("role:switch[Use provider reasoning efforts]")
             .unwrap();
         app.wait_for("label:Support effort high").unwrap();
+        let effort = app.screen().id("label:Support effort high").unwrap();
         app.press_key("escape").unwrap();
-        app.wait_for("text:Discard unsaved changes?").unwrap();
+        app.wait_for("role:alertdialog[Discard unsaved changes?] >> role:button[Keep editing]")
+            .unwrap();
         app.press_key("escape").unwrap();
+        assert!(app.settle());
+        assert!(!app.screen().matches("role:alertdialog").unwrap());
         app.wait_for("label:Support effort high").unwrap();
+        assert_eq!(
+            app.screen().id("label:Support effort high").unwrap(),
+            effort
+        );
         assert_eq!(
             app.screen()
                 .accessibility_state("role:switch[Use provider reasoning efforts]")
                 .unwrap()
                 .checked,
             Some(nsh_core::Checked::False)
+        );
+
+        // Two Tab presses return to the safe action in the two-button dialog.
+        app.press_key("escape").unwrap();
+        app.wait_for("role:alertdialog[Discard unsaved changes?]")
+            .unwrap();
+        app.press_key("tab").unwrap();
+        app.press_key("tab").unwrap();
+        app.press_key("enter").unwrap();
+        assert!(app.settle());
+        assert!(!app.screen().matches("role:alertdialog").unwrap());
+        assert_eq!(
+            app.screen().id("label:Support effort high").unwrap(),
+            effort
         );
 
         // Back to app while dirty also protects unsaved edits before leaving Settings.

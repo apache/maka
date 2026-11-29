@@ -52,6 +52,7 @@ const { createGeneralSettings } = await import(new URL('generalSettingsState.ts'
 const { createMcpSettings } = await import(new URL('mcpSettingsState.ts', appRoot));
 const { createPluginSettings } = await import(new URL('pluginSettingsState.ts', appRoot));
 const { createNetworkSettings } = await import(new URL('networkSettingsState.ts', appRoot));
+const { createWebSearchSettings } = await import(new URL('webSearchSettingsState.ts', appRoot));
 const { createPresetSettings } = await import(new URL('presetSettingsState.ts', appRoot));
 hooks.deregister();
 
@@ -335,6 +336,8 @@ test('network settings ask before leaving an unsaved proxy and Escape keeps edit
   assert.equal(owner.discarding.asking(), false);
   assert.equal(owner.draft().proxy.host, 'proxy.example.invalid');
   owner.leave(exit.to('discarded'));
+  owner.leave(exit.to('later section'));
+  owner.discarding.discard();
   owner.discarding.discard();
   assert.deepEqual(exit.ran, ['clean', 'discarded']);
   assert.equal(owner.dirty(), false);
@@ -347,6 +350,86 @@ test('the network Discard button reloads without asking', async () => {
   await settled();
   assert.equal(owner.dirty(), false);
   assert.equal(owner.discarding.asking(), false);
+});
+
+test('discarding web search changes in place restores the saved endpoint and leaves credentials alone', async () => {
+  const saved = {
+    revision: 7,
+    settings: {
+      enabled: false,
+      source: 'custom',
+      backend: {
+        kind: 'custom',
+        endpoint: {
+          url: 'https://search.example.invalid/v1',
+          method: 'post',
+          query: { name: 'q', location: 'body' },
+          urlParameters: { mode: 'news' },
+          body: { limit: 7 },
+          results: { list: '/items', url: '/url' },
+        },
+      },
+    },
+    credential: { configured: true, revision: 3 },
+    presets: [],
+  };
+  const writes = [];
+  const host = {
+    hasService: async () => true,
+    query: async () => structuredClone(saved),
+    settingsMutation: (...args) => writes.push(args),
+  };
+  const operations = operationsFor(host);
+  const owner = createWebSearchSettings(host, operations, () => true);
+  await owner.load();
+  const parameters = owner.parameters();
+  owner.secret.set('unsaved fixture value');
+  owner.edit('enabled', true);
+  owner.edit('source', 'model');
+  owner.edit('backend', {
+    kind: 'custom',
+    endpoint: { ...saved.settings.backend.endpoint, url: 'https://draft.example.invalid/' },
+  });
+  owner.parameters.set({ url: '{', body: '[' });
+  assert.equal(owner.dirty(), true);
+  await owner.save();
+  assert.match(operations.error(), /valid JSON object/);
+  // A page action arriving behind the leave dialog must not consume its draft or exit.
+  const exit = exits();
+  owner.leave(exit.to('another section'));
+  await owner.discard();
+  assert.equal(owner.dirty(), true);
+  assert.equal(owner.discarding.asking(), true);
+  owner.discarding.keep();
+  await owner.discard();
+  assert.deepEqual(owner.draft(), saved.settings);
+  assert.deepEqual(owner.parameters(), parameters);
+  assert.equal(owner.secret(), '');
+  assert.equal(owner.dirty(), false);
+  assert.equal(owner.discarding.asking(), false);
+  assert.deepEqual(owner.snapshot().credential, saved.credential);
+  assert.equal(operations.error(), '');
+  assert.deepEqual(writes, []);
+  assert.deepEqual(exit.ran, []);
+});
+
+test('web search discard reads the current saved revision after another client updates it', async () => {
+  const saved = {
+    revision: 1,
+    settings: { enabled: true, source: 'model' },
+    credential: { configured: false },
+    presets: [],
+  };
+  const host = { hasService: async () => true, query: async () => structuredClone(saved) };
+  const owner = createWebSearchSettings(host, operationsFor(host), () => true);
+  await owner.load();
+  owner.edit('enabled', false);
+  saved.revision = 2;
+  saved.settings.source = 'custom';
+  await owner.discard();
+  assert.equal(owner.snapshot().revision, 2);
+  assert.deepEqual(owner.draft(), { ...saved.settings, backend: { kind: 'tavily' } });
+  assert.equal(owner.dirty(), false);
 });
 
 async function presets() {

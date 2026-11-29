@@ -27,6 +27,7 @@ import {
   SettingsButton,
   SettingsConfirm,
   SettingsDiscard,
+  SettingsFormFooter,
   SettingsInput,
   SettingsProblem,
   SettingsRow,
@@ -51,31 +52,27 @@ export function RemoteAccessSettings({ owner }: Props) {
         </SettingsBody>
       }
     >
-      <If
-        when={!owner.discarding.asking()}
-        else={
-          <SettingsDiscard onDiscard={owner.discarding.discard} onKeep={owner.discarding.keep} />
-        }
-      >
-        <If
-          when={!owner.confirming()}
-          else={
-            <SettingsConfirm
-              title={tr('Revoke access for {device}?', {
-                device: owner.confirming()?.label || shortPeerId(owner.confirming()?.peerId ?? ''),
-              })}
-              body={tr('This disconnects the device immediately. To reconnect, pair it again.')}
-              error={owner.actionError()}
-              confirm={tr('Revoke')}
-              destructive
-              disabled={owner.busy()}
-              onConfirm={owner.revoke}
-              onCancel={owner.cancelRevoke}
-            />
-          }
-        >
-          <RemoteAccessForm owner={owner} />
-        </If>
+      <RemoteAccessForm owner={owner} />
+      <If when={owner.confirming() && !owner.discarding.asking()}>
+        <SettingsConfirm
+          title={tr('Revoke access for {device}?', {
+            device: owner.confirming()?.label || shortPeerId(owner.confirming()?.peerId ?? ''),
+          })}
+          body={tr('This disconnects the device immediately. To reconnect, pair it again.')}
+          error={owner.actionError()}
+          confirm={tr('Revoke')}
+          destructive
+          disabled={owner.busy()}
+          onConfirm={owner.revoke}
+          onCancel={owner.cancelRevoke}
+        />
+      </If>
+      <If when={owner.discarding.asking()}>
+        <SettingsDiscard
+          name={tr('Remote Access')}
+          onDiscard={owner.discarding.discard}
+          onKeep={owner.discarding.keep}
+        />
       </If>
     </If>
   );
@@ -111,20 +108,14 @@ function RemoteAccessForm({ owner }: Props) {
       <SettingsBody
         footerShown={owner.dirty()}
         footer={
-          <>
-            <SettingsButton
-              label={tr('Discard')}
-              tone="quiet"
-              disabled={owner.busy()}
-              onPress={owner.discard}
-            />
-            <SettingsButton
-              label={tr('Save')}
-              tone="primary"
-              disabled={disabled()}
-              onPress={owner.save}
-            />
-          </>
+          <SettingsFormFooter
+            section={tr('Remote Access')}
+            discard={owner.discard}
+            saveLabel={tr('Save')}
+            save={owner.save}
+            canSave={!disabled()}
+            busy={owner.busy()}
+          />
         }
       >
         <If when={owner.loadError()}>

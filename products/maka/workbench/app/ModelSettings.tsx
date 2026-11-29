@@ -149,6 +149,7 @@ export function ModelSettings(props: {
   });
   // The page may hold the exit behind a prompt, so the request is checked again when it runs.
   const leave = (next: () => void) => {
+    if (hasOpenModalSurface()) return;
     const current = page();
     if (current?.leave) current.leave(next);
     else next();
