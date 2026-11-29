@@ -1074,6 +1074,8 @@ test('older follow fence defers newer settlements, and returning from a non-tail
   assert.equal(rows.byId.get(stableRowId(openCall))?.tool?.result?.isError, true);
 
   // Non-tail window at fence 19: settlements during non-tail step reads are never retained.
+  // Even when steps@19 lands AFTER extendHistory flips after=null (while follow@20 is still in
+  // flight at windowThrough=19), reconciling after chat@20 publishes still catches T2.
   const rows2 = new HistoryRows();
   const settlements2 = new PendingToolSettlements();
   const put2 = (items, through) =>
@@ -1099,12 +1101,15 @@ test('older follow fence defers newer settlements, and returning from a non-tail
       },
     }),
   );
+  // extendHistory reaches after=null (windowThrough is still 19 while follow@20 is in flight).
+  // steps@19 returns in this gap: observeMergedPage sees 19 < 19 === false, and endRead clears recent.
   put2([t2Call], 19);
-  assert.equal(settlements2.observeMergedPage([t2Call], 19, rows2.pendingTools, 19, false), false);
-  settlements2.endRead(nonTailRead, 19, false);
+  assert.equal(settlements2.observeMergedPage([t2Call], 19, rows2.pendingTools, 19, true), false);
+  settlements2.endRead(nonTailRead, 19, true);
   assert.equal(settlements2.recentSize, 0);
 
-  // Scrolling back to live tail (after: null, latestKnown = 20) reconciles T2 and updates its card.
+  // follow@20 publishes chat@20 and then runs the one-shot tail handoff reconcilePending(20).
+  settlements2.prune(20, true);
   settlements2.reconcilePending(rows2.pendingTools, 20);
   const handoff = settlements2.takeStalePending(rows2.pendingTools, 20);
   assert.equal(handoff.length, 1);

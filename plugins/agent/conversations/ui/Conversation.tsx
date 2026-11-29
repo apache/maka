@@ -2127,6 +2127,7 @@ export function Conversation(props: ConversationProps) {
   };
   const executorTextChanges = new Set<string>();
   const toolSettlements = new PendingToolSettlements();
+  let reconcilePendingOnTail = false;
   const requestMetadata = (row: Pick<Row, 'position' | 'order' | 'field'> | undefined) => {
     if (!row?.position || !row.order) return;
     const next = { position: row.position, order: row.order, field: row.field };
@@ -2233,6 +2234,7 @@ export function Conversation(props: ConversationProps) {
         if (jumpToTail) historyScrollInput = 'idle';
         historyRows.set(new HistoryRows());
         toolSettlements.clear();
+        reconcilePendingOnTail = false;
         turnPages.clear();
         stepWindows.clear();
         historyWindow.set({
@@ -2701,6 +2703,10 @@ export function Conversation(props: ConversationProps) {
             }
           });
           toolSettlements.prune(fence, true);
+          if (reconcilePendingOnTail) {
+            reconcilePendingOnTail = false;
+            toolSettlements.reconcilePending(historyRows().pendingTools, fence);
+          }
           // Refresh only calls that remain unsettled after tail follow (e.g. an already-expanded
           // earlier work group whose tool returned after a later assistant message closed it).
           const staleTools = toolSettlements.takeStalePending(historyRows().pendingTools, fence);
@@ -3041,8 +3047,7 @@ export function Conversation(props: ConversationProps) {
             publishHistory(page.chunks, page.through, direction === 'before');
           });
           if (historyWindow()?.after === null && latestKnown > page.through) {
-            if (direction === 'after' && page.after === null)
-              toolSettlements.reconcilePending(historyRows().pendingTools, latestKnown);
+            if (direction === 'after' && page.after === null) reconcilePendingOnTail = true;
             void follow().catch(report);
           }
           return true;
