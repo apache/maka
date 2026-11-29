@@ -6252,7 +6252,8 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
         };
 
         // 1. Snapshot prompt with repeated image A (user + tool) and distinct image B.
-        let system_text = "a".repeat(8 * 32 * 1024) + &"b".repeat(2 * 32 * 1024);
+        let mut system_text = "a".repeat(8 * 32 * 1024);
+        system_text.push_str(&"b".repeat(2 * 32 * 1024));
         let live_prompt = build_prompt(&system_text).await?;
         let live_model = live_prompt.model();
         let live_identity = live_model.identity().to_owned();
