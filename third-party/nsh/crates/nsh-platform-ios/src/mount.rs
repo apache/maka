@@ -6336,6 +6336,12 @@ impl Mounter {
         }
     }
 
+    /// Screen shaders hosted on `root` follow its UIKit bounds.
+    pub(crate) fn root_shader_layout(&mut self, root: &UIView) {
+        let scale = self.display_scale();
+        self.shaders.root_layout(root, scale);
+    }
+
     /// GPU view `id` (if it is one) follows its frame and corners.
     fn layout_gpu(&mut self, id: NodeId) {
         if !self.gpu.has(id) {

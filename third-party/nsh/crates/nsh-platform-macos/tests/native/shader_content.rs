@@ -22,6 +22,7 @@ use objc2_core_graphics::{
 use objc2_quartz_core::CALayer;
 static SCREEN: AtomicBool = AtomicBool::new(false);
 static COLLAPSED: AtomicBool = AtomicBool::new(false);
+static TRANSITION_ON: AtomicBool = AtomicBool::new(false);
 const FILL: &str = "fn shade(uv: vec2f) -> vec4f { return vec4f(8.0/255.0, 0.0, 0.0, 1.0); }";
 const EFFECT: &str =
     "fn shade(uv: vec2f) -> vec4f { return vec4f(sample_content(uv).rgb * 24.0, 1.0); }";
@@ -123,6 +124,119 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+#[component]
+fn CollapsingTransition() -> impl IntoElement {
+    let on = signal(false);
+    let collapsed = signal(false);
+    set_interval(Duration::from_millis(5), move || {
+        let next_on = TRANSITION_ON.load(Ordering::SeqCst);
+        if on.get_untracked() != next_on {
+            on.set(next_on);
+        }
+        let next_collapsed = COLLAPSED.load(Ordering::SeqCst);
+        if collapsed.get_untracked() != next_collapsed {
+            collapsed.set(next_collapsed);
+        }
+    });
+    let screen = SCREEN.load(Ordering::SeqCst);
+    let source = Shader::compile(
+        "fn shade(uv: vec2f) -> vec4f { return mix(sample_from(uv), sample_to(uv), nsh.progress); }",
+    )
+    .unwrap();
+    let child = shader()
+        .test_id("transition-child")
+        .source(Shader::compile(FILL).unwrap())
+        .w(px(64.0))
+        .h(px(64.0));
+    let transition = if screen {
+        screen_transition()
+    } else {
+        shader_transition()
+    }
+    .test_id("collapse-transition")
+    .source(source)
+    .value(move || nsh_core::shader::TransitionKey::Bool(on.get()))
+    .duration(Duration::from_secs(5));
+    if screen {
+        view()
+            .size_full()
+            .child(child)
+            .child(transition)
+            .into_element()
+    } else {
+        view()
+            .size_full()
+            .child(
+                transition
+                    .w(px(64.0))
+                    .h(px(64.0))
+                    .style_when(collapsed, |s| s.w(px(0.0)).h(px(0.0)))
+                    .child(child),
+            )
+            .into_element()
+    }
+}
+
+fn masked(host: &NSView) -> bool {
+    host.subviews()
+        .iter()
+        .any(|sub| sub.layer().is_some_and(|layer| layer.mask().is_some()))
+}
+
+fn check_transition_collapse(app: &platform::AppView) {
+    for screen in [false, true] {
+        SCREEN.store(screen, Ordering::SeqCst);
+        TRANSITION_ON.store(false, Ordering::SeqCst);
+        COLLAPSED.store(false, Ordering::SeqCst);
+        app.load(platform::App::Rust(platform::Root::of::<
+            CollapsingTransition,
+        >()));
+        let host = || {
+            if screen {
+                app.view().subviews().firstObject()
+            } else {
+                find(&app.view(), "collapse-transition")
+            }
+        };
+        until("transition child must present its first frame", || {
+            find(&app.view(), "collapse-transition").is_some()
+                && find(&app.view(), "transition-child").is_some_and(|c| {
+                    unsafe { c.layer().and_then(|l| l.sublayers()) }
+                        .is_some_and(|subs| subs.iter().any(|l| unsafe { l.contents() }.is_some()))
+                })
+        });
+        TRANSITION_ON.store(true, Ordering::SeqCst);
+        until("running transition must show and mask children", || {
+            host().is_some_and(|h| {
+                masked(&h) && output(&h).is_some_and(|l| unsafe { l.contents() }.is_some())
+            })
+        });
+        let h = host().unwrap();
+        let layer = output(&h).unwrap();
+        if screen {
+            h.setFrameSize(NSSize::new(0.0, 240.0));
+        } else {
+            COLLAPSED.store(true, Ordering::SeqCst);
+        }
+        until(
+            "collapsing transition must clear contents and release mask",
+            || !masked(&h) && unsafe { layer.contents() }.is_none(),
+        );
+        if screen {
+            h.setFrameSize(NSSize::new(320.0, 240.0));
+        } else {
+            COLLAPSED.store(false, Ordering::SeqCst);
+        }
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.15));
+        assert!(
+            !masked(&h) && unsafe { layer.contents() }.is_none(),
+            "restoring after collapse must not resurrect the transition, screen={screen}"
+        );
+        println!("shader_content: collapsed transition retired cleanly, screen={screen}");
+        app.stop();
+    }
+}
+
 fn check_static_resize(app: &platform::AppView) {
     COLLAPSED.store(false, Ordering::SeqCst);
     app.load(platform::App::Rust(platform::Root::of::<Resizable>()));
@@ -175,6 +289,7 @@ pub(super) fn run() {
     window.orderFront(None);
     if std::env::var("NSH_SHADER_CONTENT_CHECK_ONLY").as_deref() == Ok("resize") {
         check_static_resize(&app);
+        check_transition_collapse(&app);
         window.close();
         return;
     }
@@ -211,5 +326,6 @@ pub(super) fn run() {
         app.stop();
     }
     check_static_resize(&app);
+    check_transition_collapse(&app);
     window.close();
 }
