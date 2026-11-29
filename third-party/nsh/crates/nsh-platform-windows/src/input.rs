@@ -3597,6 +3597,7 @@ mod tests {
         assert_eq!(value(), "draft");
 
         let second = NshView::new(3, ViewKind::Modal);
+        second.insert_before(&surface.root, None);
         crate::app_window::command(
             surface,
             second.id(),
