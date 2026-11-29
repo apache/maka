@@ -81,24 +81,28 @@ fn hidden_workspaces_mount_on_demand_and_serialize_pending_room_opens() {
     let mut app = Headless::start(config).unwrap();
 
     // Initial empty conversation render must not mount rooms or settings.
-    app.wait_for("text:/rooms=0 settings=0 opened= selected=none/")
+    app.wait_for("text:/rooms=0 settings=0 init=none opened= selected=none/")
         .unwrap();
 
     // Aborted workspace switch (conversation leave() returns false) must not mount rooms.
     app.host()
         .send("openRoom", serde_json::json!("room-aborted"))
         .unwrap();
-    app.wait_for("text:/rooms=0 settings=0 opened= selected=none res=room-aborted:false/")
-        .unwrap();
+    app.wait_for(
+        "text:/rooms=0 settings=0 init=none opened= selected=none res=room-aborted:false/",
+    )
+    .unwrap();
 
-    // Allow leaving: first openSession mounts rooms, second before attach supersedes the first.
+    // Allow leaving: first openSession mounts rooms directly on room-a (not saved room-saved),
+    // and a second open before attach supersedes the first.
     app.host()
         .send("allowLeave", serde_json::json!(true))
         .unwrap();
     app.host()
         .send("openRoom", serde_json::json!("room-a"))
         .unwrap();
-    app.wait_for("text:/rooms=1 settings=0/").unwrap();
+    app.wait_for("text:/rooms=1 settings=0 init=room-a/")
+        .unwrap();
     app.host()
         .send("openRoom", serde_json::json!("room-b"))
         .unwrap();
@@ -109,7 +113,7 @@ fn hidden_workspaces_mount_on_demand_and_serialize_pending_room_opens() {
     app.host()
         .send("attachRooms", serde_json::json!(null))
         .unwrap();
-    app.wait_for("text:/rooms=1 settings=0 opened=room-b selected=room-b res=room-aborted:false,room-a:false,room-b:true/")
+    app.wait_for("text:/rooms=1 settings=0 init=room-a opened=room-b selected=room-b res=room-aborted:false,room-a:false,room-b:true/")
         .unwrap();
 
     // Settings mounts on first open and stays resident across close/reopen.

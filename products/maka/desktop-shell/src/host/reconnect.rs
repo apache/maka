@@ -42,13 +42,8 @@ pub struct Root {
 }
 
 impl Root {
-    /// The Root at `path`, which must exist.
-    pub fn find(path: PathBuf, launcher: PathBuf) -> Result<Self, String> {
-        let id = root::resolve(&path)
-            .map_err(|error| format!("{}: {error}", path.display()))?
-            .root_id()
-            .to_owned();
-        Ok(Self { path, id, launcher })
+    pub(super) fn new(path: PathBuf, id: String, launcher: PathBuf) -> Self {
+        Self { path, id, launcher }
     }
 
     pub fn path(&self) -> &Path {
@@ -60,11 +55,11 @@ impl Root {
     pub async fn connect(&self, runtime: Handle) -> Result<Connection, String> {
         // The launcher would initialize a new Root where this one was moved
         // or deleted.
-        match root::resolve(&self.path) {
-            Ok(found) if found.root_id() == self.id => {}
+        let found = match root::resolve(&self.path) {
+            Ok(found) if found.root_id() == self.id => found,
             Ok(_) => return Err(format!("{} holds another Root now", self.path.display())),
             Err(error) => return Err(format!("{}: {error}", self.path.display())),
-        }
+        };
         let mut host = startup::connect_root(&self.launcher, &self.path).await?;
         let endpoint = match discovery::read(&self.path) {
             Ok(registered) if registered.host_epoch == host.epoch() => registered.endpoint,
@@ -79,7 +74,7 @@ impl Root {
                 });
             }
         };
-        Connection::admit(host, endpoint, &self.path, runtime).await
+        Connection::admit(host, endpoint, &found, runtime).await
     }
 }
 

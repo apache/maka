@@ -56,11 +56,7 @@ export function BotReply(props: {
   };
   return (
     <View
-      style={{
-        width: '100%',
-        paddingVertical: props.metrics ? 0 : 8,
-        gap: props.metrics ? 0 : 16,
-      }}
+      style={{ width: '100%', paddingVertical: props.metrics ? 0 : 8, gap: props.metrics ? 0 : 16 }}
     >
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {
@@ -138,10 +134,7 @@ export function BotReply(props: {
                                 }}
                                 contentStyle={{ rowGap: 16 }}
                                 options={{ preserveLineBreaks: true }}
-                                labels={{
-                                  table: tr('Markdown table'),
-                                  copied: tr('Copied'),
-                                }}
+                                labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
                                 onScrollIntent={props.userScroll}
                                 onLinkPress={(event) => {
                                   const target = event.target;
@@ -167,10 +160,7 @@ export function BotReply(props: {
                                 styles={{
                                   root: { ...bodyTextStyle, color: C.text },
                                   paragraph: bodyTextStyle,
-                                  code: {
-                                    color: C.accentHover,
-                                    backgroundColor: C.card,
-                                  },
+                                  code: { color: C.accentHover, backgroundColor: C.card },
                                 }}
                               />
                             }

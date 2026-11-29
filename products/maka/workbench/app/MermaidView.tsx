@@ -75,9 +75,7 @@ export const mermaidExtensions = [{ name: 'mermaid', language: 'mermaid' }];
 export function MermaidView(props: { source(): string; editable?: boolean }) {
   const code = () => (
     <TextView
-      document={{
-        blocks: [{ type: 'codeBlock', language: 'mermaid', code: props.source() }],
-      }}
+      document={{ blocks: [{ type: 'codeBlock', language: 'mermaid', code: props.source() }] }}
       selectable
       renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
       codeBlockActions={codeBlockActions()}
@@ -132,12 +130,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
         const darkDiagram = diagramSvg(source, DARK_PALETTE, maxWidth);
         const uri = await host.diagramImage(darkDiagram.svg);
         if (alive && viewerGeneration === current) {
-          viewerImage.set({
-            uri,
-            width: darkDiagram.width,
-            height: darkDiagram.height,
-            title,
-          });
+          viewerImage.set({ uri, width: darkDiagram.width, height: darkDiagram.height, title });
         }
       } catch {
         if (alive && viewerGeneration === current) {
@@ -156,12 +149,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
       const diagram = diagramSvg(request.source, request.palette, request.maxWidth);
       const uri = await host.diagramImage(diagram.svg);
       if (alive && generation === request.generation)
-        state.set({
-          kind: 'image',
-          uri,
-          width: diagram.width,
-          height: diagram.height,
-        });
+        state.set({ kind: 'image', uri, width: diagram.width, height: diagram.height });
     } catch (error) {
       if (alive && generation === request.generation)
         state.set({
@@ -228,11 +216,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
     >
       <If when={!props.editable}>
         <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-          }}
+          style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
         >
           <Text style={{ ...captionTextStyle, color: C.muted }}>Mermaid</Text>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
@@ -243,11 +227,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
                 }}
                 accessibilityLabel={tr('Open diagram full screen')}
                 tooltip={textTooltip(() => tr('Open full screen'))}
-                style={{
-                  padding: 4,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
+                style={{ padding: 4, alignItems: 'center', justifyContent: 'center' }}
                 hoverStyle={controlHoverStyle()}
                 focusStyle={controlFocusStyle()}
                 onPress={() => {
@@ -316,12 +296,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
         }}
       </Each>
       <If when={state().kind === 'error' || (!props.editable && state().kind === 'loading')}>
-        <Text
-          style={{
-            ...captionTextStyle,
-            color: state().kind === 'error' ? C.danger : C.muted,
-          }}
-        >
+        <Text style={{ ...captionTextStyle, color: state().kind === 'error' ? C.danger : C.muted }}>
           {status()}
         </Text>
       </If>

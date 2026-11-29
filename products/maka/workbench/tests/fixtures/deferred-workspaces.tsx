@@ -45,13 +45,14 @@ mount(() => {
   let allowLeave = false;
   let capturedShell: ConversationSessionInput['shell'] | null = null;
   let pendingRoomAttach: ((handle: RoomWorkspaceHandle) => void) | null = null;
+  let mountedInitialRoom: string | null = null;
   const openedRooms: (string | null)[] = [];
   const selectedRoom = signal<string | null>(null);
   const status = signal('init');
 
   const updateStatus = (extra?: string) => {
     status.set(
-      `rooms=${counts.rooms} settings=${counts.settings} opened=${openedRooms.join(',')} selected=${selectedRoom() ?? 'none'}${extra ? ` ${extra}` : ''}`,
+      `rooms=${counts.rooms} settings=${counts.settings} init=${mountedInitialRoom ?? 'none'} opened=${openedRooms.join(',')} selected=${selectedRoom() ?? 'none'}${extra ? ` ${extra}` : ''}`,
     );
   };
 
@@ -82,6 +83,7 @@ mount(() => {
         void Promise.resolve().then(() => sessionInput.attach(sessionHandle));
       } else if (id === 'rooms') {
         const roomInput = input as RoomWorkspaceInput<JSX.Element>;
+        mountedInitialRoom = roomInput.initialSessionId;
         pendingRoomAttach = roomInput.attach;
       }
       void Promise.resolve().then(() => updateStatus());
@@ -123,7 +125,14 @@ mount(() => {
       },
     },
     runtime,
-    restored: null,
+    restored: {
+      workspaceMode: 'conversations',
+      roomSessionId: 'room-saved',
+      sessionId: null,
+      sideSessionIds: [],
+      sidebarExpanded: true,
+      settings: null,
+    },
     locale: () => 'en',
     asset: (p) => p,
     openPanel: () => {},

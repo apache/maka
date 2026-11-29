@@ -186,8 +186,11 @@ pub fn validator(
             .map_err(|error| Error::Declaration(format!("invalid schema: {error}")))?,
     );
     let key = Schema::from(value.clone());
+    let in_batch = batch_active();
     let mut cache = checked_cache().lock().expect("schema cache");
-    cache.retain(|_, entry| entry.strong_count() > 0);
+    if !in_batch {
+        cache.retain(|_, entry| entry.strong_count() > 0);
+    }
     let shared = match cache.get(&key).and_then(std::sync::Weak::upgrade) {
         Some(existing) => existing,
         None => {
@@ -243,9 +246,8 @@ mod validator_cache_tests {
             let first = validator(&schema_value).unwrap();
             let second = validator(&schema_value).unwrap();
             assert!(std::sync::Arc::ptr_eq(&first, &second));
-            let batch_len = VALIDATION_BATCH
-                .with(|batch| batch.borrow().as_ref().map(std::collections::HashMap::len));
-            assert_eq!(batch_len, Some(1));
+            drop(second);
+            assert_eq!(std::sync::Arc::strong_count(&first), 2);
         });
         assert!(lookup_checked(&schema_value).is_none());
     }

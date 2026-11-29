@@ -51,9 +51,8 @@ use tokio::{
 
 pub(crate) fn start(target: crate::Target) -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let (first, _, _) =
-        runtime.block_on(host::connect_initial(&target, runtime.handle().clone()))?;
-    let root = host::Root::find(target.root, target.launcher)?;
+    let (first, root) =
+        runtime.block_on(host::connect_initial(target, runtime.handle().clone()))?;
     run(first, root, runtime)
 }
 

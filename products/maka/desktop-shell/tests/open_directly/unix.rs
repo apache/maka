@@ -271,7 +271,7 @@ fn a_temporary_restart_root_does_not_leak_into_the_next_cold_launch() {
     let (_, forwarded) = staged.run(restart);
     assert_eq!(
         forwarded.lines().next().unwrap(),
-        format!("desktop --root {}", temporary.path().display())
+        format!("host ensure --root {}", temporary.path().display())
     );
     temporary.close().unwrap();
     std::fs::remove_file(&staged.recorded).unwrap();
@@ -279,5 +279,5 @@ fn a_temporary_restart_root_does_not_leak_into_the_next_cold_launch() {
     cold.env_remove(maka_updater::RESTART_ROOT_ENV)
         .env("MAKA_SKIP_SHELL_ENV", "1");
     let (_, forwarded) = staged.run(cold);
-    assert_eq!(forwarded.lines().next().unwrap(), "desktop");
+    assert_eq!(forwarded.lines().next().unwrap(), staged.expected_args());
 }

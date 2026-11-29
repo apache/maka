@@ -206,7 +206,10 @@ fn main() -> ExitCode {
     }
     match run() {
         #[cfg(target_os = "macos")]
-        Ok(()) if appkit::relaunch::RESTARTING.load(std::sync::atomic::Ordering::Acquire) => {
+        Ok(())
+            if appkit::relaunch::launcher_supported()
+                && appkit::relaunch::RESTARTING.load(std::sync::atomic::Ordering::Acquire) =>
+        {
             ExitCode::from(maka_updater::RELAUNCH_DESKTOP)
         }
         Ok(()) => ExitCode::SUCCESS,
@@ -414,11 +417,19 @@ fn run_direct(explicit_root: Option<PathBuf>) -> Result<(), String> {
             std::env::set_var("PATH", path);
         }
     }
+    #[cfg(target_os = "macos")]
+    appkit::relaunch::enable_direct_relaunch();
     backend::start(Target {
-        root,
+        root: root.clone(),
         host: TargetHost::Ensure,
         launcher,
-    })
+    })?;
+    #[cfg(target_os = "macos")]
+    if appkit::relaunch::RESTARTING.load(std::sync::atomic::Ordering::Acquire) {
+        maka_updater::spawn_restarted_desktop(&shell, Some(&root))
+            .map_err(|error| format!("relaunching desktop: {error}"))?;
+    }
+    Ok(())
 }
 
 /// Forwards Windows shortcut options (such as `--wsl`) to `maka.exe desktop`.

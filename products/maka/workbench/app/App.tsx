@@ -113,6 +113,7 @@ function App(
   const workspaceMode = signal<'conversations' | 'rooms'>(saved?.workspaceMode ?? 'conversations');
   const roomWorkspace = signal<RoomWorkspaceHandle | null>(null);
   const pendingRoom = signal<{ id: string; resolve: (opened: boolean) => void } | null>(null);
+  let initialRoomSessionId: string | null = saved?.roomSessionId ?? null;
   const roomsMounted = signal(workspaceMode() === 'rooms');
   const settingsOpened = signal(saved?.settings !== null && saved?.settings !== undefined);
   const settingsMounted = signal(settingsOpened());
@@ -125,12 +126,6 @@ function App(
     pendingRoom.set(null);
     pending.resolve(false);
   };
-  effect(() => {
-    if (workspaceMode() === 'rooms' && !roomsMounted()) roomsMounted.set(true);
-  });
-  effect(() => {
-    if (settingsOpened() && !settingsMounted()) settingsMounted.set(true);
-  });
   effect(() => {
     const rooms = roomWorkspace();
     const pending = pendingRoom();
@@ -434,7 +429,7 @@ function App(
     if (id !== null) {
       if ((await session()?.kind(id)) === 'room') {
         const generation = ++navigationGeneration;
-        if (!(await switchWorkspace('rooms'))) return false;
+        if (!(await switchWorkspace('rooms', id))) return false;
         if (
           !alive ||
           blocked() ||
@@ -541,6 +536,7 @@ function App(
         settingsModel.set(model);
         settingsPage.set(page);
         settingsNavigation.set(settingsNavigation() + 1);
+        if (!settingsMounted()) settingsMounted.set(true);
         settingsOpened.set(true);
       });
     },
@@ -581,7 +577,7 @@ function App(
   const sidebarHover = createSidebarHover(
     () => !sidebarExpanded() && conversationPaneVisible() && !blocked(),
   );
-  const switchWorkspace = async (mode: 'conversations' | 'rooms') => {
+  const switchWorkspace = async (mode: 'conversations' | 'rooms', initialRoomId?: string) => {
     if (blocked()) return false;
     if (mode === workspaceMode()) {
       if (settingsOpened()) settingsOpened.set(false);
@@ -600,7 +596,10 @@ function App(
     }
     batch(() => {
       settingsOpened.set(false);
-      if (mode === 'rooms' && !roomsMounted()) roomsMounted.set(true);
+      if (mode === 'rooms' && !roomsMounted()) {
+        if (initialRoomId !== undefined) initialRoomSessionId = initialRoomId;
+        roomsMounted.set(true);
+      }
       workspaceMode.set(mode);
     });
     return true;
@@ -635,10 +634,7 @@ function App(
             focusStyle={controlFocusStyle()}
           >
             <Text
-              style={{
-                fontSize: 12,
-                color: workspaceMode() === mode() ? C.text : C.secondary,
-              }}
+              style={{ fontSize: 12, color: workspaceMode() === mode() ? C.text : C.secondary }}
             >
               {mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
             </Text>
@@ -831,7 +827,7 @@ function App(
       <If when={roomsMounted()}>
         <WorkspaceSurface visible={() => !settingsOpened() && workspaceMode() === 'rooms'}>
           {runtime.renderView(configuration.rooms, roomWorkspaceView, {
-            initialSessionId: saved?.roomSessionId ?? null,
+            initialSessionId: initialRoomSessionId,
             agentSessionId: selected,
             active: () => workspaceMode() === 'rooms',
             visible: () => workspaceMode() === 'rooms' && !settingsOpened(),
@@ -932,9 +928,7 @@ function App(
 function WorkspaceSurface(props: { visible(): boolean; children: JSX.Element }) {
   const opacity = createAnimatedValue(props.visible() ? 1 : 0);
   effect(() => {
-    void opacity.timing(props.visible() ? 1 : 0, {
-      duration: reduceMotion() ? 0 : 160,
-    });
+    void opacity.timing(props.visible() ? 1 : 0, { duration: reduceMotion() ? 0 : 160 });
   });
   return (
     <View
@@ -944,12 +938,7 @@ function WorkspaceSurface(props: { visible(): boolean; children: JSX.Element }) 
         display: props.visible() ? 'flex' : 'none',
         opacity,
         transform: [
-          {
-            translateY: opacity.interpolate({
-              inputRange: [0, 1],
-              outputRange: [6, 0],
-            }),
-          },
+          { translateY: opacity.interpolate({ inputRange: [0, 1], outputRange: [6, 0] }) },
         ],
       }}
     >

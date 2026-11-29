@@ -20,13 +20,13 @@
 //! The Host the window's client reaches: the one `maka desktop` admitted,
 //! then, after that one stops, whichever Host serves the Root next.
 
+use maka_event_log::root::RootLocation;
 use maka_host_runtime::application::host::{Client as HostClient, discovery, startup};
 use maka_workbench::bindings::Bindings;
 use nsh_engine::EngineConfig;
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+#[cfg(not(windows))]
+use std::path::Path;
+use std::{path::PathBuf, time::Duration};
 use tokio::runtime::Handle;
 #[cfg(not(windows))]
 use uuid::Uuid;
@@ -53,12 +53,18 @@ impl Connection {
     pub async fn admit(
         host: HostClient,
         #[cfg(not(windows))] endpoint: PathBuf,
-        root: &Path,
+        root: &RootLocation,
         runtime: Handle,
     ) -> Result<Self, String> {
         #[cfg(not(windows))]
         let epoch = host.epoch();
-        let (client, directory) = maka_workbench::host::admit(host, root, "desktop").await?;
+        let (client, directory) = maka_workbench::host::admit_in(
+            host,
+            root.root_id(),
+            root.canonical_path().join("clients"),
+            "desktop",
+        )
+        .await?;
         Ok(Self::mount(
             client,
             directory,
@@ -122,12 +128,43 @@ pub async fn runs(endpoint: &Path, epoch: Uuid) -> bool {
     }
 }
 
+#[cfg(windows)]
+pub struct Initial {
+    pub connection: Connection,
+    pub root: PathBuf,
+    pub endpoint: PathBuf,
+    pub epoch: uuid::Uuid,
+}
+
 /// Connects to the initial Host named by `target`, using the finite startup
 /// helper when the caller handed off only a Root and launcher.
+#[cfg(not(windows))]
 pub async fn connect_initial(
+    target: crate::Target,
+    runtime: Handle,
+) -> Result<(Connection, Root), String> {
+    let (connection, root, _, _) = connect_resolved(&target, runtime).await?;
+    let root = Root::new(target.root, root.root_id().to_owned(), target.launcher);
+    Ok((connection, root))
+}
+
+/// Connects to the initial Host named by `target`, using the finite startup
+/// helper when the caller handed off only a Root and launcher.
+#[cfg(windows)]
+pub async fn connect_initial(target: crate::Target, runtime: Handle) -> Result<Initial, String> {
+    let (connection, root, endpoint, epoch) = connect_resolved(&target, runtime).await?;
+    Ok(Initial {
+        connection,
+        root: root.canonical_path().to_path_buf(),
+        endpoint,
+        epoch,
+    })
+}
+
+async fn connect_resolved(
     target: &crate::Target,
     runtime: Handle,
-) -> Result<(Connection, PathBuf, uuid::Uuid), String> {
+) -> Result<(Connection, RootLocation, PathBuf, uuid::Uuid), String> {
     let (host, endpoint, epoch) = match &target.host {
         crate::TargetHost::Connected { endpoint, epoch } => {
             let host = HostClient::connect(endpoint, Some(*epoch)).await?;
@@ -167,11 +204,11 @@ pub async fn connect_initial(
         host,
         #[cfg(not(windows))]
         endpoint.clone(),
-        root.canonical_path(),
+        &root,
         runtime,
     )
     .await?;
-    Ok((connection, endpoint, epoch))
+    Ok((connection, root, endpoint, epoch))
 }
 
 /// The explicit desktop quit reaches the exact Host even after a desktop reconnect.

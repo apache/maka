@@ -194,9 +194,6 @@ fn capture(shell: &Path, timeout: Duration) -> Result<OsString, String> {
     let mut chunk = [0u8; 4096];
     let mut eof = false;
     loop {
-        if let Some(parsed) = extract(&output, mark.as_bytes()) {
-            return parsed.map_err(str::to_owned);
-        }
         if eof {
             match probe.child.try_wait() {
                 Ok(Some(status)) => {

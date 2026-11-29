@@ -150,16 +150,13 @@ fn wsl_reconnect_config(
 
 pub(crate) fn start(target: crate::Target) -> Result<(), String> {
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
-    let (first, endpoint, epoch) =
-        runtime.block_on(host::connect_initial(&target, runtime.handle().clone()))?;
-    let root = maka_event_log::root::resolve(&target.root).map_err(|error| error.to_string())?;
-    run(
-        first,
-        root.canonical_path().to_path_buf(),
+    let host::Initial {
+        connection,
+        root,
         endpoint,
         epoch,
-        runtime,
-    )
+    } = runtime.block_on(host::connect_initial(target, runtime.handle().clone()))?;
+    run(connection, root, endpoint, epoch, runtime)
 }
 
 fn run(
