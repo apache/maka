@@ -129,6 +129,18 @@ pub(crate) fn validate_subject(subject: &mut SubjectConfig) -> Result<(), String
             return Err(format!("{label} must not be empty"));
         }
     }
+    if !is_valid_env_var_name(&subject.api_key_env) {
+        return Err(
+            "invalid api-key-env: expected an environment variable name [A-Za-z_][A-Za-z0-9_]*"
+                .into(),
+        );
+    }
+    if matches!(subject.api_key_env.as_str(), "ALL_PROXY" | "all_proxy") {
+        return Err(format!(
+            "api-key-env '{}' is stripped by maka-eval before invoking harbor",
+            subject.api_key_env
+        ));
+    }
     subject.base_url = subject.base_url.take().filter(|s| !s.trim().is_empty());
     let bundle_dir = std::fs::canonicalize(&subject.bundle_dir).map_err(|e| {
         format!(
@@ -215,7 +227,7 @@ pub(crate) fn read_task_timeout_ms(
         toml::from_str(&raw).map_err(|e| format!("invalid {}: {e}", task_toml.display()))?;
     if !parsed.steps.is_empty() {
         return Err(format!(
-            "multi-step tasks ([[steps]]) in {} are not supported by maka-eval run",
+            "multi-step tasks ([[steps]]) in {} are not supported by maka-eval",
             task_toml.display()
         ));
     }
@@ -249,7 +261,8 @@ pub(crate) struct HarborRunOutcome {
     pub guest_result: Option<GuestRunResult>,
     pub guest_result_path: Option<PathBuf>,
     pub transcript_path: Option<PathBuf>,
-    pub harbor_result_path: PathBuf,
+    pub harbor_result_path: Option<PathBuf>,
+    pub harbor_result_error: Option<String>,
 }
 
 struct EvidencedOutcome<'a> {
@@ -560,21 +573,35 @@ pub(crate) fn run_trial(
     let wall_duration_ms = u64::try_from(harbor_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let job_dir = jobs_dir.join(&job_name);
-    let trial_result_path = find_trial_result_json(&job_dir)?.ok_or_else(|| {
-        format!(
-            "harbor exited ({status}) without producing a trial result.json under {}",
-            job_dir.display()
-        )
-    })?;
-
-    let raw_trial = std::fs::read_to_string(&trial_result_path)
-        .map_err(|e| format!("failed to read {}: {e}", trial_result_path.display()))?;
-    let trial_json: Value = serde_json::from_str(&raw_trial).map_err(|e| {
-        format!(
-            "invalid trial result.json {}: {e}",
-            trial_result_path.display()
-        )
-    })?;
+    let read_trial_result = || -> Result<(PathBuf, Value), String> {
+        let path = find_trial_result_json(&job_dir)?.ok_or_else(|| {
+            format!(
+                "harbor exited ({status}) without producing a trial result.json under {}",
+                job_dir.display()
+            )
+        })?;
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let json: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid trial result.json {}: {e}", path.display()))?;
+        Ok((path, json))
+    };
+    let (trial_result_path, trial_json) = match read_trial_result() {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return Ok(HarborRunOutcome {
+                harbor_status: status,
+                wall_duration_ms,
+                reward: None,
+                exception_info: None,
+                guest_result: None,
+                guest_result_path: None,
+                transcript_path: None,
+                harbor_result_path: None,
+                harbor_result_error: Some(err),
+            });
+        }
+    };
 
     let reward = trial_json["verifier_result"]["rewards"]["reward"].as_f64();
     let exception_info = trial_json
@@ -622,11 +649,15 @@ pub(crate) fn run_trial(
         guest_result,
         guest_result_path,
         transcript_path,
-        harbor_result_path: trial_result_path,
+        harbor_result_path: Some(trial_result_path),
+        harbor_result_error: None,
     })
 }
 
 fn check_harbor_outcome(outcome: &HarborRunOutcome) -> Result<f64, String> {
+    if let Some(err) = &outcome.harbor_result_error {
+        return Err(err.clone());
+    }
     if let Some(exc) = &outcome.exception_info {
         return Err(format!("harbor trial recorded exception: {exc}"));
     }

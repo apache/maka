@@ -65,6 +65,7 @@ impl TestEnv {
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_maka-eval")));
         let mut cmd = StdCommand::new(bin);
         cmd.env("EVAL_API_KEY", "sk-secret-api-key")
+            .env("JUDGE_KEY", "sk-judge-secret")
             .args(["batch", "--out", out_dir.to_str().unwrap()])
             .args(args);
         cmd
@@ -106,10 +107,10 @@ import {{ appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync }} 
 import {{ basename, join }} from "node:path";
 const args = process.argv.slice(2);
 if (args[0] !== "run") process.exit(2);
-let cfgPath;
+let cfgPath, verifierEnv = [];
 for (let i = 1; i < args.length; i++) {{
   if (args[i] === "-c" && i + 1 < args.length) cfgPath = args[++i];
-  else if (args[i] === "--verifier-env" && i + 1 < args.length) i++;
+  else if (args[i] === "--verifier-env" && i + 1 < args.length) verifierEnv.push(args[++i]);
   else process.exit(2);
 }}
 const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
@@ -117,18 +118,20 @@ const task = basename(cfg.tasks[0].path), kw = cfg.agents[0].kwargs;
 const behavior = JSON.parse(readFileSync({}, "utf8"));
 const rule = behavior[`${{task}}|${{kw.thinking_level ?? "none"}}|${{kw.model_id}}`] ?? behavior["*"];
 if (!rule) process.exit(3);
-appendFileSync({}, JSON.stringify({{ task, thinkingLevel: kw.thinking_level ?? null, timeoutMs: kw.timeout_ms ?? null }}) + "\n");
+appendFileSync({}, JSON.stringify({{ task, thinkingLevel: kw.thinking_level ?? null, timeoutMs: kw.timeout_ms ?? null, verifierEnv }}) + "\n");
 if (rule.startedFile) writeFileSync(rule.startedFile, "1");
 if (rule.releaseFile) {{
   const buf = new Int32Array(new SharedArrayBuffer(4));
   for (let i = 0; i < 500 && !existsSync(rule.releaseFile); i++) Atomics.wait(buf, 0, 0, 20);
   if (!existsSync(rule.releaseFile)) process.exit(4);
 }}
-const tDir = join(cfg.jobs_dir, cfg.job_name, "trial-0"), mDir = join(tDir, "agent", "maka");
-mkdirSync(mDir, {{ recursive: true }});
-if (rule.guestResult) writeFileSync(join(mDir, "guest-result.json"), JSON.stringify(rule.guestResult));
-if (!rule.omitTranscript) writeFileSync(join(mDir, "transcript.json"), "{{}}\n");
-writeFileSync(join(tDir, "result.json"), JSON.stringify(rule.trialResult));
+if (rule.trialResult) {{
+  const tDir = join(cfg.jobs_dir, cfg.job_name, "trial-0"), mDir = join(tDir, "agent", "maka");
+  mkdirSync(mDir, {{ recursive: true }});
+  if (rule.guestResult) writeFileSync(join(mDir, "guest-result.json"), JSON.stringify(rule.guestResult));
+  if (!rule.omitTranscript) writeFileSync(join(mDir, "transcript.json"), "{{}}\n");
+  writeFileSync(join(tDir, "result.json"), JSON.stringify(rule.trialResult));
+}}
 process.exit(rule.exitCode ?? 0);
 "#,
             serde_json::to_string(&behavior_path).unwrap(),
@@ -217,7 +220,10 @@ fn batch_matrix_resume_retry_and_paired_report() {
     )
     .unwrap();
     let (harbor_bin, behavior_path, log_path) = env.fake_harbor(json!({
-        "task-a|low|deepseek-chat": scored_rule(0.0, 100, 20, json!({ "complete": { "costUsd": 0.01 } }), 0.01, 0, 0),
+        "task-a|low|deepseek-chat": {
+            "guestResult": { "subjectStopped": { "stopReason": "max_steps", "evidence": evidence(100, 20, 0.01, 0, 0), "settlement": { "metering": { "complete": { "costUsd": 0.01 } }, "inputTokens": 100, "cacheTokens": 0, "outputTokens": 20 } } },
+            "trialResult": { "verifier_result": { "rewards": { "reward": 0.0 } }, "exception_info": Value::Null }
+        },
         "task-a|high|deepseek-chat": scored_rule(1.0, 150, 30, json!({ "complete": { "costUsd": 0.03 } }), 0.03, 0, 0),
         "task-b|low|deepseek-chat": scored_rule(1.0, 100, 20, json!({ "complete": {} }), 0.012, 1, 1),
         "task-b|high|deepseek-chat": {
@@ -236,6 +242,8 @@ fn batch_matrix_resume_retry_and_paired_report() {
             env.tasks_dir.to_str().unwrap(),
             "--subjects-file",
             subjects.to_str().unwrap(),
+            "--verifier-env",
+            "JUDGE_KEY",
             "--harbor-bin",
             hb,
             "--concurrency",
@@ -247,9 +255,15 @@ fn batch_matrix_resume_retry_and_paired_report() {
     assert_eq!(invs.len(), 4);
     assert!(
         invs.iter()
-            .all(|v| (v["task"] == "task-a" && v["timeoutMs"] == 12_000)
-                || (v["task"] == "task-b" && v["timeoutMs"] == 25_000))
+            .all(|v| v["verifierEnv"] == json!(["JUDGE_KEY=${JUDGE_KEY}"])
+                && ((v["task"] == "task-a" && v["timeoutMs"] == 12_000)
+                    || (v["task"] == "task-b" && v["timeoutMs"] == 25_000)))
     );
+
+    let stopped_cell = read_json(&out_dir.join("cells/task-a/base/r1/cell.json"));
+    assert_eq!(stopped_cell["outcome"]["status"], "scored");
+    assert_eq!(stopped_cell["outcome"]["guestStatus"], "subjectStopped");
+    assert_eq!(stopped_cell["outcome"]["stopReason"], "max_steps");
 
     let s1 = read_json(&out_dir.join("summary.json"));
     assert_eq!(s1["subjects"][0]["meanReward"], 0.5);
@@ -260,6 +274,11 @@ fn batch_matrix_resume_retry_and_paired_report() {
     assert_eq!(s1["subjects"][1]["infraFailedTrials"], 1);
     assert_eq!(s1["subjects"][1]["meanReward"], 1.0);
     assert!((s1["subjects"][1]["completeCostUsd"].as_f64().unwrap() - 0.03).abs() < 1e-12);
+    assert!(
+        std::fs::read_to_string(out_dir.join("paired.csv"))
+            .unwrap()
+            .contains("base,cand,task-b,1,uncomparable,scored,infra_failed,1,,")
+    );
 
     // Delete one pending cell; --resume runs only that cell and skips infra_failed.
     std::fs::remove_file(&log_path).unwrap();
@@ -272,6 +291,10 @@ fn batch_matrix_resume_retry_and_paired_report() {
     let resumed_invs = read_invocations(&log_path);
     assert_eq!(resumed_invs.len(), 1);
     assert_eq!(resumed_invs[0]["task"], "task-a");
+    assert_eq!(
+        resumed_invs[0]["verifierEnv"],
+        json!(["JUDGE_KEY=${JUDGE_KEY}"])
+    );
 
     // Flip infra_failed cell to lower_bound scored and run --retry-infra.
     let mut updated = read_json(&behavior_path);
@@ -366,6 +389,94 @@ fn batch_single_subject_and_data_safety() {
             .contains("corrupt cell record")
     );
 
+    // Validate api_key_env without echoing literal secrets or accepting ALL_PROXY.
+    let never_harbor = env.tmp.join("never-called");
+    for (key, expected_err, leaked) in [
+        (
+            "sk-literal-leak-secret",
+            "invalid api-key-env",
+            Some("sk-literal-leak-secret"),
+        ),
+        ("ALL_PROXY", "stripped by maka-eval", None),
+    ] {
+        let out_dir = env.tmp.join(format!("bad-key-{key}"));
+        let out = env
+            .cmd(
+                &out_dir,
+                &[
+                    "--bundle-dir",
+                    env.bundle.to_str().unwrap(),
+                    "--provider",
+                    "deepseek",
+                    "--model",
+                    "deepseek-chat",
+                    "--api-key-env",
+                    key,
+                    "--task",
+                    task_ok.to_str().unwrap(),
+                    "--harbor-bin",
+                    never_harbor.to_str().unwrap(),
+                ],
+            )
+            .env("ALL_PROXY", "http://127.0.0.1:8080")
+            .output()
+            .expect("execute maka-eval batch");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected_err), "{stderr}");
+        if let Some(secret) = leaked {
+            assert!(!stderr.contains(secret), "{stderr}");
+        }
+        assert!(!out_dir.exists());
+    }
+
+    // Host spawn failure leaves cells pending (never infra_failed); post-spawn missing result.json becomes infra_failed.
+    let spawn_out = env.tmp.join("spawn-out");
+    let spawn_fail = env
+        .single_cmd(
+            &spawn_out,
+            &[
+                "--tasks-dir",
+                env.tasks_dir.to_str().unwrap(),
+                "--harbor-bin",
+                env.tmp.join("missing-harbor").to_str().unwrap(),
+            ],
+        )
+        .output()
+        .expect("execute maka-eval batch");
+    assert!(!spawn_fail.status.success());
+    assert!(String::from_utf8_lossy(&spawn_fail.stderr).contains("failed to spawn"));
+    let spawn_summary = read_json(&spawn_out.join("summary.json"));
+    assert_eq!(spawn_summary["subjects"][0]["pendingTrials"], 2);
+    assert_eq!(spawn_summary["subjects"][0]["infraFailedTrials"], 0);
+
+    std::fs::write(
+        &behavior_path,
+        serde_json::to_vec(&json!({
+            "task-2|none|deepseek-chat": { "exitCode": 1 },
+            "*": ok_rule.clone()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !env.run(&spawn_out, &["--harbor-bin", hb, "--resume"])
+            .status
+            .success()
+    );
+    let ok_cell = read_json(&spawn_out.join("cells/task-ok/default/r1/cell.json"));
+    assert_eq!(ok_cell["attempt"], 1);
+    assert_eq!(ok_cell["outcome"]["status"], "scored");
+    let missing_result_cell = read_json(&spawn_out.join("cells/task-2/default/r1/cell.json"));
+    assert_eq!(missing_result_cell["attempt"], 1);
+    assert_eq!(missing_result_cell["outcome"]["status"], "infra_failed");
+    assert!(
+        missing_result_cell["outcome"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("without producing a trial result.json")
+    );
+
     // Reject unknown keys in --subjects-file before invoking Harbor or creating --out.
     let bad_subjects = env.tmp.join("bad-subjects.json");
     std::fs::write(
@@ -386,7 +497,7 @@ fn batch_single_subject_and_data_safety() {
             "--subjects-file",
             bad_subjects.to_str().unwrap(),
             "--harbor-bin",
-            env.tmp.join("never-called").to_str().unwrap(),
+            never_harbor.to_str().unwrap(),
         ],
     );
     assert!(!bad.status.success());
@@ -431,6 +542,14 @@ fn batch_single_subject_and_data_safety() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    std::fs::write(
+        &behavior_path,
+        serde_json::to_vec(&json!({
+            "*": scored_rule(0.0, 50, 10, json!({ "complete": { "costUsd": 0.005 } }), 0.005, 0, 0)
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let concurrent = env.run(&locked_out, &["--harbor-bin", hb, "--resume"]);
     std::fs::write(&release, b"1").unwrap();
     let first = child.wait_with_output().unwrap();

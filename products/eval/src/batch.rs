@@ -74,6 +74,7 @@ pub(crate) struct BatchCliOptions {
     pub concurrency: NonZeroUsize,
     #[arg(long, default_value = "harbor")]
     pub harbor_bin: String,
+    /// Pass force_build=true to Harbor for each executed trial.
     #[arg(long)]
     pub force_build: bool,
     /// Resume an existing batch directory by running pending cells only.
@@ -259,7 +260,12 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
         (plan, out_dir, lock)
     };
 
-    let total_slots = plan.tasks.len() * plan.subjects.len() * plan.repeats.get() as usize;
+    let total_slots = plan
+        .tasks
+        .len()
+        .checked_mul(plan.subjects.len())
+        .and_then(|n| n.checked_mul(plan.repeats.get() as usize))
+        .ok_or_else(|| "batch matrix size overflows usize".to_owned())?;
     let mut slots: Vec<Option<CellRecord>> = Vec::with_capacity(total_slots);
     let mut scheduled = Vec::new();
 
@@ -295,12 +301,15 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
         }
     }
 
+    // Spread concurrent workers across distinct tasks to avoid parallel cold Docker builds.
+    scheduled.sort_by_key(|c| (c.repeat, c.subject_idx, c.task_idx));
+
     if !scheduled.is_empty() && resume_mode {
         preflight(&mut plan, Some(&scheduled))?;
     }
 
     let total_scheduled = scheduled.len();
-    let storage_error = Mutex::new(Option::<String>::None);
+    let runner_error = Mutex::new(Option::<String>::None);
     if total_scheduled > 0 {
         eprintln!(
             "maka-eval batch: running {total_scheduled} trial(s) (total matrix {total_slots}, concurrency {})",
@@ -332,9 +341,9 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
                                 slots_lock.lock().unwrap()[slot_idx] = Some(record);
                             }
                             Err(err) => {
-                                eprintln!("error persisting cell result: {err}");
+                                eprintln!("batch runner error: {err}");
                                 stop.store(true, Ordering::Relaxed);
-                                let mut guard = storage_error.lock().unwrap();
+                                let mut guard = runner_error.lock().unwrap();
                                 if guard.is_none() {
                                     *guard = Some(err);
                                 }
@@ -353,7 +362,7 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
         write_atomic(&out_dir.join("paired.csv"), csv.as_bytes())?;
     }
 
-    if let Some(err) = storage_error.into_inner().unwrap() {
+    if let Some(err) = runner_error.into_inner().unwrap() {
         return Err(err);
     }
     let pending: usize = summary.subjects.iter().map(|s| s.pending_trials).sum();
@@ -385,7 +394,6 @@ fn execute_cell(
     std::fs::create_dir_all(&c_dir)
         .map_err(|e| format!("failed to create {}: {e}", c_dir.display()))?;
     let log_prefix = format!("harbor-attempt-{}", cell.attempt);
-    let wall_timer = std::time::Instant::now();
     let run_opts = HarborRunOptions {
         task_path: task.path.clone(),
         out_dir: c_dir.clone(),
@@ -395,31 +403,21 @@ fn execute_cell(
         verifier_env: plan.verifier_env.clone(),
     };
 
-    let (wall_duration_ms, transcript_path, outcome) = match run_trial(&run_opts, Some(&log_prefix))
-    {
-        Ok(harbor_outcome) => {
-            let outcome = harbor_outcome.settle_outcome();
-            let transcript = harbor_outcome.transcript_path.as_deref().map(|p| {
-                p.strip_prefix(out_dir)
-                    .unwrap_or(p)
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            });
-            (harbor_outcome.wall_duration_ms, transcript, outcome)
-        }
-        Err(error) => (
-            u64::try_from(wall_timer.elapsed().as_millis()).unwrap_or(u64::MAX),
-            None,
-            TrialOutcome::InfraFailed { error },
-        ),
-    };
+    let harbor_outcome = run_trial(&run_opts, Some(&log_prefix))?;
+    let outcome = harbor_outcome.settle_outcome();
+    let transcript_path = harbor_outcome.transcript_path.as_deref().map(|p| {
+        p.strip_prefix(out_dir)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    });
 
     let record = CellRecord {
         task: task.name.clone(),
         subject: subject.id.clone(),
         repeat: cell.repeat,
         attempt: cell.attempt,
-        wall_duration_ms,
+        wall_duration_ms: harbor_outcome.wall_duration_ms,
         transcript_path,
         outcome,
     };
