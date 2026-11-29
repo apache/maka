@@ -104,6 +104,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 - **Input ordering and scopes:** `inputAction`, `ScrollIntent`, scoped/fallback
   key bindings and focus-event fences preserve editor actions, IME, paste and
   reload ordering. Scoped lookups also enforce upstream window isolation.
+  GTK checks shortcut triggers before resolving window, focus scope and IME
+  eligibility on menu arbitration, raw keys, held-key replay and fallback.
   On Windows, selecting output keeps an input focused only in the same window,
   and moving RichEdit's client rectangle shifts its cached caret so small
   layout shifts keep drawn and IME caret bounds aligned.

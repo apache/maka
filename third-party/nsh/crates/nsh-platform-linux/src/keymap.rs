@@ -22,7 +22,7 @@
 //! keep the controller's path unchanged.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, LazyCell, RefCell},
     rc::Rc,
     sync::Arc,
 };
@@ -213,11 +213,7 @@ pub(crate) fn press_gdk(surface: &Rc<Surface>, event: &gtk::gdk::Event) -> bool 
     if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
         return true;
     }
-    let root = event
-        .surface()
-        .and_then(|s| crate::window::root_at(surface, &s))
-        .unwrap_or_else(|| surface.root.clone());
-    let fires = fires(surface, &root, false);
+    let fires = LazyCell::new(|| fires(surface, &event_root(surface, event), false));
     let matched = surface
         .keymap
         .triggers
@@ -249,7 +245,7 @@ pub(crate) fn unhandled(
     if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
         return true;
     }
-    let fires = fires(surface, root, true);
+    let fires = LazyCell::new(|| fires(surface, root, true));
     let matched = surface
         .keymap
         .fallbacks
@@ -330,12 +326,7 @@ pub(crate) fn claims(surface: &Surface, event: &gtk::gdk::Event) -> bool {
     if surface.input_paused.get() {
         return true;
     }
-    // The root view of the window the key is in.
-    let root = event
-        .surface()
-        .and_then(|s| crate::window::root_at(surface, &s))
-        .unwrap_or_else(|| surface.root.clone());
-    let fires = fires(surface, &root, false);
+    let fires = LazyCell::new(|| fires(surface, &event_root(surface, event), false));
     surface
         .keymap
         .triggers
@@ -410,16 +401,17 @@ pub(crate) fn raw(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> R
     // older match after it.
     surface.keymap.raw_fired.set(true);
     // The root view of the window the key is in.
-    let root = event
-        .surface()
-        .and_then(|s| crate::window::root_at(surface, &s))
-        .unwrap_or_else(|| surface.root.clone());
+    let root = LazyCell::new(|| event_root(surface, event));
     let (fired, binding) = {
-        let fires = fires(surface, &root, false);
+        let fires = LazyCell::new(|| fires(surface, &root, false));
         let triggers = surface.keymap.triggers.borrow();
-        pick(&triggers[..], root.id(), repeat, fires, |trigger| {
-            trigger.trigger(event, false)
-        })
+        pick(
+            &triggers[..],
+            || root.id(),
+            repeat,
+            |binding| fires(binding),
+            |trigger| trigger.trigger(event, false),
+        )
     };
     let Some(binding) = binding else {
         return fired;
@@ -448,7 +440,7 @@ pub(crate) fn raw(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> R
 /// before.
 fn pick(
     claims: &[(gtk::ShortcutTrigger, KeyBinding)],
-    window: NodeId,
+    window: impl Fn() -> NodeId,
     repeat: bool,
     eligible: impl Fn(&KeyBinding) -> bool,
     matches: impl Fn(&gtk::ShortcutTrigger) -> gtk::gdk::KeyMatch,
@@ -458,10 +450,14 @@ fn pick(
     let mut partial = None;
     let mut exact = None;
     for (trigger, binding) in claims {
-        if !binding.window.is_none_or(|w| w == window) || !eligible(binding) {
+        let quality = matches(trigger);
+        if quality == gtk::gdk::KeyMatch::None
+            || !binding.window.is_none_or(|w| w == window())
+            || !eligible(binding)
+        {
             continue;
         }
-        match matches(trigger) {
+        match quality {
             gtk::gdk::KeyMatch::Exact => {
                 exact = Some(*binding);
                 break;
@@ -498,6 +494,13 @@ fn pick(
 /// key either.
 fn controller_acts(state: &KeymapState) -> bool {
     !state.raw_fired.get()
+}
+
+fn event_root(surface: &Surface, event: &gtk::gdk::Event) -> NshView {
+    event
+        .surface()
+        .and_then(|s| crate::window::root_at(surface, &s))
+        .unwrap_or_else(|| surface.root.clone())
 }
 
 fn focus_context(surface: &Surface, root: &NshView) -> Option<(bool, bool, Vec<NodeId>)> {
@@ -689,7 +692,7 @@ mod tests {
                 ("<Control>w", gtk::gdk::KeyMatch::Partial),
                 ("<Control>apostrophe", gtk::gdk::KeyMatch::Exact),
             ]);
-            let (fired, binding) = super::pick(&triggers, ROOT_ID, false, |_| true, both);
+            let (fired, binding) = super::pick(&triggers, || ROOT_ID, false, |_| true, both);
             assert_eq!(fired, super::RawFire::Consumed);
             assert_eq!(
                 binding.map(|binding| binding.id),
@@ -698,13 +701,13 @@ mod tests {
             );
             // Only the Latin-group fallback matches: it fires.
             let partial = matches([("<Control>w", gtk::gdk::KeyMatch::Partial)]);
-            let (fired, binding) = super::pick(&triggers, ROOT_ID, false, |_| true, &partial);
+            let (fired, binding) = super::pick(&triggers, || ROOT_ID, false, |_| true, &partial);
             assert_eq!(fired, super::RawFire::Consumed);
             assert_eq!(binding.map(|binding| binding.id), Some(1));
             // Nothing matches: nothing is reported.
             let (fired, binding) = super::pick(
                 &triggers,
-                ROOT_ID,
+                || ROOT_ID,
                 false,
                 |_| true,
                 |_| gtk::gdk::KeyMatch::None,
@@ -737,15 +740,15 @@ mod tests {
                 ("<Control>b", gtk::gdk::KeyMatch::Partial),
             ]);
             // The main window only has the passing partial fallback.
-            let (fired, binding) = super::pick(&triggers, ROOT_ID, false, |_| true, &quality);
+            let (fired, binding) = super::pick(&triggers, || ROOT_ID, false, |_| true, &quality);
             assert_eq!(fired, super::RawFire::Passed);
             assert_eq!(binding.map(|binding| binding.id), Some(2));
             // Window 7's exact binding takes the key.
-            let (fired, binding) = super::pick(&triggers, 7, false, |_| true, &quality);
+            let (fired, binding) = super::pick(&triggers, || 7, false, |_| true, &quality);
             assert_eq!(fired, super::RawFire::Consumed);
             assert_eq!(binding.map(|binding| binding.id), Some(1));
             // A window with neither hears nothing.
-            let (fired, binding) = super::pick(&triggers, 9, false, |_| true, &quality);
+            let (fired, binding) = super::pick(&triggers, || 9, false, |_| true, &quality);
             assert_eq!(fired, super::RawFire::None);
             assert!(binding.is_none());
         });
@@ -771,11 +774,11 @@ mod tests {
             // The newest binding does not fire here: the older one is the
             // press's.
             let (fired, binding) =
-                super::pick(&triggers, ROOT_ID, false, |claim| claim.id == 1, &exact);
+                super::pick(&triggers, || ROOT_ID, false, |claim| claim.id == 1, &exact);
             assert_eq!(fired, super::RawFire::Consumed);
             assert_eq!(binding.map(|binding| binding.id), Some(1));
             // None eligible: no binding takes the key at all.
-            let (fired, binding) = super::pick(&triggers, ROOT_ID, false, |_| false, &exact);
+            let (fired, binding) = super::pick(&triggers, || ROOT_ID, false, |_| false, &exact);
             assert_eq!(fired, super::RawFire::None);
             assert!(binding.is_none());
         });
@@ -791,7 +794,7 @@ mod tests {
                 KeyBinding::new(1, stroke("mod+a"), When::Always, false),
             )];
             let exact = matches([("<Control>a", gtk::gdk::KeyMatch::Exact)]);
-            let (fired, binding) = super::pick(&once, ROOT_ID, true, |_| true, &exact);
+            let (fired, binding) = super::pick(&once, || ROOT_ID, true, |_| true, &exact);
             assert_eq!(fired, super::RawFire::Consumed);
             assert!(binding.is_none());
 
@@ -802,11 +805,11 @@ mod tests {
                 KeyBinding::new(2, stroke("mod+b"), When::Always, false).passing_through(true),
             )];
             let partial = matches([("<Control>b", gtk::gdk::KeyMatch::Partial)]);
-            let (fired, binding) = super::pick(&passing, ROOT_ID, true, |_| true, &partial);
+            let (fired, binding) = super::pick(&passing, || ROOT_ID, true, |_| true, &partial);
             assert_eq!(fired, super::RawFire::None);
             assert!(binding.is_none());
             // Its press reports and passes the key on.
-            let (fired, binding) = super::pick(&passing, ROOT_ID, false, |_| true, &partial);
+            let (fired, binding) = super::pick(&passing, || ROOT_ID, false, |_| true, &partial);
             assert_eq!(fired, super::RawFire::Passed);
             assert_eq!(binding.map(|binding| binding.id), Some(2));
 
@@ -816,7 +819,7 @@ mod tests {
                 KeyBinding::new(3, stroke("mod+c"), When::Always, true),
             )];
             let exact = matches([("<Control>c", gtk::gdk::KeyMatch::Exact)]);
-            let (fired, binding) = super::pick(&repeating, ROOT_ID, true, |_| true, &exact);
+            let (fired, binding) = super::pick(&repeating, || ROOT_ID, true, |_| true, &exact);
             assert_eq!(fired, super::RawFire::Consumed);
             assert_eq!(binding.map(|binding| binding.id), Some(3));
 
@@ -834,7 +837,7 @@ mod tests {
                 ),
             ];
             let exact = matches([("<Control>a", gtk::gdk::KeyMatch::Exact)]);
-            let (fired, binding) = super::pick(&duplicates, ROOT_ID, false, |_| true, &exact);
+            let (fired, binding) = super::pick(&duplicates, || ROOT_ID, false, |_| true, &exact);
             assert_eq!(fired, super::RawFire::Passed, "the newest passes it on");
             assert_eq!(binding.map(|binding| binding.id), Some(4));
         });
