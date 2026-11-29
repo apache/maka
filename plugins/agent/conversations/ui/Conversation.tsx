@@ -219,7 +219,10 @@ import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetai
 import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
 import { sameValue } from '../../../shared/value';
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
-import { quoteBotMessage } from '../../../../products/maka/workbench/app/botTranscriptCore';
+import {
+  quoteBotMessage,
+  reportedImageSession,
+} from '../../../../products/maka/workbench/app/botTranscriptCore';
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { SideQuestionRequest } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
@@ -5549,6 +5552,10 @@ export function Conversation(props: ConversationProps) {
                         },
                       }
                     : undefined
+                }
+                imageSession={(target) =>
+                  reportedImageSession(historyRows().byTurn.get(initial.turnId) ?? [], target) ??
+                  sessionId
                 }
                 messages={() => bot.forTurn(initial.turnId)}
                 sessionId={sessionId}
