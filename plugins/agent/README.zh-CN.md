@@ -29,7 +29,7 @@
 | 存储与状态折叠 | [`state/`](state/src/lib.rs) | `RootStore` 上的 SQLite 迁移、原子事实写入、历史快照、FTS/Recall 索引与同事务确定性状态投影 |
 | 执行循环与沙箱单元 | [`engine/`](engine/src/lib.rs)、[`tools/`](tools/src/lib.rs)、[`tool-catalog/`](tool-catalog/src/lib.rs) | 基于义务前沿（Obligation Frontier）的调谐驱动、上下文压缩，以及 V8/Python Code Mode 执行单元 |
 | 模型协议与 MCP | [`provider-protocol/`](provider-protocol/src/lib.rs)、[`model/`](model/src/lib.rs)、[`providers/`](providers/src/lib.rs)、[`mcp/`](mcp/src/lib.rs) | 纯 Rust 实现的 OpenAI Responses / Chat Completions / Anthropic Messages 协议栈、OAuth/API Key 提供商，以及基于 `rmcp` 的 stdio / Streamable HTTP 客户端 |
-| 扩展能力模块 | [`assistant/`](assistant/src/lib.rs)、[`goal/`](goal/src/lib.rs)、[`scheduler/`](scheduler/engine/src/lib.rs)、[`session-title/`](session-title/src/lib.rs)、[`session-recap/`](session-recap/src/lib.rs)、[`session-import/`](session-import/src/lib.rs)、[`insights/`](insights/src/lib.rs)、[`acp-executor/`](acp-executor/native/src/lib.rs) | 系统提示词与 Recall 检索、持久 Goal 循环、定时任务、自动标题、会话回顾/导入、统计分析与独立 ACP 执行器 |
+| 扩展能力模块 | [`assistant/`](assistant/src/lib.rs)、[`goal/`](goal/src/lib.rs)、[`scheduler/`](scheduler/engine/src/lib.rs)、[`session-title/`](session-title/src/lib.rs)、[`session-import/`](session-import/src/lib.rs)、[`insights/`](insights/src/lib.rs)、[`acp-executor/`](acp-executor/native/src/lib.rs) | 系统提示词与 Recall 检索、持久 Goal 循环、定时任务、自动标题、会话导入、统计分析与独立 ACP 执行器 |
 | 原生运行时宿主 | [`authority/`](authority/src/lib.rs)、[`native/`](native/src/lib.rs) | 活跃实例租约、工作区权限求交、RPC 服务路由、`Session*` 工具实现以及内置外部 CLI 驱动 |
 
 ## 会话、Room 与协同工具

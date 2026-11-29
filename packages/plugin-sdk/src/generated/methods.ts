@@ -3392,11 +3392,6 @@ export interface ServiceMethods {
       input: Runtime.AgentForkReceipt;
       output: Runtime.AgentForkReceiptResult;
     };
-    generateRecap: {
-      mode: 'mutation';
-      input: Runtime.AgentRecapGenerate;
-      output: Runtime.AgentRecapReceipt;
-    };
     gitCompare: {
       mode: 'query';
       input: {
@@ -4205,11 +4200,6 @@ export interface ServiceMethods {
       mode: 'subscription';
       input: Runtime.RecallQuery;
       output: Runtime.AgentRecallPage;
-    };
-    recap: {
-      mode: 'query';
-      input: Runtime.AgentRecapRead;
-      output: Runtime.AgentRecapReceipt | null;
     };
     reconcileMemories: {
       mode: 'mutation';

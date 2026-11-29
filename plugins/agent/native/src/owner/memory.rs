@@ -657,6 +657,230 @@ impl Owner {
         }
         unreachable!()
     }
+
+    async fn memory_judgments(
+        self: &Arc<Self>,
+        parent: &Scope,
+        resolution: MemoryResolution,
+        reference: RecoveryRef,
+        dispatch: maka_event_log::applications::operations::OperationDispatchScope,
+        prompt: String,
+        attempt: u32,
+    ) -> Result<maka_agent_state::memory::resolution::Decisions, String> {
+        use auxiliary::{failed, persistence};
+        use futures_util::FutureExt;
+        use maka_agent_facts::tools::ToolError;
+        use maka_model::{ModelRequest, prompt::Message};
+
+        let owned = maka_capabilities::call::Owned::new(parent.child().map_err(|e| e.to_string())?);
+        let scope = owned.scope();
+        let policy = self
+            .configuration
+            .runtime_policy()
+            .await
+            .map_err(|e| e.to_string())?;
+        let language = self.resolve_language(&policy);
+        let generation = async {
+            let runs = self.runs.lock().await;
+            if runs.closing {
+                return Err(failed("Agent owner closing"));
+            }
+            self.check_memory_resolution(&scope, &resolution.session_id)
+                .await?;
+            let mut call_ticket = scope.resources.reserve().map_err(failed)?;
+            let mut original_ticket = parent.resources.reserve().map_err(failed)?;
+            let mut owner_ticket = self.auxiliary.resources.reserve().map_err(failed)?;
+            let owner = self.clone();
+            let scope = scope.clone();
+            let session = resolution.session_id.clone();
+            let model = resolution.model.clone();
+            let (reply, result) = tokio::sync::oneshot::channel();
+            self.workers.spawn(async move {
+                call_ticket.start();
+                original_ticket.start();
+                owner_ticket.start();
+                let result = std::panic::AssertUnwindSafe(async {
+                    let cancellation = scope.cancellation.child_token();
+                    let _cancel = cancellation.clone().drop_guard();
+                    let operation = async {
+                        let source = crate::model::Source::select(
+                            owner.configuration.clone(),
+                            owner.catalog.clone(),
+                            owner.credentials.clone(),
+                            model,
+                            None,
+                            session.clone(),
+                            owner.revision.clone(),
+                        )
+                        .await
+                        .map_err(failed)?;
+                        let source = match &owner.pricing {
+                            Some(pricing) => source.with_pricing(Arc::clone(pricing)),
+                            None => source,
+                        };
+                        let prepared = source.capture_auxiliary().await.map_err(failed)?;
+                        let quote = source.quote(&prepared).await.map_err(persistence)?;
+                        owner.check_memory_resolution(&scope, &session).await?;
+                        let admission = auxiliary::IdleLease(Some(
+                            owner
+                                .auxiliary_lease(&scope, &session)
+                                .await
+                                .map_err(ToolError::from)?,
+                        ));
+                        let messages = vec![
+                            Message::System {
+                                content: include_str!("memory/resolution-prompt.md").into(),
+                                provider_options: None,
+                            },
+                            Message::user(prompt),
+                        ];
+                        let requested = 8192;
+                        owner
+                            .auxiliary
+                            .generate(
+                                ModelRequest {
+                                    operation: maka_agent_facts::context::ModelOperation::Inference,
+                                    language,
+                                    provider: prepared.provider,
+                                    prompt: messages.into(),
+                                    tools: Vec::new(),
+                                    tool_choice: Default::default(),
+                                    provider_options: prepared.options,
+                                    max_output_tokens: Some(
+                                        prepared
+                                            .main_output_limit
+                                            .map_or(requested, |limit| limit.min(requested)),
+                                    ),
+                                },
+                                cancellation.clone(),
+                                &owner.store,
+                                auxiliary::Admission::Operation {
+                                    reference: Box::new(reference),
+                                    attempt: std::num::NonZeroU32::new(attempt),
+                                    scope: Box::new(dispatch),
+                                    execution: auxiliary::Execution::Prepared(admission),
+                                    binding: source.accepted.binding.clone(),
+                                    purpose: maka_agent_facts::context::ModelPurpose::Main,
+                                    session_id: session,
+                                },
+                                quote,
+                            )
+                            .await
+                    };
+                    tokio::pin!(operation);
+                    let result = tokio::select! {
+                        biased;
+                        _ = owner.stop.cancelled() => { cancellation.cancel(); operation.await },
+                        result = &mut operation => result,
+                    };
+                    match result {
+                        Err(
+                            error @ (auxiliary::Error::Cleanup(_) | auxiliary::Error::Metadata(_)),
+                        ) => Err(error),
+                        Err(
+                            error @ auxiliary::Error::Tool(
+                                ToolError::Persistence(_) | ToolError::CleanupUnconfirmed(_),
+                            ),
+                        ) => Err(error),
+                        _ if cancellation.is_cancelled() => {
+                            Err(auxiliary::Error::Tool(ToolError::OutcomeUnknown(
+                                "Auxiliary generation cancelled; read its original receipt".into(),
+                            )))
+                        }
+                        result => result,
+                    }
+                })
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| {
+                    Err(auxiliary::Error::Tool(ToolError::CleanupUnconfirmed(
+                        "Auxiliary worker disappeared".into(),
+                    )))
+                });
+                let result = match result {
+                    Err(auxiliary::Error::Cleanup(error)) => {
+                        let message = error.to_string();
+                        let _ = reply.send(Err(ToolError::CleanupUnconfirmed(message.clone())));
+                        match error.wait_physical().await {
+                            Ok(auxiliary::PhysicalSettlement::Acknowledged) => {
+                                call_ticket.complete(Ok(()));
+                                original_ticket.complete(Ok(()));
+                                owner_ticket.complete(Ok(()));
+                            }
+                            Ok(auxiliary::PhysicalSettlement::MetadataFailure(failure)) => {
+                                let diagnostic = failure.to_string();
+                                call_ticket.unconfirmed(diagnostic.clone(), failure.clone());
+                                original_ticket.unconfirmed(diagnostic.clone(), failure.clone());
+                                owner_ticket.unconfirmed(diagnostic, failure);
+                            }
+                            Err(_) => {
+                                let error = Arc::new(error);
+                                call_ticket.unconfirmed(message.clone(), error.clone());
+                                original_ticket.unconfirmed(message.clone(), error.clone());
+                                owner_ticket.unconfirmed(message, error);
+                            }
+                        }
+                        return;
+                    }
+                    Err(auxiliary::Error::Metadata(failure)) => {
+                        let diagnostic = failure.to_string();
+                        call_ticket.unconfirmed(diagnostic.clone(), failure.clone());
+                        original_ticket.unconfirmed(diagnostic.clone(), failure.clone());
+                        owner_ticket.unconfirmed(diagnostic, failure.clone());
+                        let _ =
+                            reply.send(Err(ToolError::from(auxiliary::Error::Metadata(failure))));
+                        return;
+                    }
+                    result => result.map_err(ToolError::from),
+                };
+                let cleanup = match &result {
+                    Err(ToolError::CleanupUnconfirmed(error)) => Err(error.clone()),
+                    _ => Ok(()),
+                };
+                call_ticket.complete(cleanup.clone());
+                original_ticket.complete(cleanup.clone());
+                owner_ticket.complete(cleanup);
+                let _ = reply.send(result);
+            });
+            drop(runs);
+            result
+                .await
+                .map_err(|e| ToolError::CleanupUnconfirmed(e.to_string()))?
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(45), generation).await;
+        scope.cancellation.cancel();
+        owned.finish().await.map_err(|e| e.to_string())?;
+        let generation = result
+            .map_err(|_| "memory semantic resolution timed out")?
+            .map_err(|e| e.to_string())?;
+        if generation.finish_reason != maka_agent_facts::model::ModelFinishReason::Stop
+            || generation.text.len() > 65536
+        {
+            return Err("memory semantic resolution incomplete".into());
+        }
+        serde_json::from_str(&generation.text)
+            .map_err(|e| format!("invalid memory semantic response: {e}"))
+    }
+
+    async fn check_memory_resolution(
+        &self,
+        scope: &Scope,
+        session: &str,
+    ) -> Result<(), maka_agent_facts::tools::ToolError> {
+        if self.stop.is_cancelled() || scope.cancellation.is_cancelled() {
+            return Err(auxiliary::failed("memory resolution cancelled"));
+        }
+        let session = self
+            .scoped_session(scope, session)
+            .await
+            .map_err(auxiliary::failed)?;
+        if session.configuration.incognito {
+            return Err(auxiliary::failed(
+                "memory resolution cannot use an incognito session",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

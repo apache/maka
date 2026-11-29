@@ -468,7 +468,99 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    maka_event_log::migration::Migration {
+        version: 68,
+        description: "retire session recap storage and configuration field",
+        sql: include_str!("../migrations/0068_retire_session_recap.sql"),
+        configure: None,
+        data: Some(retire_session_recap),
+    },
 ];
+
+fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {
+    let mut changed = false;
+    match value {
+        serde_json::Value::Object(map) => {
+            let is_agent = map
+                .get("package")
+                .and_then(|p| p.get("id"))
+                .and_then(serde_json::Value::as_str)
+                == Some("maka.agent");
+            if is_agent
+                && let Some(values) = map
+                    .get_mut("configuration")
+                    .and_then(|c| c.get_mut("values"))
+                    .and_then(serde_json::Value::as_object_mut)
+                && values.remove("recaps").is_some()
+            {
+                changed = true;
+            }
+            if let Some(overrides) = map
+                .get_mut("overrides")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for item in overrides {
+                    if let Some(obj) = item.as_object_mut() {
+                        if let Some(cfg) = obj
+                            .get_mut("configuration")
+                            .and_then(serde_json::Value::as_object_mut)
+                            && cfg.remove("recaps").is_some()
+                        {
+                            changed = true;
+                        }
+                        if let Some(fields) = obj
+                            .get_mut("configurationFields")
+                            .and_then(serde_json::Value::as_array_mut)
+                        {
+                            let before = fields.len();
+                            fields.retain(|f| {
+                                f.get("path")
+                                    .and_then(serde_json::Value::as_array)
+                                    .and_then(|p| p.first())
+                                    .and_then(serde_json::Value::as_str)
+                                    != Some("recaps")
+                            });
+                            if fields.len() != before {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                changed |= strip_agent_recaps(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                changed |= strip_agent_recaps(item);
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+fn retire_session_recap(c: &rusqlite::Connection) -> Result<(), maka_event_log::StoreError> {
+    let mut stmt = c.prepare(
+        r#"SELECT deployment, revision, input_json FROM application_sources WHERE instr(input_json, '"recaps"') > 0"#,
+    )?;
+    let rows: Vec<(String, i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    let mut update = c.prepare(
+        "UPDATE application_sources SET input_json = ?1 WHERE deployment = ?2 AND revision = ?3",
+    )?;
+    for (deployment, revision, raw) in rows {
+        let mut parsed: serde_json::Value = serde_json::from_str(&raw)?;
+        if strip_agent_recaps(&mut parsed) {
+            let updated = serde_json::to_string(&parsed)?;
+            update.execute(rusqlite::params![updated, deployment, revision])?;
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod migration_tests {
@@ -479,7 +571,7 @@ mod migration_tests {
             .chain(super::MIGRATIONS)
             .copied()
             .collect();
-        for through in [0, 41].into_iter().chain(46..=66) {
+        for through in [0, 41].into_iter().chain(46..=67) {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("root.sqlite");
             let db = rusqlite::Connection::open(&path).unwrap();
@@ -891,5 +983,97 @@ mod migration_tests {
         assert_eq!(recall_hits, 1, "recall must index compressed input message");
         drop(db);
         root.close().await.unwrap();
+    }
+
+    #[test]
+    fn migration_68_retires_session_recap_data_and_config() {
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(super::MIGRATIONS)
+            .copied()
+            .collect();
+        let before: Vec<_> = catalog.iter().filter(|m| m.version < 68).copied().collect();
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        maka_event_log::migration::run(&db, &before).unwrap();
+        db.execute(
+            r#"INSERT INTO plugin_data(package_id, scope_id, key, revision, value_json) VALUES('maka.session-recap', 'profile', 'sess-1', 1, '{"kind":"ready"}')"#,
+            [],
+        )
+        .unwrap();
+        let input = serde_json::json!({
+            "instances": {
+                "agent": {
+                    "package": { "id": "maka.agent" },
+                    "configuration": { "values": { "automaticTitles": true, "recaps": true } },
+                    "overrides": [{
+                        "path": ["agent"],
+                        "configuration": { "recaps": false, "recall": true },
+                        "configurationFields": [
+                            { "path": ["recaps"], "value": false },
+                            { "path": ["recall"], "value": true }
+                        ]
+                    }]
+                },
+                "other": {
+                    "package": { "id": "maka.other" },
+                    "configuration": { "values": { "recaps": true } }
+                }
+            }
+        });
+        db.execute(
+            "INSERT INTO application_sources(deployment, revision, input_json, remote_exports_json) VALUES('default', 1, ?, '{}')",
+            [input.to_string()],
+        )
+        .unwrap();
+
+        maka_event_log::migration::run(&db, &catalog).unwrap();
+
+        let remaining_recap_rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM plugin_data WHERE package_id = 'maka.session-recap'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_recap_rows, 0);
+
+        let migrated: serde_json::Value = serde_json::from_str(
+            &db.query_row::<String, _, _>(
+                "SELECT input_json FROM application_sources WHERE deployment = 'default' AND revision = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            migrated["instances"]["agent"]["configuration"]["values"]
+                .get("recaps")
+                .is_none()
+        );
+        assert_eq!(
+            migrated["instances"]["agent"]["configuration"]["values"]["automaticTitles"],
+            true
+        );
+        assert!(
+            migrated["instances"]["agent"]["overrides"][0]["configuration"]
+                .get("recaps")
+                .is_none()
+        );
+        assert_eq!(
+            migrated["instances"]["agent"]["overrides"][0]["configuration"]["recall"],
+            true
+        );
+        assert_eq!(
+            migrated["instances"]["agent"]["overrides"][0]["configurationFields"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            migrated["instances"]["other"]["configuration"]["values"]["recaps"],
+            true
+        );
     }
 }
