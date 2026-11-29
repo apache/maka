@@ -105,6 +105,7 @@ struct LocalWith<S> {
 }
 struct LocalValue<T> {
     commit: Commit,
+    pending_fts: Vec<crate::recall::PendingFtsOp>,
     business: Option<T>,
 }
 impl<S: Statement> Statement for LocalWith<S> {
@@ -158,7 +159,7 @@ impl<S: Statement> Statement for LocalWith<S> {
         if recorded.is_none() {
             // The original return may resolve its own unknown-admission blocker.
             // This evidence and the business SQL still commit or roll back together.
-            let original = &local.value.facts[0];
+            let original = &local.value.0.facts[0];
             let mut view = sql::load(c, original.run, &[&original.fact], false)?;
             if !matches!(view.spec.origin, RunOrigin::Local) {
                 return Err(invalid("imported run cannot admit native effects"));
@@ -199,12 +200,20 @@ impl<S: Statement> Statement for LocalWith<S> {
         };
         Ok(Prepared {
             value: LocalValue {
-                commit: local.value,
+                commit: local.value.0,
+                pending_fts: local.value.1,
                 business: value,
             },
             changed,
             notification,
         })
+    }
+    fn finalize_batch(value: &mut Self::Value, connection: &Connection) -> Result<(), StoreError> {
+        crate::recall::flush_pending_fts(connection, &mut value.pending_fts)?;
+        if let Some(business) = value.business.as_mut() {
+            S::finalize_batch(business, connection)?;
+        }
+        Ok(())
     }
     fn committed(value: Self::Value) -> Self::Output {
         if let Some(business) = value.business {

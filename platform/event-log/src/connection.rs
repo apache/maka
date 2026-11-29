@@ -53,7 +53,7 @@ pub trait Query: Send + 'static {
     fn execute(self, connection: &Connection) -> Result<Self::Output, StoreError>;
 }
 
-const WRITE_CAPACITY: usize = 32;
+const WRITE_CAPACITY: usize = 128;
 
 fn pure_reader_count() -> usize {
     std::thread::available_parallelism().map_or(4, |count| count.get().clamp(4, 8))
@@ -756,9 +756,10 @@ impl WriterIngress {
                 .map_err(|_| StoreError::ConnectionClosed)?,
         );
         let (reply, result) = oneshot::channel();
+        let off_thread = S::PREPARE_OFF_THREAD && statement.needs_prepare();
         let pending =
             crate::writeback::Pending::new(statement, commits, reply, self.failures.clone());
-        if S::PREPARE_OFF_THREAD
+        if off_thread
             && let Some(preparations) = &self.preparations
         {
             let (prepared, ready) = oneshot::channel();

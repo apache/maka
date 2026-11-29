@@ -1403,6 +1403,21 @@ pub(crate) fn append(
     mode: &Mode,
     steering: Option<&crate::queue::Consume>,
 ) -> Result<(Commit, bool), StoreError> {
+    let (commit, changed, mut pending_fts) =
+        append_with_pending_fts(c, run, expected, changes, material, mode, steering)?;
+    crate::recall::flush_pending_fts(c, &mut pending_fts)?;
+    Ok((commit, changed))
+}
+
+pub(crate) fn append_with_pending_fts(
+    c: &Connection,
+    run: RunId,
+    expected: Option<Head>,
+    changes: &[Change],
+    material: AppendMaterial<'_>,
+    mode: &Mode,
+    steering: Option<&crate::queue::Consume>,
+) -> Result<(Commit, bool, Vec<crate::recall::PendingFtsOp>), StoreError> {
     let AppendMaterial {
         contents,
         artifacts,
@@ -1546,6 +1561,7 @@ pub(crate) fn append(
                 facts: originals,
             },
             false,
+            Vec::new(),
         ));
     }
     if !originals.is_empty() {
@@ -1770,11 +1786,27 @@ pub(crate) fn append(
     for &(fact, sequence, external) in &indexed {
         crate::usage::index_fact_with_external(c, &view.spec, fact, sequence, external)?;
     }
-    // Keep Recall FTS5 writes last so preceding ON CONFLICT / INSERT OR IGNORE
-    // statements do not trigger redundant fts5SavepointMethod -> fts5IndexFlush.
+    // Collect Recall FTS5 writes so batched writeback flushes them once outside
+    // per-request savepoints instead of triggering fts5IndexFlush on every RELEASE.
+    let mut pending_fts = Vec::new();
     for &(fact, sequence, _) in &indexed {
         let index_step_sources = consumed_steering == Some(fact.id);
-        index_recall(c, &view.spec, fact, sequence, index_step_sources)?;
+        crate::recall::index_fact_in_batch(
+            c,
+            &view.spec,
+            fact,
+            sequence,
+            None,
+            &mut pending_fts,
+        )?;
+        crate::recall::index_sources_in_batch(
+            c,
+            &view.spec,
+            fact,
+            sequence,
+            index_step_sources,
+            &mut pending_fts,
+        )?;
     }
     Ok((
         Commit {
@@ -1782,6 +1814,7 @@ pub(crate) fn append(
             facts,
         },
         true,
+        pending_fts,
     ))
 }
 pub(crate) fn history(

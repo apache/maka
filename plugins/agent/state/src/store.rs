@@ -1131,23 +1131,26 @@ struct Handoff {
     next: Admit,
 }
 impl Statement for Handoff {
-    type Value = ();
+    type Value = Vec<crate::recall::PendingFtsOp>;
     type Output = ();
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut held = self.close.retain();
         held.extend(self.next.retain());
         held
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let closed = self.close.execute(c)?;
         let admitted = self.next.execute(c)?;
         Ok(Prepared {
-            value: (),
+            value: closed.value.1,
             changed: true,
             notification: closed.notification.combine(admitted.notification),
         })
     }
-    fn committed(_: ()) {}
+    fn finalize_batch(value: &mut Self::Value, connection: &Connection) -> Result<(), StoreError> {
+        crate::recall::flush_pending_fts(connection, value)
+    }
+    fn committed(_: Self::Value) {}
     fn isolated_rejection(error: &StoreError) -> bool {
         Admit::isolated_rejection(error)
     }
@@ -1250,9 +1253,9 @@ impl Statement for Append {
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![Arc::new(self.contents.clone())]
     }
-    type Value = Commit;
+    type Value = (Commit, Vec<crate::recall::PendingFtsOp>);
     type Output = Commit;
-    fn execute(self, connection: &Connection) -> Result<Prepared<Commit>, StoreError> {
+    fn execute(self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         // The per-Run slot lock orders takeover with SQL admission without serializing other Runs.
         let _current_guard = match &self.mode {
             Mode::Driver(claim) => {
@@ -1265,7 +1268,7 @@ impl Statement for Append {
             _ => None,
         };
         let steering = self.steering.is_some();
-        let (value, changed) = sql::append(
+        let (value, changed, pending_fts) = sql::append_with_pending_fts(
             connection,
             self.run,
             self.expected,
@@ -1311,13 +1314,16 @@ impl Statement for Append {
             }
         }
         Ok(Prepared {
-            value,
+            value: (value, pending_fts),
             changed,
             notification,
         })
     }
-    fn committed(value: Commit) -> Commit {
-        value
+    fn finalize_batch(value: &mut Self::Value, connection: &Connection) -> Result<(), StoreError> {
+        crate::recall::flush_pending_fts(connection, &mut value.1)
+    }
+    fn committed(value: Self::Value) -> Commit {
+        value.0
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         Admit::isolated_rejection(error)
@@ -1577,7 +1583,7 @@ impl Query for ReadModelItems {
 
 struct ObserveArtifacts(Append);
 impl Statement for ObserveArtifacts {
-    type Value = Commit;
+    type Value = <Append as Statement>::Value;
     type Output = Commit;
     const PREPARE_OFF_THREAD: bool = true;
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
@@ -1587,11 +1593,14 @@ impl Statement for ObserveArtifacts {
         self.0.artifacts = self.0.artifacts.prepare()?;
         Ok(self)
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Commit>, StoreError> {
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.0.execute(c)
     }
-    fn committed(value: Commit) -> Commit {
-        value
+    fn finalize_batch(value: &mut Self::Value, connection: &Connection) -> Result<(), StoreError> {
+        Append::finalize_batch(value, connection)
+    }
+    fn committed(value: Self::Value) -> Commit {
+        Append::committed(value)
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         Admit::isolated_rejection(error)

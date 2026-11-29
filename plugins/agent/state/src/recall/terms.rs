@@ -16,8 +16,6 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-use std::collections::HashSet;
-
 use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 use unicode_normalization::{
     IsNormalized, UnicodeNormalization, char::canonical_combining_class, is_nfc_quick,
@@ -44,31 +42,29 @@ fn append_token(result: &mut String, key: u64) {
 }
 
 fn gram_keys(text: &str, minimum: u32) -> Vec<u64> {
-    let mut keys = {
-        let mut unique = HashSet::<u64>::new();
-        let mut window = 0;
-        let mut available = 0;
-        for scalar in text.chars() {
-            // Three nonzero 21-bit lanes fit in 63 bits, including U+0000 as 1.
-            window = ((window << GRAM_BITS) | (u64::from(u32::from(scalar)) + 1)) & (u64::MAX >> 1);
-            available = (available + 1).min(3);
-            // A repeated window already contributed all of its shorter suffixes.
-            if available < minimum || !unique.insert(window) {
-                continue;
-            }
-            for size in minimum..available {
-                unique.insert(window & ((1 << (size * GRAM_BITS)) - 1));
-            }
+    let mut keys = Vec::with_capacity(text.len().saturating_mul(3).min(4096));
+    let mut window = 0u64;
+    let mut available = 0u32;
+    for scalar in text.chars() {
+        // Three nonzero 21-bit lanes fit in 63 bits, including U+0000 as 1.
+        window = ((window << GRAM_BITS) | (u64::from(u32::from(scalar)) + 1)) & (u64::MAX >> 1);
+        available = (available + 1).min(3);
+        if available < minimum {
+            continue;
         }
-        unique.into_iter().collect::<Vec<_>>()
-    };
+        keys.push(window);
+        for size in minimum..available {
+            keys.push(window & ((1 << (size * GRAM_BITS)) - 1));
+        }
+    }
     keys.sort_unstable();
+    keys.dedup();
     keys
 }
 
 pub(crate) fn grams(text: &str) -> String {
     let keys = gram_keys(text, 1);
-    let mut result = String::new();
+    let mut result = String::with_capacity(keys.len().saturating_mul(11));
     for key in keys {
         if !result.is_empty() {
             result.push(' ');

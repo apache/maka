@@ -226,6 +226,83 @@ pub(super) enum FtsMode {
     Deferred,
 }
 
+/// Deferred `agent_recall_terms` FTS5 mutation collected inside a per-request
+/// savepoint and flushed once per outer commit batch outside all savepoints.
+pub(crate) enum PendingFtsOp {
+    Delete(i64),
+    Insert { rowid: i64, folded: String },
+}
+
+pub(crate) fn flush_pending_fts(
+    c: &Connection,
+    ops: &mut Vec<PendingFtsOp>,
+) -> Result<(), StoreError> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    for op in ops.drain(..) {
+        match op {
+            PendingFtsOp::Delete(rowid) => {
+                c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?
+                    .execute([rowid])?;
+            }
+            PendingFtsOp::Insert { rowid, folded } => {
+                if !folded.is_empty() {
+                    c.prepare_cached("INSERT INTO agent_recall_terms(rowid,grams) VALUES(?,?)")?
+                        .execute(params![rowid, terms::grams(&folded)])?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+enum FtsSink<'a> {
+    Immediate,
+    Deferred,
+    Collect(&'a mut Vec<PendingFtsOp>),
+}
+
+impl FtsSink<'_> {
+    fn from_mode(mode: FtsMode) -> Self {
+        match mode {
+            FtsMode::Immediate => Self::Immediate,
+            FtsMode::Deferred => Self::Deferred,
+        }
+    }
+
+    fn is_deferred(&self) -> bool {
+        matches!(self, Self::Deferred)
+    }
+
+    fn delete(&mut self, c: &Connection, rowid: i64) -> Result<(), StoreError> {
+        match self {
+            Self::Immediate => {
+                c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?
+                    .execute([rowid])?;
+            }
+            Self::Deferred => {}
+            Self::Collect(ops) => ops.push(PendingFtsOp::Delete(rowid)),
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, c: &Connection, rowid: i64, folded: String) -> Result<(), StoreError> {
+        if folded.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Immediate => {
+                c.prepare_cached("INSERT INTO agent_recall_terms(rowid,grams) VALUES(?,?)")?
+                    .execute(params![rowid, terms::grams(&folded)])?;
+            }
+            Self::Deferred => {}
+            Self::Collect(ops) => ops.push(PendingFtsOp::Insert { rowid, folded }),
+        }
+        Ok(())
+    }
+}
+
 /// In-memory session state during rebuild / migration 60 with bounded RAM:
 /// - `completed_cells` and `local_returns` keep only compact metadata (no full body strings)
 ///   and remove entries as soon as settled.
@@ -482,7 +559,14 @@ impl RebuildState {
             }],
             origin: None,
         };
-        insert_raw(c, owner, session, message, layout, self.fts_mode)?;
+        insert_raw(
+            c,
+            owner,
+            session,
+            message,
+            layout,
+            &mut FtsSink::from_mode(self.fts_mode),
+        )?;
         Ok(())
     }
 
@@ -792,6 +876,7 @@ fn supersede_completed_cell(
     outer_is_failure: bool,
     state: Option<&mut RebuildState>,
     layout: MessageLayout,
+    fts: &mut FtsSink<'_>,
 ) -> Result<(), StoreError> {
     if outer_is_failure || outer_body.is_empty() {
         return Ok(());
@@ -843,14 +928,11 @@ fn supersede_completed_cell(
     };
 
     let apply_supersede = |row_id: i64,
-                           ref_start: Option<usize>,
-                           ref_end: usize,
-                           immediate_fts: bool|
+                               ref_start: Option<usize>,
+                               ref_end: usize,
+                               fts: &mut FtsSink<'_>|
      -> Result<(), StoreError> {
-        if immediate_fts {
-            c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?
-                .execute([row_id])?;
-        }
+        fts.delete(c, row_id)?;
         let start_i64 = ref_start
             .map(|s| i64::try_from(s).map_err(|_| invalid("body_ref_start overflow")))
             .transpose()?;
@@ -883,12 +965,7 @@ fn supersede_completed_cell(
             && let Some((ref_start, ref_end)) = coverage_span(&completed_body, &fields_json)?
             && !is_protected_from_pruning(c, &owner_json, row_id, &fact_id, Some(state))?
         {
-            apply_supersede(
-                row_id,
-                ref_start,
-                ref_end,
-                state.fts_mode == FtsMode::Immediate,
-            )?;
+            apply_supersede(row_id, ref_start, ref_end, fts)?;
         }
         return Ok(());
     }
@@ -947,7 +1024,7 @@ fn supersede_completed_cell(
         if let Some((ref_start, ref_end)) = coverage_span(&completed_body, &fields_json)?
             && !is_protected_from_pruning(c, &owner_json, row_id, &fact_id, None)?
         {
-            apply_supersede(row_id, ref_start, ref_end, true)?;
+            apply_supersede(row_id, ref_start, ref_end, fts)?;
         }
     }
     Ok(())
@@ -970,6 +1047,7 @@ fn clear_superseded_local_return(
     body: &str,
     state: Option<&mut RebuildState>,
     layout: MessageLayout,
+    fts: &mut FtsSink<'_>,
 ) -> Result<(), StoreError> {
     if body.is_empty() {
         return Ok(());
@@ -980,13 +1058,10 @@ fn clear_superseded_local_return(
     let body_len_i64 = i64::try_from(body.len()).map_err(|_| invalid("body_ref_end overflow"))?;
 
     let clear_and_repoint = |row_id: i64,
-                             loc_seq: u64,
-                             immediate_fts: bool|
+                                 loc_seq: u64,
+                                 fts: &mut FtsSink<'_>|
      -> Result<(), StoreError> {
-        if immediate_fts {
-            c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?
-                .execute([row_id])?;
-        }
+        fts.delete(c, row_id)?;
         c.prepare_cached(
             "UPDATE agent_recall_messages
                  SET body = '', body_ref_sequence = ?2, body_ref_start = 0, body_ref_end = ?3
@@ -1031,7 +1106,7 @@ fn clear_superseded_local_return(
             && prior_hash == body_digest(body)
             && !is_protected_from_pruning(c, &owner_json, row_id, &fact_id, Some(state))?
         {
-            clear_and_repoint(row_id, loc_seq, state.fts_mode == FtsMode::Immediate)?;
+            clear_and_repoint(row_id, loc_seq, fts)?;
         }
         return Ok(());
     }
@@ -1080,7 +1155,7 @@ fn clear_superseded_local_return(
     };
     for (row_id, loc_seq_i64, fact_id) in rows {
         if !is_protected_from_pruning(c, &owner_json, row_id, &fact_id, None)? {
-            clear_and_repoint(row_id, unsigned(loc_seq_i64)?, true)?;
+            clear_and_repoint(row_id, unsigned(loc_seq_i64)?, fts)?;
         }
     }
     Ok(())
@@ -1234,6 +1309,7 @@ fn seal_live_external_segments(
     filter_task: Option<ExternalTaskId>,
     filter_message_id: Option<&str>,
     layout: MessageLayout,
+    fts: &mut FtsSink<'_>,
 ) -> Result<(), StoreError> {
     let owner_json = serde_json::to_string(&spec.owner)?;
     let run_str = run.to_string();
@@ -1465,14 +1541,7 @@ fn seal_live_external_segments(
             }],
             origin: None,
         };
-        insert_raw(
-            c,
-            &spec.owner,
-            &spec.session_id,
-            message,
-            layout,
-            FtsMode::Immediate,
-        )?;
+        insert_raw(c, &spec.owner, &spec.session_id, message, layout, fts)?;
         match current_ns {
             Some(ns_id) => {
                 c.prepare_cached(
@@ -2069,9 +2138,9 @@ fn insert(
     spec: &RunSpec,
     message: Message,
     layout: MessageLayout,
-    fts_mode: FtsMode,
+    fts: &mut FtsSink<'_>,
 ) -> Result<i64, StoreError> {
-    insert_raw(c, &spec.owner, &spec.session_id, message, layout, fts_mode)
+    insert_raw(c, &spec.owner, &spec.session_id, message, layout, fts)
 }
 
 fn insert_raw(
@@ -2080,7 +2149,7 @@ fn insert_raw(
     session_id: &str,
     mut message: Message,
     layout: MessageLayout,
-    fts_mode: FtsMode,
+    fts: &mut FtsSink<'_>,
 ) -> Result<i64, StoreError> {
     if message.fields.is_empty() {
         message.fields.push(FieldSpan {
@@ -2101,12 +2170,12 @@ fn insert_raw(
         MessageLayout::Current => Some(crate::namespace::ensure_id(c, &owner, session_id)?),
         MessageLayout::LegacyV58OwnerSession | MessageLayout::LegacyV55Folded => None,
     };
-    let folded = if fts_mode == FtsMode::Immediate || layout == MessageLayout::LegacyV55Folded {
+    let folded = if !fts.is_deferred() || layout == MessageLayout::LegacyV55Folded {
         fold(&message.body)
     } else {
         String::new()
     };
-    if fts_mode == FtsMode::Immediate {
+    if !fts.is_deferred() {
         let previous: Option<i64> = match current_ns {
             Some(ns_id) => c
                 .prepare_cached(
@@ -2122,8 +2191,7 @@ fn insert_raw(
                 .optional()?,
         };
         if let Some(id) = previous {
-            c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid=?")?
-                .execute([id])?;
+            fts.delete(c, id)?;
         }
     }
     let run = message.run.to_string();
@@ -2230,13 +2298,14 @@ fn insert_raw(
                 |r| r.get(0),
             )?,
     };
-    if fts_mode == FtsMode::Immediate && !folded.is_empty() {
-        c.prepare_cached("INSERT INTO agent_recall_terms(rowid,grams) VALUES(?,?)")?
-            .execute(params![id, terms::grams(&folded)])?;
-    }
+    fts.insert(c, id, folded)?;
     Ok(id)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "projection threads layout, optional rebuild state, and FTS batch sink"
+)]
 fn project(
     c: &Connection,
     spec: &RunSpec,
@@ -2245,6 +2314,7 @@ fn project(
     preloaded_ref: Option<ContentRef>,
     layout: MessageLayout,
     mut state: Option<&mut RebuildState>,
+    pending_fts: Option<&mut Vec<PendingFtsOp>>,
 ) -> Result<(), StoreError> {
     if spec.schema_version != SCHEMA_VERSION
         || fact.schema_version != SCHEMA_VERSION
@@ -2284,6 +2354,15 @@ fn project(
         ProjectionMode::CompactV58
     };
 
+    let mut fts = match pending_fts {
+        Some(ops) => FtsSink::Collect(ops),
+        None => FtsSink::from_mode(
+            state
+                .as_deref()
+                .map_or(FtsMode::Immediate, RebuildState::fts_mode),
+        ),
+    };
+
     if layout != MessageLayout::LegacyV55Folded {
         match &fact.fact {
             Fact::ExternalTaskObserved {
@@ -2309,6 +2388,7 @@ fn project(
                         Some(*task),
                         Some(message_id),
                         layout,
+                        &mut fts,
                     )?;
                 }
             }
@@ -2348,14 +2428,22 @@ fn project(
                         layout,
                     )?;
                 } else {
-                    seal_live_external_segments(c, spec, fact.run, Some(*task), None, layout)?;
+                    seal_live_external_segments(
+                        c,
+                        spec,
+                        fact.run,
+                        Some(*task),
+                        None,
+                        layout,
+                        &mut fts,
+                    )?;
                 }
             }
             Fact::RunTerminated { .. } => {
                 if let Some(rebuild_state) = state.as_deref_mut() {
                     rebuild_state.seal_run(c, &spec.owner, &spec.session_id, fact.run, layout)?;
                 } else {
-                    seal_live_external_segments(c, spec, fact.run, None, None, layout)?;
+                    seal_live_external_segments(c, spec, fact.run, None, None, layout, &mut fts)?;
                 }
             }
             _ => {}
@@ -2369,9 +2457,6 @@ fn project(
     let Some(rule) = rule else {
         return Ok(());
     };
-    let fts_mode = state
-        .as_deref()
-        .map_or(FtsMode::Immediate, RebuildState::fts_mode);
 
     let mut message = Message {
         fact: fact.id,
@@ -2419,7 +2504,7 @@ fn project(
                                 spec.input.clone(),
                             ),
                             layout,
-                            fts_mode,
+                            &mut fts,
                         )?;
                     } else {
                         for (ordinal, source) in source_messages.into_iter().enumerate() {
@@ -2435,7 +2520,7 @@ fn project(
                                 spec.input.clone(),
                             );
                             indexed.origin = source.message.origin;
-                            insert(c, spec, indexed, layout, fts_mode)?;
+                            insert(c, spec, indexed, layout, &mut fts)?;
                         }
                     }
                 }
@@ -2444,7 +2529,7 @@ fn project(
                     row.role = Role::User;
                     row.body = source;
                     row.references.push(spec.input.clone());
-                    insert(c, spec, row, layout, fts_mode)?;
+                    insert(c, spec, row, layout, &mut fts)?;
                 }
                 RunInput::Continuation { .. }
                 | RunInput::CheckpointHandoff { .. }
@@ -2505,7 +2590,7 @@ fn project(
             })?;
             message.references.push(output.clone());
             let body_copy = message.body.clone();
-            insert(c, spec, message, layout, fts_mode)?;
+            insert(c, spec, message, layout, &mut fts)?;
             if mode == ProjectionMode::CompactV58
                 && let Some((cell, cell_result_ref)) = completed_cell
             {
@@ -2520,6 +2605,7 @@ fn project(
                     false,
                     state,
                     layout,
+                    &mut fts,
                 )?;
             }
             return Ok(());
@@ -2562,7 +2648,7 @@ fn project(
                 .references
                 .extend(returned.artifacts.into_iter().map(|a| a.payload));
             let body_copy = message.body.clone();
-            let row_id = insert(c, spec, message, layout, fts_mode)?;
+            let row_id = insert(c, spec, message, layout, &mut fts)?;
             if mode == ProjectionMode::CompactV58 {
                 if let Some((cell, digest)) = completed_cell {
                     supersede_completed_cell(
@@ -2576,6 +2662,7 @@ fn project(
                         outer_is_failure,
                         state.as_deref_mut(),
                         layout,
+                        &mut fts,
                     )?;
                 }
                 if let Some(rebuild_state) = state
@@ -2624,13 +2711,13 @@ fn project(
                         layout,
                     )?;
                     let body_copy = message.body.clone();
-                    insert(c, spec, message, layout, fts_mode)?;
+                    insert(c, spec, message, layout, &mut fts)?;
                     if mode == ProjectionMode::CompactV58
                         && let Some(digest) = completed_digest
                     {
                         supersede_completed_cell(
                             c, spec, fact.run, cell, &digest, sequence, &body_copy, false, state,
-                            layout,
+                            layout, &mut fts,
                         )?;
                     }
                     return Ok(());
@@ -2659,7 +2746,7 @@ fn project(
                         .references
                         .extend(returned.artifacts.into_iter().map(|a| a.payload));
                     let body_copy = message.body.clone();
-                    insert(c, spec, message, layout, fts_mode)?;
+                    insert(c, spec, message, layout, &mut fts)?;
                     if mode == ProjectionMode::CompactV58 {
                         if let Some((cell, digest)) = completed_cell {
                             supersede_completed_cell(
@@ -2673,11 +2760,13 @@ fn project(
                                 outer_is_failure,
                                 state.as_deref_mut(),
                                 layout,
+                                &mut fts,
                             )?;
                         }
                         if let Fact::ToolResultAccepted { tool, .. } = &fact.fact {
                             clear_superseded_local_return(
                                 c, spec, fact.run, tool, sequence, &body_copy, state, layout,
+                                &mut fts,
                             )?;
                         }
                     }
@@ -2958,7 +3047,7 @@ fn project(
                         layout,
                     )?;
                     let body_len = message.body.len();
-                    let row_id = insert(c, spec, message, layout, fts_mode)?;
+                    let row_id = insert(c, spec, message, layout, &mut fts)?;
                     if let Some(rebuild_state) = state {
                         rebuild_state.completed_cells.insert(
                             (fact.run, *cell, result.digest.clone()),
@@ -3046,7 +3135,7 @@ fn project(
             }
         }
     }
-    insert(c, spec, message, layout, fts_mode)?;
+    insert(c, spec, message, layout, &mut fts)?;
     Ok(())
 }
 
@@ -3091,6 +3180,26 @@ pub(crate) fn index_fact(
     index_fact_with_state(c, spec, fact, sequence, None, MessageLayout::Current, None)
 }
 
+pub(crate) fn index_fact_in_batch(
+    c: &Connection,
+    spec: &RunSpec,
+    fact: &RecordedFact,
+    sequence: u64,
+    preloaded_ref: Option<ContentRef>,
+    pending_fts: &mut Vec<PendingFtsOp>,
+) -> Result<(), StoreError> {
+    index_fact_with_sink(
+        c,
+        spec,
+        fact,
+        sequence,
+        preloaded_ref,
+        MessageLayout::Current,
+        None,
+        Some(pending_fts),
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn index_fact_v55(
     c: &Connection,
@@ -3118,7 +3227,33 @@ pub(super) fn index_fact_with_state(
     layout: MessageLayout,
     state: Option<&mut RebuildState>,
 ) -> Result<(), StoreError> {
-    match project(c, spec, fact, sequence, preloaded_ref, layout, state) {
+    index_fact_with_sink(c, spec, fact, sequence, preloaded_ref, layout, state, None)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fact indexing threads layout, optional rebuild state, and FTS batch sink"
+)]
+fn index_fact_with_sink(
+    c: &Connection,
+    spec: &RunSpec,
+    fact: &RecordedFact,
+    sequence: u64,
+    preloaded_ref: Option<ContentRef>,
+    layout: MessageLayout,
+    state: Option<&mut RebuildState>,
+    pending_fts: Option<&mut Vec<PendingFtsOp>>,
+) -> Result<(), StoreError> {
+    match project(
+        c,
+        spec,
+        fact,
+        sequence,
+        preloaded_ref,
+        layout,
+        state,
+        pending_fts,
+    ) {
         Ok(()) => {}
         Err(error)
             if matches!(
@@ -3156,7 +3291,26 @@ pub(crate) fn index_sources(
         sequence,
         index_step_sources,
         MessageLayout::Current,
-        FtsMode::Immediate,
+        &mut FtsSink::Immediate,
+    )
+}
+
+pub(crate) fn index_sources_in_batch(
+    c: &Connection,
+    spec: &RunSpec,
+    fact: &RecordedFact,
+    sequence: u64,
+    index_step_sources: bool,
+    pending_fts: &mut Vec<PendingFtsOp>,
+) -> Result<(), StoreError> {
+    index_sources_with_layout(
+        c,
+        spec,
+        fact,
+        sequence,
+        index_step_sources,
+        MessageLayout::Current,
+        &mut FtsSink::Collect(pending_fts),
     )
 }
 
@@ -3167,7 +3321,7 @@ fn index_sources_with_layout(
     sequence: u64,
     index_step_sources: bool,
     layout: MessageLayout,
-    fts_mode: FtsMode,
+    fts: &mut FtsSink<'_>,
 ) -> Result<(), StoreError> {
     match &fact.fact {
         Fact::RunAdmitted { .. } | Fact::ExternalTaskPrepared { .. } => {}
@@ -3344,7 +3498,7 @@ fn index_sources_with_layout(
                     reference,
                 );
                 indexed.origin = message.message.origin;
-                insert(c, spec, indexed, layout, fts_mode)?;
+                insert(c, spec, indexed, layout, fts)?;
             }
         }
         return Ok(());
@@ -3385,7 +3539,7 @@ fn index_sources_with_layout(
                 reference,
             );
             indexed.origin = message.message.origin;
-            insert(c, spec, indexed, layout, fts_mode)?;
+            insert(c, spec, indexed, layout, fts)?;
         }
         if let Some(next) = page.next {
             after = Some(next);
@@ -3605,7 +3759,15 @@ pub(super) fn rebuild_session_rows(
                 layout,
                 state.as_deref_mut(),
             )?;
-            index_sources_with_layout(c, spec, &fact, seq_u64, true, layout, fts_mode)?;
+            index_sources_with_layout(
+                c,
+                spec,
+                &fact,
+                seq_u64,
+                true,
+                layout,
+                &mut FtsSink::from_mode(fts_mode),
+            )?;
             after = sequence;
         }
     }
