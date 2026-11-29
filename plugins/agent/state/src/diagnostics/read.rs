@@ -29,12 +29,18 @@ pub(super) fn tail(c: &Connection, run: &str) -> Result<Option<(i64, i64, u32)>,
         .query_row([run], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?)
 }
 
+enum Coverage {
+    Current(u64),
+    Lagging,
+}
+
 /// Coverage is derived from a contiguous classifier prefix, and checked against
 /// the actual canonical tail, not the potentially missing current Run projection.
-pub(super) fn coverage(c: &Connection, scope: &Scope) -> Result<u64, StoreError> {
+fn check_coverage(c: &Connection, scope: &Scope) -> Result<Coverage, StoreError> {
     let mut statement=c.prepare_cached("SELECT s.run,s.schema_version,v.revision,v.sequence FROM agent_run_specs s INDEXED BY agent_run_specs_diagnostics_cover LEFT JOIN agent_diagnostic_coverage v ON v.run=s.run WHERE s.owner=? AND s.session=?")?;
     let mut rows = statement.query(params![serde_json::to_string(&scope.owner)?, scope.session])?;
     let mut through = 0;
+    let mut lagging = false;
     while let Some(row) = rows.next()? {
         let run: String = row.get(0)?;
         let (revision, sequence, schema) = tail(c, &run)?.ok_or_else(requires_rebuild)?;
@@ -42,27 +48,68 @@ pub(super) fn coverage(c: &Connection, scope: &Scope) -> Result<u64, StoreError>
             || schema != SCHEMA_VERSION
             || revision <= 0
             || sequence <= 0
-            || row.get::<_, Option<i64>>(2)? != Some(revision)
-            || row.get::<_, Option<i64>>(3)? != Some(sequence)
         {
             return Err(requires_rebuild());
         }
-        through = through.max(unsigned(sequence)?);
+        let cov_rev: Option<i64> = row.get(2)?;
+        let cov_seq: Option<i64> = row.get(3)?;
+        match (cov_rev, cov_seq) {
+            (Some(r), Some(s)) if r == revision && s == sequence => {
+                through = through.max(unsigned(sequence)?);
+            }
+            (None, None) => {
+                lagging = true;
+            }
+            (Some(r), Some(s)) if r > 0 && r < revision && s > 0 && s < sequence => {
+                let valid_prefix: bool = c
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM agent_facts WHERE sequence=? AND run=? AND revision=? AND schema_version=?)",
+                    )?
+                    .query_row(params![s, &run, r, SCHEMA_VERSION], |row| row.get(0))?;
+                if !valid_prefix {
+                    return Err(requires_rebuild());
+                }
+                lagging = true;
+            }
+            _ => return Err(requires_rebuild()),
+        }
     }
-    Ok(through)
+    if lagging {
+        Ok(Coverage::Lagging)
+    } else {
+        Ok(Coverage::Current(through))
+    }
 }
 
-pub(super) fn head(c: &Connection, scope: Scope) -> Result<DiagnosticHead, StoreError> {
-    let through = coverage(c, &scope)?;
+pub(super) fn coverage(c: &Connection, scope: &Scope) -> Result<u64, StoreError> {
+    match check_coverage(c, scope)? {
+        Coverage::Current(through) => Ok(through),
+        Coverage::Lagging => Err(requires_rebuild()),
+    }
+}
+
+fn head_at(c: &Connection, scope: &Scope, through: u64) -> Result<DiagnosticHead, StoreError> {
     let owner = serde_json::to_string(&scope.owner)?;
     let mut statement=c.prepare_cached("SELECT d.sequence,d.event_id,d.at,d.detail_json,d.run,f.id,f.run,f.at,f.schema_version,s.owner,s.session,s.schema_version,json_extract(maka_content_text(b.payload,b.encoding),'$.turnId') FROM agent_diagnostics d LEFT JOIN agent_facts f ON f.sequence=d.sequence LEFT JOIN agent_run_specs s ON s.run=f.run LEFT JOIN contents b ON b.id=s.spec_content_id WHERE d.owner=?1 AND d.session=?2 AND d.sequence<=?3 ORDER BY d.sequence DESC LIMIT 1")?;
     let mut rows = statement.query(params![owner, scope.session, signed(through)?])?;
     let latest = rows
         .next()?
-        .map(|row| entry(row, &scope, &owner))
+        .map(|row| entry(row, scope, &owner))
         .transpose()?
         .map(|entry| entry.sequence);
     Ok(DiagnosticHead { through, latest })
+}
+
+pub(super) fn head(c: &Connection, scope: Scope) -> Result<DiagnosticHead, StoreError> {
+    let through = coverage(c, &scope)?;
+    head_at(c, &scope, through)
+}
+
+pub(super) fn try_head(c: &Connection, scope: Scope) -> Result<Option<DiagnosticHead>, StoreError> {
+    match check_coverage(c, &scope)? {
+        Coverage::Current(through) => Ok(Some(head_at(c, &scope, through)?)),
+        Coverage::Lagging => Ok(None),
+    }
 }
 
 fn entry(row: &Row<'_>, scope: &Scope, owner: &str) -> Result<DiagnosticEntry, StoreError> {
@@ -124,6 +171,20 @@ fn entry(row: &Row<'_>, scope: &Scope, owner: &str) -> Result<DiagnosticEntry, S
 
 pub(super) fn page(c: &Connection, query: ReadPage) -> Result<DiagnosticPage, StoreError> {
     let actual = coverage(c, &query.scope)?;
+    page_at(c, query, actual)
+}
+
+pub(super) fn try_page(
+    c: &Connection,
+    query: ReadPage,
+) -> Result<Option<DiagnosticPage>, StoreError> {
+    match check_coverage(c, &query.scope)? {
+        Coverage::Current(actual) => Ok(Some(page_at(c, query, actual)?)),
+        Coverage::Lagging => Ok(None),
+    }
+}
+
+fn page_at(c: &Connection, query: ReadPage, actual: u64) -> Result<DiagnosticPage, StoreError> {
     let through = query.through.unwrap_or(actual);
     if through > actual
         || query

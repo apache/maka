@@ -41,10 +41,12 @@ mod sql;
 pub mod tool_result_source;
 pub use continuation::ContinuationSource;
 pub(crate) use continuation::admit_continuation;
+pub(crate) use sql::{HistoryBatchCursor, index_new_fact, index_queue, index_retained_known};
 pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,
 };
-pub(crate) use sql::{index, index_queue, index_retained, index_retained_with_external};
+#[cfg(test)]
+pub(crate) use sql::{index, index_retained};
 #[cfg(test)]
 pub(crate) use sql::{index_legacy_owner_session, recovery_diagnostic};
 
@@ -52,6 +54,8 @@ pub use maka_agent_facts::history_snapshot::HistoryCut;
 pub use metrics::{
     CurrentModelContext, ModelCalibrationSample, ModelRequestRetry, SessionModelMetrics,
 };
+
+pub const CONTENT_READ_BATCH_SIZE: usize = 8;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -483,7 +487,102 @@ pub async fn permits_memory_replay(
     }
 }
 
+pub struct StepPrepareSnapshot {
+    pub steering: crate::queue::Queue,
+    pub notifications: Vec<crate::cells::PendingNotification>,
+    pub current: HistoryCut,
+    pub cut: HistoryCut,
+    pub has_risk_adjudication: bool,
+    pub has_memory_reads: bool,
+    /// `None` indicates snapshot indexes need rebuild; caller falls back to `calibration_sample`.
+    pub calibration: Option<Option<ModelCalibrationSample>>,
+    pub prev_cut_matches: bool,
+    pub delta_after: u64,
+    pub delta_facts: Vec<RecordedFact>,
+}
+
+struct PrepareStepSnapshot {
+    history: SessionHistory,
+    run: RunId,
+    view_revision: u64,
+    prev_prefix: Option<(HistoryCut, u64)>,
+}
+
+impl Query for PrepareStepSnapshot {
+    type Output = StepPrepareSnapshot;
+
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let steering =
+            crate::queue::read_queue(c, &self.history.namespace.session, Some(self.run))?;
+        let notifications = crate::cells::read_notifications(c, self.run, None, 128)?;
+        let current = sql::capture(c, &self.history.namespace, None)?;
+        let cut = sql::capture(c, &self.history.namespace, Some(self.run))?;
+        let has_risk_adjudication =
+            sql::has_risk_adjudication(c, &self.history.namespace, &current, self.run)?;
+        let has_memory_reads = crate::memory::reads::has_reads(c, self.run)?;
+        let calibration = match snapshot::navigation::IndexedRead::from_result(
+            metrics::read_calibration(c, &self.history, &current),
+        )? {
+            snapshot::navigation::IndexedRead::Ready(sample) => Some(sample),
+            snapshot::navigation::IndexedRead::NeedsRebuild(_) => None,
+        };
+        let (prev_cut_matches, delta_after) = if let Some((prev_cut, prev_rev)) = self.prev_prefix {
+            if prev_cut.through_sequence <= current.through_sequence
+                && prev_rev <= self.view_revision
+                && sql::capture_at(
+                    c,
+                    &self.history.namespace.owner,
+                    &self.history.namespace.session,
+                    Some(prev_cut.through_sequence),
+                )? == prev_cut
+            {
+                (true, prev_rev)
+            } else {
+                (false, 0)
+            }
+        } else {
+            (false, 0)
+        };
+        let delta_facts = if self.view_revision > delta_after {
+            crate::sql::history(c, self.run, delta_after, 256)?
+                .into_iter()
+                .take_while(|fact| fact.revision <= self.view_revision)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(StepPrepareSnapshot {
+            steering,
+            notifications,
+            current,
+            cut,
+            has_risk_adjudication,
+            has_memory_reads,
+            calibration,
+            prev_cut_matches,
+            delta_after,
+            delta_facts,
+        })
+    }
+}
+
 impl SessionHistory {
+    pub async fn prepare_step_snapshot(
+        &self,
+        run: RunId,
+        view_revision: u64,
+        prev_prefix: Option<(HistoryCut, u64)>,
+    ) -> Result<StepPrepareSnapshot, StoreError> {
+        self.data
+            .query(PrepareStepSnapshot {
+                history: self.clone(),
+                run,
+                view_revision,
+                prev_prefix,
+            })
+            .await
+    }
+
     pub async fn has_memory_reads(&self, run: RunId) -> Result<bool, StoreError> {
         self.data.query(crate::memory::reads::HasReads(run)).await
     }
@@ -498,6 +597,8 @@ impl SessionHistory {
         &self,
         addresses: Vec<maka_agent_facts::history::HistoryRowAddress>,
     ) -> Result<crate::memory::recall::RestrictionMap, StoreError> {
+        crate::recall::ensure_owner_caught_up_if_hidden_spans(&self.data, &self.namespace.owner)
+            .await?;
         self.data
             .query(crate::memory::recall::ReadRestrictions {
                 owner: self.namespace.owner.clone(),
@@ -509,6 +610,8 @@ impl SessionHistory {
         &self,
         facts: Vec<FactId>,
     ) -> Result<std::collections::BTreeMap<usize, Vec<(u64, u64)>>, StoreError> {
+        crate::recall::ensure_owner_caught_up_if_hidden_spans(&self.data, &self.namespace.owner)
+            .await?;
         self.data
             .query(FactBodyRestrictions(self.namespace.owner.clone(), facts))
             .await
@@ -699,6 +802,12 @@ impl SessionHistory {
         cut: &HistoryCut,
         id: &str,
     ) -> Result<Option<maka_agent_facts::history::RowPosition>, StoreError> {
+        crate::recall::ensure_session_caught_up(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+        )
+        .await?;
         self.data
             .query(ToolPosition(self.clone(), cut.clone(), id.into()))
             .await
@@ -710,6 +819,12 @@ impl SessionHistory {
         after: u64,
         limit: u32,
     ) -> Result<HistoryPage, StoreError> {
+        crate::recall::ensure_session_caught_up(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+        )
+        .await?;
         self.data
             .query(ToolPage(self.clone(), cut.clone(), id.into(), after, limit))
             .await
@@ -776,6 +891,70 @@ impl SessionHistory {
             ))
             .await
     }
+    /// Verify cut validity and Run-scoped content ownership/length metadata for a
+    /// frozen prompt (whole reference or chunk list) in one read snapshot without
+    /// streaming/decompressing the immutable blobs when the caller already holds
+    /// the verified in-memory snapshot.
+    pub async fn verify_prompt_refs(
+        &self,
+        cut: &HistoryCut,
+        run: RunId,
+        reference: &ContentRef,
+        chunks: &[ContentRef],
+    ) -> Result<(), StoreError> {
+        reference.validate().map_err(crate::store::invalid)?;
+        if !chunks.is_empty() {
+            let mut total = 0u64;
+            for chunk in chunks {
+                chunk.validate().map_err(crate::store::invalid)?;
+                total = total
+                    .checked_add(chunk.bytes)
+                    .ok_or_else(|| crate::store::invalid("frozen prompt chunk length overflow"))?;
+            }
+            if total != reference.bytes {
+                return Err(crate::store::invalid(
+                    "frozen prompt chunk lengths do not match canonical prompt length",
+                ));
+            }
+        }
+        self.data
+            .query(VerifyPromptRefs {
+                history: self.namespace.clone(),
+                cut: cut.clone(),
+                run,
+                reference: reference.clone(),
+                chunks: chunks.to_vec(),
+            })
+            .await
+    }
+    /// Stream a bounded batch in reference order under one read snapshot and cut check.
+    /// The `with_content` callback restrictions apply. Read each blob to EOF for
+    /// hash verification. A consumer error stops the batch and is returned
+    /// separately from store errors.
+    pub async fn with_content_batch<T: Send + 'static>(
+        &self,
+        cut: &HistoryCut,
+        run: RunId,
+        references: &[ContentRef],
+        state: T,
+        consume: impl FnMut(&mut T, &ContentRef, &mut dyn std::io::Read) -> std::io::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<std::io::Result<T>, StoreError> {
+        if !(1..=CONTENT_READ_BATCH_SIZE).contains(&references.len()) {
+            return Err(crate::store::invalid("invalid history content batch size"));
+        }
+        self.data
+            .query(StreamContentBatch {
+                history: self.namespace.clone(),
+                cut: cut.clone(),
+                run,
+                references: references.to_vec(),
+                state,
+                consume,
+            })
+            .await
+    }
     /// Newest-first keyset selection, returned in ascending canonical order.
     /// `next` is an exclusive before-sequence for the next older page.
     pub async fn previous_page(
@@ -801,6 +980,15 @@ impl SessionHistory {
                 run,
                 through_sequence,
             ))
+            .await
+    }
+    pub async fn has_risk_adjudication(
+        &self,
+        cut: &HistoryCut,
+        run: RunId,
+    ) -> Result<bool, StoreError> {
+        self.data
+            .query(HasRiskAdjudication(self.clone(), cut.clone(), run))
             .await
     }
     /// Exact queue snapshots consumed by the fact at sequence, in original
@@ -948,6 +1136,32 @@ where
         sql::with_content(c, &self.0.namespace, &self.1, self.2, &self.3, |blob| {
             (self.4)(blob)
         })
+    }
+}
+struct StreamContentBatch<T, F> {
+    history: HistoryNamespace,
+    cut: HistoryCut,
+    run: RunId,
+    references: Vec<ContentRef>,
+    state: T,
+    consume: F,
+}
+impl<T: Send + 'static, F> Query for StreamContentBatch<T, F>
+where
+    F: FnMut(&mut T, &ContentRef, &mut dyn std::io::Read) -> std::io::Result<()> + Send + 'static,
+{
+    type Output = std::io::Result<T>;
+
+    fn execute(mut self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let mut content = sql::RunContentAtCut::new(c, &self.history, &self.cut, self.run)?;
+        for reference in &self.references {
+            if let Err(error) = content.with_content(reference, |blob| {
+                Ok((self.consume)(&mut self.state, reference, blob))
+            })? {
+                return Ok(Err(error));
+            }
+        }
+        Ok(Ok(self.state))
     }
 }
 struct Previous(SessionHistory, HistoryCut, Option<u64>, u32);
@@ -1136,6 +1350,36 @@ impl Query for RunRevisionThrough {
     type Output = u64;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::run_revision_through(c, &self.0.namespace, &self.1, self.2, self.3)
+    }
+}
+
+struct HasRiskAdjudication(SessionHistory, HistoryCut, RunId);
+impl Query for HasRiskAdjudication {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::has_risk_adjudication(c, &self.0.namespace, &self.1, self.2)
+    }
+}
+
+struct VerifyPromptRefs {
+    history: HistoryNamespace,
+    cut: HistoryCut,
+    run: RunId,
+    reference: ContentRef,
+    chunks: Vec<ContentRef>,
+}
+impl Query for VerifyPromptRefs {
+    type Output = ();
+    fn execute(self, c: &Connection) -> Result<(), StoreError> {
+        let mut reader = sql::RunContentAtCut::new(c, &self.history, &self.cut, self.run)?;
+        if self.chunks.is_empty() {
+            reader.verify_ref(&self.reference)?;
+        } else {
+            for chunk in &self.chunks {
+                reader.verify_ref(chunk)?;
+            }
+        }
+        Ok(())
     }
 }
 

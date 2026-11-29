@@ -180,6 +180,12 @@ impl SourceTree {
         })
     }
     pub async fn live(history: &SessionHistory, cut: &HistoryCut) -> Result<Self, StoreError> {
+        crate::recall::ensure_session_caught_up(
+            &history.data,
+            &history.namespace.owner,
+            &history.namespace.session,
+        )
+        .await?;
         history
             .data
             .query(BuildTree(HistoryDataSource::Live {

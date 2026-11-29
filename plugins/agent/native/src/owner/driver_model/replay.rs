@@ -186,6 +186,16 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         }
     }
 
+    pub(super) fn with_prefix_state(
+        mut self,
+        last_emitted_attempt: Option<ModelAttemptId>,
+        allowed_attempts: BTreeSet<ModelAttemptId>,
+    ) -> Self {
+        self.assistant.last_emitted_attempt = last_emitted_attempt;
+        self.allowed_attempts = allowed_attempts;
+        self
+    }
+
     pub(super) fn apply<'b>(
         &'b mut self,
         fact: &'b RecordedFact,
@@ -453,11 +463,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                     Ok(())
                 })
             }
-            Fact::ToolResultAccepted {
-                tool,
-                result,
-                outcome,
-            } => Box::pin(async move {
+            Fact::ToolResultAccepted { tool, outcome, .. } => Box::pin(async move {
                 let key = (driver.live_replay(reader, view.run)
                     && restriction.is_none()
                     && matches!(outcome, AcceptedResult::Succeeded | AcceptedResult::Failed))
@@ -485,24 +491,16 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                     after,
                                 )) {
                             ToolOutput::Json(json!({"gap": FRESH_READ}))
-                        } else if let Some(output) = driver
-                            .archived_tool_result(
-                                reader, view, after, fact.id, &fact.fact, &call, vision,
-                            )
-                            .await?
-                        {
-                            output
                         } else {
-                            let evidence = reader.decode(view.run, result).await?;
                             driver
-                                .project_accepted(
+                                .project_accepted_fact(
                                     reader,
                                     view,
                                     after,
                                     original_cells,
-                                    evidence,
+                                    fact,
+                                    &call,
                                     vision,
-                                    view.spec.language,
                                 )
                                 .await?
                         };
@@ -567,15 +565,22 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         Ok(Some(work))
     }
 
-    pub(super) async fn finish(mut self) -> Result<ReplayedTail, RunError> {
+    pub(super) async fn finish_with_state(
+        mut self,
+    ) -> Result<(ReplayedTail, RecordedInputs, BTreeSet<ModelAttemptId>), RunError> {
         self.assistant
             .flush(self.view, self.prefix_attempt, self.messages)
             .await?;
-        Ok(ReplayedTail {
-            cells: self.recorded.cells.into_values().collect(),
-            compaction_request: self.compaction_request,
-            last_emitted_attempt: self.assistant.last_emitted_attempt,
-        })
+        let cells = self.recorded.cells.values().cloned().collect();
+        Ok((
+            ReplayedTail {
+                cells,
+                compaction_request: self.compaction_request,
+                last_emitted_attempt: self.assistant.last_emitted_attempt,
+            },
+            self.recorded,
+            self.allowed_attempts,
+        ))
     }
 }
 
@@ -664,7 +669,7 @@ async fn unaccepted_tool_output(
                     result: local.result.clone(),
                 },
                 vision,
-                view.spec.language,
+                None,
             )
             .await;
     }
@@ -696,7 +701,7 @@ async fn unaccepted_tool_output(
                         evidence,
                     },
                     vision,
-                    view.spec.language,
+                    None,
                 )
                 .await;
         }
@@ -712,7 +717,7 @@ async fn unaccepted_tool_output(
                     result: host.result.clone(),
                 },
                 vision,
-                view.spec.language,
+                None,
             )
             .await;
     }
@@ -739,7 +744,7 @@ async fn unaccepted_tool_output(
                     },
                 },
                 vision,
-                view.spec.language,
+                None,
             )
             .await;
     }

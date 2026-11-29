@@ -517,7 +517,9 @@ impl ModelExecutor {
             {
                 return Err(error.clone());
             }
-            if let Some(source) = &source {
+            if let Some(source) = &source
+                && (authenticated.is_err() || matches!(authenticated, Ok(true)))
+            {
                 source.frozen.authorize(cancellation.clone()).await?;
             }
             authenticated?;
@@ -735,5 +737,6 @@ impl maka_agent_ports::model::Events for ChannelEvents {
 }
 
 pub use adapters::wire::{
-    EncodedWire, FrozenWire, SummaryWireBound, WireEncoding, WirePlan, WireSink, WireWrite,
+    ChatWirePrefix, EncodedWire, FrozenWire, SummaryWireBound, WireEncoding, WirePlan, WireSink,
+    WireWrite,
 };

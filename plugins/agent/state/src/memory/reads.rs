@@ -82,31 +82,35 @@ macro_rules! stale_tool_inputs_sql {
     };
 }
 
+pub(crate) fn check_reads(c: &Connection, run: RunId) -> Result<ReadAuthority, StoreError> {
+    let mut statement = c.prepare_cached(concat!(
+        "SELECT EXISTS(",
+        stale_tool_inputs_sql!(),
+        "),
+         EXISTS(SELECT 1 FROM agent_memory_tool_inputs WHERE run=?1),
+         (SELECT min(scope) FROM agent_memory_tool_inputs WHERE run=?1 AND scope<>'personal'),
+         (SELECT max(scope) FROM agent_memory_tool_inputs WHERE run=?1 AND scope<>'personal')",
+    ))?;
+    let (revoked, facts, project, last_project) =
+        statement.query_row([run.to_string()], |row| {
+            Ok((
+                row.get::<_, bool>(0)?,
+                row.get(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+    if revoked || project != last_project {
+        return Err(invalid("memory tool input revoked; start a new Run"));
+    }
+    Ok(ReadAuthority { facts, project })
+}
+
 pub struct CheckReads(pub RunId);
 impl Query for CheckReads {
     type Output = ReadAuthority;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let mut statement = c.prepare_cached(concat!(
-            "SELECT EXISTS(",
-            stale_tool_inputs_sql!(),
-            "),
-             EXISTS(SELECT 1 FROM agent_memory_tool_inputs WHERE run=?1),
-             (SELECT min(scope) FROM agent_memory_tool_inputs WHERE run=?1 AND scope<>'personal'),
-             (SELECT max(scope) FROM agent_memory_tool_inputs WHERE run=?1 AND scope<>'personal')",
-        ))?;
-        let (revoked, facts, project, last_project) =
-            statement.query_row([self.0.to_string()], |row| {
-                Ok((
-                    row.get::<_, bool>(0)?,
-                    row.get(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })?;
-        if revoked || project != last_project {
-            return Err(invalid("memory tool input revoked; start a new Run"));
-        }
-        Ok(ReadAuthority { facts, project })
+        check_reads(c, self.0)
     }
 }
 
@@ -123,13 +127,17 @@ impl Query for OriginalUserRun {
     }
 }
 
+pub(crate) fn has_reads(c: &Connection, run: RunId) -> Result<bool, StoreError> {
+    let mut statement =
+        c.prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_memory_tool_inputs WHERE run=?1)")?;
+    Ok(statement.query_row([run.to_string()], |row| row.get(0))?)
+}
+
 pub struct HasReads(pub RunId);
 impl Query for HasReads {
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<bool, StoreError> {
-        let mut statement =
-            c.prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_memory_tool_inputs WHERE run=?1)")?;
-        Ok(statement.query_row([self.0.to_string()], |row| row.get(0))?)
+        has_reads(c, self.0)
     }
 }
 

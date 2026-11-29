@@ -46,6 +46,7 @@ impl Statement for Capture {
             super::super::fork::validate_current(c, &self.0, &self.1.cut)?;
         }
         super::super::sql::validate_cut(c, &self.0.owner, &self.0.session, &self.1.cut)?;
+        crate::recall::index::catch_up_session(c, &self.0.owner, &owner, &self.0.session)?;
         let mut builder = Builder::new(c, self.1.id);
         let mut admissions = std::collections::BTreeMap::new();
         {

@@ -39,6 +39,26 @@ enum HandlerOutcome {
     Unknown(String),
 }
 
+fn operation_outcome(handler: &HandlerOutcome) -> Option<OperationOutcome> {
+    match handler {
+        HandlerOutcome::Returned(result) => {
+            let result = match result {
+                Ok(value) => OperationResult::Success {
+                    value: value.clone(),
+                },
+                Err(error) => OperationResult::Failure {
+                    diagnostic: diagnostic(error),
+                },
+            };
+            Some(OperationOutcome::Returned { result })
+        }
+        HandlerOutcome::Unknown(error) => Some(OperationOutcome::Unknown {
+            diagnostic: diagnostic(error),
+        }),
+        HandlerOutcome::Computed | HandlerOutcome::NotInvoked(_) => None,
+    }
+}
+
 struct Failed {
     _execution: Execution<Service>,
     _scope: Scope,
@@ -180,11 +200,6 @@ enum Done {
         loaded: Result<Box<maka_event_log::applications::LoadedDeployment>>,
         reply: Option<oneshot::Sender<Result<()>>>,
     },
-    IntentRecorded {
-        call: Box<Call>,
-        recorded: Result<Box<maka_event_log::applications::intents::RecordedIntent>>,
-        resource: Resource,
-    },
     Initialized {
         activation: Activation,
         exports: Result<BTreeMap<String, Published<Service>>>,
@@ -200,7 +215,7 @@ enum Done {
         scope: Box<Scope>,
         cleanup: Result<()>,
         receipt: Option<Box<Result<OperationObservation>>>,
-        reply: Reply,
+        reply: Option<Reply>,
         _bytes: OwnedSemaphorePermit,
         attachments: Attachments,
         _resources: OwnedSemaphorePermit,
@@ -1513,10 +1528,7 @@ impl Owner {
                     if scope.cancellation.is_cancelled() {
                         return Err("Host invocation was revoked".into());
                     }
-                    if matches!(
-                        kind,
-                        CallKind::PrepareMutation { .. } | CallKind::PendingMutation { .. }
-                    ) {
+                    if matches!(kind, CallKind::PrepareMutation { .. }) {
                         return Ok((None, None, request, reference, authenticated_caller, None));
                     }
                     let progress = service.methods[&method].progress.clone();
@@ -1562,94 +1574,10 @@ impl Owner {
                             }));
                             return;
                         }
-                        if let CallKind::PendingMutation {
-                            local_input,
-                            operation,
-                            recovery,
-                            reply,
-                        } = kind
-                        {
-                            let kind = CallKind::Mutation {
-                                local_input,
-                                operation,
-                                confirmation: None,
-                                reply,
-                            };
-                            let request = request.expect("checked original mutation");
-                            let resource = match self.runtime.own_resource(
-                                binding.0.consumer(),
-                                "original caller intent persistence",
-                            ) {
-                                Ok(resource) => resource,
-                                Err(error) => {
-                                    drop((
-                                        attachments,
-                                        resources,
-                                        bytes,
-                                        input,
-                                        scope,
-                                        capture,
-                                        recovery,
-                                        request,
-                                        binding,
-                                    ));
-                                    if let Some(ticket) = parent.take() {
-                                        ticket.complete(Ok(()));
-                                    }
-                                    kind.reject(error.to_string());
-                                    return;
-                                }
-                            };
-                            // Capture the original activation's checked source before any
-                            // adoption can replace the desired deployment snapshot.
-                            let source = self.origins[request.consumer()].clone();
-                            let store = self
-                                .persisted
-                                .as_ref()
-                                .expect("persisted mutation")
-                                .1
-                                .clone();
-                            if let Some(ticket) = &mut parent {
-                                ticket.start();
-                            }
-                            let call = Box::new(Call {
-                                parent,
-                                binding,
-                                kind,
-                                method,
-                                input,
-                                scope,
-                                attachments,
-                                capture,
-                                admitted,
-                                bytes,
-                                resources,
-                            });
-                            // Persistence owns no child Execution. Return the exact captured
-                            // call to this owner for final admission after the SQL task ends.
-                            self.jobs.push(Box::pin(async move {
-                                let recorded = store
-                                    .record_application_intent_from(
-                                        &source,
-                                        request.consumer().clone(),
-                                        reference.expect("checked original reference"),
-                                        recovery,
-                                    )
-                                    .await
-                                    .map(Box::new)
-                                    .map_err(|e| format!("caller intent was not confirmed: {e}"));
-                                Done::IntentRecorded {
-                                    call,
-                                    recorded,
-                                    resource,
-                                }
-                            }));
-                            return;
-                        }
                         let execution = execution.expect("accepted execution");
                         let child = child.expect("accepted child scope");
                         let is_subscription = matches!(kind, CallKind::Subscription { .. });
-                        let confirmation = kind.take_confirmation();
+                        let mut confirmation = kind.take_confirmation();
                         if is_subscription {
                             self.observations.insert(
                                 execution.id(),
@@ -1667,17 +1595,56 @@ impl Owner {
                         if let Some(ticket) = &mut parent {
                             ticket.start();
                         }
-                        let local_input = match &mut kind {
-                            CallKind::Mutation { local_input, .. } => local_input.take(),
-                            _ => None,
+                        let (local_input, mut output, mut stream, pending_intent) = match kind {
+                            CallKind::PendingMutation {
+                                local_input,
+                                operation,
+                                recovery,
+                                reply,
+                            } => {
+                                // Capture the original activation's checked source before any
+                                // adoption can replace the desired deployment snapshot.
+                                let source = self.origins[request
+                                    .as_ref()
+                                    .expect("checked original mutation")
+                                    .consumer()]
+                                .clone();
+                                let mutation_kind = CallKind::Mutation {
+                                    local_input: None,
+                                    operation,
+                                    confirmation: None,
+                                    reply,
+                                };
+                                let output_validator =
+                                    execution.value().methods[&method].output.clone();
+                                (
+                                    local_input,
+                                    None,
+                                    None,
+                                    Some((
+                                        source,
+                                        recovery,
+                                        mutation_kind,
+                                        output_validator,
+                                        progress,
+                                    )),
+                                )
+                            }
+                            mut kind => {
+                                let local_input = match &mut kind {
+                                    CallKind::Mutation { local_input, .. } => local_input.take(),
+                                    _ => None,
+                                };
+                                let (output, stream) = kind.accept(
+                                    execution.id(),
+                                    reference.clone(),
+                                    execution.value().methods[&method].output.clone(),
+                                    progress,
+                                    scope.cancellation.clone(),
+                                );
+                                (local_input, Some(output), stream, None)
+                            }
                         };
-                        let (mut output, stream) = kind.accept(
-                            execution.id(),
-                            reference.clone(),
-                            execution.value().methods[&method].output.clone(),
-                            progress,
-                            scope.cancellation.clone(),
-                        );
                         let mut context = Context {
                             stream: stream.clone(),
                             caller: authenticated_caller,
@@ -1738,7 +1705,109 @@ impl Owner {
                             let mut claim = None;
                             let mut operation_store = None;
                             let mut receipt = None;
-                            let dispatched = if let Some(request) = request {
+                            let dispatched = if let Some((
+                                source,
+                                recovery,
+                                mutation_kind,
+                                output_validator,
+                                progress_validator,
+                            )) = pending_intent
+                            {
+                                let request = request.expect("checked original mutation");
+                                if scope.cancellation.is_cancelled() {
+                                    mutation_kind.reject("Host invocation was revoked".into());
+                                    let cleanup = AssertUnwindSafe(scope.finish())
+                                        .catch_unwind()
+                                        .await
+                                        .map_err(|_| "Host service cleanup panicked".to_string())
+                                        .and_then(|result| result.map_err(|e| e.to_string()));
+                                    return Done::Called {
+                                        parent,
+                                        execution,
+                                        result: Err("Host invocation was revoked".into()),
+                                        historical: None,
+                                        consumer,
+                                        caller: Box::new(caller),
+                                        scope: Box::new(scope),
+                                        cleanup,
+                                        receipt: None,
+                                        reply: None,
+                                        _bytes: bytes,
+                                        attachments,
+                                        _resources: resources,
+                                        confirmation: None,
+                                    };
+                                }
+                                let store = store.as_ref().expect("persisted mutation");
+                                let recorded = async {
+                                    let selected = store.operation(request.reference())?;
+                                    let consumer_id = request.consumer().clone();
+                                    let result = selected
+                                        .record_intent_and_dispatch_prepared(
+                                            &source,
+                                            consumer_id,
+                                            recovery,
+                                            request,
+                                        )
+                                        .await;
+                                    operation_store = Some(selected);
+                                    result
+                                }
+                                .await;
+                                match recorded {
+                                    Ok((recorded_intent, dispatch)) => {
+                                        confirmation =
+                                            Some(Confirmation::Recorded(Box::new(recorded_intent)));
+                                        let (accepted_output, accepted_stream) = mutation_kind
+                                            .accept(
+                                                execution.id(),
+                                                reference.clone(),
+                                                output_validator,
+                                                progress_validator,
+                                                scope.cancellation.clone(),
+                                            );
+                                        output = Some(accepted_output);
+                                        stream = accepted_stream;
+                                        context.stream = stream.clone();
+                                        match dispatch {
+                                            OperationDispatch::New(new) => {
+                                                claim = Some(new);
+                                                Ok(())
+                                            }
+                                            OperationDispatch::Existing(observation) => {
+                                                historical = Some(Box::new(observation));
+                                                Ok(())
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        let message =
+                                            format!("caller intent was not confirmed: {error}");
+                                        mutation_kind.reject(message.clone());
+                                        let cleanup = AssertUnwindSafe(scope.finish())
+                                            .catch_unwind()
+                                            .await
+                                            .map_err(|_| "Host service cleanup panicked".to_string())
+                                            .and_then(|result| result.map_err(|e| e.to_string()));
+                                        return Done::Called {
+                                            parent,
+                                            execution,
+                                            result: Err(message),
+                                            historical: None,
+                                            consumer,
+                                            caller: Box::new(caller),
+                                            scope: Box::new(scope),
+                                            cleanup,
+                                            receipt: None,
+                                            reply: None,
+                                            _bytes: bytes,
+                                            attachments,
+                                            _resources: resources,
+                                            confirmation: None,
+                                        };
+                                    }
+                                }
+                            } else if let Some(request) = request {
                                 let store = store.as_ref().expect("persisted mutation");
                                 let dispatched = async {
                                     let selected = store.operation(request.reference())?;
@@ -1816,6 +1885,7 @@ impl Owner {
                                 }
                             };
                             if let Some(stream) = stream { stream.close(); }
+                            let mut deferred_outcome = None;
                             if let Some(claim) = &claim {
                                 let store = operation_store.as_ref().expect("original operation store");
                                 let state_commit = if let Some(state) = state {
@@ -1845,31 +1915,33 @@ impl Owner {
                                         HandlerOutcome::Unknown(diagnostic)
                                     };
                                 }
-                                let recorded = match state_commit {
-                                    Some(Ok(observation)) => Ok(observation),
-                                    Some(Err(error)) if super::completion::state_conflict(&error) => Err(error),
-                                    _ => match &handler {
-                                        HandlerOutcome::Computed => unreachable!("computed completion must settle on its original claim"),
-                                        HandlerOutcome::NotInvoked(_) => store.prevent_operation_before_start(claim).await,
-                                        HandlerOutcome::Returned(result) => {
-                                            let result = match result {
-                                                Ok(value) => OperationResult::Success { value: value.clone() },
-                                                Err(error) => OperationResult::Failure { diagnostic: diagnostic(error) },
-                                            };
-                                            store.record_operation_outcome(claim, OperationOutcome::Returned { result }).await
-                                        }
-                                        HandlerOutcome::Unknown(error) => store.record_operation_outcome(claim, OperationOutcome::Unknown {
-                                            diagnostic: diagnostic(error),
-                                        }).await,
-                                    },
-                                };
-                                receipt = Some(recorded.map_err(|error| operation_failure(
-                                    "operation_outcome", &error, claim.reference(), execution.id(),
-                                )));
+                                let persisted_outcome = operation_outcome(&handler);
+                                if state_commit.is_none()
+                                    && !scope.resources.has_pending()
+                                    && persisted_outcome.is_some()
+                                {
+                                    deferred_outcome = persisted_outcome;
+                                } else {
+                                    let recorded = match state_commit {
+                                        Some(Ok(observation)) => Ok(observation),
+                                        Some(Err(error)) if super::completion::state_conflict(&error) => Err(error),
+                                        _ => match (&handler, persisted_outcome) {
+                                            (HandlerOutcome::Computed, _) => unreachable!("computed completion must settle on its original claim"),
+                                            (HandlerOutcome::NotInvoked(_), _) => store.prevent_operation_before_start(claim).await,
+                                            (_, Some(outcome)) => store.record_operation_outcome(claim, outcome).await,
+                                            _ => unreachable!("returned and unknown handler outcomes always map to an OperationOutcome"),
+                                        },
+                                    };
+                                    receipt = Some(recorded.map_err(|error| operation_failure(
+                                        "operation_outcome", &error, claim.reference(), execution.id(),
+                                    )));
+                                }
                             }
-                            if is_mutation && historical.is_none() {
+                            if is_mutation && historical.is_none() && deferred_outcome.is_none() {
                                 let receipt = receipt.get_or_insert_with(|| Err("operation receipt unavailable; read original reference".into()));
-                                output.publish_receipt(receipt);
+                                if let Some(output) = output.as_mut() {
+                                    output.publish_receipt(receipt);
+                                }
                             }
                             // SQL failures affect receipt knowledge, never whether we drain
                             // the actual executor or independently attempt its cleanup write.
@@ -1887,18 +1959,35 @@ impl Owner {
                                     Ok(()) => OperationCleanup::Confirmed,
                                     Err(error) => OperationCleanup::Failed { diagnostic: diagnostic(error) },
                                 };
-                                let recorded = operation_store.as_ref().expect("original operation store")
-                                    .record_operation_cleanup(claim, settled_cleanup).await
-                                    .map_err(|error| operation_failure(
-                                        "operation_cleanup", &error, claim.reference(), execution.id(),
-                                    ));
-                                // Do not hide an earlier failed/uncertain outcome write with a
-                                // successful cleanup write. Both errors remain observable.
-                                receipt = Some(match (receipt.take().expect("original outcome attempt"), recorded) {
-                                    (Ok(_), recorded) => recorded,
-                                    (Err(error), Ok(_)) => Err(error),
-                                    (Err(outcome), Err(cleanup)) => Err(format!("{outcome}; {cleanup}")),
-                                });
+                                let store = operation_store.as_ref().expect("original operation store");
+                                if let Some(outcome) = deferred_outcome {
+                                    let recorded = store
+                                        .record_operation_outcome_and_cleanup(claim, outcome, settled_cleanup)
+                                        .await
+                                        .map_err(|error| operation_failure(
+                                            "operation_outcome", &error, claim.reference(), execution.id(),
+                                        ));
+                                    receipt = Some(recorded);
+                                    if is_mutation && historical.is_none() {
+                                        let receipt = receipt.get_or_insert_with(|| Err("operation receipt unavailable; read original reference".into()));
+                                        if let Some(output) = output.as_mut() {
+                                            output.publish_receipt(receipt);
+                                        }
+                                    }
+                                } else {
+                                    let recorded = store
+                                        .record_operation_cleanup(claim, settled_cleanup).await
+                                        .map_err(|error| operation_failure(
+                                            "operation_cleanup", &error, claim.reference(), execution.id(),
+                                        ));
+                                    // Do not hide an earlier failed/uncertain outcome write with a
+                                    // successful cleanup write. Both errors remain observable.
+                                    receipt = Some(match (receipt.take().expect("original outcome attempt"), recorded) {
+                                        (Ok(_), recorded) => recorded,
+                                        (Err(error), Ok(_)) => Err(error),
+                                        (Err(outcome), Err(cleanup)) => Err(format!("{outcome}; {cleanup}")),
+                                    });
+                                }
                             }
                             Done::Called { parent, execution, result, historical, consumer, caller: Box::new(caller),
                                 scope: Box::new(scope), cleanup, receipt: receipt.map(Box::new), reply: output, _bytes: bytes, attachments, _resources: resources, confirmation }
@@ -2144,41 +2233,6 @@ impl Owner {
                     let _ = reply.send(result);
                 }
             }
-            Done::IntentRecorded {
-                mut call,
-                recorded,
-                resource,
-            } => {
-                match recorded {
-                    Ok(intent) => {
-                        let CallKind::Mutation { confirmation, .. } = &mut call.kind else {
-                            unreachable!("recording belongs to a mutation")
-                        };
-                        *confirmation = Some(Confirmation::Recorded(intent));
-                        self.command(Command::Call(call));
-                    }
-                    Err(error) => {
-                        let parent = call.parent.take();
-                        let Call {
-                            kind,
-                            attachments,
-                            resources,
-                            bytes,
-                            input,
-                            scope,
-                            ..
-                        } = *call;
-                        drop((attachments, resources, bytes, input, scope));
-                        if let Some(ticket) = parent {
-                            ticket.complete(Ok(()));
-                        }
-                        kind.reject(error);
-                    }
-                }
-                self.runtime
-                    .complete_resource(&resource, Ok(()))
-                    .expect("owned caller intent persistence");
-            }
             Done::Initialized {
                 activation,
                 exports,
@@ -2283,7 +2337,9 @@ impl Owner {
                     // unconfirmed in its own receipt and retained scope.
                     ticket.complete(Ok(()));
                 }
-                reply.send(result, cleanup, receipt.map(|receipt| *receipt));
+                if let Some(reply) = reply {
+                    reply.send(result, cleanup, receipt.map(|receipt| *receipt));
+                }
             }
             Done::IntentLookedUp {
                 consumer,

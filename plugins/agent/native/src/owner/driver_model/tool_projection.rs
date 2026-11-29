@@ -20,27 +20,34 @@
 use super::*;
 use maka_agent_facts::{
     archive::{prepare_imported_source_with_budget, prepare_source_projection},
-    model::prompt_source::source::json,
+    artifact::ToolReturn,
+    model::{
+        ModelToolCall,
+        prompt_source::source::{SourceBytes, json},
+    },
     read::MAX_PAGE_CHARS,
+    tool_output::StoredToolResult,
 };
 use maka_agent_state::{
     artifacts::SessionScope, session_history::tool_result_source::ToolResultSource,
 };
 use maka_model::prompt::ToolOutput;
 
+const MAX_INLINE_REPLAY_BYTES: usize = 8 * 1024;
+
 impl DriverModel {
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn archived_tool_result(
+    pub(super) async fn project_accepted_fact(
         &self,
         reader: &HistorySource<'_>,
         view: &RunView,
         through: u64,
-        id: FactId,
-        fact: &Fact,
-        call: &maka_agent_facts::model::ModelToolCall,
+        original_cells: &BTreeMap<maka_agent_facts::cells::CellId, FrozenCellKnowledge>,
+        fact: &RecordedFact,
+        call: &ModelToolCall,
         vision: bool,
-    ) -> Result<Option<ToolOutput>, RunError> {
-        let Fact::ToolResultAccepted { tool, result, .. } = fact else {
+    ) -> Result<ToolOutput, RunError> {
+        let Fact::ToolResultAccepted { result, .. } = &fact.fact else {
             return Err(RunError::InvalidInput(
                 "archive source is not an accepted tool result".into(),
             ));
@@ -54,44 +61,124 @@ impl DriverModel {
                 RunError::Preparation(error)
             }
         };
-        let selected = reader
+        // Legacy Operation evidence can embed a large receipt alongside the
+        // original return ref. Classify it before any typed decode.
+        let (original, selected) = reader
             .tool_result_reader(view.run, &self.cancellation)
-            .result(fact, result, budget.clone())
+            .result_for_replay(&fact.fact, result, MAX_INLINE_REPLAY_BYTES, budget.clone())
             .await
             .map_err(failed)?;
-        let ToolResultSource::Returned(returned) = selected else {
-            return Ok(None);
+        let inline = if let ToolResultSource::Returned(returned) = selected {
+            let fields = returned.fields(budget.clone()).await.map_err(failed)?;
+            let projection = fields
+                .projection(budget.clone())
+                .await
+                .map_err(failed)?
+                .ok_or_else(|| {
+                    RunError::InvalidInput("original ToolReturn has no projection".into())
+                })?
+                .into_json(budget.clone())
+                .await
+                .map_err(failed)?;
+            let is_error = fields.is_error(budget.clone()).await.map_err(failed)?;
+            let display_budget = fields
+                .display_budget_chars(budget.clone())
+                .await
+                .map_err(failed)?;
+            let archived = prepare_source_projection(
+                fact.id.to_string(),
+                call.id.clone(),
+                call.name.clone(),
+                projection,
+                display_budget.unwrap_or(MAX_PAGE_CHARS),
+                budget.clone(),
+                &self.cancellation,
+            )
+            .await
+            .map_err(failed)?;
+            if let Some(archived) = archived {
+                drop(budget);
+                drop(work);
+                return preparation::project_durable_projection(
+                    reader.media_source(
+                        maka_agent_state::artifacts::ArtifactScope {
+                            owner: view.spec.owner.clone(),
+                            session: view.spec.session_id.clone(),
+                            run: view.run,
+                            through,
+                        }
+                        .into(),
+                    ),
+                    &archived,
+                    is_error,
+                    view.spec.language,
+                    vision,
+                    &self.resources,
+                    &self.cancellation,
+                )
+                .await;
+            }
+            match returned.into_envelope().into_bytes() {
+                SourceBytes::Inline(bytes) => Some(bytes),
+                SourceBytes::Source(_) => None,
+            }
+        } else {
+            None
         };
-        let fields = returned.fields(budget.clone()).await.map_err(failed)?;
-        let projection = fields
-            .projection(budget.clone())
-            .await
-            .map_err(failed)?
-            .ok_or_else(|| RunError::InvalidInput("original ToolReturn has no projection".into()))?
-            .into_json(budget.clone())
-            .await
-            .map_err(failed)?;
-        let is_error = fields.is_error(budget.clone()).await.map_err(failed)?;
-        let display_budget = fields
-            .display_budget_chars(budget.clone())
-            .await
-            .map_err(failed)?;
-        let archived = prepare_source_projection(
-            id.to_string(),
-            tool.call.clone(),
-            call.name.clone(),
-            projection,
-            display_budget.unwrap_or(MAX_PAGE_CHARS),
-            budget,
-            &self.cancellation,
+        drop(budget);
+        drop(work);
+        let evidence = match original.into_bytes() {
+            SourceBytes::Inline(bytes) => serde_json::from_slice(&bytes).map_err(RunError::Json)?,
+            SourceBytes::Source(_) => reader.decode(view.run, result).await?,
+        };
+        self.project_accepted(
+            reader,
+            view,
+            through,
+            original_cells,
+            evidence,
+            vision,
+            inline.as_deref(),
         )
         .await
-        .map_err(failed)?;
-        let Some(archived) = archived else {
-            return Ok(None);
+    }
+
+    pub(super) async fn returned_projection(
+        &self,
+        reader: &HistorySource<'_>,
+        view: &RunView,
+        through: u64,
+        result: &ContentRef,
+        inline: Option<&[u8]>,
+        vision: bool,
+    ) -> Result<ToolOutput, RunError> {
+        let returned: ToolReturn<StoredToolResult> = match inline {
+            Some(bytes) => serde_json::from_slice(bytes).map_err(RunError::Json)?,
+            None => reader.decode(view.run, result).await?,
         };
-        drop(work);
-        let output = preparation::project_durable_projection(
+        returned
+            .validate()
+            .map_err(|_| unsupported("tool-return-envelope-version"))?;
+        let body = match returned.body {
+            StoredToolResult::Inline(body) => *body,
+            StoredToolResult::Operation(body) => {
+                let reply = reader.operation_reply(view.run, &body.operation).await?;
+                body.resolve(reply)
+                    .map_err(|reason| RunError::InvalidInput(reason.into()))?
+            }
+            StoredToolResult::CellCompleted(body) => {
+                let result_ref = body.result_ref().ok_or_else(|| {
+                    RunError::InvalidInput(
+                        "shared cell projection missing completed result ref".into(),
+                    )
+                })?;
+                let obs: maka_agent_facts::cells::CellObservation =
+                    reader.decode(view.run, result_ref).await?;
+                body.resolve(&obs)
+                    .map_err(|reason| RunError::InvalidInput(reason.into()))?
+            }
+        };
+        preparation::project_returned_tool_from(
             reader.media_source(
                 maka_agent_state::artifacts::ArtifactScope {
                     owner: view.spec.owner.clone(),
@@ -101,15 +188,13 @@ impl DriverModel {
                 }
                 .into(),
             ),
-            &archived,
-            is_error,
+            &body,
             view.spec.language,
             vision,
             &self.resources,
             &self.cancellation,
         )
-        .await?;
-        Ok(Some(output))
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -18,7 +18,7 @@
  */
 
 //! Original scoped tool-result bytes and the canonical Accepted/ToolReturn boundary.
-use super::{HistoryCut, SessionHistory, snapshot::Snapshot};
+use super::{HistoryCut, SessionHistory, StoreError, snapshot::Snapshot};
 use maka_agent_facts::{
     cells::CellEvent,
     durable::{ContentRef, Fact, RunId, SCHEMA_VERSION},
@@ -64,6 +64,7 @@ pub enum ToolResultSource {
     Provider(JsonSource),
 }
 pub struct ReturnedToolSource {
+    envelope: JsonSource,
     body: JsonSource,
     reader: Option<ToolResultReader>,
 }
@@ -194,6 +195,10 @@ impl ToolResultSource {
 }
 
 impl ReturnedToolSource {
+    pub fn into_envelope(self) -> JsonSource {
+        self.envelope
+    }
+
     /// Extract the compact v59 `Field::Receipt` string for a `StoredCellReturn`
     /// without materializing large inline results.
     pub async fn compact_cell_receipt(
@@ -590,27 +595,34 @@ impl ToolResultReader {
         }
     }
     pub async fn source(&self, reference: &ContentRef) -> io::Result<JsonSource> {
-        self.cancelled()?;
         // Prove exact Run or imported-message membership before exposing any
         // slice, including an empty source. Snapshot::chunk is closure-scoped.
+        self.with_content(reference, |_| Ok(())).await?;
+        Ok(self.scoped_source(reference))
+    }
+    async fn with_content<T: Send + 'static>(
+        &self,
+        reference: &ContentRef,
+        consume: impl FnOnce(&mut dyn io::Read) -> Result<T, StoreError> + Send + 'static,
+    ) -> io::Result<T> {
+        self.cancelled()?;
         match self.access.as_ref() {
             Access::Live { history, cut, run } => {
-                history.with_content(cut, *run, reference, |_| Ok(())).await
+                history.with_content(cut, *run, reference, consume).await
             }
             Access::Snapshot { snapshot, run } => {
-                snapshot.with_content(*run, reference, |_| Ok(())).await
+                snapshot.with_content(*run, reference, consume).await
             }
             Access::Imported {
                 snapshot,
                 message_ordinal,
             } => {
                 snapshot
-                    .with_imported_content(*message_ordinal, reference, |_| Ok(()))
+                    .with_imported_content(*message_ordinal, reference, consume)
                     .await
             }
         }
-        .map_err(io::Error::other)?;
-        Ok(self.scoped_source(reference))
+        .map_err(io::Error::other)
     }
     fn scoped_source(&self, reference: &ContentRef) -> JsonSource {
         JsonSource::new(SourceBytes::Source(Arc::new(ScopedByteSource {
@@ -826,7 +838,42 @@ impl ToolResultReader {
         reference: &ContentRef,
         budget: Arc<dyn SourceBudget>,
     ) -> io::Result<ToolResultSource> {
-        let mut source = self.source(reference).await?;
+        let source = self.source(reference).await?;
+        self.classify_result(fact, reference, source, None, budget)
+            .await
+    }
+
+    /// Classify the result and retain the original evidence for typed replay.
+    pub async fn result_for_replay(
+        &self,
+        fact: &Fact,
+        reference: &ContentRef,
+        inline_limit: usize,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<(JsonSource, ToolResultSource)> {
+        let original = self
+            .source_with_inline_limit(reference, Some(inline_limit))
+            .await?;
+        let selected = self
+            .classify_result(
+                fact,
+                reference,
+                original.clone(),
+                Some(inline_limit),
+                budget,
+            )
+            .await?;
+        Ok((original, selected))
+    }
+
+    async fn classify_result(
+        &self,
+        fact: &Fact,
+        reference: &ContentRef,
+        mut source: JsonSource,
+        inline_limit: Option<usize>,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<ToolResultSource> {
         let mut returned = matches!(
             fact,
             Fact::LocalToolReturned { .. }
@@ -906,7 +953,9 @@ impl ToolResultReader {
                 || json::text_eq(&kind, "host", budget.clone()).await?
             {
                 let reference = reference_value(present(result)?, &budget).await?;
-                source = self.source(&reference).await?;
+                source = self
+                    .source_with_inline_limit(&reference, inline_limit)
+                    .await?;
                 returned = true;
             } else if json::text_eq(&kind, "observed_operation", budget.clone()).await? {
                 source = self
@@ -919,7 +968,9 @@ impl ToolResultReader {
                     source = present(reply)?.source;
                 } else {
                     let reference = reference_value(result, &budget).await?;
-                    source = self.source(&reference).await?;
+                    source = self
+                        .source_with_inline_limit(&reference, inline_limit)
+                        .await?;
                     returned = true;
                 }
             } else if json::text_eq(&kind, "provider", budget.clone()).await? {
@@ -957,7 +1008,9 @@ impl ToolResultReader {
             }
         }
         if returned {
-            return Self::read_return(source, Some(self.clone()), budget).await;
+            return Ok(ToolResultSource::Returned(
+                Self::read_return(source, Some(self.clone()), budget).await?,
+            ));
         }
         Ok(ToolResultSource::Direct(source))
     }
@@ -967,14 +1020,35 @@ impl ToolResultReader {
         envelope: JsonSource,
         budget: Arc<dyn SourceBudget>,
     ) -> io::Result<ToolResultSource> {
-        Self::read_return(envelope, None, budget).await
+        Ok(ToolResultSource::Returned(
+            Self::read_return(envelope, None, budget).await?,
+        ))
+    }
+
+    async fn source_with_inline_limit(
+        &self,
+        reference: &ContentRef,
+        inline_limit: Option<usize>,
+    ) -> io::Result<JsonSource> {
+        if !inline_limit.is_some_and(|limit| reference.bytes <= limit as u64) {
+            return self.source(reference).await;
+        }
+        let size = reference.bytes as usize;
+        let bytes = self
+            .with_content(reference, move |reader| {
+                let mut bytes = vec![0; size];
+                reader.read_exact(&mut bytes)?;
+                Ok(bytes)
+            })
+            .await?;
+        Ok(JsonSource::new(SourceBytes::Inline(bytes.into())))
     }
 
     async fn read_return(
         envelope: JsonSource,
         reader: Option<Self>,
         budget: Arc<dyn SourceBudget>,
-    ) -> io::Result<ToolResultSource> {
+    ) -> io::Result<ReturnedToolSource> {
         let [version, body] = json::fields(&envelope, &["schemaVersion", "body"], budget.clone())
             .await?
             .try_into()
@@ -982,10 +1056,11 @@ impl ToolResultReader {
         if json::u64_value(&present(version)?.source, budget).await? != u64::from(SCHEMA_VERSION) {
             return Err(invalid("unsupported canonical ToolReturn schema"));
         }
-        Ok(ToolResultSource::Returned(ReturnedToolSource {
+        Ok(ReturnedToolSource {
+            envelope,
             body: present(body)?.source,
             reader,
-        }))
+        })
     }
 
     fn cancelled(&self) -> io::Result<()> {

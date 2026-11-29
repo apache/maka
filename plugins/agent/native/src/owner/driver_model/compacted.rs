@@ -476,6 +476,15 @@ impl DriverModel {
         let sample = history
             .calibration_sample(&source.current, Some(&self.cancellation))
             .await?;
+        self.calibration_from_sample(sample, model, checkpoint)
+    }
+
+    pub(super) fn calibration_from_sample(
+        &self,
+        sample: Option<maka_agent_state::session_history::ModelCalibrationSample>,
+        model: &maka_agent_engine::PreparedModel,
+        checkpoint: Option<&str>,
+    ) -> Result<Option<maka_agent_engine::preparation::Calibration>, RunError> {
         let route = preparation::route_identity(&model.provider)?;
         Ok(sample.and_then(|sample| {
             maka_agent_engine::preparation::Calibration::for_route(

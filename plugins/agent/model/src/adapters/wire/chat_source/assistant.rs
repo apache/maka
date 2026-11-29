@@ -94,7 +94,7 @@ struct Cursor {
 impl Cursor {
     async fn next_part(&mut self) -> io::Result<Option<Vec<F>>> {
         while let Some(part) = self.parts.next().await? {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
             let value = match (&self.mode, part) {
                 (Mode::Text, AssistantRecipe::Text { text, .. })
                 | (Mode::Reasoning, AssistantRecipe::Reasoning { text, .. }) => vec![F::Text(text)],

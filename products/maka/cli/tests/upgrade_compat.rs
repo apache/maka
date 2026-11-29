@@ -2338,9 +2338,11 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
 
         let post_recall = recall_search(&client, &post_nonce).await;
         assert!(
-            serde_json::to_string(&post_recall)
-                .unwrap()
-                .contains(&post_nonce),
+            post_recall["passages"].as_array().unwrap().iter().any(|passage| {
+                passage["session"]["id"] == manifest.primary_session_id
+                    && passage["through"].as_u64().is_some_and(|cut| cut > pre_continuation_through)
+                    && passage["excerpt"].as_str().is_some_and(|excerpt| excerpt.contains(&post_nonce))
+            }),
             "recall did not index post-upgrade continuation: {post_recall}"
         );
 

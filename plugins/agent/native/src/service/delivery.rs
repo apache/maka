@@ -388,12 +388,17 @@ pub(super) async fn watch(
                     .await
                     .map_err(|e| e.to_string())?;
                 preview.committed(&page.items);
-                let mut events = Vec::with_capacity(page.items.len());
+                let mut events: Vec<Delivery> = Vec::with_capacity(page.items.len());
                 for item in page.items {
-                    let source = history
-                        .run_source(item.recorded.run)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let run = item.recorded.run;
+                    let turn_id = match events.last() {
+                        Some(event) if event.run_id == run => event.turn_id.clone(),
+                        _ => {
+                            let source =
+                                history.run_source(run).await.map_err(|e| e.to_string())?;
+                            source.spec.turn_id
+                        }
+                    };
                     let external_settlement = if matches!(
                         item.recorded.fact,
                         Fact::ExternalEffect {
@@ -412,7 +417,7 @@ pub(super) async fn watch(
                     } else {
                         None
                     };
-                    events.push(project(&item, source.spec.turn_id, external_settlement)?);
+                    events.push(project(&item, turn_id, external_settlement)?);
                 }
                 after = page.next.unwrap_or(cut.through_sequence);
                 stale = page.next.is_some();

@@ -51,7 +51,7 @@ const WORDS: usize = 20;
 const RECORD_BYTES: usize = WORDS * 8;
 type Record = [u64; WORDS];
 #[derive(Clone, Copy, Default)]
-struct List {
+pub(super) struct List {
     offset: u64,
     len: usize,
 }
@@ -467,6 +467,12 @@ fn invalid() -> io::Error {
     )
 }
 
+fn logical_prefix() -> Sha256 {
+    let mut prefix = Sha256::new();
+    prefix.update(b"maka.logical-prefix\0");
+    prefix
+}
+
 /// Positions describe bytes only. Storage custody and pinning belong to the caller.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layout {
@@ -477,6 +483,27 @@ pub struct Layout {
     pub identity: String,
     pub breakdown: PreparedContextBreakdown,
 }
+impl Layout {
+    pub(crate) async fn prefix_identity(
+        &self,
+        arena: &CaptureArena,
+        messages: usize,
+    ) -> io::Result<Option<String>> {
+        if messages == 0 || messages > self.message_count {
+            return Ok(None);
+        }
+        if messages == self.message_count {
+            return Ok(Some(self.identity.clone()));
+        }
+        let owner = Arc::new(());
+        let slot = self.index_offset + (messages as u64 - 1) * 8;
+        let record = u64::from_le_bytes(arena.read_control_owned(slot, owner.clone()).await?);
+        let root = arena
+            .read_control_owned::<32>(record + 15 * 8, owner)
+            .await?;
+        Ok(Some(hex::encode(root)))
+    }
+}
 pub(crate) struct CapturedPrompt {
     pub prompt: Prompt,
     pub layout: Layout,
@@ -485,6 +512,25 @@ pub(crate) struct CapturedPrompt {
     pub media_arena: Option<CaptureArena>,
     pub media_entries: Vec<ExternalMediaEntry>,
 }
+
+/// Self-contained pre-system canonical prompt arena snapshot that can seed a
+/// successor step in O(1) without re-indexing prior messages.
+pub struct PromptPrefixState {
+    pub(crate) bytes: Arc<Vec<u8>>,
+    count: usize,
+    tail: u64,
+    last_non_system_stable: Option<bool>,
+    mcp: McpSet,
+    prefix: Sha256,
+    breakdown: PreparedContextBreakdown,
+}
+
+impl PromptPrefixState {
+    pub fn heap_bytes(&self) -> usize {
+        self.bytes.capacity() + std::mem::size_of::<Self>()
+    }
+}
+
 pub(crate) struct Builder {
     store: Store,
     cancellation: CancellationToken,
@@ -534,8 +580,6 @@ impl Builder {
     ) -> io::Result<Self> {
         let owner: Arc<dyn Send + Sync> =
             Arc::new(preparation.plan_directory(Self::resident_bytes())?);
-        let mut prefix = Sha256::new();
-        prefix.update(b"maka.logical-prefix\0");
         Ok(Self {
             store: Store {
                 arena,
@@ -549,7 +593,7 @@ impl Builder {
             tail: u64::MAX,
             last_non_system_stable: None,
             mcp: McpSet::default(),
-            prefix,
+            prefix: logical_prefix(),
             breakdown: PreparedContextBreakdown::default(),
         })
     }
@@ -559,6 +603,43 @@ impl Builder {
     pub fn needs_continuation_cue(&self) -> bool {
         self.last_non_system_stable == Some(false)
     }
+    pub fn has_media(&self) -> bool {
+        self.breakdown.counts.media != 0
+    }
+    pub async fn snapshot_prefix(&self) -> io::Result<Option<PromptPrefixState>> {
+        if self.has_media() || !matches!(self.store.media, MediaBacking::None) || self.count == 0 {
+            return Ok(None);
+        }
+        let Some(bytes) = self.store.arena.snapshot_resident().await? else {
+            return Ok(None);
+        };
+        Ok(Some(PromptPrefixState {
+            bytes,
+            count: self.count,
+            tail: self.tail,
+            last_non_system_stable: self.last_non_system_stable,
+            mcp: self.mcp,
+            prefix: self.prefix.clone(),
+            breakdown: self.breakdown.clone(),
+        }))
+    }
+    pub async fn from_prefix(
+        arena: CaptureArena,
+        resources: ModelPreparationResources,
+        preparation: Arc<RequestPreparation>,
+        cancellation: CancellationToken,
+        state: &PromptPrefixState,
+    ) -> io::Result<Self> {
+        arena.append_prefix_bytes(state.bytes.clone()).await?;
+        let mut builder = Self::new(arena, resources, preparation, cancellation)?;
+        builder.count = state.count;
+        builder.tail = state.tail;
+        builder.last_non_system_stable = state.last_non_system_stable;
+        builder.mcp = state.mcp;
+        builder.prefix = state.prefix.clone();
+        builder.breakdown = state.breakdown.clone();
+        Ok(builder)
+    }
     pub fn resident_bytes() -> usize {
         std::mem::size_of::<Self>() + std::mem::size_of::<Directory>() + 4096
     }
@@ -566,10 +647,15 @@ impl Builder {
         self.check()?;
         let budget = self.acquire_budget().await?;
         let buffer = budget.allocate(4096).await?;
+        // The exact length lets a small message that fits the resident prefix
+        // be copied inline instead of dispatching a blocking job.
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, &message).map_err(io::Error::other)?;
+        let bytes = counter.0;
         let range = self
             .store
             .arena
-            .with_writer(move |writer| {
+            .with_bounded_writer(bytes, bytes, move |writer| {
                 let start = writer.position();
                 let mut output = BufferedWriter {
                     writer,
@@ -650,33 +736,17 @@ impl Builder {
             preserve_decisions(&store, record, original, &budget, &self.cancellation).await?;
         }
         let recipe = MessageRecipe::decode(&store, record).await?;
-        let description = super::measure_source::describe_backed(
-            recipe,
-            &budget,
-            self.store.owner.clone(),
-            &self.cancellation,
-            &store,
-        )
-        .await?;
-        let names = index_identifiers(
-            &store,
-            description.local_tool_names.as_ref(),
-            &budget,
-            &self.cancellation,
-        )
-        .await?;
-        let settled = index_identifiers(
-            &store,
-            description.settled_tool_call_ids.as_ref(),
-            &budget,
-            &self.cancellation,
-        )
-        .await?;
+        let description =
+            super::measure_source::describe_backed(&recipe, &budget, &self.cancellation, &store)
+                .await?;
+        let names = description.local_tool_names;
+        let settled = description.settled_tool_call_ids;
         record[6] = names.offset;
         record[7] = names.len as u64;
         record[8] = settled.offset;
         record[9] = settled.len as u64;
-        let message_role = role(record[2])?;
+        let description = description.measurement;
+        let message_role = description.role;
         if message_role != MessageRole::System {
             self.last_non_system_stable = Some(
                 matches!(message_role, MessageRole::User | MessageRole::Tool)
@@ -697,26 +767,69 @@ impl Builder {
         Ok(())
     }
     pub async fn finish_captured(self) -> io::Result<CapturedPrompt> {
+        self.finish_with_system(None).await.map(|(body, _)| body)
+    }
+
+    pub async fn finish_with_system(
+        mut self,
+        system: Option<&MessageRecipe>,
+    ) -> io::Result<(CapturedPrompt, Option<Layout>)> {
         self.check()?;
         let count = self.count;
         let mut tail = self.tail;
+        let identity = hex::encode(self.prefix.clone().finalize());
+        let breakdown = self.breakdown.clone();
+        let system = if let Some(recipe) = system {
+            self.append_recipe(recipe).await?;
+            Some(self.tail)
+        } else {
+            None
+        };
+        let frozen_count = self.count;
         let cancellation = self.cancellation.clone();
-        let (index_offset, byte_len) = self
+        let (table, byte_len, frozen_identity) = self
             .store
             .arena
             .with_writer(move |writer| {
-                let bytes = (count as u64).checked_mul(8).ok_or_else(overflow)?;
+                let bytes = (frozen_count as u64).checked_mul(8).ok_or_else(overflow)?;
                 let table = writer.reserve_zeroed(bytes)?.start;
+                let body_offset = table + u64::from(system.is_some()) * 8;
                 for index in (0..count).rev() {
                     if cancellation.is_cancelled() {
                         return Err(crate::preparation_cancelled("prompt indexing cancelled"));
                     }
-                    writer.write_at(table + index as u64 * 8, &tail.to_le_bytes())?;
+                    writer.write_at(body_offset + index as u64 * 8, &tail.to_le_bytes())?;
                     let mut previous = [0; 8];
                     writer.read_exact_at(tail + 19 * 8, &mut previous)?;
                     tail = u64::from_le_bytes(previous);
                 }
-                Ok((table, writer.position()))
+                // Replay determines the System text. Its record is written last, but
+                // the frozen index and commitment chain put it first.
+                let frozen_identity = if let Some(system) = system {
+                    writer.write_at(table, &system.to_le_bytes())?;
+                    let mut prefix = logical_prefix();
+                    let mut previous = u64::MAX;
+                    for index in 0..frozen_count {
+                        if cancellation.is_cancelled() {
+                            return Err(crate::preparation_cancelled("prompt indexing cancelled"));
+                        }
+                        let mut offset = [0; 8];
+                        writer.read_exact_at(table + index as u64 * 8, &mut offset)?;
+                        let offset = u64::from_le_bytes(offset);
+                        let mut commitment = [0; 32];
+                        writer.read_exact_at(offset + 11 * 8, &mut commitment)?;
+                        prefix.update(commitment);
+                        let mut link = [0; 40];
+                        link[..32].copy_from_slice(&prefix.clone().finalize());
+                        link[32..].copy_from_slice(&previous.to_le_bytes());
+                        writer.write_at(offset + 15 * 8, &link)?;
+                        previous = offset;
+                    }
+                    Some(hex::encode(prefix.finalize()))
+                } else {
+                    None
+                };
+                Ok((table, writer.position(), frozen_identity))
             })
             .await?;
         self.store.arena.seal().await?;
@@ -734,12 +847,20 @@ impl Builder {
         };
         let layout = Layout {
             version,
-            message_count: self.count,
-            index_offset,
+            message_count: count,
+            index_offset: table + u64::from(system.is_some()) * 8,
             byte_len,
-            identity: hex::encode(self.prefix.finalize()),
-            breakdown: self.breakdown,
+            identity,
+            breakdown,
         };
+        let frozen_layout = frozen_identity.map(|identity| Layout {
+            version: 3,
+            message_count: frozen_count,
+            index_offset: table,
+            byte_len,
+            identity,
+            breakdown: self.breakdown,
+        });
         let mut store = self.store;
         store.inspection = false;
         let bytes = store.bytes(0..byte_len);
@@ -749,14 +870,17 @@ impl Builder {
             .checked_add(media_dir_bytes)
             .and_then(|bytes| bytes.checked_add(arena_bytes))
             .ok_or_else(overflow)?;
-        Ok(CapturedPrompt {
-            prompt,
-            layout,
-            bytes,
-            resident_bytes,
-            media_arena,
-            media_entries,
-        })
+        Ok((
+            CapturedPrompt {
+                prompt,
+                layout,
+                bytes,
+                resident_bytes,
+                media_arena,
+                media_entries,
+            },
+            frozen_layout,
+        ))
     }
 }
 /// Verify every external media record in the prompt directory against `expected_media`
@@ -1107,6 +1231,17 @@ impl RecipeCursor<MessageMetadata> for MetadataCursor {
             self.index += 1;
             Ok(Some(result))
         })
+    }
+}
+
+struct ByteCounter(usize);
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

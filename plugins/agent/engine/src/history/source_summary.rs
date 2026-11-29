@@ -273,7 +273,7 @@ async fn lossy(
                 }
             }
         }
-        tokio::task::yield_now().await;
+        tokio::task::coop::consume_budget().await;
     }
     Ok(result)
 }

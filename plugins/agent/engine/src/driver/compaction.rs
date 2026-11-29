@@ -60,6 +60,29 @@ fn compaction_timing(evidence: &RequestContextEvidence) -> (bool, bool) {
     }
 }
 
+// This subset has no pre-attempt compaction work in model_level.
+pub(super) fn ordinary_main(view: &RunView, prepared: &crate::ports::PreparedStep) -> bool {
+    let request = &prepared.request;
+    if request.accounting.purpose != ModelPurpose::Main
+        || request.compaction_recovery.is_some()
+        || view.baseline.is_some()
+        || view.proactive_summary.is_some()
+        || view
+            .current_attempt
+            .and_then(|id| view.attempts.get(&id))
+            .is_some_and(|attempt| attempt.compactable_overflow())
+    {
+        return false;
+    }
+    prepared
+        .contents
+        .iter()
+        .find(|blob| blob.reference() == &request.provenance)
+        .and_then(ContentBlob::memory_bytes)
+        .and_then(|bytes| serde_json::from_slice::<RequestContextEvidence>(bytes).ok())
+        .is_some_and(|evidence| compaction_timing(&evidence) == (false, false))
+}
+
 impl Engine {
     pub(super) async fn model_level(
         &self,

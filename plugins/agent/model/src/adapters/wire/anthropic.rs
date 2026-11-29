@@ -152,7 +152,7 @@ pub(super) async fn sort_source_identities(values: &mut Vec<[u8; 32]>) {
         sift(values, root, len);
         work += 1;
         if work.is_multiple_of(QUANTUM) {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
         }
     }
     for end in (1..len).rev() {
@@ -160,7 +160,7 @@ pub(super) async fn sort_source_identities(values: &mut Vec<[u8; 32]>) {
         sift(values, 0, end);
         work += 1;
         if work.is_multiple_of(QUANTUM) {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
         }
     }
     let mut kept = 0;
@@ -172,7 +172,7 @@ pub(super) async fn sort_source_identities(values: &mut Vec<[u8; 32]>) {
         }
         work += 1;
         if work.is_multiple_of(QUANTUM) {
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
         }
     }
     values.truncate(kept);

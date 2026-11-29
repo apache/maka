@@ -725,7 +725,7 @@ impl Query for ReadCalibration {
         IndexedRead::from_result(read_calibration(c, &self.0, &self.1))
     }
 }
-fn read_calibration(
+pub(crate) fn read_calibration(
     c: &Connection,
     history: &SessionHistory,
     cut: &HistoryCut,

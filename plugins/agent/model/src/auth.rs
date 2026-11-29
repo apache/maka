@@ -43,7 +43,7 @@ pub enum ProviderAuth {
     },
 }
 
-pub(crate) async fn resolve(auth: &mut ProviderAuth) -> Result<(), ModelError> {
+pub(crate) async fn resolve(auth: &mut ProviderAuth) -> Result<bool, ModelError> {
     if let ProviderAuth::Bound { resolver, .. } = auth {
         let resolved = resolver.resolve().await?;
         if matches!(resolved, ProviderAuth::Bound { .. }) {
@@ -52,6 +52,7 @@ pub(crate) async fn resolve(auth: &mut ProviderAuth) -> Result<(), ModelError> {
             ));
         }
         *auth = resolved;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }

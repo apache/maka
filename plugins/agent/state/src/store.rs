@@ -279,9 +279,17 @@ impl Domain {
             run,
             domain: self.clone(),
             current: RwLock::new(Weak::new()),
+            last_revision: std::sync::atomic::AtomicU64::new(0),
         });
         slots.insert(run, Arc::downgrade(&slot));
         Ok(slot)
+    }
+
+    fn live_slot(&self, run: RunId) -> Option<Arc<RunSlot>> {
+        self.slots
+            .lock()
+            .ok()
+            .and_then(|slots| slots.get(&run).and_then(Weak::upgrade))
     }
 
     async fn current_ticket(&self, run: RunId) -> Result<Option<Arc<Ticket>>, StoreError> {
@@ -306,6 +314,9 @@ struct RunSlot {
     /// acquiring the lock leaves the prior driver intact and acquiring the lock
     /// swaps and retires the prior driver within the same poll.
     current: RwLock<Weak<Ticket>>,
+    /// Best-effort latest committed revision used only to pre-encode late/unpinned
+    /// facts off the writer thread; sql::append verifies exact revision match.
+    last_revision: std::sync::atomic::AtomicU64,
 }
 impl Drop for RunSlot {
     fn drop(&mut self) {
@@ -418,6 +429,18 @@ pub struct Store {
     data: DataWriter,
     domain: DriverDomain,
 }
+pub struct ProviderToolLookup {
+    pub attempt: ModelAttemptId,
+    pub call_id: String,
+}
+
+pub struct LiveAuthority<T> {
+    pub verified_spec: Option<(RunSpec, ContentRef)>,
+    pub session: Option<maka_event_log::sessions::SessionRecord<T>>,
+    pub provider_tool: Option<(Option<crate::fold::Attempt>, Option<crate::fold::Tool>)>,
+    pub memory_reads: Option<Result<crate::memory::reads::ReadAuthority, String>>,
+}
+
 impl Store {
     pub fn prepare_admission(
         &self,
@@ -586,12 +609,20 @@ impl Store {
         contents: Vec<ContentBlob>,
         writes: Vec<maka_agent_facts::event::ProjectionArtifactWrite>,
     ) -> Result<Commit, StoreError> {
+        let slot = self.domain.inner.live_slot(run);
+        let hint_revision = slot.as_ref().and_then(|s| {
+            let rev = s.last_revision.load(std::sync::atomic::Ordering::Relaxed);
+            (rev > 0).then_some(rev)
+        });
         self.data
             .write(ObserveArtifacts(Append {
                 run,
                 expected: None,
+                hint_revision,
+                slot,
                 changes,
                 contents,
+                precomputed_facts: Vec::new(),
                 steering: None,
                 mode: Mode::Late,
                 artifacts: crate::artifacts::ArtifactBatch::new(writes),
@@ -608,8 +639,11 @@ impl Store {
         self.data.prepare(Append {
             run,
             expected: Some(head),
+            hint_revision: None,
+            slot: self.domain.inner.live_slot(run),
             changes,
             contents,
+            precomputed_facts: Vec::new(),
             steering: None,
             mode: Mode::Control,
             artifacts: Default::default(),
@@ -707,6 +741,36 @@ impl Store {
     }
     pub async fn driver_frontier(&self, claim: &DriverClaim) -> Result<RunView, StoreError> {
         self.read_driver(claim, DriverRead::Execute).await
+    }
+    /// Validate live business driver authority, Run spec identity, visible Session
+    /// record, optional Provider tool obligation, optional memory reads, and optional
+    /// Run-owned content reference in a single shared-Root SQLite read snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_live_authority<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        claim: &DriverClaim,
+        allow_stopped: bool,
+        expected_spec: Option<ContentRef>,
+        session_id: String,
+        provider_tool: Option<ProviderToolLookup>,
+        check_memory_reads: bool,
+        verify_owned: Option<ContentRef>,
+    ) -> Result<LiveAuthority<T>, StoreError> {
+        if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
+            return Err(invalid("foreign driver claim"));
+        }
+        self.data
+            .query(CheckLiveAuthority::<T> {
+                claim: claim.clone(),
+                allow_stopped,
+                expected_spec,
+                session_id,
+                provider_tool,
+                check_memory_reads,
+                verify_owned,
+                _session: std::marker::PhantomData,
+            })
+            .await
     }
     /// Read original obligations after Stop through the same current physical claim.
     /// This does not authorize new admission or dispatch.
@@ -920,8 +984,43 @@ impl Store {
             .write(Append {
                 run: claim.run(),
                 expected: Some(head),
+                hint_revision: None,
+                slot: Some(claim.ticket.slot.clone()),
                 changes,
                 contents,
+                precomputed_facts: Vec::new(),
+                steering: None,
+                artifacts: Default::default(),
+                mode: Mode::Driver(claim.clone()),
+            })
+            .await
+    }
+    /// Atomically commit a completed tool's original return/observation together
+    /// with its canonical ToolResultAccepted under a live driver claim.
+    /// Rejects cleanly if Stop, steering, risk cancellation, finish, or blockers raced.
+    pub async fn append_driver_result(
+        &self,
+        claim: &DriverClaim,
+        changes: Vec<Change>,
+        contents: Vec<ContentBlob>,
+    ) -> Result<Commit, StoreError> {
+        if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
+            return Err(invalid("foreign driver claim"));
+        }
+        let rev = claim
+            .ticket
+            .slot
+            .last_revision
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.data
+            .write(Append {
+                run: claim.run(),
+                expected: None,
+                hint_revision: (rev > 0).then_some(rev),
+                slot: Some(claim.ticket.slot.clone()),
+                changes,
+                contents,
+                precomputed_facts: Vec::new(),
                 steering: None,
                 artifacts: Default::default(),
                 mode: Mode::Driver(claim.clone()),
@@ -943,8 +1042,11 @@ impl Store {
             .write(Append {
                 run: claim.run(),
                 expected: Some(head),
+                hint_revision: None,
+                slot: Some(claim.ticket.slot.clone()),
                 changes,
                 contents,
+                precomputed_facts: Vec::new(),
                 steering: Some(consume),
                 artifacts: Default::default(),
                 mode: Mode::Driver(claim.clone()),
@@ -964,8 +1066,11 @@ impl Store {
             .write(Append {
                 run,
                 expected: Some(head),
+                hint_revision: None,
+                slot: self.domain.inner.live_slot(run),
                 changes,
                 contents,
+                precomputed_facts: Vec::new(),
                 steering: None,
                 artifacts: Default::default(),
                 mode: Mode::Control,
@@ -1000,12 +1105,24 @@ impl Store {
         changes: Vec<Change>,
         contents: Vec<ContentBlob>,
     ) -> Result<Commit, StoreError> {
+        let slot = self.domain.inner.live_slot(run);
+        let hint_revision = if expected.is_none() {
+            slot.as_ref().and_then(|s| {
+                let rev = s.last_revision.load(std::sync::atomic::Ordering::Relaxed);
+                (rev > 0).then_some(rev)
+            })
+        } else {
+            None
+        };
         self.data
             .write(Append {
                 run,
                 expected,
+                hint_revision,
+                slot,
                 changes,
                 contents,
+                precomputed_facts: Vec::new(),
                 steering: None,
                 artifacts: Default::default(),
                 mode: Mode::Late,
@@ -1138,7 +1255,7 @@ impl Statement for Handoff {
         held.extend(self.next.retain());
         held
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let closed = self.close.execute(c)?;
         let admitted = self.next.execute(c)?;
         Ok(Prepared {
@@ -1147,7 +1264,7 @@ impl Statement for Handoff {
             notification: closed.notification.combine(admitted.notification),
         })
     }
-    fn committed(_: ()) {}
+    fn committed(_: Self::Value) {}
     fn isolated_rejection(error: &StoreError) -> bool {
         Admit::isolated_rejection(error)
     }
@@ -1175,6 +1292,8 @@ impl Store {
             close: Append {
                 run: claim.run(),
                 expected: Some(head),
+                hint_revision: None,
+                slot: Some(claim.ticket.slot.clone()),
                 changes: vec![
                     Change::new(
                         Fact::ContextCompacted {
@@ -1191,6 +1310,7 @@ impl Store {
                     ),
                 ],
                 contents: vec![baseline],
+                precomputed_facts: Vec::new(),
                 steering: None,
                 mode: Mode::Driver(claim.clone()),
                 artifacts: Default::default(),
@@ -1202,6 +1322,16 @@ impl Store {
 
 struct Admit(Admission);
 impl Statement for Admit {
+    const PREPARE_OFF_THREAD: bool = true;
+    fn needs_prepare(&self) -> bool {
+        self.0.contents.iter().any(ContentBlob::needs_encode)
+    }
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        for blob in &mut self.0.contents {
+            blob.prepare_encoded()?;
+        }
+        Ok(self)
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![Arc::new((self.0.contents.clone(), self.0.guard.clone()))]
     }
@@ -1240,19 +1370,59 @@ pub(crate) enum Mode {
 struct Append {
     run: RunId,
     expected: Option<Head>,
+    hint_revision: Option<u64>,
+    slot: Option<Arc<RunSlot>>,
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
+    precomputed_facts: Vec<(u64, ContentBlob)>,
     steering: Option<crate::queue::Consume>,
     mode: Mode,
     artifacts: crate::artifacts::ArtifactBatch,
 }
 impl Statement for Append {
+    const PREPARE_OFF_THREAD: bool = true;
+    fn needs_prepare(&self) -> bool {
+        ((self.expected.is_some() || self.hint_revision.is_some()) && !self.changes.is_empty())
+            || self.contents.iter().any(ContentBlob::needs_encode)
+    }
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        for blob in &mut self.contents {
+            blob.prepare_encoded()?;
+        }
+        if let Some(mut next_rev) = self
+            .expected
+            .map(|head| head.revision)
+            .or(self.hint_revision)
+            && !self.changes.is_empty()
+        {
+            let mut prepared = Vec::with_capacity(self.changes.len());
+            for change in &self.changes {
+                let Some(rev) = next_rev.checked_add(1) else {
+                    break;
+                };
+                next_rev = rev;
+                let recorded = RecordedFact {
+                    schema_version: SCHEMA_VERSION,
+                    id: change.id,
+                    run: self.run,
+                    revision: rev,
+                    at: change.at,
+                    fact: change.fact.clone(),
+                };
+                let mut blob = ContentBlob::json(&recorded)?;
+                blob.prepare_encoded()?;
+                prepared.push((rev, blob));
+            }
+            self.precomputed_facts = prepared;
+        }
+        Ok(self)
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![Arc::new(self.contents.clone())]
     }
     type Value = Commit;
     type Output = Commit;
-    fn execute(self, connection: &Connection) -> Result<Prepared<Commit>, StoreError> {
+    fn execute(self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         // The per-Run slot lock orders takeover with SQL admission without serializing other Runs.
         let _current_guard = match &self.mode {
             Mode::Driver(claim) => {
@@ -1272,11 +1442,16 @@ impl Statement for Append {
             &self.changes,
             sql::AppendMaterial {
                 contents: self.contents,
+                precomputed_facts: self.precomputed_facts,
                 artifacts: &self.artifacts,
             },
             &self.mode,
             self.steering.as_ref(),
         )?;
+        if let Some(slot) = &self.slot {
+            slot.last_revision
+                .fetch_max(value.head.revision, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut notification = sql::notification(connection, self.run, changed)?;
         if changed {
             let finished = value.facts.iter().any(|fact| {
@@ -1316,7 +1491,7 @@ impl Statement for Append {
             notification,
         })
     }
-    fn committed(value: Commit) -> Commit {
+    fn committed(value: Self::Value) -> Commit {
         value
     }
     fn isolated_rejection(error: &StoreError) -> bool {
@@ -1562,6 +1737,60 @@ impl Query for ReadDriver {
     }
 }
 
+struct CheckLiveAuthority<T> {
+    claim: DriverClaim,
+    allow_stopped: bool,
+    expected_spec: Option<ContentRef>,
+    session_id: String,
+    provider_tool: Option<ProviderToolLookup>,
+    check_memory_reads: bool,
+    verify_owned: Option<ContentRef>,
+    _session: std::marker::PhantomData<fn() -> T>,
+}
+impl<T: serde::de::DeserializeOwned + Send + 'static> Query for CheckLiveAuthority<T> {
+    type Output = LiveAuthority<T>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let current = self.claim.ticket.slot.current.blocking_read();
+        if !Weak::ptr_eq(&current, &Arc::downgrade(&self.claim.ticket)) {
+            return Err(invalid("superseded driver claim"));
+        }
+        if self.claim.purpose() != DriverPurpose::Business {
+            return Err(invalid("Run is no longer executable"));
+        }
+        let run = self.claim.run();
+        let verified_spec =
+            sql::check_live_header(c, run, self.allow_stopped, self.expected_spec.as_ref())?;
+        let session = maka_event_log::sessions::read_visible_session::<T>(c, &self.session_id)?;
+        let provider_tool = match self.provider_tool {
+            Some(lookup) => Some(sql::read_provider_tool_state(
+                c,
+                run,
+                lookup.attempt,
+                &lookup.call_id,
+            )?),
+            None => None,
+        };
+        let memory_reads = if self.check_memory_reads {
+            match crate::memory::reads::check_reads(c, run) {
+                Ok(reads) => Some(Ok(reads)),
+                Err(StoreError::InvalidTransition(message)) => Some(Err(message)),
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        if let Some(owned) = &self.verify_owned {
+            sql::verify_owned_content(c, run, owned)?;
+        }
+        Ok(LiveAuthority {
+            verified_spec,
+            session,
+            provider_tool,
+            memory_reads,
+        })
+    }
+}
+
 struct ReadModelItems {
     run: RunId,
     attempt: ModelAttemptId,
@@ -1577,7 +1806,7 @@ impl Query for ReadModelItems {
 
 struct ObserveArtifacts(Append);
 impl Statement for ObserveArtifacts {
-    type Value = Commit;
+    type Value = <Append as Statement>::Value;
     type Output = Commit;
     const PREPARE_OFF_THREAD: bool = true;
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
@@ -1585,13 +1814,14 @@ impl Statement for ObserveArtifacts {
     }
     fn prepare(mut self) -> Result<Self, StoreError> {
         self.0.artifacts = self.0.artifacts.prepare()?;
+        self.0 = self.0.prepare()?;
         Ok(self)
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Commit>, StoreError> {
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.0.execute(c)
     }
-    fn committed(value: Commit) -> Commit {
-        value
+    fn committed(value: Self::Value) -> Commit {
+        Append::committed(value)
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         Admit::isolated_rejection(error)
@@ -1643,6 +1873,7 @@ impl Statement for StopRun {
             &[self.change],
             sql::AppendMaterial {
                 contents: Vec::new(),
+                precomputed_facts: Vec::new(),
                 artifacts: &Default::default(),
             },
             &Mode::Control,

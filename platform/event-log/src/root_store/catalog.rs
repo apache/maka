@@ -36,9 +36,13 @@ fn invalid(message: &str) -> StoreError {
 
 /// Unpublished creations and retired Sessions never enter the live catalog.
 pub(crate) fn session_visible(db: &SqliteConnection, id: &str) -> Result<bool, StoreError> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM session_control s JOIN session_creations r ON r.session_id=s.id
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM session_control s JOIN session_creations r ON r.session_id=s.id
         WHERE s.id=?1 AND r.ready=1 AND r.visible=1
-        AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1))", rusqlite::params![id], |row| row.get(0))?)
+        AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1))",
+        )?
+        .query_row(rusqlite::params![id], |row| row.get(0))?)
 }
 
 pub(crate) fn require_snapshot(db: &SqliteConnection, expected: i64) -> Result<(), StoreError> {

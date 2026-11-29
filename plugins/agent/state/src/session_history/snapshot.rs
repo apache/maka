@@ -135,7 +135,7 @@ impl SessionHistory {
             ))
             .await?;
         let snapshot = self.bind_captured_snapshot(request.id, manifest);
-        snapshot.ensure_navigation(stop).await?;
+        Box::pin(snapshot.ensure_navigation(stop)).await?;
         Ok(snapshot)
     }
     pub async fn capture_snapshot_guarded(

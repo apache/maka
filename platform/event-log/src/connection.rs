@@ -53,7 +53,7 @@ pub trait Query: Send + 'static {
     fn execute(self, connection: &Connection) -> Result<Self::Output, StoreError>;
 }
 
-const WRITE_CAPACITY: usize = 32;
+const WRITE_CAPACITY: usize = 128;
 
 fn pure_reader_count() -> usize {
     std::thread::available_parallelism().map_or(4, |count| count.get().clamp(4, 8))
@@ -159,6 +159,10 @@ impl OpenOptions {
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.set_prepared_statement_cache_capacity(100);
         crate::content::register_sql_functions(&connection)?;
+        if !self.local() {
+            let cache_kib: i64 = if self.read_only { -4096 } else { -16384 };
+            connection.pragma_update(None, "cache_size", cache_kib)?;
+        }
         for (name, value) in &self.pragmas {
             connection.pragma_update(None, name, value)?;
         }
@@ -756,11 +760,10 @@ impl WriterIngress {
                 .map_err(|_| StoreError::ConnectionClosed)?,
         );
         let (reply, result) = oneshot::channel();
+        let off_thread = S::PREPARE_OFF_THREAD && statement.needs_prepare();
         let pending =
             crate::writeback::Pending::new(statement, commits, reply, self.failures.clone());
-        if S::PREPARE_OFF_THREAD
-            && let Some(preparations) = &self.preparations
-        {
+        if off_thread && let Some(preparations) = &self.preparations {
             let (prepared, ready) = oneshot::channel();
             self.jobs
                 .send(Envelope {

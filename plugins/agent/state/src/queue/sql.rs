@@ -1210,7 +1210,7 @@ fn steering_entries(
     .collect()
 }
 
-pub(super) fn read(c: &Connection, session: &str, run: Option<RunId>) -> Result<Queue, StoreError> {
+pub(crate) fn read(c: &Connection, session: &str, run: Option<RunId>) -> Result<Queue, StoreError> {
     id(session)?;
     let entries = if let Some(run) = run {
         steering_entries(c, session, run, -1)?

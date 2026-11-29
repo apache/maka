@@ -38,7 +38,7 @@ rustc-wrapper = ""
 # concurrent WAL readers and the writer do not serialize on sqlite3Malloc
 # without relying on a racy runtime sqlite3_config() call.
 [env]
-LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0"
+LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0 SQLITE_STMTJRNL_SPILL=4194304 SQLITE_DISABLE_PAGECACHE_OVERFLOW_STATS"
 
 # MXC's release build otherwise enables Required ETW diagnostics independently
 # of the per-request telemetry preference. Use the SDK's unrouted build.

@@ -301,6 +301,58 @@ impl PreparedPrompt {
         wire::compile(self, language, provider, options, tools, cancellation).await
     }
 
+    pub(crate) async fn prepare_chat_prefix(
+        &mut self,
+        settings: &crate::preparation::PromptSettings<'_>,
+        tools: &[Arc<maka_model::ToolDefinition>],
+        prior: Option<maka_model::ChatWirePrefix>,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<maka_model::ChatWirePrefix>, crate::RunError> {
+        let recipes = self
+            .recipes()
+            .expect("shared snapshot has canonical recipes");
+        let resources = self
+            .resources()
+            .expect("shared snapshot has resources")
+            .clone();
+        let encoding = maka_model::WireEncoding::new(
+            settings.language,
+            settings.provider,
+            settings.options,
+            tools,
+        )?;
+        let prepared = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(crate::RunError::Cancelled),
+            prepared = maka_model::ChatWirePrefix::prepare(&encoding, recipes, resources, prior) => prepared?,
+        };
+        let Some((prefix, wire)) = prepared else {
+            return Ok(None);
+        };
+        let peak = self
+            .resident_bytes()
+            .checked_add(self.overlay_bytes())
+            .ok_or_else(|| std::io::Error::other("request source allocation overflow"))?;
+        if cancellation.is_cancelled() {
+            return Err(crate::RunError::Cancelled);
+        }
+        if !self
+            .preparation
+            .as_ref()
+            .expect("shared snapshot has a staging account")
+            .try_promote(peak)?
+        {
+            return Ok(None);
+        }
+        self.wire = Some(maka_agent_facts::model::prompt_source::PreparedWire {
+            format: encoding.format(),
+            codec: encoding.codec().into(),
+            identity: wire.identity.into(),
+            source: wire.source,
+        });
+        Ok(Some(prefix))
+    }
+
     pub fn breakdown(&self) -> PreparedContextBreakdown {
         let mut result = self.body.breakdown().clone();
         for overlay in self

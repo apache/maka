@@ -258,7 +258,7 @@ async fn encode_message(
         MessageRecipe::Assistant { content: parts, .. } => {
             let mut cursor = parts.open(0);
             while let Some(part) = cursor.next().await.map_err(failure)? {
-                tokio::task::yield_now().await;
+                tokio::task::coop::consume_budget().await;
                 match part {
                     AssistantRecipe::CodexCompaction { item: value } => {
                         if plaintext.is_some() {
@@ -605,7 +605,7 @@ async fn encode_message(
         } => {
             let mut cursor = results.open(0);
             while let Some(result) = cursor.next().await.map_err(failure)? {
-                tokio::task::yield_now().await;
+                tokio::task::coop::consume_budget().await;
                 let custom = result.call_kind == ToolCallKind::Custom && plaintext.is_none();
                 if result.kind == ToolResultKind::Notification {
                     let mut owned = 0;

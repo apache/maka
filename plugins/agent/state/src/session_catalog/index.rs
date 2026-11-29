@@ -25,6 +25,71 @@ use maka_agent_facts::{
 use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, Receipt};
 use rusqlite::{OptionalExtension, params};
 
+pub(crate) fn index_batch(
+    c: &Connection,
+    spec: &RunSpec,
+    owner: &str,
+    admission_sequence: u64,
+    items: &[(&RecordedFact, u64)],
+) -> Result<(), StoreError> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    if spec.schema_version != SCHEMA_VERSION {
+        return Err(invalid("unsupported or invalid catalog fact"));
+    }
+    let admission = sqlite_integer(admission_sequence)?;
+    if admission <= 0 {
+        return Err(invalid("invalid catalog Run admission sequence"));
+    }
+    let historical = matches!(spec.backend, BackendSpec::Historical {});
+    let mut max_seq: i64 = 0;
+    let mut terminal_seq: i64 = 0;
+    let mut late_seq: i64 = 0;
+    for (fact, sequence) in items {
+        if fact.schema_version != SCHEMA_VERSION || fact.at.0 < 0 {
+            return Err(invalid("unsupported or invalid catalog fact"));
+        }
+        let seq = sqlite_integer(*sequence)?;
+        if seq == 0 {
+            return Err(invalid("invalid zero catalog fact sequence"));
+        }
+        max_seq = max_seq.max(seq);
+        if !historical && matches!(fact.fact, Fact::RunTerminated { .. }) {
+            terminal_seq = terminal_seq.max(seq);
+        } else if !historical && fact.fact.is_late() {
+            late_seq = late_seq.max(seq);
+        }
+    }
+    let run_str = items[0].0.run.to_string();
+    c.prepare_cached("INSERT INTO agent_catalog_sessions(owner,session,last_sequence,terminal_sequence) VALUES(?,?,?,?) ON CONFLICT(owner,session) DO UPDATE SET last_sequence=max(last_sequence,excluded.last_sequence),terminal_sequence=max(terminal_sequence,excluded.terminal_sequence)")?
+        .execute(params![owner, spec.session_id, max_seq, terminal_seq])?;
+    c.prepare_cached("INSERT INTO agent_catalog_runs(run,owner,session,admission_sequence) VALUES(?,?,?,?) ON CONFLICT(run) DO NOTHING")?
+        .execute(params![run_str, owner, spec.session_id, admission])?;
+    if terminal_seq > 0 {
+        c.prepare_cached("UPDATE agent_catalog_runs SET terminal_sequence=? WHERE run=?")?
+            .execute(params![terminal_seq, run_str])?;
+    }
+    if late_seq > 0 {
+        c.prepare_cached("UPDATE agent_catalog_runs SET late_sequence=max(late_sequence,?) WHERE run=? AND terminal_sequence>0 AND terminal_sequence<?")?
+            .execute(params![late_seq, run_str, late_seq])?;
+    }
+    for (fact, sequence) in items {
+        if let Some((message, preview)) = fact_message(spec, fact) {
+            c.prepare_cached("INSERT INTO agent_catalog_messages(owner,session,sequence,message,at,preview) VALUES(?,?,?,?,?,?) ON CONFLICT(owner,session,sequence) DO NOTHING")?
+                .execute(params![
+                    owner,
+                    spec.session_id,
+                    sqlite_integer(*sequence)?,
+                    message,
+                    fact.at.0,
+                    preview
+                ])?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn index_fact(
     c: &Connection,
     spec: &RunSpec,
