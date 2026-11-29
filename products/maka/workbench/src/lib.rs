@@ -120,6 +120,10 @@ mod tests {
         pub fn system_locale(&self) -> String {
             "en".into()
         }
+
+        pub fn dictation_storage_prefix(&self) -> String {
+            "test:".into()
+        }
     }
 
     #[test]
@@ -2598,6 +2602,111 @@ mod tests {
     }
 
     #[test]
+    fn quick_settings_navigates_tools_and_commands_and_restores_the_tool() {
+        let mut app = fixture("quick-settings.tsx");
+        app.wait_for("text:Alpha").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Beta One").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.press_key("z").unwrap();
+        app.wait_for("text:z").unwrap();
+        app.press_key("escape").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:Gamma").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Beta Two").unwrap();
+    }
+
+    #[test]
+    fn launcher_actions_search_reaches_tool_settings_and_preserves_launcher_query() {
+        let mut app = fixture("quick-settings.tsx");
+        app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();
+        app.press_key("f8").unwrap();
+        app.wait_for("label:Search tools or ask Maka").unwrap();
+        app.press_key("up").unwrap();
+        app.wait_for("text:remembered").unwrap();
+        app.press_key("down").unwrap();
+        app.type_text("label:Search tools or ask Maka", "Alpha")
+            .unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.wait_for("label:Search actions and settings").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("label:Search quick tools").unwrap();
+        app.type_text("label:Search quick tools", "beta two")
+            .unwrap();
+        app.wait_for("label:Beta › Beta Two").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("id:settings-highlight-BetaTwo").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("label:Search tools or ask Maka").unwrap();
+        app.wait_for("text:Alpha").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.type_text("label:Search actions and settings", "gamma two")
+            .unwrap();
+        app.wait_for("label:Gamma › Gamma Two").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("label:Search actions and settings").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("label:Search tools or ask Maka").unwrap();
+    }
+
+    #[test]
+    fn quick_question_actions_search_and_keyboard_back() {
+        let mut app = fixture("quick-settings.tsx");
+        app.wait_for("label:Alpha").unwrap();
+        app.press_key("f9").unwrap();
+        app.wait_for("label:Quick question").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.wait_for("label:Search actions").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Returned").unwrap();
+        app.wait_for("label:Alpha").unwrap();
+        app.press_key("f9").unwrap();
+        app.wait_for("label:Quick question").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.type_text("label:Search actions", "conversation")
+            .unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("label:Back").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Promoted").unwrap();
+    }
+
+    #[test]
+    fn settings_search_protects_drafts_and_opens_a_result_from_the_keyboard() {
+        let mut app = fixture("models-settings.tsx");
+        app.set_viewport(Size::new(px(1040.0), px(900.0))).unwrap();
+        app.wait_for("label:Checking external agents…").unwrap();
+        app.press_key("f7").unwrap();
+        app.wait_for("label:Edit connection OpenAI").unwrap();
+        app.press("label:Edit connection OpenAI").unwrap();
+        app.wait_for("label:Edit model gpt-4.1").unwrap();
+        app.press("label:Edit model gpt-4.1").unwrap();
+        app.wait_for("role:switch[Use provider reasoning efforts]")
+            .unwrap();
+        app.press("role:switch[Use provider reasoning efforts]")
+            .unwrap();
+        app.set_viewport(Size::new(px(1040.0), px(280.0))).unwrap();
+        app.type_text("label:Search settings", "外部代理").unwrap();
+        app.wait_for("text:Models › External agents").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Discard unsaved changes?").unwrap();
+        app.press("text:Discard changes").unwrap();
+        app.wait_for("id:settings-highlight-external-agents")
+            .unwrap();
+        app.type_text("label:Search settings", "xxxxx").unwrap();
+        app.wait_for("text:No matching settings").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("label:Search settings").unwrap();
+        assert!(!app.screen().matches("text:No matching settings").unwrap());
+    }
+
+    #[test]
     fn settings_page_shell_navigation_and_terminal_folding() {
         let mut app = fixture("models-settings.tsx");
         app.set_viewport(Size::new(px(1120.0), px(900.0))).unwrap();
@@ -2673,7 +2782,9 @@ mod tests {
         let back = bounds_of(&tui, "label:Back to app");
         let section = bounds_of(&tui, "label:Settings section Models");
         let content = bounds_of(&tui, "label:Edit connection OpenAI");
+        let search = bounds_of(&tui, "label:Search settings");
         assert!(back.origin.x + back.size.width <= section.origin.x);
+        assert!(section.origin.y + section.size.height <= search.origin.y);
         assert!(back.origin.y + back.size.height <= content.origin.y);
         assert!(section.origin.y + section.size.height <= content.origin.y);
         tui.press_key("escape").unwrap();

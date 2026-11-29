@@ -165,6 +165,14 @@ export interface UiViewRenderOptions<Element = unknown> {
   readonly loading?: boolean | (() => Element);
 }
 
+/** A searchable destination within a contributed settings page. */
+export interface SettingsSearchItem {
+  readonly id: string;
+  readonly title: string;
+  readonly keywords: readonly string[];
+  readonly group?: string;
+}
+
 /** The shared catalog and components; the selected root owns their presentation. */
 export interface UiRuntime<Element = unknown> {
   source(): DeploymentRef | null;
@@ -173,6 +181,7 @@ export interface UiRuntime<Element = unknown> {
   contributions(): readonly UiContributionRef[];
   panels(): readonly UiContributionRef[];
   settings(): readonly UiContributionRef[];
+  settingsSearch?(page: UiContributionRef): readonly SettingsSearchItem[];
   renderer(presentation: string | null | undefined): UiContributionRef | undefined;
   view<Input>(target: UiTarget, contract: UiViewContract<Input>): UiContributionRef;
   renderView<Input>(
@@ -213,7 +222,12 @@ export type UiImplementation<Element = unknown> =
       render(props: UiRootProps<Element>): Element;
     }
   | UiViewImplementation<unknown, Element>
-  | { kind: 'panel' | 'settings'; render(props: UiViewProps<Element>): Element }
+  | {
+      kind: 'settings';
+      search?(): readonly SettingsSearchItem[];
+      render(props: UiViewProps<Element>): Element;
+    }
+  | { kind: 'panel'; render(props: UiViewProps<Element>): Element }
   | { kind: 'tool_renderer'; render(props: UiToolProps): Element };
 
 export type UiExports<Element = unknown> = Readonly<Record<string, UiImplementation<Element>>>;

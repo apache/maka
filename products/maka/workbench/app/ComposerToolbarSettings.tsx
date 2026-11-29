@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from './SettingsAnchor';
 import { Canvas, cleanup, signal, Text, View, type ViewRef } from 'nsh';
 import {
   composerToolbar,
@@ -165,253 +166,259 @@ export function ComposerToolbarSettings() {
   };
 
   return (
-    <SettingsSection
-      title={tr('Composer')}
-      trailing={
-        <If when={!isDefaultComposerToolbarLayout(composerToolbar.layout())}>
-          <SettingsButton
-            label={tr('Reset')}
-            tone="quiet"
-            onPress={() => {
-              selected.set(null);
-              composerToolbar.resetLayout();
-            }}
-          />
-        </If>
-      }
-    >
-      <View
-        style={{
-          paddingHorizontal: settingsInset,
-          paddingVertical: 12,
-          gap: 10,
-        }}
+    <SettingsAnchor id="composer">
+      <SettingsSection
+        title={tr('Composer')}
+        trailing={
+          <If when={!isDefaultComposerToolbarLayout(composerToolbar.layout())}>
+            <SettingsButton
+              label={tr('Reset')}
+              tone="quiet"
+              onPress={() => {
+                selected.set(null);
+                composerToolbar.resetLayout();
+              }}
+            />
+          </If>
+        }
       >
-        <View style={{ gap: 2 }}>
-          <Text style={{ fontSize: 14, lineHeight: 20, color: C.text }}>
-            {tr('Toolbar layout')}
-          </Text>
-          <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
-            {tr('Drag widgets to change their order or move them across the spacer.')}
-          </Text>
-        </View>
         <View
-          accessibilityLabel={tr('Composer toolbar layout')}
           style={{
-            backgroundColor: C.panel,
-            borderWidth: lineWidth(),
-            borderColor: C.line,
-            borderRadius: radius(14),
-            padding: 6,
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 4,
-            minHeight: 44,
+            paddingHorizontal: settingsInset,
+            paddingVertical: 12,
+            gap: 10,
           }}
         >
-          <FixedAnchor icon="plus" color={C.muted} />
+          <View style={{ gap: 2 }}>
+            <Text style={{ fontSize: 14, lineHeight: 20, color: C.text }}>
+              {tr('Toolbar layout')}
+            </Text>
+            <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+              {tr('Drag widgets to change their order or move them across the spacer.')}
+            </Text>
+          </View>
           <View
-            ref={(node) => {
-              trackRef = node;
-            }}
+            accessibilityLabel={tr('Composer toolbar layout')}
             style={{
-              flex: 1,
-              minWidth: 0,
+              backgroundColor: C.panel,
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              borderRadius: radius(14),
+              padding: 6,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
-              minHeight: 30,
-              position: 'relative',
+              minHeight: 44,
             }}
           >
-            <Each<ComposerToolbarSlot>
-              of={composerToolbar.layout()}
-              key={(slot: ComposerToolbarSlot) => slot}
+            <FixedAnchor icon="plus" color={C.muted} />
+            <View
+              ref={(node) => {
+                trackRef = node;
+              }}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                minHeight: 30,
+                position: 'relative',
+              }}
             >
-              {(item) => {
-                const slot = item();
-                if (slot === 'spacer') {
+              <Each<ComposerToolbarSlot>
+                of={composerToolbar.layout()}
+                key={(slot: ComposerToolbarSlot) => slot}
+              >
+                {(item) => {
+                  const slot = item();
+                  if (slot === 'spacer') {
+                    return (
+                      <View
+                        ref={(node) => {
+                          if (node) slotRefs.set('spacer', node);
+                          else slotRefs.delete('spacer');
+                        }}
+                        style={{
+                          flex: 1,
+                          minWidth: 20,
+                          height: 28,
+                          borderRadius: radius(6),
+                          borderWidth: lineWidth(),
+                          borderStyle: 'dashed',
+                          borderColor: drag()?.overSpacer ? C.accent : C.line,
+                          backgroundColor: drag()?.overSpacer ? C.cardRaised : 'transparent',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          paddingHorizontal: 4,
+                          overflow: 'hidden',
+                        }}
+                      >
+                        <Text
+                          style={[
+                            {
+                              fontSize: 11,
+                              lineHeight: 14,
+                              color: drag()?.overSpacer ? C.accentText : C.muted,
+                              flexShrink: 1,
+                              minWidth: 0,
+                            },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {tr('Spacer')}
+                        </Text>
+                      </View>
+                    );
+                  }
+                  const widget = slot;
                   return (
                     <View
                       ref={(node) => {
-                        if (node) slotRefs.set('spacer', node);
-                        else slotRefs.delete('spacer');
+                        if (node) slotRefs.set(widget, node);
+                        else slotRefs.delete(widget);
+                      }}
+                      role="button"
+                      accessibilityLabel={widgetLabel(widget)}
+                      onPress={() => selected.set(selected() === widget ? null : widget)}
+                      onMoveShouldSetResponder={(_event, gesture) =>
+                        Math.hypot(gesture.dx, gesture.dy) > 4
+                      }
+                      onResponderTerminationRequest={() => false}
+                      onResponderGrant={(event) => {
+                        beginDrag(widget, { pageX: event.pageX, pageY: event.pageY });
+                        return true;
+                      }}
+                      onResponderMove={(event) => {
+                        dragController.move({ pageX: event.pageX, pageY: event.pageY });
+                      }}
+                      onResponderRelease={(event) => {
+                        dragController.release({ pageX: event.pageX, pageY: event.pageY });
+                      }}
+                      onResponderTerminate={() => {
+                        dragController.cancel();
                       }}
                       style={{
-                        flex: 1,
-                        minWidth: 20,
-                        height: 28,
-                        borderRadius: radius(6),
+                        height: 30,
+                        paddingLeft: 6,
+                        paddingRight: 8,
+                        borderRadius: radius(8),
+                        backgroundColor: C.card,
                         borderWidth: lineWidth(),
-                        borderStyle: 'dashed',
-                        borderColor: drag()?.overSpacer ? C.accent : C.line,
-                        backgroundColor: drag()?.overSpacer ? C.cardRaised : 'transparent',
+                        borderStyle: isOff(widget) ? 'dashed' : 'solid',
+                        borderColor: selected() === widget ? C.accent : C.line,
+                        flexDirection: 'row',
                         alignItems: 'center',
-                        justifyContent: 'center',
-                        paddingHorizontal: 4,
-                        overflow: 'hidden',
+                        gap: 4,
+                        flexShrink: 1,
+                        minWidth: 0,
+                        cursor: drag()?.widget === widget ? 'grabbing' : 'grab',
+                        opacity: drag()?.widget === widget ? 0.35 : 1,
                       }}
+                      hoverStyle={{ backgroundColor: C.cardRaised }}
+                      focusStyle={{ borderColor: C.accent, backgroundColor: C.cardRaised }}
                     >
+                      <GripDots color={C.muted} />
                       <Text
                         style={[
                           {
-                            fontSize: 11,
-                            lineHeight: 14,
-                            color: drag()?.overSpacer ? C.accentText : C.muted,
+                            fontSize: 12,
+                            lineHeight: 16,
+                            fontWeight: '500',
+                            color: isOff(widget) ? C.muted : C.text,
                             flexShrink: 1,
                             minWidth: 0,
                           },
                           { numberOfLines: 1 },
                         ]}
                       >
-                        {tr('Spacer')}
+                        {widgetLabel(widget)}
                       </Text>
                     </View>
                   );
-                }
-                const widget = slot;
-                return (
-                  <View
-                    ref={(node) => {
-                      if (node) slotRefs.set(widget, node);
-                      else slotRefs.delete(widget);
-                    }}
-                    role="button"
-                    accessibilityLabel={widgetLabel(widget)}
-                    onPress={() => selected.set(selected() === widget ? null : widget)}
-                    onMoveShouldSetResponder={(_event, gesture) =>
-                      Math.hypot(gesture.dx, gesture.dy) > 4
-                    }
-                    onResponderTerminationRequest={() => false}
-                    onResponderGrant={(event) => {
-                      beginDrag(widget, { pageX: event.pageX, pageY: event.pageY });
-                      return true;
-                    }}
-                    onResponderMove={(event) => {
-                      dragController.move({ pageX: event.pageX, pageY: event.pageY });
-                    }}
-                    onResponderRelease={(event) => {
-                      dragController.release({ pageX: event.pageX, pageY: event.pageY });
-                    }}
-                    onResponderTerminate={() => {
-                      dragController.cancel();
-                    }}
-                    style={{
-                      height: 30,
-                      paddingLeft: 6,
-                      paddingRight: 8,
-                      borderRadius: radius(8),
-                      backgroundColor: C.card,
-                      borderWidth: lineWidth(),
-                      borderStyle: isOff(widget) ? 'dashed' : 'solid',
-                      borderColor: selected() === widget ? C.accent : C.line,
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 4,
-                      flexShrink: 1,
-                      minWidth: 0,
-                      cursor: drag()?.widget === widget ? 'grabbing' : 'grab',
-                      opacity: drag()?.widget === widget ? 0.35 : 1,
-                    }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
-                    focusStyle={{ borderColor: C.accent, backgroundColor: C.cardRaised }}
-                  >
-                    <GripDots color={C.muted} />
-                    <Text
-                      style={[
-                        {
-                          fontSize: 12,
-                          lineHeight: 16,
-                          fontWeight: '500',
-                          color: isOff(widget) ? C.muted : C.text,
-                          flexShrink: 1,
-                          minWidth: 0,
-                        },
-                        { numberOfLines: 1 },
-                      ]}
-                    >
-                      {widgetLabel(widget)}
-                    </Text>
-                  </View>
-                );
-              }}
-            </Each>
-            <If when={drag() !== null}>
-              <View
-                style={[
-                  {
-                    position: 'absolute',
-                    top: 2,
-                    bottom: 2,
-                    left: drag()?.indicatorX ?? 0,
-                    width: 2,
-                    borderRadius: 1,
-                    backgroundColor: C.accent,
-                  },
-                  { pointerEvents: 'none' },
-                ]}
-              />
-            </If>
+                }}
+              </Each>
+              <If when={drag() !== null}>
+                <View
+                  style={[
+                    {
+                      position: 'absolute',
+                      top: 2,
+                      bottom: 2,
+                      left: drag()?.indicatorX ?? 0,
+                      width: 2,
+                      borderRadius: 1,
+                      backgroundColor: C.accent,
+                    },
+                    { pointerEvents: 'none' },
+                  ]}
+                />
+              </If>
+            </View>
+            <FixedAnchor icon="send" color={C.secondary} />
           </View>
-          <FixedAnchor icon="send" color={C.secondary} />
-        </View>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-          }}
-        >
-          <Text
-            style={[
-              { fontSize: 12, lineHeight: 16, color: C.muted, flex: 1 },
-              { numberOfLines: 1 },
-            ]}
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
           >
-            {selectionNote()}
-          </Text>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <SettingsButton
-              label={tr('Move left')}
-              tone="quiet"
-              disabled={selectedIndex() <= 0}
-              onPress={() => {
-                const current = selected();
-                if (current) composerToolbar.stepWidget(current, -1);
-              }}
-            />
-            <SettingsButton
-              label={tr('Move right')}
-              tone="quiet"
-              disabled={
-                selectedIndex() === -1 || selectedIndex() >= composerToolbar.layout().length - 1
-              }
-              onPress={() => {
-                const current = selected();
-                if (current) composerToolbar.stepWidget(current, 1);
-              }}
-            />
+            <Text
+              style={[
+                { fontSize: 12, lineHeight: 16, color: C.muted, flex: 1 },
+                { numberOfLines: 1 },
+              ]}
+            >
+              {selectionNote()}
+            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <SettingsButton
+                label={tr('Move left')}
+                tone="quiet"
+                disabled={selectedIndex() <= 0}
+                onPress={() => {
+                  const current = selected();
+                  if (current) composerToolbar.stepWidget(current, -1);
+                }}
+              />
+              <SettingsButton
+                label={tr('Move right')}
+                tone="quiet"
+                disabled={
+                  selectedIndex() === -1 || selectedIndex() >= composerToolbar.layout().length - 1
+                }
+                onPress={() => {
+                  const current = selected();
+                  if (current) composerToolbar.stepWidget(current, 1);
+                }}
+              />
+            </View>
           </View>
         </View>
-      </View>
-      <SettingsSegmented
-        label={tr('Context usage')}
-        description={tr('Show how much of the model context window is in use.')}
-        value={composerToolbar.contextUsage()}
-        choices={[
-          { value: 'always', title: tr('Always') },
-          { value: 'high', title: tr('70%+') },
-          { value: 'off', title: tr('Off') },
-        ]}
-        change={(value) => composerToolbar.chooseContextUsage(value as ContextUsageDisplay)}
-      />
-      <SettingsSwitch
-        label={tr('Usage limits')}
-        description={tr('Show remaining usage when the selected model connection reports it.')}
-        checked={composerToolbar.usageLimits()}
-        onPress={() => composerToolbar.setUsageLimits(!composerToolbar.usageLimits())}
-      />
-    </SettingsSection>
+        <SettingsAnchor id="context-usage">
+          <SettingsSegmented
+            label={tr('Context usage')}
+            description={tr('Show how much of the model context window is in use.')}
+            value={composerToolbar.contextUsage()}
+            choices={[
+              { value: 'always', title: tr('Always') },
+              { value: 'high', title: tr('70%+') },
+              { value: 'off', title: tr('Off') },
+            ]}
+            change={(value) => composerToolbar.chooseContextUsage(value as ContextUsageDisplay)}
+          />
+        </SettingsAnchor>
+        <SettingsAnchor id="usage-limits">
+          <SettingsSwitch
+            label={tr('Usage limits')}
+            description={tr('Show remaining usage when the selected model connection reports it.')}
+            checked={composerToolbar.usageLimits()}
+            onPress={() => composerToolbar.setUsageLimits(!composerToolbar.usageLimits())}
+          />
+        </SettingsAnchor>
+      </SettingsSection>
+    </SettingsAnchor>
   );
 }

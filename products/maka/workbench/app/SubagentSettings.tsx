@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from './SettingsAnchor';
 import { Scroll, signal, Text, View, windowSize } from 'nsh';
 import { Button, Popover } from 'nsh/base';
 import { Icon } from './Icon';
@@ -81,23 +82,27 @@ export function SubagentSettings(props: { owner: PresetSettingsOwner }) {
               </If>
               <If when={owner.rows() !== null}>
                 <SettingsSection>
-                  <SettingsButton
-                    label={tr('Refresh')}
-                    disabled={disabled()}
-                    onPress={owner.refresh}
-                  />
+                  <SettingsAnchor id="refresh">
+                    <SettingsButton
+                      label={tr('Refresh')}
+                      disabled={disabled()}
+                      onPress={owner.refresh}
+                    />
+                  </SettingsAnchor>
                   <If when={owner.rows()?.length === 0}>
                     <SettingsRow label={tr('No subagent presets.')} tone="muted" />
                   </If>
                   <Each of={owner.rows() ?? []} key={(row) => row.id}>
                     {(row) => (
-                      <SettingsRow
-                        label={row().name}
-                        description={`${row().description} · ${row().model.connectionId} / ${row().model.modelId} · ${tr(row().availability.kind === 'available' ? 'Enabled' : row().availability.kind === 'disabled' ? 'Disabled' : row().availability.kind === 'modelUnavailable' ? 'The preset model is unavailable. Choose another model.' : 'The preset reasoning effort is unavailable.')}`}
-                        opens
-                        disabled={disabled()}
-                        onPress={() => void owner.open(row().id)}
-                      />
+                      <SettingsAnchor id={`preset/${row().id}`}>
+                        <SettingsRow
+                          label={row().name}
+                          description={`${row().description} · ${row().model.connectionId} / ${row().model.modelId} · ${tr(row().availability.kind === 'available' ? 'Enabled' : row().availability.kind === 'disabled' ? 'Disabled' : row().availability.kind === 'modelUnavailable' ? 'The preset model is unavailable. Choose another model.' : 'The preset reasoning effort is unavailable.')}`}
+                          opens
+                          disabled={disabled()}
+                          onPress={() => void owner.open(row().id)}
+                        />
+                      </SettingsAnchor>
                     )}
                   </Each>
                 </SettingsSection>

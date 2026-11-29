@@ -18,9 +18,14 @@
  */
 
 import { Clipboard, computed, openUrl, signal, Storage, type JSX } from 'nsh';
-import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
+import type {
+  UiEmbeddedViewProps,
+  UiModule,
+  UiViewProps,
+} from '../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
+  type SettingsPageInput,
   type QuickEntry,
   type QuickItem,
   type QuickToolInput,
@@ -212,7 +217,13 @@ export const activate: UiModule<JSX.Element>['activate'] = () => {
   });
   const settings = (kind: LibraryKind) => ({
     kind: 'settings' as const,
-    render: () => <LibrarySettings library={library} kind={kind} />,
+    render: ({ input }: UiViewProps<JSX.Element>) => (
+      <LibrarySettings
+        input={input as SettingsPageInput | undefined}
+        library={library}
+        kind={kind}
+      />
+    ),
   });
   return {
     exports: {

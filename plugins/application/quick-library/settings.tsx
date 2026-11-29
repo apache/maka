@@ -17,9 +17,12 @@
  * under the License.
  */
 
-import { computed, signal, Text, type JSX, type Signal } from 'nsh';
+import { createSettingsDiscard } from '../../../products/maka/workbench/app/settingsDiscard';
+import type { SettingsPageInput } from '../../../packages/plugin-sdk/src/workbench-views';
+import { cleanup, computed, signal, Text, type JSX, type Signal } from 'nsh';
 import {
   SettingsBody,
+  SettingsDiscard,
   SettingsButton,
   SettingsProblem,
   SettingsRow,
@@ -160,9 +163,38 @@ function Section(props: {
   );
 }
 
-export function LibrarySettings(props: { library: Library; kind: LibraryKind }) {
+export function LibrarySettings(props: {
+  library: Library;
+  kind: LibraryKind;
+  input: SettingsPageInput | undefined;
+}) {
   const { library } = props;
   const draft = signal<LibraryDraft | null>(null);
+  const discard = createSettingsDiscard(
+    () => {
+      const form = draft();
+      if (!form) return false;
+      const saved = library.items()?.find((item) => item.id === form.id);
+      return form.name !== (saved?.name ?? '') || form.value !== (saved?.value ?? '');
+    },
+    () => draft.set(null),
+  );
+  const parent = props.input?.settings;
+  if (parent)
+    cleanup(
+      parent.attach({
+        title: () => sections.find((section) => section.kind === props.kind)!.title(),
+        navigation: () => draft()?.id ?? (draft() ? 'new' : ''),
+        nested: () => draft() !== null,
+        leave: discard.leave,
+        back() {
+          if (discard.back()) return false;
+          if (!draft()) return true;
+          draft.set(null);
+          return false;
+        },
+      }),
+    );
   const problem = computed(() => {
     const current = draft();
     return current === null ? null : draftProblem(current);
@@ -186,47 +218,52 @@ export function LibrarySettings(props: { library: Library; kind: LibraryKind }) 
     draft.set(null);
   };
   return (
-    <SettingsBody
-      footerShown={draft() !== null}
-      footer={
-        <>
-          <If when={problem() !== null}>
-            <Text
-              style={{
-                flex: 1,
-                minWidth: 0,
-                fontSize: 12,
-                lineHeight: 18,
-                color: C.danger,
-                userSelect: 'text',
-              }}
-            >
-              {tr(problem()!)}
-            </Text>
-          </If>
-          <If when={draft() !== null}>
-            <SettingsButton label={tr('Cancel')} tone="quiet" onPress={() => draft.set(null)} />
-            <SettingsButton
-              label={tr('Save')}
-              tone="primary"
-              disabled={problem() !== null}
-              onPress={save}
-            />
-          </If>
-        </>
-      }
+    <If
+      when={!discard.asking()}
+      else={<SettingsDiscard onDiscard={discard.discard} onKeep={discard.keep} />}
     >
-      <If when={library.failure() !== null}>
-        <SettingsProblem
-          message={renderText(errorText(library.failure(), 'Could not load or save shortcuts.'))}
-        />
-      </If>
-      <Each
-        of={sections.filter((section) => section.kind === props.kind)}
-        key={(section: (typeof sections)[number]) => section.kind}
+      <SettingsBody
+        footerShown={draft() !== null}
+        footer={
+          <>
+            <If when={problem() !== null}>
+              <Text
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  fontSize: 12,
+                  lineHeight: 18,
+                  color: C.danger,
+                  userSelect: 'text',
+                }}
+              >
+                {tr(problem()!)}
+              </Text>
+            </If>
+            <If when={draft() !== null}>
+              <SettingsButton label={tr('Cancel')} tone="quiet" onPress={() => draft.set(null)} />
+              <SettingsButton
+                label={tr('Save')}
+                tone="primary"
+                disabled={problem() !== null}
+                onPress={save}
+              />
+            </If>
+          </>
+        }
       >
-        {(section) => <Section section={section()} library={library} draft={draft} />}
-      </Each>
-    </SettingsBody>
+        <If when={library.failure() !== null}>
+          <SettingsProblem
+            message={renderText(errorText(library.failure(), 'Could not load or save shortcuts.'))}
+          />
+        </If>
+        <Each
+          of={sections.filter((section) => section.kind === props.kind)}
+          key={(section: (typeof sections)[number]) => section.kind}
+        >
+          {(section) => <Section section={section()} library={library} draft={draft} />}
+        </Each>
+      </SettingsBody>
+    </If>
   );
 }

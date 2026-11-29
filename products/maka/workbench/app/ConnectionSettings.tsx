@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from './SettingsAnchor';
 import { inputAction } from 'nsh';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import { settingsModelKey, type ModelSettingsOwner } from './settings';
@@ -109,22 +110,24 @@ function ConnectionList(props: {
       </If>
       <If when={owner.connections().length > 0}>
         <SettingsSection>
-          <SettingsSelect
-            label={tr('Default model')}
-            description={tr('Used for new conversations.')}
-            value={current()}
-            choices={choices()}
-            disabled={unavailable() || owner.loading()}
-            placeholder={
-              owner.defaultModel()?.kind === 'unavailable' ? tr('Unavailable') : tr('None')
-            }
-            change={(value) => {
-              const choice = owner
-                .modelChoices()
-                .find((item) => settingsModelKey(item.selection) === value);
-              void owner.setDefault(choice?.selection ?? null);
-            }}
-          />
+          <SettingsAnchor id="default-model">
+            <SettingsSelect
+              label={tr('Default model')}
+              description={tr('Used for new conversations.')}
+              value={current()}
+              choices={choices()}
+              disabled={unavailable() || owner.loading()}
+              placeholder={
+                owner.defaultModel()?.kind === 'unavailable' ? tr('Unavailable') : tr('None')
+              }
+              change={(value) => {
+                const choice = owner
+                  .modelChoices()
+                  .find((item) => settingsModelKey(item.selection) === value);
+                void owner.setDefault(choice?.selection ?? null);
+              }}
+            />
+          </SettingsAnchor>
         </SettingsSection>
       </If>
       <If when={owner.connections().length > 8 || owner.connectionQuery().trim()}>
@@ -135,52 +138,54 @@ function ConnectionList(props: {
         />
       </If>
       <If when={owner.connections().length > 0}>
-        <SettingsSection title={tr('Connections')}>
-          <Each of={owner.filteredConnections()} key={(item) => item.basis.connectionId}>
-            {(item) => (
+        <SettingsAnchor id="connections">
+          <SettingsSection title={tr('Connections')}>
+            <Each of={owner.filteredConnections()} key={(item) => item.basis.connectionId}>
+              {(item) => (
+                <SettingsRow
+                  label={item().name}
+                  accessibilityLabel={tr('Edit connection {name}', { name: item().name })}
+                  tone={item().enabled ? undefined : 'muted'}
+                  description={
+                    item().enabled
+                      ? tr('{count} models', { count: item().enabledModelCount })
+                      : tr('Disabled')
+                  }
+                  status={
+                    item().enabled && item().enabledModelCount === 0 ? tr('No models') : undefined
+                  }
+                  leading={<SettingsMonogram name={item().name} muted={!item().enabled} />}
+                  detail={
+                    <If when={item().enabled && item().usageLimits}>
+                      <UsageLimits
+                        target={() => ({
+                          kind: 'connection',
+                          connectionId: item().basis.connectionId,
+                          basis: item().basis,
+                          sourceName: item().name,
+                        })}
+                      />
+                    </If>
+                  }
+                  opens
+                  disabled={unavailable() || !item().editable}
+                  onPress={inputAction(owner.openConnection, item().basis)}
+                />
+              )}
+            </Each>
+            <If when={!owner.filteredConnections().length && !owner.loading()}>
+              <SettingsRow label={tr('No matching connections.')} tone="muted" />
+            </If>
+            <If when={owner.next() !== null && !owner.connectionsFailed()}>
               <SettingsRow
-                label={item().name}
-                accessibilityLabel={tr('Edit connection {name}', { name: item().name })}
-                tone={item().enabled ? undefined : 'muted'}
-                description={
-                  item().enabled
-                    ? tr('{count} models', { count: item().enabledModelCount })
-                    : tr('Disabled')
-                }
-                status={
-                  item().enabled && item().enabledModelCount === 0 ? tr('No models') : undefined
-                }
-                leading={<SettingsMonogram name={item().name} muted={!item().enabled} />}
-                detail={
-                  <If when={item().enabled && item().usageLimits}>
-                    <UsageLimits
-                      target={() => ({
-                        kind: 'connection',
-                        connectionId: item().basis.connectionId,
-                        basis: item().basis,
-                        sourceName: item().name,
-                      })}
-                    />
-                  </If>
-                }
-                opens
-                disabled={unavailable() || !item().editable}
-                onPress={inputAction(owner.openConnection, item().basis)}
+                label={tr('Show more')}
+                tone="muted"
+                disabled={owner.loading()}
+                onPress={() => void owner.loadConnections(true)}
               />
-            )}
-          </Each>
-          <If when={!owner.filteredConnections().length && !owner.loading()}>
-            <SettingsRow label={tr('No matching connections.')} tone="muted" />
-          </If>
-          <If when={owner.next() !== null && !owner.connectionsFailed()}>
-            <SettingsRow
-              label={tr('Show more')}
-              tone="muted"
-              disabled={owner.loading()}
-              onPress={() => void owner.loadConnections(true)}
-            />
-          </If>
-        </SettingsSection>
+            </If>
+          </SettingsSection>
+        </SettingsAnchor>
       </If>
       <If when={props.externalAgents}>
         <ExternalAgentSection owner={props.externalAgents!} query={owner.connectionQuery()} />

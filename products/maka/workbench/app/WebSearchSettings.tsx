@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from './SettingsAnchor';
 import { inputAction, type JSX } from 'nsh';
 import type {
   WebAuthLocation,
@@ -134,30 +135,49 @@ function WebSearchForm({ owner }: { owner: WebSearchSettingsOwner }) {
       }
     >
       <SettingsSection>
-        <SettingsSwitch
-          label={tr('Web tools')}
-          checked={value().enabled}
-          disabled={disabled()}
-          onPress={() => owner.edit('enabled', !value().enabled)}
-        />
-        <SettingsSelect
-          label={tr('Preferred search source')}
-          value={value().source}
-          disabled={disabled()}
-          description={tr('Maka uses the other source when the preferred one is unavailable.')}
-          choices={[
-            { value: 'model', title: tr('Model provider first') },
-            { value: 'custom', title: tr('Custom search first') },
-          ]}
-          change={(source) => owner.edit('source', source as WebSettingsSource)}
-        />
-        <SettingsSelect
-          label={tr('Custom search provider')}
-          value={backend().kind}
-          disabled={disabled()}
-          choices={[...backendChoices, { value: 'custom', title: tr('Custom endpoint') }]}
-          change={(kind) => owner.selectBackend(kind as WebBackend['kind'])}
-        />
+        <SettingsAnchor id="web-tools">
+          <SettingsSwitch
+            label={tr('Web tools')}
+            checked={value().enabled}
+            disabled={disabled()}
+            onPress={() => owner.edit('enabled', !value().enabled)}
+          />
+        </SettingsAnchor>
+        <SettingsAnchor id="preferred-search-source">
+          <SettingsSelect
+            label={tr('Preferred search source')}
+            value={value().source}
+            disabled={disabled()}
+            description={tr('Maka uses the other source when the preferred one is unavailable.')}
+            choices={[
+              { value: 'model', title: tr('Model provider first') },
+              { value: 'custom', title: tr('Custom search first') },
+            ]}
+            change={(source) => owner.edit('source', source as WebSettingsSource)}
+          />
+        </SettingsAnchor>
+        <SettingsAnchor
+          id="custom-search-provider"
+          includes={
+            backend().kind === 'custom'
+              ? []
+              : [
+                  'search-request',
+                  'http-method',
+                  'extra-url-parameters-json',
+                  'search-authentication',
+                  'search-result-mapping',
+                ]
+          }
+        >
+          <SettingsSelect
+            label={tr('Custom search provider')}
+            value={backend().kind}
+            disabled={disabled()}
+            choices={[...backendChoices, { value: 'custom', title: tr('Custom endpoint') }]}
+            change={(kind) => owner.selectBackend(kind as WebBackend['kind'])}
+          />
+        </SettingsAnchor>
         <If when={backend().kind !== 'custom'}>
           <SettingsRow label={tr('Search endpoint')} description={endpoint().url} />
         </If>
@@ -165,42 +185,48 @@ function WebSearchForm({ owner }: { owner: WebSearchSettingsOwner }) {
       <If when={backend().kind === 'custom'}>
         <EndpointForm endpoint={endpoint} edit={editEndpoint} owner={owner} />
       </If>
-      <SettingsSection
-        title={tr('Search connection')}
-        note={checks()}
-        noteWarns={saved().credential.check?.outcome !== 'valid'}
-      >
-        <If when={endpoint().auth}>
-          <SettingsInput
-            label={tr('API key')}
-            value={owner.secret()}
-            masked
-            disabled={keyDisabled()}
-            placeholder={saved().credential.configured ? tr('Stored API key') : undefined}
-            change={(secret) => {
-              if (!keyDisabled()) owner.secret.set(secret);
-            }}
-          />
-          <SettingsRow
-            label={tr('Save key')}
-            disabled={keyDisabled() || !owner.secret().trim()}
-            onPress={inputAction(owner.credential, 'saveKey')}
-          />
-          <If when={saved().credential.configured}>
+      <SettingsAnchor id="search-connection" includes={endpoint().auth ? [] : ['api-key']}>
+        <SettingsSection
+          title={tr('Search connection')}
+          note={checks()}
+          noteWarns={saved().credential.check?.outcome !== 'valid'}
+        >
+          <If when={endpoint().auth}>
+            <SettingsAnchor id="api-key">
+              <SettingsInput
+                label={tr('API key')}
+                value={owner.secret()}
+                masked
+                disabled={keyDisabled()}
+                placeholder={saved().credential.configured ? tr('Stored API key') : undefined}
+                change={(secret) => {
+                  if (!keyDisabled()) owner.secret.set(secret);
+                }}
+              />
+            </SettingsAnchor>
             <SettingsRow
-              label={tr('Remove API key')}
-              tone="danger"
-              disabled={keyDisabled()}
-              onPress={inputAction(owner.credential, 'deleteKey')}
+              label={tr('Save key')}
+              disabled={keyDisabled() || !owner.secret().trim()}
+              onPress={inputAction(owner.credential, 'saveKey')}
             />
+            <If when={saved().credential.configured}>
+              <SettingsRow
+                label={tr('Remove API key')}
+                tone="danger"
+                disabled={keyDisabled()}
+                onPress={inputAction(owner.credential, 'deleteKey')}
+              />
+            </If>
           </If>
-        </If>
-        <SettingsRow
-          label={tr('Test search connection')}
-          disabled={keyDisabled() || (!!endpoint().auth && !saved().credential.configured)}
-          onPress={inputAction(owner.credential, 'checkKey')}
-        />
-      </SettingsSection>
+          <SettingsAnchor id="test-search-connection">
+            <SettingsRow
+              label={tr('Test search connection')}
+              disabled={keyDisabled() || (!!endpoint().auth && !saved().credential.configured)}
+              onPress={inputAction(owner.credential, 'checkKey')}
+            />
+          </SettingsAnchor>
+        </SettingsSection>
+      </SettingsAnchor>
     </SettingsBody>
   );
 }
@@ -275,94 +301,104 @@ function EndpointForm(props: {
   );
   return (
     <>
-      <SettingsSection title={tr('Search request')}>
-        <SettingsInput
-          label={tr('Search endpoint')}
-          value={endpoint().url}
-          disabled={disabled()}
-          change={(url) => props.edit('url', url)}
-        />
-        <SettingsSelect
-          label={tr('HTTP method')}
-          value={endpoint().method}
-          disabled={disabled()}
-          choices={[
-            { value: 'get', title: 'GET' },
-            { value: 'post', title: 'POST' },
-          ]}
-          change={(method) => editMethod(method as WebSearchMethod)}
-        />
-        {parameter('query', tr('Search query parameter'))}
-        {parameter('limit', tr('Result limit parameter (optional)'))}
-        <SettingsTextArea
-          label={tr('Extra URL parameters (JSON)')}
-          value={props.owner.parameters().url}
-          change={(url) => props.owner.parameters.set({ ...props.owner.parameters(), url })}
-          disabled={disabled()}
-          lines={3}
-          monospace
-        />
-        <If when={endpoint().method === 'post'}>
-          <SettingsTextArea
-            label={tr('Extra JSON body fields')}
-            value={props.owner.parameters().body}
-            change={(body) => props.owner.parameters.set({ ...props.owner.parameters(), body })}
-            disabled={disabled()}
-            lines={3}
-            monospace
-          />
-        </If>
-      </SettingsSection>
-      <SettingsSection title={tr('Search authentication')}>
-        <SettingsSelect
-          label={tr('Authentication location')}
-          value={endpoint().auth?.location ?? 'none'}
-          disabled={disabled()}
-          choices={[
-            { value: 'none', title: tr('No authentication') },
-            { value: 'header', title: tr('HTTP header') },
-            ...locations(),
-          ]}
-          change={(location) =>
-            props.edit(
-              'auth',
-              location === 'none'
-                ? null
-                : {
-                    name: endpoint().auth?.name ?? '',
-                    prefix: endpoint().auth?.prefix ?? '',
-                    location: location as WebAuthLocation,
-                  },
-            )
-          }
-        />
-        <If when={endpoint().auth}>
+      <SettingsAnchor id="search-request">
+        <SettingsSection title={tr('Search request')}>
           <SettingsInput
-            label={tr('Authentication field name')}
-            value={endpoint().auth?.name ?? ''}
+            label={tr('Search endpoint')}
+            value={endpoint().url}
             disabled={disabled()}
-            change={(name) => props.edit('auth', { ...endpoint().auth!, name })}
+            change={(url) => props.edit('url', url)}
           />
-          <SettingsInput
-            label={tr('Authentication value prefix (optional)')}
-            value={endpoint().auth?.prefix ?? ''}
+          <SettingsAnchor id="http-method">
+            <SettingsSelect
+              label={tr('HTTP method')}
+              value={endpoint().method}
+              disabled={disabled()}
+              choices={[
+                { value: 'get', title: 'GET' },
+                { value: 'post', title: 'POST' },
+              ]}
+              change={(method) => editMethod(method as WebSearchMethod)}
+            />
+          </SettingsAnchor>
+          {parameter('query', tr('Search query parameter'))}
+          {parameter('limit', tr('Result limit parameter (optional)'))}
+          <SettingsAnchor id="extra-url-parameters-json">
+            <SettingsTextArea
+              label={tr('Extra URL parameters (JSON)')}
+              value={props.owner.parameters().url}
+              change={(url) => props.owner.parameters.set({ ...props.owner.parameters(), url })}
+              disabled={disabled()}
+              lines={3}
+              monospace
+            />
+          </SettingsAnchor>
+          <If when={endpoint().method === 'post'}>
+            <SettingsTextArea
+              label={tr('Extra JSON body fields')}
+              value={props.owner.parameters().body}
+              change={(body) => props.owner.parameters.set({ ...props.owner.parameters(), body })}
+              disabled={disabled()}
+              lines={3}
+              monospace
+            />
+          </If>
+        </SettingsSection>
+      </SettingsAnchor>
+      <SettingsAnchor id="search-authentication">
+        <SettingsSection title={tr('Search authentication')}>
+          <SettingsSelect
+            label={tr('Authentication location')}
+            value={endpoint().auth?.location ?? 'none'}
             disabled={disabled()}
-            placeholder="Bearer "
-            change={(prefix) => props.edit('auth', { ...endpoint().auth!, prefix })}
+            choices={[
+              { value: 'none', title: tr('No authentication') },
+              { value: 'header', title: tr('HTTP header') },
+              ...locations(),
+            ]}
+            change={(location) =>
+              props.edit(
+                'auth',
+                location === 'none'
+                  ? null
+                  : {
+                      name: endpoint().auth?.name ?? '',
+                      prefix: endpoint().auth?.prefix ?? '',
+                      location: location as WebAuthLocation,
+                    },
+              )
+            }
           />
-        </If>
-      </SettingsSection>
-      <SettingsSection
-        title={tr('Search result mapping')}
-        note={tr(
-          'Use JSON pointers such as /results and /url. Leave the list path blank for a top-level array.',
-        )}
-      >
-        {resultField('list', tr('Results array path'))}
-        {resultField('url', tr('Result URL path'))}
-        {resultField('title', tr('Result title path (optional)'))}
-        {resultField('snippet', tr('Result snippet path (optional)'))}
-      </SettingsSection>
+          <If when={endpoint().auth}>
+            <SettingsInput
+              label={tr('Authentication field name')}
+              value={endpoint().auth?.name ?? ''}
+              disabled={disabled()}
+              change={(name) => props.edit('auth', { ...endpoint().auth!, name })}
+            />
+            <SettingsInput
+              label={tr('Authentication value prefix (optional)')}
+              value={endpoint().auth?.prefix ?? ''}
+              disabled={disabled()}
+              placeholder="Bearer "
+              change={(prefix) => props.edit('auth', { ...endpoint().auth!, prefix })}
+            />
+          </If>
+        </SettingsSection>
+      </SettingsAnchor>
+      <SettingsAnchor id="search-result-mapping">
+        <SettingsSection
+          title={tr('Search result mapping')}
+          note={tr(
+            'Use JSON pointers such as /results and /url. Leave the list path blank for a top-level array.',
+          )}
+        >
+          {resultField('list', tr('Results array path'))}
+          {resultField('url', tr('Result URL path'))}
+          {resultField('title', tr('Result title path (optional)'))}
+          {resultField('snippet', tr('Result snippet path (optional)'))}
+        </SettingsSection>
+      </SettingsAnchor>
     </>
   );
 }

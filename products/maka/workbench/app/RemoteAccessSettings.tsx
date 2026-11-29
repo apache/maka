@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from './SettingsAnchor';
 import { Canvas, Text, View, platform } from 'nsh';
 import { SettingsSkeleton } from './Loading';
 import { messageDateTime, tr } from './locale';
@@ -129,89 +130,114 @@ function RemoteAccessForm({ owner }: Props) {
         <If when={owner.loadError()}>
           <SettingsProblem message={owner.loadError()} retry={owner.refresh} />
         </If>
-        <SettingsSection title={tr('Connection status')}>
-          <SettingsRow
-            label={tr('Remote Access')}
-            trailing={
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  fontWeight: '600',
-                  color:
-                    live().status === 'error'
-                      ? C.danger
-                      : live().status === 'connected'
-                        ? C.success
-                        : C.muted,
-                }}
-              >
-                {statusLabel()}
-              </Text>
-            }
-          />
-          <If when={live().error}>
-            <SettingsRow
-              label={tr('Relay')}
-              description={live().error ?? undefined}
-              tone="danger"
-              trailing={
-                <If when={!live().cliOverride}>
-                  <SettingsButton label={tr('Retry')} disabled={disabled()} onPress={owner.retry} />
-                </If>
-              }
-            />
-          </If>
-          <SettingsRow
-            label={tr('Host Peer ID')}
-            detail={
-              <Text style={{ ...peerIdStyle, color: C.muted }}>{shortPeerId(live().peerId)}</Text>
-            }
-            trailing={
-              <SettingsButton
-                label={owner.copied() === 'peer' ? tr('Copied') : tr('Copy')}
-                accessibilityLabel={tr('Copy Host Peer ID')}
-                onPress={() => owner.copy('peer', live().peerId)}
+        <SettingsAnchor id="connection-status">
+          <SettingsSection title={tr('Connection status')}>
+            <SettingsAnchor id="remote-access">
+              <SettingsRow
+                label={tr('Remote Access')}
+                trailing={
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      fontWeight: '600',
+                      color:
+                        live().status === 'error'
+                          ? C.danger
+                          : live().status === 'connected'
+                            ? C.success
+                            : C.muted,
+                    }}
+                  >
+                    {statusLabel()}
+                  </Text>
+                }
               />
+            </SettingsAnchor>
+            <If when={live().error}>
+              <SettingsRow
+                label={tr('Relay')}
+                description={live().error ?? undefined}
+                tone="danger"
+                trailing={
+                  <If when={!live().cliOverride}>
+                    <SettingsButton
+                      label={tr('Retry')}
+                      disabled={disabled()}
+                      onPress={owner.retry}
+                    />
+                  </If>
+                }
+              />
+            </If>
+            <SettingsAnchor id="host-peer-id">
+              <SettingsRow
+                label={tr('Host Peer ID')}
+                detail={
+                  <Text style={{ ...peerIdStyle, color: C.muted }}>
+                    {shortPeerId(live().peerId)}
+                  </Text>
+                }
+                trailing={
+                  <SettingsButton
+                    label={owner.copied() === 'peer' ? tr('Copied') : tr('Copy')}
+                    accessibilityLabel={tr('Copy Host Peer ID')}
+                    onPress={() => owner.copy('peer', live().peerId)}
+                  />
+                }
+              />
+            </SettingsAnchor>
+            <SettingsAnchor id="connected-relays">
+              <SettingsRow
+                label={tr('Connected relays')}
+                description={live().connectedRelays.join(' · ') || tr('No relay connected')}
+              />
+            </SettingsAnchor>
+          </SettingsSection>
+        </SettingsAnchor>
+        <SettingsAnchor id="configuration">
+          <SettingsSection
+            title={tr('Configuration')}
+            note={
+              live().cliOverride
+                ? tr('Relay settings are controlled by Host launch flags.')
+                : undefined
             }
-          />
-          <SettingsRow
-            label={tr('Connected relays')}
-            description={live().connectedRelays.join(' · ') || tr('No relay connected')}
-          />
-        </SettingsSection>
-        <SettingsSection
-          title={tr('Configuration')}
-          note={
-            live().cliOverride
-              ? tr('Relay settings are controlled by Host launch flags.')
-              : undefined
-          }
-        >
-          <SettingsSwitch
-            label={tr('Enable Remote Access')}
-            checked={draft().enabled}
-            disabled={disabled()}
-            onPress={() => owner.setEnabled(!draft().enabled)}
-          />
-          <If when={draft().enabled}>
-            <SettingsSwitch
-              label={tr('Relay only (disable direct P2P)')}
-              checked={draft().relayOnly}
-              disabled={disabled()}
-              onPress={() => owner.setRelayOnly(!draft().relayOnly)}
-            />
-            <SettingsRow
-              label={tr('Relays')}
-              trailing={
-                <SettingsButton
-                  label={tr('Add relay')}
+          >
+            <SettingsAnchor
+              id="enable-remote-access"
+              includes={draft().enabled ? [] : ['relay-only-disable-direct-p2p', 'relays']}
+            >
+              <SettingsSwitch
+                label={tr('Enable Remote Access')}
+                checked={draft().enabled}
+                disabled={disabled()}
+                onPress={() => owner.setEnabled(!draft().enabled)}
+              />
+            </SettingsAnchor>
+            <If when={draft().enabled}>
+              <SettingsAnchor id="relay-only-disable-direct-p2p">
+                <SettingsSwitch
+                  label={tr('Relay only (disable direct P2P)')}
+                  checked={draft().relayOnly}
                   disabled={disabled()}
-                  onPress={owner.addRelay}
+                  onPress={() => owner.setRelayOnly(!draft().relayOnly)}
                 />
-              }
-            />
-          </If>
-        </SettingsSection>
+              </SettingsAnchor>
+              <SettingsAnchor id="relays">
+                <SettingsRow
+                  label={tr('Relays')}
+                  trailing={
+                    <SettingsButton
+                      label={tr('Add relay')}
+                      disabled={disabled()}
+                      onPress={owner.addRelay}
+                    />
+                  }
+                />
+              </SettingsAnchor>
+            </If>
+          </SettingsSection>
+        </SettingsAnchor>
         <If when={draft().enabled}>
           <Each of={draft().relays} key={(relay) => relay.id}>
             {(relay) => (
@@ -299,47 +325,49 @@ function RemoteAccessForm({ owner }: Props) {
           <SettingsProblem message={owner.actionError()} />
         </If>
         <Pairing owner={owner} />
-        <SettingsSection title={tr('Paired devices')}>
-          <If when={!owner.devices().length}>
-            <SettingsRow label={tr('No paired devices')} />
-          </If>
-          <Each of={owner.devices()} key={(device) => device.peerId}>
-            {(device) => (
-              <SettingsRow
-                label={device().label || tr('Unnamed device')}
-                detail={
-                  <>
-                    <Text style={{ ...peerIdStyle, color: C.muted }}>
-                      {shortPeerId(device().peerId)}
-                    </Text>
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
-                      {[
-                        device().createdAt &&
-                          tr('Paired {time}', {
-                            time: messageDateTime(Date.parse(device().createdAt)),
-                          }),
-                        device().lastActiveAt &&
-                          tr('Last active {time}', {
-                            time: messageDateTime(Date.parse(device().lastActiveAt!)),
-                          }),
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </Text>
-                  </>
-                }
-                trailing={
-                  <SettingsButton
-                    label={tr('Revoke')}
-                    tone="danger"
-                    disabled={owner.busy()}
-                    onPress={() => owner.confirmRevoke(device())}
-                  />
-                }
-              />
-            )}
-          </Each>
-        </SettingsSection>
+        <SettingsAnchor id="paired-devices">
+          <SettingsSection title={tr('Paired devices')}>
+            <If when={!owner.devices().length}>
+              <SettingsRow label={tr('No paired devices')} />
+            </If>
+            <Each of={owner.devices()} key={(device) => device.peerId}>
+              {(device) => (
+                <SettingsRow
+                  label={device().label || tr('Unnamed device')}
+                  detail={
+                    <>
+                      <Text style={{ ...peerIdStyle, color: C.muted }}>
+                        {shortPeerId(device().peerId)}
+                      </Text>
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {[
+                          device().createdAt &&
+                            tr('Paired {time}', {
+                              time: messageDateTime(Date.parse(device().createdAt)),
+                            }),
+                          device().lastActiveAt &&
+                            tr('Last active {time}', {
+                              time: messageDateTime(Date.parse(device().lastActiveAt!)),
+                            }),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </Text>
+                    </>
+                  }
+                  trailing={
+                    <SettingsButton
+                      label={tr('Revoke')}
+                      tone="danger"
+                      disabled={owner.busy()}
+                      onPress={() => owner.confirmRevoke(device())}
+                    />
+                  }
+                />
+              )}
+            </Each>
+          </SettingsSection>
+        </SettingsAnchor>
       </SettingsBody>
     </If>
   );
@@ -351,98 +379,102 @@ function Pairing({ owner }: Props) {
   const moduleSize = () => Math.max(2, Math.min(5, Math.floor(320 / ((code()?.length ?? 0) + 8))));
   const side = () => ((code()?.length ?? 0) + 8) * moduleSize();
   return (
-    <SettingsSection title={tr('Pair new device')}>
-      <If when={owner.sas()}>
-        <SettingsRow
-          label={tr('SAS verification code')}
-          description={tr('Confirm only if this code matches the one on your phone.')}
-          trailing={
-            <View
-              style={{
-                backgroundColor: C.cardRaised,
-                borderRadius: 8,
-                paddingHorizontal: 14,
-                paddingVertical: 8,
-              }}
-            >
-              <Text
+    <SettingsAnchor id="pair-new-device">
+      <SettingsSection title={tr('Pair new device')}>
+        <If when={owner.sas()}>
+          <SettingsRow
+            label={tr('SAS verification code')}
+            description={tr('Confirm only if this code matches the one on your phone.')}
+            trailing={
+              <View
                 style={{
-                  color: C.text,
-                  fontFamily: 'monospace',
-                  fontVariant: ['tabular-nums'],
-                  fontSize: 24,
-                  fontWeight: '600',
-                  letterSpacing: 3,
+                  backgroundColor: C.cardRaised,
+                  borderRadius: 8,
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
                 }}
               >
-                {owner.sas()?.sas}
-              </Text>
-            </View>
-          }
-        />
-      </If>
-      <SettingsRow
-        label={owner.pairing().kind === 'expired' ? tr('Pairing link expired') : tr('Pairing link')}
-        detail={
-          <If when={active()}>
-            <Text style={{ ...captionTextStyle, color: C.muted, fontVariant: ['tabular-nums'] }}>
-              {tr('Expires in {seconds}s', { seconds: owner.secondsLeft() })}
-            </Text>
-          </If>
-        }
-        description={
-          !owner.canPair() ? tr('Connect to a relay before pairing a device.') : undefined
-        }
-        trailing={
-          <SettingsButton
-            label={owner.pairing().kind !== 'idle' ? tr('Regenerate') : tr('Pair device')}
-            tone="primary"
-            disabled={!owner.canPair() || owner.busy()}
-            onPress={owner.pair}
+                <Text
+                  style={{
+                    color: C.text,
+                    fontFamily: 'monospace',
+                    fontVariant: ['tabular-nums'],
+                    fontSize: 24,
+                    fontWeight: '600',
+                    letterSpacing: 3,
+                  }}
+                >
+                  {owner.sas()?.sas}
+                </Text>
+              </View>
+            }
           />
-        }
-      />
-      <If when={active()}>
+        </If>
         <SettingsRow
-          label={tr('Scan with the Maka app')}
+          label={
+            owner.pairing().kind === 'expired' ? tr('Pairing link expired') : tr('Pairing link')
+          }
+          detail={
+            <If when={active()}>
+              <Text style={{ ...captionTextStyle, color: C.muted, fontVariant: ['tabular-nums'] }}>
+                {tr('Expires in {seconds}s', { seconds: owner.secondsLeft() })}
+              </Text>
+            </If>
+          }
           description={
-            !code() ? tr('This link is too long for a QR code. Copy it instead.') : undefined
+            !owner.canPair() ? tr('Connect to a relay before pairing a device.') : undefined
           }
           trailing={
             <SettingsButton
-              label={owner.copied() === 'invite' ? tr('Copied') : tr('Copy pairing link')}
-              onPress={() => owner.copy('invite', owner.activeInvite()!.uri)}
+              label={owner.pairing().kind !== 'idle' ? tr('Regenerate') : tr('Pair device')}
+              tone="primary"
+              disabled={!owner.canPair() || owner.busy()}
+              onPress={owner.pair}
             />
           }
         />
-        <If when={code()}>
-          <View style={{ alignItems: 'center', paddingVertical: 16 }}>
-            <RowLine />
-            <View
-              style={{ borderRadius: 8, overflow: 'hidden', borderWidth: 1, borderColor: C.line }}
-            >
-              <Canvas
-                accessibilityElementsHidden
-                style={{ width: side(), height: side() }}
-                draw={(ctx) => {
-                  const matrix = code();
-                  if (!matrix) return;
-                  const unit = moduleSize();
-                  // QR optical colors are data, independent of the window appearance.
-                  ctx.fillStyle = '#fff';
-                  ctx.fillRect(0, 0, side(), side());
-                  ctx.fillStyle = '#000';
-                  matrix.forEach((row, y) =>
-                    row.forEach((dark, x) => {
-                      if (dark) ctx.fillRect((x + 4) * unit, (y + 4) * unit, unit, unit);
-                    }),
-                  );
-                }}
+        <If when={active()}>
+          <SettingsRow
+            label={tr('Scan with the Maka app')}
+            description={
+              !code() ? tr('This link is too long for a QR code. Copy it instead.') : undefined
+            }
+            trailing={
+              <SettingsButton
+                label={owner.copied() === 'invite' ? tr('Copied') : tr('Copy pairing link')}
+                onPress={() => owner.copy('invite', owner.activeInvite()!.uri)}
               />
+            }
+          />
+          <If when={code()}>
+            <View style={{ alignItems: 'center', paddingVertical: 16 }}>
+              <RowLine />
+              <View
+                style={{ borderRadius: 8, overflow: 'hidden', borderWidth: 1, borderColor: C.line }}
+              >
+                <Canvas
+                  accessibilityElementsHidden
+                  style={{ width: side(), height: side() }}
+                  draw={(ctx) => {
+                    const matrix = code();
+                    if (!matrix) return;
+                    const unit = moduleSize();
+                    // QR optical colors are data, independent of the window appearance.
+                    ctx.fillStyle = '#fff';
+                    ctx.fillRect(0, 0, side(), side());
+                    ctx.fillStyle = '#000';
+                    matrix.forEach((row, y) =>
+                      row.forEach((dark, x) => {
+                        if (dark) ctx.fillRect((x + 4) * unit, (y + 4) * unit, unit, unit);
+                      }),
+                    );
+                  }}
+                />
+              </View>
             </View>
-          </View>
+          </If>
         </If>
-      </If>
-    </SettingsSection>
+      </SettingsSection>
+    </SettingsAnchor>
   );
 }

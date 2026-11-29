@@ -30,6 +30,8 @@ import {
   untracked,
   View,
   windowSize,
+  type InputRef,
+  type ViewRef,
   type Signal,
   type JSX,
 } from 'nsh';
@@ -56,7 +58,9 @@ import { controlsRight, ownTitleBar, PANEL_INSET, TITLE_BAR_HEIGHT, windowDrag }
 import { InlineCallout } from './Feedback';
 import { hasOpenModalSurface } from './ModalDialog';
 import { toast } from './toastStore';
-import { SettingsButton, settingsGutter, settingsInset } from './SettingsPage';
+import { SettingsAnchorProvider, type AnchorRequest } from './SettingsAnchor';
+import { filterSettings, type SearchDestination } from './settingsSearch';
+import { SettingsSearch, SettingsButton, settingsGutter, settingsInset } from './SettingsPage';
 import {
   C,
   compact,
@@ -150,9 +154,137 @@ export function ModelSettings(props: {
         operations.error.set('');
         operations.notice.set('');
       }
+      anchor.set(null);
+      pending.set(null);
       props.route.set({ instance: target.instance.instance, id: target.id });
     });
   };
+  const query = signal('');
+  const composing = signal(false);
+  const field = signal<InputRef | null>(null);
+  const cursor = signal(0);
+  const pending = signal<SearchDestination | null>(null);
+  const anchor = signal<AnchorRequest | null>(null);
+  const highlight = (id: string) => anchor.set({ id, finish: () => anchor.set(null) });
+  const resultNodes = new Map<string, ViewRef>();
+  const catalog = computed(() =>
+    pages().flatMap((item) => {
+      const title = contributionTitle(item);
+      const declared = item.declaration;
+      const names =
+        declared.kind === 'settings'
+          ? [
+              declared.title.fallback,
+              ...Object.values(declared.title.translations ?? {}).filter(
+                (name): name is string => typeof name === 'string',
+              ),
+            ]
+          : [];
+      const root = { page: item.key, id: null, title, group: '', keywords: [item.id, ...names] };
+      return [
+        root,
+        ...(runtime.settingsSearch?.(item) ?? []).map((child) => ({
+          ...child,
+          page: item.key,
+          group: child.group ?? title,
+          keywords: [...child.keywords, ...names],
+        })),
+      ];
+    }),
+  );
+  const results = computed(() => (query().trim() ? filterSettings(catalog(), query()) : []));
+  const resultKey = (row: SearchDestination) => JSON.stringify([row.page, row.id]);
+  const activeResult = () => results()[Math.min(cursor(), results().length - 1)];
+  const clearSearch = () => {
+    query.set('');
+    cursor.set(0);
+    field()?.blur();
+  };
+  const jump = (row: SearchDestination | undefined) => {
+    if (!row || busy() || composing()) return;
+    const from = contributed()?.key;
+    clearSearch();
+    leave(() => {
+      const target = pages().find((item) => item.key === row.page);
+      if (!alive || busy() || !target || contributed()?.key !== from) return;
+      anchor.set(null);
+      props.route.set({ instance: target.instance.instance, id: target.id });
+      pending.set(row);
+    });
+  };
+  effect(() => {
+    const row = pending();
+    const registration = navigation();
+    if (!row || contributed()?.key !== row.page || registration?.key !== row.page) return;
+    untracked(() => {
+      pending.set(null);
+      if (registration.value.nested()) registration.value.returnToRoot?.();
+      const id =
+        row.id === null
+          ? null
+          : registration.value.revealTarget
+            ? registration.value.revealTarget(row.id)
+            : row.id;
+      if (id) highlight(id);
+    });
+  });
+  effect(() => {
+    const node = field();
+    if (!node || composing() || hasOpenModalSurface() || page()?.recording?.()) return;
+    cleanup(keymap.bind('mod+f', () => node.focus(), { when: 'always' }));
+    const move = (delta: number) => {
+      cursor.set(Math.max(0, Math.min(results().length - 1, cursor() + delta)));
+      const row = activeResult();
+      if (row) resultNodes.get(resultKey(row))?.reveal({ vertical: 'nearest' });
+    };
+    for (const [key, delta] of [
+      ['up', -1],
+      ['down', 1],
+    ] as const)
+      cleanup(keymap.bind(key, () => move(delta), { within: node, when: 'always', repeat: true }));
+    cleanup(keymap.bind('escape', clearSearch, { within: node, when: 'always' }));
+  });
+  const searchBox = () => (
+    <View style={{ paddingHorizontal: 8, gap: 2 }}>
+      <SettingsSearch
+        label={tr('Search settings')}
+        composing={composing.set}
+        value={query()}
+        ref={(node) => field.set(node)}
+        change={(value) => {
+          cursor.set(0);
+          query.set(value);
+        }}
+        onSubmit={() => jump(activeResult())}
+      />
+      <If when={Boolean(query().trim())}>
+        <Scroll style={{ maxHeight: 180, flexShrink: 1 }}>
+          <Each of={results()} key={resultKey}>
+            {(row) => (
+              <Button
+                ref={(node) => {
+                  const key = resultKey(row());
+                  resultNodes.set(key, node);
+                  cleanup(() => resultNodes.delete(key));
+                }}
+                selected={activeResult() === row()}
+                selectedStyle={{ backgroundColor: C.raised }}
+                onPress={() => jump(row())}
+                style={{ padding: 6 }}
+              >
+                <Text style={{ color: C.text }}>
+                  {[row().group, row().title].filter(Boolean).join(' › ')}
+                </Text>
+              </Button>
+            )}
+          </Each>
+          <If when={!results().length}>
+            <Text style={{ color: C.muted }}>{tr('No matching settings')}</Text>
+          </If>
+        </Scroll>
+      </If>
+    </View>
+  );
   let seenNavigation = props.input.navigation?.() ?? 0;
   effect(() => {
     const next = props.input.navigation?.() ?? 0;
@@ -392,6 +524,7 @@ export function ModelSettings(props: {
             }}
           >
             {narrowBackBar()}
+            {!terminal ? searchBox() : null}
             <View
               style={{
                 flexDirection: 'row',
@@ -406,6 +539,7 @@ export function ModelSettings(props: {
               {terminal ? backToApp(false) : null}
               {sectionButtons()}
             </View>
+            {terminal ? searchBox() : null}
           </View>
         }
       >
@@ -432,6 +566,7 @@ export function ModelSettings(props: {
           >
             {backToApp(true)}
           </View>
+          {searchBox()}
           <Scroll
             style={{ flex: 1, minHeight: 0 }}
             contentStyle={{
@@ -535,7 +670,11 @@ export function ModelSettings(props: {
         </If>
         <View style={{ flex: 1, minHeight: 0 }}>
           <Each of={contributed() ? [contributed()!] : []} key={(item) => item.key}>
-            {(item) => runtime.render(item(), { sessionId: null, input: input(item()) })}
+            {(item) => (
+              <SettingsAnchorProvider value={() => anchor()}>
+                {runtime.render(item(), { sessionId: null, input: input(item()) })}
+              </SettingsAnchorProvider>
+            )}
           </Each>
         </View>
       </View>

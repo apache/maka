@@ -18,24 +18,16 @@
  */
 
 import { cleanup, keymap, List, openUrl, signal, Text, View, type ListRef } from 'nsh';
-import { Button, Menu, MenuItem } from 'nsh/base';
+import { Button } from 'nsh/base';
 import { compactTranscriptSize, CompactInputBar } from './QuickBar';
 import type { createQuickQuestion } from './quickQuestion';
 import { MessageRow } from './MessageRow';
 import { BotWorking } from './BotReply';
 import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';
-import { tr } from './locale';
-import {
-  C,
-  controlStyle,
-  floatingStyle,
-  menuRowStyle,
-  menuRowHoverStyle,
-  IconButton,
-  quietHoverStyle,
-  quietFocusStyle,
-} from './ui';
+import { QuickActionSearch } from './QuickActionSearch';
+import { searchLabels, tr } from './locale';
+import { C, controlStyle, IconButton, quietHoverStyle, quietFocusStyle } from './ui';
 
 export function QuickQuestionPanel(props: {
   question: ReturnType<typeof createQuickQuestion>;
@@ -87,65 +79,63 @@ export function QuickQuestionPanel(props: {
   };
   return (
     <View style={{ flexShrink: 1, minHeight: 0 }}>
-      <CompactInputBar
-        label={tr('Quick question')}
-        placeholder={tr('Ask a follow-up')}
-        value={draft()}
-        change={(value) => draft.set(value)}
-        submit={submit}
-        actions={
-          <>
-            <If when={question.running()}>
-              <IconButton label={tr('Stop')} icon="stop" onPress={question.stop} />
-            </If>
-            <Menu
-              open={menu()}
-              onOpenChange={({ open }) => menu.set(open)}
-              placement="bottom"
-              align="end"
-              popupStyle={{ ...floatingStyle(), width: 224 }}
-              trigger={
-                <Button
-                  accessibilityLabel={tr('Launcher actions')}
-                  style={{
-                    ...controlStyle(),
-                    width: 32,
-                    paddingHorizontal: 8,
-                    alignItems: 'center',
-                  }}
-                  hoverStyle={quietHoverStyle()}
-                  focusStyle={quietFocusStyle()}
-                >
-                  <Icon name="more" color={C.secondary} />
-                </Button>
-              }
-            >
-              <MenuItem
-                disabled={busy()}
-                style={menuRowStyle()}
-                hoverStyle={menuRowHoverStyle()}
-                onSelect={() => {
-                  menu.set(false);
-                  props.promote();
-                }}
-              >
-                <Text style={{ color: C.text }}>{tr('Continue as a conversation')}</Text>
-              </MenuItem>
-              <MenuItem
-                disabled={busy()}
-                style={menuRowStyle()}
-                hoverStyle={menuRowHoverStyle()}
-                onSelect={() => {
-                  menu.set(false);
-                  props.back();
-                }}
-              >
-                <Text style={{ color: C.text }}>{tr('Back')}</Text>
-              </MenuItem>
-            </Menu>
-          </>
+      <If
+        when={!menu()}
+        else={
+          <QuickActionSearch
+            label={tr('Search actions')}
+            actions={() =>
+              busy()
+                ? []
+                : [
+                    {
+                      id: 'promote',
+                      title: tr('Continue as a conversation'),
+                      keywords: searchLabels('Continue as a conversation'),
+                      run: () => {
+                        menu.set(false);
+                        props.promote();
+                      },
+                    },
+                    {
+                      id: 'back',
+                      title: tr('Back'),
+                      keywords: searchLabels('Back'),
+                      run: () => {
+                        menu.set(false);
+                        props.back();
+                      },
+                    },
+                  ]
+            }
+            exit={() => menu.set(false)}
+          />
         }
-      />
+      >
+        <CompactInputBar
+          label={tr('Quick question')}
+          placeholder={tr('Ask a follow-up')}
+          value={draft()}
+          change={(value) => draft.set(value)}
+          submit={submit}
+          actions={
+            <>
+              <If when={question.running()}>
+                <IconButton label={tr('Stop')} icon="stop" onPress={question.stop} />
+              </If>
+              <Button
+                accessibilityLabel={tr('Launcher actions')}
+                onPress={() => menu.set(true)}
+                style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
+                hoverStyle={quietHoverStyle()}
+                focusStyle={quietFocusStyle()}
+              >
+                <Icon name="more" color={C.secondary} />
+              </Button>
+            </>
+          }
+        />
+      </If>
       <View style={{ flexShrink: 1, minHeight: 0, borderTopWidth: 1, borderTopColor: C.line }}>
         <List
           ref={list}

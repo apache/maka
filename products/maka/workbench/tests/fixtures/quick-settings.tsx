@@ -1,0 +1,145 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { cleanup, keymap, mount, signal, Text, View } from 'nsh';
+import type { SettingsPageNavigation } from '../../../../../packages/plugin-sdk/src/workbench-views';
+import type { UiContributionRef } from '../../../../../packages/plugin-sdk/src/workbench';
+import { createQuickTools, QuickToolsSettings, type QuickTools } from '../../app/QuickTools';
+import { QuickQuestionPanel } from '../../app/QuickQuestionPanel';
+import { createQuickQuestion } from '../../app/quickQuestion';
+import { Launcher } from '../../app/QuickLauncher';
+import { createCommands } from '../../app/QuickCommands';
+
+function Fixture() {
+  const tools = ['Alpha', 'Beta', 'Gamma'].map(
+    (key) =>
+      ({ key, id: key, instance: { package: { id: key }, path: [key] } }) as UiContributionRef,
+  );
+  const entries = tools.flatMap((tool) =>
+    ['One', 'Two'].map((id) => ({
+      key: tool.key + id,
+      tool,
+      entry: { id, icon: 'app' as const, title: tool.key + ' ' + id, keywords: [id] },
+    })),
+  );
+  const commands = createCommands(() => false);
+  const quick: QuickTools = {
+    ...createQuickTools({
+      settings: () => [],
+      contributions: () => tools,
+    } as unknown as QuickTools['runtime']),
+    tools: () => tools,
+    entries: () => entries,
+    title: (t) => t.key,
+    configurable: () => true,
+    enabled: () => true,
+    failure: () => null,
+    page: () => undefined,
+    handles: signal(new Map()),
+    toolEnabled: () => true,
+    ready: () => true,
+    attached: () => [],
+    commands,
+  };
+  const launcher = signal(false);
+  const questionOpen = signal(false);
+  const question = createQuickQuestion(async () => 'fixture');
+  const outcome = signal('');
+  cleanup(keymap.bind('f9', () => questionOpen.set(true), { when: 'always' }));
+  const route: Parameters<typeof Launcher>[0]['page'] = signal(null);
+  const query = signal('');
+  const selection: Parameters<typeof Launcher>[0]['selection'] = signal(null);
+  cleanup(keymap.bind('f8', () => launcher.set(true), { when: 'always' }));
+  let page: SettingsPageNavigation;
+  cleanup(
+    keymap.bind(
+      'escape',
+      () => {
+        if (!launcher() && !questionOpen()) page.back();
+      },
+      { when: 'notEditing' },
+    ),
+  );
+  return (
+    <View style={{ flex: 1 }}>
+      <If
+        when={!questionOpen()}
+        else={
+          <QuickQuestionPanel
+            question={question}
+            promoting={() => false}
+            promote={() => {
+              outcome.set('Promoted');
+              questionOpen.set(false);
+            }}
+            back={() => {
+              outcome.set('Returned');
+              questionOpen.set(false);
+            }}
+          />
+        }
+      >
+        <If
+          when={!launcher()}
+          else={
+            <Launcher
+              quick={quick}
+              visible={() => true}
+              focused={() => false}
+              overlay={signal(false)}
+              query={query}
+              page={route}
+              selection={selection}
+              scope={() => null}
+              history={() => ['remembered']}
+              remember={() => {}}
+              listenOnOpen={signal(null)}
+              failure={signal(null)}
+              enter={() => {}}
+              leave={() => {}}
+              askBot={() => {}}
+              usage={{
+                loaded: () => true,
+                current: () => ({}),
+                failure: () => null,
+                record: () => {},
+              }}
+            />
+          }
+        >
+          <QuickToolsSettings
+            quick={quick}
+            input={{
+              settings: {
+                attach(value) {
+                  page = value;
+                  return () => {};
+                },
+              },
+            }}
+          />
+        </If>
+      </If>
+      <Text>{outcome()}</Text>
+      <Text>{query()}</Text>
+      <Text>{commands.choice('BetaTwo')?.alias}</Text>
+    </View>
+  );
+}
+mount(() => <Fixture />);
