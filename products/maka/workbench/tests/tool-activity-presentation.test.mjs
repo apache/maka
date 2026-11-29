@@ -142,17 +142,6 @@ test('checking work shows the captured wait or the final response', () => {
   ]);
 });
 
-test('checking a message that never reached a run shows the delivery failure reason', () => {
-  const result = { kind: 'failed', reason: 'Selected backend unavailable' };
-  const { sections } = activityProjection(activityPresentation(workKey), 'result', result, {
-    returned: true,
-  });
-  assert.deepEqual(
-    sections.map(({ text }) => text),
-    ['Failed', result.reason],
-  );
-});
-
 test('ApplyPatch details preserve excerpts for each requested hunk', () => {
   const patch =
     '@@ first function\n keep\n-return false;\n+return true;\n@@\n-newName\n+betterName';

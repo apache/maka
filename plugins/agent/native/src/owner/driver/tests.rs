@@ -482,7 +482,6 @@ impl Rig {
         let mut registry = NativeRegistry::default();
         if model_test {
             maka_settings_native::provide(&mut registry, catalog.clone())?;
-            maka_skills_native::provide(&mut registry)?;
             maka_files_native::provide(&mut registry)?;
             maka_processes_native::provide(&mut registry)?;
             maka_web::provide(&mut registry)?;
@@ -4412,7 +4411,6 @@ mod model_recovery {
         };
         let with_processes = uses_target("processes");
         let with_management = uses_target("management");
-        let with_skills = configuration["skillLibrary"] == "skills";
 
         let mut boot = Boot {
             deployment: Uuid::new_v4(),
@@ -4444,15 +4442,6 @@ mod model_recovery {
                 ),
             ]
             .into_iter()
-            .chain(with_skills.then(|| {
-                (
-                    "skills".into(),
-                    Import {
-                        contract: maka_skills_api::contract(),
-                        cardinality: Cardinality::One,
-                    },
-                )
-            }))
             .chain(with_processes.then(|| {
                 (
                     "processes".into(),
@@ -4569,7 +4558,6 @@ mod model_recovery {
                         configuration,
                         ["files", "web"]
                             .into_iter()
-                            .chain(with_skills.then_some("skills"))
                             .chain(with_processes.then_some("processes"))
                             .map(|name| (name, name))
                             .chain(with_management.then_some(("management", "Management")))
@@ -4647,23 +4635,6 @@ mod model_recovery {
             );
         }
         let mut packages = vec![agent, settings, client, files, web, receipts];
-        if with_skills {
-            let skills = package(
-                "maka.tests.skills",
-                maka_skills_api::native(),
-                BTreeMap::new(),
-            )?;
-            input.instances.insert(
-                "skills".into(),
-                node(
-                    Uuid::new_v4(),
-                    skills.application_ref(),
-                    json!({"sources":[], "projectRoots":[{"label":"test", "path":base.join("workspace")}]}),
-                    BTreeMap::new(),
-                ),
-            );
-            packages.push(skills);
-        }
         if with_management {
             let manager = package(
                 "maka.tests.deployment-manager",
@@ -5964,19 +5935,13 @@ mod model_recovery {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn native_steer_uses_active_run_and_resolves_misses_against_the_selected_backend() {
+    async fn native_steer_requires_an_admissible_followup_and_freezes_its_backend() {
         let mut rig = Rig::new().unwrap();
         let mut server = MockAiBuilder::new().interactive(3).start().await.unwrap();
         let mut second = MockAiBuilder::new().interactive(2).start().await.unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(60), async {
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
             let base = rig.directory.path().to_path_buf();
-            let boot = bootstrap_with(&base, server.base_url(), |c| {
-                c["skillLibrary"] = json!("skills");
-            }).await?;
-            let skill = base.join("workspace/.agents/skills/handoff-note");
-            tokio::fs::create_dir_all(&skill).await?;
-            tokio::fs::write(skill.join("SKILL.md"),
-                "---\nname: handoff-note\ndescription: Write a handoff note\n---\nMark the handoff note with HX17.").await?;
+            let boot = bootstrap(&base, server.base_url(), false).await?;
             attach(&mut rig, &boot).await?;
             let client = rig.client.as_ref().unwrap();
             let mut backends = Vec::new();
@@ -6012,47 +5977,35 @@ mod model_recovery {
             assert!(observed["session"]["backend"].is_null());
             assert_eq!(observed["run"]["backend"], "model");
             let run: RunId = serde_json::from_value(observed["run"]["runId"].clone())?;
-            let steer = async |text: &str, backend: &Value| -> TestResult<Value> {
-                let receipt = call(client, "agent", "send", json!({
-                    "sessionId":session, "message":text, "backend":backend, "delivery":"steer", "expectedRunId":run
-                })).await?;
-                assert_eq!(receipt["kind"], "queued", "{receipt}");
-                assert!(receipt["messageId"].is_string(), "{receipt}");
-                Ok(receipt["messageId"].clone())
-            };
-            let mut unavailable = backends[1].clone();
-            unavailable["modelId"] = json!("not-enabled");
-            let external = json!({"kind":"executor","selection":{"executor":"external","settings":{"runtime":"codex"}}});
-            let cases = [
-                ("unbound", &Value::Null, "agent_model_unavailable"),
-                ("missing key", &backends[2], "agent_authentication_required"),
-                ("disabled model", &unavailable, "agent_model_unavailable"),
-                ("external executor", &external, "agent_executor_unavailable"),
-            ];
-            for (label, backend, _) in cases {
-                steer(&format!("Consume: {label}."), backend).await?;
-            }
-            // A's language is already frozen. Only a new run should use the changed preference.
-            let preferences = call(client, "settings", "assistantPreferences", json!({})).await?;
-            let updated = call(client, "settings", "updateAssistantPreferences", json!({
-                "expectedRevision":preferences["revision"], "mutation":{"kind":"language","preference":"zh-CN"}
-            })).await?;
-            assert_eq!(updated["kind"], "committed", "{updated}");
-            steer("/skill:handoff-note Consume before switching to B.", &backends[1]).await?;
-            step.reply_text_with_usage("Continuing.", Usage::new(10, 5));
-            let next = server.next_turn().await.ok_or("missing steered request on A")?;
-            let request = next.body().to_string();
-            assert!(request.contains("Consume before switching to B."), "{request}");
-            assert!(request.contains(maka_agent_facts::i18n::skills::invocation_intro(Language::EN)), "{request}");
-            assert!(request.contains("Mark the handoff note with HX17."), "{request}");
-            let mut failures = Vec::new();
-            for (label, backend, reason) in cases {
-                assert!(request.contains(&format!("Consume: {label}.")), "{request}");
-                failures.push((steer(&format!("Miss: {label}."), backend).await?, reason));
-            }
+            let steer = |text| json!({
+                "sessionId":session, "message":text, "backend":null, "delivery":"steer", "expectedRunId":run
+            });
+            let before = call(client, "agent", "queue", json!({"sessionId":session})).await?;
+            let unbound = call(client, "agent", "send", steer("Steer while unbound.")).await?;
+            assert_eq!(unbound["kind"], "rejected");
+            assert_eq!(unbound["reason"], "model_unavailable");
 
-            call(client, "agent", "selectBackend", json!({"sessionId":session, "backend":backends[1]})).await?;
-            let missed = steer("/skill:handoff-note Deliver this in a follow-up.", &Value::Null).await?;
+            let selected = call(client, "agent", "selectBackend", json!({
+                "sessionId":session, "backend":backends[2]
+            })).await?;
+            assert_eq!(selected["session"]["backend"]["connectionId"], backends[2]["connectionId"]);
+            let error = call(client, "agent", "send", steer("Do not route around a missing key.")).await.unwrap_err();
+            assert!(error.to_string().contains("agent_authentication_required"), "{error}");
+            assert_eq!(call(client, "agent", "queue", json!({"sessionId":session})).await?, before);
+
+            let selected = call(client, "agent", "selectBackend", json!({
+                "sessionId":session, "backend":backends[1]
+            })).await?;
+            assert_eq!(selected["session"]["backend"]["connectionId"], backends[1]["connectionId"]);
+            let switched = call(client, "agent", "send", steer("Steer after switching next-turn model.")).await?;
+            assert_eq!(switched["kind"], "queued");
+
+            step.reply_text_with_usage("Continuing.", Usage::new(10, 5));
+            let next = server.next_turn().await.ok_or("missing steered model request")?;
+            let request = next.body().to_string();
+            assert!(request.contains("Steer after switching next-turn model."), "{request}");
+            let missed = call(client, "agent", "send", steer("Deliver this in a follow-up.")).await?;
+            assert_eq!(missed["kind"], "queued");
             // A later selection must not retarget this already queued message.
             call(client, "agent", "selectBackend", json!({"sessionId":session, "backend":backends[0]})).await?;
             // End A before it can take another steering cut.
@@ -6061,21 +6014,9 @@ mod model_recovery {
                 turn = second.next_turn() => turn.ok_or("missing follow-up request")?,
                 _ = server.next_turn() => panic!("follow-up went to the active model"),
             };
-            let message = followup.body()["messages"].as_array().unwrap().iter().rev()
-                .find(|message| message["role"] == "user").ok_or("missing follow-up input")?.to_string();
-            assert!(message.contains("Deliver this in a follow-up."), "{message}");
-            assert!(message.contains(maka_agent_facts::i18n::skills::invocation_intro(Language::ZH_CN)), "{message}");
-            assert!(message.contains("Mark the handoff note with HX17."), "{message}");
+            assert!(followup.body().to_string().contains("Deliver this in a follow-up."));
             followup.reply_text_with_usage("Done.", Usage::new(10, 5));
-            let followup_run = completed_message(client, session, &missed).await?;
-            for (message, reason) in failures {
-                let work = call(client, "agent", "work", json!({
-                    "sessionId":session, "target":{"kind":"message","messageId":message}
-                })).await?;
-                assert_eq!(work, json!({"kind":"failed","reason":reason}), "{message}");
-            }
-            let owner = rig.captured.lock().unwrap().clone().unwrap();
-            assert_eq!(owner.durable.runs(session.into(), None, 3).await?, [run, followup_run]);
+            assert_ne!(completed_message(client, session, &missed["messageId"]).await?, run);
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         }).await;
         server.shutdown().await;

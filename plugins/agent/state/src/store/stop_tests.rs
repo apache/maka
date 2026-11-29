@@ -281,15 +281,6 @@ fn prepare_message(
     message: &str,
     origin: Option<MessageOrigin>,
 ) -> (PreparedRequest, Vec<ContentBlob>) {
-    prepare_message_with_disposition(basis, message, origin, MessageDisposition::Followup)
-}
-
-fn prepare_message_with_disposition(
-    basis: &RunSpec,
-    message: &str,
-    origin: Option<MessageOrigin>,
-    disposition: MessageDisposition,
-) -> (PreparedRequest, Vec<ContentBlob>) {
     let content = MessageInput::from(message);
     let schedule = match &origin {
         Some(MessageOrigin::Automation { automation_id, .. }) => Some(automation_id.clone()),
@@ -303,12 +294,8 @@ fn prepare_message_with_disposition(
             origin,
         },
         unprepared_content: content,
-        submitted_placement: if disposition == MessageDisposition::Steering {
-            maka_agent_facts::message::Placement::CurrentTurn
-        } else {
-            maka_agent_facts::message::Placement::NextTurn
-        },
-        disposition,
+        submitted_placement: maka_agent_facts::message::Placement::NextTurn,
+        disposition: MessageDisposition::Followup,
         submitted_intent: None,
     })
     .unwrap();
@@ -529,159 +516,6 @@ async fn cancel_and_admit(
     let admission = Admission::new(next.spec, UnixMillis(at + 1), vec![]).with_queue(cut);
     store.admit(admission.clone()).await.unwrap();
     admission.run()
-}
-
-#[tokio::test]
-async fn steering_miss_admits_only_the_frozen_followup_and_keeps_failed_receipts() {
-    use crate::queue::{SteeringMiss, SteeringTarget};
-    let dir = tempfile::tempdir().unwrap();
-    let (root, store) = open(dir.path(), true).await;
-    let (spec, blobs) = spec();
-    let session = &spec.session_id;
-    let run = Admission::new(spec.clone(), UnixMillis(1), blobs);
-    store.admit(run.clone()).await.unwrap();
-    let target = SteeringTarget {
-        run: run.run(),
-        expected_head: Head::from(&store.frontier(run.run()).await.unwrap()),
-    };
-    let (a, blobs) = prepare_message(&spec, "dual", None);
-    let mut b = a.clone();
-    let BackendSpec::Model { binding, .. } = &mut b.spec.backend else {
-        unreachable!()
-    };
-    binding.model = "selected-next-turn".into();
-    write_queue(
-        &store,
-        session,
-        2,
-        None,
-        QueueEdit::EnqueueSteering {
-            request: Box::new(a.clone()),
-            target: target.clone(),
-            on_miss: SteeringMiss::Followup {
-                request: Box::new(b.clone()),
-            },
-        },
-        blobs,
-    )
-    .await
-    .unwrap();
-    let (only, blobs) = prepare_message(&spec, "steering-only", None);
-    write_queue(
-        &store,
-        session,
-        3,
-        None,
-        QueueEdit::EnqueueSteering {
-            request: Box::new(only),
-            target,
-            on_miss: SteeringMiss::Failed {
-                reason: "agent_model_unavailable".into(),
-            },
-        },
-        blobs,
-    )
-    .await
-    .unwrap();
-    store.queue().rebuild(session.clone()).await.unwrap();
-    let pending = store
-        .queue()
-        .steering(session.clone(), run.run())
-        .await
-        .unwrap();
-    assert_eq!(pending.entries[0].request, a);
-    assert!(
-        write_queue(
-            &store,
-            session,
-            4,
-            None,
-            QueueEdit::Update {
-                request: Box::new(a.clone())
-            },
-            vec![]
-        )
-        .await
-        .is_err()
-    );
-    let admitted = cancel_and_admit(&store, session, run.run(), b.clone(), 5).await;
-    drop(store);
-    root.close().await.unwrap();
-    let (root, store) = open(dir.path(), false).await;
-    store.queue().rebuild(session.clone()).await.unwrap();
-    assert_eq!(
-        resolution(&store, "dual").await,
-        MessageResolution::Delivered {
-            run: admitted,
-            shared: false
-        }
-    );
-    assert_eq!(
-        resolution(&store, "steering-only").await,
-        MessageResolution::Failed {
-            reason: "agent_model_unavailable".into()
-        }
-    );
-    assert_eq!(
-        store
-            .queue()
-            .message_entry(session.clone(), "dual".into())
-            .await
-            .unwrap()
-            .unwrap()
-            .request,
-        b
-    );
-    drop(store);
-    root.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn v68_upgrade_never_admits_a_legacy_steering_basis_as_a_new_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let (root, store) = open_through(dir.path(), true, 67).await;
-    let (spec, blobs) = spec();
-    let session = &spec.session_id;
-    let run = Admission::new(spec.clone(), UnixMillis(1), blobs);
-    store.admit(run.clone()).await.unwrap();
-    let steering = Placement::Steering {
-        run: run.run(),
-        expected_head: Head::from(&store.frontier(run.run()).await.unwrap()),
-    };
-    for (msg, placement) in [("active", steering), ("room-missed", Placement::Followup)] {
-        let (req, blobs) =
-            prepare_message_with_disposition(&spec, msg, None, MessageDisposition::Steering);
-        write_queue(
-            &store,
-            session,
-            2,
-            None,
-            QueueEdit::Enqueue {
-                request: Box::new(req),
-                placement,
-            },
-            blobs,
-        )
-        .await
-        .unwrap();
-    }
-    let followup = enqueue_at(&store, &spec, "genuine-followup", 3).await;
-    drop(store);
-    root.close().await.unwrap();
-    let (root, store) = open(dir.path(), false).await;
-    let failed = MessageResolution::Failed {
-        reason: "agent_followup_basis_unrecorded".into(),
-    };
-    assert_eq!(
-        resolution(&store, "active").await,
-        MessageResolution::Pending
-    );
-    assert_eq!(resolution(&store, "room-missed").await, failed);
-    store.queue().rebuild(session.clone()).await.unwrap();
-    cancel_and_admit(&store, session, run.run(), followup, 4).await;
-    assert_eq!(resolution(&store, "active").await, failed);
-    drop(store);
-    root.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -1224,7 +1058,6 @@ async fn cold_v53_upgrade_rebuilds_queue_projections_before_contents_encoding() 
         required_tools: Default::default(),
     };
     let ev1_blob = ContentBlob::json(&crate::queue::Event::Command {
-        missed: None,
         expected_revision: 0,
         edit: QueueEdit::Enqueue {
             request: Box::new(req_att.clone()),
@@ -1243,7 +1076,6 @@ async fn cold_v53_upgrade_rebuilds_queue_projections_before_contents_encoding() 
         }),
     );
     let ev2_blob = ContentBlob::json(&crate::queue::Event::Command {
-        missed: None,
         expected_revision: 1,
         edit: QueueEdit::Enqueue {
             request: Box::new(req_comp.clone()),

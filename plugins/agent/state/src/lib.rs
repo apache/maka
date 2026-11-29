@@ -468,13 +468,6 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
-    maka_event_log::migration::Migration {
-        version: 68,
-        description: "persist steering miss contracts and terminal failure reasons",
-        sql: include_str!("../migrations/0068_steering_miss.sql"),
-        configure: Some(maka_event_log::content::register_sql_functions),
-        data: Some(queue::migrate_steering_misses),
-    },
 ];
 
 #[cfg(test)]

@@ -70,21 +70,17 @@ impl Statement for WithdrawMessage {
     type Value = WithdrawalResult;
     type Output = WithdrawalResult;
     fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let row: Option<(String, String, Option<String>)> = c
+        let row: Option<(String, String)> = c
             .prepare_cached(
-                "SELECT state,request,failure_reason FROM agent_queue_items WHERE session=?1 AND message=?2",
+                "SELECT state,request FROM agent_queue_items WHERE session=?1 AND message=?2",
             )?
             .query_row(params![self.session, self.message], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
-        let (state, request, failure_reason) =
+        let (state, request) =
             row.ok_or_else(|| StoreError::InvalidTransition("agent_submission_not_found".into()))?;
         let result = match state.as_str() {
-            "failed" => WithdrawalResult::Failed {
-                reason: failure_reason
-                    .ok_or_else(|| crate::store::invalid("missing failure reason"))?,
-            },
             "delivered" => WithdrawalResult::Delivered,
             "cancelled" => WithdrawalResult::Cancelled,
             "pending" => {

@@ -3218,7 +3218,6 @@ pub(super) fn index_sources_with_layout(
                 cut,
                 run: consumed_run,
                 target,
-                ..
             } = event
             else {
                 return Err(invalid(

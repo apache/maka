@@ -1466,7 +1466,6 @@ pub struct QueueMessage {
 pub enum QueueMessageMissingReason {
     Delivered,
     Cancelled,
-    Failed,
     Unknown,
 }
 

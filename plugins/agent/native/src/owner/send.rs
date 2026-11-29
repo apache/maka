@@ -77,16 +77,6 @@ pub(super) enum PreparedSend {
     },
 }
 
-impl PreparedSend {
-    pub(super) fn rejected(session: &str, reason: SendRejection) -> Self {
-        Self::Returned(SendResult::Rejected {
-            session_id: session.into(),
-            reason,
-            skills: None,
-        })
-    }
-}
-
 pub(super) struct PreparedAgentSend {
     pub queue: PreparedEnqueue,
     pub completion: Option<RegisterCompletion>,
@@ -95,11 +85,8 @@ pub(super) struct PreparedAgentSend {
 
 impl PreparedAgentSend {
     fn validate_workspace(&self, connection: &rusqlite::Connection) -> Result<(), StoreError> {
-        let request = match &self.queue.command.edit {
-            QueueEdit::Enqueue { request, .. } | QueueEdit::EnqueueSteering { request, .. } => {
-                request
-            }
-            _ => return Ok(()),
+        let QueueEdit::Enqueue { request, .. } = &self.queue.command.edit else {
+            return Ok(());
         };
         // A send can be prepared before the rebind and settle after it.
         let current =
@@ -166,7 +153,6 @@ impl Statement for PreparedAgentSend {
 pub(super) enum CaptureError {
     ModelUnavailable,
     AuthenticationRequired,
-    ExecutorUnavailable,
     WorkspaceUnavailable,
     RouteChanged,
     Other(String),
@@ -174,7 +160,6 @@ pub(super) enum CaptureError {
 impl From<String> for CaptureError {
     fn from(error: String) -> Self {
         match error.as_str() {
-            "agent_executor_unavailable" => Self::ExecutorUnavailable,
             "agent_workspace_unavailable" => Self::WorkspaceUnavailable,
             _ => Self::Other(error),
         }
@@ -189,7 +174,6 @@ impl From<CaptureError> for String {
     fn from(error: CaptureError) -> Self {
         match error {
             CaptureError::ModelUnavailable => "agent_model_unavailable".into(),
-            CaptureError::ExecutorUnavailable => "agent_executor_unavailable".into(),
             CaptureError::AuthenticationRequired => "agent_authentication_required".into(),
             CaptureError::WorkspaceUnavailable => "agent_workspace_unavailable".into(),
             CaptureError::RouteChanged => "notification_route_changed".into(),
@@ -226,16 +210,6 @@ impl Owner {
         pins: PinCapture,
         parent: &maka_capabilities::call::Scope,
     ) -> Result<CapturedRun, CaptureError> {
-        let session = self.capture_session(id, parent).await?;
-        self.capture_session_run(&session, selection, fingerprint, pins, parent)
-            .await
-    }
-
-    async fn capture_session(
-        &self,
-        id: &str,
-        parent: &maka_capabilities::call::Scope,
-    ) -> Result<SessionRecord<ResolvedConfiguration>, CaptureError> {
         self.require_execution(id).await?;
         if parent.cancellation.is_cancelled() || self.stop.is_cancelled() {
             return Err("agent_closed".into());
@@ -261,18 +235,6 @@ impl Owner {
             &self.managed_worktrees,
         )
         .await?;
-        Ok(session)
-    }
-
-    async fn capture_session_run(
-        &self,
-        session: &SessionRecord<ResolvedConfiguration>,
-        selection: Option<BackendPreference>,
-        fingerprint: String,
-        pins: PinCapture,
-        parent: &maka_capabilities::call::Scope,
-    ) -> Result<CapturedRun, CaptureError> {
-        let id = session.id.as_str();
         let mut selection = selection.or_else(|| session.configuration.backend.clone());
         if session.configuration.applied_preset.is_none() {
             selection = self.use_bot_model(parent, selection).await?;
@@ -615,71 +577,38 @@ impl Owner {
         } else {
             PinCapture::NewRun
         };
-        let session = match self.capture_session(&id, parent).await {
-            Ok(session) => session,
-            Err(CaptureError::WorkspaceUnavailable) => {
-                return Ok(PreparedSend::rejected(
-                    &id,
-                    SendRejection::WorkspaceUnavailable,
-                ));
+        let mut basis = match self
+            .capture_current_run(&id, backend, operation.fingerprint.clone(), pins, parent)
+            .await
+        {
+            Ok(basis) => basis,
+            Err(error @ (CaptureError::ModelUnavailable | CaptureError::WorkspaceUnavailable)) => {
+                return Ok(PreparedSend::Returned(SendResult::Rejected {
+                    session_id: id,
+                    reason: match error {
+                        CaptureError::WorkspaceUnavailable => SendRejection::WorkspaceUnavailable,
+                        _ => SendRejection::ModelUnavailable,
+                    },
+                    skills: None,
+                }));
             }
             Err(error) => return Err(error.into()),
         };
-        let capture = self
-            .capture_session_run(
-                &session,
-                backend,
-                operation.fingerprint.clone(),
-                pins,
-                parent,
-            )
-            .await;
         if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
-            let fallback = match capture {
-                Ok(mut basis) => {
-                    basis.memory_admission = queued_eligibility;
-                    Ok(basis)
-                }
-                Err(
-                    error @ (CaptureError::AuthenticationRequired
-                    | CaptureError::ModelUnavailable
-                    | CaptureError::ExecutorUnavailable),
-                ) => Err(String::from(error)),
-                Err(CaptureError::WorkspaceUnavailable) => {
-                    return Ok(PreparedSend::rejected(
-                        &id,
-                        SendRejection::WorkspaceUnavailable,
-                    ));
-                }
-                Err(error) => return Err(error.into()),
-            };
+            basis.memory_admission = queued_eligibility;
             return self
                 .steer_message(
                     unprepared,
                     origin,
                     key,
                     view,
-                    &session.configuration,
-                    fallback,
+                    &basis,
                     operation,
                     parent,
                     completion_request,
                 )
                 .await;
         }
-        let mut basis = match capture {
-            Ok(basis) => basis,
-            Err(CaptureError::ModelUnavailable) => {
-                return Ok(PreparedSend::rejected(&id, SendRejection::ModelUnavailable));
-            }
-            Err(CaptureError::WorkspaceUnavailable) => {
-                return Ok(PreparedSend::rejected(
-                    &id,
-                    SendRejection::WorkspaceUnavailable,
-                ));
-            }
-            Err(error) => return Err(error.into()),
-        };
         // Check known fixed inputs for immediate feedback. The queue carries only
         // eligibility; the scheduler freezes the projection for the actual Run.
         self.check_pinned_model(&id, &basis)?;
@@ -691,7 +620,11 @@ impl Owner {
                 basis.language,
                 Some(basis.workspace.clone()),
                 parent,
-                self.skill_tool_names(&id, &basis)?,
+                self.skill_tool_names(
+                    &id,
+                    &basis,
+                    basis.model.as_ref().and_then(|m| m.editing_tools),
+                )?,
             )
             .await?
         {

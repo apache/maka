@@ -95,7 +95,6 @@ uuid.workspace = true
 windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
-maka-skills-native.workspace = true
 maka-mock-ai.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }

@@ -1517,7 +1517,7 @@ fn enrich_messages(
         "SELECT q.state, r.live, r.blocked, r.stopped, r.terminal,
                 (SELECT COUNT(*) FROM agent_interaction_pending p
                  JOIN agent_interaction_requests req ON req.request=p.request
-                 WHERE p.session=q.session AND req.run=r.run) AS pending_count, q.failure_reason
+                 WHERE p.session=q.session AND req.run=r.run) AS pending_count
          FROM agent_queue_items q
          LEFT JOIN agent_catalog_runs r ON r.run=COALESCE(q.accepted_run, q.target_run)
          WHERE q.session=?1 AND q.message=?2",
@@ -1582,100 +1582,88 @@ fn enrich_messages(
                                 r.get::<_, Option<bool>>(3)?,
                                 r.get::<_, Option<String>>(4)?,
                                 r.get::<_, Option<i64>>(5)?,
-                                r.get::<_, Option<String>>(6)?,
                             ))
                         })
                         .optional()?;
                     let state = match qrow {
-                        Some((
-                            qstate,
-                            live,
-                            blocked,
-                            stopped,
-                            terminal_json,
-                            pending_count,
-                            reason,
-                        )) => match qstate.as_str() {
-                            "pending" => RoomDeliveryState::Queued {
-                                session_id: target_session.clone(),
-                                message_id: delivered_message_id.clone(),
-                            },
-                            "failed" => RoomDeliveryState::Failed {
-                                session_id: target_session.clone(),
-                                message_id: delivered_message_id.clone(),
-                                reason,
-                            },
-                            "cancelled" => RoomDeliveryState::Stopped {
-                                session_id: target_session.clone(),
-                                message_id: delivered_message_id.clone(),
-                            },
-                            _ => {
-                                let is_live = live.unwrap_or(false);
-                                let is_blocked = blocked.unwrap_or(false);
-                                let is_stopped = stopped.unwrap_or(false);
-                                let pending = u32::try_from(pending_count.unwrap_or(0).max(0))
-                                    .unwrap_or(u32::MAX);
-                                let terminal = terminal_json
-                                    .as_deref()
-                                    .and_then(|s| serde_json::from_str::<Terminal>(s).ok());
-                                if is_live && (is_blocked || pending > 0) {
-                                    RoomDeliveryState::Waiting {
-                                        session_id: target_session.clone(),
-                                        message_id: delivered_message_id.clone(),
-                                        pending_count: pending.max(1),
-                                    }
-                                } else if is_live {
-                                    RoomDeliveryState::Working {
-                                        session_id: target_session.clone(),
-                                        message_id: delivered_message_id.clone(),
-                                    }
-                                } else if matches!(terminal, Some(Terminal::Failed)) {
-                                    RoomDeliveryState::Failed {
-                                        session_id: target_session.clone(),
-                                        message_id: delivered_message_id.clone(),
-                                        reason: None,
-                                    }
-                                } else if is_stopped
-                                    || matches!(terminal, Some(Terminal::Cancelled))
-                                {
-                                    RoomDeliveryState::Stopped {
-                                        session_id: target_session.clone(),
-                                        message_id: delivered_message_id.clone(),
-                                    }
-                                } else if terminal.is_some() {
-                                    if let Some(reacted_emoji) =
-                                        msg.reactions.iter().find_map(|r| {
-                                            r.actors
-                                                .iter()
-                                                .any(|a| {
-                                                    matches!(
-                                                        a,
-                                                        RoomActor::Session { session_id }
-                                                            if session_id == target_session
-                                                    )
-                                                })
-                                                .then(|| r.emoji.clone())
-                                        })
-                                    {
-                                        RoomDeliveryState::Reacted {
+                        Some((qstate, live, blocked, stopped, terminal_json, pending_count)) => {
+                            match qstate.as_str() {
+                                "pending" => RoomDeliveryState::Queued {
+                                    session_id: target_session.clone(),
+                                    message_id: delivered_message_id.clone(),
+                                },
+                                "cancelled" => RoomDeliveryState::Stopped {
+                                    session_id: target_session.clone(),
+                                    message_id: delivered_message_id.clone(),
+                                },
+                                _ => {
+                                    let is_live = live.unwrap_or(false);
+                                    let is_blocked = blocked.unwrap_or(false);
+                                    let is_stopped = stopped.unwrap_or(false);
+                                    let pending = u32::try_from(pending_count.unwrap_or(0).max(0))
+                                        .unwrap_or(u32::MAX);
+                                    let terminal = terminal_json
+                                        .as_deref()
+                                        .and_then(|s| serde_json::from_str::<Terminal>(s).ok());
+                                    if is_live && (is_blocked || pending > 0) {
+                                        RoomDeliveryState::Waiting {
                                             session_id: target_session.clone(),
                                             message_id: delivered_message_id.clone(),
-                                            emoji: reacted_emoji,
+                                            pending_count: pending.max(1),
+                                        }
+                                    } else if is_live {
+                                        RoomDeliveryState::Working {
+                                            session_id: target_session.clone(),
+                                            message_id: delivered_message_id.clone(),
+                                        }
+                                    } else if matches!(terminal, Some(Terminal::Failed)) {
+                                        RoomDeliveryState::Failed {
+                                            session_id: target_session.clone(),
+                                            message_id: delivered_message_id.clone(),
+                                            reason: None,
+                                        }
+                                    } else if is_stopped
+                                        || matches!(terminal, Some(Terminal::Cancelled))
+                                    {
+                                        RoomDeliveryState::Stopped {
+                                            session_id: target_session.clone(),
+                                            message_id: delivered_message_id.clone(),
+                                        }
+                                    } else if terminal.is_some() {
+                                        if let Some(reacted_emoji) =
+                                            msg.reactions.iter().find_map(|r| {
+                                                r.actors
+                                                    .iter()
+                                                    .any(|a| {
+                                                        matches!(
+                                                            a,
+                                                            RoomActor::Session { session_id }
+                                                                if session_id == target_session
+                                                        )
+                                                    })
+                                                    .then(|| r.emoji.clone())
+                                            })
+                                        {
+                                            RoomDeliveryState::Reacted {
+                                                session_id: target_session.clone(),
+                                                message_id: delivered_message_id.clone(),
+                                                emoji: reacted_emoji,
+                                            }
+                                        } else {
+                                            RoomDeliveryState::Silent {
+                                                session_id: target_session.clone(),
+                                                message_id: delivered_message_id.clone(),
+                                            }
                                         }
                                     } else {
-                                        RoomDeliveryState::Silent {
+                                        RoomDeliveryState::Queued {
                                             session_id: target_session.clone(),
                                             message_id: delivered_message_id.clone(),
                                         }
-                                    }
-                                } else {
-                                    RoomDeliveryState::Queued {
-                                        session_id: target_session.clone(),
-                                        message_id: delivered_message_id.clone(),
                                     }
                                 }
                             }
-                        },
+                        }
                         None => RoomDeliveryState::Queued {
                             session_id: target_session.clone(),
                             message_id: delivered_message_id.clone(),

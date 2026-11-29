@@ -4882,10 +4882,6 @@ export interface ServiceMethods {
           }
         | {
             kind: 'cancelled';
-          }
-        | {
-            kind: 'failed';
-            reason: string;
           };
     };
     work: {

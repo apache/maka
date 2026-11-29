@@ -36325,7 +36325,7 @@ export const contracts: {
               },
               AgentQueueMessageMissingReason: {
                 type: 'string',
-                enum: ['delivered', 'cancelled', 'failed', 'unknown'],
+                enum: ['delivered', 'cancelled', 'unknown'],
               },
             },
           },
@@ -60817,20 +60817,6 @@ export const contracts: {
                 required: ['kind'],
                 additionalProperties: false,
               },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'failed',
-                  },
-                  reason: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'reason'],
-              },
             ],
           },
           resources: {},
@@ -60954,20 +60940,6 @@ export const contracts: {
                 },
                 required: ['kind'],
                 additionalProperties: false,
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'failed',
-                  },
-                  reason: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'reason'],
               },
               {
                 type: 'object',

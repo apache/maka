@@ -296,15 +296,12 @@ impl Executors {
                 return Err("agent_executor_runtime_unsupported".into());
             }
             Implementation::External(owner) => {
-                let runtime = selection
-                    .settings
-                    .runtime
-                    .as_deref()
-                    .ok_or("agent_executor_runtime_required")?
-                    .parse()?;
-                if !owner.has_runtime(runtime) {
-                    return Err("agent_executor_unavailable".into());
+                if selection.settings.runtime.is_none() {
+                    return Err("agent_executor_runtime_required".into());
                 }
+                owner
+                    .require_runtime(selection.settings.runtime.as_deref())
+                    .map_err(|error| error.to_string())?;
             }
             _ => {}
         }

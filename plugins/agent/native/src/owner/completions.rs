@@ -69,7 +69,7 @@ fn excerpt(text: &str) -> Option<String> {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum NoticeBucket {
     Unavailable,
-    FinishedMessage(String),
+    CancelledMessage(String),
     FinishedRun(RunId),
     AttentionRun { run: RunId, cause: AttentionCause },
 }
@@ -90,9 +90,6 @@ impl From<&NotificationAttention> for AttentionCause {
 }
 
 enum Notice {
-    FailedMessage {
-        reason: String,
-    },
     Finished {
         /// `Some` once the watched message ran; `None` only if cancelled before starting a Run.
         run: Option<RunId>,
@@ -130,7 +127,7 @@ impl Notice {
             Self::Finished { run: Some(run), .. } => {
                 return finished_run_identity(session_id, *run);
             }
-            Self::Finished { run: None, .. } | Self::FailedMessage { .. } => {
+            Self::Finished { run: None, .. } => {
                 format!("session-completion/{session_id}/{message_id}")
             }
             Self::Unavailable => format!("session-completion/{session_id}/unavailable"),
@@ -168,14 +165,6 @@ impl Notice {
                     Terminal::Cancelled => "cancelled",
                 },
                 result.inline(),
-            ),
-            Self::FailedMessage { reason } => (
-                "failed",
-                RunResult {
-                    reply: None,
-                    failure: excerpt(reason),
-                }
-                .inline(),
             ),
             Self::Unavailable => ("unavailable", String::new()),
             Self::Attention { cause, .. } => {
@@ -821,14 +810,8 @@ impl Owner {
                 Some((NoticeBucket::Unavailable, Notice::Unavailable))
             } else {
                 match watch.resolution {
-                    MessageResolution::Failed { ref reason } => Some((
-                        NoticeBucket::FinishedMessage(watch.entry.message_id.clone()),
-                        Notice::FailedMessage {
-                            reason: reason.clone(),
-                        },
-                    )),
                     MessageResolution::Cancelled => Some((
-                        NoticeBucket::FinishedMessage(watch.entry.message_id.clone()),
+                        NoticeBucket::CancelledMessage(watch.entry.message_id.clone()),
                         Notice::Finished {
                             run: None,
                             terminal: Terminal::Cancelled,
@@ -877,7 +860,7 @@ impl Owner {
                             _ => None,
                         }
                     }
-                    MessageResolution::Missing | MessageResolution::Pending => None,
+                    _ => None,
                 }
             };
             if let Some((bucket_key, notice)) = classified {

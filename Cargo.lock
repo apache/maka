@@ -8959,7 +8959,6 @@ dependencies = [
  "maka-settings-native",
  "maka-skills",
  "maka-skills-api",
- "maka-skills-native",
  "maka-tool-catalog",
  "maka-tools",
  "maka-web",

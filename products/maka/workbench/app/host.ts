@@ -347,7 +347,7 @@ export const restoreSend = (scope: ScopedHost, id: string, revision: number) =>
   scope.restoreSend(id, revision) as Promise<SavedDraft>;
 export const dismissSend = (scope: ScopedHost, id: string) =>
   scope.dismissSend(id) as Promise<void>;
-export type SendDelivery = 'accepted' | 'delivered' | 'cancelled' | 'failed' | 'unknown';
+export type SendDelivery = 'accepted' | 'delivered' | 'cancelled' | 'unknown';
 export const sendDelivery = (scope: ScopedHost, id: string) =>
   scope.sendDelivery(id) as Promise<SendDelivery>;
 export const recoverSend = (scope: ScopedHost, id: string) =>

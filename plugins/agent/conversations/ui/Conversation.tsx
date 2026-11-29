@@ -3950,12 +3950,8 @@ export function Conversation(props: ConversationProps) {
     original.receipt?.kind === 'recorded' &&
     original.receipt.outcome.kind === 'returned' &&
     acceptedSend({ receipt: original.receipt }, sessionId)?.kind === 'queued';
-  const undelivered = (id: string) => {
-    const delivery = sendDeliveries().get(id);
-    return delivery === 'cancelled' || delivery === 'failed';
-  };
   const retryable = (original: SendOperation) =>
-    undelivered(original.id) ||
+    sendDeliveries().get(original.id) === 'cancelled' ||
     original.abandoned ||
     sendReceiptFailure(original.receipt)?.retryable === true;
   const needsRecovery = (original: SendOperation) =>
@@ -4209,8 +4205,8 @@ export function Conversation(props: ConversationProps) {
     );
     for (const original of unresolved()) {
       const receiptFailure = sendReceiptFailure(original.receipt);
-      const delivery = sendDeliveries().get(original.id);
-      const canRetry = retryable(original);
+      const cancelled = sendDeliveries().get(original.id) === 'cancelled';
+      const canRetry = cancelled || original.abandoned || receiptFailure?.retryable === true;
       const failed = canRetry || receiptFailure !== null;
       const checking = checkingSends().has(original.id);
       const restoring = restoringSends().has(original.id);
@@ -4221,7 +4217,7 @@ export function Conversation(props: ConversationProps) {
         shouldHideAcceptedQueuedStatus({
           failed,
           detail,
-          delivery,
+          delivery: sendDeliveries().get(original.id),
           messageId: acceptedSend({ receipt: original.receipt }, sessionId).messageId,
           followups,
           inTranscript,
@@ -4235,7 +4231,7 @@ export function Conversation(props: ConversationProps) {
         quotes: original.correlation.draft.quotes ?? [],
         state: failed
           ? 'failed'
-          : acceptedQueued(original) && delivery !== 'unknown'
+          : acceptedQueued(original) && sendDeliveries().get(original.id) !== 'unknown'
             ? 'accepted'
             : 'unknown',
         detail: checking
@@ -4244,13 +4240,13 @@ export function Conversation(props: ConversationProps) {
             ? tr('Saving message…')
             : receiptFailure
               ? renderText(receiptFailure.detail)
-              : delivery === 'cancelled'
+              : cancelled
                 ? tr('Stopped before delivery. Your message is kept.')
                 : detail
                   ? renderText(detail)
-                  : delivery === 'failed' || original.abandoned
+                  : original.abandoned
                     ? tr('Message was not sent.')
-                    : acceptedQueued(original) && delivery !== 'unknown'
+                    : acceptedQueued(original) && sendDeliveries().get(original.id) !== 'unknown'
                       ? tr('Received · waiting for the next step')
                       : tr('Delivery not confirmed. Check status before retrying.'),
         retryable: canRetry && !busy && !workspaceUnavailable(),
@@ -4495,9 +4491,9 @@ export function Conversation(props: ConversationProps) {
       pendingMessages.set([]);
       return;
     }
-    const undeliveredIds = new Set(
+    const cancelledIds = new Set(
       unresolved()
-        .filter((item) => undelivered(item.id))
+        .filter((item) => sendDeliveries().get(item.id) === 'cancelled')
         .map((item) => acceptedSend({ receipt: item.receipt }, sessionId)?.messageId)
         .filter((id): id is string => typeof id === 'string'),
     );
@@ -4512,7 +4508,7 @@ export function Conversation(props: ConversationProps) {
     const next = current.filter(
       (row) =>
         row.messageId === undefined ||
-        (!undeliveredIds.has(row.messageId) && !waitingFollowups?.has(row.messageId)),
+        (!cancelledIds.has(row.messageId) && !waitingFollowups?.has(row.messageId)),
     );
     if (next.length !== current.length) pendingMessages.set(next);
   });

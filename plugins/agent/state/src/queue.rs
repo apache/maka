@@ -35,8 +35,8 @@ mod sql;
 mod submission;
 pub(crate) use sql::{
     DeliveryTarget, Event, consume, consume_external_steering, consume_steering, deliver_held,
-    migrate_memory_admissions, migrate_steering_misses, rebuild_queue_projections,
-    release_steering, stop_completions, stop_queue,
+    migrate_memory_admissions, rebuild_queue_projections, release_steering, stop_completions,
+    stop_queue,
 };
 pub use submission::{SubmissionKey, WithdrawMessage};
 
@@ -115,11 +115,6 @@ pub enum QueueEdit {
         request: Box<PreparedRequest>,
         placement: Placement,
     },
-    EnqueueSteering {
-        request: Box<PreparedRequest>,
-        target: SteeringTarget,
-        on_miss: SteeringMiss,
-    },
     Update {
         request: Box<PreparedRequest>,
     },
@@ -134,12 +129,6 @@ pub enum QueueEdit {
     Reorder {
         requests: Vec<RequestId>,
     },
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SteeringMiss {
-    Followup { request: Box<PreparedRequest> },
-    Failed { reason: String },
 }
 /// Construct once from the original native command identity. Re-observation
 /// uses this identity and exact edit, not a new request or new Run.
@@ -161,7 +150,6 @@ pub enum MessageResolution {
     Missing,
     Pending,
     Cancelled,
-    Failed { reason: String },
     Delivered { run: RunId, shared: bool },
 }
 /// A frozen queue cut, consumed only by the Run/Step's own Root statement.
@@ -475,15 +463,10 @@ impl PreparedEnqueue {
     }
 
     /// Execute a Room delivery inside the RoomPost transaction, refreshing target queue/Run
-    /// heads (or settling the captured miss if the target Run just completed) so concurrent
+    /// heads (or falling back to Followup if the target Run just completed) so concurrent
     /// Room steering never drops deliveries due to a sub-millisecond Run step advancement.
     pub fn execute_for_room(mut self, c: &Connection) -> Result<Prepared<QueueCommit>, StoreError> {
-        if self.followup.is_none()
-            && matches!(
-                self.command.edit,
-                QueueEdit::Enqueue { .. } | QueueEdit::EnqueueSteering { .. }
-            )
-        {
+        if self.followup.is_none() && matches!(self.command.edit, QueueEdit::Enqueue { .. }) {
             sql::refresh_room_enqueue(c, &self.session, &mut self.command)?;
         }
         self.execute(c)

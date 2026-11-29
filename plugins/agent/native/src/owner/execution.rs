@@ -140,8 +140,7 @@ impl Owner {
                     .map_err(|error| error.to_string())?
                 {
                     maka_agent_state::queue::MessageResolution::Delivered { run, .. } => Some(run),
-                    maka_agent_state::queue::MessageResolution::Cancelled
-                    | maka_agent_state::queue::MessageResolution::Failed { .. } => None,
+                    maka_agent_state::queue::MessageResolution::Cancelled => None,
                     maka_agent_state::queue::MessageResolution::Pending => {
                         return Ok(WorkReadiness::Pending);
                     }
@@ -219,7 +218,6 @@ impl Owner {
                     MessageResolution::Missing => return Ok(Work::Missing),
                     MessageResolution::Pending => return Ok(Work::Pending),
                     MessageResolution::Cancelled => return Ok(Work::Cancelled),
-                    MessageResolution::Failed { reason } => return Ok(Work::Failed { reason }),
                     MessageResolution::Delivered { run, .. }
                         if cursor.is_some_and(|(id, _)| id != run) =>
                     {

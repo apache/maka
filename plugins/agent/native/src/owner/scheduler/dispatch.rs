@@ -681,15 +681,6 @@ impl Owner {
                     Some(run),
                 )));
             }
-            MessageResolution::Failed { reason } => {
-                return Ok(Some(settlement(
-                    fire,
-                    Outcome::Blocked,
-                    &reason,
-                    Some(session_id),
-                    None,
-                )));
-            }
             MessageResolution::Pending if expired => {
                 let _ordered = self.runs.ordered(&session_id).await;
                 let current = queue.read(session_id.clone()).await.map_err(reason)?;

@@ -37,26 +37,12 @@ pub(crate) enum DeliveryTarget {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum MissLane {
-    Followup,
-    Held,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Event {
     Command {
         expected_revision: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        missed: Option<MissLane>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_after_interrupt: Option<RunId>,
         edit: QueueEdit,
-    },
-    /// A pre-v68 active steer has no recorded next-turn execution contract.
-    LegacySteeringBound {
-        request: RequestId,
-        original: Option<RunId>,
     },
     CallerStopped {
         caller: RunId,
@@ -75,49 +61,10 @@ pub(crate) enum Event {
         run: RunId,
     },
     Consumed {
-        /// Stopping the latest Run can hold steering for a different, still-live
-        /// target. Run identity alone cannot distinguish A from a promoted B.
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        active_inputs: BTreeSet<u64>,
         cut: Consume,
         run: RunId,
         target: DeliveryTarget,
     },
-}
-impl Event {
-    pub(crate) fn consumed_request(
-        self,
-        run: RunId,
-        active: bool,
-    ) -> Result<Box<PreparedRequest>, StoreError> {
-        let Event::Command { edit, .. } = self else {
-            return Err(invalid("history index does not reference a queue command"));
-        };
-        match edit {
-            QueueEdit::Enqueue { request, .. } | QueueEdit::Update { request } => Ok(request),
-            QueueEdit::EnqueueSteering {
-                request,
-                target,
-                on_miss,
-            } => {
-                if active {
-                    if target.run != run {
-                        return Err(invalid("active steering consumed by a different Run"));
-                    }
-                    Ok(request)
-                } else if let SteeringMiss::Followup { request } = on_miss {
-                    Ok(request)
-                } else {
-                    Err(invalid(
-                        "steering-only request consumed outside its target Run",
-                    ))
-                }
-            }
-            _ => Err(invalid(
-                "history index does not reference a prepared request",
-            )),
-        }
-    }
 }
 fn id(value: &str) -> Result<(), StoreError> {
     if value.is_empty() || value.len() > 1024 || value.contains('\0') {
@@ -385,7 +332,7 @@ pub(crate) fn deliver_held(
         steering,
     };
     let next = cas(c, session, revision(c, session)?)?;
-    project(c, session, next, &event, at)?;
+    project(c, session, next, &event, at, true)?;
     record(
         c,
         session,
@@ -615,34 +562,15 @@ pub(super) fn refresh_room_enqueue(
     session: &str,
     command: &mut QueueCommand,
 ) -> Result<(), StoreError> {
-    let recorded: Option<Vec<u8>> = c.query_row(
-        "SELECT maka_content_bytes(b.payload,b.encoding) FROM agent_queue_events e JOIN contents b ON b.id=e.body_content_id WHERE e.session=? AND e.id=?",
-        params![session, command.id.to_string()], |r|r.get(0)
-    ).optional()?;
-    if let Some(recorded) = recorded {
-        // A Room supplied neither CAS fence. Compare its retry against the
-        // fences chosen by the original commit, not today's heads.
-        if let QueueEdit::EnqueueSteering { target, .. } = &mut command.edit
-            && let Event::Command {
-                expected_revision,
-                edit:
-                    QueueEdit::EnqueueSteering {
-                        target: captured, ..
-                    },
-                ..
-            } = serde_json::from_slice(&recorded)?
-            && target.run == captured.run
-        {
-            command.expected_revision = expected_revision;
-            target.expected_head = captured.expected_head;
-        }
+    let already_recorded: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_queue_events WHERE session=? AND id=?)",
+        params![session, command.id.to_string()],
+        |r| r.get(0),
+    )?;
+    if already_recorded {
         return Ok(());
     }
     command.expected_revision = revision(c, session)?;
-    if let QueueEdit::EnqueueSteering { target, .. } = &mut command.edit {
-        let (_, head, _, _) = run_head(c, target.run)?;
-        target.expected_head = head;
-    }
     if let QueueEdit::Enqueue {
         placement: placement @ Placement::Steering { .. },
         ..
@@ -671,12 +599,7 @@ fn previous(
 ) -> Result<Option<u64>, StoreError> {
     let row: Option<(i64,Vec<u8>)> = c.query_row("SELECT e.revision,maka_content_bytes(c.payload,c.encoding) FROM agent_queue_events e JOIN contents c ON c.id=e.body_content_id WHERE e.session=? AND e.id=?", params![session,command.to_string()], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     row.map(|(revision, body)| {
-        let mut recorded: Event = serde_json::from_slice(&body)?;
-        // The writer, not the sender, decided whether this target had already ended.
-        if let Event::Command { missed, .. } = &mut recorded {
-            *missed = None;
-        }
-        if recorded != *event {
+        if serde_json::from_slice::<Event>(&body)? != *event {
             return Err(StoreError::EventConflict);
         }
         from_sql_integer(revision)
@@ -716,7 +639,6 @@ pub(super) fn write(
     id(session)?;
     let mut event = Event::Command {
         expected_revision: command.expected_revision,
-        missed: None,
         resume_after_interrupt: match followup_fence {
             Some(fence @ (Followup::Interrupt { .. } | Followup::Resume(_))) => {
                 Some(fence.original())
@@ -779,50 +701,11 @@ pub(super) fn write(
             event = waiting;
         }
     }
-    if let Event::Command {
-        edit: QueueEdit::EnqueueSteering {
-            request, target, ..
-        },
-        missed,
-        ..
-    } = &mut event
-    {
-        let (original, actual, stopped, terminal) = run_head(c, target.run)?;
-        if original.session_id != session
-            || original.owner != request.spec.owner
-            || !matches!(original.origin, RunOrigin::Local)
-            || original.backend != request.spec.backend
-            || !original
-                .accepts_steering_from(&request.spec)
-                .map_err(|err| invalid(err.to_string()))?
-        {
-            return Err(invalid(
-                "steering input does not match its target Run's backend and scope",
-            ));
-        }
-        if stopped {
-            return Err(invalid("steering target has been stopped"));
-        }
-        if terminal {
-            *missed = Some(
-                if holding(c, session)? && held(request, &source(c, request)?) {
-                    MissLane::Held
-                } else {
-                    MissLane::Followup
-                },
-            );
-        } else if target.expected_head != actual {
-            return Err(StoreError::RevisionConflict {
-                expected: serde_json::to_string(&target.expected_head)?,
-                actual: serde_json::to_string(&actual)?,
-            });
-        }
-    }
     if let Some(fence) = followup_fence {
         followup(c, session, &event, fence)?;
     }
     let next = cas(c, session, command.expected_revision)?;
-    project(c, session, next, &event, command.at)?;
+    project(c, session, next, &event, command.at, true)?;
     record(c, session, next, command.id, command.at, &event)?;
     Ok((QueueCommit { revision: next }, true))
 }
@@ -880,7 +763,7 @@ pub(crate) fn stop_queue(
     }
     let event = Event::Held { requests: hold };
     let next = cas(c, session, expected_revision)?;
-    project(c, session, next, &event, stop.at)?;
+    project(c, session, next, &event, stop.at, true)?;
     record(
         c,
         session,
@@ -932,14 +815,9 @@ fn project(
     next: u64,
     event: &Event,
     at: UnixMillis,
+    check: bool,
 ) -> Result<(), StoreError> {
-    project_with_encoding(c, session, next, event, at, ProjectMode::Write, true)
-}
-#[derive(Clone, Copy)]
-enum ProjectMode {
-    Write,
-    Replay,
-    V54,
+    project_with_encoding(c, session, next, event, at, check, true)
 }
 fn project_with_encoding(
     c: &Connection,
@@ -947,15 +825,13 @@ fn project_with_encoding(
     next: u64,
     event: &Event,
     at: UnixMillis,
-    mode: ProjectMode,
+    check: bool,
     encoded: bool,
 ) -> Result<(), StoreError> {
-    let check = matches!(mode, ProjectMode::Write);
     match event {
         Event::Command {
             edit,
             resume_after_interrupt,
-            missed,
             ..
         } => {
             // Reserve negative ranks for handoffs, ordered by insertion. The
@@ -969,23 +845,7 @@ fn project_with_encoding(
                 revision
             };
             match edit {
-                QueueEdit::Enqueue { .. } | QueueEdit::EnqueueSteering { .. } => {
-                    let target_placement;
-                    let (request, placement, miss) = match edit {
-                        QueueEdit::Enqueue { request, placement } => (request, placement, None),
-                        QueueEdit::EnqueueSteering {
-                            request,
-                            target,
-                            on_miss,
-                        } => {
-                            target_placement = Placement::Steering {
-                                run: target.run,
-                                expected_head: target.expected_head,
-                            };
-                            (request, &target_placement, Some(on_miss))
-                        }
-                        _ => unreachable!(),
-                    };
+                QueueEdit::Enqueue { request, placement } => {
                     let source = validate_request_with_encoding(c, session, request, encoded)?;
                     if matches!(placement, Placement::Steering { .. })
                         && !is_interactive(request, &source)
@@ -1001,10 +861,7 @@ fn project_with_encoding(
                     if exists {
                         return Err(StoreError::EventConflict);
                     }
-                    if check
-                        && miss.is_none()
-                        && let Placement::Steering { run, expected_head } = placement
-                    {
+                    if check && let Placement::Steering { run, expected_head } = placement {
                         target(c, session, &request.spec.owner, *run, Some(*expected_head))?;
                     }
                     for reference in references(request) {
@@ -1048,61 +905,9 @@ fn project_with_encoding(
                         }
                     }
                     c.execute("INSERT INTO agent_queue_items(session,request,message,owner,position,lane,target_run,state,entry_json,enqueued_at,interrupted_run) VALUES(?,?,?,?,?,?,?,'pending',?,?,?)",params![session,request.id.0,request.message_id,serde_json::to_string(&request.spec.owner)?,position,lane,target,serde_json::to_string(&entry)?,at.0,resume_after_interrupt.map(|run| run.to_string())])?;
-                    if let Some(miss) = miss {
-                        if !is_interactive(request, &source) {
-                            return Err(invalid(
-                                "only interactive steering can carry a miss contract",
-                            ));
-                        }
-                        match miss {
-                            SteeringMiss::Failed { reason } => id(reason)?,
-                            SteeringMiss::Followup { request: other } => {
-                                let fallback =
-                                    validate_request_with_encoding(c, session, other, encoded)?;
-                                if !is_interactive(other, &fallback)
-                                    || request.id != other.id
-                                    || request.message_id != other.message_id
-                                    || request.spec.owner != other.spec.owner
-                                    || request.spec.turn_id != other.spec.turn_id
-                                    || request.spec.workspace != other.spec.workspace
-                                    || request.spec.permission_basis != other.spec.permission_basis
-                                    || source.message.submitted_content_digest
-                                        != fallback.message.submitted_content_digest
-                                    || source.message.origin != fallback.message.origin
-                                    || source.unprepared_content != fallback.unprepared_content
-                                    || source.submitted_placement != fallback.submitted_placement
-                                    || source.submitted_intent != fallback.submitted_intent
-                                {
-                                    return Err(invalid(
-                                        "steering miss changed immutable request provenance or scope",
-                                    ));
-                                }
-                                crate::artifacts::pin_request_with_encoding(
-                                    c, other, &fallback, encoded,
-                                )?;
-                                for reference in references(other) {
-                                    pin_with_encoding(c, session, &request.id, reference, encoded)?;
-                                }
-                            }
-                        }
-                        c.execute(
-                            "UPDATE agent_queue_items SET on_miss=? WHERE session=? AND request=?",
-                            params![serde_json::to_string(miss)?, session, request.id.0],
-                        )?;
-                        if let Some(lane) = missed {
-                            settle_misses(c, session, MissScope::Request(&request.id), lane)?;
-                        }
-                    }
                 }
                 QueueEdit::Update { request } => {
                     let mut old = pending(c, session, &request.id)?;
-                    if check && matches!(old.placement, Placement::Steering { .. }) && c.query_row(
-                        "SELECT on_miss IS NOT NULL FROM agent_queue_items WHERE session=? AND request=?", params![session,request.id.0], |r|r.get::<_,bool>(0)
-                    )? {
-                        return Err(invalid(
-                            "agent_steering_miss_contract_not_editable",
-                        ));
-                    }
                     let before = source_with_encoding(c, &old.request, encoded)?;
                     if !is_interactive(&old.request, &before) {
                         return Err(invalid(
@@ -1235,32 +1040,12 @@ fn project_with_encoding(
                 }
             };
         }
-        Event::LegacySteeringBound { request, original } => {
-            let entry = pending(c, session, request)?;
-            let miss = SteeringMiss::Failed {
-                reason: "agent_followup_basis_unrecorded".into(),
-            };
-            c.execute(
-                "UPDATE agent_queue_items SET on_miss=? WHERE session=? AND request=?",
-                params![serde_json::to_string(&miss)?, session, request.0],
-            )?;
-            if !matches!(entry.placement, Placement::Steering { run, .. } if Some(run) == *original)
-            {
-                settle_misses(c, session, MissScope::Request(request), &MissLane::Followup)?;
-            }
-        }
         Event::CallerStopped { caller } => {
             retract_completions(c, session, *caller)?;
         }
         Event::Held { requests } => {
             for request in requests {
                 let mut entry = pending(c, session, request)?;
-                if !matches!(mode, ProjectMode::V54)
-                    && matches!(entry.placement, Placement::Steering { .. })
-                    && settle_misses(c, session, MissScope::Request(request), &MissLane::Held)? != 0
-                {
-                    continue;
-                }
                 entry.placement = Placement::Held;
                 update_entry(c, session, &entry)?;
             }
@@ -1297,11 +1082,9 @@ fn project_with_encoding(
             }
         }
         Event::SteeringReleased { run } => {
-            move_steering_to_followup(c, session, *run, mode)?;
+            move_steering_to_followup(c, session, *run)?;
         }
-        Event::Consumed {
-            cut, run, target, ..
-        } => {
+        Event::Consumed { cut, run, target } => {
             for request in &cut.requests {
                 pending(c, session, request)?;
                 c.execute("UPDATE agent_queue_items SET state='delivered',accepted_run=?,shared=? WHERE session=? AND request=?",params![run.to_string(),!matches!(target,DeliveryTarget::Run),session,request.0])?;
@@ -1310,50 +1093,12 @@ fn project_with_encoding(
     }
     Ok(())
 }
-enum MissScope<'a> {
-    Request(&'a RequestId),
-    Run(RunId),
-}
-fn settle_misses(
-    c: &Connection,
-    session: &str,
-    scope: MissScope<'_>,
-    lane: &MissLane,
-) -> Result<usize, StoreError> {
-    let run;
-    let (predicate, key) = match scope {
-        MissScope::Request(id) => ("request=?2", &id.0),
-        MissScope::Run(id) => {
-            run = id.to_string();
-            ("target_run=?2 AND lane='steering'", &run)
-        }
-    };
-    let placement = match lane {
-        MissLane::Followup => "followup",
-        MissLane::Held => "held",
-    };
-    Ok(c.prepare_cached(&format!(
-        "UPDATE agent_queue_items SET
-          failure_reason=on_miss->>'$.reason',
-          state=CASE on_miss->>'$.kind' WHEN 'failed' THEN 'failed' WHEN 'followup' THEN 'pending' END,
-          entry_json=CASE on_miss->>'$.kind' WHEN 'failed' THEN entry_json ELSE json_object('request',on_miss->'$.request','placement',json_object('kind',?3)) END,
-          lane=?3, target_run=NULL,on_miss=NULL
-         WHERE session=?1 AND {predicate} AND state='pending' AND on_miss IS NOT NULL"
-    ))?.execute(params![session,key,placement])?)
-}
-
 fn move_steering_to_followup(
     c: &Connection,
     session: &str,
     run: RunId,
-    mode: ProjectMode,
 ) -> Result<usize, StoreError> {
-    let settled = if matches!(mode, ProjectMode::V54) {
-        0
-    } else {
-        settle_misses(c, session, MissScope::Run(run), &MissLane::Followup)?
-    };
-    Ok(settled + c.execute(
+    Ok(c.execute(
         "UPDATE agent_queue_items
          SET lane='followup', target_run=NULL, entry_json=json_set(entry_json,'$.placement',json(?3))
          WHERE session=?1 AND target_run=?2 AND state='pending' AND lane='steering'",
@@ -1367,7 +1112,7 @@ pub(crate) fn release_steering(
     run: RunId,
     at: UnixMillis,
 ) -> Result<(), StoreError> {
-    if move_steering_to_followup(c, session, run, ProjectMode::Write)? == 0 {
+    if move_steering_to_followup(c, session, run)? == 0 {
         return Ok(());
     }
     let next = cas(c, session, revision(c, session)?)?;
@@ -1511,7 +1256,7 @@ pub(super) fn resolve(
 ) -> Result<MessageResolution, StoreError> {
     id(session)?;
     id(message)?;
-    let row: Option<(String, Option<String>, bool, Option<String>)> = c
+    let row: Option<(String, Option<String>, bool)> = c
         .query_row(
             "SELECT state, (
                 WITH RECURSIVE handoff(run, depth) AS (
@@ -1524,17 +1269,14 @@ pub(super) fn resolve(
                     WHERE json_extract(maka_content_text(b.payload, b.encoding), '$.trigger.kind') = 'checkpoint_handoff'
                 )
                 SELECT run FROM handoff ORDER BY depth DESC LIMIT 1
-            ), shared, failure_reason FROM agent_queue_items q WHERE session=? AND message=?",
+            ), shared FROM agent_queue_items q WHERE session=? AND message=?",
             params![session, message],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
     match row {
         None => Ok(MessageResolution::Missing),
-        Some((state, run, shared, reason)) => match state.as_str() {
-            "failed" => Ok(MessageResolution::Failed {
-                reason: reason.ok_or_else(|| invalid("missing queue failure reason"))?,
-            }),
+        Some((state, run, shared)) => match state.as_str() {
             "pending" => Ok(MessageResolution::Pending),
             "cancelled" => Ok(MessageResolution::Cancelled),
             "delivered" => Ok(MessageResolution::Delivered {
@@ -1594,51 +1336,6 @@ pub(super) fn ready(
         })
         .collect()
 }
-/// Only native active delivery recorded disposition=steering. A promotion of an
-/// ordinary queued turn kept its original follow-up basis and does not qualify.
-pub(crate) fn migrate_steering_misses(c: &Connection) -> Result<(), StoreError> {
-    let mut rows = c.prepare(
-        "SELECT q.session,q.request,q.enqueued_at FROM agent_queue_items q
-         JOIN contents b ON b.content_sha256=json_extract(q.entry_json,'$.request.source.digest')
-         WHERE q.state='pending' AND json_extract(maka_content_text(b.payload,b.encoding),'$.disposition')='steering'
-         AND (q.session,q.request)>(?1,?2) ORDER BY q.session,q.request LIMIT 64"
-    )?;
-    let mut cursor = (String::new(), String::new());
-    loop {
-        let page = rows
-            .query_map(params![cursor.0, cursor.1], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        if page.is_empty() {
-            return Ok(());
-        }
-        for (session, request, at) in page {
-            let original: Option<String> = c.query_row(
-                "SELECT json_extract(maka_content_text(b.payload,b.encoding),'$.edit.placement.run') FROM agent_history_queue_requests i
-                 JOIN agent_queue_events e USING(session,revision) JOIN contents b ON b.id=e.body_content_id
-                 WHERE i.session=? AND i.request=? ORDER BY i.revision LIMIT 1",
-                params![session,request], |r|r.get(0)
-            )?;
-            let original = original
-                .map(|s| serde_json::from_value(serde_json::Value::String(s)))
-                .transpose()?;
-            let event = Event::LegacySteeringBound {
-                request: RequestId(request.clone()),
-                original,
-            };
-            let next = cas(c, &session, revision(c, &session)?)?;
-            project(c, &session, next, &event, UnixMillis(at))?;
-            record(c, &session, next, FactId::new(), UnixMillis(at), &event)?;
-            cursor = (session, request);
-        }
-    }
-}
-
 pub(crate) fn rebuild_queue_projections(c: &Connection) -> Result<(), StoreError> {
     let encoded = content::has_encoding_column(c)?;
     let body = if encoded {
@@ -1655,7 +1352,7 @@ pub(crate) fn rebuild_queue_projections(c: &Connection) -> Result<(), StoreError
             break;
         }
         for session in sessions {
-            replay_queue_events(c, &session, body, encoded, ProjectMode::V54)?;
+            replay_queue_events(c, &session, body, encoded)?;
             after = session;
         }
     }
@@ -1669,7 +1366,6 @@ pub(super) fn rebuild(c: &Connection, session: &str) -> Result<QueueCommit, Stor
         "CASE WHEN e.memory_admission IS NULL THEN maka_content_bytes(b.payload,b.encoding)
          ELSE CAST(json_set(maka_content_text(b.payload,b.encoding), '$.edit.request.spec.memoryAdmission', e.memory_admission) AS BLOB) END",
         true,
-        ProjectMode::Replay,
     )
 }
 
@@ -1712,7 +1408,6 @@ fn replay_queue_events(
     session: &str,
     body: &str,
     encoded: bool,
-    mode: ProjectMode,
 ) -> Result<QueueCommit, StoreError> {
     id(session)?;
     c.execute("DELETE FROM agent_queue_items WHERE session=?", [session])?;
@@ -1742,7 +1437,7 @@ fn replay_queue_events(
                 return Err(invalid("noncontiguous queue canonical stream"));
             }
             let event: Event = serde_json::from_slice(&body)?;
-            project_with_encoding(c, session, revision, &event, UnixMillis(at), mode, encoded)?;
+            project_with_encoding(c, session, revision, &event, UnixMillis(at), false, encoded)?;
             head(c, session, revision)?;
             after = revision;
         }
@@ -1761,7 +1456,6 @@ pub(crate) fn consume(
     at: UnixMillis,
 ) -> Result<(), StoreError> {
     let event = Event::Consumed {
-        active_inputs: BTreeSet::new(),
         cut: cut.clone(),
         run,
         target: DeliveryTarget::Run,
@@ -1803,21 +1497,8 @@ pub(crate) fn consume(
             ));
         }
     }
-    project(c, &cut.session, next, &event, at)?;
+    project(c, &cut.session, next, &event, at, true)?;
     record(c, &cut.session, next, command, at, &event)
-}
-
-fn active_steering_inputs(c: &Connection, cut: &Consume) -> Result<BTreeSet<u64>, StoreError> {
-    c.prepare_cached(
-        "SELECT j.key FROM json_each(?1) j JOIN agent_queue_items q
-         ON q.session=?2 AND q.request=j.value WHERE q.on_miss IS NOT NULL",
-    )?
-    .query_map(
-        params![serde_json::to_string(&cut.requests)?, cut.session],
-        |r| r.get::<_, i64>(0),
-    )?
-    .map(|v| from_sql_integer(v?))
-    .collect()
 }
 
 /// Called with the exact immutable RequestSpec of the StepPrepared in this
@@ -1833,7 +1514,6 @@ pub(crate) fn consume_steering(
     at: UnixMillis,
 ) -> Result<(), StoreError> {
     let event = Event::Consumed {
-        active_inputs: active_steering_inputs(c, cut)?,
         cut: cut.clone(),
         run,
         target: DeliveryTarget::Step { step },
@@ -1860,7 +1540,7 @@ pub(crate) fn consume_steering(
             "RequestSpec did not capture the exact steering source prefix",
         ));
     }
-    project(c, &cut.session, next, &event, at)?;
+    project(c, &cut.session, next, &event, at, true)?;
     record(c, &cut.session, next, command, at, &event)
 }
 
@@ -1922,7 +1602,6 @@ pub(crate) fn consume_external_steering(
     at: UnixMillis,
 ) -> Result<(), StoreError> {
     let event = Event::Consumed {
-        active_inputs: active_steering_inputs(c, cut)?,
         cut: cut.clone(),
         run,
         target: DeliveryTarget::External {
@@ -1962,7 +1641,7 @@ pub(crate) fn consume_external_steering(
             "external steering descriptor did not freeze the exact ordered request/source/resources prefix",
         ));
     }
-    project(c, &cut.session, next, &event, at)?;
+    project(c, &cut.session, next, &event, at, true)?;
     record(c, &cut.session, next, command, at, &event)
 }
 

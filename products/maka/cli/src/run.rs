@@ -153,7 +153,7 @@ enum Followed {
     },
     Waiting(Vec<Pending>),
     Blocked(String),
-    NotDelivered(String),
+    Cancelled,
     Interrupted,
 }
 
@@ -620,7 +620,7 @@ async fn follow_target(
             interactions,
         })),
         Ok(Followed::Blocked(reason)) => Err(withdraw(host, session_id, &target, reason).await),
-        Ok(Followed::NotDelivered(reason)) => Err(reason.into()),
+        Ok(Followed::Cancelled) => Err("queued message was cancelled before execution".into()),
         Ok(Followed::Interrupted) => {
             Err(withdraw(host, session_id, &target, "interrupted by signal".into()).await)
         }
@@ -776,12 +776,7 @@ async fn follow(
             };
             let delivered = work(host, session_id, target, None).await?;
             match &delivered {
-                Work::Cancelled | Work::Missing => {
-                    return Ok(Followed::NotDelivered(
-                        "queued message was cancelled before execution".into(),
-                    ));
-                }
-                Work::Failed { reason } => return Ok(Followed::NotDelivered(reason.clone())),
+                Work::Cancelled | Work::Missing => return Ok(Followed::Cancelled),
                 Work::Delivered { execution, .. } if is_terminal(&execution.state) => {
                     return Ok(Followed::Finished {
                         run_id: execution.run_id,
@@ -923,7 +918,7 @@ async fn read_result(
             Work::Missing => {
                 return Err("agent.work execution missing during pagination".into());
             }
-            Work::Pending | Work::Cancelled | Work::Failed { .. } => {
+            Work::Pending | Work::Cancelled => {
                 return Err("unexpected non-delivered agent.work state during pagination".into());
             }
         };
@@ -1070,7 +1065,7 @@ async fn cancel_work(
                 }
                 break execution.run_id;
             }
-            Work::Cancelled | Work::Missing | Work::Failed { .. } => return Ok(()),
+            Work::Cancelled | Work::Missing => return Ok(()),
             Work::Changed => {
                 return Err("unexpected agent.work Changed without cursor".into());
             }

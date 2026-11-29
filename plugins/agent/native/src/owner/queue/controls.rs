@@ -159,9 +159,6 @@ impl Owner {
                     QueueMessageMissingReason::Delivered
                 }
                 durable_queue::MessageResolution::Cancelled => QueueMessageMissingReason::Cancelled,
-                durable_queue::MessageResolution::Failed { .. } => {
-                    QueueMessageMissingReason::Failed
-                }
                 durable_queue::MessageResolution::Missing
                 | durable_queue::MessageResolution::Pending => QueueMessageMissingReason::Unknown,
             },
