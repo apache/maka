@@ -319,7 +319,7 @@ export function BotWaiting(props: {
           focusStyle={{ backgroundColor: C.pressed }}
           onPress={() => expanded.set(!expanded())}
         >
-          <Text style={captionTextStyle}>{toggleLabel()}</Text>
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>{toggleLabel()}</Text>
         </Button>
       </If>
     </View>
