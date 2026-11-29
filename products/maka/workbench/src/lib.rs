@@ -2703,7 +2703,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_menu_opens_the_selected_tools_filterable_settings() {
+    fn launcher_filters_selected_actions_and_restores_the_query() {
         let mut app = fixture("quick-settings.tsx");
         app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();
         app.press_key("f8").unwrap();
@@ -2717,39 +2717,35 @@ mod tests {
         app.press_key("mod+k").unwrap();
         app.wait_for("label:Alpha settings").unwrap();
         app.wait_for("label:Search tools or ask Maka").unwrap();
-        app.press_key("down").unwrap();
-        app.press_key("enter").unwrap();
+        app.press_key("s").unwrap();
+        app.wait_for("label:Alpha settings").unwrap();
+        assert!(!app.screen().matches("role:menuitem[Open]").unwrap());
+        app.press_key("mod+1").unwrap();
+        app.wait_for("label:Search actions").unwrap();
+        app.press_key("mod+2").unwrap();
         app.wait_for("text:Alpha plugin preferences").unwrap();
         app.wait_for("text:Alpha One").unwrap();
         app.wait_for("text:Alpha Two").unwrap();
-        app.type_text("label:Search quick tools", "nomatch")
-            .unwrap();
-        app.wait_for("text:No matches.").unwrap();
         app.press_key("escape").unwrap();
-        app.wait_for("text:Alpha One").unwrap();
-        app.type_text("label:Search quick tools", "alpha").unwrap();
+        app.press_key("mod+k").unwrap();
         app.press_key("down").unwrap();
         app.press_key("up").unwrap();
         app.press_key("down").unwrap();
         app.press_key("enter").unwrap();
-        app.press_key("z").unwrap();
-        app.wait_for("text:AlphaTwo=z").unwrap();
+        app.wait_for("text:Alpha plugin preferences").unwrap();
         app.press_key("escape").unwrap();
-        app.press_key("mod+f").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.compose("label:Search actions", "she").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
         app.press_key("escape").unwrap();
-        app.type_text("label:Search quick tools", "two").unwrap();
-        assert!(!app.screen().matches("text:Alpha One").unwrap());
-        app.wait_for("text:Alpha Two").unwrap();
+        app.wait_for("label:Search actions").unwrap();
+        app.compose("label:Search actions", "").unwrap();
+        app.type_text("label:Search actions", "找不到").unwrap();
+        app.wait_for("text:No matches.").unwrap();
+        app.press_key("enter").unwrap();
         app.press_key("escape").unwrap();
-        app.wait_for("text:Alpha One").unwrap();
-        app.press_key("escape").unwrap();
-        app.wait_for("label:Search tools or ask Maka").unwrap();
-        app.press_key("mod+,").unwrap();
-        app.type_text("label:Search quick tools", "z").unwrap();
-        app.wait_for("text:Alpha Two").unwrap();
-        assert!(!app.screen().matches("text:Alpha One").unwrap());
-        app.press_key("escape").unwrap();
-        app.press_key("escape").unwrap();
+        app.wait_for("text:AlphaTwo").unwrap();
         app.press_key("x").unwrap();
         app.wait_for("text:Alphax").unwrap();
     }

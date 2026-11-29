@@ -142,7 +142,7 @@ function Fixture() {
       <Text>{outcome()}</Text>
       <Text>{query()}</Text>
       <Text>{commands.choice('BetaTwo')?.alias}</Text>
-      <Text>{'AlphaTwo=' + (commands.choice('AlphaTwo')?.alias ?? '')}</Text>
+      <Text>{selection()?.key ?? ''}</Text>
     </View>
   );
 }

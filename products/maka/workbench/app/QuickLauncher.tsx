@@ -292,14 +292,9 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
 /** A tool's settings in place of the results; Escape or the back button returns to them. */
 function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back(): void }) {
   const navigation = createToolNavigation();
-  const filter = signal('');
   const busy = () => navigation.inner()?.busy?.() ?? false;
   const back = () => {
     if (busy() || !navigation.back()) return;
-    if (filter()) {
-      filter.set('');
-      return;
-    }
     navigation.leave(props.back);
   };
   cleanup(keymap.bind('escape', back, { when: 'always' }));
@@ -360,7 +355,6 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
         <QuickToolSettings
           quick={props.quick}
           tool={props.tool}
-          filter={filter}
           recording={navigation.recording}
           attach={navigation.attach}
         />
@@ -751,13 +745,24 @@ export function Launcher(props: {
     });
   });
   cleanup(() => voice.cancel());
-  let focusFirstAction = false;
+  const actionQuery = signal('');
+  const actionInput = signal<InputRef | null>(null);
+  const actionComposing = signal(false);
+  const activeAction = signal(0);
   const choices = signal<readonly QuickAction[]>([]);
+  const visibleActions = computed(() => {
+    const needle = actionQuery().trim().toLocaleLowerCase();
+    return choices()
+      .map((action, slot) => ({ action, slot }))
+      .filter(({ action }) => action.title.toLocaleLowerCase().includes(needle));
+  });
   let menuRequest = 0;
-  const setMenu = (open: boolean, keyboard = false) => {
+  const setMenu = (open: boolean) => {
     if (open && !rows().length) return;
     if (open) cancelVoice();
-    focusFirstAction = keyboard;
+    actionQuery.set('');
+    activeAction.set(0);
+    actionComposing.set(false);
     const ticket = ++menuRequest;
     menuOpen.set(open);
     if (!open) {
@@ -817,11 +822,21 @@ export function Launcher(props: {
   cleanup(() => props.overlay.set(false));
   effect(() => {
     const node = input();
-    if (props.page() || confirm() || composing()) return;
-    cleanup(keymap.bind('mod+k', () => setMenu(!menuOpen(), true), { when: 'always' }));
+    if (props.page() || confirm() || composing() || actionComposing()) return;
+    cleanup(keymap.bind('mod+k', () => setMenu(!menuOpen()), { when: 'always' }));
     if (!node) return;
     if (menuOpen()) {
       cleanup(keymap.bind('escape', () => setMenu(false), { when: 'always' }));
+      const within = actionInput();
+      if (within) {
+        const move = (delta: number) =>
+          activeAction.set(
+            Math.max(0, Math.min(visibleActions().length - 1, activeAction() + delta)),
+          );
+        const opts = { within, when: 'always', repeat: true } as const;
+        cleanup(keymap.bind('up', () => move(-1), opts));
+        cleanup(keymap.bind('down', () => move(1), opts));
+      }
       return;
     }
     const options = { when: 'always', within: node } as const;
@@ -850,13 +865,16 @@ export function Launcher(props: {
   });
   effect(() => {
     const node = input();
-    if (!node || props.page() || confirm() || composing()) return;
+    if (!node || props.page() || confirm() || composing() || actionComposing()) return;
     const inMenu = menuOpen();
     for (let i = 0; i < 9; i++)
       cleanup(
         keymap.bind(
           `mod+${i + 1}`,
-          () => (inMenu ? selectAction(choices()[i]) : runNumbered(i)),
+          () =>
+            inMenu
+              ? selectAction(visibleActions().find(({ slot }) => slot === i)?.action)
+              : runNumbered(i),
           inMenu ? { when: 'always' } : { when: 'always', within: node },
         ),
       );
@@ -991,9 +1009,9 @@ export function Launcher(props: {
             minHeight: menuOpen()
               ? Math.min(
                   MAX_LIST_HEIGHT,
-                  choices().length * menuRowStyle().minHeight +
-                    32 +
-                    choices().filter((item) => item.startsGroup).length * 9,
+                  Math.max(1, visibleActions().length) * menuRowStyle().minHeight +
+                    64 +
+                    visibleActions().filter(({ action }) => action.startsGroup).length * 9,
                 )
               : 0,
             borderTopWidth: 1,
@@ -1099,7 +1117,9 @@ export function Launcher(props: {
             menu={
               <Menu
                 open={menuOpen()}
-                onOpenChange={({ open }) => setMenu(open)}
+                onOpenChange={({ open }) => {
+                  if (!actionComposing()) setMenu(open);
+                }}
                 popupStyle={{ ...floatingStyle(), width: 224 }}
                 offset={-30}
                 margin={0}
@@ -1119,36 +1139,62 @@ export function Launcher(props: {
                 <Text style={{ ...menuLabelStyle(), numberOfLines: 1, textOverflow: 'ellipsis' }}>
                   {rows()[selected()]?.title}
                 </Text>
-                <Each of={choices()} key={(item) => item.title}>
+                <Input
+                  ref={actionInput.set}
+                  autoFocus
+                  accessibilityLabel={tr('Search actions')}
+                  placeholder={tr('Search actions')}
+                  value={actionQuery()}
+                  submitBehavior="submit"
+                  onChange={({ value }) => {
+                    actionQuery.set(value);
+                    activeAction.set(0);
+                  }}
+                  onCompositionChange={({ composing }) => actionComposing.set(composing)}
+                  onSubmit={() => {
+                    if (!actionComposing()) selectAction(visibleActions()[activeAction()]?.action);
+                  }}
+                  style={{ ...quickInputStyle(), height: 30, fontSize: 13 }}
+                />
+                <If when={!visibleActions().length}>
+                  <Text style={menuLabelStyle()}>{tr('No matches.')}</Text>
+                </If>
+                <Each of={visibleActions()} key={(item) => item.slot}>
                   {(item, index) => (
                     <>
-                      <If when={item().startsGroup}>
+                      <If when={item().action.startsGroup}>
                         <MenuSeparator style={menuSeparatorStyle()} />
                       </If>
                       <MenuItem
-                        ref={(node) => {
-                          if (focusFirstAction && index() === 0) {
-                            focusFirstAction = false;
-                            node.focus();
-                          }
-                        }}
-                        accessibilityLabel={item().title}
+                        ref={(node) =>
+                          effect(() => {
+                            if (activeAction() === index()) node.reveal({ vertical: 'nearest' });
+                          })
+                        }
+                        accessibilityLabel={item().action.title}
                         style={{
                           ...menuRowStyle(),
                           minWidth: 184,
+                          ...(activeAction() === index() ? menuRowHoverStyle() : {}),
                         }}
                         hoverStyle={menuRowHoverStyle()}
                         focusStyle={menuRowHoverStyle()}
-                        onSelect={() => selectAction(item())}
+                        onSelect={() => selectAction(item().action)}
                       >
-                        <Icon name={item().icon ?? 'command'} size={16} color={C.secondary} />
+                        <Icon
+                          name={item().action.icon ?? 'command'}
+                          size={16}
+                          color={C.secondary}
+                        />
                         <Text style={{ ...menuDetailTextStyle, color: C.text, flex: 1 }}>
-                          {item().title}
-                          {item().confirm ? '…' : ''}
+                          {item().action.title}
+                          {item().action.confirm ? '…' : ''}
                         </Text>
-                        <If when={index() === 0 || shortcut(index()) !== undefined}>
+                        <If
+                          when={activeAction() === index() || shortcut(item().slot) !== undefined}
+                        >
                           <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                            {shortcut(index()) ?? '↵'}
+                            {shortcut(item().slot) ?? '↵'}
                           </Text>
                         </If>
                       </MenuItem>

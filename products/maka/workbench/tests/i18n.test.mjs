@@ -304,7 +304,7 @@ test('importing workbench locale.ts never mutates nsh/i18n and resolves UI local
   }
 });
 
-test('quick settings search has a localized accessible name in all supported locales', () => {
+test('launcher action search has a localized accessible name in all supported locales', () => {
   const catalogs = Object.fromEntries(
     SUPPORTED_LOCALES.map(({ tag }) => [
       tag,
@@ -312,7 +312,7 @@ test('quick settings search has a localized accessible name in all supported loc
     ]),
   );
   const i18n = createI18n(catalogs);
-  const key = 'Search quick tools';
+  const key = 'Search actions';
   for (const { tag } of SUPPORTED_LOCALES) {
     const expected = catalogs[tag][key] ?? (tag === 'zh-HK' ? catalogs['zh-TW'][key] : undefined);
     assert.ok(expected, tag + ' ' + key);

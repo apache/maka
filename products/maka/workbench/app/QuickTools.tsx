@@ -20,19 +20,7 @@
 // The quick tools as one model, which the launcher and Settings › Quick tools both show: the same
 // commands and the same pages, so a change in one is the change in the other.
 
-import {
-  cleanup,
-  computed,
-  effect,
-  keymap,
-  signal,
-  type InputRef,
-  Storage,
-  Scroll,
-  View,
-  type JSX,
-  type Signal,
-} from 'nsh';
+import { cleanup, keymap, signal, Storage, Scroll, View, type JSX, type Signal } from 'nsh';
 import type {
   UiContributionRef,
   UiRuntime,
@@ -43,8 +31,6 @@ import {
   type SettingsPageInput,
   type SettingsPageNavigation,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { hasOpenModalSurface } from './ModalDialog';
-import { filterSettings } from './settingsSearch';
 import { SettingsAnchor } from './SettingsAnchor';
 import { settingsItems } from './settingsSearchCatalog';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
@@ -68,7 +54,6 @@ import {
   SettingsProblem,
   SettingsRow,
   SettingsSection,
-  SettingsSearch,
   SettingsSwitch,
   SettingsSwitchControl,
   settingsGutter,
@@ -323,67 +308,14 @@ export function QuickToolSettings(props: {
   quick: QuickTools;
   tool: UiContributionRef;
   recording: Signal<string | null>;
-  filter?: Signal<string>;
   /** Where the plugin's page registers its own navigation. */
   attach(navigation: SettingsPageNavigation): () => void;
 }): JSX.Element {
   const { quick } = props;
-  const entries = computed(() =>
-    quick.entries().filter((item) => item.tool.key === props.tool.key),
-  );
-  const query = () => props.filter?.().trim() ?? '';
-  const visible = computed(() => {
-    if (!query()) return entries();
-    const rows = entries().map((item) => ({
-      item,
-      title: item.entry.title,
-      group: quick.title(props.tool),
-      keywords: [
-        quickPluginName(props.tool),
-        ...item.entry.keywords,
-        quick.commands.choice(item.key)?.alias ?? '',
-      ],
-    }));
-    return filterSettings(rows, query()).map((row) => row.item);
-  });
-  const list = createSettingsList(
-    () => visible().map((item) => item.key),
-    () => !props.recording(),
-  );
-  const field = signal<InputRef | null>(null);
-  const composing = signal(false);
-  const blocked = () => composing() || props.recording() || hasOpenModalSurface();
-  effect(() => {
-    const node = field();
-    if (!node || blocked()) return;
-    const options = { within: node, when: 'always', repeat: true } as const;
-    cleanup(keymap.bind('down', () => list.move(1, false), options));
-    cleanup(keymap.bind('up', () => list.move(-1, false), options));
-    cleanup(keymap.bind('mod+f', () => node.focus(), { when: 'always' }));
-  });
+  const entries = () => quick.entries().filter((item) => item.tool.key === props.tool.key);
   const page = () => quick.page(props.tool);
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
-      <If when={props.filter}>
-        <View style={{ paddingHorizontal: settingsGutter, paddingBottom: 8 }}>
-          <SettingsSearch
-            label={tr('Search quick tools')}
-            ref={field.set}
-            autoFocus
-            value={props.filter?.() ?? ''}
-            change={(value) => props.filter?.set(value)}
-            composing={composing.set}
-            onSubmit={() => {
-              if (!blocked()) list.open();
-            }}
-          />
-        </View>
-      </If>
-      <If when={query() && !visible().length}>
-        <View style={{ paddingHorizontal: settingsGutter }}>
-          <SettingsRow label={tr('No matches.')} tone="muted" />
-        </View>
-      </If>
       <If when={conversationTool(props.tool)}>
         <View style={{ paddingHorizontal: settingsGutter }}>
           <SettingsSection>
@@ -398,15 +330,13 @@ export function QuickToolSettings(props: {
           </SettingsSection>
         </View>
       </If>
-      <If when={visible().length > 0}>
+      <If when={entries().length > 0}>
         <Scroll
           style={{ maxHeight: page() ? '50%' : '100%', flexShrink: 1 }}
           contentStyle={{ paddingHorizontal: settingsGutter, paddingBottom: 24 }}
         >
           <CommandSettings
-            list={list}
-            focusOnMount={!props.filter}
-            entries={visible()}
+            entries={entries()}
             all={quick.entries()}
             commands={quick.commands}
             recording={props.recording}
@@ -467,9 +397,11 @@ export function createToolNavigation() {
 export function QuickToolsSettings(props: {
   quick: QuickTools;
   input: SettingsPageInput | undefined;
+  initialTool?: UiContributionRef | null;
+  exitTool?: (() => void) | undefined;
 }): JSX.Element {
   const { quick } = props;
-  const selected = signal<UiContributionRef | null>(null);
+  const selected = signal<UiContributionRef | null>(props.initialTool ?? null);
   const tool = createToolNavigation();
   const list = createSettingsList(
     () => quick.tools().map((item) => item.key),
@@ -479,7 +411,7 @@ export function QuickToolsSettings(props: {
     list.select(item.key);
     selected.set(item);
   };
-  const close = () => tool.leave(() => selected.set(null));
+  const close = () => tool.leave(props.exitTool ?? (() => selected.set(null)));
   const parent = props.input?.settings;
   if (parent)
     cleanup(

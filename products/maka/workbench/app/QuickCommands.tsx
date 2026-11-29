@@ -43,7 +43,7 @@ import {
 } from './quick-commands';
 import { SettingsButton, SettingsInlineInput, SettingsRow, SettingsSection } from './SettingsPage';
 import { SettingsAnchor } from './SettingsAnchor';
-import type { createSettingsList } from './settingsList';
+import { createSettingsList } from './settingsList';
 import type { InputRef } from 'nsh';
 import { C, lineWidth, radius } from './ui';
 
@@ -290,16 +290,17 @@ function CommandRow(props: {
 
 /** A tool's entries, each with its alias and shortcut. */
 export function CommandSettings(props: {
-  list: ReturnType<typeof createSettingsList>;
-  focusOnMount: boolean;
   entries: readonly ToolEntry[];
   all: readonly ToolEntry[];
   commands: Commands;
   recording: Signal<string | null>;
 }): JSX.Element {
-  const { list } = props;
+  const list = createSettingsList(
+    () => props.entries.map((item) => item.key),
+    () => !props.recording(),
+  );
   return (
-    <View ref={(node) => list.root(node, props.focusOnMount)} focusable>
+    <View ref={list.root} focusable>
       <SettingsSection
         title={tr('Commands')}
         note={tr(
