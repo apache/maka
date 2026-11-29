@@ -36,6 +36,7 @@ const providerAliases: Partial<Record<string, Mark>> = {
   'stepfun-ai': 'stepfun',
   'stepfun-ai-step-plan': 'stepfun',
   'stepfun-step-plan': 'stepfun',
+  'xai-oauth': 'xai',
   xiaomi: 'xiaomimimo',
   'xiaomi-token-plan-ams': 'xiaomimimo',
   'xiaomi-token-plan-cn': 'xiaomimimo',
