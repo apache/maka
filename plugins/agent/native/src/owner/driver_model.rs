@@ -2680,11 +2680,12 @@ impl DriverModel {
         original_cells: &BTreeMap<maka_agent_facts::cells::CellId, FrozenCellKnowledge>,
         evidence: maka_agent_facts::tool_output::AcceptedToolResult,
         vision: bool,
-        language: maka_agent_facts::language::Language,
+        archive: Option<(FactId, &maka_agent_facts::model::ModelToolCall)>,
     ) -> Result<maka_model::prompt::ToolOutput, RunError> {
         use maka_agent_facts::tool_output::AcceptedToolResult;
         use maka_model::prompt::ToolOutput;
         use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
+        let language = view.spec.language;
         let evidence = match evidence {
             AcceptedToolResult::ObservedOperation { reply } => AcceptedToolResult::Operation {
                 reply: reader.operation_reply(view.run, &reply).await?,
@@ -2699,7 +2700,7 @@ impl DriverModel {
                 result: Some(result),
                 ..
             } => {
-                self.returned_projection(reader, view, through, &result, vision, language)
+                self.returned_projection(reader, view, through, &result, archive, vision)
                     .await?
             }
             AcceptedToolResult::Operation {
@@ -2822,63 +2823,6 @@ impl DriverModel {
                 RiskDecision::CancelBlockedRun { diagnostic } => ToolOutput::ErrorText(diagnostic),
             },
         })
-    }
-
-    async fn returned_projection(
-        &self,
-        reader: &HistorySource<'_>,
-        view: &RunView,
-        through: u64,
-        result: &ContentRef,
-        vision: bool,
-        language: maka_agent_facts::language::Language,
-    ) -> Result<maka_model::prompt::ToolOutput, RunError> {
-        let returned: maka_agent_facts::artifact::ToolReturn<
-            maka_agent_facts::tool_output::StoredToolResult,
-        > = reader.decode(view.run, result).await?;
-        returned
-            .validate()
-            .map_err(|_| unsupported("tool-return-envelope-version"))?;
-        use maka_agent_facts::tool_output::StoredToolResult;
-        let body = match returned.body {
-            StoredToolResult::Inline(body) => *body,
-            StoredToolResult::Operation(body) => {
-                let reply = reader.operation_reply(view.run, &body.operation).await?;
-                body.resolve(reply)
-                    .map_err(|reason| RunError::InvalidInput(reason.into()))?
-            }
-            StoredToolResult::CellCompleted(body) => {
-                let result_ref = body
-                    .result_ref()
-                    .ok_or_else(|| {
-                        RunError::InvalidInput(
-                            "shared cell projection missing completed result ref".into(),
-                        )
-                    })?
-                    .clone();
-                let obs: maka_agent_facts::cells::CellObservation =
-                    reader.decode(view.run, &result_ref).await?;
-                body.resolve(&obs)
-                    .map_err(|reason| RunError::InvalidInput(reason.into()))?
-            }
-        };
-        preparation::project_returned_tool_from(
-            reader.media_source(
-                maka_agent_state::artifacts::ArtifactScope {
-                    owner: view.spec.owner.clone(),
-                    session: view.spec.session_id.clone(),
-                    run: view.run,
-                    through,
-                }
-                .into(),
-            ),
-            &body,
-            language,
-            vision,
-            &self.resources,
-            &self.cancellation,
-        )
-        .await
     }
 
     pub(super) fn validate_transport_selection(

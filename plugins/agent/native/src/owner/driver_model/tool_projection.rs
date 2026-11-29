@@ -20,96 +20,141 @@
 use super::*;
 use maka_agent_facts::{
     archive::{prepare_imported_source_with_budget, prepare_source_projection},
-    model::prompt_source::source::json,
+    artifact::ToolReturn,
+    model::{
+        ModelToolCall,
+        prompt_source::source::{SourceBytes, json},
+    },
     read::MAX_PAGE_CHARS,
+    tool_output::StoredToolResult,
 };
 use maka_agent_state::{
     artifacts::SessionScope, session_history::tool_result_source::ToolResultSource,
 };
 use maka_model::prompt::ToolOutput;
 
+const MAX_INLINE_RETURN_BYTES: usize = 8 * 1024;
+
 impl DriverModel {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn archived_tool_result(
+    pub(super) async fn returned_projection(
         &self,
         reader: &HistorySource<'_>,
         view: &RunView,
         through: u64,
-        id: FactId,
-        fact: &Fact,
-        call: &maka_agent_facts::model::ModelToolCall,
+        result: &ContentRef,
+        archive: Option<(FactId, &ModelToolCall)>,
         vision: bool,
-    ) -> Result<Option<ToolOutput>, RunError> {
-        let Fact::ToolResultAccepted { tool, result, .. } = fact else {
-            return Err(RunError::InvalidInput(
-                "archive source is not an accepted tool result".into(),
-            ));
+    ) -> Result<ToolOutput, RunError> {
+        let media = reader.media_source(
+            maka_agent_state::artifacts::ArtifactScope {
+                owner: view.spec.owner.clone(),
+                session: view.spec.session_id.clone(),
+                run: view.run,
+                through,
+            }
+            .into(),
+        );
+        let inline = if let Some((id, call)) = archive {
+            let work = self.resources.acquire_work().await?;
+            let budget = work.budget();
+            let failed = |error: std::io::Error| {
+                if error.kind() == std::io::ErrorKind::Interrupted
+                    && self.cancellation.is_cancelled()
+                {
+                    RunError::Cancelled
+                } else {
+                    RunError::Preparation(error)
+                }
+            };
+            // The byte limit only bounds the shared read. Referenced results and
+            // small display budgets still go through the original archive codec.
+            let (returned, envelope) = reader
+                .tool_result_reader(view.run, &self.cancellation)
+                .returned_at(result, MAX_INLINE_RETURN_BYTES, budget.clone())
+                .await
+                .map_err(failed)?;
+            let fields = returned.fields(budget.clone()).await.map_err(failed)?;
+            let projection = fields
+                .projection(budget.clone())
+                .await
+                .map_err(failed)?
+                .ok_or_else(|| {
+                    RunError::InvalidInput("original ToolReturn has no projection".into())
+                })?
+                .into_json(budget.clone())
+                .await
+                .map_err(failed)?;
+            let is_error = fields.is_error(budget.clone()).await.map_err(failed)?;
+            let display_budget = fields
+                .display_budget_chars(budget.clone())
+                .await
+                .map_err(failed)?;
+            let archived = prepare_source_projection(
+                id.to_string(),
+                call.id.clone(),
+                call.name.clone(),
+                projection,
+                display_budget.unwrap_or(MAX_PAGE_CHARS),
+                budget,
+                &self.cancellation,
+            )
+            .await
+            .map_err(failed)?;
+            drop(work);
+            if let Some(archived) = archived {
+                return preparation::project_durable_projection(
+                    media,
+                    &archived,
+                    is_error,
+                    view.spec.language,
+                    vision,
+                    &self.resources,
+                    &self.cancellation,
+                )
+                .await;
+            }
+            match envelope.into_bytes() {
+                SourceBytes::Inline(bytes) => Some(bytes),
+                SourceBytes::Source(_) => None,
+            }
+        } else {
+            None
         };
-        let work = self.resources.acquire_work().await?;
-        let budget = work.budget();
-        let failed = |error: std::io::Error| {
-            if error.kind() == std::io::ErrorKind::Interrupted && self.cancellation.is_cancelled() {
-                RunError::Cancelled
-            } else {
-                RunError::Preparation(error)
+        let returned: ToolReturn<StoredToolResult> = match inline {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(RunError::Json)?,
+            None => reader.decode(view.run, result).await?,
+        };
+        returned
+            .validate()
+            .map_err(|_| unsupported("tool-return-envelope-version"))?;
+        let body = match returned.body {
+            StoredToolResult::Inline(body) => *body,
+            StoredToolResult::Operation(body) => {
+                let reply = reader.operation_reply(view.run, &body.operation).await?;
+                body.resolve(reply)
+                    .map_err(|reason| RunError::InvalidInput(reason.into()))?
+            }
+            StoredToolResult::CellCompleted(body) => {
+                let result_ref = body.result_ref().ok_or_else(|| {
+                    RunError::InvalidInput(
+                        "shared cell projection missing completed result ref".into(),
+                    )
+                })?;
+                let obs: maka_agent_facts::cells::CellObservation =
+                    reader.decode(view.run, result_ref).await?;
+                body.resolve(&obs)
+                    .map_err(|reason| RunError::InvalidInput(reason.into()))?
             }
         };
-        let selected = reader
-            .tool_result_reader(view.run, &self.cancellation)
-            .result(fact, result, budget.clone())
-            .await
-            .map_err(failed)?;
-        let ToolResultSource::Returned(returned) = selected else {
-            return Ok(None);
-        };
-        let fields = returned.fields(budget.clone()).await.map_err(failed)?;
-        let projection = fields
-            .projection(budget.clone())
-            .await
-            .map_err(failed)?
-            .ok_or_else(|| RunError::InvalidInput("original ToolReturn has no projection".into()))?
-            .into_json(budget.clone())
-            .await
-            .map_err(failed)?;
-        let is_error = fields.is_error(budget.clone()).await.map_err(failed)?;
-        let display_budget = fields
-            .display_budget_chars(budget.clone())
-            .await
-            .map_err(failed)?;
-        let archived = prepare_source_projection(
-            id.to_string(),
-            tool.call.clone(),
-            call.name.clone(),
-            projection,
-            display_budget.unwrap_or(MAX_PAGE_CHARS),
-            budget,
-            &self.cancellation,
-        )
-        .await
-        .map_err(failed)?;
-        let Some(archived) = archived else {
-            return Ok(None);
-        };
-        drop(work);
-        let output = preparation::project_durable_projection(
-            reader.media_source(
-                maka_agent_state::artifacts::ArtifactScope {
-                    owner: view.spec.owner.clone(),
-                    session: view.spec.session_id.clone(),
-                    run: view.run,
-                    through,
-                }
-                .into(),
-            ),
-            &archived,
-            is_error,
+        preparation::project_returned_tool_from(
+            media,
+            &body,
             view.spec.language,
             vision,
             &self.resources,
             &self.cancellation,
         )
-        .await?;
-        Ok(Some(output))
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]

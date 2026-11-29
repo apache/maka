@@ -485,13 +485,6 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                     after,
                                 )) {
                             ToolOutput::Json(json!({"gap": FRESH_READ}))
-                        } else if let Some(output) = driver
-                            .archived_tool_result(
-                                reader, view, after, fact.id, &fact.fact, &call, vision,
-                            )
-                            .await?
-                        {
-                            output
                         } else {
                             let evidence = reader.decode(view.run, result).await?;
                             driver
@@ -502,7 +495,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                     original_cells,
                                     evidence,
                                     vision,
-                                    view.spec.language,
+                                    Some((fact.id, &call)),
                                 )
                                 .await?
                         };
@@ -664,7 +657,7 @@ async fn unaccepted_tool_output(
                     result: local.result.clone(),
                 },
                 vision,
-                view.spec.language,
+                None,
             )
             .await;
     }
@@ -696,7 +689,7 @@ async fn unaccepted_tool_output(
                         evidence,
                     },
                     vision,
-                    view.spec.language,
+                    None,
                 )
                 .await;
         }
@@ -712,7 +705,7 @@ async fn unaccepted_tool_output(
                     result: host.result.clone(),
                 },
                 vision,
-                view.spec.language,
+                None,
             )
             .await;
     }
@@ -739,7 +732,7 @@ async fn unaccepted_tool_output(
                     },
                 },
                 vision,
-                view.spec.language,
+                None,
             )
             .await;
     }

@@ -18,7 +18,7 @@
  */
 
 //! Original scoped tool-result bytes and the canonical Accepted/ToolReturn boundary.
-use super::{HistoryCut, SessionHistory, snapshot::Snapshot};
+use super::{HistoryCut, SessionHistory, StoreError, snapshot::Snapshot};
 use maka_agent_facts::{
     cells::CellEvent,
     durable::{ContentRef, Fact, RunId, SCHEMA_VERSION},
@@ -590,27 +590,34 @@ impl ToolResultReader {
         }
     }
     pub async fn source(&self, reference: &ContentRef) -> io::Result<JsonSource> {
-        self.cancelled()?;
         // Prove exact Run or imported-message membership before exposing any
         // slice, including an empty source. Snapshot::chunk is closure-scoped.
+        self.with_content(reference, |_| Ok(())).await?;
+        Ok(self.scoped_source(reference))
+    }
+    async fn with_content<T: Send + 'static>(
+        &self,
+        reference: &ContentRef,
+        consume: impl FnOnce(&mut dyn io::Read) -> Result<T, StoreError> + Send + 'static,
+    ) -> io::Result<T> {
+        self.cancelled()?;
         match self.access.as_ref() {
             Access::Live { history, cut, run } => {
-                history.with_content(cut, *run, reference, |_| Ok(())).await
+                history.with_content(cut, *run, reference, consume).await
             }
             Access::Snapshot { snapshot, run } => {
-                snapshot.with_content(*run, reference, |_| Ok(())).await
+                snapshot.with_content(*run, reference, consume).await
             }
             Access::Imported {
                 snapshot,
                 message_ordinal,
             } => {
                 snapshot
-                    .with_imported_content(*message_ordinal, reference, |_| Ok(()))
+                    .with_imported_content(*message_ordinal, reference, consume)
                     .await
             }
         }
-        .map_err(io::Error::other)?;
-        Ok(self.scoped_source(reference))
+        .map_err(io::Error::other)
     }
     fn scoped_source(&self, reference: &ContentRef) -> JsonSource {
         JsonSource::new(SourceBytes::Source(Arc::new(ScopedByteSource {
@@ -957,7 +964,9 @@ impl ToolResultReader {
             }
         }
         if returned {
-            return Self::read_return(source, Some(self.clone()), budget).await;
+            return Ok(ToolResultSource::Returned(
+                Self::read_return(&source, Some(self.clone()), budget).await?,
+            ));
         }
         Ok(ToolResultSource::Direct(source))
     }
@@ -967,25 +976,51 @@ impl ToolResultReader {
         envelope: JsonSource,
         budget: Arc<dyn SourceBudget>,
     ) -> io::Result<ToolResultSource> {
-        Self::read_return(envelope, None, budget).await
+        Ok(ToolResultSource::Returned(
+            Self::read_return(&envelope, None, budget).await?,
+        ))
+    }
+
+    /// Keep a bounded original envelope available for both archive inspection and replay.
+    pub async fn returned_at(
+        &self,
+        reference: &ContentRef,
+        inline_limit: usize,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<(ReturnedToolSource, JsonSource)> {
+        let envelope = if reference.bytes <= inline_limit as u64 {
+            let size = reference.bytes as usize;
+            let bytes = self
+                .with_content(reference, move |reader| {
+                    let mut bytes = vec![0; size];
+                    reader.read_exact(&mut bytes)?;
+                    Ok(bytes)
+                })
+                .await?;
+            JsonSource::new(SourceBytes::Inline(bytes.into()))
+        } else {
+            self.source(reference).await?
+        };
+        let returned = Self::read_return(&envelope, Some(self.clone()), budget).await?;
+        Ok((returned, envelope))
     }
 
     async fn read_return(
-        envelope: JsonSource,
+        envelope: &JsonSource,
         reader: Option<Self>,
         budget: Arc<dyn SourceBudget>,
-    ) -> io::Result<ToolResultSource> {
-        let [version, body] = json::fields(&envelope, &["schemaVersion", "body"], budget.clone())
+    ) -> io::Result<ReturnedToolSource> {
+        let [version, body] = json::fields(envelope, &["schemaVersion", "body"], budget.clone())
             .await?
             .try_into()
             .expect("one field per requested name");
         if json::u64_value(&present(version)?.source, budget).await? != u64::from(SCHEMA_VERSION) {
             return Err(invalid("unsupported canonical ToolReturn schema"));
         }
-        Ok(ToolResultSource::Returned(ReturnedToolSource {
+        Ok(ReturnedToolSource {
             body: present(body)?.source,
             reader,
-        }))
+        })
     }
 
     fn cancelled(&self) -> io::Result<()> {
