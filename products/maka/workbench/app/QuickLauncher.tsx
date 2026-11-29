@@ -1154,6 +1154,7 @@ function QuickEditor(props: { editor: QuickTextEditor; back(): void }) {
 
 export function QuickLauncher(
   props: Navigation & {
+    openSystemPermissions(): void;
     showQuestion(id: string): Promise<void>;
     currentSession(): string | null;
     opened: Signal<boolean>;
@@ -1483,6 +1484,7 @@ export function QuickLauncher(
             } satisfies ConversationLauncher,
           }
         : {}),
+      openSystemPermissions: props.openSystemPermissions,
       editText: (next) => editor.set(next),
       enter: (id, text) => {
         const entry = quick

@@ -187,7 +187,7 @@ export function SystemPermissionSettings({
             </If>
             <If when={subject === 'desktop' && owner.restartHint() === grant && value() === false}>
               <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                {tr('permissionGuide.restartHint')}
+                {tr('permissionGuide.restartHint', { application: desktop()!.application })}
               </Text>
             </If>
           </>
@@ -222,7 +222,7 @@ export function SystemPermissionSettings({
               <If when={local() && !pendingHost()}>
                 <If when={showRestart()}>
                   <SettingsButton
-                    label={tr('permissionGuide.restart')}
+                    label={tr('permissionGuide.restart', { application: desktop()!.application })}
                     disabled={owner.busy()}
                     onPress={() => void owner.act('desktop', 'restart', grant)}
                   />
@@ -273,6 +273,11 @@ export function SystemPermissionSettings({
         <SettingsSection
           titleTag={desktop()?.application}
           title={tr('Desktop features')}
+          description={
+            <If when={desktop()?.bundlePath}>
+              <SettingsLede>{desktop()!.bundlePath!}</SettingsLede>
+            </If>
+          }
           trailing={<If when={desktop()?.canReveal}>{finder('desktop')}</If>}
         >
           <If when={desktopAvailable}>

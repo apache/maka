@@ -382,7 +382,7 @@
   "launcher.keywords.screenshot": "截圖,截取熒幕,熒幕截圖",
   "permissionGuide.drag": "將圖示拖入列表，或按列表下方的 +，選擇 Finder 中顯示的應用程式。",
   "permissionGuide.finderFailed": "無法在 Finder 中顯示此程式。",
-  "permissionGuide.restartHint": "如果已開啟開關，請重新啟動 Maka 讓權限生效。",
+  "permissionGuide.restartHint": "如果已開啟開關，請重新啟動 {application} 讓權限生效。",
   "permissionGuide.switch": "如果列表中已有 {application}，請開啟其開關。",
   "permissionSettings.hostInfo": "Maka Host 是 Maka 內置的背景元件，電腦控制權限須在系統設定中單獨授予。",
   "permissionSettings.notificationsPurpose": "顯示 Maka 對話提示。",

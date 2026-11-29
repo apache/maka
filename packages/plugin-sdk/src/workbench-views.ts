@@ -182,6 +182,7 @@ export interface QuickTextEditor {
 }
 
 export interface QuickToolInput {
+  openSystemPermissions(): void;
   editText(editor: QuickTextEditor): void;
   enter(entryId: string, query: string): void;
   query(): string;

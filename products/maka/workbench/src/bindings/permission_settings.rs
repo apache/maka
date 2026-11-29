@@ -126,7 +126,7 @@ pub(super) fn desktop() -> Result<Value, String> {
             )
         };
         Ok(
-            json!({"supported":true,"application":application,"canReveal":path.is_some(),
+            json!({"supported":true,"application":application,"canReveal":path.is_some(),"bundlePath":path,
             "microphone": microphone_state(mic), "screen_recording": screen, "accessibility": ax}),
         )
     }

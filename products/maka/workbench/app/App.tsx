@@ -753,6 +753,10 @@ function App(
       <If when={ownTitleBar}>
         <QuickLauncher
           quick={props.quick}
+          openSystemPermissions={() => {
+            shell.openSettings(undefined, 'system-permissions');
+            mainWindow.focus();
+          }}
           currentSession={selected}
           showQuestion={async (id) => {
             if (await closeLauncher()) await showSession(id);

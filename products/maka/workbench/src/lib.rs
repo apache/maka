@@ -532,6 +532,7 @@ mod tests {
         );
         app.wait_for("text:Connected to a remote device.").unwrap();
         app.wait_for("text:Maka Dev").unwrap();
+        app.wait_for("text:/Maka Dev[.]app$/").unwrap();
         assert_eq!(
             app.screen().count("role:button[Show in Finder]").unwrap(),
             1
@@ -580,8 +581,8 @@ mod tests {
         );
         app.press("role:button[Open Screen & System Audio Recording settings…]")
             .unwrap();
-        app.wait_for("role:button[Restart Maka]").unwrap();
-        app.press("role:button[Restart Maka]").unwrap();
+        app.wait_for("role:button[Restart Maka Dev]").unwrap();
+        app.press("role:button[Restart Maka Dev]").unwrap();
         app.wait_for(
             "text:Maka could not restart. Finish any pending quit or update, then try again.",
         )
