@@ -48,7 +48,7 @@ const digestFormat = /^sha256:[a-f0-9]{64}$/;
 const maxCacheBytes = 48 * 1024 * 1024;
 const maxCacheEntries = 24;
 
-function sourceKey(source: AgentAttachmentImageSource) {
+function sourceKey(source: AgentAttachmentImageSource, fenced = true) {
   switch (source.kind) {
     case 'uploaded':
     case 'artifact':
@@ -58,7 +58,7 @@ function sourceKey(source: AgentAttachmentImageSource) {
     case 'history':
       return [
         source.kind,
-        source.through,
+        ...(fenced ? [source.through] : []),
         historyAddressKey(source.position),
         source.attachmentIndex,
       ];
@@ -81,12 +81,7 @@ function releaseDownload(download: Download) {
   download.data = undefined;
 }
 
-function acceptPage(
-  download: Download,
-  page: AgentAttachmentImagePage,
-  source: string,
-  offset: number,
-) {
+function decodePage(page: AgentAttachmentImagePage, source: string, offset: number) {
   if (
     page.kind !== 'ready' ||
     JSON.stringify(sourceKey(page.source)) !== source ||
@@ -105,6 +100,16 @@ function acceptPage(
   if (!chunk.length || chunk.length > pageBytes || chunk.length > page.totalBytes - offset) {
     throw new Error('Invalid attachment image chunk length');
   }
+  return { page, chunk };
+}
+
+function acceptPage(
+  download: Download,
+  input: AgentAttachmentImagePage,
+  source: string,
+  offset: number,
+) {
+  const { page, chunk } = decodePage(input, source, offset);
   const data = (download.data ??= {
     digest: page.digest,
     mimeType: page.mimeType,
@@ -124,24 +129,28 @@ function acceptPage(
   return end;
 }
 
+function queryImagePage(
+  rootId: string,
+  sessionId: string,
+  source: AgentAttachmentImageSource,
+  offset: number,
+) {
+  const input = { sessionId, source, offset } satisfies AgentAttachmentImageRead;
+  return hostQuery<AgentAttachmentImagePage>('agent', 'attachmentImage', input, undefined, rootId);
+}
+
 async function readImage(
   rootId: string,
   sessionId: string,
   source: AgentAttachmentImageSource,
+  first: AgentAttachmentImagePage,
   download: Download,
   current: () => boolean,
 ) {
   const expectedSource = JSON.stringify(sourceKey(source));
   let offset = 0;
   for (let pages = 1; current(); pages++) {
-    const input = { sessionId, source, offset } satisfies AgentAttachmentImageRead;
-    const page = await hostQuery<AgentAttachmentImagePage>(
-      'agent',
-      'attachmentImage',
-      input,
-      undefined,
-      rootId,
-    );
+    const page = pages === 1 ? first : await queryImagePage(rootId, sessionId, source, offset);
     if (!current()) return;
 
     offset = acceptPage(download, page, expectedSource, offset);
@@ -166,7 +175,16 @@ export function createAttachmentPreview(
   generation: Accessor<number | undefined>,
 ) {
   // Only the active chat keeps a cache. Draft URLs belong to the composer.
-  const cache = new Map<string, { url: string; bytes: number }>();
+  const cache = new Map<
+    string,
+    {
+      url: string;
+      bytes: number;
+      digest: string;
+      mimeType: string;
+      validatedSource: string;
+    }
+  >();
   let cachedBytes = 0;
   const state = signal<PreviewState | null>(null);
   let downloading: Download | undefined;
@@ -179,7 +197,7 @@ export function createAttachmentPreview(
     state.set(null);
   };
   const keyFor = (source: AgentAttachmentImageSource) =>
-    JSON.stringify([rootId, sessionId, ...sourceKey(source)]);
+    JSON.stringify([rootId, sessionId, ...sourceKey(source, false)]);
 
   const evict = (key: string) => {
     const entry = cache.get(key)!;
@@ -205,8 +223,9 @@ export function createAttachmentPreview(
       return;
     }
     const key = keyFor(location.source);
+    const expectedSource = JSON.stringify(sourceKey(location.source));
     const cached = cache.get(key);
-    if (cached) {
+    if (cached?.validatedSource === expectedSource) {
       cache.delete(key);
       cache.set(key, cached);
       state.set({ request: preview, kind: 'ready', url: cached.url });
@@ -219,10 +238,40 @@ export function createAttachmentPreview(
     // page and discard its reply (including when reopening the same image).
     const current = () => downloading === download && active() && generation() === epoch;
     try {
-      const blob = await readImage(rootId, sessionId, location.source, download, current);
+      const input = await queryImagePage(rootId, sessionId, location.source, 0);
+      if (!current()) return;
+      const { page } = decodePage(input, expectedSource, 0);
+      // A newer history fence must authorize this address again. Matching content
+      // can then reuse the already verified bytes without downloading them again.
+      if (
+        cached &&
+        cached.digest === page.digest &&
+        cached.bytes === page.totalBytes &&
+        cached.mimeType === page.mimeType
+      ) {
+        cached.validatedSource = expectedSource;
+        cache.delete(key);
+        cache.set(key, cached);
+        state.set({ request: preview, kind: 'ready', url: cached.url });
+        return;
+      }
+      if (cached) evict(key);
+      while (
+        cache.size &&
+        (cache.size >= maxCacheEntries || cachedBytes + page.totalBytes > maxCacheBytes)
+      ) {
+        evict(cache.keys().next().value!);
+      }
+      const blob = await readImage(rootId, sessionId, location.source, page, download, current);
       if (!blob || !current()) return;
       const url = URL.createObjectURL(blob);
-      cache.set(key, { url, bytes: blob.size });
+      cache.set(key, {
+        url,
+        bytes: blob.size,
+        digest: page.digest,
+        mimeType: page.mimeType,
+        validatedSource: expectedSource,
+      });
       cachedBytes += blob.size;
       while (cache.size > maxCacheEntries || cachedBytes > maxCacheBytes) {
         evict(cache.keys().next().value!);
