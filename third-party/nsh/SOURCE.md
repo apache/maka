@@ -107,6 +107,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   On Windows, selecting output keeps an input focused only in the same window,
   and moving RichEdit's client rectangle shifts its cached caret so small
   layout shifts keep drawn and IME caret bounds aligned.
+  The cross-window regression attaches the modal root before opening its HWND,
+  matching the Windows mount order.
   Copy prefers the focused RichEditor's document selection, then the output.
 - **Localization and TUI:** Maka's CJK locale and international formatting
   support and bandless selection and focus marks remain local extensions.
