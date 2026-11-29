@@ -74,12 +74,17 @@ reading view that turns to editing when someone starts typing. Text the app inse
 ## Styling
 
 The editor draws the document with the app's look: `classes` and `styles` style its parts (`root`, `content`, `caret`,
-`selection`, `placeholder`, `composition`, `selectedNode`, `listMarker`, the touch selection's handles
+`selection`, `placeholder`, `composition`, `selectedNode`, `listMarker`, a task item's `taskCheckbox` and the
+`taskCheckmark` in it, the touch selection's handles
 `selectionHandle`, `selectionHandleStart`, `selectionHandleEnd`, and for tables `selectedCell`,
 `tableGrip`, `tableResizeHandle`, `tableDropIndicator`), its nodes by type (`nodes: { heading:
 "text-2xl font-bold", "heading[level=2]": "text-xl" }`) and its marks (`marks: { bold: "font-bold" }`). The items of
 lists whose node spec sets `extra.listMarker` to `"bullet"` or `"ordered"` (the starter schema's lists) show a marker
 in the `listMarker` part: `•`, `◦`, `▪` by depth, or numbers from the list's `start`, placed before the item, in the list's indent (`pl-6` on the list, as a browser indents `ul`).
+A task item's checkbox is a box of the app's (`taskCheckbox`, whose `checked:` classes follow the item). Give the
+`taskCheckmark` part classes or a style and the box shows a `✓` while the item is done (12 points, bold,
+`foreground` by default: `text-primary` on an outlined box, `text-primary-foreground` on a filled one); without it the
+box draws nothing of its own.
 
 ```tsx
 <RichEditor
@@ -201,8 +206,10 @@ is copied with `transform_copied`.
 
 Files reach the app, which decides what they become (an image node, an attachment, a link to an uploaded copy); the
 editor inserts nothing for them and keeps its selection, where the app inserts what it makes of them. A paste of
-images or of files copied in a file manager calls `onPasteFiles` with `{ paste: { files, uris } }`: `files` the images with
-their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs. On the desktops, files dragged from another application onto
+images or of files copied in a file manager calls `onPasteFiles` with `{ paste: { files, tooLarge, uris } }`: `files` the images with
+their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs. Set `pasteMaxSize` in bytes to limit which
+files the editor reads. Larger ones appear in `tooLarge` as `{ name, mime, size }`, including when every file is over the limit.
+On the desktops, files dragged from another application onto
 the editor call its `onFileDrop` with `{ uris, mimeTypes }`, as a [view's file drops](./view.md#desktop-file-drops)
 do, and `onFileDragEnter` / `onFileDragLeave` follow the drag, for a hint such as "Release to attach". Without
 `onFileDrop` the editor leaves dropped files to the view around it that listens.
@@ -671,7 +678,7 @@ editor.run(addRowAfter());
 ```
 
 The table takes the options `resizable` (true), `cellMinWidth` (25), `lastColumnResizable` (true),
-`allowTableNodeSelection` (false) and `HTMLAttributes`; `TableKit.configure({ tableHeader: false })` leaves one
+`allowTableNodeSelection` (false), `fullWidth` (false) and `HTMLAttributes`; `TableKit.configure({ tableHeader: false })` leaves one
 extension out. Cells hold blocks and have `colspan`, `rowspan` and `colwidth` (a width in points per column they
 span); rows have a `height`.
 
@@ -682,7 +689,9 @@ the selected cells, and delete the table when all its cells are selected.
 
 Columns fit the text and components in their cells. Long paragraphs wrap, and a table wider than the editor
 scrolls horizontally inside the document. A saved or dragged column width takes precedence. Each column is at
-least `cellMinWidth` wide and each row is at least its saved `height`. Its look starts from the theme: a
+least `cellMinWidth` wide and each row is at least its saved `height`. With `fullWidth: true` the table is at least
+as wide as the editor's text: the columns without a saved width share the room the others leave, and once every
+column has a width the last one takes that room, its saved width the least it gets. Its look starts from the theme: a
 1-point `border` grid, header cells on `muted`, padded cells, and each selected cell under the `selectedCell` part in
 the selection color. `classes.nodes` (`table`, `tableCell`, `tableHeader`) and the parts restyle
 all of it. Up and Down on a cell's first or last line go to the cell above or below.

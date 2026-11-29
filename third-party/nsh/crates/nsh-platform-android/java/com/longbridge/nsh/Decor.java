@@ -1063,31 +1063,111 @@ final class Decor extends Drawable {
             paint.setStrokeCap(Paint.Cap.BUTT);
             return;
         }
-        // Sides differ: fill the ring between the outer and inner edges, one
-        // side's trapezoid at a time.
+        // Sides differ: fill the ring between the outer and inner edges, each
+        // color within its sides' parts of the box.
         ring(b);
         paint.setStyle(Paint.Style.FILL);
-        float w = b.width(), h = b.height();
-        float t = borderWidths[0], r = borderWidths[1], bo = borderWidths[2], l = borderWidths[3];
-        float[][] sides = {
-            {0, 0, w, 0, w - r, t, l, t},
-            {w, 0, w, h, w - r, h - bo, w - r, t},
-            {w, h, 0, h, l, h - bo, w - r, h - bo},
-            {0, h, 0, 0, l, t, l, h - bo},
-        };
+        int done = 0;
         for (int i = 0; i < 4; i++) {
-            if (borderWidths[i] <= 0 || Color.alpha(borderColors[i]) == 0) continue;
-            float[] p = sides[i];
+            if ((done & (1 << i)) != 0 || borderWidths[i] <= 0 || Color.alpha(borderColors[i]) == 0) continue;
+            // The sides of one color are filled at once: no seam where they meet.
+            boolean whole = true;
             side.reset();
-            side.moveTo(b.left + p[0], b.top + p[1]);
-            for (int k = 2; k < 8; k += 2) side.lineTo(b.left + p[k], b.top + p[k + 1]);
-            side.close();
+            for (int j = i; j < 4; j++) {
+                if (borderWidths[j] <= 0) continue;
+                if (borderColors[j] != borderColors[i]) {
+                    whole = false;
+                    continue;
+                }
+                done |= 1 << j;
+                addPart(b, j, side);
+            }
+            for (int j = 0; j < i; j++) {
+                if (borderWidths[j] > 0) whole = false;
+            }
+            paint.setColor(borderColors[i]);
+            if (whole) {
+                canvas.drawPath(path, paint);
+                continue;
+            }
             canvas.save();
             canvas.clipPath(side);
-            paint.setColor(borderColors[i]);
             canvas.drawPath(path, paint);
             canvas.restore();
         }
+    }
+
+    private final float[] partIn = new float[16];
+    private final float[] partOut = new float[16];
+
+    /**
+     * Adds side `i`'s part of box `b` to `out`: where the distance to that
+     * side, in its border widths, is less than to any other. Adjacent parts
+     * meet on the line from their outer corner through the inner one (as
+     * CSS), which runs on into the box until it meets another, so a rounded
+     * corner's ring lies whole in the two parts beside it however far its
+     * arc bends inward. A side without width has no part.
+     */
+    private void addPart(Rect b, int i, Path out) {
+        float w = b.width(), h = b.height();
+        // Distance to each side (top, right, bottom, left): dx * x + dy * y + dc.
+        float[] p = partIn;
+        p[0] = 0;
+        p[1] = 0;
+        p[2] = w;
+        p[3] = 0;
+        p[4] = w;
+        p[5] = h;
+        p[6] = 0;
+        p[7] = h;
+        int n = 4;
+        float wi = borderWidths[i];
+        for (int k = 0; k < 4 && n > 0; k++) {
+            if (k == i) continue;
+            float wk = borderWidths[k];
+            // Keeps distance(i) * wk <= distance(k) * wi (always true for a
+            // side `k` without width).
+            n = clipHalf(p, n, partOut, sideDx(i) * wk - sideDx(k) * wi, sideDy(i) * wk - sideDy(k) * wi,
+                    sideDc(i, w, h) * wk - sideDc(k, w, h) * wi);
+            System.arraycopy(partOut, 0, p, 0, n * 2);
+        }
+        if (n < 3) return;
+        out.moveTo(b.left + p[0], b.top + p[1]);
+        for (int k = 1; k < n; k++) out.lineTo(b.left + p[k * 2], b.top + p[k * 2 + 1]);
+        out.close();
+    }
+
+    private static float sideDx(int side) {
+        return side == 1 ? -1 : side == 3 ? 1 : 0;
+    }
+
+    private static float sideDy(int side) {
+        return side == 0 ? 1 : side == 2 ? -1 : 0;
+    }
+
+    private static float sideDc(int side, float w, float h) {
+        return side == 1 ? w : side == 2 ? h : 0;
+    }
+
+    /** Clips polygon `in` (`n` points) to `a * x + b * y + c <= 0`, into `out`. */
+    private static int clipHalf(float[] in, int n, float[] out, float a, float b, float c) {
+        int m = 0;
+        for (int k = 0; k < n; k++) {
+            float px = in[k * 2], py = in[k * 2 + 1];
+            int next = (k + 1) % n;
+            float qx = in[next * 2], qy = in[next * 2 + 1];
+            float fp = a * px + b * py + c, fq = a * qx + b * qy + c;
+            if (fp <= 0) {
+                out[m++] = px;
+                out[m++] = py;
+            }
+            if ((fp < 0 && fq > 0) || (fp > 0 && fq < 0)) {
+                float s = fp / (fp - fq);
+                out[m++] = px + (qx - px) * s;
+                out[m++] = py + (qy - py) * s;
+            }
+        }
+        return m / 2;
     }
 
     boolean hasBorder() {

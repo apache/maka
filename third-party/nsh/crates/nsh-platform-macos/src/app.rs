@@ -963,9 +963,18 @@ define_class!(
                     .as_ref()
                     .map(|running| (running.window.clone(), running.view.surface().clone()))
             });
-            if let Some((_window, surface)) = running {
+            if let Some((window, surface)) = running {
                 // The app opens or focuses the window it wants: there is no
-                // privileged main window to show.
+                // privileged main window to show. Clear the native minimum
+                // before the listener can request `show()` / `focus()`; the
+                // Dock restore transaction begins after this callback.
+                if window.isMiniaturized() {
+                    crate::window_state::suspend_min_size(
+                        &surface,
+                        crate::window_state::Target::Main,
+                        &window,
+                    );
+                }
                 surface.event(
                     nsh_core::ROOT_ID,
                     nsh_core::EventKind::Window,

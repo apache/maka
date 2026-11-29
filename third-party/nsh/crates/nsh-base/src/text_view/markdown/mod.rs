@@ -235,25 +235,47 @@ fn tree(parser: &Parser, source: Source, first: bool) -> Tree {
         // Pairs of `$` that are prose: their opening `$` escaped, the text
         // is read again, as a whole (emphasis may span the pair); a
         // closing `$` may pair with a later one, so again until none is.
-        for _ in 0..16 {
-            let mut opens = Vec::new();
-            prose_math(&root, &parsed, &mut opens);
-            if opens.is_empty() {
-                break;
+        // Defer escape validation until no prose `$` remains: intermediate
+        // rounds can temporarily place an escaped `$` inside a still-open
+        // prose math span, whereas at fixpoint any escape still outside
+        // escapable text (inline code, autolink, or real math) is a literal
+        // `\` and must be dropped.
+        let mut opens = Vec::new();
+        prose_math(&root, &parsed, &mut opens);
+        if !opens.is_empty() {
+            let base = parsed.into_owned();
+            let mut escaped_dollars = Vec::new();
+            let mut current = String::new();
+            let mut settled = false;
+            for _ in 0..32 {
+                if opens.is_empty() {
+                    if !retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
+                        settled = true;
+                        break;
+                    }
+                } else {
+                    let added: Vec<usize> = opens
+                        .iter()
+                        .map(|&open| to_base_offset(&escaped_dollars, open))
+                        .collect();
+                    escaped_dollars.extend(added);
+                    escaped_dollars.sort_unstable();
+                }
+                current = with_escaped_dollars(&base, &escaped_dollars);
+                root = Mdast(parse_tree(parser, &current, first));
+                opens.clear();
+                prose_math(&root, &current, &mut opens);
             }
-            opens.sort_unstable();
-            opens.dedup();
-            let mut escaped = String::with_capacity(parsed.len() + opens.len());
-            let mut at = 0;
-            for &open in &opens {
-                escaped.push_str(&parsed[at..open]);
-                escaped.push('\\');
-                at = open;
+            // Out of rounds: leftover prose may read as math, but never
+            // leave a literal `\` inside inline code, autolinks, or math.
+            while !settled && retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
+                current = with_escaped_dollars(&base, &escaped_dollars);
+                root = Mdast(parse_tree(parser, &current, first));
             }
-            escaped.push_str(&parsed[at..]);
-            inserted.insert(&opens, 1);
-            root = Mdast(parse_tree(parser, &escaped, first));
-            parsed = Cow::Owned(escaped);
+            if !escaped_dollars.is_empty() {
+                inserted.insert(&escaped_dollars, 1);
+            }
+            parsed = Cow::Owned(current);
         }
     }
     if !inserted.is_empty() {
@@ -384,12 +406,7 @@ fn prose_math_at(node: &Node, source: &str, opens: &mut Vec<usize>, depth: usize
     }
     if let Node::InlineMath(math) = node
         && let Some(position) = &math.position
-        && is_prose(
-            source,
-            &math.value,
-            position.start.offset,
-            position.end.offset,
-        )
+        && is_prose(source, position.start.offset, position.end.offset)
     {
         opens.push(position.start.offset);
         return;
@@ -399,16 +416,91 @@ fn prose_math_at(node: &Node, source: &str, opens: &mut Vec<usize>, depth: usize
     }
 }
 
-fn is_prose(source: &str, tex: &str, start: usize, end: usize) -> bool {
+fn is_prose(source: &str, start: usize, end: usize) -> bool {
     let Some(literal) = source.get(start..end) else {
         return false;
     };
     if literal.starts_with("$$") {
         return false;
     }
-    tex.starts_with(char::is_whitespace)
-        || tex.ends_with(char::is_whitespace)
+    // Check raw source rather than `math.value`, which has surrounding spaces
+    // stripped by `markdown-rs` (so `$ 5 and $` would otherwise look non-prose).
+    let Some(raw) = literal.strip_prefix('$').and_then(|s| s.strip_suffix('$')) else {
+        return false;
+    };
+    raw.starts_with(char::is_whitespace)
+        || raw.ends_with(char::is_whitespace)
         || source[end..].starts_with(|c: char| c.is_ascii_digit())
+}
+
+fn with_escaped_dollars(base: &str, escaped_dollars: &[usize]) -> String {
+    let mut out = String::with_capacity(base.len() + escaped_dollars.len());
+    let mut at = 0;
+    for &open in escaped_dollars {
+        out.push_str(&base[at..open]);
+        out.push('\\');
+        at = open;
+    }
+    out.push_str(&base[at..]);
+    out
+}
+
+fn to_base_offset(escaped_dollars: &[usize], offset: usize) -> usize {
+    let mut lo = 0;
+    let mut hi = escaped_dollars.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if escaped_dollars[mid] + mid < offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    offset - lo
+}
+
+/// Drops any speculative `\` escape whose `\$` pair does not land inside a
+/// `Node::Text` that decodes Markdown backslash escapes (excluding autolinks).
+/// Returns `true` if any escape was dropped.
+fn retain_escapable_dollars(root: &Node, source: &str, escaped_dollars: &mut Vec<usize>) -> bool {
+    if escaped_dollars.is_empty() {
+        return false;
+    }
+    let mut ranges = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Text(_) => {
+                if let Some(pos) = node.position() {
+                    ranges.push(pos.start.offset..pos.end.offset);
+                }
+            }
+            // Autolinks (`<https://…>` and GFM autolink literals) keep
+            // backslashes literally inside their `Text` child.
+            Node::Link(_)
+                if node
+                    .position()
+                    .and_then(|p| source.get(p.start.offset..p.end.offset))
+                    .is_none_or(|raw| !raw.starts_with('[')) => {}
+            _ => {
+                if let Some(children) = node.children() {
+                    stack.extend(children.iter().rev());
+                }
+            }
+        }
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    let prev_len = escaped_dollars.len();
+    let mut idx = 0;
+    escaped_dollars.retain(|&base_off| {
+        // `markdown-rs` starts a leading escaped `Text` node at `$`, not `\`,
+        // so check the `$` byte itself.
+        let dollar_off = base_off + idx + 1;
+        idx += 1;
+        let pos = ranges.partition_point(|r| r.end <= dollar_off);
+        ranges.get(pos).is_some_and(|r| r.contains(&dollar_off))
+    });
+    escaped_dollars.len() != prev_len
 }
 
 /// Reads the trees into the document.
