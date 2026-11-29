@@ -108,6 +108,16 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   surface copies share the submission queue with surface and readback draws.
   Apple and Windows surface pools keep frames that finish during collection
   when they are newer than the selected frame.
+- **iOS keyboard geometry:** `nsh-platform-ios` ignores floating or undocked
+  keyboard frames that leave the bottom edge clear when the docked guide covers
+  only the safe area. Animated updates start from the notification's end
+  frame and reconcile visible occlusion with the docked guide once UIKit
+  finishes the change. UIKit can omit a late input accessory from the frame
+  after modal dismissal. Instantaneous docked frames still use the guide,
+  and a completion cannot undo a hide. An idle surface resize also reconciles
+  against the docked guide when UIKit sends no new keyboard notification.
+  A docked keyboard remains visible to the platform even if the resized
+  surface temporarily has zero overlap.
 
 ## Maintenance and verification
 

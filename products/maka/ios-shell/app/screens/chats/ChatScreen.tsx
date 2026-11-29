@@ -20,20 +20,35 @@
 import {
   computed,
   effect,
+  fontScale,
+  keyboardFrame,
   List,
   openUrl,
+  platform,
+  reduceMotion,
   safeAreaInsets,
   Scroll,
   signal,
   Text,
   View,
   token,
+  windowSize,
   type Accessor,
+  type JSX,
   type InputRef,
   type ListRef,
 } from 'nsh';
-import { Button, Input, MenuButton, NavPage, Sheet, TextView, type MenuButtonItem } from 'nsh/base';
-import { InputAccessoryView, isAvailable } from 'nsh/mobile';
+import {
+  Button,
+  ContextMenu,
+  Input,
+  MenuButton,
+  NavPage,
+  Sheet,
+  TextView,
+  type MenuButtonItem,
+} from 'nsh/base';
+import { InputAccessoryView } from 'nsh/mobile';
 import {
   approvalControls,
   approvalDetail,
@@ -54,17 +69,17 @@ import { ConnectionProgress } from '../../ui/ConnectionProgress';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { QuestionForm } from '../../ui/QuestionForm';
-import { currentLocale, formatCount, tr } from '../../locale';
+import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
   appendDraftQuote,
   appendSideLink,
   assembleHistoryRows,
   backendKey,
+  displayModelKey,
   clearDraftQuotes,
   conversationKey,
   draftQuote,
   createConversationController,
-  displayModelKey,
   getDraft,
   historyAddressKey,
   historyQuote,
@@ -77,6 +92,7 @@ import {
   type SideAnchor,
   type HistoryRow,
   type HistoryFence,
+  type SendDelivery,
 } from '../../state/chat';
 import {
   activeHostInfo,
@@ -101,15 +117,19 @@ import {
   ActionButton,
   ApprovalCard,
   BannerNotice,
-  GroupRow,
+  glassSurfaceStyle,
   Icon,
-  InsetGroup,
   ScreenHeader,
   StatusDot,
 } from '../../ui';
 
+import { ChatDetails } from './ChatDetails';
+import { ThinkingSlider } from './ThinkingSlider';
 import { DraftQuoteStrip, HistoryQuotes, MessageBody, ReplyActions } from './ChatQuotes';
+import { ChatSheet } from './ChatSheet';
+import { ChatContextLabel, GoalContinuation, GoalSheet } from './GoalSheet';
 import { SideQuestionList } from './ChatSideQuestions';
+import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
 
 interface ToolSummaryItem {
   id: string;
@@ -128,6 +148,7 @@ interface DisplayTurn {
   folded?: AgentHistoryChunk;
   groups: AgentHistoryChunk[];
   quotes?: AgentHistoryChunk['quotes'];
+  goalObjective?: string;
 }
 
 interface RoomTranscriptRow {
@@ -173,7 +194,9 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
   for (const row of assembleHistoryRows(chunks)) {
     const ch = row.first;
     if (ch.role === 'user' && !ch.work) {
-      if (row.text || ch.quotes?.length) {
+      const origin = row.first.origin;
+      const goal = origin?.kind === 'goal' ? origin : null;
+      if (goal || row.text || ch.quotes?.length) {
         turns.push({
           kind: 'agent',
           key: row.key,
@@ -182,8 +205,9 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
           thinking: '',
           tools: new Map(),
           groups: [],
-          bodies: row.text ? [row] : [],
-          quotes: ch.quotes,
+          bodies: !goal && row.text ? [row] : [],
+          quotes: goal ? undefined : ch.quotes,
+          goalObjective: goal?.objective,
         });
       }
       continue;
@@ -399,6 +423,26 @@ function CollapsibleActivity(props: {
   );
 }
 
+function UserBubble(props: { children?: JSX.Element }) {
+  return (
+    <View style={{ alignItems: 'flex-end' }}>
+      <View
+        style={{
+          maxWidth: '84%',
+          paddingHorizontal: 14,
+          paddingVertical: 10,
+          borderRadius: 18,
+          borderCurve: 'continuous',
+          backgroundColor: token('user-bubble-tint'),
+          gap: 4,
+        }}
+      >
+        {props.children}
+      </View>
+    </View>
+  );
+}
+
 function RoomTranscriptItem(props: { message: AgentRoomMessage }) {
   const isHuman = () => props.message.author.kind === 'human';
   return (
@@ -546,7 +590,6 @@ export function ChatScreen(
       }
   ),
 ) {
-  const insets = safeAreaInsets();
   const rootId = props.item.rootId;
   const sessionId = props.item.session.id;
   const pending = props.pendingSide;
@@ -569,8 +612,14 @@ export function ChatScreen(
     return rows;
   };
 
+  const goalOpen = signal(false);
   const atBottom = signal(true);
-  const queueSheetOpen = signal(false);
+  const queueExpanded = signal(false);
+  const pendingSheetOpen = signal(false);
+  const openQueue = () => {
+    queueExpanded.set(true);
+    pendingSheetOpen.set(true);
+  };
   const followLatest = signal(true);
   let transcriptRef: ListRef | undefined;
   let pagingDrag: number | undefined;
@@ -598,7 +647,7 @@ export function ChatScreen(
       ? ctrl.roomMessages().map((message) => ({ kind: 'room' as const, key: message.id, message }))
       : turns(),
   );
-  const isRunning = () => ctrl.observation()?.run != null;
+  const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
   const connectionProgress = () => hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
@@ -608,14 +657,47 @@ export function ChatScreen(
   const editComposer = (text: string) =>
     sideDraft ? sideDraft.text.set(text) : setDraft(rootId, sessionId, text);
   const quoteLimitReached = () => quotes().length >= quoteLimit;
-  const canSend = () =>
-    sideDraft ? sideDraft.canSend() : ctrl.hasDraftContent() && !ctrl.sending();
-  const send = () => {
+  const composing = signal(false);
+  const hasContent = () => ctrl.hasDraftEdits() || composing();
+  const send = (
+    delivery: SendDelivery,
+    target?: NonNullable<ReturnType<typeof ctrl.runTarget>>,
+  ) => {
+    if (!props.active() || composing()) return;
     if (sideDraft) void sideDraft.submit();
     else
-      void ctrl.sendMessage().then((sent) => {
+      void ctrl.sendMessage(delivery, target).then((sent) => {
         if (sent && props.active()) scrollToBottom(false);
       });
+  };
+
+  const runActions = () => {
+    const target = ctrl.runTarget();
+    if (sideDraft || !target || ctrl.runControlBusy()) return null;
+    // Native menus can outlive the binding that opened them. Fence the item ID
+    // itself, so selecting A's item can never resolve to B's handler.
+    const id = JSON.stringify(target);
+    return {
+      target,
+      queue: {
+        id: 'queue:' + id,
+        label: tr('Add to queue'),
+        icon: 'text.append',
+        disabled: !ctrl.hasDraftContent() || ctrl.sending() || composing(),
+      },
+      stop: {
+        id: 'stop:' + id,
+        label: tr('Stop current reply'),
+        icon: 'stop.fill',
+        destructive: true,
+      },
+    };
+  };
+  const selectRunAction = (id: string) => {
+    const actions = runActions();
+    if (!actions) return;
+    if (id === actions.stop.id) void ctrl.stopRun(actions.target);
+    if (id === actions.queue.id && !actions.queue.disabled) send('queue', actions.target);
   };
 
   const generation = computed(() => activeHostInfo(rootId)?.generation);
@@ -770,34 +852,169 @@ export function ChatScreen(
     return isRunning() || Boolean(p.body.trim() || p.thinking.trim() || p.tools.length > 0);
   };
 
+  const availableHeight = signal(windowSize().height);
+  const hasReferences = () => !ctrl.isRoom() && !!(quotes().length || links().length);
+  const queueEditor = signal<QueueEdit | null>(null);
+  const hasQueueDock = () => !!(ctrl.queuedMessages().length || queueEditor() || ctrl.queueError());
+  const hasDeliveryDock = () => !!(ctrl.pendingSends().length || ctrl.steeringMessages().length);
+  // Leave room for the input at full height, context and at least two lines of transcript.
+  // On short pages the secondary controls move into a menu, not on top of the reader.
+  const compact = computed(
+    () =>
+      availableHeight() <
+      228 +
+        (hasReferences() ? (canAskFromTray() ? 148 : 104) : 0) +
+        // Reserve the expanded dock too, so opening it cannot change the mode.
+        (hasQueueDock() && !sideDraft ? pendingDockLimits.queue : 0) +
+        (hasDeliveryDock() && !sideDraft ? pendingDockLimits.delivery : 0) +
+        (hasLivePreview() ? 44 : 0),
+  );
+
+  const backend = ctrl.selectedBackend;
+  const selectedModelKey = () => {
+    const selected = backend();
+    return selected && displayModelKey(selected);
+  };
+  const selectedModel = computed(() => {
+    const key = selectedModelKey();
+    return ctrl
+      .models()
+      .find(
+        ({ selection, aliases }) =>
+          displayModelKey(selection) === key ||
+          aliases?.some((alias) => displayModelKey(alias) === key),
+      );
+  });
+  const modelLocked = () =>
+    !hostOnline() || !!ctrl.selectingModel() || ctrl.sending() || ctrl.continueRequestBusy();
   const currentModelLabel = () => {
-    const chosen = ctrl.selectedBackend();
-    if (!chosen) return tr('Default');
-    const key = displayModelKey(chosen);
+    const selected = backend();
     return (
-      ctrl.models().find((model) => displayModelKey(model.selection) === key)?.label ??
-      (chosen.kind === 'model' ? chosen.modelId : chosen.selection.executor)
+      selectedModel()?.label ??
+      (selected?.kind === 'model'
+        ? selected.modelId
+        : (selected?.selection.settings.model ?? selected?.selection.executor ?? tr('Default')))
     );
   };
-
-  const modelMenuItems = (): MenuButtonItem[] => {
-    const chosen = ctrl.selectedBackend();
-    const selectedKey = chosen ? displayModelKey(chosen) : null;
-    return ctrl.models().map((model) => {
-      const id = backendKey(model.selection);
-      return {
-        id,
-        label: model.label,
-        checked: displayModelKey(model.selection) === selectedKey,
-        singleSelection: true,
-      };
-    });
-  };
-
-  const handleSelectModel = (id: string) => {
+  const modelMenuItems = (): MenuButtonItem[] =>
+    ctrl.models().map((model) => ({
+      id: backendKey(model.selection),
+      label: model.label,
+      checked: model === selectedModel(),
+      singleSelection: true,
+    }));
+  const handleSelectModel = async (id: string) => {
+    if (!props.active() || ctrl.isRoom() || modelLocked()) return;
     const match = ctrl.models().find((model) => backendKey(model.selection) === id);
-    if (match) void ctrl.selectModel(match.selection);
+    if (match && match !== selectedModel()) {
+      closeThinking();
+      if (await ctrl.selectModel(match.selection)) hapticSelection();
+    }
   };
+
+  const levels = computed(() => {
+    if (sideDraft || ctrl.isRoom() || !backend()) return [];
+    const supported = selectedModel()?.thinkingLevels ?? [];
+    return backend()?.kind === 'model' ? supported.filter(isThinkingLevel) : supported;
+  });
+  const confirmedThinking = () => {
+    const selected = backend();
+    const choice = selectedModel();
+    if (!selected || !choice) return null;
+    const alias = choice.aliases?.find(
+      (candidate) => displayModelKey(candidate) === selectedModelKey(),
+    );
+    return (
+      (selected.kind === 'model'
+        ? selected.thinkingLevel
+        : (selected.selection.settings.thinkingLevel ??
+          (alias?.kind === 'executor' ? alias.selection.settings.thinkingLevel : null))) ?? null
+    );
+  };
+  const thinkingOpen = signal(false);
+  const thinkingStops = computed(() => [null, ...levels()]);
+  // A retained slider must not carry a drag across a different target or stop list.
+  const thinkingContext = computed(() => {
+    const selected = backend();
+    const connection = generation();
+    return selected && connection != null
+      ? JSON.stringify([backendKey(selected), connection, thinkingStops()])
+      : null;
+  });
+  type ThinkingPreview = { level: string | null; context: string; saving: boolean };
+  const preview = signal<ThinkingPreview | null>(null);
+  const thinkingLevel = () => {
+    const value = preview();
+    return value && value.context === thinkingContext() ? value.level : confirmedThinking();
+  };
+  const canPickThinking = () => thinkingStops().length > 1;
+  const thinkingAvailable = () => canPickThinking() && !compact();
+  const closeThinking = () => {
+    thinkingOpen.set(false);
+    if (!preview()?.saving) preview.set(null);
+  };
+  const openThinking = () => {
+    if (props.active() && thinkingAvailable() && !modelLocked()) thinkingOpen.set(true);
+  };
+  effect(() => {
+    if (!props.active() || !thinkingAvailable() || !hostOnline()) closeThinking();
+    const value = preview();
+    if (value && !value.saving && value.context !== thinkingContext()) preview.set(null);
+  });
+  const canEditThinking = (context: string) =>
+    props.active() &&
+    thinkingOpen() &&
+    thinkingAvailable() &&
+    !modelLocked() &&
+    context === thinkingContext();
+  const previewThinking = (context: string, level: string | null) => {
+    if (!canEditThinking(context) || level === thinkingLevel()) return;
+    preview.set({ level, context, saving: false });
+    hapticSelection();
+  };
+  const commitThinking = async (context: string, level: string | null) => {
+    if (!canEditThinking(context)) return;
+    if (level === confirmedThinking()) {
+      preview.set(null);
+      return;
+    }
+    const selected = backend()!;
+    const canonical = selectedModel()!.selection;
+    previewThinking(context, level);
+    const pending: ThinkingPreview = { level, context, saving: true };
+    preview.set(pending);
+    try {
+      if (selected.kind === 'model' && (level === null || isThinkingLevel(level))) {
+        const { thinkingLevel: _, ...model } = selected;
+        await ctrl.selectModel(level === null ? model : { ...model, thinkingLevel: level });
+      } else if (canonical.kind === 'executor') {
+        const {
+          executor,
+          settings: { thinkingLevel: _, ...settings },
+        } = canonical.selection;
+        await ctrl.selectModel({
+          kind: 'executor',
+          selection: {
+            executor,
+            settings: { ...settings, ...(level !== null && { thinkingLevel: level }) },
+          },
+        });
+      }
+    } finally {
+      if (preview() === pending) preview.set(null);
+    }
+  };
+
+  const detailsOpen = signal(false);
+  const openDetails = () => {
+    if (!props.active() || ctrl.isRoom()) return;
+    closeThinking();
+    detailsOpen.set(true);
+    void ctrl.refreshDetails();
+  };
+  effect(() => {
+    if (!props.active()) detailsOpen.set(false);
+  });
 
   const scrollToBottom = (animated = true) => {
     followLatest.set(true);
@@ -1092,27 +1309,164 @@ export function ChatScreen(
         </View>
       }
     >
-      <View style={{ alignItems: 'flex-end' }}>
+      <UserBubble>
+        <HistoryQuotes quotes={props.turn.quotes ?? []} />
+        <Each of={props.turn.bodies} key={(row) => row.key}>
+          {(row) => (
+            <MessageBody row={row()} limitReached={quoteLimitReached()} onQuote={quoteMessage} />
+          )}
+        </Each>
+      </UserBubble>
+    </If>
+  );
+
+  const canBringBack = () => !!props.mainChat && side();
+  const bringBackLabel = () => tr('Bring to Main Draft');
+
+  // NSH assigns new UIKit action IDs when this binding is replaced.
+  const navigationMenu = computed(
+    (): MenuButtonItem[] => {
+      const count = ctrl.queuedMessages().length;
+      const actions = runActions();
+      return [
+        { id: 'files', label: tr('Files & Changes'), icon: 'folder' },
+        ...(ctrl.goal.showEntry()
+          ? [
+              {
+                id: 'goal',
+                label: ctrl.goal.hasRecord() ? tr('Goal Details…') : tr('New Goal…'),
+                icon: 'scope',
+              },
+            ]
+          : []),
+        ...(canAskSide()
+          ? [{ id: 'sides', label: tr('All Side Questions'), icon: 'bubble.left.and.bubble.right' }]
+          : []),
+        ...(count
+          ? [{ id: 'pending', label: tr('Queued Messages ({count})', { count }), icon: 'tray' }]
+          : []),
+        ...(actions && !actions.queue.disabled ? [actions.queue] : []),
+        ...(thinkingAvailable() && keyboardFrame().height === 0
+          ? [
+              {
+                id: 'thinking',
+                label: tr('Thinking level'),
+                icon: 'slider.horizontal.3',
+                disabled: modelLocked(),
+              },
+            ]
+          : []),
+        ...(!ctrl.isRoom()
+          ? [{ id: 'usage', label: tr('Usage & Details'), icon: 'chart.bar' }]
+          : []),
+        { id: 'refresh', label: tr('Refresh'), icon: 'arrow.clockwise' },
+        ...(actions ? [actions.stop] : []),
+      ];
+    },
+    { equals: (left, right) => JSON.stringify(left) === JSON.stringify(right) },
+  );
+  const selectNavigationAction = (id: string) => {
+    if (!props.active()) return;
+    switch (id) {
+      case 'files':
+        return openFiles();
+      case 'sides':
+        return showAllSides();
+      case 'pending':
+        return openQueue();
+      case 'thinking':
+        return openThinking();
+      case 'usage':
+        return openDetails();
+      case 'goal':
+        if (ctrl.goal.showEntry()) {
+          hapticSelection();
+          goalOpen.set(true);
+        }
+        return;
+      case 'refresh':
+        void ctrl.refreshAll();
+        void ctrl.goal.refresh();
+        return;
+      default:
+        selectRunAction(id);
+    }
+  };
+  // NavPage reapplies platform props by object identity, even when only the title was read again.
+  const nativeHeader = computed(() => ({
+    headerRightItems: sideDraft
+      ? []
+      : [
+          { key: 'files', symbol: 'folder', label: tr('Files & Changes'), onPress: openFiles },
+          ...(canBringBack()
+            ? [
+                {
+                  key: 'bring-main',
+                  symbol: 'link',
+                  label: bringBackLabel(),
+                  onPress: () => void bringBack(),
+                },
+              ]
+            : []),
+          {
+            key: 'more',
+            symbol: 'ellipsis.circle',
+            label: tr('More'),
+            menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({
+              label,
+              symbol: icon ?? undefined,
+              disabled: Boolean(disabled),
+              destructive,
+              onSelect: () => selectNavigationAction(id),
+            })),
+          },
+        ],
+  }));
+  const headerActions = () => (
+    <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+      <Button
+        accessibilityLabel={tr('Files & Changes')}
+        style={{
+          minWidth: spacing.rowMinHeight,
+          minHeight: spacing.rowMinHeight,
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+        onPress={openFiles}
+      >
+        <Icon name="folder" color={token('glass-accent')} size={20} />
+      </Button>
+      <If when={canBringBack()}>
+        <Button
+          accessibilityLabel={bringBackLabel()}
+          style={{
+            minWidth: spacing.rowMinHeight,
+            minHeight: spacing.rowMinHeight,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+          onPress={() => void bringBack()}
+        >
+          <Icon name="link" color={token('glass-accent')} size={20} />
+        </Button>
+      </If>
+      <MenuButton
+        accessibilityLabel={tr('More')}
+        items={navigationMenu()}
+        onSelect={({ id }) => selectNavigationAction(id)}
+      >
         <View
           style={{
-            maxWidth: '84%',
-            paddingHorizontal: 14,
-            paddingVertical: 10,
-            borderRadius: 18,
-            borderCurve: 'continuous',
-            backgroundColor: token('user-bubble-tint'),
-            gap: 4,
+            minWidth: spacing.rowMinHeight,
+            minHeight: spacing.rowMinHeight,
+            alignItems: 'center',
+            justifyContent: 'center',
           }}
         >
-          <HistoryQuotes quotes={props.turn.quotes ?? []} />
-          <Each of={props.turn.bodies} key={(row) => row.key}>
-            {(row) => (
-              <MessageBody row={row()} limitReached={quoteLimitReached()} onQuote={quoteMessage} />
-            )}
-          </Each>
+          <Icon name="more" color={token('glass-accent')} size={22} />
         </View>
-      </View>
-    </If>
+      </MenuButton>
+    </View>
   );
 
   return (
@@ -1122,137 +1476,350 @@ export function ChatScreen(
       headerBackVisible={!sideDraft?.busy()}
       popOnBack={!sideDraft?.busy()}
       hidesBottomBarWhenPushed
+      headerTransparent
+      headerBackgroundOnScroll
       headerShadowVisible={false}
-      ios={{
-        headerRightItems: sideDraft
-          ? []
-          : [
-              {
-                key: 'files',
-                symbol: 'folder',
-                label: tr('Files & Changes'),
-                onPress: openFiles,
-              },
-              {
-                key: 'more',
-                symbol: 'ellipsis.circle',
-                label: tr('More'),
-                menu: [
-                  { label: tr('Files & Changes'), onSelect: openFiles },
-                  ...(canAskSide()
-                    ? [{ label: tr('All Side Questions'), onSelect: showAllSides }]
-                    : []),
-                  ...(ctrl.queue().entries.length > 0
-                    ? [
-                        {
-                          label: tr('Queued Messages ({count})', {
-                            count: ctrl.queue().entries.length,
-                          }),
-                          onSelect: () => queueSheetOpen.set(true),
-                        },
-                      ]
-                    : []),
-                  ...(isRunning()
-                    ? [{ label: tr('Stop Run'), onSelect: () => void ctrl.stopRun() }]
-                    : []),
-                  { label: tr('Refresh'), onSelect: () => void ctrl.refreshAll() },
-                ],
-              },
-            ],
-      }}
+      ios={nativeHeader()}
       header={
         <ScreenHeader
+          compact
           title={sessionTitle()}
           backLabel={sideDraft ? tr('Cancel') : props.mainChat ? tr('Back') : tr('Chats')}
           onBack={sideDraft?.busy() ? undefined : props.onBack}
-          trailing={
-            sideDraft ? undefined : (
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <View
-                  role="button"
-                  accessibilityLabel={tr('Files & Changes')}
-                  onPress={openFiles}
-                  style={{
-                    minHeight: 44,
-                    minWidth: 44,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  <Icon name="folder" color={token('primary')} size={20} />
-                </View>
-                <If when={canAskSide()}>
-                  <MenuButton
-                    accessibilityLabel={tr('More')}
-                    items={[
-                      {
-                        id: 'side-questions',
-                        label: tr('All Side Questions'),
-                        icon: 'bubble.left.and.bubble.right',
-                      },
-                    ]}
-                    onSelect={showAllSides}
-                  >
-                    <View
-                      style={{
-                        minHeight: 44,
-                        minWidth: 44,
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <Icon name="more" size={20} color={token('primary')} />
-                    </View>
-                  </MenuButton>
-                </If>
-              </View>
-            )
-          }
+          trailing={sideDraft ? undefined : headerActions()}
         />
       }
     >
-      <View style={{ flex: 1, backgroundColor: token('canvas') }}>
-        {/* The native nav bar fits its own title between the actual UIKit items. */}
-        <View
-          style={{
-            paddingLeft: Math.max(spacing.pageX, insets().left),
-            paddingRight: Math.max(spacing.pageX, insets().right),
-            paddingBottom: 6,
+      <ChatContent />
+    </NavPage>
+  );
+
+  function ChatContent() {
+    // The page scope includes a transparent UIKit bar, but not the in-flow fallback header.
+    const insets = safeAreaInsets();
+    const composerLayout = signal<{ compact: boolean; height: number } | undefined>(undefined);
+    const contextHeight = signal(26);
+    const contextGap = 6;
+    const transcriptGap = 16;
+    const keyboardHeight = () => keyboardFrame().height;
+    // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
+    const bottomInset = () => keyboardHeight() || insets().bottom;
+
+    const pageHeight = signal(windowSize().height);
+    effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
+    const left = () => Math.max(spacing.pageX, insets().left);
+    const right = () => Math.max(spacing.pageX, insets().right);
+    const queueCount = () => ctrl.queuedMessages().length;
+    const hasPendingDock = () => !sideDraft && (hasQueueDock() || hasDeliveryDock());
+    const pendingDockLabel = () =>
+      queueCount() ? tr('Queued Messages ({count})', { count: queueCount() }) : tr('Pending');
+    const showLatest = () => !atBottom() && hasLivePreview();
+    const jumpToLatest = () => scrollToBottom(!reduceMotion());
+    const quoteSheetOpen = signal(false);
+
+    const iconOnlyAccessory = () => fontScale() >= 2 || windowSize().width - left() - right() < 320;
+    const inlineDock = () => !pendingSheetOpen() && (!compact() || !!queueEditor());
+    effect(() => {
+      // A keyboard-only resize must not reparent the focused editor.
+      // An actual rotation to a short page may move it to the sheet.
+      if (queueEditor() && pageHeight() < 400) pendingSheetOpen.set(true);
+    });
+    const bottomGap = () => (compact() ? 6 : 8);
+    const composerMinHeight = 48;
+    const composerHeight = () => {
+      const measured = composerLayout();
+      if (measured?.compact === compact()) return measured.height;
+      return compact() ? composerMinHeight + bottomGap() : 92;
+    };
+    // List keeps a gap even before its empty footer slot. Reuse that space on short pages.
+    const tailGap = () =>
+      compact() && !hasLivePreview() && !inlineInteractions().length ? 4 - transcriptGap : 8;
+    const compactItems = (): MenuButtonItem[] => [
+      ...(hasReferences() ? [{ id: 'quotes', label: tr('Quote'), icon: 'quote.bubble' }] : []),
+      ...(hasPendingDock() && !inlineDock()
+        ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
+        : []),
+      ...(showLatest()
+        ? [{ id: 'latest', label: tr('Scroll to latest'), icon: 'arrow.down' }]
+        : []),
+    ];
+    const quoteStrip = () => (
+      <DraftQuoteStrip
+        quotes={quotes()}
+        links={links()}
+        disabled={sideDraft?.busy()}
+        onClearQuotes={() =>
+          sideDraft ? sideDraft.quotes.set([]) : clearDraftQuotes(rootId, sessionId)
+        }
+        onRemoveQuote={(id) =>
+          sideDraft
+            ? sideDraft.quotes.update((items) => items.filter((item) => item.id !== id))
+            : removeDraftQuote(rootId, sessionId, id)
+        }
+        onRemoveLink={(id) => removeDraftLink(rootId, sessionId, id)}
+        onAskSide={
+          hostOnline() && canAskFromTray()
+            ? () => {
+                quoteSheetOpen.set(false);
+                askSide(traySource);
+              }
+            : undefined
+        }
+      />
+    );
+
+    const primaryAction = () => {
+      const run = ctrl.runTarget();
+      const stopping = ctrl.stoppingTarget();
+      if (stopping) return { kind: 'stopping', run } as const;
+      if (ctrl.continueRequestBusy()) return { kind: 'continuing' } as const;
+      if (sideDraft) return { kind: 'send', enabled: sideDraft.canSend() && !composing() } as const;
+      if (!ctrl.sending() && !hasContent()) {
+        if (run) return { kind: 'stop', run } as const;
+        const resume = ctrl.continuationReady();
+        if (resume) return { kind: 'resume', resume } as const;
+      }
+      return {
+        kind: 'send',
+        run,
+        enabled: ctrl.hasDraftContent() && !ctrl.sending() && !composing(),
+      } as const;
+    };
+    const actionKey = computed(() => {
+      const action = primaryAction();
+      const identity =
+        action.kind === 'resume'
+          ? [action.resume.key, action.resume.highWater]
+          : 'run' in action
+            ? action.run?.runId
+            : null;
+      return JSON.stringify([
+        generation(),
+        props.active(),
+        action.kind,
+        identity,
+        action.kind === 'send' && action.enabled,
+      ]);
+    });
+    let revision = 0;
+    let pressedAt: number | undefined;
+    effect(() => {
+      actionKey();
+      revision++;
+    });
+    const pressPrimary = () => {
+      const pressed = pressedAt;
+      pressedAt = undefined;
+      if ((pressed !== undefined && pressed !== revision) || !props.active() || !hostOnline())
+        return;
+      const action = primaryAction();
+      switch (action.kind) {
+        case 'send':
+          if (action.enabled) send('steer', action.run ?? undefined);
+          break;
+        case 'stop':
+          void ctrl.stopRun(action.run);
+          break;
+        case 'resume':
+          void ctrl.continueRun(action.resume, () => !composing());
+          break;
+      }
+    };
+    const glyph = () => {
+      switch (primaryAction().kind) {
+        case 'stop':
+        case 'stopping':
+          return 'stop';
+        case 'resume':
+          return 'play';
+        case 'continuing':
+          return hasContent() ? 'send' : 'play';
+        default:
+          return 'send';
+      }
+    };
+    const actionLabel = () => {
+      switch (primaryAction().kind) {
+        case 'stop':
+          return tr('Stop current reply');
+        case 'stopping':
+          return ctrl.stoppingTarget()?.phase === 'unknown'
+            ? tr('Stop not confirmed. Refresh to check the reply.')
+            : tr('Stopping reply…');
+        case 'resume':
+          return tr('Continue reply');
+        case 'continuing':
+          return tr('Continuing reply…');
+        default:
+          return tr('Send message');
+      }
+    };
+    const disabled = () => {
+      const action = primaryAction();
+      return (
+        action.kind === 'stopping' ||
+        action.kind === 'continuing' ||
+        (action.kind === 'send' && !action.enabled)
+      );
+    };
+    const canAskInMenu = () => !sideDraft && canAskFromTray() && primaryAction().kind === 'send';
+    const composerMenu = (): MenuButtonItem[] => {
+      if (primaryAction().kind !== 'send' || disabled()) return [];
+      const actions = runActions();
+      return [
+        ...(actions && !actions.queue.disabled ? [actions.queue] : []),
+        ...(canAskInMenu()
+          ? [{ id: 'ask-side', label: tr('Ask Side Question'), icon: 'arrow.turn.down.right' }]
+          : []),
+        ...(actions
+          ? [{ id: 'stop-section', label: '', inline: true, items: [actions.stop] }]
+          : []),
+      ];
+    };
+    const primaryButton = () => (
+      <View
+        role="button"
+        testID="chat-primary-action"
+        hitSlop={4}
+        accessibilityLabel={actionLabel()}
+        disabled={disabled()}
+        accessibilityState={{
+          busy: primaryAction().kind === 'stopping' || primaryAction().kind === 'continuing',
+        }}
+        onPressDown={() => {
+          pressedAt = revision;
+        }}
+        onPress={pressPrimary}
+        activeStyle={{
+          backgroundColor: token(
+            glyph() === 'stop' ? 'glass-action-bg' : 'glass-primary-pressed-bg',
+          ),
+        }}
+        style={{
+          width: 36,
+          height: 36,
+          borderRadius: 18,
+          alignItems: 'center',
+          justifyContent: 'center',
+          flexShrink: 0,
+          backgroundColor: token(
+            disabled() ? 'surface-muted' : glyph() === 'stop' ? 'surface-elevated' : 'glass-accent',
+          ),
+        }}
+      >
+        <Icon
+          name={glyph()}
+          color={token(
+            disabled() ? 'glass-muted' : glyph() === 'stop' ? 'glass-destructive' : 'surface',
+          )}
+          size={18}
+          strokeWidth={2.3}
+        />
+      </View>
+    );
+
+    const pendingDock = (inSheet: boolean) => (
+      <ComposerPendingDock
+        ctrl={ctrl}
+        editor={queueEditor}
+        inSheet={inSheet}
+        expanded={queueExpanded()}
+        onExpandedChange={queueExpanded.set}
+        running={isRunning()}
+        generation={generation()}
+        focusComposer={() => {
+          pendingSheetOpen.set(false);
+          inputRef?.focus();
+        }}
+      />
+    );
+
+    function ComposerSheet(props: {
+      title: string;
+      scrollId: string;
+      onClose: () => void;
+      editing?: boolean;
+      details?: boolean;
+      children: JSX.Element;
+    }) {
+      return (
+        <Sheet
+          open
+          accessibilityLabel={props.title}
+          detents={props.details ? ['large'] : undefined}
+          closeOnSwipe={!props.editing}
+          closeOnBackdropPress={!props.editing}
+          closeOnEscape={!props.editing}
+          onOpenChange={({ open }) => {
+            if (!open) props.onClose();
+          }}
+          popupStyle={{
             backgroundColor: token('grouped-bg'),
-            flexDirection: 'row',
-            justifyContent: isAvailable ? 'center' : 'flex-start',
-            alignItems: 'center',
-            gap: 6,
+            paddingTop: 8,
+            paddingBottom: 8 + (props.details && !keyboardHeight() ? insets().bottom : 0),
+            paddingLeft: left(),
+            paddingRight: right(),
+            // Sheet clears the keyboard inset for its children. Bound the
+            // scrolling viewport using the owning page's keyboard frame.
+            bottom: keyboardHeight() || undefined,
+            maxHeight: Math.max(
+              0,
+              windowSize().height -
+                insets().top -
+                (props.details ? keyboardHeight() : bottomInset()),
+            ),
           }}
         >
-          <StatusDot kind={hostStatusKind(rootId)} size={7} />
-          <Text
-            style={{
-              ...type.footnote,
-              color: token('muted-foreground'),
-              minWidth: 0,
-              flexShrink: 1,
-              numberOfLines: 1,
-              textOverflow: 'ellipsis',
-            }}
+          <If when={props.details || !props.editing}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'flex-end',
+                gap: 8,
+                flexShrink: 0,
+              }}
+            >
+              <If when={props.details}>
+                <Text
+                  style={{
+                    ...type.headline,
+                    flex: 1,
+                    minWidth: 0,
+                    numberOfLines: 2,
+                    marginLeft: spacing.pageX,
+                    color: token('foreground'),
+                  }}
+                >
+                  {props.title}
+                </Text>
+              </If>
+              <ActionButton
+                title={tr('Done')}
+                variant="glassQuiet"
+                compact
+                minHeight={spacing.rowMinHeight}
+                disabled={props.editing}
+                onPress={props.onClose}
+              />
+            </View>
+          </If>
+          <Scroll
+            testID={props.scrollId}
+            style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}
+            keyboardShouldPersistTaps="handled"
           >
-            {subtitleLine()}
-          </Text>
-        </View>
+            {props.children}
+          </Scroll>
+        </Sheet>
+      );
+    }
 
-        <If when={props.mainChat && side()}>
-          <View style={{ paddingHorizontal: spacing.pageX, alignItems: 'flex-start' }}>
-            <ActionButton
-              title={tr('Bring to Main Draft')}
-              icon="link"
-              compact
-              minHeight={44}
-              variant="quiet"
-              onPress={() => void bringBack()}
-            />
-          </View>
-        </If>
-
+    return (
+      <View
+        onLayout={({ bounds }) => pageHeight.set(bounds.size.height)}
+        style={{ flex: 1, backgroundColor: token('canvas') }}
+      >
         <List
           ref={(ref) => (transcriptRef = ref)}
           testID="chat-transcript"
@@ -1285,10 +1852,12 @@ export function ChatScreen(
             pagingDrag = undefined;
           }}
           contentStyle={{
-            paddingHorizontal: spacing.pageX,
-            paddingTop: 12,
-            paddingBottom: 24,
-            gap: 16,
+            paddingLeft: left(),
+            paddingRight: right(),
+            // Keep the start gutter stable when the pill hides so reading position doesn't move.
+            paddingTop: insets().top + contextHeight() + contextGap * 2,
+            paddingBottom: composerHeight() + bottomInset() + tailGap(),
+            gap: transcriptGap,
           }}
           empty={
             <If
@@ -1342,6 +1911,30 @@ export function ChatScreen(
           }
           footer={
             <View style={{ gap: 16 }}>
+              <Each of={ctrl.optimisticSends()} key={(send) => send.id}>
+                {(send) => (
+                  <UserBubble>
+                    <HistoryQuotes
+                      quotes={send().draft.quotes.map(({ reference }) => ({
+                        ...reference,
+                        truncated: false,
+                      }))}
+                    />
+                    <If when={send().draft.input.text}>
+                      <Text style={{ ...type.body, color: token('foreground') }}>
+                        {send().draft.input.text}
+                      </Text>
+                    </If>
+                    <Each of={send().draft.links} key={(link) => link.id}>
+                      {(link) => (
+                        <Text style={{ ...type.body, color: token('primary') }}>
+                          {link().title}
+                        </Text>
+                      )}
+                    </Each>
+                  </UserBubble>
+                )}
+              </Each>
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
@@ -1400,7 +1993,14 @@ export function ChatScreen(
               {(row) => (
                 <If
                   when={row().kind === 'room'}
-                  else={<AgentTranscriptItem turn={row() as DisplayTurn} />}
+                  else={
+                    <If
+                      when={(row() as DisplayTurn).goalObjective !== undefined}
+                      else={<AgentTranscriptItem turn={row() as DisplayTurn} />}
+                    >
+                      <GoalContinuation objective={(row() as DisplayTurn).goalObjective!} />
+                    </If>
+                  }
                 >
                   <RoomTranscriptItem message={(row() as RoomTranscriptRow).message} />
                 </If>
@@ -1409,275 +2009,249 @@ export function ChatScreen(
           )}
         </List>
 
-        {/* Subtle Floating Jump-to-Latest Pill when user scrolled up */}
-        <View>
-          <If when={!atBottom() && (isRunning() || hasLivePreview())}>
-            <View style={{ position: 'absolute', right: 16, bottom: 8 }}>
-              <View
-                role="button"
-                accessibilityLabel={tr('Scroll to latest')}
-                onPress={() => scrollToBottom(true)}
-                class="active:opacity-75"
-                style={{
-                  minHeight: 36,
-                  paddingHorizontal: 12,
-                  borderRadius: 18,
-                  backgroundColor: token('surface-elevated'),
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 5,
-                }}
-              >
-                <Icon name="arrowDown" color={token('primary')} size={15} />
-                <Text style={{ ...type.caption, fontWeight: '600', color: token('primary') }}>
-                  {tr('Latest')}
-                </Text>
-              </View>
-            </View>
-          </If>
-        </View>
-
-        {/* Queued Messages Compact Pill */}
-        <If when={ctrl.queue().entries.length > 0}>
+        <If when={!compact()}>
           <View
             style={{
-              paddingHorizontal: spacing.pageX,
-              paddingBottom: 6,
+              position: 'absolute',
+              top: insets().top + contextGap,
+              left: left(),
+              right: right(),
+              alignItems: 'center',
+              pointerEvents: 'none',
             }}
           >
             <View
-              role="button"
-              accessibilityLabel={tr('Queued Messages ({count})', {
-                count: ctrl.queue().entries.length,
-              })}
-              onPress={() => {
-                hapticSelection();
-                queueSheetOpen.set(true);
-              }}
-              class="active:opacity-75"
+              testID="chat-context"
+              onLayout={({ bounds }) => contextHeight.set(Math.ceil(bounds.size.height))}
               style={{
-                minHeight: 36,
-                paddingHorizontal: 12,
-                borderRadius: 10,
-                borderCurve: 'continuous',
-                backgroundColor: token('grouped-bg'),
+                ...glassSurfaceStyle(spacing.pillRadius),
+                maxWidth: '100%',
+                paddingHorizontal: 10,
+                paddingVertical: 3,
                 flexDirection: 'row',
                 alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
+                gap: 6,
+                pointerEvents: 'none',
               }}
             >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1 }}>
-                <Icon name="queue" color={token('primary')} size={15} />
-                <Text
-                  style={{
-                    ...type.footnote,
-                    fontWeight: '500',
-                    color: token('foreground'),
-                    flex: 1,
-                    numberOfLines: 1,
-                    textOverflow: 'ellipsis',
-                  }}
-                >
-                  {tr('{count, plural, one {# message queued} other {# messages queued}}', {
-                    count: ctrl.queue().entries.length,
-                  })}
-                </Text>
-              </View>
-              <Icon name="chevronRight" color={token('tertiary-foreground')} size={14} />
+              <StatusDot kind={hostStatusKind(rootId)} size={7} />
+              <ChatContextLabel subtitle={subtitleLine()} goal={ctrl.goal.current()} />
             </View>
           </View>
         </If>
 
-        {/* Bottom Composer or Offline Notice */}
         <View
+          testID="chat-composer"
+          onLayout={({ bounds }) =>
+            composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) })
+          }
           style={{
-            paddingHorizontal: spacing.pageX,
-            paddingTop: 8,
-            paddingBottom: Math.max(insets().bottom, 12) + 4,
-            backgroundColor: token('canvas'),
-            borderTopWidth: spacing.hairline,
-            borderTopColor: token('separator'),
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            bottom: 0,
+            marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
+            paddingLeft: left(),
+            paddingRight: right(),
+            paddingBottom: bottomGap(),
+            pointerEvents: 'box-none',
           }}
         >
-          <If when={!ctrl.isRoom() && (quotes().length || links().length)}>
-            <DraftQuoteStrip
-              quotes={quotes()}
-              links={links()}
-              disabled={sideDraft?.busy()}
-              onClearQuotes={() =>
-                sideDraft ? sideDraft.quotes.set([]) : clearDraftQuotes(rootId, sessionId)
-              }
-              onRemoveQuote={(id) =>
-                sideDraft
-                  ? sideDraft.quotes.update((items) => items.filter((item) => item.id !== id))
-                  : removeDraftQuote(rootId, sessionId, id)
-              }
-              onRemoveLink={(id) => removeDraftLink(rootId, sessionId, id)}
-              mainActions={
-                canAskFromTray()
-                  ? { ask: () => askSide(traySource), send, canSend: canSend() }
-                  : undefined
-              }
-            />
-          </If>
-          <If
-            when={hostOnline()}
-            else={
-              <If
-                when={connectionProgress()}
-                else={
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                      minHeight: 44,
-                    }}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
-                      <StatusDot kind="offline" size={8} />
-                      <Text
-                        style={{
-                          ...type.subheadline,
-                          color: token('muted-foreground'),
-                          flex: 1,
-                          numberOfLines: 1,
-                          textOverflow: 'ellipsis',
-                        }}
-                      >
-                        {tr('{name} is offline', { name: hostName() })}
-                      </Text>
-                    </View>
-                    <ActionButton
-                      title={tr('Reconnect')}
-                      variant="secondary"
-                      compact
-                      onPress={() => void connectSavedHost(rootId)}
-                    />
-                  </View>
-                }
-              >
-                {(progress) => (
-                  <View style={{ minHeight: 44, justifyContent: 'center' }}>
-                    <ConnectionProgress kind={progress()} surface="canvas" />
-                  </View>
-                )}
-              </If>
-            }
-          >
+          <If when={!compact() && showLatest()}>
             <View
+              role="button"
+              accessibilityLabel={tr('Scroll to latest')}
+              hitSlop={2}
+              onPress={jumpToLatest}
+              activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
               style={{
-                flexDirection: 'row',
-                alignItems: 'flex-end',
-                gap: 8,
+                ...glassSurfaceStyle(20),
+                alignSelf: 'center',
+                marginBottom: 8,
+                width: 40,
+                height: 40,
+                alignItems: 'center',
+                justifyContent: 'center',
               }}
+            >
+              <Icon name="arrowDown" color={token('glass-foreground')} size={18} />
+            </View>
+          </If>
+
+          <If when={inlineDock() && hasPendingDock()}>{pendingDock(false)}</If>
+          <If when={!compact() && hasReferences()}>{quoteStrip()}</If>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'flex-end',
+              gap: 8,
+              pointerEvents: 'box-none',
+            }}
+          >
+            <If when={compact() && compactItems().length}>
+              <MenuButton
+                testID="chat-composer-actions"
+                accessibilityLabel={tr('Composer actions')}
+                items={compactItems()}
+                onSelect={({ id }) => {
+                  if (id === 'latest') jumpToLatest();
+                  else if (id === 'quotes') quoteSheetOpen.set(true);
+                  else if (id === 'pending') openQueue();
+                }}
+                activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+                style={{
+                  ...glassSurfaceStyle(22),
+                  width: 44,
+                  height: 44,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="more" size={20} color={token('glass-foreground')} />
+              </MenuButton>
+            </If>
+            <If
+              when={hostOnline()}
+              else={
+                <If
+                  when={connectionProgress()}
+                  else={
+                    <View
+                      style={{
+                        ...glassSurfaceStyle(22),
+                        flex: 1,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        minHeight: 44,
+                        paddingHorizontal: 12,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                        <StatusDot kind="offline" size={8} />
+                        <Text
+                          style={{
+                            ...type.subheadline,
+                            color: token('glass-muted'),
+                            flex: 1,
+                            numberOfLines: 1,
+                            textOverflow: 'ellipsis',
+                          }}
+                        >
+                          {tr('{name} is offline', { name: hostName() })}
+                        </Text>
+                      </View>
+                      <ActionButton
+                        title={tr('Reconnect')}
+                        variant="glassSecondary"
+                        compact
+                        minHeight={spacing.rowMinHeight}
+                        onPress={() => void connectSavedHost(rootId)}
+                      />
+                    </View>
+                  }
+                >
+                  {(progress) => (
+                    <View
+                      style={{
+                        ...glassSurfaceStyle(22),
+                        flex: 1,
+                        minHeight: 44,
+                        paddingHorizontal: 12,
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <ConnectionProgress kind={progress()} surface="glass" />
+                    </View>
+                  )}
+                </If>
+              }
             >
               <View
                 style={{
                   flex: 1,
-                  minHeight: 42,
-                  maxHeight: 132,
-                  paddingHorizontal: 14,
-                  paddingVertical: 6,
-                  borderRadius: 21,
-                  borderCurve: 'continuous',
-                  backgroundColor: sideDraft ? token('inline-card') : token('surface'),
-                  borderWidth: sideDraft ? 1 : 0,
-                  borderColor: token('border'),
-                  justifyContent: 'center',
+                  minWidth: 0,
+                  flexDirection: 'row',
+                  alignItems: 'flex-end',
+                  gap: 8,
+                  pointerEvents: 'box-none',
                 }}
               >
-                <Input
-                  ref={(r) => (inputRef = r)}
-                  multiline
-                  accessibilityLabel={tr('Message composer')}
-                  value={composerText()}
-                  placeholder={
-                    sideDraft
-                      ? tr('Your question')
-                      : isRunning()
-                        ? tr('Queue a follow-up message…')
-                        : tr('Message Maka…')
-                  }
-                  disabled={sideDraft?.busy()}
-                  ios={sideDraft ? undefined : { inputAccessoryViewID: accessoryId }}
-                  onChange={({ value }) => editComposer(value)}
-                  style={{
-                    ...type.body,
-                    color: token('foreground'),
-                    placeholderColor: token('muted-foreground'),
-                    backgroundColor: 'transparent',
-                    maxHeight: 116,
-                  }}
-                />
-              </View>
-
-              <If when={isRunning()}>
                 <View
-                  role="button"
-                  accessibilityLabel={tr('Stop Run')}
-                  onPress={() => void ctrl.stopRun()}
-                  class="active:opacity-70"
+                  testID="chat-composer-input"
+                  accessible={false}
+                  onPress={!sideDraft?.busy() ? () => inputRef?.focus() : undefined}
                   style={{
-                    width: 40,
-                    height: 40,
-                    borderRadius: 20,
-                    backgroundColor: token('destructive-tint'),
-                    alignItems: 'center',
-                    justifyContent: 'center',
+                    ...glassSurfaceStyle(24),
+                    ...(sideDraft && { borderColor: token('primary'), borderWidth: 1 }),
+                    flex: 1,
+                    minWidth: 0,
+                    minHeight: composerMinHeight,
+                    maxHeight: compact() ? composerMinHeight : 132,
+                    paddingLeft: 16,
+                    paddingRight: 6,
+                    paddingVertical: 5,
+                    flexDirection: 'row',
+                    alignItems: 'flex-end',
+                    gap: 5,
                   }}
                 >
-                  <Icon name="stop" color={token('destructive')} size={16} />
-                </View>
-              </If>
-
-              <If when={!canAskFromTray()}>
-                <View
-                  role="button"
-                  accessibilityLabel={isRunning() ? tr('Queue message') : tr('Send message')}
-                  disabled={!canSend()}
-                  onPress={send}
-                  class="active:opacity-70"
-                  style={{
-                    width: 40,
-                    height: 40,
-                    borderRadius: 20,
-                    backgroundColor: canSend() ? token('primary') : token('surface-muted'),
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  <Icon
-                    name="send"
-                    color={canSend() ? token('primary-foreground') : token('tertiary-foreground')}
-                    size={18}
-                    strokeWidth={2.3}
+                  <Input
+                    ref={(r) => (inputRef = r)}
+                    multiline
+                    accessibilityLabel={tr('Message composer')}
+                    value={composerText()}
+                    placeholder={
+                      sideDraft
+                        ? tr('Your question')
+                        : isRunning() && !compact()
+                          ? tr('Steer or message…')
+                          : tr('Message…')
+                    }
+                    disabled={sideDraft?.busy()}
+                    ios={sideDraft ? undefined : { inputAccessoryViewID: accessoryId }}
+                    onBlur={closeThinking}
+                    onChange={({ value }) => editComposer(value)}
+                    onCompositionChange={({ composing: active }) => composing.set(active)}
+                    style={{
+                      ...type.body,
+                      color: token('glass-foreground'),
+                      placeholderColor: token('glass-muted'),
+                      backgroundColor: 'transparent',
+                      flex: 1,
+                      minWidth: 0,
+                      alignSelf: 'center',
+                      maxHeight: compact() ? 30 : 116,
+                    }}
                   />
+                  <If when={composerMenu().length > 0} else={primaryButton()}>
+                    <ContextMenu
+                      trigger={primaryButton()}
+                      items={composerMenu()}
+                      onSelect={({ id }) => {
+                        if (id === 'ask-side' && props.active() && canAskInMenu())
+                          askSide(traySource);
+                        else selectRunAction(id);
+                      }}
+                    />
+                  </If>
                 </View>
-              </If>
-            </View>
-          </If>
+              </View>
+            </If>
+          </View>
         </View>
 
-        {/* iOS Keyboard InputAccessoryView: Model pill + Quote Diff + Hide Keyboard */}
         <If when={!sideDraft}>
-          <InputAccessoryView
-            nativeID={accessoryId}
-            style={{
-              backgroundColor: token('surface'),
-              borderTopWidth: spacing.hairline,
-              borderTopColor: token('separator'),
-            }}
-          >
+          <InputAccessoryView nativeID={accessoryId} style={{ backgroundColor: 'transparent' }}>
             <View
               style={{
                 flexDirection: 'row',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                paddingHorizontal: 12,
-                paddingVertical: 6,
+                minHeight: 48,
+                paddingLeft: left(),
+                paddingRight: right(),
                 gap: 8,
               }}
             >
@@ -1686,78 +2260,140 @@ export function ChatScreen(
                 else={<View style={{ flex: 1 }} />}
               >
                 <MenuButton
+                  testID="chat-keyboard-model"
                   accessibilityLabel={tr('Select model')}
-                  disabled={!!ctrl.selectingModel() || ctrl.sending()}
+                  disabled={modelLocked()}
                   title={tr('Model')}
                   items={modelMenuItems()}
                   onSelect={({ id }) => handleSelectModel(id)}
+                  // The native menu button covers its host, not the inset glass.
+                  style={{ minWidth: 72, flexShrink: 1, paddingVertical: 4 }}
                 >
                   <View
+                    testID="chat-keyboard-model-glass"
                     style={{
-                      minHeight: 32,
+                      ...glassSurfaceStyle(18),
+                      minHeight: 36,
                       paddingHorizontal: 10,
-                      borderRadius: 16,
-                      backgroundColor: token('grouped-bg'),
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 5,
                       maxWidth: 210,
                     }}
                   >
-                    <Icon name="sparkles" color={token('primary')} size={14} />
+                    <Icon name="sparkles" color={token('glass-foreground')} size={14} />
                     <Text
                       style={{
                         ...type.caption,
                         fontWeight: '600',
-                        color: token('foreground'),
+                        color: token('glass-foreground'),
+                        minWidth: 0,
+                        flexShrink: 1,
                         numberOfLines: 1,
                         textOverflow: 'ellipsis',
                       }}
                     >
                       {currentModelLabel()}
                     </Text>
-                    <Icon name="chevronDown" color={token('tertiary-foreground')} size={12} />
+                    <Icon name="chevronDown" color={token('glass-foreground')} size={12} />
                   </View>
                 </MenuButton>
               </If>
 
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <If when={canPickThinking()}>
+                <View
+                  role="button"
+                  testID="chat-thinking-accessory"
+                  accessibilityLabel={tr('Thinking level')}
+                  accessibilityState={{ expanded: thinkingOpen() }}
+                  disabled={!thinkingAvailable() || (modelLocked() && !thinkingOpen())}
+                  onPress={() => (thinkingOpen() ? closeThinking() : openThinking())}
+                  hitSlop={{ top: 4, bottom: 4 }}
+                  activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+                  style={{
+                    ...glassSurfaceStyle(18),
+                    minWidth: 44,
+                    maxWidth: 120,
+                    minHeight: 36,
+                    paddingHorizontal: 10,
+                    flexShrink: 0,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 5,
+                  }}
+                >
+                  <Icon name="sliders" color={token('glass-foreground')} size={14} />
+                  <If when={!iconOnlyAccessory()}>
+                    <Text
+                      style={{
+                        ...type.caption,
+                        color: token('glass-foreground'),
+                        fontWeight: '600',
+                        flexShrink: 1,
+                        numberOfLines: 1,
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {thinkingLevel() ? thinkingLevelLabel(thinkingLevel()!) : tr('Default')}
+                    </Text>
+                  </If>
+                </View>
+              </If>
+
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <View
                   role="button"
                   accessibilityLabel={ctrl.isRoom() ? tr('Changes') : tr('Quote diff')}
+                  hitSlop={{ top: 4, bottom: 4 }}
                   onPress={() => {
                     inputRef?.blur();
                     openFiles();
                   }}
+                  activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
                   style={{
-                    minHeight: 32,
+                    ...glassSurfaceStyle(18),
+                    minWidth: 44,
+                    minHeight: 36,
                     paddingHorizontal: 10,
-                    borderRadius: 16,
-                    backgroundColor: token('grouped-bg'),
                     flexDirection: 'row',
                     alignItems: 'center',
+                    justifyContent: 'center',
                     gap: 5,
                   }}
                 >
-                  <Icon name="diff" color={token('primary')} size={14} />
-                  <Text style={{ ...type.caption, fontWeight: '600', color: token('primary') }}>
-                    {tr('Changes')}
-                  </Text>
+                  <Icon name="diff" color={token('glass-foreground')} size={14} />
+                  <If when={!iconOnlyAccessory()}>
+                    <Text
+                      style={{
+                        ...type.caption,
+                        fontWeight: '600',
+                        color: token('glass-foreground'),
+                      }}
+                    >
+                      {tr('Changes')}
+                    </Text>
+                  </If>
                 </View>
 
                 <View
                   role="button"
                   accessibilityLabel={tr('Dismiss keyboard')}
-                  onPress={() => inputRef?.blur()}
+                  hitSlop={4}
+                  onPress={() => {
+                    closeThinking();
+                    inputRef?.blur();
+                  }}
+                  activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
                   style={{
-                    width: 34,
-                    height: 32,
-                    borderRadius: 16,
+                    ...glassSurfaceStyle(18),
+                    width: 36,
+                    height: 36,
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
                 >
-                  <Icon name="keyboardDown" color={token('muted-foreground')} size={18} />
+                  <Icon name="keyboardDown" color={token('glass-foreground')} size={18} />
                 </View>
               </View>
             </View>
@@ -1779,102 +2415,94 @@ export function ChatScreen(
           />
         </If>
 
-        {/* Queued Messages Sheet */}
-        <Sheet
-          open={queueSheetOpen()}
-          accessibilityLabel={tr('Queued Messages')}
-          detents={['medium', 'large']}
-          defaultDetent="medium"
-          grabber
-          closeOnSwipe
-          onOpenChange={({ open }) => {
-            if (!open) queueSheetOpen.set(false);
-          }}
-          backdropStyle={{ backgroundColor: token('scrim') }}
-          popupStyle={{
-            backgroundColor: token('grouped-bg'),
-            borderTopLeftRadius: 20,
-            borderTopRightRadius: 20,
-            borderCurve: 'continuous',
-            paddingTop: 4,
-          }}
-          grabberStyle={{
-            width: 36,
-            height: 5,
-            borderRadius: 3,
-            alignSelf: 'center',
-            backgroundColor: token('tertiary-foreground'),
-            marginTop: 6,
-            marginBottom: 4,
-          }}
-        >
+        <If when={thinkingOpen() && thinkingAvailable() && props.active()}>
           <View
             style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              paddingHorizontal: spacing.pageX,
-              paddingTop: 6,
-              paddingBottom: 12,
+              position: 'absolute',
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+              pointerEvents: 'box-none',
             }}
           >
-            <Text style={{ ...type.headline, color: token('foreground') }}>
-              {tr('Queued Messages')}
-            </Text>
             <View
-              role="button"
-              accessibilityLabel={tr('Done')}
-              onPress={() => queueSheetOpen.set(false)}
-              style={{ minHeight: 36, paddingHorizontal: 8, justifyContent: 'center' }}
+              testID="chat-thinking-backdrop"
+              accessible={false}
+              onPress={closeThinking}
+              style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}
+            />
+            <View
+              style={{
+                position: 'absolute',
+                left: left(),
+                right: right(),
+                bottom: composerHeight() + 6,
+                marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
+                alignItems: 'center',
+                pointerEvents: 'box-none',
+              }}
             >
-              <Text style={{ ...type.bodyMedium, color: token('primary') }}>{tr('Done')}</Text>
-            </View>
-          </View>
-          <Scroll style={{ flex: 1 }} contentStyle={{ paddingBottom: 32 }}>
-            <InsetGroup elevated>
-              <Each of={ctrl.queue().entries} key={(entry) => entry.messageId}>
-                {(entry, index) => (
-                  <GroupRow
-                    title={entry().preview || tr('Queued turn')}
-                    subtitle={
-                      entry().kind === 'in_flight'
-                        ? tr('Running now')
-                        : tr('Waiting for current turn')
-                    }
-                    trailing={
-                      entry().kind !== 'in_flight' ? (
-                        <View
-                          role="button"
-                          accessibilityLabel={tr('Remove queued message')}
-                          onPress={() => void ctrl.cancelQueuedMessage(entry().messageId)}
-                          style={{
-                            minHeight: 32,
-                            paddingHorizontal: 10,
-                            borderRadius: 8,
-                            backgroundColor: token('destructive-tint'),
-                            justifyContent: 'center',
-                          }}
-                        >
-                          <Text
-                            style={{
-                              ...type.caption,
-                              fontWeight: '600',
-                              color: token('destructive'),
-                            }}
-                          >
-                            {tr('Remove')}
-                          </Text>
-                        </View>
-                      ) : undefined
-                    }
-                    divider={index() < ctrl.queue().entries.length - 1}
+              <Each
+                of={thinkingContext() === null ? [] : [thinkingContext()!]}
+                key={(context) => context}
+              >
+                {(context) => (
+                  <ThinkingSlider
+                    stops={thinkingStops()}
+                    value={thinkingLevel()}
+                    disabled={modelLocked()}
+                    maxHeight={Math.max(0, availableHeight() - composerHeight() - 12)}
+                    horizontal={windowSize().width - left() - right() >= 560}
+                    onChange={(level) => previewThinking(context(), level)}
+                    onCommit={(level) => commitThinking(context(), level)}
+                    onClose={closeThinking}
                   />
                 )}
               </Each>
-            </InsetGroup>
-          </Scroll>
-        </Sheet>
+            </View>
+          </View>
+        </If>
+
+        <If when={detailsOpen() && props.active() && !ctrl.isRoom()}>
+          <ComposerSheet
+            details
+            title={tr('Usage & Details')}
+            scrollId="chat-details-scroll"
+            onClose={() => detailsOpen.set(false)}
+          >
+            <ChatDetails
+              metrics={ctrl.lastObservation()?.metrics ?? null}
+              cached={!ctrl.observation() && !!ctrl.lastObservation()}
+            />
+          </ComposerSheet>
+        </If>
+
+        <If when={goalOpen()}>
+          <GoalSheet goal={ctrl.goal} onClose={() => goalOpen.set(false)} />
+        </If>
+
+        <If when={quoteSheetOpen()}>
+          <ChatSheet
+            title={tr('Quote')}
+            scrollId="chat-quote-sheet-scroll"
+            onClose={() => quoteSheetOpen.set(false)}
+          >
+            {quoteStrip()}
+          </ChatSheet>
+        </If>
+
+        <If when={pendingSheetOpen()}>
+          <ChatSheet
+            title={tr('Pending')}
+            scrollId="chat-pending-sheet-scroll"
+            editing={!!queueEditor()}
+            onClose={() => pendingSheetOpen.set(false)}
+          >
+            {pendingDock(true)}
+          </ChatSheet>
+        </If>
       </View>
-    </NavPage>
-  );
+    );
+  }
 }
