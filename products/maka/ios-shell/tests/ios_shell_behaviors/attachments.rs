@@ -1117,7 +1117,7 @@ async fn history_preview_preserves_the_row_address_and_index_and_retries_changed
 
     let (input, call) = image_read(&mut fx, source.clone(), 0).await;
     photo_page(call, &input, FIRST_CHUNK);
-    let (input, call) = image_read(&mut fx, source, SPLIT_OFFSET).await;
+    let (input, call) = image_read(&mut fx, source.clone(), SPLIT_OFFSET).await;
     photo_page(call, &input, LAST_CHUNK);
     assert_preview_bytes(&mut fx.app, &mut images, PHOTO).await;
     fx.app.press(CLOSE_PREVIEW).unwrap();
@@ -1127,6 +1127,39 @@ async fn history_preview_preserves_the_row_address_and_index_and_retries_changed
         fx.calls.try_recv().is_err(),
         "a cache hit queried attachmentImage"
     );
+    fx.app.press(CLOSE_PREVIEW).unwrap();
+    fx.history
+        .lock()
+        .unwrap()
+        .push(quote_history_row(4, "assistant", "A newer reply"));
+    fx.transcript_changed(4, "transcript_changed");
+    fx.app.wait_for("text:A newer reply").unwrap();
+    fx.app.press("label:Preview history.png").unwrap();
+    let mut fresh = source.clone();
+    fresh["through"] = json!(4);
+    let (input, read) = image_read(&mut fx, fresh, 0).await;
+    // The first page reauthorizes the new fence and names already verified content.
+    photo_page(read, &input, FIRST_CHUNK);
+    assert_preview_bytes(&mut fx.app, &mut images, PHOTO).await;
+    assert!(
+        fx.calls.try_recv().is_err(),
+        "cached bytes were downloaded again"
+    );
+
+    fx.app.press(CLOSE_PREVIEW).unwrap();
+    fx.history
+        .lock()
+        .unwrap()
+        .push(quote_history_row(5, "assistant", "Permission changed"));
+    fx.transcript_changed(5, "transcript_changed");
+    fx.app.wait_for("text:Permission changed").unwrap();
+    fx.app.press("label:Preview history.png").unwrap();
+    let mut denied = source;
+    denied["through"] = json!(5);
+    let (_, read) = image_read(&mut fx, denied, 0).await;
+    read.reject("image is no longer authorized");
+    fx.app.wait_for("text:Could not load image").unwrap();
+    assert!(!fx.app.screen().matches(PREVIEW_IMAGE).unwrap());
 }
 
 fn room_photo(name: &str) -> Value {
@@ -1319,8 +1352,9 @@ async fn preview_cache_revokes_its_least_recently_used_url_and_clears_on_reconne
     let (input, call) = image_read(&mut fx, source, 0).await;
     photo_page(call, &input, PNG_BASE64);
     fx.app.wait_for(PREVIEW_IMAGE).unwrap();
-    let added = fixture_recv(&mut urls).await;
+    // Release the old cache entry before allocating its replacement.
     assert_eq!(fixture_recv(&mut urls).await["revoked"], first_urls[1]);
+    let added = fixture_recv(&mut urls).await;
     assert!(urls.try_recv().is_err());
 
     fx.app
