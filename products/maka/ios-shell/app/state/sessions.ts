@@ -44,7 +44,7 @@ import {
   catalogInput,
   listSessionPage,
   readCatalog,
-  type CatalogStart,
+  catalogHead,
   type CatalogWindow,
 } from './sessionCatalog';
 
@@ -61,18 +61,13 @@ interface SessionSnapshot {
 }
 
 type SessionRetry =
-  | { kind: 'failed'; limit: number; error: string }
-  | { kind: 'interrupted'; limit: number };
-
-interface SessionReadPlan {
-  limit: number;
-  retry?: SessionRetry;
-}
+  | { kind: 'failed'; extension: boolean; error: string }
+  | { kind: 'interrupted'; extension: boolean };
 
 type SessionWindow =
   | { kind: 'ready'; snapshot: SessionSnapshot }
-  | ({ kind: 'reading'; snapshot?: SessionSnapshot; revision?: string } & SessionReadPlan)
-  | ({ kind: 'loadingHead'; snapshot?: SessionSnapshot } & SessionReadPlan)
+  | { kind: 'extending'; snapshot: SessionSnapshot }
+  | { kind: 'loadingHead'; snapshot?: SessionSnapshot; retry?: SessionRetry; extend: boolean }
   | (SessionRetry & { snapshot?: SessionSnapshot });
 
 const sessionsByHost = signal<Record<string, SessionWindow>>({});
@@ -211,65 +206,46 @@ function setWindow(rootId: string, window: SessionWindow) {
   sessionsByHost.update((prev) => ({ ...prev, [rootId]: window }));
 }
 
-function refreshPlan(previous?: SessionWindow): SessionReadPlan {
-  if (previous?.kind === 'reading' || previous?.kind === 'loadingHead') {
-    return { limit: previous.limit, retry: previous.retry };
-  }
-  if (!previous) return { limit: 1 };
-  const { snapshot, ...state } = previous;
-  return {
-    limit: snapshot?.catalog.pages ?? 1,
-    retry: state.kind === 'ready' ? undefined : state,
-  };
+function pendingRetry(window?: SessionWindow) {
+  if (window?.kind === 'loadingHead') return window.retry;
+  if (window?.kind === 'failed' || window?.kind === 'interrupted') return window;
 }
 
-function publishCatalog(rootId: string, snapshot: SessionSnapshot, retry?: SessionRetry) {
-  setWindow(
-    rootId,
-    retry && retry.limit > snapshot.catalog.pages && snapshot.catalog.after !== null
-      ? { ...retry, snapshot }
-      : { kind: 'ready', snapshot },
-  );
-}
-
-async function readSessionWindow(
+function sessionSnapshot(
   rootId: string,
   hostName: string,
-  start: CatalogStart,
-  plan: SessionReadPlan,
-) {
+  catalog: CatalogWindow,
+): SessionSnapshot {
+  return {
+    catalog,
+    items: catalog.sessions.map((session) => ({
+      key: rootId + '::' + session.id,
+      rootId,
+      hostName,
+      session,
+    })),
+  };
+}
+
+async function extendSessionWindow(rootId: string, hostName: string, snapshot: SessionSnapshot) {
   const sub = activeSubscriptions.get(rootId);
   if (!sub || activeHostInfo(rootId)?.generation !== sub.connectionGeneration) return;
-  const snapshot = sessionsByHost()[rootId]?.snapshot;
-  const window: SessionWindow = {
-    kind: 'reading',
-    snapshot,
-    revision: start.kind === 'head' ? start.page?.revision : start.window.revision,
-    ...plan,
-  };
+  const window = { kind: 'extending', snapshot } as const;
   setWindow(rootId, window);
   const current = () =>
     sessionsByHost()[rootId] === window &&
     activeHostInfo(rootId)?.generation === sub.connectionGeneration;
   try {
-    const catalog = await readCatalog(rootId, sessionFilter(), current, plan.limit, start);
-    if (!catalog || !current()) return;
-    if (catalog.revision !== window.revision) sub.headRequest = undefined;
-    const items = catalog.sessions.map((session) => ({
-      key: rootId + '::' + session.id,
-      rootId,
-      hostName,
-      session,
-    }));
-    publishCatalog(rootId, { catalog, items }, plan.retry);
-  } catch (cause) {
-    if (!current()) return;
-    setWindow(rootId, {
-      kind: 'failed',
-      snapshot,
-      limit: plan.retry?.limit ?? plan.limit,
-      error: errorMessage(cause),
+    const catalog = await readCatalog(rootId, sessionFilter(), current, {
+      kind: 'extend',
+      window: snapshot.catalog,
     });
+    if (!catalog || !current()) return;
+    if (catalog.revision !== snapshot.catalog.revision) sub.headRequest = undefined;
+    setWindow(rootId, { kind: 'ready', snapshot: sessionSnapshot(rootId, hostName, catalog) });
+  } catch (cause) {
+    if (current())
+      setWindow(rootId, { kind: 'failed', snapshot, extension: true, error: errorMessage(cause) });
   }
 }
 
@@ -307,7 +283,7 @@ export function watchSideQuestions(item: ScopedSession, enabled: () => boolean) 
         const request = ++epoch;
         const current = () =>
           epoch === request && activeHostInfo(rootId)?.generation === generation;
-        void readCatalog(rootId, 'all', current, Infinity, { kind: 'head', page }, scope).then(
+        void readCatalog(rootId, 'all', current, { kind: 'head', page }, scope).then(
           (catalog) => {
             if (!catalog || !current()) return;
             sessions.set(
@@ -341,20 +317,36 @@ const errorMessage = (cause: unknown) => (cause instanceof Error ? cause.message
 
 function applySessionPage(rootId: string, hostName: string, page: AgentSessionPage) {
   const previous = sessionsByHost()[rootId];
-  if (previous?.kind === 'reading' && previous.revision === page.revision) return;
-  const snapshot = previous?.snapshot;
-  // A background head refresh may update the committed range, but cannot
-  // authorize the extra page of a failed or interrupted extension.
-  const plan = refreshPlan(previous);
-  if (
-    snapshot &&
-    snapshot.catalog.revision === page.revision &&
-    snapshot.catalog.pages >= plan.limit
-  ) {
-    if (previous?.kind !== 'ready') publishCatalog(rootId, snapshot, plan.retry);
+  const cached = previous?.snapshot;
+  const sameRevision = cached && cached.catalog.revision === page.revision;
+  if (sameRevision && (previous?.kind === 'extending' || previous?.kind === 'ready')) return;
+  // The push is a complete head, not a delta. No row or cursor in an older
+  // suffix is guaranteed to survive a deletion, insertion or reorder.
+  let snapshot: SessionSnapshot;
+  try {
+    snapshot = sameRevision ? cached : sessionSnapshot(rootId, hostName, catalogHead(page));
+  } catch (cause) {
+    setWindow(rootId, {
+      kind: 'failed',
+      snapshot: previous?.snapshot,
+      extension:
+        previous?.kind === 'extending' ||
+        (previous?.kind === 'loadingHead' && previous.extend) ||
+        Boolean(pendingRetry(previous)?.extension),
+      error: errorMessage(cause),
+    });
     return;
   }
-  return readSessionWindow(rootId, hostName, { kind: 'head', page }, plan);
+  const retry = pendingRetry(previous);
+  if (snapshot.catalog.after !== null) {
+    if (previous?.kind === 'loadingHead' && previous.extend)
+      return extendSessionWindow(rootId, hostName, snapshot);
+    if (retry?.extension) {
+      setWindow(rootId, { ...retry, snapshot });
+      return;
+    }
+  }
+  setWindow(rootId, { kind: 'ready', snapshot });
 }
 
 export const scopedSessionLoad = computed(() => {
@@ -372,7 +364,7 @@ export const scopedSessionLoad = computed(() => {
     if (!connection || !hasAgentEndpoint(connection)) continue;
     if (window?.kind === 'failed') error ??= window.error;
     else if (!window?.snapshot) loading = true;
-    else if (window.kind === 'loadingHead' || window.kind === 'reading') refreshing = true;
+    else if (window.kind === 'loadingHead' || window.kind === 'extending') refreshing = true;
     const sub = activeSubscriptions.get(rootId);
     if (sub?.connectionGeneration === connection.generation) error ??= sub.catalogWatchError();
   }
@@ -392,28 +384,22 @@ function scopedWindows() {
 
 export const hasMoreSessions = () =>
   scopedWindows().some(({ window }) => window.snapshot?.catalog.after != null);
-const extendableCatalog = (window: SessionWindow) =>
-  window.kind === 'ready' && window.snapshot.catalog.after !== null
-    ? window.snapshot.catalog
-    : undefined;
+const extendableSnapshot = (window: SessionWindow) =>
+  window.kind === 'ready' && window.snapshot.catalog.after !== null ? window.snapshot : undefined;
 export const canLoadMoreSessions = () =>
-  scopedWindows().some(({ window }) => extendableCatalog(window) !== undefined);
+  scopedWindows().some(({ window }) => extendableSnapshot(window) !== undefined);
 export const loadingMoreSessions = () =>
-  scopedWindows().some(({ window }) => window.kind === 'reading' || window.kind === 'loadingHead');
+  scopedWindows().some(
+    ({ window }) => window.kind === 'extending' || window.kind === 'loadingHead',
+  );
 export const sessionPaginationFailed = () =>
   scopedWindows().some(({ window }) => window.kind === 'failed' || window.kind === 'interrupted');
 
 export async function loadMoreSessions() {
   await Promise.all(
     scopedWindows().map(({ host: { rootId, hostName }, window }) => {
-      const catalog = extendableCatalog(window);
-      if (catalog)
-        return readSessionWindow(
-          rootId,
-          hostName,
-          { kind: 'extend', window: catalog },
-          { limit: catalog.pages + 1 },
-        );
+      const snapshot = extendableSnapshot(window);
+      if (snapshot) return extendSessionWindow(rootId, hostName, snapshot);
     }),
   );
 }
@@ -462,12 +448,15 @@ export async function refreshHostSessions(rootId: string, hostName: string, retr
     activeSubscriptions.get(rootId) === sub &&
     activeHostInfo(rootId)?.generation === sub.connectionGeneration;
   const previous = sessionsByHost()[rootId];
-  if (previous?.kind !== 'reading') {
-    const plan = refreshPlan(previous);
+  if (previous?.kind !== 'extending') {
+    const pending = pendingRetry(previous);
     setWindow(rootId, {
       kind: 'loadingHead',
       snapshot: previous?.snapshot,
-      ...(retry && plan.retry ? { limit: plan.retry.limit } : plan),
+      retry: retry ? undefined : pending,
+      extend:
+        (previous?.kind === 'loadingHead' && previous.extend) ||
+        (retry && Boolean(pending?.extension)),
     });
   }
   const filter = sessionFilter();
@@ -484,7 +473,7 @@ export async function refreshHostSessions(rootId: string, hostName: string, retr
           setWindow(rootId, {
             kind: 'failed',
             snapshot: window.snapshot,
-            limit: window.retry?.limit ?? window.limit,
+            extension: window.retry?.extension ?? window.extend,
             error: errorMessage(cause),
           });
         } else {
@@ -752,9 +741,11 @@ export function startSessionsStore() {
       sub.stopCatalog?.();
       sub.stopBot();
       const window = untracked(() => sessionsByHost()[rootId]);
-      if (window?.kind === 'reading' || window?.kind === 'loadingHead') {
+      if (window?.kind === 'extending' || window?.kind === 'loadingHead') {
         setWindow(rootId, {
-          ...(window.retry ?? { kind: 'interrupted', limit: window.limit }),
+          ...(window.kind === 'loadingHead' && window.retry
+            ? window.retry
+            : { kind: 'interrupted', extension: window.kind === 'extending' || window.extend }),
           snapshot: window.snapshot,
         });
       }

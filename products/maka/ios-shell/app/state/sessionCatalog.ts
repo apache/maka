@@ -94,10 +94,19 @@ export interface CatalogWindow {
   sessions: AgentSession[];
   after: string | null;
   seen: ReadonlySet<string>;
-  pages: number;
 }
 
-export type CatalogStart =
+export function catalogHead(page: AgentSessionPage): CatalogWindow {
+  const seen = new Set<string>();
+  return {
+    revision: page.revision,
+    sessions: page.sessions,
+    after: pageCursor(page, seen),
+    seen,
+  };
+}
+
+type CatalogStart =
   | { kind: 'head'; page?: AgentSessionPage }
   | { kind: 'extend'; window: CatalogWindow };
 
@@ -105,7 +114,6 @@ export async function readCatalog(
   rootId: string,
   filter: CatalogFilter,
   current: () => boolean,
-  limit: number,
   start: CatalogStart,
   scope?: CatalogScope,
 ): Promise<CatalogWindow | undefined> {
@@ -118,22 +126,25 @@ export async function readCatalog(
       if (!current()) return;
       const rows = new Map(head.sessions.map((session) => [session.id, session]));
       const seen = new Set(start.kind === 'extend' ? start.window.seen : undefined);
-      let pages = start.kind === 'extend' ? start.window.pages : 1;
       const revision = head.revision;
       let after = pageCursor(head, seen);
-      while (after !== null && pages < limit) {
+      while (after !== null) {
         seen.add(after);
         const next = await nextSessionPage(rootId, filter, revision, after, scope);
         if (!current()) return;
         for (const session of next.sessions) rows.set(session.id, session);
         after = pageCursor(next, seen);
-        pages++;
+        if (start.kind === 'extend') break;
       }
-      return { revision, sessions: [...rows.values()], after, seen, pages };
+      return { revision, sessions: [...rows.values()], after, seen };
     } catch (cause) {
       if (!current()) return;
       if (attempt !== 0 || !catalogChanged(cause)) throw cause;
       // A new push can supersede this retry; never stitch two revisions together.
+      if (start.kind === 'extend') {
+        const page = await listSessionPage(rootId, filter, scope);
+        return current() ? catalogHead(page) : undefined;
+      }
       start = { kind: 'head' };
     }
   }

@@ -2085,7 +2085,7 @@ async fn stopped_catalog_watch_unsubscribes_when_setup_replies_late() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     fn row(i: usize, title: &str) -> Value {
         json!({
@@ -2172,10 +2172,15 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
     let is_settled = settled.clone();
     let (page_tx, mut page_rx) = mpsc::unbounded_channel();
     let (detail_tx, mut detail_rx) = mpsc::unbounded_channel();
+    let chat_list_calls = Arc::new(AtomicUsize::new(0));
+    let calls = chat_list_calls.clone();
     channel.handle("ios.hostQuery", move |mut call| {
         let data = call.take_data();
         assert_eq!(data["rootId"], "root");
         let input = &data["input"];
+        if data["method"] == "list" && input["filter"] == "all" {
+            calls.fetch_add(1, Ordering::SeqCst);
+        }
         let value = match data["method"].as_str().unwrap() {
             "list" if input["position"]["kind"] == "after" => {
                 if matches!(input["position"]["revision"].as_str(), Some("pending-live" | "pending-burst")) {
@@ -2452,6 +2457,16 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
     );
     app.wait_for("label:Conversation: Needle moved up").unwrap();
 
+    // Two more short continuation pages (the Host may trim a page to fit its
+    // wire budget). Both are committed, not just outstanding RPCs.
+    for i in 33..=34 {
+        app.press("label:Load more chats").unwrap();
+        let (query, reply) = fixture_recv(&mut page_rx).await;
+        assert_eq!(query["input"]["position"]["cursor"], format!("s-{}", i - 1));
+        reply.resolve(json!({"value":page("chats-after-error",
+            &[row(i, "Needle later deleted")], Some(&format!("s-{i}")))}));
+        app.wait_for("label:Load more chats").unwrap();
+    }
     // Swap rows across the boundary while a further page is outstanding.
     assert_eq!(
         app.screen()
@@ -2471,8 +2486,9 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
     let (old_query, old_reply) = fixture_recv(&mut page_rx).await;
     assert_eq!(
         old_query["input"]["position"],
-        json!({"kind":"after","revision":"chats-after-error","cursor":"s-32"})
+        json!({"kind":"after","revision":"chats-after-error","cursor":"s-34"})
     );
+    let calls_before_push = chat_list_calls.load(Ordering::SeqCst);
     let mut new_head = first[..31].to_vec();
     new_head.push(row(32, "Needle moved up in live catalog"));
     push(
@@ -2480,22 +2496,28 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
         chats_watch,
         page("chats-2", &new_head, Some("s-32")),
     );
-    let (new_query, new_reply) = tokio::time::timeout(Duration::from_secs(2), page_rx.recv())
-        .await
-        .unwrap()
+    app.type_text("label:Search chats or projects", "Needle")
         .unwrap();
+    assert!(app.settle());
+    assert_eq!(
+        chat_list_calls.load(Ordering::SeqCst) - calls_before_push,
+        0,
+        "a pushed head triggered a list RPC"
+    );
+    app.wait_for("label:Conversation: Needle moved up in live catalog")
+        .unwrap();
+    for title in ["Needle later deleted", "Needle moved down"] {
+        assert!(!app.screen().matches(&format!("text:{title}")).unwrap());
+    }
+    old_reply.resolve(json!({"value":page("chats-after-error", &[row(35, "Needle stale")], None)}));
+    app.press("label:Load more chats").unwrap();
+    let (new_query, new_reply) = fixture_recv(&mut page_rx).await;
     assert_eq!(
         new_query["input"]["position"],
         json!({"kind":"after","revision":"chats-2","cursor":"s-32"})
     );
-    new_reply.resolve(json!({"value":page("chats-2", &[row(31, "Needle moved down"), row(33, "Newest chat")], None)}));
-    app.wait_for("label:Conversation: Needle moved up in live catalog")
-        .unwrap();
-    old_reply.resolve(json!({"value":page("chats-after-error", &[row(33, "Needle stale")], None)}));
-    assert!(app.settle());
-    app.type_text("label:Search chats or projects", "Needle")
-        .unwrap();
-    app.wait_for("text:Needle moved down").unwrap();
+    new_reply.resolve(json!({"value":page("chats-2", &[row(31, "Needle moved down"), row(36, "Needle inserted")], None)}));
+    app.wait_for("text:Needle inserted").unwrap();
     for label in ["Needle moved up in live catalog", "Needle moved down"] {
         assert_eq!(
             app.screen()
@@ -2536,6 +2558,8 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
         chats_watch,
         page("chats-1", &chats_after_peer, Some("s-31")),
     );
+    app.wait_for("text:Needle moved down").unwrap();
+    app.press("label:Load more chats").unwrap();
     let (_, interrupted) = fixture_recv(&mut page_rx).await;
     let mut offline = snapshot(3, true);
     offline["active"] = Value::Null;
@@ -2543,7 +2567,7 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
     app.send_host_event("ios.hostState", offline).unwrap();
     app.wait_for_gone("label:Loading…", Duration::from_secs(2))
         .unwrap();
-    app.wait_for("label:Conversation: Needle moved up in live catalog")
+    app.wait_for("label:Conversation: Needle moved down")
         .unwrap();
 
     // The new connection can report the same revision as the interrupted read.
@@ -2555,6 +2579,8 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
     for _ in 0..3 {
         fixture_recv(&mut sub_rx).await;
     }
+    app.wait_for("id:chat-catalog >> label:Retry").unwrap();
+    app.press("id:chat-catalog >> label:Retry").unwrap();
     let (continuation, resumed) = fixture_recv(&mut page_rx).await;
     assert_eq!(
         continuation["input"]["position"],
@@ -2663,9 +2689,26 @@ async fn reconnect_refresh_preserves_a_failed_catalog_extension_until_retry() {
         input["position"],
         json!({"kind":"after","revision":"reconnected","cursor":"updated"})
     );
-    extension.resolve(page("reconnected", "next", "Second page", None));
+    extension.resolve(page("reconnected", "next", "Second page", Some("next")));
     app.wait_for("label:Conversation: Second page").unwrap();
     assert!(!app.screen().matches("label:Retry").unwrap());
+
+    // A revision conflict on After can arrive before the subscription's head.
+    app.press("label:Load more chats").unwrap();
+    let (input, stale) = fixture_recv(&mut requests).await;
+    assert_eq!(input["position"]["cursor"], "next");
+    stale.reject("Host rejected call or control request: agent_catalog_changed");
+    let (input, recovery) = fixture_recv(&mut requests).await;
+    assert_eq!(input["position"]["kind"], "start");
+    recovery.resolve(page("changed", "new", "Replacement head", Some("new")));
+    app.wait_for("label:Conversation: Replacement head")
+        .unwrap();
+    app.wait_for("label:Load more chats").unwrap();
+    assert!(!app.screen().matches("text:Second page").unwrap());
+    assert!(
+        requests.try_recv().is_err(),
+        "conflict replayed an old page"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

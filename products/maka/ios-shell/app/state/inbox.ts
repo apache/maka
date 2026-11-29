@@ -169,7 +169,7 @@ async function drainInbox(host: InboxHost) {
     const flight: NonNullable<InboxHost['flight']> = { hint, dismissed: new Set() };
     host.flight = flight;
     try {
-      const catalog = await readCatalog(rootId, 'needs_you', () => current(host), Infinity, {
+      const catalog = await readCatalog(rootId, 'needs_you', () => current(host), {
         kind: 'head',
       });
       if (!catalog || !current(host)) return;
