@@ -36,7 +36,6 @@ import {
   token,
   windowSize,
   type Accessor,
-  type JSX,
   type InputRef,
   type JSX,
   type ListRef,
@@ -770,7 +769,8 @@ export function ChatScreen(
     delivery: SendDelivery = 'steer',
     target?: NonNullable<ReturnType<typeof ctrl.runTarget>>,
   ) => {
-    if (!props.active() || composing() || (sideDraft ? !sideDraft.canSend() : !ctrl.canDeliver())) return;
+    if (!props.active() || composing() || (sideDraft ? !sideDraft.canSend() : !ctrl.canDeliver()))
+      return;
     if (sideDraft) void sideDraft.submit();
     else
       void ctrl.sendMessage(delivery, target).then((sent) => {
@@ -1675,7 +1675,6 @@ export function ChatScreen(
       </MenuButton>
     </View>
   );
-
 
   return (
     <NavPage
