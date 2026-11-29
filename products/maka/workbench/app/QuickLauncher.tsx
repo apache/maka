@@ -888,12 +888,17 @@ export function Launcher(props: {
     failure.set(null);
     props.page.set(tool);
   };
+  let returningFromSettings = false;
+  const closeSettings = () => {
+    returningFromSettings = true;
+    props.page.set(null);
+  };
   return (
     <View style={frameStyle()}>
       <If
         when={props.page() === null}
         else={
-          <QuickSettings quick={quick} tool={props.page()!} back={() => props.page.set(null)} />
+          <QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />
         }
       >
         <View style={quickBarStyle}>
@@ -921,6 +926,12 @@ export function Launcher(props: {
             {() => (
               <Input
                 ref={input.set}
+                onLayout={() => {
+                  if (!returningFromSettings) return;
+                  returningFromSettings = false;
+                  popup.focus();
+                  refocus();
+                }}
                 submitBehavior="submit"
                 autoFocus
                 accessibilityLabel={placeholder()}

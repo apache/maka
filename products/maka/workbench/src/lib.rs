@@ -2734,6 +2734,10 @@ mod tests {
         app.press_key("enter").unwrap();
         app.wait_for("text:Alpha plugin preferences").unwrap();
         app.press_key("escape").unwrap();
+        app.press_key("x").unwrap();
+        app.wait_for("text:Alphax").unwrap();
+        app.press_key("backspace").unwrap();
+        app.press_key("down").unwrap();
         app.press_key("mod+k").unwrap();
         app.compose("label:Search actions", "she").unwrap();
         app.press_key("down").unwrap();
