@@ -142,7 +142,8 @@ pub(super) struct Cache {
     final_attempt: Option<maka_agent_facts::durable::ModelAttemptId>,
     executor: Option<maka_agent_state::session_history::ExecutorTranscript>,
     views: std::collections::BTreeMap<RunId, maka_agent_state::fold::RunView>,
-    tools: std::collections::BTreeMap<ToolScope, Option<wire::Tool>>,
+    tools: std::collections::BTreeMap<ToolScope, Option<(wire::Tool, Option<wire::HistoryOrder>)>>,
+    step_groups: Vec<(Option<TurnKey>, StepGroupExtent)>,
     completed: std::collections::BTreeMap<RunId, Option<CompletedWork>>,
     folded_work: std::collections::BTreeMap<RunId, wire::FoldedWork>,
     pub chat: bool,
@@ -510,7 +511,21 @@ pub(super) enum Shape {
     Groups {
         cursor: bool,
     },
+    /// Raw consecutive steps of one turn, used to collect a group before summarizing.
+    GroupMembers,
+    /// Visible steps belonging to the work group at the anchor.
     Steps,
+}
+struct StepGroupExtent {
+    start: wire::HistoryRowAddress,
+    start_order: wire::HistoryOrder,
+    end_order: wire::HistoryOrder,
+    bounded: bool,
+}
+fn order_cmp(left: &wire::HistoryOrder, right: &wire::HistoryOrder) -> std::cmp::Ordering {
+    left.path
+        .cmp(&right.path)
+        .then(left.item_index.cmp(&right.item_index))
 }
 #[expect(
     clippy::too_many_arguments,
@@ -565,6 +580,7 @@ async fn scan_window(
     let mut first = true;
     let mut may_backfill = origin.is_some();
     let mut steps_turn = None;
+    let mut step_group: Option<usize> = None;
     let mut skip_turn: Option<Option<TurnKey>> = None;
     let mut pending: Option<(Option<TurnKey>, Vec<Selected>, bool)> = None;
     loop {
@@ -631,6 +647,78 @@ async fn scan_window(
                 .map_err(|e| e.to_string())?
         };
         let mut positions = positions.into_iter().peekable();
+        if shape == Shape::Steps && reverse {
+            // Advance the group extent across the already-fetched reverse batch first
+            // so in-batch calls and boundaries resolve without redundant fallback scans.
+            let mut batch_steps = Vec::new();
+            let mut hit_boundary = false;
+            while let Some(qualified) = positions.next() {
+                if stop.is_cancelled() {
+                    return Err("agent_history_cancelled".into());
+                }
+                let item = match &qualified.address {
+                    wire::HistoryRowAddress::Live { sequence, fact, .. } => {
+                        let item = if positions.peek().and_then(live_sequence) == Some(*sequence) {
+                            live.get(sequence).cloned()
+                        } else {
+                            live.remove(sequence)
+                        };
+                        SourceItem::Canonical(
+                            item.filter(|item| item.recorded.id == *fact)
+                                .ok_or("agent_history_source_missing")?,
+                        )
+                    }
+                    address => tree.item(address).await.map_err(|e| e.to_string())?,
+                };
+                if let SourceItem::Canonical(item) = &item
+                    && !projection::visible(&item.recorded.fact)
+                {
+                    continue;
+                }
+                let row =
+                    project_item(tree, &qualified.address, qualified.order, item, cache, stop)
+                        .await?;
+                if !row.row.visible
+                    || (!include_thinking && row.row.chunk.field == wire::HistoryField::Thinking)
+                    || (matches!(qualified.address, wire::HistoryRowAddress::Live { .. })
+                        && folded.is_some_and(|(run, _)| qualified.run == Some(run))
+                        && row.row.chunk.role == wire::Role::Assistant
+                        && !row.row.chunk.final_output)
+                {
+                    continue;
+                }
+                let key = turn_key(&row.row.chunk);
+                if !step(&row.row.chunk) || *steps_turn.get_or_insert_with(|| key.clone()) != key {
+                    if let Some(extent) = step_group {
+                        cache.step_groups[extent].1.bounded = true;
+                    }
+                    hit_boundary = true;
+                    break;
+                }
+                let extent = record_step_group(
+                    cache,
+                    &mut step_group,
+                    &key,
+                    &row.row.chunk.position,
+                    &row.row.chunk.order,
+                );
+                batch_steps.push((row, extent, key));
+            }
+            if !full && let Some(extent) = step_group {
+                cache.step_groups[extent].1.bounded = true;
+            }
+            for (mut row, extent, key) in batch_steps {
+                if keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
+                    rows.push(row);
+                    if rows.len() >= limit {
+                        return Ok(rows);
+                    }
+                }
+            }
+            if hit_boundary {
+                return Ok(rows);
+            }
+        }
         while let Some(qualified) = positions.next() {
             if stop.is_cancelled() {
                 return Err("agent_history_cancelled".into());
@@ -654,7 +742,7 @@ async fn scan_window(
             {
                 continue;
             }
-            let row =
+            let mut row =
                 project_item(tree, &qualified.address, qualified.order, item, cache, stop).await?;
             if !row.row.visible
                 || (!include_thinking && row.row.chunk.field == wire::HistoryField::Thinking)
@@ -668,10 +756,27 @@ async fn scan_window(
             let step = step(&row.row.chunk);
             match shape {
                 Shape::Rows => rows.push(row),
+                Shape::GroupMembers => {
+                    let key = turn_key(&row.row.chunk);
+                    if !step || *steps_turn.get_or_insert_with(|| key.clone()) != key {
+                        return Ok(rows);
+                    }
+                    rows.push(row);
+                }
                 Shape::Steps => {
                     let key = turn_key(&row.row.chunk);
                     if !step || *steps_turn.get_or_insert_with(|| key.clone()) != key {
                         return Ok(rows);
+                    }
+                    let extent = record_step_group(
+                        cache,
+                        &mut step_group,
+                        &key,
+                        &row.row.chunk.position,
+                        &row.row.chunk.order,
+                    );
+                    if !keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
+                        continue;
                     }
                     rows.push(row);
                 }
@@ -748,6 +853,9 @@ async fn scan_window(
             continue;
         }
         if !full {
+            if reverse && let Some(extent) = step_group {
+                cache.step_groups[extent].1.bounded = true;
+            }
             if let Some((_, members, extend)) = pending.take() {
                 rows.extend(
                     group(
@@ -825,7 +933,7 @@ async fn group(
             usize::MAX,
             cache,
             None,
-            Shape::Steps,
+            Shape::GroupMembers,
             stop,
         )
         .await?;
@@ -860,26 +968,7 @@ async fn group(
         {
             pair(tree, member, cache, stop).await?;
         }
-        if member.row.chunk.field == wire::HistoryField::Thinking
-            && matches!(member.row.body, projection::Body::Field(_))
-        {
-            let RenderedExcerpt {
-                offset,
-                total,
-                text,
-                ..
-            } = display(
-                member,
-                wire::HistoryView::Chat,
-                SourcePosition::Start,
-                4096,
-                stop,
-            )
-            .await?;
-            if offset + text.len() as u64 >= total && text.trim().is_empty() {
-                member.row.body = projection::Body::Empty;
-            }
-        }
+        let _ = is_empty_thinking(member, stop).await?;
     }
     Ok(summarize(members))
 }
@@ -1092,9 +1181,210 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
         },
     })
 }
+async fn keep_step_in_group(
+    tree: &SourceTree,
+    row: &mut Selected,
+    extent: usize,
+    turn: &Option<TurnKey>,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    if is_empty_thinking(row, stop).await? {
+        return Ok(false);
+    }
+    // A tool return whose call lies outside this group belongs to the call's group.
+    if matches!(row.item, SourceItem::Canonical(_))
+        && row
+            .row
+            .chunk
+            .tool
+            .as_ref()
+            .is_some_and(|tool| tool.call.is_none())
+    {
+        let Some(call_order) = pair_with_call_order(tree, row, cache, stop).await? else {
+            return Ok(false);
+        };
+        if !call_in_group(tree, extent, &call_order, turn, cache, stop).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+async fn is_empty_thinking(
+    selected: &mut Selected,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    if selected.row.chunk.tool.is_some() || selected.row.chunk.field != wire::HistoryField::Thinking
+    {
+        return Ok(false);
+    }
+    if matches!(selected.row.body, projection::Body::Field(_)) {
+        let RenderedExcerpt {
+            offset,
+            total,
+            text,
+            ..
+        } = display(
+            selected,
+            wire::HistoryView::Chat,
+            SourcePosition::Start,
+            4096,
+            stop,
+        )
+        .await?;
+        if offset + text.len() as u64 >= total && text.trim().is_empty() {
+            selected.row.body = projection::Body::Empty;
+        }
+    }
+    Ok(match &selected.row.body {
+        projection::Body::Empty => true,
+        projection::Body::Text(body) => body.chunks().all(|text| text.trim().is_empty()),
+        projection::Body::Field(_) => false,
+    })
+}
+fn record_step_group(
+    cache: &mut Cache,
+    slot: &mut Option<usize>,
+    turn: &Option<TurnKey>,
+    position: &wire::HistoryRowAddress,
+    order: &wire::HistoryOrder,
+) -> usize {
+    let index = *slot.get_or_insert_with(|| {
+        if let Some(existing) = cache.step_groups.iter().position(|(key, extent)| {
+            key == turn
+                && order_cmp(order, &extent.start_order).is_ge()
+                && order_cmp(order, &extent.end_order).is_le()
+        }) {
+            return existing;
+        }
+        let next = cache.step_groups.len();
+        cache.step_groups.push((
+            turn.clone(),
+            StepGroupExtent {
+                start: position.clone(),
+                start_order: order.clone(),
+                end_order: order.clone(),
+                bounded: false,
+            },
+        ));
+        next
+    });
+    let extent = &mut cache.step_groups[index].1;
+    if order_cmp(order, &extent.start_order).is_lt() {
+        extent.start = position.clone();
+        extent.start_order = order.clone();
+    }
+    if order_cmp(order, &extent.end_order).is_gt() {
+        extent.end_order = order.clone();
+    }
+    index
+}
+async fn call_in_group(
+    tree: &SourceTree,
+    extent_idx: usize,
+    call_order: &wire::HistoryOrder,
+    turn: &Option<TurnKey>,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    {
+        let extent = &cache.step_groups[extent_idx].1;
+        if order_cmp(call_order, &extent.end_order).is_gt() {
+            return Ok(false);
+        }
+        if order_cmp(call_order, &extent.start_order).is_ge() {
+            return Ok(true);
+        }
+        if extent.bounded {
+            return Ok(false);
+        }
+    }
+    let mut bound = cache.step_groups[extent_idx].1.start.clone();
+    loop {
+        // Non-step group boundaries and tool calls are never internal thinking rows.
+        let mut positions = tree
+            .transcript_positions(Some(bound.clone()), true, false, 32, None)
+            .await
+            .map_err(|error| error.to_string())?;
+        let full = positions.len() == 32;
+        let last = positions.last().map(|row| row.address.clone());
+        if positions.first().is_some_and(|row| row.address == bound) {
+            positions.remove(0);
+        }
+        let live_sequence = |row: &QualifiedRow| match row.address {
+            wire::HistoryRowAddress::Live { sequence, .. } => Some(sequence),
+            _ => None,
+        };
+        let mut sequences: Vec<_> = positions.iter().filter_map(live_sequence).collect();
+        sequences.dedup();
+        let mut live = if sequences.is_empty() {
+            Default::default()
+        } else {
+            let data::DataSource::Live { history, cut } = tree
+                .source_for_path(&[], None)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                return Err("agent_history_live_source_missing".into());
+            };
+            history
+                .items(&cut, sequences)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        let mut positions = positions.into_iter().peekable();
+        while let Some(qualified) = positions.next() {
+            if stop.is_cancelled() {
+                return Err("agent_history_cancelled".into());
+            }
+            let item = match &qualified.address {
+                wire::HistoryRowAddress::Live { sequence, fact, .. } => {
+                    let item = if positions.peek().and_then(live_sequence) == Some(*sequence) {
+                        live.get(sequence).cloned()
+                    } else {
+                        live.remove(sequence)
+                    };
+                    SourceItem::Canonical(
+                        item.filter(|item| item.recorded.id == *fact)
+                            .ok_or("agent_history_source_missing")?,
+                    )
+                }
+                address => tree.item(address).await.map_err(|e| e.to_string())?,
+            };
+            if let SourceItem::Canonical(item) = &item
+                && !projection::visible(&item.recorded.fact)
+            {
+                continue;
+            }
+            let prev =
+                project_item(tree, &qualified.address, qualified.order, item, cache, stop).await?;
+            if !prev.row.visible {
+                continue;
+            }
+            if !step(&prev.row.chunk) || turn_key(&prev.row.chunk) != *turn {
+                cache.step_groups[extent_idx].1.bounded = true;
+                return Ok(false);
+            }
+            let extent = &mut cache.step_groups[extent_idx].1;
+            if order_cmp(&prev.row.chunk.order, &extent.start_order).is_lt() {
+                extent.start = prev.row.chunk.position.clone();
+                extent.start_order = prev.row.chunk.order.clone();
+            }
+            if order_cmp(&extent.start_order, call_order).is_le() {
+                return Ok(true);
+            }
+        }
+        if !full {
+            cache.step_groups[extent_idx].1.bounded = true;
+            return Ok(order_cmp(&cache.step_groups[extent_idx].1.start_order, call_order).is_le());
+        }
+        bound = last.expect("full page has last row");
+    }
+}
 #[derive(Default)]
 struct Pairing {
     call: Option<wire::RowPosition>,
+    call_order: Option<wire::HistoryOrder>,
     rank: (bool, u8),
 }
 impl Pairing {
@@ -1111,6 +1401,7 @@ impl Pairing {
                 return false;
             }
             self.call = Some(call.position.clone());
+            self.call_order = Some(selected.row.chunk.order.clone());
             paired.call = Some(call.clone());
         }
         let rank = match &selected.item {
@@ -1160,12 +1451,21 @@ pub(super) async fn pair(
     cache: &mut Cache,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
+    let _ = pair_with_call_order(tree, row, cache, stop).await?;
+    Ok(())
+}
+async fn pair_with_call_order(
+    tree: &SourceTree,
+    row: &mut Selected,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<wire::HistoryOrder>, String> {
     let Some(tool) = &row.row.chunk.tool else {
-        return Ok(());
+        return Ok(None);
     };
     // Imported claims have their own recorded association, not native tool locators.
     if !matches!(row.item, SourceItem::Canonical(_)) {
-        return Ok(());
+        return Ok(None);
     }
     let address = &row.row.chunk.position;
     let key = (
@@ -1173,15 +1473,20 @@ pub(super) async fn pair(
         snapshot_id(address),
         tool.tool_use_id.clone(),
     );
-    if let Some(paired) = cache.tools.get(&key) {
-        if let Some(paired) = paired {
+    if let Some(cached) = cache.tools.get(&key) {
+        if let Some((paired, call_order)) = cached {
             row.row.chunk.tool = Some(paired.clone());
+            return Ok(call_order.clone());
         }
-        return Ok(());
+        return Ok(None);
     }
     let id = tool.tool_use_id.clone();
     let mut paired = tool.clone();
-    let mut pairing = Pairing::default();
+    let mut pairing = Pairing {
+        call: tool.call.as_ref().map(|call| call.position.clone()),
+        call_order: tool.call.as_ref().map(|_| row.row.chunk.order.clone()),
+        rank: (false, 0),
+    };
     let mut after = None;
     loop {
         let positions = tree
@@ -1205,13 +1510,14 @@ pub(super) async fn pair(
             }
             if !pairing.absorb(&mut paired, &selected) {
                 cache.tools.insert(key, None);
-                return Ok(());
+                return Ok(None);
             }
         }
     }
+    let call_order = pairing.call_order;
     row.row.chunk.tool = Some(paired.clone());
-    cache.tools.insert(key, Some(paired));
-    Ok(())
+    cache.tools.insert(key, Some((paired, call_order.clone())));
+    Ok(call_order)
 }
 pub(super) fn display_field(row: &projection::Row, view: wire::HistoryView) -> Option<SourceField> {
     if view == wire::HistoryView::Text

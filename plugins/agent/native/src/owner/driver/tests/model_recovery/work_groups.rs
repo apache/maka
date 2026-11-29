@@ -228,7 +228,7 @@ async fn work_groups_page_cleanly_across_skipped_leading_steps() -> TestResult<(
         assert!(before_g1["before"].is_null(), "{before_g1}");
 
         let before_g2 = history(
-            through,
+            through.clone(),
             json!({
                 "kind": "before",
                 "cursor": {"position": g2["position"], "field": g2["field"], "offset": 0},
@@ -244,6 +244,261 @@ async fn work_groups_page_cleanly_across_skipped_leading_steps() -> TestResult<(
         assert_eq!(
             before_g2["chunks"][1]["position"], g1["position"],
             "{before_g2}"
+        );
+
+        let g1_steps = history(
+            through.clone(),
+            json!({"kind": "row", "position": g1["position"], "field": g1["field"]}),
+            "steps",
+        )
+        .await?;
+        let g1_rev = history(
+            through.clone(),
+            json!({"kind": "row_end", "position": g1["work"]["end"]["position"], "field": g1["work"]["end"]["field"]}),
+            "steps",
+        )
+        .await?;
+        assert_eq!(g1_steps["chunks"], g1_rev["chunks"], "{g1_steps} vs {g1_rev}");
+        assert!(g1_steps["before"].is_null(), "{g1_steps}");
+        assert!(g1_steps["after"].is_null(), "{g1_steps}");
+        assert_eq!(g1_steps["chunks"].as_array().unwrap().len(), 1, "{g1_steps}");
+        assert_eq!(
+            g1_steps["chunks"][0]["tool"]["toolUseId"],
+            g1["work"]["firstToolUseId"],
+            "{g1_steps}"
+        );
+
+        let g2_steps = history(
+            through.clone(),
+            json!({"kind": "row", "position": g2["position"], "field": g2["field"]}),
+            "steps",
+        )
+        .await?;
+        let g2_rev = history(
+            through,
+            json!({"kind": "row_end", "position": g2["work"]["end"]["position"], "field": g2["work"]["end"]["field"]}),
+            "steps",
+        )
+        .await?;
+        assert_eq!(g2_steps["chunks"], g2_rev["chunks"], "{g2_steps} vs {g2_rev}");
+        assert!(g2_steps["before"].is_null(), "{g2_steps}");
+        assert!(g2_steps["after"].is_null(), "{g2_steps}");
+        assert!(
+            g2_steps["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|chunk| chunk["tool"]["toolUseId"] != g1["work"]["firstToolUseId"]),
+            "g2 steps must not include t1's cross-group return: {g2_steps}"
+        );
+        assert!(
+            g2_steps["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|chunk| chunk["tool"]["toolUseId"] == g2["work"]["firstToolUseId"]),
+            "{g2_steps}"
+        );
+        Ok(())
+    })
+    .await;
+    let errors = tokio::time::timeout(Duration::from_secs(30), rig.finish()).await?;
+    result??;
+    assert!(errors.is_empty(), "cleanup: {errors:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_group_steps_exclude_cross_group_returns_in_middle_and_tail() -> TestResult<()> {
+    use maka_agent_facts::executor::{Output, Selection, Settings};
+
+    let mut rig = Rig::new()?;
+    let result: Result<TestResult<()>, _> = tokio::time::timeout(Duration::from_secs(30), async {
+        let session = rig.start().await?;
+        rig.assemble(&session).await?;
+        let driver = rig.driver.as_ref().unwrap();
+        let original = driver
+            .state
+            .frontier(driver.access.execution().run_id)
+            .await?;
+        let mut spec = original.spec.clone();
+        let selection = Selection {
+            executor: "external".into(),
+            settings: Settings {
+                runtime: Some("antigravity".into()),
+                ..Settings::default()
+            },
+        };
+        let descriptor = ContentBlob::json(&json!({
+            "selection": selection, "import": "fixture", "member": 0, "basis": "fixture"
+        }))?;
+        let mut contents = vec![descriptor.clone()];
+        for reference in [&spec.input, &spec.system_prompt, &spec.tool_selection] {
+            contents.push(ContentBlob::new(
+                driver
+                    .state
+                    .content(original.run, reference.clone())
+                    .await?,
+            ));
+        }
+        spec.turn_id = Uuid::new_v4().to_string();
+        spec.trigger = Trigger::Message {
+            message_id: Uuid::new_v4().to_string(),
+        };
+        spec.backend = BackendSpec::Executor {
+            selection,
+            descriptor: descriptor.reference().clone(),
+        };
+        let admitted = driver
+            .state
+            .admit(Admission::new(spec, at(), contents))
+            .await?;
+        let run = admitted.facts[0].run;
+        let claim = driver.state.claim(run).await?;
+        let task = ExternalTaskId::new();
+        let view = driver.state.frontier(run).await?;
+        let mut index = 0u64;
+        let mut obs = |output: Output| {
+            let current = index;
+            index += 1;
+            Fact::ExternalTaskObserved {
+                task,
+                index: current,
+                model_time_ms: None,
+                output,
+            }
+        };
+        // Group 1 starts c0/c1/c2 before assistant commentary closes Group 1.
+        // Group 2 has leading return (c0) -> thought -> middle return (c1) -> own tool (c3) -> tail return (c2).
+        let facts = vec![
+            Fact::ExternalTaskPrepared {
+                task,
+                descriptor: descriptor.reference().clone(),
+                live_workspace: true,
+            },
+            Fact::ExternalTaskAdmitted { task },
+            obs(Output::ToolStart {
+                tool_call_id: "c0".into(),
+                name: "run_command".into(),
+                input: json!({"CommandLine": "cargo clippy"}),
+            }),
+            obs(Output::ToolStart {
+                tool_call_id: "c1".into(),
+                name: "run_command".into(),
+                input: json!({"CommandLine": "cargo check"}),
+            }),
+            obs(Output::ToolStart {
+                tool_call_id: "c2".into(),
+                name: "run_command".into(),
+                input: json!({"CommandLine": "cargo test"}),
+            }),
+            obs(Output::OutputDelta {
+                message_id: "m1".into(),
+                text: "Running clippy, check, and test.".into(),
+            }),
+            obs(Output::ToolResult {
+                tool_call_id: "c0".into(),
+                text: "clippy failed".into(),
+                is_error: true,
+                details: None,
+            }),
+            obs(Output::ThinkingDelta {
+                message_id: "t1".into(),
+                text: "Inspecting failure.".into(),
+            }),
+            obs(Output::ToolResult {
+                tool_call_id: "c1".into(),
+                text: "check ok".into(),
+                is_error: false,
+                details: None,
+            }),
+            obs(Output::ToolStart {
+                tool_call_id: "c3".into(),
+                name: "read_file".into(),
+                input: json!({"Path": "src/lib.rs"}),
+            }),
+            obs(Output::ToolResult {
+                tool_call_id: "c3".into(),
+                text: "fn main() {}".into(),
+                is_error: false,
+                details: None,
+            }),
+            obs(Output::ToolResult {
+                tool_call_id: "c2".into(),
+                text: "test ok".into(),
+                is_error: false,
+                details: None,
+            }),
+        ];
+        driver
+            .state
+            .append(
+                &claim,
+                (&view).into(),
+                facts.into_iter().map(|fact| Change::new(fact, at())).collect(),
+                vec![],
+            )
+            .await?;
+
+        let client = rig.client.as_ref().unwrap();
+        let history = |through: Value, position: Value, view: &str| {
+            call(
+                client,
+                "agent",
+                "history",
+                json!({
+                    "sessionId": session, "through": through, "position": position,
+                    "includeThinking": true, "view": view,
+                }),
+            )
+        };
+        let tail = history(Value::Null, json!({"kind":"tail"}), "chat").await?;
+        let through = tail["through"].clone();
+        let chunks = tail["chunks"].as_array().ok_or("missing chunks")?;
+        let g1 = chunks
+            .iter()
+            .find(|chunk| !chunk["work"].is_null())
+            .ok_or("missing first work group")?;
+        let g2 = chunks
+            .iter()
+            .filter(|chunk| !chunk["work"].is_null())
+            .nth(1)
+            .ok_or("missing second work group")?;
+        assert_eq!(g2["work"]["thoughts"], 1, "{g2}");
+        assert_eq!(g2["work"]["tools"], 1, "{g2}");
+
+        let forward = history(
+            through.clone(),
+            json!({"kind": "row", "position": g2["position"], "field": g2["field"]}),
+            "steps",
+        )
+        .await?;
+        let reverse = history(
+            through,
+            json!({"kind": "row_end", "position": g2["work"]["end"]["position"], "field": g2["work"]["end"]["field"]}),
+            "steps",
+        )
+        .await?;
+        assert_eq!(forward["chunks"], reverse["chunks"], "{forward} vs {reverse}");
+        assert!(forward["before"].is_null(), "{forward}");
+        assert!(forward["after"].is_null(), "{forward}");
+        assert!(reverse["before"].is_null(), "{reverse}");
+        assert!(reverse["after"].is_null(), "{reverse}");
+        let ids: Vec<_> = forward["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|chunk| chunk["tool"]["toolUseId"].as_str())
+            .collect();
+        assert!(!ids.is_empty(), "{forward}");
+        assert!(
+            ids.iter().all(|id| *id == ids[0]),
+            "only group 2's own tool should appear: {forward}"
+        );
+        assert_ne!(
+            ids[0],
+            g1["work"]["firstToolUseId"].as_str().unwrap(),
+            "{forward}"
         );
         Ok(())
     })

@@ -139,6 +139,7 @@ import {
   historyFollowTail,
   compareRows,
   HistoryRows,
+  PendingToolSettlements,
   mergeHistoryPage,
   type ConversationHistoryPage,
   openingUserMessage,
@@ -2125,6 +2126,8 @@ export function Conversation(props: ConversationProps) {
     hydrateAttachmentMetadata();
   };
   const executorTextChanges = new Set<string>();
+  const toolSettlements = new PendingToolSettlements();
+  let reconcilePendingOnTail = false;
   const requestMetadata = (row: Pick<Row, 'position' | 'order' | 'field'> | undefined) => {
     if (!row?.position || !row.order) return;
     const next = { position: row.position, order: row.order, field: row.field };
@@ -2230,6 +2233,8 @@ export function Conversation(props: ConversationProps) {
         deferOlderUntilScroll = jumpToTail;
         if (jumpToTail) historyScrollInput = 'idle';
         historyRows.set(new HistoryRows());
+        toolSettlements.clear();
+        reconcilePendingOnTail = false;
         turnPages.clear();
         stepWindows.clear();
         historyWindow.set({
@@ -2411,9 +2416,14 @@ export function Conversation(props: ConversationProps) {
     }
     const window = state;
     window.reading = true;
+    const read = toolSettlements.beginRead(through);
     void history(through, position, 'steps')
       .then((page) => {
-        if (!alive || stepWindows.get(id) !== window) return;
+        if (!alive || stepWindows.get(id) !== window) {
+          const currentWindow = historyWindow();
+          toolSettlements.endRead(read, currentWindow?.through, currentWindow?.after === null);
+          return;
+        }
         if (position.kind !== 'after') window.before = page.before;
         if (position.kind !== 'before') {
           window.after = page.after;
@@ -2426,7 +2436,18 @@ export function Conversation(props: ConversationProps) {
               offset: last.totalBytes,
             };
         }
-        mergePage(page.chunks, through, position.kind === 'before');
+        const canonical = mergePage(page.chunks, through, position.kind === 'before');
+        const currentWindow = historyWindow();
+        const tailFollowing = currentWindow?.after === null;
+        const staleSettled = toolSettlements.observeMergedPage(
+          page.chunks,
+          through,
+          canonical.pendingTools,
+          currentWindow?.through,
+          tailFollowing,
+        );
+        toolSettlements.endRead(read, currentWindow?.through, tailFollowing);
+        if (staleSettled) void follow().catch(report);
         window.reading = false;
         const pending = window.pending;
         window.pending = undefined;
@@ -2453,6 +2474,8 @@ export function Conversation(props: ConversationProps) {
         else loadGroupSteps(key);
       })
       .catch((reason) => {
+        const currentWindow = historyWindow();
+        toolSettlements.endRead(read, currentWindow?.through, currentWindow?.after === null);
         if (!alive || stepWindows.get(id) !== window) return;
         window.reading = false;
         window.pending = undefined;
@@ -2679,6 +2702,35 @@ export function Conversation(props: ConversationProps) {
               }
             }
           });
+          toolSettlements.prune(fence, true);
+          if (reconcilePendingOnTail) {
+            reconcilePendingOnTail = false;
+            toolSettlements.reconcilePending(historyRows().pendingTools, fence);
+          }
+          // Refresh only calls that remain unsettled after tail follow (e.g. an already-expanded
+          // earlier work group whose tool returned after a later assistant message closed it).
+          const staleTools = toolSettlements.takeStalePending(historyRows().pendingTools, fence);
+          if (staleTools.length) {
+            const refreshed: AgentHistoryChunk[] = [];
+            await Promise.all(
+              staleTools.map(async (row) => {
+                const page = await history(fence, {
+                  kind: 'row',
+                  position: row.position!,
+                  field: row.field as 'body' | 'thinking',
+                });
+                if (!ownsWindow(owner.identity)) return;
+                refreshed.push(
+                  ...page.chunks.filter(
+                    (chunk) =>
+                      sameHistoryRow(chunk.position, row.position!) && chunk.field === row.field,
+                  ),
+                );
+              }),
+            );
+            if (!ownsWindow(owner.identity)) return;
+            if (refreshed.length) publishHistory(refreshed, fence);
+          }
         }
         const last = rows().at(-1);
         if (refresh !== null && last?.position) {
@@ -2809,13 +2861,24 @@ export function Conversation(props: ConversationProps) {
           break;
         case 'tool_input_ready':
         case 'tool_dispatched':
+        case 'executor_tool_start':
+          changed = true;
+          break;
         case 'tool_rejected':
         case 'tool_settled':
         case 'provider_tool_result':
-        case 'executor_tool_start':
-        case 'executor_tool_result':
+        case 'executor_tool_result': {
+          const currentWindow = historyWindow();
+          toolSettlements.recordSettlement(
+            fact.toolUseId,
+            event.sequence,
+            historyRows().pendingTools,
+            currentWindow?.through,
+            currentWindow?.after === null,
+          );
           changed = true;
           break;
+        }
         case 'executor_text_changed': {
           const id = `${fact.messageId}/${fact.thinking ? 'thinking' : 'body'}`;
           if (atHistoryTail() || historyRows().byMessage.has(id)) executorTextChanges.add(id);
@@ -2983,8 +3046,10 @@ export function Conversation(props: ConversationProps) {
             historyWindow.set({ ...current, [direction]: page[direction] });
             publishHistory(page.chunks, page.through, direction === 'before');
           });
-          if (historyWindow()?.after === null && latestKnown > page.through)
+          if (historyWindow()?.after === null && latestKnown > page.through) {
+            if (direction === 'after' && page.after === null) reconcilePendingOnTail = true;
             void follow().catch(report);
+          }
           return true;
         }
         position = { kind: direction, cursor: page[direction]! };

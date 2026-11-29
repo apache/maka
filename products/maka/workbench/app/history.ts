@@ -549,6 +549,7 @@ export class HistoryRows {
   readonly missingAttachments = new Set<string>();
   readonly senderIds = new Set<string>();
   readonly userRows = new Map<string, Row>();
+  readonly pendingTools = new Map<string, Row>();
   readonly #senderCounts = new Map<string, number>();
   readonly #byStableId = new Map<string, Row[]>();
 
@@ -611,6 +612,16 @@ export class HistoryRows {
           else turn.splice(before, 0, row);
         }
       }
+      if (previous?.tool?.call && !previous.tool.result) {
+        if (this.pendingTools.get(previous.tool.toolUseId) === previous)
+          this.pendingTools.delete(previous.tool.toolUseId);
+      }
+      if (!row.work && row.position?.kind === 'live' && row.tool?.call) {
+        if (row.tool.result) this.pendingTools.delete(row.tool.toolUseId);
+        else this.pendingTools.set(row.tool.toolUseId, row);
+      } else if (row.tool?.result) {
+        this.pendingTools.delete(row.tool.toolUseId);
+      }
       if (row.role === 'user' && row.field === 'body' && row.attachments === undefined)
         this.missingAttachments.add(row.key);
       else this.missingAttachments.delete(row.key);
@@ -658,6 +669,128 @@ export class HistoryRows {
     }
     this.#byStableId.set(id, seats);
     this.byId.set(id, seats.findLast((seat) => !seat.tool?.call || seat.tool.result) ?? seats[0]);
+  }
+}
+
+/**
+ * Tracks tool settlements that may invalidate already-expanded earlier groups or
+ * in-flight step reads at older fences. Entries are pruned as soon as the window
+ * fence and all in-flight reads advance past them.
+ */
+export class PendingToolSettlements {
+  readonly #inFlightReads = new Set<{ through: number }>();
+  readonly #recent = new Map<string, number>();
+  readonly #stale = new Map<string, number>();
+
+  beginRead(through: number): { through: number } {
+    const read = { through };
+    this.#inFlightReads.add(read);
+    return read;
+  }
+
+  endRead(
+    read: { through: number },
+    windowThrough: number | undefined,
+    tailFollowing: boolean,
+  ): void {
+    this.#inFlightReads.delete(read);
+    this.prune(windowThrough, tailFollowing);
+  }
+
+  recordSettlement(
+    toolUseId: string,
+    sequence: number,
+    pendingTools: ReadonlyMap<string, Row>,
+    windowThrough: number | undefined,
+    tailFollowing: boolean,
+  ): void {
+    if (!tailFollowing) return;
+    if (pendingTools.has(toolUseId)) {
+      const previous = this.#stale.get(toolUseId) ?? 0;
+      if (sequence > previous) this.#stale.set(toolUseId, sequence);
+    }
+    if (this.#inFlightReads.size > 0 || (windowThrough ?? 0) < sequence) {
+      const previous = this.#recent.get(toolUseId) ?? 0;
+      if (sequence > previous) this.#recent.set(toolUseId, sequence);
+    }
+  }
+
+  /** Reconcile unsettled calls loaded at an older fence when re-entering live tail. */
+  reconcilePending(pendingTools: ReadonlyMap<string, Row>, fence: number): void {
+    for (const [id, row] of pendingTools) {
+      if ((row.metadataThrough ?? 0) < fence) {
+        const previous = this.#stale.get(id) ?? 0;
+        if (fence > previous) this.#stale.set(id, fence);
+      }
+    }
+  }
+
+  observeMergedPage(
+    chunks: readonly AgentHistoryChunk[],
+    through: number,
+    pendingTools: ReadonlyMap<string, Row>,
+    windowThrough: number | undefined,
+    tailFollowing: boolean,
+  ): boolean {
+    if (!tailFollowing) return false;
+    let found = false;
+    for (const chunk of chunks) {
+      const id = chunk.tool?.toolUseId;
+      if (!id || !pendingTools.has(id)) continue;
+      const settledAt = this.#recent.get(id);
+      const target =
+        settledAt !== undefined && settledAt > through
+          ? settledAt
+          : windowThrough !== undefined && through < windowThrough
+            ? windowThrough
+            : undefined;
+      if (target !== undefined) {
+        const previous = this.#stale.get(id) ?? 0;
+        if (target > previous) this.#stale.set(id, target);
+        found = true;
+      }
+    }
+    return found;
+  }
+
+  prune(windowThrough: number | undefined, tailFollowing: boolean): void {
+    if (!tailFollowing) {
+      this.#recent.clear();
+      return;
+    }
+    if (this.#recent.size === 0) return;
+    let floor = windowThrough ?? Number.POSITIVE_INFINITY;
+    for (const read of this.#inFlightReads) floor = Math.min(floor, read.through);
+    for (const [id, seq] of this.#recent) {
+      if (seq <= floor) this.#recent.delete(id);
+    }
+  }
+
+  takeStalePending(pendingTools: ReadonlyMap<string, Row>, fence: number): Row[] {
+    const rows: Row[] = [];
+    for (const [id, settledAt] of this.#stale) {
+      const row = pendingTools.get(id);
+      if (!row) {
+        this.#stale.delete(id);
+        continue;
+      }
+      if (settledAt > fence) continue;
+      this.#stale.delete(id);
+      if (row.position?.kind === 'live' && (row.metadataThrough ?? 0) < fence) {
+        rows.push(row);
+      }
+    }
+    return rows;
+  }
+
+  clear(): void {
+    this.#inFlightReads.clear();
+    this.#recent.clear();
+    this.#stale.clear();
+  }
+
+  get recentSize(): number {
+    return this.#recent.size;
   }
 }
 
