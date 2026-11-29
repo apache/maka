@@ -218,6 +218,18 @@ define_class!(
         fn layout_subviews(&self) {
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
+            let shared = self
+                .ivars()
+                .running
+                .borrow()
+                .as_ref()
+                .map(|r| r.mounter.clone());
+            if let Some(shared) = shared
+                && let Ok(mut slot) = shared.get(self.mtm()).try_borrow_mut()
+                && let Some(mounter) = slot.as_mut()
+            {
+                mounter.root_shader_layout(self);
+            }
             let size = self.bounds().size;
             if size.width <= 0.0 || size.height <= 0.0 {
                 return;

@@ -264,13 +264,15 @@ impl Shaders {
         });
         let inputs = layer.shader.inputs();
         let before = std::mem::replace(&mut state.children, children);
-        state.stale = role != ShaderRole::Fill;
-        state.backdrop_stale = inputs.contains(ShaderInput::Backdrop);
         state.view.set_layer(Some(layer));
-        state.layout(style, scale);
+        let active = !matches!(role, ShaderRole::Transition | ShaderRole::ScreenTransition)
+            || state.view.has_transition();
+        state.stale = active && role != ShaderRole::Fill;
+        state.backdrop_stale = active && inputs.contains(ShaderInput::Backdrop);
+        let unmasked = state.layout(style, scale);
         // An effect always shows its frames, a transition while it runs (a
         // new layer mid-run too); without a device, the children.
-        let changed = state.update_masked(&self.renderer, Instant::now());
+        let changed = state.update_masked(&self.renderer, Instant::now()) || unmasked;
         let children = state.children.clone();
         // What it drew before shows again, unless another shader hides it.
         if let Some(before) = before.filter(|b| children.as_deref() != Some(&**b)) {
@@ -447,12 +449,43 @@ impl Shaders {
     }
 
     /// Shader view `id` was resized or restyled: the layer follows its
-    /// box and a frame of the new size is rendered.
+    /// box and a frame of the new size is rendered, or retired synchronously
+    /// when collapsed to zero area.
     pub(crate) fn layout(&mut self, id: NodeId, style: &ViewStyle, scale: CGFloat) {
-        if let Some(state) = self.views.get_mut(&id) {
-            state.layout(style, scale);
-            self.wake();
+        let unmasked = {
+            let Some(state) = self.views.get_mut(&id) else {
+                return;
+            };
+            state
+                .layout(style, scale)
+                .then(|| state.children.clone())
+                .flatten()
+        };
+        if let Some(children) = unmasked {
+            self.sync_mask(&children);
         }
+        self.wake();
+    }
+
+    /// Root view `root` changed bounds: screen shaders hosted on it follow
+    /// synchronously so zero-area collapse retires frames and transitions
+    /// without waiting for a display-link tick.
+    pub(crate) fn root_layout(&mut self, root: &UIView, scale: CGFloat) {
+        let mut unmasked = Vec::new();
+        for state in self.views.values_mut() {
+            if !is_screen(state.role) || *state.host != *root {
+                continue;
+            }
+            if state.layout_box(scale)
+                && let Some(children) = &state.children
+            {
+                unmasked.push(children.clone());
+            }
+        }
+        for children in unmasked {
+            self.sync_mask(&children);
+        }
+        self.wake();
     }
 
     /// The screen's scale changed: every shader renders again at `scale`.
@@ -520,17 +553,10 @@ impl Shaders {
                 continue;
             }
             // Out of sight (out of every window, hidden, or clipped away by
-            // an ancestor): defer rendering and taking pictures, but retire a
-            // collapsed view's frame even if it stays out of sight.
+            // an ancestor): defer rendering and taking pictures until visible.
+            // Collapsed views already retired their frames synchronously in layout.
             if !crate::sight::shown(&state.host) {
-                let bounds = state.host.bounds().size;
-                if bounds.width <= 0.0 || bounds.height <= 0.0 {
-                    if state.view.render(renderer, now) {
-                        state.show();
-                    }
-                } else {
-                    wants |= state.view.wants_frame();
-                }
+                wants |= state.view.wants_frame();
                 continue;
             }
             state.take_pictures(renderer, now);
@@ -616,6 +642,13 @@ impl ShaderState {
     /// Marks its pictures due: the children's if `inside`, the backdrop's
     /// if it reads it.
     fn mark(&mut self, inside: bool) {
+        if matches!(
+            self.role,
+            ShaderRole::Transition | ShaderRole::ScreenTransition
+        ) && !self.view.has_transition()
+        {
+            return;
+        }
         self.stale |= inside && self.reads_children();
         self.backdrop_stale |= self.reads(ShaderInput::Backdrop);
     }
@@ -686,26 +719,56 @@ impl ShaderState {
     }
 
     /// Frames the layer over the host's bounds, clips it to the rounded
-    /// box of `style`, and tells the shader its size at `scale`.
-    fn layout(&mut self, style: &ViewStyle, scale: CGFloat) {
-        let bounds = self.host.bounds().size;
-        let (w, h) = (bounds.width as f32, bounds.height as f32);
-        self.scale = scale;
+    /// box of `style`, and tells the shader its size at `scale`. Returns
+    /// `true` when a collapsed transition unmasked its children.
+    fn layout(&mut self, style: &ViewStyle, scale: CGFloat) -> bool {
         if self.role != ShaderRole::Fill {
-            // Over the box, `overflow` points beyond it.
-            let o = self.view.overflow().0 as CGFloat;
-            quiet(|| {
-                self.layer.setFrame(CGRect::new(
-                    CGPoint::new(-o, -o),
-                    CGSize::new(bounds.width + 2.0 * o, bounds.height + 2.0 * o),
-                ));
-                self.layer.setContentsScale(scale);
-            });
-            self.view.set_size(size(Points(w), Points(h)), scale as f32);
-            return;
+            return self.layout_box(scale);
         }
+        let bounds = self.host.bounds().size;
+        self.scale = scale;
         crate::decor::clip_to_box(&self.layer, &mut self.mask, bounds, style, scale);
-        self.view.set_size(size(Points(w), Points(h)), scale as f32);
+        self.sync_size(bounds, scale)
+    }
+
+    /// Frames a non-fill shader layer over the host's bounds and updates its
+    /// size. Returns `true` when a collapsed transition unmasked its children.
+    fn layout_box(&mut self, scale: CGFloat) -> bool {
+        let bounds = self.host.bounds().size;
+        self.scale = scale;
+        // Over the box, `overflow` points beyond it.
+        let o = self.view.overflow().0 as CGFloat;
+        quiet(|| {
+            self.layer.setFrame(CGRect::new(
+                CGPoint::new(-o, -o),
+                CGSize::new(bounds.width + 2.0 * o, bounds.height + 2.0 * o),
+            ));
+            self.layer.setContentsScale(scale);
+        });
+        self.sync_size(bounds, scale)
+    }
+
+    fn sync_size(&mut self, bounds: CGSize, scale: CGFloat) -> bool {
+        let (w, h) = (bounds.width as f32, bounds.height as f32);
+        match self.view.set_size(size(Points(w), Points(h)), scale as f32) {
+            nsh_engine::shader::SizeChange::Unchanged => false,
+            nsh_engine::shader::SizeChange::Collapsed => {
+                self.stale = false;
+                self.backdrop_stale = false;
+                // SAFETY: clearing the contents.
+                quiet(|| unsafe { self.layer.setContents(None) });
+                if self.masked && !self.view.replaces_children(Instant::now()) {
+                    self.masked = false;
+                    true
+                } else {
+                    false
+                }
+            }
+            nsh_engine::shader::SizeChange::Resized => {
+                self.mark(true);
+                false
+            }
+        }
     }
 
     /// Shows the last frame collected.

@@ -802,6 +802,17 @@ impl Clock {
     }
 }
 
+/// How a call to [`ShaderView::set_size`] changed the view's geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeChange {
+    /// Same size and scale as before.
+    Unchanged,
+    /// New non-zero size or scale.
+    Resized,
+    /// Collapsed to zero pixels: frames and active transitions were retired.
+    Collapsed,
+}
+
 /// A shader view's state on the main thread: what it shows, at what size,
 /// and its frames.
 #[derive(Default)]
@@ -809,8 +820,8 @@ pub struct ShaderView {
     layer: Option<Arc<ShaderLayer>>,
     /// The uniforms with the animated slots written in.
     words: Vec<u32>,
-    size: Size<Points>,
-    scale: f32,
+    /// None until the platform first supplies its geometry.
+    layout: Option<(Size<Points>, f32)>,
     clock: Clock,
     /// Something it reads changed since the last frame rendered.
     dirty: bool,
@@ -884,7 +895,7 @@ impl ShaderView {
             self.transition = None;
         }
         self.layer = layer;
-        self.dirty = true;
+        self.dirty = self.active() && !self.collapsed();
     }
 
     /// Takes the picture of `input` the platform made: `height` rows of
@@ -977,6 +988,10 @@ impl ShaderView {
     /// Starts a transition: `nsh.progress` goes from 0 to 1 over
     /// `duration` from `now` (the platform gives the `from` picture first).
     pub fn start_transition(&mut self, duration: Duration, now: Instant) {
+        if self.collapsed() {
+            self.finish_transition();
+            return;
+        }
         self.transition = Some((now, duration));
         self.backwards = false;
         self.dirty = true;
@@ -987,7 +1002,20 @@ impl ShaderView {
     /// coming, the other way).
     pub fn start_transition_backwards(&mut self, duration: Duration, now: Instant) {
         self.start_transition(duration, now);
-        self.backwards = true;
+        if self.transition.is_some() {
+            self.backwards = true;
+        }
+    }
+
+    /// Whether a transition has been started and not yet finished.
+    pub fn has_transition(&self) -> bool {
+        self.transition.is_some()
+    }
+
+    /// Whether a transition is running at `now` without mutating state.
+    pub fn is_transitioning(&self, now: Instant) -> bool {
+        self.transition
+            .is_some_and(|(since, duration)| now.saturating_duration_since(since) < duration)
     }
 
     /// Whether a transition runs at `now`; one that ended lets its `from`
@@ -996,13 +1024,22 @@ impl ShaderView {
         match self.transition {
             Some((since, duration)) if now.saturating_duration_since(since) < duration => true,
             Some(_) => {
-                self.transition = None;
-                self.pictures[ShaderInput::From.index()] = None;
-                self.pictures_changed = true;
+                self.finish_transition();
                 false
             }
             None => false,
         }
+    }
+
+    /// Ends a running transition and releases the picture it replaced. Returns
+    /// whether a transition was active.
+    pub fn finish_transition(&mut self) -> bool {
+        if self.transition.take().is_none() {
+            return false;
+        }
+        self.pictures[ShaderInput::From.index()] = None;
+        self.pictures_changed = true;
+        true
     }
 
     /// Whether the platform shows the frames instead of the children: an
@@ -1059,18 +1096,52 @@ impl ShaderView {
     }
 
     /// The view's size in points and the pixels per point it shows at.
-    pub fn set_size(&mut self, size: Size<Points>, scale: f32) {
-        if self.size != size || self.scale != scale {
-            self.size = size;
-            self.scale = scale;
+    ///
+    /// When either pixel dimension collapses to zero, any displayed or
+    /// in-flight frame and any running transition are retired synchronously.
+    pub fn set_size(&mut self, size: Size<Points>, scale: f32) -> SizeChange {
+        let layout = Some((size, scale));
+        if self.layout == layout {
+            return SizeChange::Unchanged;
+        }
+        self.layout = layout;
+        if self.collapsed() {
+            self.frames.clear_frame();
+            self.finish_transition();
+            self.dirty = false;
+            self.compiling = false;
+            return SizeChange::Collapsed;
+        }
+        if self.active() {
             self.dirty = true;
         }
+        SizeChange::Resized
+    }
+
+    /// Whether this view renders frames now: a fill, effect, or screen effect
+    /// whenever mounted; a transition only while one runs.
+    fn active(&self) -> bool {
+        match self.layer.as_ref().map(|l| l.role) {
+            Some(ShaderRole::Transition | ShaderRole::ScreenTransition) => {
+                self.transition.is_some()
+            }
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Whether a known size has zero area in pixels.
+    fn collapsed(&self) -> bool {
+        self.layout.is_some_and(|(size, scale)| {
+            let (width, height) = self.pixels(size, scale);
+            width == 0 || height == 0
+        })
     }
 
     /// Whether a call to [`Self::render`] has something to do: a frame to
     /// render (something changed, or its time runs) or one to collect.
     pub fn wants_frame(&self) -> bool {
-        self.due() || (self.layer.is_some() && self.pending())
+        self.due() || (self.layer.is_some() && !self.collapsed() && self.pending())
     }
 
     /// Whether [`Self::render`] renders a new frame: something changed, or
@@ -1078,13 +1149,17 @@ impl ShaderView {
     /// [`Self::pending`] waits for the GPU ([`Renderer::when_done`]); one
     /// whose pipeline compiles stays due ([`Self::compiling`]).
     pub fn due(&self) -> bool {
-        self.layer.is_some() && (self.dirty || self.animates())
+        self.active() && !self.collapsed() && (self.dirty || self.time_runs())
     }
 
     /// Whether its frames change with time alone: it reads `nsh.time` and
     /// is not paused, or a transition runs. Such a view renders on every
     /// display frame; one that does not, only when something changed.
     pub fn animates(&self) -> bool {
+        self.active() && !self.collapsed() && self.time_runs()
+    }
+
+    fn time_runs(&self) -> bool {
         let Some(layer) = &self.layer else {
             return false;
         };
@@ -1095,7 +1170,7 @@ impl ShaderView {
     /// worker compiles: it stays [`Self::due`], and renders nothing until
     /// the pipeline is ready ([`Renderer::on_pipeline_ready`]).
     pub fn compiling(&self) -> bool {
-        self.layer.is_some() && self.compiling
+        self.active() && !self.collapsed() && self.compiling
     }
 
     /// Whether a frame is on its way back from the GPU.
@@ -1148,30 +1223,42 @@ impl ShaderView {
     }
 
     /// Collects a frame that came back without rendering another; `true`
-    /// when [`Self::frame`] is new. A page's or a dialog's overlay whose
-    /// transition ended shows the frames still on their way this way.
+    /// when [`Self::frame`] is new or cleared. A page's or a dialog's overlay
+    /// whose transition ended shows the frames still on their way this way.
     pub fn collect_frame(&mut self, renderer: &Renderer) -> bool {
+        if self.collapsed() {
+            return self.frames.clear_frame();
+        }
         let _ = renderer.device.poll(wgpu::PollType::Poll);
         self.frames.collect()
     }
 
     /// Renders a frame if one is due and collects one that came back;
-    /// `true` when [`Self::frame`] is new. `now` is the frame clock's time.
+    /// `true` when [`Self::frame`] is new or cleared. `now` is the frame
+    /// clock's time.
     pub fn render(&mut self, renderer: &Renderer, now: Instant) -> bool {
-        let mut collected = self.collect_frame(renderer);
         let Some(layer) = self.layer.clone() else {
-            return collected;
+            return false;
+        };
+        let Some((box_size, box_scale)) = self.layout else {
+            return false;
         };
         let running = self.transitioning(now);
+        let (width, height) = self.pixels(box_size, box_scale);
+        if width == 0 || height == 0 {
+            self.dirty = false;
+            self.compiling = false;
+            return self.frames.clear_frame();
+        }
+        let collected = self.collect_frame(renderer);
+        if !self.active() {
+            self.dirty = false;
+            self.compiling = false;
+            return collected;
+        }
         let due = self.dirty || (layer.shader.animated() && !layer.paused) || running;
         let progress = self.progress_at(now);
         if !due {
-            return collected;
-        }
-        let (width, height) = self.pixels();
-        if width == 0 || height == 0 {
-            collected |= self.frames.clear_frame();
-            self.dirty = false;
             return collected;
         }
         // On surfaces where asked and possible (else read back); none free:
@@ -1217,13 +1304,13 @@ impl ShaderView {
         }
         let bindings = self.bindings.as_ref().expect("bindings");
         let overflow = layer.overflow;
-        let scale = width as f32 / (self.size.width.0 + 2.0 * overflow.0).max(f32::MIN_POSITIVE);
+        let scale = width as f32 / (box_size.width.0 + 2.0 * overflow.0).max(f32::MIN_POSITIVE);
         let time = self.clock.time(now);
         // Written with the frame, wherever it is submitted.
         let mut writes: Writes = vec![(
             bindings.builtins.clone(),
             words_bytes(&builtins(
-                self.size,
+                box_size,
                 time,
                 scale,
                 Percentage(progress),
@@ -1271,13 +1358,13 @@ impl ShaderView {
     }
 
     /// The frame's size in pixels: the box and the overflow around it.
-    fn pixels(&self) -> (u32, u32) {
-        if self.size.width.0 <= 0.0 || self.size.height.0 <= 0.0 {
+    fn pixels(&self, size: Size<Points>, scale: f32) -> (u32, u32) {
+        if size.width.0 <= 0.0 || size.height.0 <= 0.0 {
             return (0, 0);
         }
         let grow = 2.0 * self.overflow().0;
-        let (w, h) = (self.size.width.0 + grow, self.size.height.0 + grow);
-        let mut scale = self.scale.max(0.0);
+        let (w, h) = (size.width.0 + grow, size.height.0 + grow);
+        let mut scale = scale.max(0.0);
         let side = w.max(h) * scale;
         if side > MAX_SIDE as f32 {
             scale *= MAX_SIDE as f32 / side;
@@ -1801,10 +1888,10 @@ mod tests {
         assert_eq!(rows[0][0], [0, 0, 255, 255]);
         assert_eq!(rows[0][1], [0, 0, 255, 255]);
 
-        view.set_size(size(px(0.0), px(0.0)), 1.0);
-        assert!(
-            view.render(&renderer, Instant::now()),
-            "the shown frame changed"
+        assert_eq!(
+            view.set_size(size(px(0.0), px(0.0)), 1.0),
+            SizeChange::Collapsed,
+            "collapsing synchronously retires the shown frame"
         );
         assert!(
             view.surface().is_none(),
@@ -1927,6 +2014,137 @@ mod tests {
         let end = start + Duration::from_millis(1500);
         assert!(!view.replaces_children(end), "it ended");
         assert!(!view.has_input(ShaderInput::From));
+    }
+
+    #[test]
+    fn collapsing_retires_frames_and_idles_until_expanded() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        assert_eq!(
+            view.set_size(size(px(4.0), px(4.0)), 1.0),
+            SizeChange::Resized
+        );
+        view.set_layer(Some(layer(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }",
+            &[],
+        )));
+        let f = frame(&mut view, &renderer);
+        assert_eq!((f.width, f.height), (4, 4));
+        assert!(!view.wants_frame());
+
+        assert_eq!(
+            view.set_size(size(px(0.0), px(4.0)), 1.0),
+            SizeChange::Collapsed
+        );
+        assert_eq!(
+            view.frame().width,
+            0,
+            "collapsed view retires its frame immediately"
+        );
+        assert!(!view.due() && !view.wants_frame() && !view.animates() && !view.compiling());
+        assert_eq!(
+            view.set_size(size(px(0.0), px(4.0)), 1.0),
+            SizeChange::Unchanged
+        );
+
+        assert_eq!(
+            view.set_size(size(px(4.0), px(4.0)), 1.0),
+            SizeChange::Resized
+        );
+        assert!(view.due(), "expanding a static shader marks it due again");
+        let f = frame(&mut view, &renderer);
+        assert_eq!((f.width, f.height), (4, 4));
+
+        // Animated shaders stay idle while collapsed and resume when expanded.
+        let mut animated = ShaderView::default();
+        animated.set_layer(Some(layer(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(fract(nsh.time), 0.0, 0.0, 1.0); }",
+            &[],
+        )));
+        assert_eq!(
+            animated.set_size(size(px(0.0), px(0.0)), 1.0),
+            SizeChange::Collapsed
+        );
+        assert!(!animated.animates() && !animated.due() && !animated.wants_frame());
+        assert_eq!(
+            animated.set_size(size(px(4.0), px(4.0)), 1.0),
+            SizeChange::Resized
+        );
+        assert!(animated.animates() && animated.due());
+    }
+
+    #[test]
+    fn collapsed_and_idle_transitions_do_not_resurrect_or_render() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let Some(crossfade) = nsh_core::shader::crossfade() else {
+            eprintln!("no cross-fade: skipped");
+            return;
+        };
+        let now = Instant::now();
+        for role in [ShaderRole::Transition, ShaderRole::ScreenTransition] {
+            let mut view = ShaderView::default();
+            let fade = ShaderLayer::new(crossfade.clone(), &[], &mut Vec::new()).with_role(role);
+            view.set_layer(Some(Arc::new(fade)));
+            assert_eq!(
+                view.set_size(size(px(4.0), px(4.0)), 1.0),
+                SizeChange::Resized
+            );
+            assert!(
+                !view.due() && !view.wants_frame() && !view.replaces_children(now),
+                "{role:?}: idle transition renders nothing"
+            );
+            assert_eq!(
+                view.set_size(size(px(8.0), px(8.0)), 1.0),
+                SizeChange::Resized
+            );
+            assert!(
+                !view.due() && !view.wants_frame(),
+                "{role:?}: resizing an idle transition does not schedule a GPU draw"
+            );
+
+            view.set_input(
+                &renderer,
+                ShaderInput::From,
+                Some((&[255, 0, 0, 255], 1, 1, 4)),
+            );
+            view.set_input(
+                &renderer,
+                ShaderInput::To,
+                Some((&[0, 0, 255, 255], 1, 1, 4)),
+            );
+            view.start_transition(Duration::from_secs(5), now);
+            assert!(view.has_transition() && view.is_transitioning(now) && view.due());
+            let _ = frame_at(&mut view, &renderer, now + Duration::from_millis(50));
+
+            assert_eq!(
+                view.set_size(size(px(0.0), px(8.0)), 1.0),
+                SizeChange::Collapsed
+            );
+            assert!(
+                !view.has_transition()
+                    && !view.is_transitioning(now)
+                    && !view.replaces_children(now)
+                    && !view.has_input(ShaderInput::From)
+                    && view.frame().width == 0
+                    && !view.wants_frame(),
+                "{role:?}: collapsing synchronously ends transition and retires frames"
+            );
+
+            assert_eq!(
+                view.set_size(size(px(8.0), px(8.0)), 1.0),
+                SizeChange::Resized
+            );
+            assert!(
+                !view.has_transition() && !view.due() && !view.wants_frame(),
+                "{role:?}: expanding after collapse does not resurrect the transition"
+            );
+        }
     }
 
     #[test]
