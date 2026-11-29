@@ -3913,6 +3913,7 @@ fn catch_up_session_inner(
     let mut cached_spec: Option<(i64, RunSpec)> = None;
     let mut pending_fts = Vec::new();
     let mut any = false;
+    let mut exhausted = false;
     loop {
         let headers: Vec<(i64, i64, String, Vec<u8>)> = c
             .prepare_cached(
@@ -3930,6 +3931,7 @@ fn catch_up_session_inner(
             })?
             .collect::<Result<_, _>>()?;
         if headers.is_empty() {
+            exhausted = true;
             break;
         }
         for (sequence, spec_id, digest, bytes) in headers {
@@ -3979,7 +3981,7 @@ fn catch_up_session_inner(
     flush_pending_fts(c, &mut pending_fts)?;
     Ok(CatchUpStep {
         changed: any,
-        has_more: after < stop_at,
+        has_more: !exhausted && after < stop_at,
     })
 }
 

@@ -6487,7 +6487,7 @@ mod model_recovery {
             let steered = call(client, "agent", "send", json!({
                 "sessionId": session,
                 "message": "Interrupt mid-part with new direction.",
-                "backend": null,
+                "backend": backend,
                 "delivery": "steer",
                 "expectedRunId": run
             }))

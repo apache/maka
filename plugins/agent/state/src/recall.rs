@@ -303,26 +303,47 @@ impl RecallStore {
     ) -> Result<Batch, StoreError> {
         query.normalize()?;
         check(&stop)?;
-        let cuts = crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
-            self.data.query(CaptureSearchCuts(
+        let snapshot =
+            crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
+                self.data.query(CaptureSearchCuts(
+                    self.clone(),
+                    query.session_id.clone(),
+                    stop.clone(),
+                ))
+            })
+            .await?;
+        for (session, through) in &snapshot.lagging {
+            catch_up_session_batches(
+                &self.data,
+                &self.owner,
+                session,
+                Some(*through),
+                Some(&stop),
+            )
+            .await?;
+        }
+        crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
+            self.data.query(Search(
                 self.clone(),
-                query.session_id.clone(),
+                query.clone(),
+                snapshot.cuts.clone(),
+                before,
+                after,
                 stop.clone(),
             ))
         })
-        .await?;
-        for (session, cut) in &cuts {
-            if cut.through_sequence > 0 {
-                ensure_session_caught_up_through(
-                    &self.data,
-                    &self.owner,
-                    session,
-                    Some(cut.through_sequence),
-                    Some(&stop),
-                )
-                .await?;
-            }
-        }
+        .await
+    }
+    #[cfg(test)]
+    pub(crate) async fn search_at_cuts(
+        &self,
+        mut query: SearchQuery,
+        cuts: BTreeMap<String, HistoryCut>,
+        before: usize,
+        after: usize,
+        stop: CancellationToken,
+    ) -> Result<Batch, StoreError> {
+        query.normalize()?;
         crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
             self.data.query(Search(
                 self.clone(),
@@ -347,7 +368,12 @@ impl RecallStore {
         check(&stop)?;
         self.session(&session)?;
         let cut = match cut {
-            Some(cut) => cut,
+            Some(cut) => {
+                if cut.session != session {
+                    return Err(StoreError::EventConflict);
+                }
+                cut
+            }
             None => self.capture(session.clone(), None).await?,
         };
         if cut.through_sequence > 0 {
@@ -438,9 +464,13 @@ impl Query for Capture {
         crate::session_history::capture_at(c, &self.0.owner, &self.1, self.2)
     }
 }
+pub(crate) struct SearchSnapshot {
+    pub cuts: BTreeMap<String, HistoryCut>,
+    pub lagging: Vec<(String, u64)>,
+}
 struct CaptureSearchCuts(RecallStore, Option<String>, CancellationToken);
 impl Query for CaptureSearchCuts {
-    type Output = crate::session_history::snapshot::IndexedRead<BTreeMap<String, HistoryCut>>;
+    type Output = crate::session_history::snapshot::IndexedRead<SearchSnapshot>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         crate::session_history::snapshot::IndexedRead::from_result(query::capture_search_cuts(
             c,
@@ -487,6 +517,28 @@ impl Query for Exclusion {
         query::exclusion(c, &self.0, self.1)
     }
 }
+async fn catch_up_session_batches(
+    data: &DataWriter,
+    owner: &RunOwner,
+    session: &str,
+    through: Option<u64>,
+    stop: Option<&CancellationToken>,
+) -> Result<(), StoreError> {
+    loop {
+        if let Some(stop) = stop {
+            check(stop)?;
+        }
+        let has_more = data
+            .write(CatchUpSession(owner.clone(), session.to_owned(), through))
+            .await?;
+        if !has_more {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
 async fn ensure_session_caught_up_through(
     data: &DataWriter,
     owner: &RunOwner,
@@ -507,19 +559,7 @@ async fn ensure_session_caught_up_through(
     if !needs {
         return Ok(());
     }
-    loop {
-        if let Some(stop) = stop {
-            check(stop)?;
-        }
-        let has_more = data
-            .write(CatchUpSession(owner.clone(), session.to_owned(), through))
-            .await?;
-        if !has_more {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    Ok(())
+    catch_up_session_batches(data, owner, session, through, stop).await
 }
 
 async fn ensure_owner_caught_up_cancellable(

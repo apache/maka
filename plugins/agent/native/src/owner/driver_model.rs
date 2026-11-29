@@ -1609,6 +1609,7 @@ impl DriverModel {
             let mut system;
             let mut messages;
             if pre_turn_summary {
+                drop(prefetched_prefix);
                 system = self.cached_spec_system(view).await?;
                 if !matches!(input, RunInput::Continuation { .. }) {
                     resolve_input_skills(&self.state, view, input, &mut system).await?;
@@ -1670,6 +1671,7 @@ impl DriverModel {
                 source_evidence.current = before;
                 source_evidence.current_revision = 0;
             } else if view.baseline.is_some() {
+                drop(prefetched_prefix);
                 system = self.cached_spec_system(view).await?;
                 if !matches!(input, RunInput::Continuation { .. }) {
                     resolve_input_skills(&self.state, view, input, &mut system).await?;
@@ -1708,6 +1710,7 @@ impl DriverModel {
             } else {
                 self.latest_replan(reader, view).await?
             } {
+                drop(prefetched_prefix);
                 messages = preparation::PromptBuilder::new(
                     self.preparation_io()?,
                     self.resources.clone(),
