@@ -306,7 +306,8 @@ export interface SettingsPageAction {
   disabled?: boolean;
 }
 
-export interface SettingsPageNavigation {
+export interface SettingsPageNavigation<Element = unknown> {
+  titleIcon?(): Element;
   title(): string;
   nested(): boolean;
   navigation(): string;
@@ -326,8 +327,8 @@ export interface SettingsPageNavigation {
   action?(): SettingsPageAction | null;
 }
 
-export interface SettingsPageInput {
+export interface SettingsPageInput<Element = unknown> {
   readonly settings?: {
-    attach(navigation: SettingsPageNavigation): () => void;
+    attach(navigation: SettingsPageNavigation<Element>): () => void;
   };
 }

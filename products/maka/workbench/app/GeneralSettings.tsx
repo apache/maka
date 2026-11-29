@@ -18,6 +18,7 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
+import { BrandIcon } from './BrandIcon';
 import { dictationPreferences as dictation } from './dictationPreferences';
 import { Image, inputAction, platform, signal, Text, View } from 'nsh';
 import { Button, Menu, MenuItem } from 'nsh/base';
@@ -323,6 +324,7 @@ function DictationSettings(props: { addConnection(): void }) {
         <SettingsSection note={tr('Dictation uses the API key from this connection.')}>
           <SettingsRow
             label={tr('Transcription service')}
+            leading={<BrandIcon id="deepseek" />}
             trailing={<Text style={{ ...bodyTextStyle, color: C.secondary }}>DeepSeek</Text>}
           />
           <If
@@ -338,6 +340,12 @@ function DictationSettings(props: { addConnection(): void }) {
           >
             <SettingsSelect
               label={tr('Model connection')}
+              preview={
+                <If when={!!dictation.current()}>
+                  <BrandIcon id="deepseek" size={16} />
+                </If>
+              }
+              choicePreview={() => <BrandIcon id="deepseek" size={16} />}
               value={
                 dictation.current()?.basis.connectionId ?? (dictation.useLegacy() ? 'legacy' : '')
               }

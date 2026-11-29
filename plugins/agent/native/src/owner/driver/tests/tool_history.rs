@@ -578,6 +578,61 @@ async fn external_return_keeps_the_name_of_its_original_call() -> TestResult<()>
         before.contains("[Tool calendar_lookup · error]"),
         "{before}"
     );
+    let page = query(
+        &rig,
+        "history",
+        json!({
+            "sessionId": session,
+            "through": cut.through_sequence,
+            "position": {"kind": "row", "position": position, "field": "body"},
+            "includeThinking": true,
+            "view": "conversation",
+        }),
+    )
+    .await?;
+    let history_chunk = page["chunks"]
+        .as_array()
+        .and_then(|chunks| chunks.first())
+        .ok_or("missing history return chunk")?;
+    let expected_tool_id = history_chunk["tool"]["toolUseId"]
+        .as_str()
+        .ok_or("missing history toolUseId")?;
+    assert_eq!(
+        history_chunk["tool"]["result"]["settlement"], "failed",
+        "{history_chunk}"
+    );
+    let mut watch = rig
+        .client
+        .as_ref()
+        .unwrap()
+        .call(
+            "agent",
+            "watch".into(),
+            json!({"sessionId": session, "after": sequence - 1}),
+            Attachments::new(),
+        )
+        .await?;
+    watch.start().await?;
+    assert!(matches!(watch.receive().await?, Reply::Subscribed));
+    let events = loop {
+        let Reply::Item { value } = watch.pull().await? else {
+            return Err("watch ended before delivering external return".into());
+        };
+        if value["kind"] == "events" {
+            break value;
+        }
+    };
+    watch.cancel().await?;
+    let delivered = events["events"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["sequence"] == sequence))
+        .ok_or_else(|| format!("missing watch event at sequence {sequence}: {events}"))?;
+    assert_eq!(delivered["fact"]["kind"], "tool_settled", "{delivered}");
+    assert_eq!(
+        delivered["fact"]["toolUseId"], expected_tool_id,
+        "{delivered}"
+    );
+    assert_eq!(delivered["fact"]["settlement"], "failed", "{delivered}");
     suppress_history_quotes(&rig, &session, &[(sequence, 0, "Monday")]).await?;
     let source = crate::service::history::source(&driver.owner, reader.scope(), serde_json::from_value(json!({
         "sessionId":session,"through":cut.through_sequence,"source":{"kind":"row","position":position},
@@ -4257,10 +4312,11 @@ async fn shared_cell_child_receipt_survives_snapshot_transfer() {
 async fn executor_history_keeps_message_boundaries_and_tool_results() {
     use maka_agent_facts::executor::{Output, ToolResultDetails, TurnUsage};
     let mut rig = Rig::new().unwrap();
-    let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+    let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), Box::pin(async {
         let session = rig.start().await?;
         rig.assemble(&session).await?;
         let driver = rig.driver.as_ref().unwrap();
+        let (position, page, displayed) = Box::pin(async {
         let claim = admit_external_history(driver, "antigravity").await?;
         let run = claim.run();
         let task = ExternalTaskId::new();
@@ -4515,6 +4571,10 @@ async fn executor_history_keeps_message_boundaries_and_tool_results() {
             assert_eq!(tool.tool_use_id, displayed[0].tool_use_id);
             assert_eq!(call.position, displayed[0].call.as_ref().unwrap().position);
         }
+            Ok::<_, Box<dyn Error + Send + Sync>>((position, page, displayed))
+        })
+        .await?;
+        let (sequence, quote, arguments, history, cut, reader, model, external_result) = Box::pin(async {
         let wire::HistoryRowAddress::Live {sequence, ..} = displayed[0].call.as_ref().unwrap().position else {
             return Err("missing live tool start".into());
         };
@@ -4566,8 +4626,12 @@ async fn executor_history_keeps_message_boundaries_and_tool_results() {
         assert_eq!(source["source"]["text"], "File not found");
         assert!(source["source"]["tool"]["call"].is_null());
         assert!(!source.to_string().contains(quote));
+            Ok::<_, Box<dyn Error + Send + Sync>>((sequence, quote, arguments, history, cut, reader, model, external_result.clone()))
+        })
+        .await?;
         use maka_agent_state::session_history::{navigation::SourceFind, source_tree::SourceTree};
-        let snapshot = history.capture_snapshot(
+        let snapshot = Box::pin(async {
+            let snapshot = history.capture_snapshot(
             CaptureRequest { id: SnapshotId::new(), cut: cut.clone() }, CancellationToken::new()
         ).await?;
         for tree in [SourceTree::live(&history, &cut).await?, SourceTree::snapshot(&snapshot).await?] {
@@ -4602,6 +4666,10 @@ async fn executor_history_keeps_message_boundaries_and_tool_results() {
             assert!(found.matches.iter().any(|hit| hit.field == maka_agent_state::recall::Field::Body
                 && hit.preview.contains("tmp_test_fi") && !hit.preview.contains("Written")));
         }
+            Ok::<_, Box<dyn Error + Send + Sync>>(snapshot)
+        })
+        .await?;
+        Box::pin(async {
         let start_row = &displayed[0].call.as_ref().unwrap().position;
         let text_page = crate::service::history::model_text_page(
             &driver.owner, reader.scope(),
@@ -4629,7 +4697,7 @@ async fn executor_history_keeps_message_boundaries_and_tool_results() {
         suppress_history_quotes(&rig, &session, &[(sequence, 0, "run_")]).await?;
         let name = crate::service::history::source(&driver.owner, reader.scope(), tool_name(start_row)?).await?;
         assert_eq!(serde_json::to_value(name)?["source"]["text"], "****command");
-        let wire::HistoryRowAddress::Live { sequence: result_seq, .. } = external_result else {
+        let wire::HistoryRowAddress::Live { sequence: result_seq, .. } = &external_result else {
             return Err("missing live executor result".into());
         };
         suppress_history_quotes(&rig, &session, &[(*result_seq, 0, "File")]).await?;
@@ -4649,7 +4717,10 @@ async fn executor_history_keeps_message_boundaries_and_tool_results() {
         let results = tools(&model);
         assert!(results.iter().any(|tool| tool.call.is_none() && tool.result.as_ref().is_some_and(|r| r.is_error)));
         Ok::<_, Box<dyn Error + Send + Sync>>(())
-    }))
+        })
+        .await?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    })))
     .catch_unwind()
     .await;
     let cleanup = rig.finish().await;

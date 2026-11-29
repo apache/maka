@@ -314,37 +314,6 @@ export function SettingsRow(props: SettingsRowProps) {
   );
 }
 
-export function SettingsMonogram(props: { name: string; muted: boolean }) {
-  return (
-    <If when={!terminal}>
-      <View
-        style={[
-          {
-            width: 28,
-            height: 28,
-            borderRadius: radius(8),
-            backgroundColor: C.cardRaised,
-            alignItems: 'center',
-            justifyContent: 'center',
-          },
-          { pointerEvents: 'none' },
-        ]}
-      >
-        <Text
-          style={{
-            fontSize: 13,
-            lineHeight: 16,
-            fontWeight: '600',
-            color: props.muted ? C.muted : C.secondary,
-          }}
-        >
-          {Array.from(props.name.trim())[0]?.toUpperCase() ?? '?'}
-        </Text>
-      </View>
-    </If>
-  );
-}
-
 /** A standalone on/off switch control; only the switch itself is interactive. */
 export function SettingsSwitchControl(props: {
   accessibilityLabel: string;

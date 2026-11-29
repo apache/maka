@@ -18,6 +18,7 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
+import { ModelSourceIcon } from './BrandIcon';
 import { Scroll, signal, Text, View, windowSize } from 'nsh';
 import { Button, Popover } from 'nsh/base';
 import { Icon } from './Icon';
@@ -264,6 +265,7 @@ function PresetModelSelect(props: { owner: PresetSettingsOwner; disabled: boolea
               <SettingsRow
                 label={row().label}
                 description={row().sourceName}
+                leading={<ModelSourceIcon choice={row()} />}
                 selected={sameModel(row().selection)}
                 trailing={<ChoiceIndicator kind="radio" checked={sameModel(row().selection)} />}
                 onPress={() => {

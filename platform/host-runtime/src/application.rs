@@ -1567,14 +1567,25 @@ fn prepare(
     prepare_plan(packages, native, durable, plan)
 }
 
+fn has_js_host_entry(package: &Package) -> bool {
+    package
+        .manifest()
+        .application
+        .as_ref()
+        .and_then(|declaration| declaration.host.as_ref())
+        .is_some_and(|host| matches!(host.implementation, Implementation::JavaScript { .. }))
+}
+
 fn prepare_plan(
     packages: Vec<Package>,
     native: &NativeRegistry,
     durable: bool,
     plan: Plan,
 ) -> Result<(Plan, BTreeMap<PackageRef, Package>)> {
+    // Only JS Host entries read module bytes from Owner.sources at activation.
     let sources = packages
         .into_iter()
+        .filter(has_js_host_entry)
         .map(|p| (p.application_ref(), p))
         .collect();
     for instance in plan.instances().values().filter(|i| !i.disabled) {
@@ -1600,4 +1611,134 @@ fn prepare_plan(
         }
     }
     Ok((plan, sources))
+}
+
+#[cfg(test)]
+mod source_retention_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn prepare_retains_only_packages_with_js_host_entries() {
+        let native_pkg = Package::new(BTreeMap::from([(
+            maka_packages::MANIFEST_FILE.into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "example.native",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "native", "implementation": "example.native" },
+                        "configuration": { "type": "object" },
+                        "imports": {},
+                        "exports": {}
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+        let ui_pkg = Package::new(BTreeMap::from([
+            (
+                maka_packages::MANIFEST_FILE.into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "example.ui",
+                    "application": {
+                        "ui": {
+                            "module": "ui/index.js",
+                            "configuration": { "type": "object" },
+                            "contributions": { "root": { "kind": "root" } }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            (
+                "ui/index.js".into(),
+                b"export default function() {}".to_vec(),
+            ),
+        ]))
+        .unwrap();
+        let js_pkg = Package::new(BTreeMap::from([
+            (
+                maka_packages::MANIFEST_FILE.into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "example.js",
+                    "application": {
+                        "host": {
+                            "implementation": {
+                                "kind": "javascript",
+                                "module": "host/index.js",
+                                "realm": "shared"
+                            },
+                            "configuration": { "type": "object" },
+                            "imports": {},
+                            "exports": {}
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            (
+                "host/index.js".into(),
+                b"export default function() {}".to_vec(),
+            ),
+        ]))
+        .unwrap();
+
+        let native_ref = native_pkg.application_ref();
+        let ui_ref = ui_pkg.application_ref();
+        let js_ref = js_pkg.application_ref();
+        let node = |package: PackageRef, use_package| maka_plugin_core::composition::Node {
+            key: Uuid::new_v4(),
+            package: package.into(),
+            use_package,
+            configuration: Default::default(),
+            parameters: Default::default(),
+            bindings: BTreeMap::new(),
+            disabled: false,
+            overrides: Vec::new(),
+        };
+        let input = Input {
+            base: None,
+            instances: BTreeMap::from([
+                (
+                    "native".into(),
+                    node(native_ref, maka_plugin_core::composition::PackageUse::Host),
+                ),
+                (
+                    "ui".into(),
+                    node(ui_ref, maka_plugin_core::composition::PackageUse::Ui),
+                ),
+                (
+                    "js".into(),
+                    node(
+                        js_ref.clone(),
+                        maka_plugin_core::composition::PackageUse::Host,
+                    ),
+                ),
+            ]),
+            ui: None,
+        };
+        let mut native = NativeRegistry::default();
+        native
+            .insert(
+                "example.native".into(),
+                Arc::new(|_, _| {
+                    Box::pin(async {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+        let (plan, sources) = prepare(&input, vec![native_pkg, ui_pkg, js_pkg], &native, false)
+            .expect("prepare mixed deployment");
+        assert_eq!(plan.instances().len(), 3);
+        assert_eq!(sources.keys().cloned().collect::<Vec<_>>(), vec![js_ref]);
+    }
 }

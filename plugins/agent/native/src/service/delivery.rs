@@ -148,7 +148,11 @@ pub(super) fn recorded_settlement(
     })
 }
 
-pub(super) fn project(item: &HistoryItem, turn_id: String) -> Result<Delivery, String> {
+pub(super) fn project(
+    item: &HistoryItem,
+    turn_id: String,
+    external_settlement: Option<ToolSettlement>,
+) -> Result<Delivery, String> {
     let run = item.recorded.run;
     let fact = match &item.recorded.fact {
         Fact::RunAdmitted { .. } => DeliveryFact::Opened,
@@ -261,6 +265,32 @@ pub(super) fn project(item: &HistoryItem, turn_id: String) -> Result<Delivery, S
                 _ => DeliveryFact::TranscriptChanged,
             }
         }
+        Fact::ExternalEffect { event } => {
+            use maka_agent_facts::external_effects::ExternalEffectEvent;
+            let key = event.key();
+            let tool_use_id = maka_agent_facts::tool_call::tool_use_id(
+                run,
+                &format!("external:{}:{}", key.task, key.operation),
+            );
+            match event {
+                ExternalEffectEvent::Rejected { .. } => DeliveryFact::ToolRejected { tool_use_id },
+                ExternalEffectEvent::Returned { .. } => DeliveryFact::ToolSettled {
+                    tool_use_id,
+                    settlement: external_settlement
+                        .ok_or("agent_history_external_return_metadata_missing")?,
+                },
+                ExternalEffectEvent::Observed { observation, .. }
+                    if maka_agent_facts::tool_output::ended_unknown_diagnostic(observation)
+                        .is_some() =>
+                {
+                    DeliveryFact::ToolSettled {
+                        tool_use_id,
+                        settlement: ToolSettlement::Unknown,
+                    }
+                }
+                _ => DeliveryFact::TranscriptChanged,
+            }
+        }
         Fact::RunTerminated { terminal, .. } => DeliveryFact::Ended {
             failed: *terminal != Terminal::Completed,
         },
@@ -364,7 +394,25 @@ pub(super) async fn watch(
                         .run_source(item.recorded.run)
                         .await
                         .map_err(|e| e.to_string())?;
-                    events.push(project(&item, source.spec.turn_id)?);
+                    let external_settlement = if matches!(
+                        item.recorded.fact,
+                        Fact::ExternalEffect {
+                            event:
+                                maka_agent_facts::external_effects::ExternalEffectEvent::Returned { .. }
+                        }
+                    ) {
+                        Some(
+                            history
+                                .tool_result_metadata(&cut, item.sequence)
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .and_then(|metadata| metadata.external_settlement)
+                                .ok_or("agent_history_external_return_metadata_missing")?,
+                        )
+                    } else {
+                        None
+                    };
+                    events.push(project(&item, source.spec.turn_id, external_settlement)?);
                 }
                 after = page.next.unwrap_or(cut.through_sequence);
                 stale = page.next.is_some();

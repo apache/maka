@@ -248,7 +248,9 @@ async fn prepare(
     // updater uses prepare_saved too, so applying a replacement cannot recurse.
     let (loaded, _) = prepare_saved(store, Roots::Saved).await?;
     let root = store.owned_root()?.canonical_path().to_owned();
-    let outcome = update::synchronize(store, true).await.map_err(|error| {
+    let outcome = update::synchronize_loaded_deployment(store, true, Some(&loaded))
+        .await
+        .map_err(|error| {
         HostError::from(format!(
             "Automatic bundled application update failed: {error}. Resolve the reported error and retry starting the Host; application update-defaults --root {} previews the update.",
             root.display()
@@ -497,6 +499,19 @@ fn launch_update(
     changes.extend(publication::refresh_from_plan(
         &mut selection,
         target.plan(),
+    )?);
+    Ok((selection, changes))
+}
+
+fn launch_update_unchanged(
+    loaded: &LoadedDeployment,
+    configuration: &Value,
+) -> Result<(Selection, Vec<String>), HostError> {
+    let mut selection = serde_json::from_value(configuration.clone())?;
+    let mut changes = decisions::publication(&mut selection, loaded.plan(), loaded.plan())?;
+    changes.extend(publication::refresh_from_plan(
+        &mut selection,
+        loaded.plan(),
     )?);
     Ok((selection, changes))
 }
