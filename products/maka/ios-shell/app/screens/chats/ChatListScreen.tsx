@@ -113,6 +113,7 @@ function SessionRow(props: {
   onRequestRename: (item: ScopedSession) => void;
 }) {
   const s = () => props.item.session;
+  const workerRunning = () => s().activity === 'idle' && s().hasActiveChildren;
   const workspaceName = () => s().workspace?.path?.split('/').filter(Boolean).pop() || '';
   const showComputer = () => savedHosts().length > 1 && selectedScopeRootId() === 'all';
   const attribution = () =>
@@ -180,7 +181,7 @@ function SessionRow(props: {
           <If when={s().kind === 'room'}>
             <Icon name="users" color={token('muted-foreground')} size={14} />
           </If>
-          <If when={s().activity === 'working'}>
+          <If when={s().activity === 'working' || workerRunning()}>
             <ThinkingMark size={14} />
           </If>
           <If when={s().pinned && s().activity === 'idle'}>
@@ -231,8 +232,12 @@ function SessionRow(props: {
               {tr('Needs approval')}
             </Text>
           </If>
-          <If when={s().activity === 'working'}>
-            <ShimmerText text={tr('Running')} style={type.caption} surface="surface" />
+          <If when={s().activity === 'working' || workerRunning()}>
+            <ShimmerText
+              text={workerRunning() ? tr('Subagents') + ' · ' + tr('Running') : tr('Running')}
+              style={type.caption}
+              surface="surface"
+            />
           </If>
           <If when={s().kind === 'room' && s().activity === 'idle'}>
             <Text style={{ ...type.caption, color: token('primary') }}>{tr('Room')}</Text>

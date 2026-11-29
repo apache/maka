@@ -1354,7 +1354,7 @@ async fn multi_host_tab_shell_isolates_scopes_and_routes_inbox_approval_by_root(
                 assert!(filter == "all" || filter == "needs_you");
                 assert_eq!(
                     data["input"],
-                    json!({"kind":null,"filter":filter,"includeArchived":false,"rootsOnly":false,"position":{"kind":"start"},"scope":{"kind":"all"},"titleQuery":""})
+                    json!({"kind":null,"filter":filter,"includeArchived":false,"rootsOnly":filter == "all","position":{"kind":"start"},"scope":{"kind":"all"},"titleQuery":""})
                 );
                 if data["rootId"] == "root-a" && filter == "all" {
                     id = Some(data["subscriptionId"].clone());
@@ -7361,6 +7361,12 @@ fn side_history_rows() -> (Value, Value) {
     (early, late)
 }
 
+fn worker_session(activity: &str) -> Value {
+    json!({"id":"worker","title":"Review changes","kind":"agent","activity":activity,
+        "parentSessionId":"main","branch":null,"createdAt":1,
+        "workspace":{"path":"/work"},"revision":1})
+}
+
 fn side_session(id: &str, title: &str, backend: &Value) -> Value {
     let (_, late) = side_history_rows();
     json!({
@@ -7557,6 +7563,12 @@ fn side_chat_fixture_with_history(
                     }
                     "room" => room,
                     "saved" => saved,
+                    id @ ("worker" | "sibling") => {
+                        let mut worker = worker_session("waiting");
+                        worker["id"] = json!(id);
+                        if id == "sibling" { worker["title"] = json!("Check tests"); }
+                        worker
+                    }
                     "new-side" => side_session("new-side", "A side question", &backend),
                     id => panic!("unexpected observe: {id}"),
                 };
@@ -7762,6 +7774,62 @@ async fn side_chat_uses_transcript_order_and_keeps_the_main_draft() {
     receipt.resolve(json!({"value":SendResult::Queued{
         session_id:"main".into(),message_id:"queued".into(),revision:2,completion:None,
     }}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_subagents_show_live_progress_and_navigate_back_to_parent() {
+    let mut fx = side_chat_fixture(false, false);
+    fx.open_main();
+    let scope = fx.subscription("catalog", Some("children")).await;
+    assert_eq!(scope["input"]["scope"]["sessionId"], "main");
+    let push = |revision: &str, activity: &str| {
+        json!({
+            "subscriptionId":scope["subscriptionId"],"rootId":"root","generation":scope["generation"],
+            "item":{"revision":revision,"sessions":[worker_session(activity),
+                side_session("side", "Not a worker", &Value::Null)],"after":null}
+        })
+    };
+    fx.app.press("label:More").unwrap();
+    assert!(fx.app.choose_menu_item("Related conversations").is_err());
+    fx.app.close_menu().unwrap();
+    fx.app
+        .send_host_event("ios.subscriptionItem", push("1", "working"))
+        .unwrap();
+    fx.app.press("label:More").unwrap();
+    fx.app.choose_menu_item("Related conversations").unwrap();
+    fx.app.wait_for("label:Review changes · Running").unwrap();
+    fx.app
+        .send_host_event("ios.subscriptionItem", push("2", "waiting"))
+        .unwrap();
+    fx.app
+        .wait_for("label:Review changes · Waiting for your response")
+        .unwrap();
+    fx.app
+        .send_host_event("ios.subscriptionItem", push("3", "idle"))
+        .unwrap();
+    fx.app.press("label:Review changes · Idle").unwrap();
+    let child = fx.subscription("catalog", Some("children")).await;
+    assert_eq!(child["input"]["scope"]["sessionId"], "worker");
+    fx.app.press("label:More").unwrap();
+    fx.app.choose_menu_item("Related conversations").unwrap();
+    let siblings = fx.subscription("catalog", Some("children")).await;
+    assert_eq!(siblings["input"]["scope"]["sessionId"], "main");
+    let mut sibling = worker_session("idle");
+    sibling["id"] = json!("sibling");
+    sibling["title"] = json!("Check tests");
+    fx.app.send_host_event("ios.subscriptionItem", json!({
+        "subscriptionId":siblings["subscriptionId"],"rootId":"root","generation":siblings["generation"],
+        "item":{"revision":"2","sessions":[worker_session("waiting"), sibling],"after":null}
+    })).unwrap();
+    fx.app.press("label:Check tests · Idle").unwrap();
+    let selected = fx.subscription("catalog", Some("children")).await;
+    assert_eq!(selected["input"]["scope"]["sessionId"], "sibling");
+    fx.app.press("label:More").unwrap();
+    fx.app.choose_menu_item("Related conversations").unwrap();
+    fx.app.press("label:Open parent conversation").unwrap();
+    fx.app.wait_for("text:Later durable answer").unwrap();
+    fx.app.press("label:Back").unwrap();
+    fx.app.wait_for("text:Check tests").unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
