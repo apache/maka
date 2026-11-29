@@ -41,6 +41,7 @@ export function ActionButton(props: {
   disabled?: boolean;
   compact?: boolean;
   minHeight?: number;
+  pill?: boolean;
   accessibilityLabel?: string;
   testID?: string;
 }) {
@@ -112,11 +113,11 @@ export function ActionButton(props: {
       activeStyle={glass() ? { backgroundColor: pressedColor() } : undefined}
       style={{
         minHeight: props.minHeight ?? (compact() ? 40 : spacing.buttonMinHeight),
-        minWidth: props.minHeight,
+        minWidth: spacing.rowMinHeight,
         maxWidth: '100%',
         paddingHorizontal: compact() ? 14 : 18,
         paddingVertical: compact() ? 9 : 13,
-        borderRadius: spacing.controlRadius,
+        borderRadius: props.pill ? spacing.pillRadius : spacing.controlRadius,
         borderCurve: 'continuous',
         backgroundColor: backgroundColor(),
         flexDirection: 'row',
@@ -133,8 +134,8 @@ export function ActionButton(props: {
           ...(compact() ? type.subheadlineMedium : type.headline),
           fontWeight: variant() === 'quiet' || variant() === 'glassQuiet' ? '500' : '600',
           color: foregroundColor(),
-          textAlign: 'center',
           flexShrink: 1,
+          textAlign: 'center',
         }}
       >
         {props.title}

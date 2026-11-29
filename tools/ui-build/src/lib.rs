@@ -211,6 +211,7 @@ fn compile_ui(
         "MarkdownFileEditor",
         "TerminalGrid",
         "UploadIntake",
+        "iosAttachments",
     ]);
     let base = nsh_base::registry();
     let ui_sets = base

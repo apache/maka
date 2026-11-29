@@ -91,5 +91,16 @@
   "Username": "用戶名稱",
   "Waiting for this turn to finish.": "等候本輪結束。",
   "Web Search": "網絡搜尋",
-  "Without a discovery port, direct connections may be harder.": "未設定偵測端口，可能較難建立直接連接。"
+  "Without a discovery port, direct connections may be harder.": "未設定偵測端口，可能較難建立直接連接。",
+  "Add attachments": "新增附件",
+  "Choose Files": "選擇文件",
+  "Choose a replacement for {name}": "為 {name} 重新選擇文件",
+  "Conversation archived": "對話已歸檔",
+  "Invalid file": "文件無效",
+  "Photo Library": "相片圖庫",
+  "Close image preview": "關閉相片預覽",
+  "Could not load image": "未能載入圖片",
+  "Image preview": "相片預覽",
+  "Loading image…": "載入圖片中…",
+  "Preview {name}": "預覽 {name}"
 }
