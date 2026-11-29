@@ -20,6 +20,116 @@
 use serde::{Deserialize, Serialize};
 
 pub const ATTACHMENT_RESOURCE_PREFIX: &str = "maka://runtime/attachments/";
+/// Representation threshold for external agents (not an admission limit):
+/// small UTF-8 text/JSON attachments up to 64 KiB stay inline in the prompt
+/// so the agent avoids an extra read round-trip, while larger text payloads
+/// materialize as read-only local files to keep CLI/JSON-RPC frames bounded.
+pub const MAX_INLINE_EXTERNAL_TEXT_BYTES: usize = 64 * 1024;
+
+pub fn native_image_extension(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+/// Produce a single-component, cross-platform safe filename while preserving
+/// the original extension so external agents and tools recognize media types.
+pub fn sanitize_attachment_filename(name: &str) -> String {
+    const MAX_BYTES: usize = 120;
+    const MAX_EXT_BYTES: usize = 16;
+
+    let leaf = name
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or("");
+    let cleaned: String = leaf
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() || trimmed.chars().all(|ch| ch == '.' || ch == ' ') {
+        return "attachment".to_owned();
+    }
+    let mut safe = if trimmed.len() <= MAX_BYTES {
+        trimmed.to_owned()
+    } else {
+        let ext = trimmed
+            .rsplit_once('.')
+            .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.len() < MAX_EXT_BYTES)
+            .map(|(_, ext)| ext);
+        if let Some(ext) = ext {
+            let suffix_len = ext.len() + 1;
+            let stem_budget = MAX_BYTES.saturating_sub(suffix_len);
+            let stem = truncate_utf8(trimmed, stem_budget).trim_end_matches([' ', '.']);
+            if stem.is_empty() {
+                format!("attachment.{ext}")
+            } else {
+                format!("{stem}.{ext}")
+            }
+        } else {
+            let stem = truncate_utf8(trimmed, MAX_BYTES).trim_end_matches([' ', '.']);
+            if stem.is_empty() {
+                "attachment".to_owned()
+            } else {
+                stem.to_owned()
+            }
+        }
+    };
+    if is_windows_reserved_name(&safe) {
+        safe.insert(0, '_');
+    }
+    safe
+}
+
+fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
 
 /// Image signatures are fixed-offset; PDF permits a bounded leading preamble.
 pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -156,5 +266,36 @@ impl StorageRef {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_attachment_filename_preserves_extensions_and_blocks_traversal() {
+        assert_eq!(
+            sanitize_attachment_filename("workgroup-weird.mp4"),
+            "workgroup-weird.mp4"
+        );
+        assert_eq!(
+            sanitize_attachment_filename("录屏 2026.mov"),
+            "录屏 2026.mov"
+        );
+        assert_eq!(sanitize_attachment_filename("../../etc/passwd"), "passwd");
+        assert_eq!(
+            sanitize_attachment_filename(r"C:\Users\demo\report:final?.pdf"),
+            "report_final_.pdf"
+        );
+        assert_eq!(sanitize_attachment_filename(".."), "attachment");
+        assert_eq!(sanitize_attachment_filename("..."), "attachment");
+        assert_eq!(sanitize_attachment_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_attachment_filename("nul"), "_nul");
+
+        let long = format!("{}.mp4", "a".repeat(200));
+        let sanitized = sanitize_attachment_filename(&long);
+        assert!(sanitized.len() <= 120);
+        assert!(sanitized.ends_with(".mp4"));
     }
 }

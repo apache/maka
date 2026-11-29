@@ -790,10 +790,51 @@ struct Call {
     isolated: maka_process::isolated::TaskOwner,
 }
 #[derive(Default)]
-struct CallResources {
+pub(super) struct CallResources {
     pipes: std::sync::OnceLock<Arc<maka_plugin_core::work::resources::Resources>>,
     bridge: std::sync::OnceLock<Arc<mcp::Bridge>>,
     prelaunch_seal: std::sync::Mutex<Option<Arc<PrelaunchSeal>>>,
+    materialized_dirs: std::sync::Mutex<Vec<PathBuf>>,
+}
+impl CallResources {
+    pub(super) fn record_materialized_dir(&self, dir: PathBuf) {
+        self.materialized_dirs
+            .lock()
+            .expect("materialized dir custody")
+            .push(dir);
+    }
+    async fn cleanup_materialized_dirs(&self) -> Result<(), String> {
+        let dirs = std::mem::take(
+            &mut *self
+                .materialized_dirs
+                .lock()
+                .expect("materialized dir custody"),
+        );
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        let failures = tokio::task::spawn_blocking(move || {
+            let mut failures = Vec::new();
+            for dir in dirs {
+                if let Err(error) = attachments::remove_materialized_dir(&dir) {
+                    failures.push((dir, error));
+                }
+            }
+            failures
+        })
+        .await
+        .map_err(|error| format!("External attachment cleanup worker failed: {error}"))?;
+        if failures.is_empty() {
+            return Ok(());
+        }
+        let details: Vec<String> = failures
+            .into_iter()
+            .map(|(dir, error)| format!("{}: {error}", dir.display()))
+            .collect();
+        let diagnostic = format!("External attachment cleanup failed: {}", details.join("; "));
+        tracing::warn!(%diagnostic, "Failed to remove materialized external attachment copies");
+        Err(diagnostic)
+    }
 }
 struct PrelaunchSeal {
     seal: maka_process::isolated::NoLaunchSeal,
@@ -904,6 +945,9 @@ impl maka_agent_ports::executor::RootSettlementOwner for CallResources {
                 }
             };
             tokio::join!(seal, pipes, bridge);
+            // Best-effort reclamation of per-turn temp copies after physical settlement;
+            // a temp-file removal error must not pin Root lease release forever.
+            let _ = self.cleanup_materialized_dirs().await;
         })
     }
 }
@@ -931,6 +975,9 @@ impl executor::Execution for Call {
                 }
             }
             let cleanup = resources.original_root_cleanup();
+            if matches!(cleanup, OperationCleanup::Confirmed) {
+                let _ = resources.cleanup_materialized_dirs().await;
+            }
             Settlement::new(result, cleanup, resources)
         })
     }
@@ -995,7 +1042,7 @@ impl Call {
                 )
                 .into());
             }
-            let mut materials = match attachments::prepare(
+            let mut materials = attachments::prepare(
                 &artifacts,
                 &scope,
                 &request.content,
@@ -1003,17 +1050,7 @@ impl Call {
                 &cancellation,
                 &material_root,
             )
-            .await
-            {
-                Ok(materials) => materials,
-                Err(attachments::PreparationError::Source(error)) => return Err(error.into()),
-                Err(attachments::PreparationError::Unsupported(message)) => {
-                    return Err(PrelaunchError::Rejected {
-                        code: "native_input_rejected",
-                        message,
-                    });
-                }
-            };
+            .await?;
             let command_basis = runtime::command_basis(config, cwd)?;
             let journal = journal::ProtocolSession::load(
                 owner.sessions.clone(),
@@ -1068,6 +1105,7 @@ impl Call {
                 inputs.clone(),
                 request.task_id,
                 material_root.clone(),
+                root_resources.clone(),
             );
             let bridge = owner
                 .bridge(&request, host_tools, material_root.join("mcp"))
@@ -1113,9 +1151,10 @@ impl Call {
                 native_request.insert(key.into(), value.into());
             }
         }
-        // Root settlement does not prove that escaping private writers are gone.
-        // Retain this one task's inputs for private-resource GC, never for reuse.
-        let _ = materials.handoff();
+        // Reclaim per-turn attachment copies once root pipes and bridge have settled.
+        if let Some(dir) = materials.handoff() {
+            root_resources.record_materialized_dir(dir);
+        }
         runtime::execute(
             runtime,
             &owner,
@@ -1314,5 +1353,90 @@ mod usage_cache_tests {
             ),
             "force_refresh must bypass a settled TTL entry"
         );
+    }
+
+    #[tokio::test]
+    async fn call_resources_reclaims_attachments_only_after_physical_settlement_and_reports_io_failure()
+     {
+        use maka_agent_ports::executor::RootSettlementOwner;
+
+        let root = tempfile::tempdir().unwrap();
+        let initial_dir = root.path().join("maka-native-initial");
+        let steering_dir = root.path().join("maka-native-steering");
+        std::fs::create_dir_all(&initial_dir).unwrap();
+        std::fs::create_dir_all(&steering_dir).unwrap();
+        let initial_file = initial_dir.join("clip.mp4");
+        let steering_file = steering_dir.join("extra.mp4");
+        std::fs::write(&initial_file, b"video-1").unwrap();
+        std::fs::write(&steering_file, b"video-2").unwrap();
+
+        let pipes = Arc::new(maka_plugin_core::work::resources::Resources::default());
+        let mut ticket = pipes.reserve().unwrap();
+        ticket.start();
+
+        let resources = Arc::new(CallResources::default());
+        let _ = resources.pipes.set(pipes.clone());
+        resources.record_materialized_dir(initial_dir.clone());
+        resources.record_materialized_dir(steering_dir.clone());
+
+        // While the child process ticket is still live (e.g. protocol CleanupUnconfirmed
+        // before physical exit), files stay readable.
+        assert_eq!(
+            resources.original_root_cleanup(),
+            OperationCleanup::Unconfirmed
+        );
+        assert_eq!(std::fs::read(&initial_file).unwrap(), b"video-1");
+        assert_eq!(std::fs::read(&steering_file).unwrap(), b"video-2");
+
+        // Once physical child exit confirms, delayed settlement reclaims both initial
+        // and steering directories.
+        ticket.complete(Ok(()));
+        resources.clone().original_root_cleanup_signal().await;
+        assert!(!initial_dir.exists());
+        assert!(!steering_dir.exists());
+        assert_eq!(
+            resources.original_root_cleanup(),
+            OperationCleanup::Confirmed
+        );
+
+        // When physical settlement is unconfirmed, files are never reclaimed.
+        let unconfirmed_dir = root.path().join("maka-native-unconfirmed");
+        std::fs::create_dir_all(&unconfirmed_dir).unwrap();
+        let unconfirmed_file = unconfirmed_dir.join("still-reading.mp4");
+        std::fs::write(&unconfirmed_file, b"live-video").unwrap();
+        let unconfirmed_pipes = Arc::new(maka_plugin_core::work::resources::Resources::default());
+        let mut unconfirmed_ticket = unconfirmed_pipes.reserve().unwrap();
+        unconfirmed_ticket.start();
+        unconfirmed_ticket.unconfirmed("child still running".into(), ());
+        let unconfirmed = Arc::new(CallResources::default());
+        let _ = unconfirmed.pipes.set(unconfirmed_pipes);
+        unconfirmed.record_materialized_dir(unconfirmed_dir.clone());
+        assert_eq!(
+            unconfirmed.original_root_cleanup(),
+            OperationCleanup::Unconfirmed
+        );
+        assert_eq!(std::fs::read(&unconfirmed_file).unwrap(), b"live-video");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = root.path().join("maka-native-locked");
+            let locked_sub = locked_dir.join("files");
+            std::fs::create_dir_all(&locked_sub).unwrap();
+            std::fs::write(locked_sub.join("clip.mp4"), b"stuck").unwrap();
+            std::fs::set_permissions(&locked_sub, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+            let failed = Arc::new(CallResources::default());
+            failed.record_materialized_dir(locked_dir.clone());
+            let err = failed.cleanup_materialized_dirs().await.unwrap_err();
+            assert!(
+                err.contains(&locked_dir.display().to_string()),
+                "err: {err}"
+            );
+            // Temp-copy removal errors are surfaced in diagnostics without pinning Root release.
+            assert_eq!(failed.original_root_cleanup(), OperationCleanup::Confirmed);
+            assert!(locked_sub.join("clip.mp4").exists());
+            std::fs::set_permissions(&locked_sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 }
