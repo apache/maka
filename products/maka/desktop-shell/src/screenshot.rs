@@ -52,17 +52,17 @@ use nsh_platform_macos::{
         NSImageInterpolation, NSImageScaling, NSImageView, NSModalResponse, NSModalResponseOK,
         NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel, NSResponder,
         NSScreen, NSStringDrawing, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
-        NSWindingRule, NSWorkspace,
+        NSWindingRule,
     },
     objc2_foundation::{
-        NSArray, NSBundle, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSPoint,
-        NSRect, NSSize, NSString, NSURL,
+        NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect,
+        NSSize, NSString, NSURL,
     },
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGImage, CGPreflightScreenCaptureAccess,
-    CGRequestScreenCaptureAccess, CGWarpMouseCursorPosition,
+    CGWarpMouseCursorPosition,
 };
 use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCContentFilter, SCScreenshotManager, SCShareableContent,
@@ -390,7 +390,6 @@ impl Stage {
             return self.fail("screenshots need macOS 14 or later".into(), false);
         }
         if !CGPreflightScreenCaptureAccess() {
-            CGRequestScreenCaptureAccess();
             return self.fail("Screen Recording permission is missing".into(), true);
         }
         let Some(display) = display_of(&screen) else {
@@ -1165,19 +1164,6 @@ impl NativeComponent for StageComponent {
         let stage = &self.stage;
         let text = |key: &str| args.get(key).and_then(JsonValue::as_str);
         match name {
-            // A build macOS has not seen is missing from the privacy list until it is dragged in.
-            "revealApplication" => {
-                let application = NSBundle::mainBundle().bundleURL();
-                NSWorkspace::sharedWorkspace()
-                    .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[application]));
-                // The stage floats above Finder.
-                return stage.emit("cancel");
-            }
-            "requestAccessibility" => {
-                elements::request();
-                // The stage floats above the prompt.
-                return stage.emit("cancel");
-            }
             "tool" => stage.choose(text("tool").and_then(Tool::named)),
             "ink" => stage.set_ink(
                 text("color").and_then(annotate::color),
