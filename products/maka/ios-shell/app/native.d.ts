@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import 'maka/host';
+
 declare module 'maka/host' {
   export const iosAttachments: {
     upload(
