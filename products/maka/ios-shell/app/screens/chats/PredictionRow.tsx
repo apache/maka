@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, signal, Text, token, untracked, View } from 'nsh';
+import { cleanup, effect, lifecycle, signal, Text, token, untracked, View } from 'nsh';
 import { Button } from 'nsh/base';
 import {
   createPredictionController,
@@ -60,6 +60,7 @@ export function PredictionRow(props: {
     const queue = ctrl.queue();
     return (
       props.active &&
+      lifecycle() === 'active' &&
       !!obs &&
       !ctrl.loading() &&
       !ctrl.error() &&
