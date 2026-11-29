@@ -650,8 +650,6 @@ fn initial_environment() -> Environment {
         // `setString:forType:` says whether the pasteboard took the write.
         clipboard_write_result: true,
         canvas_render: true,
-        // `NSSharingServicePicker` (`crate::share`).
-        share: true,
         file_requests: true,
         native_focus_scopes: true,
         fallback_key_bindings: true,
@@ -729,6 +727,7 @@ fn show_launched(window: &NSWindow, surface: &Surface, background: bool) {
         window.makeFirstResponder(Some(surface.root.ns()));
         NSApplication::sharedApplication(surface.mtm).activate();
     }
+    crate::box_none::shown(window);
 }
 
 /// The window of the standalone app whose surface is `surface`, while a
@@ -964,9 +963,18 @@ define_class!(
                     .as_ref()
                     .map(|running| (running.window.clone(), running.view.surface().clone()))
             });
-            if let Some((_window, surface)) = running {
+            if let Some((window, surface)) = running {
                 // The app opens or focuses the window it wants: there is no
-                // privileged main window to show.
+                // privileged main window to show. Clear the native minimum
+                // before the listener can request `show()` / `focus()`; the
+                // Dock restore transaction begins after this callback.
+                if window.isMiniaturized() {
+                    crate::window_state::suspend_min_size(
+                        &surface,
+                        crate::window_state::Target::Main,
+                        &window,
+                    );
+                }
                 surface.event(
                     nsh_core::ROOT_ID,
                     nsh_core::EventKind::Window,
@@ -1026,6 +1034,28 @@ define_class!(
                 crate::window_state::will_zoom(&surface.window, window);
             }
             true
+        }
+
+        // No notification says so: only the delegate hears that a full
+        // screen transition failed (`crate::window_state`).
+        #[unsafe(method(windowDidFailToEnterFullScreen:))]
+        fn did_fail_to_enter_full_screen(&self, window: &NSWindow) {
+            if let Some(surface) = running_surface(window) {
+                crate::window_state::failed_to_enter_full_screen(
+                    &surface,
+                    crate::window_state::Target::Main,
+                );
+            }
+        }
+
+        #[unsafe(method(windowDidFailToExitFullScreen:))]
+        fn did_fail_to_exit_full_screen(&self, window: &NSWindow) {
+            if let Some(surface) = running_surface(window) {
+                crate::window_state::failed_to_leave_full_screen(
+                    &surface,
+                    crate::window_state::Target::Main,
+                );
+            }
         }
 
         #[unsafe(method(windowWillClose:))]
@@ -1109,6 +1139,17 @@ pub fn with_running_view(f: impl FnOnce(&AppView) + Send + 'static) {
             f(&view);
         }
     });
+}
+
+/// The surface of the standalone app's main window, when it is `window`.
+fn running_surface(window: &NSWindow) -> Option<Rc<Surface>> {
+    RUNNING.with(|running| {
+        running
+            .borrow()
+            .as_ref()
+            .filter(|running| &*running.window == window)
+            .map(|running| running.view.surface().clone())
+    })
 }
 
 /// Closes the standalone app's main window (surface `key`'s) without
