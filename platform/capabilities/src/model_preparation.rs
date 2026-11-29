@@ -48,9 +48,9 @@ impl Default for PreparationPolicy {
     /// Host allocation defaults, independent of per-session or input size limits.
     fn default() -> Self {
         Self {
-            staging_bytes: 32 * 1024 * 1024,
-            resident_bytes: 256 * 1024 * 1024,
-            progress_bytes: 32 * 1024 * 1024,
+            staging_bytes: 256 * 1024 * 1024,
+            resident_bytes: 1024 * 1024 * 1024,
+            progress_bytes: 128 * 1024 * 1024,
             work_bytes: 256 * 1024,
         }
     }
@@ -393,6 +393,55 @@ impl StagedPreparation {
             account: self.account.clone(),
             capacity: bytes,
         })
+    }
+
+    /// Reserve optional staging capacity on top of any pre-reserved mandatory
+    /// margin, succeeding only if at least `headroom_bytes` remain free in the
+    /// Host staging pool afterward.
+    pub fn try_plan_optional_directory(
+        &self,
+        bytes: usize,
+        headroom_bytes: usize,
+    ) -> io::Result<Option<DirectoryLease>> {
+        if bytes == 0 {
+            return Ok(Some(DirectoryLease {
+                account: self.account.clone(),
+                capacity: 0,
+            }));
+        }
+        let mut state = self
+            .account
+            .state
+            .lock()
+            .expect("preparation account poisoned");
+        let Some(new_capacity) = state.capacity.checked_add(bytes) else {
+            return Ok(None);
+        };
+        let Some(new_claimed) = state.claimed.checked_add(bytes) else {
+            return Ok(None);
+        };
+        let Some(needed) = bytes.checked_add(headroom_bytes) else {
+            return Ok(None);
+        };
+        if new_capacity > self.staging_capacity || needed > self.staging_capacity {
+            return Ok(None);
+        }
+        match self.staging.clone().try_acquire_many_owned(needed as u32) {
+            Ok(mut charge) => {
+                if headroom_bytes > 0 {
+                    drop(charge.split(headroom_bytes));
+                }
+                state.charge.merge(charge);
+                state.capacity = new_capacity;
+                state.claimed = new_claimed;
+                Ok(Some(DirectoryLease {
+                    account: self.account.clone(),
+                    capacity: bytes,
+                }))
+            }
+            Err(TryAcquireError::NoPermits) => Ok(None),
+            Err(error) => Err(closed(error)),
+        }
     }
 
     /// Transfer every existing directory owner to one complete active charge.
@@ -825,6 +874,35 @@ mod tests {
         assert!(resources.try_reserve_staging(1).unwrap().is_none());
         drop(held);
         assert!(resources.try_reserve_staging(64).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn try_plan_optional_directory_preserves_headroom_and_reserved_margin() {
+        let resources = ModelPreparationResources::new(PreparationPolicy {
+            staging_bytes: 100,
+            resident_bytes: 2048,
+            ..Default::default()
+        })
+        .unwrap();
+        let first = resources.reserve_staging(20).await.unwrap();
+        // Acquires 50 on top of the 20 pre-reserved margin while keeping >= 25 free.
+        let optional = first.try_plan_optional_directory(50, 25).unwrap().unwrap();
+        assert_eq!(optional.capacity(), 50);
+        // Only 30 remain free, so another 10-byte optional request with 25 headroom declines.
+        let second = resources.reserve_staging(10).await.unwrap();
+        assert!(
+            second
+                .try_plan_optional_directory(10, 25)
+                .unwrap()
+                .is_none()
+        );
+        // Mandatory planning inside the pre-reserved 20-byte margin succeeds without semaphore permits.
+        let mandatory = first.plan_directory(20).unwrap();
+        assert_eq!(mandatory.capacity(), 20);
+        // Second owner's pre-reserved 10-byte mandatory margin also succeeds.
+        let mandatory_second = second.plan_directory(10).unwrap();
+        assert_eq!(mandatory_second.capacity(), 10);
+        drop((optional, mandatory, mandatory_second, first, second));
     }
 
     #[tokio::test]

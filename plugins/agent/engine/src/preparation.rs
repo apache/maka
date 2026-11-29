@@ -82,13 +82,19 @@ pub struct PromptBuilder {
     preparation: Arc<crate::history::preparation::RequestPreparation>,
 }
 impl PromptBuilder {
+    fn initial_staging_bytes() -> usize {
+        crate::history::capture_arena::CaptureArena::metadata_bytes()
+            + crate::history::preparation::RequestPreparation::metadata_bytes()
+            + crate::history::canonical_prompt::Builder::resident_bytes()
+            + PreparedPrompt::overlay_plan_bytes(true, true, 2)
+    }
+
     pub async fn new(
         io: PreparationIo,
         resources: maka_model::ModelPreparationResources,
         cancellation: &CancellationToken,
     ) -> Result<Self, RunError> {
-        let metadata = crate::history::capture_arena::CaptureArena::metadata_bytes()
-            + crate::history::preparation::RequestPreparation::metadata_bytes();
+        let metadata = Self::initial_staging_bytes();
         let staged = tokio::select! {biased;_=cancellation.cancelled()=>return Err(RunError::Cancelled),staged=resources.reserve_staging(metadata)=>staged?};
         let preparation = crate::history::preparation::RequestPreparation::new(staged);
         use crate::history::capture_arena::CaptureArena;
@@ -119,8 +125,7 @@ impl PromptBuilder {
         if cancellation.is_cancelled() {
             return Err(RunError::Cancelled);
         }
-        let metadata = crate::history::capture_arena::CaptureArena::metadata_bytes()
-            + crate::history::preparation::RequestPreparation::metadata_bytes();
+        let metadata = Self::initial_staging_bytes();
         let Some(staged) = resources.try_reserve_staging(metadata)? else {
             return Ok(None);
         };
