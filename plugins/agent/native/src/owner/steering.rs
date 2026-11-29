@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::send::{PreparedAgentSend, PreparedSend};
+use super::send::{CaptureError, PinCapture, PreparedAgentSend, PreparedSend};
 use super::*;
 use crate::executor::ActiveDelivery;
 use maka_agent_facts::{
@@ -64,6 +64,7 @@ impl Owner {
         origin: Option<MessageOrigin>,
         key: &str,
         target: &RunView,
+        backend: Option<BackendPreference>,
         memory_admission: MemoryAdmission,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
@@ -110,31 +111,28 @@ impl Owner {
             .get(session)
             .filter(|control| control.execution.run_id == target.run)
             .map(|control| Arc::clone(&control.basis));
-        let mut basis = match live_basis {
-            Some(basis) => (*basis).clone(),
-            None => {
+        let active_basis = match live_basis {
+            Some(basis) => basis,
+            None => Arc::new(
                 self.restored_data(target)
                     .await
                     .map_err(|error| public_error(error.cause))?
-                    .0
-            }
+                    .0,
+            ),
         };
-        basis.fingerprint = operation.fingerprint.clone();
-        basis.background = None;
-        basis.background_kind = BackgroundKind::Interactive;
-        basis.background_sandbox_ceiling = None;
-        basis.memory = None;
-        basis.memory_admission = memory_admission;
         let (message, required_tools) = match self
             .prepare_skills(
                 unprepared.clone(),
-                basis.language,
-                Some(basis.workspace.clone()),
+                active_basis.language,
+                Some(active_basis.workspace.clone()),
                 parent,
                 self.skill_tool_names(
                     session,
-                    &basis,
-                    basis.model.as_ref().and_then(|model| model.editing_tools),
+                    &active_basis,
+                    active_basis
+                        .model
+                        .as_ref()
+                        .and_then(|model| model.editing_tools),
                 )?,
             )
             .await?
@@ -165,6 +163,39 @@ impl Owner {
             disposition: MessageDisposition::Steering,
             submitted_intent: None,
         };
+        // A steering cut takes only the message; the frozen spec is for a
+        // later run if the target terminates before consuming it.
+        let mut basis = match self
+            .capture_current_run(
+                session,
+                backend,
+                operation.fingerprint.clone(),
+                PinCapture::Queued,
+                parent,
+            )
+            .await
+        {
+            Ok(basis) => {
+                if basis.workspace != active_basis.workspace
+                    || basis.binding != active_basis.binding
+                {
+                    return Err("agent_workspace_binding_changed".into());
+                }
+                basis
+            }
+            // Steering an already accepted run does not require a usable next-turn model.
+            Err(CaptureError::ModelUnavailable | CaptureError::AuthenticationRequired) => {
+                let mut basis = (*active_basis).clone();
+                basis.fingerprint = operation.fingerprint.clone();
+                basis.background = None;
+                basis.background_kind = BackgroundKind::Interactive;
+                basis.background_sandbox_ceiling = None;
+                basis.memory = None;
+                basis
+            }
+            Err(error) => return Err(error.into()),
+        };
+        basis.memory_admission = memory_admission;
         let (request, contents) = self
             .freeze_request(
                 session,

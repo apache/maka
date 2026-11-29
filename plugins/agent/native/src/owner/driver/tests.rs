@@ -5935,23 +5935,26 @@ mod model_recovery {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn native_steer_keeps_the_in_flight_model_on_unbound_and_reconfigured_sessions() {
+    async fn native_steer_uses_active_model_until_released_to_next_turn() {
         let mut rig = Rig::new().unwrap();
         let mut server = MockAiBuilder::new().interactive(3).start().await.unwrap();
+        let mut second = MockAiBuilder::new().interactive(2).start().await.unwrap();
         let result = tokio::time::timeout(Duration::from_secs(30), async {
             let base = rig.directory.path().to_path_buf();
             let boot = bootstrap(&base, server.base_url(), false).await?;
             attach(&mut rig, &boot).await?;
             let client = rig.client.as_ref().unwrap();
             let mut backends = Vec::new();
-            for slug in ["running", "next-turn"] {
+            for (slug, url) in [("running", server.base_url()), ("next-turn", second.base_url())] {
                 let catalog = call(client, "settings", "connections", json!({"kind":"start"})).await?;
                 let connection = call(client, "settings", "create", json!({
                     "expectedCatalogRevision": catalog["revision"],
                     "connection": {
                         "slug": slug, "name": slug,
                         "provider": {"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"ollama"},
-                        "configuration": {"baseUrl": boot.base_url}, "enabled": true, "enabledModelIds": ["llama3.2"],
+                        // An overlay disables mid-stream interruption; steering can still land between steps.
+                        "requestBodyOverlay": {"temperature":0},
+                        "configuration": {"baseUrl": url}, "enabled": true, "enabledModelIds": ["llama3.2"],
                         "modelOverrides": {"llama3.2": {"codeMode": false, "apiProtocol": "openai-chat-completions"}}
                     }
                 })).await?;
@@ -5962,7 +5965,7 @@ mod model_recovery {
                 "workspace":{"kind":"directory","path":rig.directory.path().join("workspace")}
             })).await?;
             let session = created["session"]["id"].as_str().ok_or("missing session")?;
-            let first = call(client, "agent", "send", json!({
+            call(client, "agent", "send", json!({
                 "sessionId":session, "message":"Start on the default model.", "backend":backends[0], "delivery":"steer"
             })).await?;
             let step = server.next_turn().await.ok_or("missing initial model request")?;
@@ -5980,29 +5983,37 @@ mod model_recovery {
                 "sessionId":session, "backend":backends[1]
             })).await?;
             assert_eq!(selected["session"]["backend"]["connectionId"], backends[1]["connectionId"]);
+            let mut unavailable = steer("Steer despite unavailable next-turn model.");
+            unavailable["backend"] = backends[1].clone();
+            unavailable["backend"]["modelId"] = json!("not-enabled");
+            let accepted = call(client, "agent", "send", unavailable).await?;
+            assert_eq!(accepted["kind"], "queued");
             let switched = call(client, "agent", "send", steer("Steer after switching next-turn model.")).await?;
             assert_eq!(switched["kind"], "queued");
 
-            let owner = rig.captured.lock().unwrap().clone().unwrap();
-            let queue = owner.durable.queue().read(session.into()).await?;
-            let active = owner.durable.frontier(run).await?;
-            for sent in [unbound, switched] {
-                let id = sent["messageId"].as_str().ok_or("missing steer ID")?;
-                let entry = queue.entries.iter().find(|entry| entry.request.message_id == id)
-                    .ok_or("message is not pending steering")?;
-                assert!(matches!(entry.placement, maka_agent_state::queue::Placement::Steering { run: target, .. } if target == run));
-                assert_eq!(entry.request.spec.backend, active.spec.backend);
-            }
             step.reply_text_with_usage("Continuing.", Usage::new(10, 5));
             let next = server.next_turn().await.ok_or("missing steered model request")?;
             let request = next.body().to_string();
             assert!(request.contains("Steer while unbound."), "{request}");
+            assert!(request.contains("Steer despite unavailable next-turn model."), "{request}");
             assert!(request.contains("Steer after switching next-turn model."), "{request}");
-            next.reply_text_with_usage("Done.", Usage::new(10, 5));
-            completed_message(client, session, &first["messageId"]).await?;
+            let missed = call(client, "agent", "send", steer("Deliver this in a follow-up.")).await?;
+            assert_eq!(missed["kind"], "queued");
+            // A later selection must not retarget this already queued message.
+            call(client, "agent", "selectBackend", json!({"sessionId":session, "backend":backends[0]})).await?;
+            // End A before it can take another steering cut.
+            next.http_error(HttpErrorSpec::new(400, "invalid_request_error", "end run A")).await;
+            let followup = tokio::select! {
+                turn = second.next_turn() => turn.ok_or("missing follow-up request")?,
+                _ = server.next_turn() => panic!("follow-up went to the active model"),
+            };
+            assert!(followup.body().to_string().contains("Deliver this in a follow-up."));
+            followup.reply_text_with_usage("Done.", Usage::new(10, 5));
+            assert_ne!(completed_message(client, session, &missed["messageId"]).await?, run);
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         }).await;
         server.shutdown().await;
+        second.shutdown().await;
         let cleanup = rig.finish().await;
         assert!(cleanup.is_empty(), "{cleanup:?}");
         result.expect("native steering test timed out").unwrap();
