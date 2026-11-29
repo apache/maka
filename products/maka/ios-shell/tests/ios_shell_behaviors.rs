@@ -3359,6 +3359,41 @@ async fn chat_prediction_accept_only_fills_an_empty_draft() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_prediction_dismissal_survives_reopening_until_the_next_turn() {
+    let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    *fx.run.lock().unwrap() = Value::Null;
+    *fx.observation.lock().unwrap() = json!({"through":2,"lastCompletedTurnId":"t1"});
+    fx.transcript_changed(2, "ended");
+    let (request, result) = fx.call("predictNextMessage").await;
+    assert_eq!(request["expectedTurnId"], "t1");
+    result.resolve(
+        json!({"value":{"sourceTurnId":"t1","policyRevision":7,"suggestion":"First draft"}}),
+    );
+    fx.app.wait_for("label:Use draft: First draft").unwrap();
+    fx.app.press("label:Dismiss").unwrap();
+    fx.app
+        .wait_for_gone("id:chat-use-prediction", Duration::from_secs(2))
+        .unwrap();
+
+    fx.app.press("label:Chats").unwrap();
+    fx.app.press("label:Conversation: Dock Chat").unwrap();
+    fx.app.wait_for("text:An earlier answer").unwrap();
+    fx.watch = fixture_recv(&mut fx.watches).await;
+    assert!(fx.app.settle());
+    assert!(fx.calls.try_recv().is_err(), "reopened a dismissed turn");
+    assert!(!fx.app.screen().matches("id:chat-use-prediction").unwrap());
+
+    *fx.observation.lock().unwrap() = json!({"through":3,"lastCompletedTurnId":"t2"});
+    fx.transcript_changed(3, "step_ended");
+    let (request, result) = fx.call("predictNextMessage").await;
+    assert_eq!(request["expectedTurnId"], "t2");
+    result.resolve(
+        json!({"value":{"sourceTurnId":"t2","policyRevision":7,"suggestion":"Second draft"}}),
+    );
+    fx.app.wait_for("label:Use draft: Second draft").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_prediction_late_receipt_cannot_fill_a_side_conversation() {
     let mut fx =
         ComposerDockFixture::start_with_anchor(Value::Null, dock_model(), empty_queue(), true)

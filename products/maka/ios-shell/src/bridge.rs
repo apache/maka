@@ -510,7 +510,11 @@ impl Drop for HostBridge {
 }
 
 fn is_chat_mutation(endpoint: &str, method: &str) -> bool {
-    endpoint == "agent" && matches!(method, "send" | "continueRun" | "stop")
+    endpoint == "agent"
+        && matches!(
+            method,
+            "send" | "continueRun" | "stop" | "predictNextMessage"
+        )
 }
 
 #[derive(Debug)]
@@ -2369,6 +2373,66 @@ mod tests {
                 assert!(bridge.state.lock().await.mutation_progress.is_empty());
             }
         }).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prediction_deadline_distinguishes_preparation_from_confirmation() {
+        let (_dir, host, _app, mut events) =
+            progress_fixture(PROGRESS_ACK_STALL_TIMEOUT, Duration::from_secs(1));
+        let bridge = &host.bridge;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (generation, session, _anchor) = progress_host(bridge, &listener, "root").await;
+            let start = |turn| {
+                bridge
+                    .channel
+                    .send(
+                        "test.mutate",
+                        json!({
+                            "rootId":"root","generation":generation,"endpoint":"agent",
+                            "method":"predictNextMessage",
+                            "input":{"sessionId":"chat","expectedTurnId":turn,"trigger":"live"},
+                        }),
+                    )
+                    .unwrap();
+            };
+
+            start("t1");
+            let (method, mut call) = open_rpc(&listener, session).await;
+            assert_eq!(method, "predictNextMessage");
+            let reply = events.recv().await.unwrap();
+            assert_eq!(
+                reply["reply"]["notSubmitted"],
+                "Timed out preparing the Host mutation"
+            );
+            assert!(matches!(call.next().await, None | Some(Err(_))));
+
+            start("t1");
+            let (method, mut call) = open_rpc(&listener, session).await;
+            assert_eq!(method, "predictNextMessage");
+            prepare_mutation(&mut call).await;
+            let reply = events.recv().await.unwrap();
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not acknowledged"),
+                "{reply}"
+            );
+            assert!(reply.get("reply").is_none(), "{reply}");
+
+            start("t2");
+            let (method, mut call) = open_rpc(&listener, session).await;
+            assert_eq!(method, "predictNextMessage");
+            let reference = prepare_mutation(&mut call).await;
+            finish_mutation(&mut call, reference).await;
+            assert_eq!(
+                events.recv().await.unwrap(),
+                json!({"rootId":"root","reply":{"value":"done"}})
+            );
+        })
+        .await
+        .expect("prediction calls did not observe the native deadline");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

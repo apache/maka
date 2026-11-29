@@ -24,7 +24,7 @@ import {
   predictionTrigger,
 } from '../../../../../../packages/plugin-sdk/src/message-prediction';
 import type { ComposerPrediction } from '../../../../../../packages/plugin-sdk/src/composer-view';
-import { hostMutate, hostQuery } from '../../bridge';
+import { hostQuery } from '../../bridge';
 import { tr } from '../../locale';
 import type { createConversationController } from '../../state/chat';
 import { activeHostInfo } from '../../state/hostPool';
@@ -46,11 +46,7 @@ export function PredictionRow(props: {
     sessionId,
     preferences: () =>
       hostQuery('settings', 'assistantPreferences', {}, undefined, rootId, generation()),
-    generate: (input) =>
-      hostMutate('agent', 'predictNextMessage', input, {
-        rootId,
-        generation: generation(),
-      }),
+    generate: ctrl.generatePrediction,
     changed: suggestion.set,
     report: (cause) => console.warn('Message prediction failed:', cause),
   });
@@ -90,17 +86,28 @@ export function PredictionRow(props: {
     const active = eligible();
     const composer = props.occupied ? 'occupied' : 'empty';
     untracked(() => {
-      prediction.source(turn, trigger, key);
+      const source = turn !== null && ctrl.predictionDismissed(turn) ? null : turn;
+      prediction.source(source, trigger, key);
       prediction.eligible(active, composer);
     });
   });
-  const current = () => (eligible() && !props.occupied ? suggestion() : null);
+  const current = () => {
+    const value = suggestion();
+    return value &&
+      eligible() &&
+      !props.occupied &&
+      ctrl.predictionObservation()?.lastCompletedTurnId === value.sourceTurnId &&
+      !ctrl.predictionDismissed(value.sourceTurnId)
+      ? value
+      : null;
+  };
   return (
     <If when={current()}>
       {(shown) => {
         const value = shown();
         const choose = (insert: boolean) => {
           if (current() !== value) return;
+          ctrl.dismissPrediction(value.sourceTurnId);
           prediction.presentation.dismiss(value.sourceTurnId);
           if (insert) props.insert(value.text);
         };

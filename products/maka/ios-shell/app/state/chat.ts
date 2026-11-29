@@ -395,6 +395,8 @@ interface Draft {
 
 const emptyDraft: Draft = { input: { text: '' }, quotes: [], links: [], sending: false };
 const draftMap = signal<Record<string, Draft>>({});
+// A popped route cannot forget a dismissal or submit a second original for the same turn.
+const predictionTurns = new Map<string, { turnId: string; kind: 'dismissed' | 'original' }>();
 let nextQuoteId = 0;
 
 export function getDraft(rootId: string, sessionId: string): Draft {
@@ -1908,6 +1910,38 @@ export function createConversationController(
       ? null
       : obs;
   };
+  const predictionDismissed = (turnId: string) => {
+    const turn = predictionTurns.get(key);
+    return turn?.turnId === turnId && turn.kind === 'dismissed';
+  };
+  const dismissPrediction = (turnId: string) => {
+    predictionTurns.set(key, { turnId, kind: 'dismissed' });
+  };
+  const generatePrediction = async ({
+    expectedTurnId: turnId,
+    trigger,
+  }: ServiceMethods['agent']['predictNextMessage']['input']) => {
+    if (predictionTurns.get(key)?.turnId === turnId) return null;
+    const original = { turnId, kind: 'original' } as const;
+    predictionTurns.set(key, original);
+    const release = () => {
+      if (predictionTurns.get(key) === original) predictionTurns.delete(key);
+    };
+    try {
+      const result = await hostMutate<AgentOutput<'predictNextMessage'>>(
+        'agent',
+        'predictNextMessage',
+        { sessionId, expectedTurnId: turnId, trigger },
+        { rootId, generation: activeHostInfo(rootId)?.generation },
+      );
+      release();
+      return result;
+    } catch (cause) {
+      // An unconfirmed original is not a safe reason to sample this turn again.
+      if (cause instanceof MutationNotSubmitted) release();
+      throw cause;
+    }
+  };
   const continuationCandidate = () => {
     const generation = activeHostInfo(rootId)?.generation;
     const obs = observation();
@@ -2459,6 +2493,9 @@ export function createConversationController(
     lastObservation,
     predictionObservation,
     completedEventTurn,
+    predictionDismissed,
+    dismissPrediction,
+    generatePrediction,
     refreshDetails,
     selectedBackend,
     selectingModel,
