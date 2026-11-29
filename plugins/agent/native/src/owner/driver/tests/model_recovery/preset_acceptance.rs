@@ -1615,12 +1615,12 @@ async fn tool_revocation_fences_service_execution_and_model_retry() -> TestResul
         let client = rig.client.as_ref().unwrap();
         let owner = rig.captured.lock().unwrap().clone().unwrap();
         let model = model(client, &provider.server.base_url(), true).await?;
-        let revoke = async |id: &str| -> TestResult<()> {
+        let select_tools = async |id: &str, tools: Vec<String>| -> TestResult<()> {
             let revision = owner.mutable_session(id).await?.revision;
             let change = owner
                 .store
                 .update_session_metadata(id, revision, |config: &mut StoredSessionConfiguration| {
-                    config.tools = Some(vec![]);
+                    config.tools = Some(tools);
                     Ok(())
                 })
                 .await?;
@@ -1646,7 +1646,7 @@ async fn tool_revocation_fences_service_execution_and_model_retry() -> TestResul
             })));
             let approval = await_service_approval(client, id).await?;
             if revoked {
-                revoke(id).await?;
+                select_tools(id, vec![]).await?;
             }
             allow_service_approval(client, id, approval["requestId"].as_str().unwrap()).await?;
             let (request, reply) = provider.next().await?;
@@ -1667,6 +1667,7 @@ async fn tool_revocation_fences_service_execution_and_model_retry() -> TestResul
 
         let session = create(client, &base, &model, None).await?;
         let id = session["id"].as_str().unwrap();
+        select_tools(id, vec!["Write".into()]).await?;
         call(client, "agent", "send", json!({
             "sessionId":id,"message":"Keep the request open until tool access changes."
         })).await?;
@@ -1683,7 +1684,7 @@ async fn tool_revocation_fences_service_execution_and_model_retry() -> TestResul
         let run = history.latest(&cut).await?.ok_or("missing replayed Run")?.run;
         let attempt = history.view_at(&cut, run).await?.current_attempt.ok_or("missing replayed attempt")?;
         let mut changes = owner.durable.subscribe()?;
-        revoke(id).await?;
+        select_tools(id, vec![]).await?;
         reply.send_plan(redirect());
         let interrupted = async {
             loop {

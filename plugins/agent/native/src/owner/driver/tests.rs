@@ -745,6 +745,7 @@ impl Rig {
                 "memorySource",
                 "changeMemory",
                 "history",
+                "watch",
                 "historyRequests",
                 "observe",
                 "watch",
