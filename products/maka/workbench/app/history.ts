@@ -680,7 +680,7 @@ export class HistoryRows {
 export class PendingToolSettlements {
   readonly #inFlightReads = new Set<{ through: number }>();
   readonly #recent = new Map<string, number>();
-  readonly #staleIds = new Set<string>();
+  readonly #stale = new Map<string, number>();
 
   beginRead(through: number): { through: number } {
     const read = { through };
@@ -698,9 +698,13 @@ export class PendingToolSettlements {
     sequence: number,
     pendingTools: ReadonlyMap<string, Row>,
     windowThrough: number | undefined,
+    tailFollowing: boolean,
   ): void {
-    if (pendingTools.has(toolUseId)) this.#staleIds.add(toolUseId);
-    if (this.#inFlightReads.size > 0 || (windowThrough ?? 0) < sequence) {
+    if (pendingTools.has(toolUseId)) {
+      const previous = this.#stale.get(toolUseId) ?? 0;
+      if (sequence > previous) this.#stale.set(toolUseId, sequence);
+    }
+    if (this.#inFlightReads.size > 0 || (tailFollowing && (windowThrough ?? 0) < sequence)) {
       const previous = this.#recent.get(toolUseId) ?? 0;
       if (sequence > previous) this.#recent.set(toolUseId, sequence);
     }
@@ -717,7 +721,8 @@ export class PendingToolSettlements {
       if (!id || !pendingTools.has(id)) continue;
       const settledAt = this.#recent.get(id);
       if (settledAt !== undefined && settledAt > through) {
-        this.#staleIds.add(id);
+        const previous = this.#stale.get(id) ?? 0;
+        if (settledAt > previous) this.#stale.set(id, settledAt);
         found = true;
       }
     }
@@ -735,20 +740,25 @@ export class PendingToolSettlements {
 
   takeStalePending(pendingTools: ReadonlyMap<string, Row>, fence: number): Row[] {
     const rows: Row[] = [];
-    for (const id of this.#staleIds) {
+    for (const [id, settledAt] of this.#stale) {
       const row = pendingTools.get(id);
-      if (row && row.position?.kind === 'live' && (row.metadataThrough ?? 0) < fence) {
+      if (!row) {
+        this.#stale.delete(id);
+        continue;
+      }
+      if (settledAt > fence) continue;
+      this.#stale.delete(id);
+      if (row.position?.kind === 'live' && (row.metadataThrough ?? 0) < fence) {
         rows.push(row);
       }
     }
-    this.#staleIds.clear();
     return rows;
   }
 
   clear(): void {
     this.#inFlightReads.clear();
     this.#recent.clear();
-    this.#staleIds.clear();
+    this.#stale.clear();
   }
 
   get recentSize(): number {

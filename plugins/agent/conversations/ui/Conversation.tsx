@@ -2855,15 +2855,18 @@ export function Conversation(props: ConversationProps) {
         case 'tool_rejected':
         case 'tool_settled':
         case 'provider_tool_result':
-        case 'executor_tool_result':
+        case 'executor_tool_result': {
+          const currentWindow = historyWindow();
           toolSettlements.recordSettlement(
             fact.toolUseId,
             event.sequence,
             historyRows().pendingTools,
-            historyWindow()?.through,
+            currentWindow?.through,
+            currentWindow?.after === null,
           );
           changed = true;
           break;
+        }
         case 'executor_text_changed': {
           const id = `${fact.messageId}/${fact.thinking ? 'thinking' : 'body'}`;
           if (atHistoryTail() || historyRows().byMessage.has(id)) executorTextChanges.add(id);

@@ -148,7 +148,11 @@ pub(super) fn recorded_settlement(
     })
 }
 
-pub(super) fn project(item: &HistoryItem, turn_id: String) -> Result<Delivery, String> {
+pub(super) fn project(
+    item: &HistoryItem,
+    turn_id: String,
+    external_settlement: Option<ToolSettlement>,
+) -> Result<Delivery, String> {
     let run = item.recorded.run;
     let fact = match &item.recorded.fact {
         Fact::RunAdmitted { .. } => DeliveryFact::Opened,
@@ -272,7 +276,8 @@ pub(super) fn project(item: &HistoryItem, turn_id: String) -> Result<Delivery, S
                 ExternalEffectEvent::Rejected { .. } => DeliveryFact::ToolRejected { tool_use_id },
                 ExternalEffectEvent::Returned { .. } => DeliveryFact::ToolSettled {
                     tool_use_id,
-                    settlement: ToolSettlement::Returned,
+                    settlement: external_settlement
+                        .ok_or("agent_history_external_return_metadata_missing")?,
                 },
                 ExternalEffectEvent::Observed { observation, .. }
                     if maka_agent_facts::tool_output::ended_unknown_diagnostic(observation)
@@ -389,7 +394,25 @@ pub(super) async fn watch(
                         .run_source(item.recorded.run)
                         .await
                         .map_err(|e| e.to_string())?;
-                    events.push(project(&item, source.spec.turn_id)?);
+                    let external_settlement = if matches!(
+                        item.recorded.fact,
+                        Fact::ExternalEffect {
+                            event:
+                                maka_agent_facts::external_effects::ExternalEffectEvent::Returned { .. }
+                        }
+                    ) {
+                        Some(
+                            history
+                                .tool_result_metadata(&cut, item.sequence)
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .and_then(|metadata| metadata.external_settlement)
+                                .ok_or("agent_history_external_return_metadata_missing")?,
+                        )
+                    } else {
+                        None
+                    };
+                    events.push(project(&item, source.spec.turn_id, external_settlement)?);
                 }
                 after = page.next.unwrap_or(cut.through_sequence);
                 stale = page.next.is_some();
@@ -489,93 +512,5 @@ async fn watch_room(
                 changed.expect("room has watched members").map_err(|_| "agent_observation_closed")?;
             },
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_agent_facts::{
-        durable::{
-            ContentRef, ExternalTaskId, FactId, RecordedFact, RunId, SCHEMA_VERSION, UnixMillis,
-        },
-        external_effects::{ExternalEffectEvent, ExternalEffectKey},
-    };
-    use maka_agent_state::session_history::HistoryScope;
-    use uuid::Uuid;
-
-    fn item_for(run: RunId, fact: Fact) -> HistoryItem {
-        HistoryItem {
-            sequence: 42,
-            admission_sequence: 1,
-            scope: HistoryScope {
-                step: None,
-                attempt: None,
-            },
-            recorded: RecordedFact {
-                schema_version: SCHEMA_VERSION,
-                id: FactId::new(),
-                run,
-                revision: 2,
-                at: UnixMillis(1),
-                fact,
-            },
-        }
-    }
-
-    #[test]
-    fn external_effect_settlement_emits_matching_tool_use_id() {
-        let run = RunId::new();
-        let key = ExternalEffectKey {
-            task: ExternalTaskId::new(),
-            operation: Uuid::new_v4(),
-        };
-        let expected = maka_agent_facts::tool_call::tool_use_id(
-            run,
-            &format!("external:{}:{}", key.task, key.operation),
-        );
-        let returned = project(
-            &item_for(
-                run,
-                Fact::ExternalEffect {
-                    event: ExternalEffectEvent::Returned {
-                        key,
-                        output: ContentRef {
-                            digest: "a".repeat(64),
-                            bytes: 2,
-                        },
-                        finish_turn: false,
-                    },
-                },
-            ),
-            "turn-1".into(),
-        )
-        .unwrap();
-        assert!(matches!(
-            returned.fact,
-            DeliveryFact::ToolSettled {
-                tool_use_id,
-                settlement: ToolSettlement::Returned,
-            } if tool_use_id == expected
-        ));
-
-        let rejected = project(
-            &item_for(
-                run,
-                Fact::ExternalEffect {
-                    event: ExternalEffectEvent::Rejected {
-                        key,
-                        rejection_kind: maka_agent_facts::tool_call::RejectionKind::PolicyDenied,
-                        diagnostic: "denied".into(),
-                    },
-                },
-            ),
-            "turn-1".into(),
-        )
-        .unwrap();
-        assert!(matches!(
-            rejected.fact,
-            DeliveryFact::ToolRejected { tool_use_id } if tool_use_id == expected
-        ));
     }
 }

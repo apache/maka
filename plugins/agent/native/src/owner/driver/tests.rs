@@ -644,6 +644,7 @@ impl Rig {
                 "history",
                 "historyRequests",
                 "observe",
+                "watch",
                 "send",
                 "work",
                 "source",

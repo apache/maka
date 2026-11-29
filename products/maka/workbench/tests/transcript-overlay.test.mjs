@@ -897,7 +897,7 @@ test('expanding an earlier group while its tool settles across a boundary refres
 
   // User expands Group 1 at fence 12; its steps read is still in flight when T1 settles at 13.
   const inFlight = settlements.beginRead(12);
-  settlements.recordSettlement('t1', 13, rows.pendingTools, 12);
+  settlements.recordSettlement('t1', 13, rows.pendingTools, 12, true);
 
   // Chat tail follow advances the window to fence 13 (Group 2 has only its own thought, not T1).
   const g2Thought = row('th2', 'Next step.', 14, { role: 'thinking', field: 'thinking' });
@@ -999,7 +999,7 @@ test('tail follow that already delivers paired results schedules zero extra per-
   );
   put(calls, 14);
   for (let i = 0; i < ids.length; i++) {
-    settlements.recordSettlement(ids[i], 20 + i, rows.pendingTools, 14);
+    settlements.recordSettlement(ids[i], 20 + i, rows.pendingTools, 14, true);
   }
 
   // Conversation-view tail follow returns the paired tool_result rows directly.
@@ -1019,5 +1019,64 @@ test('tail follow that already delivers paired results schedules zero extra per-
   put(results, 24);
   settlements.prune(24);
   assert.deepEqual(settlements.takeStalePending(rows.pendingTools, 24), []);
+  assert.equal(settlements.recentSize, 0);
+});
+
+test('older follow fence defers newer settlements until the matching fence, and non-tail windows do not retain unrelated settlements', () => {
+  const rows = new HistoryRows();
+  const settlements = new PendingToolSettlements();
+  const chunk = ({ key, ...rest }) => ({ ...rest, offset: 0, totalBytes: rest.text.length });
+  const put = (items, through) =>
+    rows.put(mergeHistoryPage(items, (key) => rows.byKey.get(key), false, through));
+
+  const callPos = row('', '', 10).position;
+  const openCall = chunk(
+    row('call-10', '', 10, {
+      role: 'tool_call',
+      field: 'body',
+      tool: {
+        toolUseId: 't1',
+        call: {
+          position: callPos,
+          name: 'run_command',
+          origin: 'executor',
+          ancestorToolUseIds: [],
+          presentation: null,
+        },
+        result: null,
+      },
+    }),
+  );
+  put([openCall], 11);
+
+  // While follow@12 is in flight, T1 settles at sequence 13.
+  settlements.recordSettlement('t1', 13, rows.pendingTools, 11, true);
+  settlements.prune(12);
+  // follow@12 must NOT consume T1's seq=13 settlement prematurely.
+  assert.deepEqual(settlements.takeStalePending(rows.pendingTools, 12), []);
+
+  // Next pass follow@13 consumes it and delivers the refreshed error result.
+  settlements.prune(13);
+  const refreshed = settlements.takeStalePending(rows.pendingTools, 13);
+  assert.equal(refreshed.length, 1);
+  assert.equal(refreshed[0].tool?.toolUseId, 't1');
+  put(
+    [
+      {
+        ...openCall,
+        tool: {
+          ...openCall.tool,
+          result: { position: row('', '', 13).position, isError: true, image: false },
+        },
+      },
+    ],
+    13,
+  );
+  assert.equal(rows.byId.get(stableRowId(openCall))?.tool?.result?.isError, true);
+
+  // Non-tail history window (after !== null) with no in-flight reads retains nothing.
+  for (let i = 0; i < 100; i++) {
+    settlements.recordSettlement(`other-${i}`, 200 + i, rows.pendingTools, 100, false);
+  }
   assert.equal(settlements.recentSize, 0);
 });

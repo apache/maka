@@ -578,6 +578,61 @@ async fn external_return_keeps_the_name_of_its_original_call() -> TestResult<()>
         before.contains("[Tool calendar_lookup · error]"),
         "{before}"
     );
+    let page = query(
+        &rig,
+        "history",
+        json!({
+            "sessionId": session,
+            "through": cut.through_sequence,
+            "position": {"kind": "row", "position": position, "field": "body"},
+            "includeThinking": true,
+            "view": "conversation",
+        }),
+    )
+    .await?;
+    let history_chunk = page["chunks"]
+        .as_array()
+        .and_then(|chunks| chunks.first())
+        .ok_or("missing history return chunk")?;
+    let expected_tool_id = history_chunk["tool"]["toolUseId"]
+        .as_str()
+        .ok_or("missing history toolUseId")?;
+    assert_eq!(
+        history_chunk["tool"]["result"]["settlement"], "failed",
+        "{history_chunk}"
+    );
+    let mut watch = rig
+        .client
+        .as_ref()
+        .unwrap()
+        .call(
+            "agent",
+            "watch".into(),
+            json!({"sessionId": session, "after": sequence - 1}),
+            Attachments::new(),
+        )
+        .await?;
+    watch.start().await?;
+    assert!(matches!(watch.receive().await?, Reply::Subscribed));
+    let events = loop {
+        let Reply::Item { value } = watch.pull().await? else {
+            return Err("watch ended before delivering external return".into());
+        };
+        if value["kind"] == "events" {
+            break value;
+        }
+    };
+    watch.cancel().await?;
+    let delivered = events["events"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["sequence"] == sequence))
+        .ok_or_else(|| format!("missing watch event at sequence {sequence}: {events}"))?;
+    assert_eq!(delivered["fact"]["kind"], "tool_settled", "{delivered}");
+    assert_eq!(
+        delivered["fact"]["toolUseId"], expected_tool_id,
+        "{delivered}"
+    );
+    assert_eq!(delivered["fact"]["settlement"], "failed", "{delivered}");
     suppress_history_quotes(&rig, &session, &[(sequence, 0, "Monday")]).await?;
     let source = crate::service::history::source(&driver.owner, reader.scope(), serde_json::from_value(json!({
         "sessionId":session,"through":cut.through_sequence,"source":{"kind":"row","position":position},
