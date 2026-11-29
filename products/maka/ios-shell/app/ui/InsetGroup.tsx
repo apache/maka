@@ -27,7 +27,7 @@ export function GroupHeader(props: { title: string; trailing?: JSX.Element; vari
       style={{
         flexDirection: 'row',
         alignItems: 'center',
-        justifyContent: 'space-between',
+        gap: 8,
         paddingHorizontal: spacing.pageX + 16,
         marginBottom: 6,
       }}
@@ -35,6 +35,8 @@ export function GroupHeader(props: { title: string; trailing?: JSX.Element; vari
       <Text
         style={{
           ...type.footnote,
+          flex: 1,
+          minWidth: 0,
           fontWeight: '500',
           color: token(props.variant === 'glass' ? 'glass-muted' : 'muted-foreground'),
         }}

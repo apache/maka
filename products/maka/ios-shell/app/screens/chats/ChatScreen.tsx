@@ -18,10 +18,12 @@
  */
 
 import {
+  cleanup,
   computed,
   effect,
   fontScale,
   keyboardFrame,
+  keymap,
   List,
   openUrl,
   platform,
@@ -63,6 +65,7 @@ import {
   type AgentObservation,
   type AgentRoomMessage,
   type AgentSession,
+  type HistoryRowAddress,
 } from '../../bridge';
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { ConnectionProgress } from '../../ui/ConnectionProgress';
@@ -125,6 +128,19 @@ import {
   StatusDot,
 } from '../../ui';
 
+import { createAttachmentPreview } from '../../state/attachmentPreview';
+import { createAttachmentComposer, type DraftAttachment } from '../../state/attachments';
+import { AttachmentPreviewModal } from './AttachmentPreviewModal';
+import {
+  AttachmentMenu,
+  AttachmentMenuGlyph,
+  AttachmentStrip,
+  HistoryAttachments,
+  type OnAttachmentPreview,
+  UploadedAttachments,
+  attachmentPickerItems,
+  attachmentStripReserve,
+} from './AttachmentStrip';
 import { ChatDetails } from './ChatDetails';
 import { ThinkingSlider } from './ThinkingSlider';
 import { navigationTriggers } from '../../../../../../plugins/agent/conversations/navigationTriggers';
@@ -160,6 +176,10 @@ interface DisplayTurn {
   folded?: AgentHistoryChunk;
   groups: AgentHistoryChunk[];
   quotes?: AgentHistoryChunk['quotes'];
+  attachments?: {
+    items: NonNullable<AgentHistoryChunk['attachments']>;
+    position: HistoryRowAddress;
+  };
   goalObjective?: string;
 }
 
@@ -284,7 +304,7 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
     if (ch.role === 'user' && !ch.work) {
       const origin = row.first.origin;
       const goal = origin?.kind === 'goal' ? origin : null;
-      if (goal || row.text || ch.quotes?.length) {
+      if (goal || row.text || ch.quotes?.length || ch.attachments?.length) {
         turns.push({
           kind: 'agent',
           key: row.key,
@@ -295,6 +315,10 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
           bodies: !goal && row.text ? [row] : [],
           quotes: goal ? undefined : ch.quotes,
           goalObjective: goal?.objective,
+          attachments:
+            !goal && ch.attachments?.length
+              ? { items: ch.attachments, position: ch.position }
+              : undefined,
         });
       }
       continue;
@@ -522,7 +546,7 @@ function UserBubble(props: { children?: JSX.Element }) {
   );
 }
 
-function RoomTranscriptItem(props: { message: AgentRoomMessage }) {
+function RoomTranscriptItem(props: { message: AgentRoomMessage; onPreview: OnAttachmentPreview }) {
   const isHuman = () => props.message.author.kind === 'human';
   return (
     <View
@@ -548,26 +572,39 @@ function RoomTranscriptItem(props: { message: AgentRoomMessage }) {
             : { width: '100%' }
         }
       >
-        <If
-          when={isHuman()}
-          else={
-            <TextView
-              markdown={props.message.content.text}
-              selectable
-              styles={{
-                paragraph: {
-                  color: token('foreground'),
-                  fontSize: 16,
-                  lineHeight: 24,
-                },
-              }}
-              onLinkPress={({ url }) => void openUrl(url)}
-            />
-          }
-        >
-          <Text style={{ ...type.body, color: token('foreground') }}>
-            {props.message.content.text}
-          </Text>
+        <If when={props.message.content.text}>
+          <If
+            when={isHuman()}
+            else={
+              <TextView
+                markdown={props.message.content.text}
+                selectable
+                styles={{
+                  paragraph: {
+                    color: token('foreground'),
+                    fontSize: 16,
+                    lineHeight: 24,
+                  },
+                }}
+                onLinkPress={({ url }) => void openUrl(url)}
+              />
+            }
+          >
+            <Text style={{ ...type.body, color: token('foreground') }}>
+              {props.message.content.text}
+            </Text>
+          </If>
+        </If>
+        <If when={props.message.deletedAt == null}>
+          <HistoryAttachments
+            items={props.message.content.attachments}
+            source={(_, attachmentIndex) => ({
+              kind: 'room',
+              messageId: props.message.id,
+              attachmentIndex,
+            })}
+            onPreview={props.onPreview}
+          />
         </If>
       </View>
     </View>
@@ -694,10 +731,10 @@ export function ChatScreen(
   const goalOpen = signal(false);
   const atBottom = signal(true);
   const queueExpanded = signal(false);
-  const pendingSheetOpen = signal(false);
+  const composerSheet = signal<'quotes' | 'pending' | 'attachments' | null>(null);
   const openQueue = () => {
     queueExpanded.set(true);
-    pendingSheetOpen.set(true);
+    composerSheet.set('pending');
   };
   const followLatest = signal(true);
   let transcriptRef: ListRef | undefined;
@@ -782,15 +819,32 @@ export function ChatScreen(
     inputRef?.insertText(edit.text);
   };
   const send = (
-    delivery: SendDelivery,
+    delivery: SendDelivery = 'steer',
     target?: NonNullable<ReturnType<typeof ctrl.runTarget>>,
   ) => {
-    if (!props.active() || composing()) return;
+    if (!props.active() || composing() || (sideDraft ? !sideDraft.canSend() : !ctrl.canDeliver()))
+      return;
     if (sideDraft) void sideDraft.submit();
     else
       void ctrl.sendMessage(delivery, target).then((sent) => {
         if (sent && props.active()) scrollToBottom(false);
       });
+  };
+  let unbindSend: (() => void) | undefined;
+  const unbindComposerSend = () => {
+    unbindSend?.();
+    unbindSend = undefined;
+  };
+  cleanup(unbindComposerSend);
+  const bindComposerSend = () => {
+    unbindComposerSend();
+    unbindSend = keymap.bind(
+      'mod+enter',
+      () => {
+        if (props.active()) send('steer', ctrl.runTarget() ?? undefined);
+      },
+      { when: 'always' },
+    );
   };
 
   const runActions = () => {
@@ -805,7 +859,7 @@ export function ChatScreen(
         id: 'queue:' + id,
         label: tr('Add to queue'),
         icon: 'text.append',
-        disabled: !ctrl.hasDraftContent() || ctrl.sending() || composing(),
+        disabled: !ctrl.canDeliver() || composing(),
       },
       stop: {
         id: 'stop:' + id,
@@ -823,6 +877,46 @@ export function ChatScreen(
   };
 
   const generation = computed(() => activeHostInfo(rootId)?.generation);
+  const attachments = sideDraft
+    ? undefined
+    : createAttachmentComposer(rootId, sessionId, props.active, generation);
+  const attachmentPreview = createAttachmentPreview(rootId, sessionId, props.active, generation);
+  const openPreview = (request: Parameters<typeof attachmentPreview.open>[0]) => {
+    inputRef?.blur();
+    composerSheet.set(null);
+    void attachmentPreview.open(request);
+  };
+  const openRemotePreview: OnAttachmentPreview = (info, source) =>
+    openPreview({ info, location: { kind: 'remote', source } });
+  const openDraftPreview = (item: DraftAttachment) => {
+    const location = item.local
+      ? { kind: 'local' as const, url: item.local.url }
+      : item.kind === 'ready'
+        ? { kind: 'remote' as const, source: { kind: 'uploaded' as const, id: item.info.id } }
+        : undefined;
+    if (location) openPreview({ info: item.info, draftKey: item.key, location });
+  };
+  effect(() => {
+    const image = attachmentPreview.state()?.request;
+    if (image?.draftKey === undefined) return;
+    const item = attachments?.items().find(({ key }) => key === image.draftKey);
+    if (!item || (image.location.kind === 'local' && item.local?.url !== image.location.url)) {
+      attachmentPreview.close();
+    }
+  });
+  const removePreviewedDraft = () => {
+    const key = attachmentPreview.state()?.request.draftKey;
+    if (key === undefined) return;
+    attachmentPreview.close();
+    attachments?.remove(key);
+  };
+  const attachmentCount = () => attachments?.items().length ?? 0;
+  const attachmentFailed = () =>
+    attachments?.items().some((item) => item.kind === 'failed') ?? false;
+  const attachmentLabel = () =>
+    tr(attachmentFailed() ? 'Attachments ({count}) · Upload failed' : 'Attachments ({count})', {
+      count: attachmentCount(),
+    });
   const canAskSide = computed(
     () =>
       !sideDraft &&
@@ -994,6 +1088,7 @@ export function ChatScreen(
     () =>
       availableHeight() <
       228 +
+        (attachmentCount() ? attachmentStripReserve() : 0) +
         (hasReferences() ? (canAskFromTray() ? 148 : 104) : 0) +
         // Reserve the expanded dock too, so opening it cannot change the mode.
         (hasQueueDock() && !sideDraft ? pendingDockLimits.queue : 0) +
@@ -1461,6 +1556,25 @@ export function ChatScreen(
               <MessageBody row={row()} limitReached={quoteLimitReached()} onQuote={quoteMessage} />
             )}
           </Each>
+          <If when={props.turn.attachments}>
+            {(attachmentRow) => (
+              <HistoryAttachments
+                items={attachmentRow().items}
+                source={(_, attachmentIndex) => {
+                  const fence = ctrl.historyFence();
+                  if (fence) {
+                    return {
+                      kind: 'history',
+                      through: fence.through ?? 0,
+                      position: attachmentRow().position,
+                      attachmentIndex,
+                    };
+                  }
+                }}
+                onPreview={openRemotePreview}
+              />
+            )}
+          </If>
         </UserBubble>
       </If>
     );
@@ -1661,14 +1775,14 @@ export function ChatScreen(
       queueCount() ? tr('Queued Messages ({count})', { count: queueCount() }) : tr('Pending');
     const showLatest = () => !atBottom() && hasLivePreview();
     const jumpToLatest = () => scrollToBottom(!reduceMotion());
-    const quoteSheetOpen = signal(false);
 
     const iconOnlyAccessory = () => fontScale() >= 2 || windowSize().width - left() - right() < 320;
-    const inlineDock = () => !pendingSheetOpen() && (!compact() || !!queueEditor());
+    const inlineDock = () => composerSheet() !== 'pending' && (!compact() || !!queueEditor());
     effect(() => {
       // A keyboard-only resize must not reparent the focused editor.
       // An actual rotation to a short page may move it to the sheet.
-      if (queueEditor() && pageHeight() < 400) pendingSheetOpen.set(true);
+      if (queueEditor() && pageHeight() < 400 && composerSheet() === null)
+        composerSheet.set('pending');
     });
     const bottomGap = () => (compact() ? 6 : 8);
     const composerMinHeight = 48;
@@ -1681,6 +1795,16 @@ export function ChatScreen(
     const tailGap = () =>
       compact() && !hasLivePreview() && !inlineInteractions().length ? 4 - transcriptGap : 8;
     const compactItems = (): MenuButtonItem[] => [
+      ...(attachments ? attachmentPickerItems(!attachments.canPick()) : []),
+      ...(attachmentCount()
+        ? [
+            {
+              id: 'attachments',
+              label: attachmentLabel(),
+              icon: attachmentFailed() ? 'exclamationmark.triangle' : 'paperclip',
+            },
+          ]
+        : []),
       ...(hasReferences() ? [{ id: 'quotes', label: tr('Quote'), icon: 'quote.bubble' }] : []),
       ...(hasPendingDock() && !inlineDock()
         ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
@@ -1706,7 +1830,7 @@ export function ChatScreen(
         onAskSide={
           hostOnline() && canAskFromTray()
             ? () => {
-                quoteSheetOpen.set(false);
+                composerSheet.set(null);
                 askSide(traySource);
               }
             : undefined
@@ -1728,7 +1852,7 @@ export function ChatScreen(
       return {
         kind: 'send',
         run,
-        enabled: ctrl.hasDraftContent() && !ctrl.sending() && !composing(),
+        enabled: ctrl.canDeliver() && !composing(),
       } as const;
     };
     const actionKey = computed(() => {
@@ -1884,8 +2008,9 @@ export function ChatScreen(
         onExpandedChange={queueExpanded.set}
         running={isRunning()}
         generation={generation()}
+        onPreview={openRemotePreview}
         focusComposer={() => {
-          pendingSheetOpen.set(false);
+          composerSheet.set(null);
           inputRef?.focus();
         }}
       />
@@ -2089,6 +2214,10 @@ export function ChatScreen(
                         </Text>
                       )}
                     </Each>
+                    <UploadedAttachments
+                      items={send().draft.attachments}
+                      onPreview={openRemotePreview}
+                    />
                   </UserBubble>
                 )}
               </Each>
@@ -2151,7 +2280,10 @@ export function ChatScreen(
                     </If>
                   }
                 >
-                  <RoomTranscriptItem message={(row() as RoomTranscriptRow).message} />
+                  <RoomTranscriptItem
+                    message={(row() as RoomTranscriptRow).message}
+                    onPreview={openRemotePreview}
+                  />
                 </If>
               )}
             </Each>
@@ -2229,6 +2361,9 @@ export function ChatScreen(
 
           <If when={inlineDock() && hasPendingDock()}>{pendingDock(false)}</If>
           <If when={!compact() && hasReferences()}>{quoteStrip()}</If>
+          <If when={attachments && !compact() && attachmentCount()}>
+            <AttachmentStrip composer={attachments!} onPreview={openDraftPreview} />
+          </If>
           <View
             style={{
               flexDirection: 'row',
@@ -2237,6 +2372,9 @@ export function ChatScreen(
               pointerEvents: 'box-none',
             }}
           >
+            <If when={attachments && !compact()}>
+              <AttachmentMenu composer={attachments!} failed={attachmentFailed()} />
+            </If>
             <If when={compact() && compactItems().length}>
               <MenuButton
                 testID="chat-composer-actions"
@@ -2244,7 +2382,9 @@ export function ChatScreen(
                 items={compactItems()}
                 onSelect={({ id }) => {
                   if (id === 'latest') jumpToLatest();
-                  else if (id === 'quotes') quoteSheetOpen.set(true);
+                  else if (id === 'quotes') composerSheet.set('quotes');
+                  else if (id === 'attachments') composerSheet.set('attachments');
+                  else if (id === 'photos' || id === 'files') void attachments?.pick(id);
                   else if (id === 'pending') openQueue();
                 }}
                 activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
@@ -2256,7 +2396,7 @@ export function ChatScreen(
                   justifyContent: 'center',
                 }}
               >
-                <Icon name="more" size={20} color={token('glass-foreground')} />
+                <AttachmentMenuGlyph compact failed={attachmentFailed()} />
               </MenuButton>
             </If>
             <If
@@ -2374,7 +2514,11 @@ export function ChatScreen(
                     }
                     disabled={sideDraft?.busy()}
                     ios={sideDraft ? undefined : { inputAccessoryViewID: accessoryId }}
-                    onBlur={closeThinking}
+                    onFocus={bindComposerSend}
+                    onBlur={() => {
+                      unbindComposerSend();
+                      closeThinking();
+                    }}
                     onChange={({ value }) => editComposer(value)}
                     onCompositionChange={({ composing: active }) => composing.set(active)}
                     style={{
@@ -2658,25 +2802,45 @@ export function ChatScreen(
           <GoalSheet goal={ctrl.goal} onClose={() => goalOpen.set(false)} />
         </If>
 
-        <If when={quoteSheetOpen()}>
+        <If when={composerSheet() === 'quotes'}>
           <ChatSheet
             title={tr('Quote')}
             scrollId="chat-quote-sheet-scroll"
-            onClose={() => quoteSheetOpen.set(false)}
+            onClose={() => composerSheet.set(null)}
           >
             {quoteStrip()}
           </ChatSheet>
         </If>
 
-        <If when={pendingSheetOpen()}>
+        <If when={attachments && composerSheet() === 'attachments'}>
+          <ChatSheet
+            title={attachmentLabel()}
+            scrollId="chat-attachments-sheet-scroll"
+            onClose={() => composerSheet.set(null)}
+          >
+            <AttachmentStrip composer={attachments!} onPreview={openDraftPreview} sheet />
+          </ChatSheet>
+        </If>
+
+        <If when={composerSheet() === 'pending'}>
           <ChatSheet
             title={tr('Pending')}
             scrollId="chat-pending-sheet-scroll"
             editing={!!queueEditor()}
-            onClose={() => pendingSheetOpen.set(false)}
+            onClose={() => composerSheet.set(null)}
           >
             {pendingDock(true)}
           </ChatSheet>
+        </If>
+        <If when={attachmentPreview.state() !== null}>
+          <AttachmentPreviewModal
+            preview={attachmentPreview}
+            onRemove={
+              attachmentPreview.state()?.request.draftKey === undefined
+                ? undefined
+                : removePreviewedDraft
+            }
+          />
         </If>
       </View>
     );
