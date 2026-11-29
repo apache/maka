@@ -646,5 +646,6 @@
   "{used} / {window} tokens": "{used} / {window} tokens",
   "{used} tokens used": "已用 {used} tokens",
   "{window} token window": "上下文窗口：{window} tokens",
-  "“{title}” on {computer} will be permanently deleted.": "将永久删除 {computer} 上的「{title}」。"
+  "“{title}” on {computer} will be permanently deleted.": "将永久删除 {computer} 上的「{title}」。",
+  "Adjust sheet height": "调整面板高度"
 }

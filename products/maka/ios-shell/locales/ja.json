@@ -646,5 +646,6 @@
   "{used} / {window} tokens": "{used} / {window} トークン",
   "{used} tokens used": "使用済み：{used} トークン",
   "{window} token window": "コンテキスト上限：{window} トークン",
-  "“{title}” on {computer} will be permanently deleted.": "{computer} 上の「{title}」を完全に削除します。"
+  "“{title}” on {computer} will be permanently deleted.": "{computer} 上の「{title}」を完全に削除します。",
+  "Adjust sheet height": "シートの高さを調整"
 }

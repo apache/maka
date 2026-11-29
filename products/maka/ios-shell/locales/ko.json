@@ -646,5 +646,6 @@
   "{used} / {window} tokens": "{used} / {window} 토큰",
   "{used} tokens used": "{used} 토큰 사용",
   "{window} token window": "컨텍스트 길이: {window} 토큰",
-  "“{title}” on {computer} will be permanently deleted.": "{computer}의 “{title}”이(가) 영구적으로 삭제됩니다."
+  "“{title}” on {computer} will be permanently deleted.": "{computer}의 “{title}”이(가) 영구적으로 삭제됩니다.",
+  "Adjust sheet height": "시트 높이 조절"
 }

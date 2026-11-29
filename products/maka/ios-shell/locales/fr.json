@@ -646,5 +646,6 @@
   "{used} / {window} tokens": "{used} / {window} jetons",
   "{used} tokens used": "Jetons utilisés : {used}",
   "{window} token window": "Fenêtre de {window} jetons",
-  "“{title}” on {computer} will be permanently deleted.": "« {title} » sur {computer} sera supprimé définitivement."
+  "“{title}” on {computer} will be permanently deleted.": "« {title} » sur {computer} sera supprimé définitivement.",
+  "Adjust sheet height": "Ajuster la hauteur du panneau"
 }

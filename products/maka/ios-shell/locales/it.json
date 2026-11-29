@@ -646,5 +646,6 @@
   "{used} / {window} tokens": "{used} / {window} token",
   "{used} tokens used": "Token utilizzati: {used}",
   "{window} token window": "Finestra di {window} token",
-  "“{title}” on {computer} will be permanently deleted.": "“{title}” su {computer} verrà eliminata definitivamente."
+  "“{title}” on {computer} will be permanently deleted.": "“{title}” su {computer} verrà eliminata definitivamente.",
+  "Adjust sheet height": "Regola l’altezza del pannello"
 }

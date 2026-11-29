@@ -646,5 +646,6 @@
   "{used} / {window} tokens": "{used} / {window} Token",
   "{used} tokens used": "Belegt: {used} Token",
   "{window} token window": "Kontextfenster: {window} Token",
-  "“{title}” on {computer} will be permanently deleted.": "„{title}“ auf {computer} wird dauerhaft gelöscht."
+  "“{title}” on {computer} will be permanently deleted.": "„{title}“ auf {computer} wird dauerhaft gelöscht.",
+  "Adjust sheet height": "Höhe des Bedienfelds anpassen"
 }

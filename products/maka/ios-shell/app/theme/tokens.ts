@@ -58,6 +58,7 @@ const light = {
   success: '#34C759',
   'success-tint': 'rgba(52, 199, 89, 0.13)',
   warning: '#FF9500',
+  'warning-foreground': '#805100',
   'warning-ink': '#8A5100',
   'warning-tint': 'rgba(255, 149, 0, 0.13)',
   destructive: '#FF3B30',
@@ -76,9 +77,8 @@ const light = {
   'diff-del-fg': '#C9251D',
   scrim: 'rgba(0, 0, 0, 0.28)',
   'scanner-bg': '#000000',
-  'scanner-scrim': 'rgba(0, 0, 0, 0.56)',
+  'scanner-glass-bg': 'rgba(255, 255, 255, 0.86)',
   'scanner-fg': '#FFFFFF',
-  'scanner-pill': 'rgba(28, 28, 30, 0.78)',
 };
 
 type IosColors = { [K in keyof typeof light]: string };
@@ -116,7 +116,7 @@ export function installTheme() {
         'glass-foreground': '#FAFAFC',
         'glass-muted': '#C8C8D0',
         'glass-accent': '#8DC8FF',
-        'glass-primary-fg': '#171719',
+        'glass-primary-fg': '#101C28',
         'glass-primary-pressed-bg': '#70B3F4',
         'glass-destructive': '#E99A9B',
         'glass-destructive-pressed-bg': '#482B34',
@@ -129,6 +129,7 @@ export function installTheme() {
         success: '#30D158',
         'success-tint': 'rgba(48, 209, 88, 0.18)',
         warning: '#FF9F0A',
+        'warning-foreground': '#FFC467',
         'warning-ink': '#FFB647',
         'warning-tint': 'rgba(255, 159, 10, 0.18)',
         destructive: '#FF453A',
@@ -147,9 +148,8 @@ export function installTheme() {
         'diff-del-fg': '#FF7A73',
         scrim: 'rgba(0, 0, 0, 0.56)',
         'scanner-bg': '#000000',
-        'scanner-scrim': 'rgba(0, 0, 0, 0.64)',
+        'scanner-glass-bg': 'rgba(20, 20, 22, 0.92)',
         'scanner-fg': '#FFFFFF',
-        'scanner-pill': 'rgba(44, 44, 46, 0.82)',
       },
     },
   });

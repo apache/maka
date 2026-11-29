@@ -646,5 +646,6 @@
   "{used} / {window} tokens": "{used} / {window} tokens",
   "{used} tokens used": "Tokens usados: {used}",
   "{window} token window": "Ventana de {window} tokens",
-  "“{title}” on {computer} will be permanently deleted.": "“{title}” en {computer} se eliminará permanentemente."
+  "“{title}” on {computer} will be permanently deleted.": "“{title}” en {computer} se eliminará permanentemente.",
+  "Adjust sheet height": "Ajustar la altura del panel"
 }

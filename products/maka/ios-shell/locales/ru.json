@@ -646,5 +646,6 @@
   "{used} / {window} tokens": "{used} / {window} токенов",
   "{used} tokens used": "Использовано токенов: {used}",
   "{window} token window": "Окно контекста: {window} токенов",
-  "“{title}” on {computer} will be permanently deleted.": "«{title}» на {computer} будет удалён безвозвратно."
+  "“{title}” on {computer} will be permanently deleted.": "«{title}» на {computer} будет удалён безвозвратно.",
+  "Adjust sheet height": "Изменить высоту панели"
 }
