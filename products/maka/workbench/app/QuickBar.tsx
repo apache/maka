@@ -189,6 +189,7 @@ export function QuickFooter(props: {
   action: string;
   title: string;
   menu: JSX.Element;
+  menuOpen?: boolean;
   onAction?: (() => void) | undefined;
 }) {
   // Read when drawn: the theme can change while the launcher is open.
@@ -202,7 +203,7 @@ export function QuickFooter(props: {
         gap: 16,
         height: 32,
         paddingLeft: 16,
-        paddingRight: 16,
+        paddingRight: props.menuOpen ? 0 : 16,
         borderTopWidth: 1,
         borderTopColor: C.line,
       }}
@@ -210,16 +211,14 @@ export function QuickFooter(props: {
       <Text style={{ ...hint(), flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: 'ellipsis' }}>
         {props.title}
       </Text>
-      <If when={props.action}>
-        <If when={props.onAction} else={<Text style={hint()}>{`${props.action} ↵`}</Text>}>
-          <Button
-            accessibilityLabel={props.action}
-            onPress={() => props.onAction?.()}
-            style={{ paddingHorizontal: 8, height: 26, justifyContent: 'center' }}
-          >
-            <Text style={{ ...hint(), color: C.secondary }}>{`${props.action} ↵`}</Text>
-          </Button>
-        </If>
+      <If when={props.onAction} else={<Text style={hint()}>{`${props.action} ↵`}</Text>}>
+        <Button
+          accessibilityLabel={props.action}
+          onPress={() => props.onAction?.()}
+          style={{ paddingHorizontal: 8, height: 26, justifyContent: 'center' }}
+        >
+          <Text style={{ ...hint(), color: C.secondary }}>{`${props.action} ↵`}</Text>
+        </Button>
       </If>
       {props.menu}
     </View>

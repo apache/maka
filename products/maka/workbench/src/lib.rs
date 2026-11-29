@@ -2620,7 +2620,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_actions_search_reaches_tool_settings_and_preserves_launcher_query() {
+    fn launcher_menu_opens_the_selected_tools_filterable_settings() {
         let mut app = fixture("quick-settings.tsx");
         app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();
         app.press_key("f8").unwrap();
@@ -2632,57 +2632,58 @@ mod tests {
             .unwrap();
         app.press_key("down").unwrap();
         app.press_key("mod+k").unwrap();
-        app.wait_for("label:Search actions and settings").unwrap();
+        app.wait_for("label:Alpha settings").unwrap();
         app.wait_for("label:Search tools or ask Maka").unwrap();
-        app.wait_for("text:Alpha Two").unwrap();
         app.press_key("down").unwrap();
         app.press_key("enter").unwrap();
-        app.wait_for("label:Search quick tools").unwrap();
-        app.type_text("label:Search quick tools", "beta two")
+        app.wait_for("text:Alpha plugin preferences").unwrap();
+        app.wait_for("text:Alpha One").unwrap();
+        app.wait_for("text:Alpha Two").unwrap();
+        app.type_text("label:Search quick tools", "nomatch")
             .unwrap();
-        app.wait_for("label:Beta › Beta Two").unwrap();
+        app.wait_for("text:No matches.").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:Alpha One").unwrap();
+        app.type_text("label:Search quick tools", "alpha").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("up").unwrap();
+        app.press_key("down").unwrap();
         app.press_key("enter").unwrap();
-        app.wait_for("id:settings-highlight-BetaTwo").unwrap();
-        app.press_key("escape").unwrap();
-        app.wait_for("label:Search actions and settings").unwrap();
-        app.wait_for("text:Alpha").unwrap();
-        app.type_text("label:Search actions and settings", "gamma two")
-            .unwrap();
-        app.wait_for("label:Gamma › Gamma Two").unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for("id:settings-highlight-GammaTwo").unwrap();
-        app.press_key("escape").unwrap();
-        app.wait_for("label:Gamma › Gamma Two").unwrap();
-        app.press_key("escape").unwrap();
-        assert!(
-            !app.screen()
-                .matches("label:Search actions and settings")
-                .unwrap()
-        );
         app.press_key("z").unwrap();
-        app.wait_for("text:Alphaz").unwrap();
+        app.wait_for("text:AlphaTwo=z").unwrap();
+        app.press_key("escape").unwrap();
+        app.press_key("mod+f").unwrap();
+        app.press_key("escape").unwrap();
+        app.type_text("label:Search quick tools", "two").unwrap();
+        assert!(!app.screen().matches("text:Alpha One").unwrap());
+        app.wait_for("text:Alpha Two").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:Alpha One").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("label:Search tools or ask Maka").unwrap();
+        app.press_key("mod+,").unwrap();
+        app.type_text("label:Search quick tools", "z").unwrap();
+        app.wait_for("text:Alpha Two").unwrap();
+        assert!(!app.screen().matches("text:Alpha One").unwrap());
+        app.press_key("escape").unwrap();
+        app.press_key("escape").unwrap();
+        app.press_key("x").unwrap();
+        app.wait_for("text:Alphax").unwrap();
     }
 
     #[test]
-    fn quick_question_actions_search_and_keyboard_back() {
+    fn quick_question_menu_keeps_the_followup_draft() {
         let mut app = fixture("quick-settings.tsx");
         app.wait_for("label:Alpha").unwrap();
         app.press_key("f9").unwrap();
         app.wait_for("label:Quick question").unwrap();
+        app.type_text("label:Quick question", "draft").unwrap();
         app.press_key("mod+k").unwrap();
-        app.wait_for("label:Search actions").unwrap();
-        app.press_key("down").unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for("text:Returned").unwrap();
-        app.wait_for("label:Alpha").unwrap();
-        app.press_key("f9").unwrap();
-        app.wait_for("label:Quick question").unwrap();
-        app.press_key("mod+k").unwrap();
-        app.type_text("label:Search actions", "conversation")
-            .unwrap();
+        app.wait_for("text:Continue as a conversation").unwrap();
         app.press_key("escape").unwrap();
-        app.wait_for("label:Back").unwrap();
-        app.press_key("enter").unwrap();
+        app.wait_for("text:draft").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.press("text:Continue as a conversation").unwrap();
         app.wait_for("text:Promoted").unwrap();
     }
 

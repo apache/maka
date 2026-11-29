@@ -29,34 +29,35 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
     const key = active();
     return key && keys().includes(key) ? key : keys()[0];
   };
-  const move = (delta: number) => {
+  const move = (delta: number, focus = true) => {
     const items = keys();
     const index = Math.max(0, Math.min(items.length - 1, items.indexOf(current() ?? '') + delta));
     const key = items[index];
     if (!key) return;
     active.set(key);
-    nodes.get(key)?.focus();
+    if (focus) nodes.get(key)?.focus();
     nodes.get(key)?.reveal({ vertical: 'nearest' });
   };
+  const open = () => enter.get(current() ?? '')?.();
   effect(() => {
     const within = root();
     if (!within || !enabled() || hasOpenModalSurface()) return;
     const opts = { within, repeat: true, when: 'notEditing' } as const;
     cleanup(keymap.bind('up', () => move(-1), opts));
     cleanup(keymap.bind('down', () => move(1), opts));
-    cleanup(
-      keymap.bind('enter', () => enter.get(current() ?? '')?.(), { within, when: 'notEditing' }),
-    );
+    cleanup(keymap.bind('enter', open, { within, when: 'notEditing' }));
   });
   return {
+    move,
+    open,
     active: current,
     select: active.set,
     focus(key: string) {
       nodes.get(key)?.focus();
     },
-    root(node: ViewRef) {
+    root(node: ViewRef, focus = true) {
       root.set(node);
-      node.focus();
+      if (focus) node.focus();
     },
     row(key: string, node: ViewRef, open: () => void) {
       nodes.set(key, node);

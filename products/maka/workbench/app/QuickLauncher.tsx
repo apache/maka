@@ -24,7 +24,6 @@ import {
   computed,
   effect,
   Image,
-  Overlay,
   keymap,
   host as shell,
   platform,
@@ -37,10 +36,9 @@ import {
   type InputRef,
   type JSX,
   type ScrollRef,
-  type ViewRef,
   type Signal,
 } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Button, Input, Menu, MenuItem, MenuSeparator } from 'nsh/base';
 import type {
   AgentCreated,
   AgentSession,
@@ -59,7 +57,6 @@ import { GlobalShortcut, Window, currentWindow } from 'nsh/desktop';
 import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
-  type SettingsPageNavigation,
   type QuickIcon,
   type QuickAction,
   type QuickPreview,
@@ -82,8 +79,6 @@ import {
 } from './QuickBar';
 import { tr } from './locale';
 import { SettingsEditor } from './SettingsField';
-import { QuickActionSearch, type PickerAction } from './QuickActionSearch';
-import { SettingsAnchorProvider, type AnchorRequest } from './SettingsAnchor';
 import { SettingsButton } from './SettingsPage';
 import { toolStoragePath, type ToolEntry } from './QuickCommands';
 import { entryMatch } from './quick-commands';
@@ -91,8 +86,8 @@ import {
   conversationTool,
   dictationTool,
   quickPluginName,
-  QuickToolsSettings,
-  quickSettingsItems,
+  QuickToolSettings,
+  createToolNavigation,
   type QuickTools,
 } from './QuickTools';
 import {
@@ -108,11 +103,16 @@ import {
 } from './quick-results';
 import { errorText, renderText } from './text';
 import {
-  C,
   bodyTextStyle,
+  C,
   controlHoverStyle,
   floatingStyle,
   lineWidth,
+  menuDetailTextStyle,
+  menuLabelStyle,
+  menuRowHoverStyle,
+  menuRowStyle,
+  menuSeparatorStyle,
   radius,
   textTooltip,
 } from './ui';
@@ -290,47 +290,20 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
 }
 
 /** A tool's settings in place of the results; Escape or the back button returns to them. */
-type LauncherSettingsRoute = { tool: UiContributionRef | null; target?: string };
-function settingsActions(quick: QuickTools, open: (id: string) => void): PickerAction[] {
-  return quickSettingsItems(quick).map((item) => ({
-    ...item,
-    id: 'setting/' + item.id,
-    run: () => open(item.id),
-  }));
-}
-export function QuickSettings(props: {
-  quick: QuickTools;
-  route: LauncherSettingsRoute;
-  back(): void;
-}) {
-  const navigation = signal<SettingsPageNavigation | null>(null);
-  const anchor = signal<AnchorRequest | null>(null);
-  const busy = () => navigation()?.busy?.() ?? false;
+function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back(): void }) {
+  const navigation = createToolNavigation();
+  const filter = signal('');
+  const busy = () => navigation.inner()?.busy?.() ?? false;
   const back = () => {
-    const page = navigation();
-    if (!page || busy()) return;
-    if (page.back()) props.back();
-  };
-  const visit = (id: string) => {
-    const page = navigation();
-    if (!page || busy()) return;
-    const go = () => {
-      const local = page.revealTarget?.(id);
-      anchor.set(local ? { id: local, finish: () => anchor.set(null) } : null);
-    };
-    if (page.leave) page.leave(go);
-    else go();
-  };
-  let initial = props.route.target;
-  effect(() => {
-    if (navigation() && initial) {
-      const id = initial;
-      initial = undefined;
-      untracked(() => visit(id));
+    if (busy() || !navigation.back()) return;
+    if (filter()) {
+      filter.set('');
+      return;
     }
-  });
-  cleanup(keymap.bind('escape', back, { when: 'notEditing' }));
-  const action = () => navigation()?.action?.() ?? null;
+    navigation.leave(props.back);
+  };
+  cleanup(keymap.bind('escape', back, { when: 'always' }));
+  const action = () => navigation.inner()?.action?.() ?? null;
   return (
     <View>
       <View
@@ -346,7 +319,7 @@ export function QuickSettings(props: {
         }}
       >
         <Button
-          accessibilityLabel={navigation()?.backLabel?.() ?? tr('Back')}
+          accessibilityLabel={navigation.inner()?.backLabel?.() ?? tr('Back')}
           tooltip={textTooltip(() => tr('Back'))}
           disabled={busy()}
           onPress={back}
@@ -367,7 +340,7 @@ export function QuickSettings(props: {
             { numberOfLines: 1, textOverflow: 'ellipsis' },
           ]}
         >
-          {navigation()?.title() ?? tr('Quick tools')}
+          {navigation.inner()?.title() ?? props.quick.title(props.tool)}
         </Text>
         <If when={action() !== null}>
           <Button
@@ -383,31 +356,14 @@ export function QuickSettings(props: {
           </Button>
         </If>
       </View>
-      <View style={{ height: SETTINGS_HEIGHT }}>
-        <QuickActionSearch
-          compact
-          label={tr('Search quick tools')}
-          suspended={() => busy() || !!navigation()?.recording?.()}
-          actions={() => settingsActions(props.quick, visit)}
-          exit={back}
+      <View style={{ height: SETTINGS_HEIGHT, paddingTop: 12 }}>
+        <QuickToolSettings
+          quick={props.quick}
+          tool={props.tool}
+          filter={filter}
+          recording={navigation.recording}
+          attach={navigation.attach}
         />
-        <View style={{ flex: 1, minHeight: 0, paddingTop: 12 }}>
-          <SettingsAnchorProvider value={anchor}>
-            <QuickToolsSettings
-              quick={props.quick}
-              initialTool={props.route.tool}
-              exitTool={props.route.tool || props.route.target ? props.back : undefined}
-              input={{
-                settings: {
-                  attach(page) {
-                    navigation.set(page);
-                    return () => navigation.set(null);
-                  },
-                },
-              }}
-            />
-          </SettingsAnchorProvider>
-        </View>
       </View>
     </View>
   );
@@ -432,7 +388,7 @@ export function Launcher(props: {
   query: Signal<string>;
   failure: Signal<ReturnType<typeof errorText> | null>;
   /** The tool whose settings show in place of the results. */
-  page: Signal<LauncherSettingsRoute | null>;
+  page: Signal<UiContributionRef | null>;
   /** The tool entered by choosing its entry, searched with what is typed. */
   scope(): ToolEntry | null;
   selection: Signal<RowSelection>;
@@ -650,10 +606,6 @@ export function Launcher(props: {
   });
   const confirm = signal<QuickAction | null>(null);
   const menuOpen = signal(false);
-  const menuAnchor = signal<ViewRef | null>(null);
-  const frameSize = signal({ width: 680, height: 400 });
-  const menuQuery = signal('');
-  const menuSelection = signal<string | null>(null);
   // The settings page and native popup handle Escape on their own.
   effect(() => {
     if (props.scope() === null || props.page() !== null || menuOpen() || confirm()) return;
@@ -799,63 +751,41 @@ export function Launcher(props: {
     });
   });
   cleanup(() => voice.cancel());
-  const choices = signal<readonly PickerAction[]>([]);
+  let focusFirstAction = false;
+  const choices = signal<readonly QuickAction[]>([]);
   let menuRequest = 0;
-  const setMenu = (open: boolean) => {
+  const setMenu = (open: boolean, keyboard = false) => {
+    if (open && !rows().length) return;
     if (open) cancelVoice();
-    choices.set([]);
+    focusFirstAction = keyboard;
     const ticket = ++menuRequest;
     menuOpen.set(open);
     if (!open) {
-      menuQuery.set('');
-      menuSelection.set(null);
       refocus();
       return;
     }
     const row = rows()[selected()];
-    const allSettings: PickerAction = {
-      id: 'settings',
-      title: tr('Quick tools'),
-      keywords: ['settings', 'preferences', '设置', '快捷工具'],
-      run: () => props.page.set({ tool: null }),
-    };
-    if (!row) {
-      choices.set([allSettings]);
-      return;
-    }
-    const wrap = (id: string, action: QuickAction): PickerAction => ({
-      id,
-      title: action.title,
-      keywords: [row.title, row.pluginName ?? '', row.badge ?? ''],
-      run: () => selectAction(action),
-    });
+    if (!row) return;
     const first: QuickAction = {
       icon: row.icon === 'maka' ? 'command' : row.icon,
       title: row.action,
       run: () => executeRow(row),
     };
-    const primary = wrap('primary', first);
-    const configure: PickerAction[] = [];
-    if (row.tool) {
-      const tool = row.tool;
-      configure.push({
-        id: 'configure',
-        title: tr('{tool} settings', { tool: quick.title(tool) }),
-        keywords: [row.title, row.pluginName ?? '', row.badge ?? ''],
-        run: () => openSettings(tool),
-      });
-    }
-    configure.push(allSettings);
-    choices.set([primary, ...configure]);
+    const settings: QuickAction[] = row.tool
+      ? [
+          {
+            title: tr('{tool} settings', { tool: quick.title(row.tool) }),
+            icon: 'settings',
+            startsGroup: true,
+            run: () => openSettings(row.tool!),
+          },
+        ]
+      : [];
+    choices.set([first, ...settings]);
     if (row.actions)
       void row.actions().then(
         (extra) => {
-          if (ticket === menuRequest)
-            choices.set([
-              primary,
-              ...extra.map((action, i) => wrap('extra/' + i, action)),
-              ...configure,
-            ]);
+          if (ticket === menuRequest) choices.set([first, ...extra, ...settings]);
         },
         (reason) => failure.set(errorText(reason, 'Could not run {tool}.', { tool: row.title })),
       );
@@ -888,8 +818,12 @@ export function Launcher(props: {
   effect(() => {
     const node = input();
     if (props.page() || confirm() || composing()) return;
-    cleanup(keymap.bind('mod+k', () => setMenu(!menuOpen()), { when: 'always' }));
-    if (!node || menuOpen()) return;
+    cleanup(keymap.bind('mod+k', () => setMenu(!menuOpen(), true), { when: 'always' }));
+    if (!node) return;
+    if (menuOpen()) {
+      cleanup(keymap.bind('escape', () => setMenu(false), { when: 'always' }));
+      return;
+    }
     const options = { when: 'always', within: node } as const;
     cleanup(keymap.bind('up', () => navigate(-1), { ...options, repeat: true }));
     cleanup(keymap.bind('down', () => navigate(1), { ...options, repeat: true }));
@@ -916,9 +850,16 @@ export function Launcher(props: {
   });
   effect(() => {
     const node = input();
-    if (!node || props.page() || menuOpen() || confirm() || composing()) return;
+    if (!node || props.page() || confirm() || composing()) return;
+    const inMenu = menuOpen();
     for (let i = 0; i < 9; i++)
-      cleanup(keymap.bind(`mod+${i + 1}`, () => runNumbered(i), { when: 'always', within: node }));
+      cleanup(
+        keymap.bind(
+          `mod+${i + 1}`,
+          () => (inMenu ? selectAction(choices()[i]) : runNumbered(i)),
+          inMenu ? { when: 'always' } : { when: 'always', within: node },
+        ),
+      );
   });
   const placeholder = () =>
     props.scope() !== null
@@ -927,14 +868,14 @@ export function Launcher(props: {
   const openSettings = (tool: UiContributionRef) => {
     cancelVoice();
     failure.set(null);
-    props.page.set({ tool });
+    props.page.set(tool);
   };
   return (
-    <View style={frameStyle()} onLayout={({ bounds }) => frameSize.set(bounds.size)}>
+    <View style={frameStyle()}>
       <If
         when={props.page() === null}
         else={
-          <QuickSettings quick={quick} route={props.page()!} back={() => props.page.set(null)} />
+          <QuickSettings quick={quick} tool={props.page()!} back={() => props.page.set(null)} />
         }
       >
         <View style={quickBarStyle}>
@@ -963,7 +904,7 @@ export function Launcher(props: {
               <Input
                 ref={input.set}
                 submitBehavior="submit"
-                autoFocus={!menuOpen()}
+                autoFocus
                 accessibilityLabel={placeholder()}
                 placeholder={placeholder()}
                 value={query()}
@@ -974,6 +915,7 @@ export function Launcher(props: {
                 }}
                 onChange={({ value }) => {
                   if (value !== query()) cancelVoice();
+                  if (menuOpen()) setMenu(false);
                   cursor = { index: -1, draft: '', text: '' };
                   failure.set(null);
                   if (!props.scope()) {
@@ -1045,6 +987,15 @@ export function Launcher(props: {
         </View>
         <View
           style={{
+            // A content-sized launcher must also fit the overlay above its footer.
+            minHeight: menuOpen()
+              ? Math.min(
+                  MAX_LIST_HEIGHT,
+                  choices().length * menuRowStyle().minHeight +
+                    32 +
+                    choices().filter((item) => item.startsGroup).length * 9,
+                )
+              : 0,
             borderTopWidth: 1,
             borderTopColor: C.line,
             flexDirection: previewer() ? 'row' : 'column',
@@ -1105,89 +1056,108 @@ export function Launcher(props: {
             />
           </View>
         </If>
-        <If when={rows().length === 0}>
-          <Text
-            style={{
-              ...bodyTextStyle,
-              paddingHorizontal: 16,
-              paddingVertical: 12,
-              color: C.muted,
-            }}
-          >
-            {quick
-              .handles()
-              .get(props.scope()?.tool.key ?? '')
-              ?.emptyMessage?.() || tr('No matches.')}
-          </Text>
-        </If>
-        <If when={confirm() !== null}>
-          <View style={{ padding: 12, gap: 8 }}>
-            <Text style={{ ...bodyTextStyle, color: C.text }}>{confirm()?.confirm}</Text>
-            <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
-              <SettingsButton
-                autoFocus
-                label={tr('Cancel')}
-                onPress={() => {
-                  confirm.set(null);
-                  refocus();
-                }}
-              />
-              <SettingsButton
-                label={tr('Confirm')}
-                tone="danger"
-                onPress={() => {
-                  const action = confirm();
-                  confirm.set(null);
-                  action?.run();
-                }}
-              />
-            </View>
-          </View>
-        </If>
-        <QuickFooter
-          title={rows()[selected()]?.title ?? ''}
-          onAction={activate}
-          action={rows()[selected()]?.action ?? ''}
-          menu={
-            <Button
-              ref={menuAnchor.set}
-              accessibilityLabel={tr('Launcher actions')}
-              selected={menuOpen()}
-              disabled={confirm() !== null}
-              onPress={() => setMenu(!menuOpen())}
-              style={{ paddingHorizontal: 8, height: 28, justifyContent: 'center' }}
-            >
-              <Text style={{ color: C.secondary, fontSize: 12 }}>
-                {tr('Launcher actions')} {keymap.label('mod+k')}
-              </Text>
-            </Button>
-          }
-        />
-        <If when={menuOpen()}>
-          <Overlay
-            anchor={menuAnchor()}
-            placement="top"
-            align="end"
-            offset={4}
-            margin={8}
-            onPressOutside={() => setMenu(false)}
-            onCancel={() => setMenu(false)}
-            style={{ ...floatingStyle(), width: Math.min(312, frameSize().width - 16) }}
-          >
-            <QuickActionSearch
-              palette={{
-                query: menuQuery,
-                active: menuSelection,
-                listHeight: () => Math.max(32, frameSize().height - 152),
+        <If
+          when={rows().length > 0}
+          else={
+            <Text
+              style={{
+                ...bodyTextStyle,
+                paddingHorizontal: 16,
+                paddingVertical: 12,
+                color: C.muted,
               }}
-              label={tr('Search actions and settings')}
-              exit={() => setMenu(false)}
-              actions={choices}
-              search={() =>
-                settingsActions(quick, (id) => props.page.set({ tool: null, target: id }))
-              }
-            />
-          </Overlay>
+            >
+              {quick
+                .handles()
+                .get(props.scope()?.tool.key ?? '')
+                ?.emptyMessage?.() || tr('No matches.')}
+            </Text>
+          }
+        >
+          <If when={confirm() !== null}>
+            <View style={{ padding: 12, gap: 8 }}>
+              <Text style={{ ...bodyTextStyle, color: C.text }}>{confirm()?.confirm}</Text>
+              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
+                <SettingsButton label={tr('Cancel')} onPress={() => confirm.set(null)} />
+                <SettingsButton
+                  label={tr('Confirm')}
+                  tone="danger"
+                  onPress={() => {
+                    const action = confirm();
+                    confirm.set(null);
+                    action?.run();
+                  }}
+                />
+              </View>
+            </View>
+          </If>
+          <QuickFooter
+            menuOpen={menuOpen()}
+            title={rows()[selected()]?.title ?? ''}
+            onAction={activate}
+            action={rows()[selected()]?.action ?? ''}
+            menu={
+              <Menu
+                open={menuOpen()}
+                onOpenChange={({ open }) => setMenu(open)}
+                popupStyle={{ ...floatingStyle(), width: 224 }}
+                offset={-30}
+                margin={0}
+                placement="top"
+                align="end"
+                trigger={
+                  <Button
+                    accessibilityLabel={tr('Launcher actions')}
+                    style={{ paddingHorizontal: 8, justifyContent: 'center', height: 28 }}
+                  >
+                    <Text style={{ color: C.secondary, fontSize: 12 }}>
+                      {tr('Launcher actions')} {keymap.label('mod+k')}
+                    </Text>
+                  </Button>
+                }
+              >
+                <Text style={{ ...menuLabelStyle(), numberOfLines: 1, textOverflow: 'ellipsis' }}>
+                  {rows()[selected()]?.title}
+                </Text>
+                <Each of={choices()} key={(item) => item.title}>
+                  {(item, index) => (
+                    <>
+                      <If when={item().startsGroup}>
+                        <MenuSeparator style={menuSeparatorStyle()} />
+                      </If>
+                      <MenuItem
+                        ref={(node) => {
+                          if (focusFirstAction && index() === 0) {
+                            focusFirstAction = false;
+                            node.focus();
+                          }
+                        }}
+                        accessibilityLabel={item().title}
+                        style={{
+                          ...menuRowStyle(),
+                          minWidth: 184,
+                        }}
+                        hoverStyle={menuRowHoverStyle()}
+                        focusStyle={menuRowHoverStyle()}
+                        onSelect={() => selectAction(item())}
+                      >
+                        <Icon name={item().icon ?? 'command'} size={16} color={C.secondary} />
+                        <Text style={{ ...menuDetailTextStyle, color: C.text, flex: 1 }}>
+                          {item().title}
+                          {item().confirm ? '…' : ''}
+                        </Text>
+                        <If when={index() === 0 || shortcut(index()) !== undefined}>
+                          <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                            {shortcut(index()) ?? '↵'}
+                          </Text>
+                        </If>
+                      </MenuItem>
+                    </>
+                  )}
+                </Each>
+              </Menu>
+            }
+          />
         </If>
       </If>
     </View>
@@ -1387,7 +1357,7 @@ export function QuickLauncher(
         failure.set(errorText(reason, 'Could not load or save launcher history.')),
       );
   };
-  const page = signal<LauncherSettingsRoute | null>(null);
+  const page = signal<UiContributionRef | null>(null);
   const query = signal('');
   const panelBlurred = signal(false);
   const listenOnOpen = signal<VoiceRequest>(null);
@@ -1497,7 +1467,7 @@ export function QuickLauncher(
               if (dictationPreferences.enabled()) show(null, 'manual');
               else {
                 show(null);
-                page.set({ tool });
+                page.set(tool);
               }
             },
           }

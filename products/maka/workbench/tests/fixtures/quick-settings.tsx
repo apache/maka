@@ -50,7 +50,10 @@ function Fixture() {
     configurable: () => true,
     enabled: () => true,
     failure: () => null,
-    page: () => undefined,
+    page: (tool) => (tool.key === 'Alpha' ? tool : undefined),
+    runtime: {
+      render: () => <Text>Alpha plugin preferences</Text>,
+    } as unknown as QuickTools['runtime'],
     handles: signal(new Map()),
     toolEnabled: () => true,
     ready: () => true,
@@ -139,6 +142,7 @@ function Fixture() {
       <Text>{outcome()}</Text>
       <Text>{query()}</Text>
       <Text>{commands.choice('BetaTwo')?.alias}</Text>
+      <Text>{'AlphaTwo=' + (commands.choice('AlphaTwo')?.alias ?? '')}</Text>
     </View>
   );
 }
