@@ -773,7 +773,15 @@ impl ShaderState {
 
     /// Shows the last frame collected.
     fn show(&self) {
-        display_frame(&self.layer, &self.view);
+        // A frame can complete after the transition has revealed its children.
+        if self.view.has_transition()
+            || !matches!(
+                self.role,
+                ShaderRole::Transition | ShaderRole::ScreenTransition
+            )
+        {
+            display_frame(&self.layer, &self.view);
+        }
     }
 }
 
