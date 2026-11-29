@@ -163,668 +163,828 @@ impl Producer {
                 fact,
                 item_index,
                 ..
-            } => {
-                if self.run.as_ref().is_none_or(|s| s.run != *run) {
-                    self.run = Some(self.snapshot.run_source(*run).await?);
-                }
-                let spec = &self.run.as_ref().expect("original Run source loaded").spec;
-                let item = self
-                    .snapshot
-                    .item(*sequence)
-                    .await?
-                    .ok_or_else(|| invalid("navigation original fact is unavailable"))?;
-                if item.recorded.id != *fact || item.recorded.run != *run {
-                    return Err(StoreError::EventConflict);
-                }
-                self.catalog.observe_canonical(spec, &item)?;
-                let compact = self
-                    .snapshot
-                    .position_is_compact(*sequence, *item_index)
-                    .await?;
-                let rule = if compact {
-                    document::rule(&item.recorded.fact)
-                } else {
-                    document::rule_for_existing_position(&item.recorded.fact)
-                }
-                .ok_or_else(|| invalid("source position has no Recall document rule"))?;
-                let reader = ToolResultReader::snapshot(&self.snapshot, *run, &self.stop);
-                let mut metadata = Metadata {
-                    turn: Some(spec.turn_id.clone()),
-                    imported_turn: None,
-                    role: AuthorRole::Canonical(Role::Assistant),
-                    origin: None,
-                };
-                if matches!(rule, Rule::Admission | Rule::QueueSources) {
-                    let page = self
-                        .snapshot
-                        .sources(*sequence, item_index.checked_sub(1), 1)
-                        .await?;
-                    if let Some(source) =
-                        page.sources.into_iter().find(|s| s.position == *item_index)
-                    {
-                        let json = reader.source(&source.source).await.map_err(io_error)?;
-                        let origin = json::field(&json, &["origin"], self.budget.clone())
-                            .await
-                            .map_err(io_error)?;
-                        metadata.role = AuthorRole::Canonical(Role::User);
-                        metadata.origin = match origin {
-                            Some(v) if v.kind != JsonKind::Null => {
-                                Some(small(v, &self.budget).await?)
-                            }
-                            _ => None,
-                        };
-                        let mut doc =
-                            Document::new(&self.snapshot, row, metadata, &self.stop).await?;
-                        input(
-                            &mut doc,
-                            required(&json, &["content"], &self.budget).await?.source,
-                            &self.budget,
-                        )
-                        .await?;
-                        return doc.finish().await;
-                    }
-                    let input_source = match &rule {
-                        Rule::Admission => {
-                            let original = reader.source(&spec.input).await.map_err(io_error)?;
-                            let kind = required(&original, &["kind"], &self.budget).await?;
-                            if eq(&kind, "message", &self.budget).await? {
-                                match json::field(
-                                    &original,
-                                    &["source_messages"],
-                                    self.budget.clone(),
-                                )
-                                .await
-                                .map_err(io_error)?
-                                {
-                                    Some(sources) => {
-                                        array_item(sources.source, *item_index, &self.budget)
-                                            .await?
-                                    }
-                                    None => None,
-                                }
-                            } else {
-                                None
-                            }
-                        }
-                        Rule::QueueSources => {
-                            return Err(invalid(
-                                "snapshot queue source position has no consumed input",
-                            ));
-                        }
-                        _ => unreachable!("input classifier already matched"),
-                    };
-                    if let Some(source) = input_source {
-                        metadata.role = AuthorRole::Canonical(Role::User);
-                        metadata.origin =
-                            match json::field(&source.source, &["origin"], self.budget.clone())
-                                .await
-                                .map_err(io_error)?
-                                .filter(|v| v.kind != JsonKind::Null)
-                            {
-                                Some(value) => Some(small(value, &self.budget).await?),
-                                None => None,
-                            };
-                        let mut doc =
-                            Document::new(&self.snapshot, row, metadata, &self.stop).await?;
-                        input(
-                            &mut doc,
-                            required(&source.source, &["content"], &self.budget)
-                                .await?
-                                .source,
-                            &self.budget,
-                        )
-                        .await?;
-                        return doc.finish().await;
-                    }
-                }
-                match &rule {
-                    Rule::Admission => metadata.role = AuthorRole::Canonical(Role::User),
-                    Rule::Cell(CellEvent::ChildPrepared { .. }) if compact => {
-                        metadata.role = AuthorRole::Canonical(Role::ToolCall)
-                    }
-                    Rule::Returned { .. }
-                    | Rule::ExternalReturned(_)
-                    | Rule::ExternalObserved { .. }
-                    | Rule::Accepted(_)
-                    | Rule::Cell(_)
-                    | Rule::Receipt(_) => metadata.role = AuthorRole::Canonical(Role::ToolResult),
-                    Rule::Failure(_) => metadata.role = AuthorRole::Canonical(Role::Failure),
-                    Rule::Compaction(_) => metadata.role = AuthorRole::Canonical(Role::Compaction),
-                    Rule::ExternalPrepared { .. } => {
-                        metadata.role = AuthorRole::Canonical(Role::ToolCall)
-                    }
-                    Rule::Model(ModelPart::ToolCall { .. }) => {
-                        metadata.role = AuthorRole::Canonical(Role::ToolCall)
-                    }
-                    Rule::Model(ModelPart::ToolResult { .. }) => {
-                        metadata.role = AuthorRole::Canonical(Role::ToolResult)
-                    }
-                    Rule::External(Output::ToolStart { .. }) => {
-                        metadata.role = AuthorRole::Canonical(Role::ToolCall)
-                    }
-                    Rule::External(Output::ToolProgress { .. } | Output::ToolResult { .. }) => {
-                        metadata.role = AuthorRole::Canonical(Role::ToolResult)
-                    }
-                    _ => {}
-                }
-                let body = self
-                    .snapshot
-                    .data
-                    .query(FactBody(self.snapshot.clone(), *sequence, *fact))
-                    .await?;
-                let raw = reader.source(&body).await.map_err(io_error)?;
-                let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
-                match rule {
-                    Rule::Admission => {
-                        let original = reader.source(&spec.input).await.map_err(io_error)?;
-                        let kind = required(&original, &["kind"], &self.budget).await?;
-                        if eq(&kind, "message", &self.budget).await? {
-                            input(
-                                &mut doc,
-                                required(&original, &["content"], &self.budget)
-                                    .await?
-                                    .source,
-                                &self.budget,
-                            )
-                            .await?;
-                        } else if eq(&kind, "code", &self.budget).await? {
-                            text_field(
-                                &mut doc,
-                                Field::Body,
-                                false,
-                                required(&original, &["source"], &self.budget).await?,
-                                &self.budget,
-                            )
-                            .await?;
-                        } else {
-                            return Err(invalid(
-                                "historical source marker cannot produce an input document",
-                            ));
-                        }
-                    }
-                    Rule::Model(part) => {
-                        model(
-                            &mut doc,
-                            part,
-                            required(&raw, &["fact", "part"], &self.budget)
-                                .await?
-                                .source,
-                            &self.budget,
-                        )
-                        .await?
-                    }
-                    Rule::ExternalPrepared { descriptor, .. } => {
-                        let source = reader.source(descriptor).await.map_err(io_error)?;
-                        text_field(
-                            &mut doc,
-                            Field::ToolName,
-                            false,
-                            required(&source, &["name"], &self.budget).await?,
-                            &self.budget,
-                        )
-                        .await?;
-                        raw_field(
-                            &mut doc,
-                            Field::Arguments,
-                            required(&source, &["input"], &self.budget).await?.source,
-                            &self.budget,
-                        )
-                        .await?;
-                    }
-                    Rule::ExternalObserved(diagnostic) => {
-                        literal(
-                            &mut doc,
-                            Field::Result,
-                            &maka_agent_facts::tool_output::ended_unknown_message(diagnostic),
-                        )
-                        .await?;
-                    }
-                    Rule::ExternalReturned(output) => {
-                        let selected = reader
-                            .result(&item.recorded.fact, output, self.budget.clone())
-                            .await
-                            .map_err(io_error)?;
-                        match selected {
-                            ToolResultSource::External { .. } => {
-                                returned(&mut doc, selected, &self.budget, false).await?;
-                            }
-                            ToolResultSource::Direct(source) => {
-                                let value = json::inspect(&source, self.budget.clone())
-                                    .await
-                                    .map_err(io_error)?;
-                                text_field(&mut doc, Field::Result, false, value, &self.budget)
-                                    .await?;
-                            }
-                            ToolResultSource::Returned(_) | ToolResultSource::Provider(_) => {
-                                return Err(invalid("Unexpected canonical external return"));
-                            }
-                        }
-                    }
-                    Rule::Returned { result, receipt } => {
-                        let selected = reader
-                            .result(&item.recorded.fact, result, self.budget.clone())
-                            .await
-                            .map_err(io_error)?;
-                        returned(&mut doc, selected, &self.budget, false).await?;
-                        if let Some(receipt) = receipt {
-                            literal(&mut doc, Field::Receipt, &serde_json::to_string(receipt)?)
-                                .await?;
-                        }
-                    }
-                    Rule::Accepted(result) => {
-                        let original = reader.source(result).await.map_err(io_error)?;
-                        let kind = required(&original, &["kind"], &self.budget).await?;
-                        let selected = reader
-                            .result(&item.recorded.fact, result, self.budget.clone())
-                            .await
-                            .map_err(io_error)?;
-                        if eq(&kind, "operation", &self.budget).await? {
-                            raw_field(
-                                &mut doc,
-                                Field::Result,
-                                required(&original, &["reply"], &self.budget).await?.source,
-                                &self.budget,
-                            )
-                            .await?;
-                            if matches!(selected, ToolResultSource::Returned(_)) {
-                                returned(&mut doc, selected, &self.budget, false).await?;
-                            }
-                        } else if let ToolResultSource::Returned(selected) = selected {
-                            let fields = selected
-                                .fields(self.budget.clone())
-                                .await
-                                .map_err(io_error)?;
-                            if eq(&kind, "host", &self.budget).await? {
-                                raw_field(
-                                    &mut doc,
-                                    Field::Result,
-                                    fields.value(self.budget.clone()).await.map_err(io_error)?,
-                                    &self.budget,
-                                )
-                                .await?;
-                            }
-                            returned_projection(&mut doc, &fields, &self.budget, false).await?;
-                        } else if eq(&kind, "provider", &self.budget).await?
-                            || eq(&kind, "observed_operation", &self.budget).await?
-                        {
-                            raw_field(
-                                &mut doc,
-                                Field::Result,
-                                selected
-                                    .value(self.budget.clone())
-                                    .await
-                                    .map_err(io_error)?,
-                                &self.budget,
-                            )
-                            .await?;
-                        } else if eq(&kind, "rejected", &self.budget).await? {
-                            let source = selected
-                                .value(self.budget.clone())
-                                .await
-                                .map_err(io_error)?;
-                            text_field(
-                                &mut doc,
-                                Field::Result,
-                                false,
-                                json::inspect(&source, self.budget.clone())
-                                    .await
-                                    .map_err(io_error)?,
-                                &self.budget,
-                            )
-                            .await?;
-                        } else if eq(&kind, "recovered_cell", &self.budget).await? {
-                            let cell: CellId = small(
-                                required(&original, &["cell"], &self.budget).await?,
-                                &self.budget,
-                            )
-                            .await?;
-                            let source = selected
-                                .value(self.budget.clone())
-                                .await
-                                .map_err(io_error)?;
-                            let evidence =
-                                required(&original, &["evidence", "kind"], &self.budget).await?;
-                            final_cell(
-                                &mut doc,
-                                cell,
-                                source,
-                                eq(&evidence, "completed", &self.budget).await?,
-                                compact,
-                                &self.budget,
-                            )
-                            .await?;
-                        }
-                    }
-                    Rule::Cell(event) => {
-                        let emit_legacy_receipt = !compact
-                            || matches!(
-                                event,
-                                CellEvent::ChildObserved { reply, .. }
-                                    if maka_agent_facts::operation::result_reference(reply).is_none()
-                            )
-                            || matches!(event, CellEvent::ChildRejected { .. });
-                        if emit_legacy_receipt {
-                            let receipt = if let CellEvent::ChildObserved {
-                                cell,
-                                operation,
-                                reply,
-                            } = event
-                                && maka_agent_facts::operation::result_reference(reply).is_some()
-                            {
-                                reader
-                                    .cell_child_receipt(
-                                        *cell,
-                                        *operation,
-                                        reply,
-                                        self.budget.clone(),
-                                    )
-                                    .await
-                                    .map_err(io_error)?
-                            } else {
-                                required(&raw, &["fact", "event"], &self.budget)
-                                    .await?
-                                    .source
-                            };
-                            raw_field(&mut doc, Field::Receipt, receipt, &self.budget).await?;
-                        } else if let CellEvent::ChildObserved { reply, .. } = event {
-                            let compact_receipt =
-                                crate::recall::index::compact_operation_receipt(&reply.reference);
-                            literal(&mut doc, Field::Receipt, &compact_receipt).await?;
-                        }
-                        match event {
-                            CellEvent::LocalChildReturned { result, .. }
-                            | CellEvent::ChildResultRecorded { result, .. } => {
-                                let source = reader
-                                    .result(&item.recorded.fact, result, self.budget.clone())
-                                    .await
-                                    .map_err(io_error)?;
-                                if compact {
-                                    let default_receipt =
-                                        if matches!(event, CellEvent::LocalChildReturned { .. }) {
-                                            "local_child_returned"
-                                        } else {
-                                            "child_result_recorded"
-                                        };
-                                    // Match live compact v59 field ordering (Field::Receipt key=0,
-                                    // Field::Result key=1) without raw UUID/SHA receipt shells.
-                                    let resolved_receipt = match &source {
-                                        ToolResultSource::Returned(ret) => ret
-                                            .compact_cell_receipt(
-                                                default_receipt,
-                                                self.budget.clone(),
-                                            )
-                                            .await
-                                            .map_err(io_error)?,
-                                        _ => default_receipt.to_owned(),
-                                    };
-                                    literal(&mut doc, Field::Receipt, &resolved_receipt).await?;
-                                }
-                                returned(&mut doc, source, &self.budget, true).await?
-                            }
-                            CellEvent::Started { source, .. } => {
-                                let mut field = doc.field(Field::Body, false).await?;
-                                append(
-                                    &mut field,
-                                    reader.source(source).await.map_err(io_error)?.into_bytes(),
-                                    &self.budget,
-                                )
-                                .await?;
-                                field.finish().await?;
-                            }
-                            CellEvent::ChildPrepared { name, input, .. } => {
-                                if compact {
-                                    literal(&mut doc, Field::ToolName, name).await?;
-                                }
-                                flatten_field(
-                                    &mut doc,
-                                    Field::Arguments,
-                                    reader.source(input).await.map_err(io_error)?,
-                                    &self.budget,
-                                )
-                                .await?
-                            }
-                            CellEvent::ChildDisplayRecorded { display, .. } if compact => {
-                                if let Some(title) = document::display_title(display) {
-                                    literal(&mut doc, Field::Body, title).await?;
-                                }
-                            }
-                            CellEvent::ChildApprovalRecorded { input, .. } => {
-                                if compact {
-                                    literal(&mut doc, Field::Receipt, "child_approval_recorded")
-                                        .await?;
-                                }
-                                flatten_field(
-                                    &mut doc,
-                                    Field::Arguments,
-                                    reader.source(input).await.map_err(io_error)?,
-                                    &self.budget,
-                                )
-                                .await?
-                            }
-                            CellEvent::Completed { cell, result, .. } => {
-                                final_cell(
-                                    &mut doc,
-                                    *cell,
-                                    reader.source(result).await.map_err(io_error)?,
-                                    true,
-                                    compact,
-                                    &self.budget,
-                                )
-                                .await?
-                            }
-                            CellEvent::Interrupted { cell, report } => {
-                                final_cell(
-                                    &mut doc,
-                                    *cell,
-                                    reader.source(report).await.map_err(io_error)?,
-                                    false,
-                                    compact,
-                                    &self.budget,
-                                )
-                                .await?
-                            }
-                            CellEvent::SessionValuePublished { value, .. } => {
-                                flatten_field(
-                                    &mut doc,
-                                    Field::Result,
-                                    reader.source(value).await.map_err(io_error)?,
-                                    &self.budget,
-                                )
-                                .await?
-                            }
-                            CellEvent::NotificationQueued { content, .. } => {
-                                flatten_field(
-                                    &mut doc,
-                                    Field::Body,
-                                    reader.source(content).await.map_err(io_error)?,
-                                    &self.budget,
-                                )
-                                .await?
-                            }
-                            _ => {}
-                        }
-                    }
-                    Rule::External(output) => match output {
-                        Output::OutputDelta {
-                            message_id,
-                            text: delta_text,
-                        }
-                        | Output::ThinkingDelta {
-                            message_id,
-                            text: delta_text,
-                        } => {
-                            let thinking = matches!(output, Output::ThinkingDelta { .. });
-                            let Fact::ExternalTaskObserved { task, .. } = &item.recorded.fact
-                            else {
-                                return Err(invalid("external delta position has wrong fact kind"));
-                            };
-                            let text = if !compact {
-                                delta_text.clone()
-                            } else {
-                                let prev = self
-                                    .last_delta_position
-                                    .insert((*run, *task, message_id.clone(), thinking), *sequence);
-                                match prev {
-                                    // First delta position for this stream is S0 (single delta): O(1).
-                                    None => delta_text.clone(),
-                                    Some(min_sequence) => {
-                                        self.snapshot
-                                            .coalesced_external_delta(
-                                                *run,
-                                                *task,
-                                                message_id.clone(),
-                                                thinking,
-                                                *sequence,
-                                                min_sequence,
-                                            )
-                                            .await?
-                                    }
-                                }
-                            };
-                            let mut field = doc
-                                .field(
-                                    if thinking {
-                                        Field::Thinking
-                                    } else {
-                                        Field::Body
-                                    },
-                                    thinking,
-                                )
-                                .await?;
-                            field.push(text.as_bytes()).await?;
-                            field.finish().await?;
-                        }
-                        Output::ToolStart { name, .. } => {
-                            literal(&mut doc, Field::ToolName, name).await?;
-                            raw_field(
-                                &mut doc,
-                                Field::Arguments,
-                                required(&raw, &["fact", "output", "input"], &self.budget)
-                                    .await?
-                                    .source,
-                                &self.budget,
-                            )
-                            .await?;
-                        }
-                        Output::ToolProgress { text, .. } | Output::ToolResult { text, .. } => {
-                            literal(&mut doc, Field::Result, text).await?
-                        }
-                        _ => return Err(invalid("external position has no document")),
-                    },
-                    Rule::Receipt(reply) => {
-                        let source = required(&raw, &["fact", "reply"], &self.budget)
-                            .await?
-                            .source;
-                        let source =
-                            if maka_agent_facts::operation::result_reference(reply).is_some() {
-                                reader
-                                    .operation_source(source, &self.budget)
-                                    .await
-                                    .map_err(io_error)?
-                                    .0
-                            } else {
-                                source
-                            };
-                        raw_field(&mut doc, Field::Receipt, source, &self.budget).await?
-                    }
-
-                    Rule::Failure(text) => literal(&mut doc, Field::FailureMessage, text).await?,
-                    Rule::Compaction(baseline) => {
-                        let compact = reader.source(baseline).await.map_err(io_error)?;
-                        let summary =
-                            required(&compact, &["checkpoint", "summary"], &self.budget).await?;
-                        if let Some(text) =
-                            json::field(&summary.source, &["text"], self.budget.clone())
-                                .await
-                                .map_err(io_error)?
-                        {
-                            text_field(&mut doc, Field::Body, false, text, &self.budget).await?;
-                        }
-                    }
-                    Rule::QueueSources => {
-                        unreachable!("input source was handled before document construction")
-                    }
-                }
-                doc.finish().await
-            }
+            } => Box::pin(self.canonical_document(row, *run, *sequence, *fact, *item_index)).await,
             SnapshotPosition::Imported {
                 message_ordinal,
                 part_ordinal,
                 ..
-            } => {
-                if self
-                    .imported
-                    .as_ref()
-                    .is_none_or(|(n, _)| n != message_ordinal)
-                {
-                    self.imported_message(*message_ordinal).await?;
-                }
-                let message = &self
-                    .imported
-                    .as_ref()
-                    .expect("original imported header loaded")
-                    .1;
-                let reference = message
-                    .parts
-                    .get(
-                        usize::try_from(*part_ordinal)
-                            .map_err(|_| invalid("imported part ordinal overflow"))?,
-                    )
-                    .ok_or_else(|| invalid("imported navigation part unavailable"))?;
-                let reader =
-                    ToolResultReader::imported(&self.snapshot, *message_ordinal, &self.stop);
-                let source = reader.source(reference).await.map_err(io_error)?;
-                let kind = required(&source, &["kind"], &self.budget).await?;
-                let metadata = Metadata {
-                    turn: message.source_turn_id.clone(),
-                    imported_turn: Some(message.turn_ordinal),
-                    role: AuthorRole::Imported(message.role),
-                    origin: None,
-                };
-                let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
-                doc.preview_requested = true;
-                if eq(&kind, "input", &self.budget).await? {
-                    input(
-                        &mut doc,
-                        required(&source, &["content"], &self.budget).await?.source,
-                        &self.budget,
-                    )
-                    .await?;
-                } else if eq(&kind, "tool_return", &self.budget).await? {
-                    returned(
-                        &mut doc,
-                        ToolResultReader::returned(
-                            required(&source, &["result"], &self.budget).await?.source,
-                            self.budget.clone(),
-                        )
-                        .await
-                        .map_err(io_error)?,
-                        &self.budget,
-                        false,
-                    )
-                    .await?;
-                } else if eq(&kind, "model", &self.budget).await? {
-                    model_source(
-                        &mut doc,
-                        required(&source, &["part"], &self.budget).await?.source,
-                        &self.budget,
-                    )
-                    .await?;
-                } else {
-                    return Err(invalid("unsupported normalized imported document kind"));
-                }
-                if let Some(preview) = doc.preview.take().filter(|s| !s.is_empty()) {
-                    let pending = self.imported_preview.get_or_insert_with(String::new);
-                    if !pending.is_empty() && pending.chars().count() < 160 {
-                        pending.push('\n');
-                    }
-                    let left = 160usize.saturating_sub(pending.chars().count());
-                    pending.extend(preview.chars().take(left));
-                }
-                doc.finish().await
-            }
+            } => Box::pin(self.imported_document(row, *message_ordinal, *part_ordinal)).await,
         }
     }
+
+    async fn canonical_document(
+        &mut self,
+        row: &SnapshotPosition,
+        run: RunId,
+        sequence: u64,
+        fact: FactId,
+        item_index: u64,
+    ) -> Result<(), StoreError> {
+        if self.run.as_ref().is_none_or(|s| s.run != run) {
+            self.run = Some(self.snapshot.run_source(run).await?);
+        }
+        let spec = &self.run.as_ref().expect("original Run source loaded").spec;
+        let item = self
+            .snapshot
+            .item(sequence)
+            .await?
+            .ok_or_else(|| invalid("navigation original fact is unavailable"))?;
+        if item.recorded.id != fact || item.recorded.run != run {
+            return Err(StoreError::EventConflict);
+        }
+        self.catalog.observe_canonical(spec, &item)?;
+        let compact = self
+            .snapshot
+            .position_is_compact(sequence, item_index)
+            .await?;
+        let rule = if compact {
+            document::rule(&item.recorded.fact)
+        } else {
+            document::rule_for_existing_position(&item.recorded.fact)
+        }
+        .ok_or_else(|| invalid("source position has no Recall document rule"))?;
+        let reader = ToolResultReader::snapshot(&self.snapshot, run, &self.stop);
+        let mut metadata = Metadata {
+            turn: Some(spec.turn_id.clone()),
+            imported_turn: None,
+            role: AuthorRole::Canonical(Role::Assistant),
+            origin: None,
+        };
+        if matches!(rule, Rule::Admission | Rule::QueueSources) {
+            match Box::pin(self.canonical_input_source(
+                row,
+                sequence,
+                item_index,
+                &rule,
+                &spec.input,
+                &reader,
+                metadata,
+            ))
+            .await?
+            {
+                None => return Ok(()),
+                Some(remaining) => metadata = remaining,
+            }
+        }
+        if let Some(role) = canonical_role(&rule, compact) {
+            metadata.role = AuthorRole::Canonical(role);
+        }
+        let body = self
+            .snapshot
+            .data
+            .query(FactBody(self.snapshot.clone(), sequence, fact))
+            .await?;
+        let raw = reader.source(&body).await.map_err(io_error)?;
+        let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
+        match rule {
+            Rule::Admission => {
+                Box::pin(admission_document(
+                    &mut doc,
+                    &reader,
+                    &spec.input,
+                    &self.budget,
+                ))
+                .await?
+            }
+            Rule::Model(part) => {
+                Box::pin(model_document(&mut doc, part, &raw, &self.budget)).await?
+            }
+            Rule::ExternalPrepared { descriptor, .. } => {
+                Box::pin(external_prepared_document(
+                    &mut doc,
+                    &reader,
+                    descriptor,
+                    &self.budget,
+                ))
+                .await?
+            }
+            Rule::ExternalObserved(diagnostic) => {
+                literal(
+                    &mut doc,
+                    Field::Result,
+                    &maka_agent_facts::tool_output::ended_unknown_message(diagnostic),
+                )
+                .await?;
+            }
+            Rule::ExternalReturned(output) => {
+                Box::pin(external_returned_document(
+                    &mut doc,
+                    &reader,
+                    &item.recorded.fact,
+                    output,
+                    &self.budget,
+                ))
+                .await?
+            }
+            Rule::Returned { result, receipt } => {
+                Box::pin(returned_document(
+                    &mut doc,
+                    &reader,
+                    &item.recorded.fact,
+                    result,
+                    receipt,
+                    &self.budget,
+                ))
+                .await?
+            }
+            Rule::Accepted(result) => {
+                Box::pin(accepted_document(
+                    &mut doc,
+                    &reader,
+                    &item.recorded.fact,
+                    result,
+                    compact,
+                    &self.budget,
+                ))
+                .await?
+            }
+            Rule::Cell(event) => {
+                Box::pin(cell_document(
+                    &mut doc,
+                    &reader,
+                    &item.recorded.fact,
+                    &raw,
+                    event,
+                    compact,
+                    &self.budget,
+                ))
+                .await?
+            }
+            Rule::External(output) => {
+                Box::pin(self.external_document(
+                    &mut doc,
+                    run,
+                    sequence,
+                    &item.recorded.fact,
+                    &raw,
+                    output,
+                    compact,
+                ))
+                .await?
+            }
+            Rule::Receipt(reply) => {
+                Box::pin(receipt_document(
+                    &mut doc,
+                    &reader,
+                    &raw,
+                    reply,
+                    &self.budget,
+                ))
+                .await?
+            }
+            Rule::Failure(text) => literal(&mut doc, Field::FailureMessage, text).await?,
+            Rule::Compaction(baseline) => {
+                Box::pin(compaction_document(
+                    &mut doc,
+                    &reader,
+                    baseline,
+                    &self.budget,
+                ))
+                .await?
+            }
+            Rule::QueueSources => {
+                unreachable!("input source was handled before document construction")
+            }
+        }
+        doc.finish().await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn canonical_input_source(
+        &self,
+        row: &SnapshotPosition,
+        sequence: u64,
+        item_index: u64,
+        rule: &Rule<'_>,
+        spec_input: &ContentRef,
+        reader: &ToolResultReader,
+        mut metadata: Metadata,
+    ) -> Result<Option<Metadata>, StoreError> {
+        let page = self
+            .snapshot
+            .sources(sequence, item_index.checked_sub(1), 1)
+            .await?;
+        if let Some(source) = page.sources.into_iter().find(|s| s.position == item_index) {
+            let json = reader.source(&source.source).await.map_err(io_error)?;
+            let origin = json::field(&json, &["origin"], self.budget.clone())
+                .await
+                .map_err(io_error)?;
+            metadata.role = AuthorRole::Canonical(Role::User);
+            metadata.origin = match origin {
+                Some(v) if v.kind != JsonKind::Null => Some(small(v, &self.budget).await?),
+                _ => None,
+            };
+            let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
+            input(
+                &mut doc,
+                required(&json, &["content"], &self.budget).await?.source,
+                &self.budget,
+            )
+            .await?;
+            doc.finish().await?;
+            return Ok(None);
+        }
+        let input_source = match rule {
+            Rule::Admission => {
+                let original = reader.source(spec_input).await.map_err(io_error)?;
+                let kind = required(&original, &["kind"], &self.budget).await?;
+                if eq(&kind, "message", &self.budget).await? {
+                    match json::field(&original, &["source_messages"], self.budget.clone())
+                        .await
+                        .map_err(io_error)?
+                    {
+                        Some(sources) => {
+                            array_item(sources.source, item_index, &self.budget).await?
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            Rule::QueueSources => {
+                return Err(invalid(
+                    "snapshot queue source position has no consumed input",
+                ));
+            }
+            _ => unreachable!("input classifier already matched"),
+        };
+        if let Some(source) = input_source {
+            metadata.role = AuthorRole::Canonical(Role::User);
+            metadata.origin = match json::field(&source.source, &["origin"], self.budget.clone())
+                .await
+                .map_err(io_error)?
+                .filter(|v| v.kind != JsonKind::Null)
+            {
+                Some(value) => Some(small(value, &self.budget).await?),
+                None => None,
+            };
+            let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
+            input(
+                &mut doc,
+                required(&source.source, &["content"], &self.budget)
+                    .await?
+                    .source,
+                &self.budget,
+            )
+            .await?;
+            doc.finish().await?;
+            return Ok(None);
+        }
+        Ok(Some(metadata))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn external_document(
+        &mut self,
+        doc: &mut Document,
+        run: RunId,
+        sequence: u64,
+        fact: &Fact,
+        raw: &JsonSource,
+        output: &Output,
+        compact: bool,
+    ) -> Result<(), StoreError> {
+        match output {
+            Output::OutputDelta {
+                message_id,
+                text: delta_text,
+            }
+            | Output::ThinkingDelta {
+                message_id,
+                text: delta_text,
+            } => {
+                let thinking = matches!(output, Output::ThinkingDelta { .. });
+                let Fact::ExternalTaskObserved { task, .. } = fact else {
+                    return Err(invalid("external delta position has wrong fact kind"));
+                };
+                let text = if !compact {
+                    delta_text.clone()
+                } else {
+                    let prev = self
+                        .last_delta_position
+                        .insert((run, *task, message_id.clone(), thinking), sequence);
+                    match prev {
+                        // First delta position for this stream is S0 (single delta): O(1).
+                        None => delta_text.clone(),
+                        Some(min_sequence) => {
+                            self.snapshot
+                                .coalesced_external_delta(
+                                    run,
+                                    *task,
+                                    message_id.clone(),
+                                    thinking,
+                                    sequence,
+                                    min_sequence,
+                                )
+                                .await?
+                        }
+                    }
+                };
+                let mut field = doc
+                    .field(
+                        if thinking {
+                            Field::Thinking
+                        } else {
+                            Field::Body
+                        },
+                        thinking,
+                    )
+                    .await?;
+                field.push(text.as_bytes()).await?;
+                field.finish().await
+            }
+            Output::ToolStart { name, .. } => {
+                literal(doc, Field::ToolName, name).await?;
+                raw_field(
+                    doc,
+                    Field::Arguments,
+                    required(raw, &["fact", "output", "input"], &self.budget)
+                        .await?
+                        .source,
+                    &self.budget,
+                )
+                .await
+            }
+            Output::ToolProgress { text, .. } | Output::ToolResult { text, .. } => {
+                literal(doc, Field::Result, text).await
+            }
+            _ => Err(invalid("external position has no document")),
+        }
+    }
+
+    async fn imported_document(
+        &mut self,
+        row: &SnapshotPosition,
+        message_ordinal: u64,
+        part_ordinal: u64,
+    ) -> Result<(), StoreError> {
+        if self
+            .imported
+            .as_ref()
+            .is_none_or(|(n, _)| *n != message_ordinal)
+        {
+            self.imported_message(message_ordinal).await?;
+        }
+        let message = &self
+            .imported
+            .as_ref()
+            .expect("original imported header loaded")
+            .1;
+        let reference = message
+            .parts
+            .get(
+                usize::try_from(part_ordinal)
+                    .map_err(|_| invalid("imported part ordinal overflow"))?,
+            )
+            .ok_or_else(|| invalid("imported navigation part unavailable"))?;
+        let reader = ToolResultReader::imported(&self.snapshot, message_ordinal, &self.stop);
+        let source = reader.source(reference).await.map_err(io_error)?;
+        let kind = required(&source, &["kind"], &self.budget).await?;
+        let metadata = Metadata {
+            turn: message.source_turn_id.clone(),
+            imported_turn: Some(message.turn_ordinal),
+            role: AuthorRole::Imported(message.role),
+            origin: None,
+        };
+        let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
+        doc.preview_requested = true;
+        if eq(&kind, "input", &self.budget).await? {
+            input(
+                &mut doc,
+                required(&source, &["content"], &self.budget).await?.source,
+                &self.budget,
+            )
+            .await?;
+        } else if eq(&kind, "tool_return", &self.budget).await? {
+            returned(
+                &mut doc,
+                ToolResultReader::returned(
+                    required(&source, &["result"], &self.budget).await?.source,
+                    self.budget.clone(),
+                )
+                .await
+                .map_err(io_error)?,
+                &self.budget,
+                false,
+            )
+            .await?;
+        } else if eq(&kind, "model", &self.budget).await? {
+            model_source(
+                &mut doc,
+                required(&source, &["part"], &self.budget).await?.source,
+                &self.budget,
+            )
+            .await?;
+        } else {
+            return Err(invalid("unsupported normalized imported document kind"));
+        }
+        if let Some(preview) = doc.preview.take().filter(|s| !s.is_empty()) {
+            let pending = self.imported_preview.get_or_insert_with(String::new);
+            if !pending.is_empty() && pending.chars().count() < 160 {
+                pending.push('\n');
+            }
+            let left = 160usize.saturating_sub(pending.chars().count());
+            pending.extend(preview.chars().take(left));
+        }
+        doc.finish().await
+    }
+}
+
+fn canonical_role(rule: &Rule<'_>, compact: bool) -> Option<Role> {
+    match rule {
+        Rule::Admission => Some(Role::User),
+        Rule::Cell(CellEvent::ChildPrepared { .. }) if compact => Some(Role::ToolCall),
+        Rule::Returned { .. }
+        | Rule::ExternalReturned(_)
+        | Rule::ExternalObserved { .. }
+        | Rule::Accepted(_)
+        | Rule::Cell(_)
+        | Rule::Receipt(_) => Some(Role::ToolResult),
+        Rule::Failure(_) => Some(Role::Failure),
+        Rule::Compaction(_) => Some(Role::Compaction),
+        Rule::ExternalPrepared { .. } => Some(Role::ToolCall),
+        Rule::Model(ModelPart::ToolCall { .. }) => Some(Role::ToolCall),
+        Rule::Model(ModelPart::ToolResult { .. }) => Some(Role::ToolResult),
+        Rule::External(Output::ToolStart { .. }) => Some(Role::ToolCall),
+        Rule::External(Output::ToolProgress { .. } | Output::ToolResult { .. }) => {
+            Some(Role::ToolResult)
+        }
+        _ => None,
+    }
+}
+
+async fn admission_document(
+    doc: &mut Document,
+    reader: &ToolResultReader,
+    spec_input: &ContentRef,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<(), StoreError> {
+    let original = reader.source(spec_input).await.map_err(io_error)?;
+    let kind = required(&original, &["kind"], budget).await?;
+    if eq(&kind, "message", budget).await? {
+        input(
+            doc,
+            required(&original, &["content"], budget).await?.source,
+            budget,
+        )
+        .await
+    } else if eq(&kind, "code", budget).await? {
+        text_field(
+            doc,
+            Field::Body,
+            false,
+            required(&original, &["source"], budget).await?,
+            budget,
+        )
+        .await
+    } else {
+        Err(invalid(
+            "historical source marker cannot produce an input document",
+        ))
+    }
+}
+
+async fn model_document(
+    doc: &mut Document,
+    part: &ModelPart,
+    raw: &JsonSource,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<(), StoreError> {
+    model(
+        doc,
+        part,
+        required(raw, &["fact", "part"], budget).await?.source,
+        budget,
+    )
+    .await
+}
+
+async fn external_prepared_document(
+    doc: &mut Document,
+    reader: &ToolResultReader,
+    descriptor: &ContentRef,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<(), StoreError> {
+    let source = reader.source(descriptor).await.map_err(io_error)?;
+    text_field(
+        doc,
+        Field::ToolName,
+        false,
+        required(&source, &["name"], budget).await?,
+        budget,
+    )
+    .await?;
+    raw_field(
+        doc,
+        Field::Arguments,
+        required(&source, &["input"], budget).await?.source,
+        budget,
+    )
+    .await
+}
+
+async fn external_returned_document(
+    doc: &mut Document,
+    reader: &ToolResultReader,
+    fact: &Fact,
+    output: &ContentRef,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<(), StoreError> {
+    let selected = reader
+        .result(fact, output, budget.clone())
+        .await
+        .map_err(io_error)?;
+    match selected {
+        ToolResultSource::External { .. } => returned(doc, selected, budget, false).await,
+        ToolResultSource::Direct(source) => {
+            let value = json::inspect(&source, budget.clone())
+                .await
+                .map_err(io_error)?;
+            text_field(doc, Field::Result, false, value, budget).await
+        }
+        ToolResultSource::Returned(_) | ToolResultSource::Provider(_) => {
+            Err(invalid("Unexpected canonical external return"))
+        }
+    }
+}
+
+async fn returned_document(
+    doc: &mut Document,
+    reader: &ToolResultReader,
+    fact: &Fact,
+    result: &ContentRef,
+    receipt: Option<&maka_plugin_core::operation::RecoveryRef>,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<(), StoreError> {
+    let selected = reader
+        .result(fact, result, budget.clone())
+        .await
+        .map_err(io_error)?;
+    returned(doc, selected, budget, false).await?;
+    if let Some(receipt) = receipt {
+        literal(doc, Field::Receipt, &serde_json::to_string(receipt)?).await?;
+    }
+    Ok(())
+}
+
+async fn accepted_document(
+    doc: &mut Document,
+    reader: &ToolResultReader,
+    fact: &Fact,
+    result: &ContentRef,
+    compact: bool,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<(), StoreError> {
+    let original = reader.source(result).await.map_err(io_error)?;
+    let kind = required(&original, &["kind"], budget).await?;
+    let selected = reader
+        .result(fact, result, budget.clone())
+        .await
+        .map_err(io_error)?;
+    if eq(&kind, "operation", budget).await? {
+        raw_field(
+            doc,
+            Field::Result,
+            required(&original, &["reply"], budget).await?.source,
+            budget,
+        )
+        .await?;
+        if matches!(selected, ToolResultSource::Returned(_)) {
+            returned(doc, selected, budget, false).await?;
+        }
+    } else if let ToolResultSource::Returned(selected) = selected {
+        let fields = selected.fields(budget.clone()).await.map_err(io_error)?;
+        if eq(&kind, "host", budget).await? {
+            raw_field(
+                doc,
+                Field::Result,
+                fields.value(budget.clone()).await.map_err(io_error)?,
+                budget,
+            )
+            .await?;
+        }
+        returned_projection(doc, &fields, budget, false).await?;
+    } else if eq(&kind, "provider", budget).await?
+        || eq(&kind, "observed_operation", budget).await?
+    {
+        raw_field(
+            doc,
+            Field::Result,
+            selected.value(budget.clone()).await.map_err(io_error)?,
+            budget,
+        )
+        .await?;
+    } else if eq(&kind, "rejected", budget).await? {
+        let source = selected.value(budget.clone()).await.map_err(io_error)?;
+        text_field(
+            doc,
+            Field::Result,
+            false,
+            json::inspect(&source, budget.clone())
+                .await
+                .map_err(io_error)?,
+            budget,
+        )
+        .await?;
+    } else if eq(&kind, "recovered_cell", budget).await? {
+        let cell: CellId = small(required(&original, &["cell"], budget).await?, budget).await?;
+        let source = selected.value(budget.clone()).await.map_err(io_error)?;
+        let evidence = required(&original, &["evidence", "kind"], budget).await?;
+        Box::pin(final_cell(
+            doc,
+            cell,
+            source,
+            eq(&evidence, "completed", budget).await?,
+            compact,
+            budget,
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+async fn cell_document(
+    doc: &mut Document,
+    reader: &ToolResultReader,
+    fact: &Fact,
+    raw: &JsonSource,
+    event: &CellEvent,
+    compact: bool,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<(), StoreError> {
+    let emit_legacy_receipt = !compact
+        || matches!(
+            event,
+            CellEvent::ChildObserved { reply, .. }
+                if maka_agent_facts::operation::result_reference(reply).is_none()
+        )
+        || matches!(event, CellEvent::ChildRejected { .. });
+    if emit_legacy_receipt {
+        let receipt = if let CellEvent::ChildObserved {
+            cell,
+            operation,
+            reply,
+        } = event
+            && maka_agent_facts::operation::result_reference(reply).is_some()
+        {
+            reader
+                .cell_child_receipt(*cell, *operation, reply, budget.clone())
+                .await
+                .map_err(io_error)?
+        } else {
+            required(raw, &["fact", "event"], budget).await?.source
+        };
+        raw_field(doc, Field::Receipt, receipt, budget).await?;
+    } else if let CellEvent::ChildObserved { reply, .. } = event {
+        let compact_receipt = crate::recall::index::compact_operation_receipt(&reply.reference);
+        literal(doc, Field::Receipt, &compact_receipt).await?;
+    }
+    match event {
+        CellEvent::LocalChildReturned { result, .. }
+        | CellEvent::ChildResultRecorded { result, .. } => {
+            let source = reader
+                .result(fact, result, budget.clone())
+                .await
+                .map_err(io_error)?;
+            if compact {
+                let default_receipt = if matches!(event, CellEvent::LocalChildReturned { .. }) {
+                    "local_child_returned"
+                } else {
+                    "child_result_recorded"
+                };
+                // Match live compact v59 field ordering (Field::Receipt key=0,
+                // Field::Result key=1) without raw UUID/SHA receipt shells.
+                let resolved_receipt = match &source {
+                    ToolResultSource::Returned(ret) => ret
+                        .compact_cell_receipt(default_receipt, budget.clone())
+                        .await
+                        .map_err(io_error)?,
+                    _ => default_receipt.to_owned(),
+                };
+                literal(doc, Field::Receipt, &resolved_receipt).await?;
+            }
+            Box::pin(returned(doc, source, budget, true)).await
+        }
+        CellEvent::Started { source, .. } => {
+            let mut field = doc.field(Field::Body, false).await?;
+            append(
+                &mut field,
+                reader.source(source).await.map_err(io_error)?.into_bytes(),
+                budget,
+            )
+            .await?;
+            field.finish().await
+        }
+        CellEvent::ChildPrepared { name, input, .. } => {
+            if compact {
+                literal(doc, Field::ToolName, name).await?;
+            }
+            Box::pin(flatten_field(
+                doc,
+                Field::Arguments,
+                reader.source(input).await.map_err(io_error)?,
+                budget,
+            ))
+            .await
+        }
+        CellEvent::ChildDisplayRecorded { display, .. } if compact => {
+            if let Some(title) = document::display_title(display) {
+                literal(doc, Field::Body, title).await?;
+            }
+            Ok(())
+        }
+        CellEvent::ChildApprovalRecorded { input, .. } => {
+            if compact {
+                literal(doc, Field::Receipt, "child_approval_recorded").await?;
+            }
+            Box::pin(flatten_field(
+                doc,
+                Field::Arguments,
+                reader.source(input).await.map_err(io_error)?,
+                budget,
+            ))
+            .await
+        }
+        CellEvent::Completed { cell, result, .. } => {
+            Box::pin(final_cell(
+                doc,
+                *cell,
+                reader.source(result).await.map_err(io_error)?,
+                true,
+                compact,
+                budget,
+            ))
+            .await
+        }
+        CellEvent::Interrupted { cell, report } => {
+            Box::pin(final_cell(
+                doc,
+                *cell,
+                reader.source(report).await.map_err(io_error)?,
+                false,
+                compact,
+                budget,
+            ))
+            .await
+        }
+        CellEvent::SessionValuePublished { value, .. } => {
+            Box::pin(flatten_field(
+                doc,
+                Field::Result,
+                reader.source(value).await.map_err(io_error)?,
+                budget,
+            ))
+            .await
+        }
+        CellEvent::NotificationQueued { content, .. } => {
+            Box::pin(flatten_field(
+                doc,
+                Field::Body,
+                reader.source(content).await.map_err(io_error)?,
+                budget,
+            ))
+            .await
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn receipt_document(
+    doc: &mut Document,
+    reader: &ToolResultReader,
+    raw: &JsonSource,
+    reply: &maka_agent_facts::operation::RecordedOperationReply,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<(), StoreError> {
+    let source = required(raw, &["fact", "reply"], budget).await?.source;
+    let source = if maka_agent_facts::operation::result_reference(reply).is_some() {
+        reader
+            .operation_source(source, budget)
+            .await
+            .map_err(io_error)?
+            .0
+    } else {
+        source
+    };
+    raw_field(doc, Field::Receipt, source, budget).await
+}
+
+async fn compaction_document(
+    doc: &mut Document,
+    reader: &ToolResultReader,
+    baseline: &ContentRef,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<(), StoreError> {
+    let compact = reader.source(baseline).await.map_err(io_error)?;
+    let summary = required(&compact, &["checkpoint", "summary"], budget).await?;
+    if let Some(text) = json::field(&summary.source, &["text"], budget.clone())
+        .await
+        .map_err(io_error)?
+    {
+        text_field(doc, Field::Body, false, text, budget).await?;
+    }
+    Ok(())
 }
 fn io_error(error: io::Error) -> StoreError {
     invalid(error.to_string())
