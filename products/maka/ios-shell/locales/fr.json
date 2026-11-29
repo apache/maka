@@ -595,6 +595,7 @@
   "Usage & Details": "Utilisation et détails",
   "Usage credential": "Identifiants de suivi d’utilisation",
   "Usage is incomplete. To resume now, remove the limit.": "Les données d’utilisation sont incomplètes. Retirez la limite pour reprendre maintenant.",
+  "Use draft: {text}": "Utiliser le brouillon : {text}",
   "Use Host default": "Utiliser la valeur par défaut du Host",
   "Use a URL without credentials.": "Utilisez une URL sans identifiants.",
   "Use an HTTP URL without credentials or query parameters. Use environment references or edit on Desktop.": "Utilisez une URL HTTP sans identifiants ni paramètres de requête. Utilisez des références à l’environnement ou modifiez sur le bureau.",

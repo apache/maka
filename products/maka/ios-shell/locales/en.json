@@ -595,6 +595,7 @@
   "Usage & Details": "Usage & Details",
   "Usage credential": "Usage credential",
   "Usage is incomplete. To resume now, remove the limit.": "Usage is incomplete. To resume now, remove the limit.",
+  "Use draft: {text}": "Use draft: {text}",
   "Use Host default": "Use Host default",
   "Use a URL without credentials.": "Use a URL without credentials.",
   "Use an HTTP URL without credentials or query parameters. Use environment references or edit on Desktop.": "Use an HTTP URL without credentials or query parameters. Use environment references or edit on Desktop.",

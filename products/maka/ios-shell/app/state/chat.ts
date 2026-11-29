@@ -1897,6 +1897,17 @@ export function createConversationController(
   };
 
   const watchObserveTip = signal<{ generation: number; through: number }>();
+  const completedEventTurn = signal<string | null>(null);
+  const predictionObservation = () => {
+    const obs = observation();
+    const tip = watchObserveTip();
+    return obs &&
+      tip &&
+      tip.generation === activeHostInfo(rootId)?.generation &&
+      obs.through < tip.through
+      ? null
+      : obs;
+  };
   const continuationCandidate = () => {
     const generation = activeHostInfo(rootId)?.generation;
     const obs = observation();
@@ -2324,6 +2335,7 @@ export function createConversationController(
           needsObserve = true;
           needsCatalog = true;
         } else if (fact.kind === 'ended') {
+          completedEventTurn.set(fact.failed ? null : ev.turnId);
           needsHistory = true;
           needsObserve = true;
           needsCatalog = true;
@@ -2445,6 +2457,8 @@ export function createConversationController(
     goal,
     observation,
     lastObservation,
+    predictionObservation,
+    completedEventTurn,
     refreshDetails,
     selectedBackend,
     selectingModel,

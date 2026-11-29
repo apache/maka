@@ -108,6 +108,7 @@ Inspect UI changes in the native desktop renderer across both light and dark the
 | --- | --- |
 | Settings hierarchy, menus, confirmations and new-chat sheet | Native navigation, menu and sheet transitions; system owns back gestures and dismissal |
 | Computer, room and inbox selection | Native segmented selection or shared pill color transition (150 ms); replace target-bound data without animating stale rows |
+| Predicted draft | A suggestion adds one measured row without moving focus. Typing hides it immediately; tapping it fills the editor without sending or opening the keyboard. Press feedback uses the composer tint in both motion modes. |
 | Drafts, progress and load failures | Keep form position, show progress/errors inline; no animation on streamed status updates |
 | First chat list, transcript, Pending and settings lists | Wait 150 ms before showing placeholders; one slow native opacity pulse per group, static under Reduce Motion. Swap to content without holding it back. |
 | Chats, transcript and Pending connection status | Inline text shimmer during dials and online backoff, solid under Reduce Motion; static offline state while waiting for a network. No transition or placeholder over cached chats. |

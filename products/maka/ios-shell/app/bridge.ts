@@ -381,7 +381,8 @@ export async function hostMutate<T = unknown>(
   }
   // Let Rust report which phase failed instead of timing out above it.
   const chatMutation =
-    endpoint === 'agent' && (method === 'send' || method === 'continueRun' || method === 'stop');
+    endpoint === 'agent' &&
+    (method === 'send' || method === 'continueRun' || method === 'stop' || method === 'predictNextMessage');
   try {
     const res = (await host.call(
       'ios.hostMutate',

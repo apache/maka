@@ -595,6 +595,7 @@
   "Usage & Details": "Использование и детали",
   "Usage credential": "Данные доступа к статистике",
   "Usage is incomplete. To resume now, remove the limit.": "Данные об использовании неполные. Снимите лимит, чтобы продолжить сейчас.",
+  "Use draft: {text}": "Использовать черновик: {text}",
   "Use Host default": "По умолчанию хоста",
   "Use a URL without credentials.": "Используйте URL без учётных данных.",
   "Use an HTTP URL without credentials or query parameters. Use environment references or edit on Desktop.": "Используйте HTTP-адрес без учётных данных и параметров запроса. Сошлитесь на переменные окружения или измените настройки на компьютере.",
