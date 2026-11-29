@@ -83,13 +83,6 @@ impl DiagnosticsStore {
             scope: Scope { owner, session },
         })
     }
-    async fn ensure_caught_up(&self) -> Result<(), StoreError> {
-        let needs = self.data.query(NeedsCatchUp(self.scope.clone())).await?;
-        if needs {
-            Box::pin(self.data.write(CatchUp(self.scope.clone()))).await?;
-        }
-        Ok(())
-    }
     pub async fn page(
         &self,
         through: Option<u64>,
@@ -100,25 +93,33 @@ impl DiagnosticsStore {
         if !(1..=128).contains(&limit) || !(1..=MAX_BYTES).contains(&max_bytes) {
             return Err(invalid("invalid diagnostic page limit or JSON budget"));
         }
-        self.ensure_caught_up().await?;
-        self.data
-            .query_barrier(ReadPage {
-                scope: self.scope.clone(),
-                through,
-                before,
-                limit,
-                max_bytes,
-            })
-            .await
+        let query = ReadPage {
+            scope: self.scope.clone(),
+            through,
+            before,
+            limit,
+            max_bytes,
+        };
+        if let Some(page) = self.data.query_barrier(TryReadPage(query.clone())).await? {
+            return Ok(page);
+        }
+        Box::pin(self.data.write(CatchUpAndPage(query))).await
     }
     pub async fn head(&self) -> Result<DiagnosticHead, StoreError> {
-        self.ensure_caught_up().await?;
-        self.data.query_barrier(ReadHead(self.scope.clone())).await
+        if let Some(head) = self
+            .data
+            .query_barrier(TryReadHead(self.scope.clone()))
+            .await?
+        {
+            return Ok(head);
+        }
+        Box::pin(self.data.write(CatchUpAndHead(self.scope.clone()))).await
     }
     pub async fn rebuild(&self) -> Result<(), StoreError> {
         self.data.write(Rebuild(self.scope.clone())).await
     }
 }
+#[derive(Clone)]
 struct ReadPage {
     scope: Scope,
     through: Option<u64>,
@@ -126,39 +127,59 @@ struct ReadPage {
     limit: u32,
     max_bytes: usize,
 }
-impl Query for ReadPage {
+struct TryReadPage(ReadPage);
+impl Query for TryReadPage {
+    type Output = Option<DiagnosticPage>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        read::try_page(c, self.0)
+    }
+}
+struct TryReadHead(Scope);
+impl Query for TryReadHead {
+    type Output = Option<DiagnosticHead>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        read::try_head(c, self.0)
+    }
+}
+struct CatchUpAndPage(ReadPage);
+impl Statement for CatchUpAndPage {
+    type Value = DiagnosticPage;
     type Output = DiagnosticPage;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        read::page(c, self)
-    }
-}
-struct ReadHead(Scope);
-impl Query for ReadHead {
-    type Output = DiagnosticHead;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        read::head(c, self.0)
-    }
-}
-struct NeedsCatchUp(Scope);
-impl Query for NeedsCatchUp {
-    type Output = bool;
-    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
-        index::needs_catch_up_scope(c, &self.0)
-    }
-}
-struct CatchUp(Scope);
-impl Statement for CatchUp {
-    type Value = ();
-    type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
-        let changed = index::catch_up_scope(c, &self.0)?;
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let changed = index::catch_up_scope(c, &self.0.scope)?;
+        let page = read::page(c, self.0)?;
         Ok(Prepared {
-            value: (),
+            value: page,
             changed,
             notification: Notification::NONE,
         })
     }
-    fn committed(_: ()) {}
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        matches!(
+            error,
+            StoreError::InvalidTransition(_) | StoreError::EventConflict
+        )
+    }
+}
+struct CatchUpAndHead(Scope);
+impl Statement for CatchUpAndHead {
+    type Value = DiagnosticHead;
+    type Output = DiagnosticHead;
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let changed = index::catch_up_scope(c, &self.0)?;
+        let head = read::head(c, self.0)?;
+        Ok(Prepared {
+            value: head,
+            changed,
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
     fn isolated_rejection(error: &StoreError) -> bool {
         matches!(
             error,

@@ -6420,6 +6420,110 @@ mod model_recovery {
     }
 
     #[tokio::test]
+    async fn steering_during_open_text_part_advances_to_steered_turn() {
+        let mut rig = Rig::new().unwrap();
+        let mut server = MockAiBuilder::new().interactive(3).start().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            let base = rig.directory.path().to_path_buf();
+            let boot = bootstrap_with(&base, server.base_url(), |c| {
+                c["todo"] = json!(false);
+            })
+            .await?;
+            rig.attach_host(root(&base, false).await?, boot.deployment, boot.gateway, true, None)
+                .await?;
+            let client = rig.client.as_ref().unwrap();
+            let catalog = call(client, "settings", "connections", json!({"kind":"start"})).await?;
+            let connection = call(client, "settings", "create", json!({
+                "expectedCatalogRevision": catalog["revision"],
+                "connection": {
+                    "slug": "open-part-steer",
+                    "name": "open-part-steer",
+                    "provider": {"packageId": "maka.providers", "entryId": "maka.providers", "scope": "profile", "name": "ollama"},
+                    "configuration": {"baseUrl": boot.base_url},
+                    "enabled": true,
+                    "enabledModelIds": ["llama3.2"],
+                    "modelOverrides": {"llama3.2": {"codeMode": false, "apiProtocol": "openai-chat-completions"}}
+                }
+            }))
+            .await?;
+            let backend = json!({
+                "kind": "model",
+                "connectionId": connection["connection"]["connectionId"],
+                "modelId": "llama3.2"
+            });
+            let created = call(client, "agent", "create", json!({
+                "title": "Open-part steer",
+                "automaticTitle": false,
+                "labels": [],
+                "tools": [],
+                "workspace": {"kind": "directory", "path": rig.directory.path().join("workspace")}
+            }))
+            .await?;
+            let session = created["session"]["id"].as_str().ok_or("missing session")?;
+            let first = call(client, "agent", "send", json!({
+                "sessionId": session,
+                "message": "Start streaming a reply.",
+                "backend": backend,
+                "delivery": "steer"
+            }))
+            .await?;
+
+            let step = server.next_turn().await.ok_or("missing initial model request")?;
+            // Emit a first text delta without closing the part or finishing the stream.
+            step.delta("Partial open delta before steering").await;
+
+            let observed = call(client, "agent", "observe", json!({"sessionId": session})).await?;
+            let run: RunId = serde_json::from_value(observed["run"]["runId"].clone())?;
+
+            // Wait until the Host live preview observes the open delta (so pending_first_token is set).
+            let owner = rig.captured.lock().unwrap().clone().ok_or("missing owner")?;
+            let mut preview = owner
+                .preview_reader(session)
+                .await
+                .ok_or("missing live preview reader")?;
+            loop {
+                let seen = preview
+                    .borrow_and_update()
+                    .as_ref()
+                    .is_some_and(|cut| cut.revision > 0);
+                if seen {
+                    break;
+                }
+                preview.changed().await?;
+            }
+
+            let steered = call(client, "agent", "send", json!({
+                "sessionId": session,
+                "message": "Interrupt mid-part with new direction.",
+                "backend": null,
+                "delivery": "steer",
+                "expectedRunId": run
+            }))
+            .await?;
+            assert_eq!(steered["kind"], "queued");
+
+            // The original stream must abort cleanly and trigger the next steered model request.
+            let next = server
+                .next_turn()
+                .await
+                .ok_or("missing steered model request after open-part steer")?;
+            let next_body = next.body().to_string();
+            assert!(
+                next_body.contains("Interrupt mid-part with new direction."),
+                "{next_body}"
+            );
+            next.reply_text_with_usage("Steered answer.", Usage::new(10, 5));
+            completed_message(client, session, &first["messageId"]).await?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await;
+        server.shutdown().await;
+        let cleanup = rig.finish().await;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        result.expect("open-part steering test timed out").unwrap();
+    }
+
+    #[tokio::test]
     async fn session_read_tail_claims_completion_notice() {
         use maka_plugin_core::contract::ServiceTarget;
         let mut rig = Rig::new().unwrap();

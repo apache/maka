@@ -3870,18 +3870,25 @@ impl DriverModel {
                 let steered_closure =
                     if matches!(&received, Ok(Ok(ReceiveOutcome::Steered))) {
                         // Fence further admissions from this response while its own transport closes.
+                        // Include any buffered first-token timestamp in the same atomic commit so
+                        // ModelFirstTokenObserved is never appended after ModelClosed.
                         cancellation.cancel();
                         Some(
-                            async {
-                                witness.closed(
-                            maka_agent_facts::accounting::Outcome::Aborted,
-                            Some(maka_agent_state::fold::ModelClosure::STEERED_DIAGNOSTIC.into()),
-                            Default::default(),
-                            Value::Null,
-                            witnessed_at()?,
-                        ).await
-                            }
-                            .await,
+                            witness
+                                .closed_with_all(
+                                    pending_first_token.take(),
+                                    vec![],
+                                    maka_agent_facts::accounting::Outcome::Aborted,
+                                    Some(
+                                        maka_agent_state::fold::ModelClosure::STEERED_DIAGNOSTIC
+                                            .into(),
+                                    ),
+                                    Default::default(),
+                                    Value::Null,
+                                    None,
+                                    witnessed_at()?,
+                                )
+                                .await,
                         )
                     } else {
                         None

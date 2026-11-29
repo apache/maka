@@ -39,6 +39,26 @@ enum HandlerOutcome {
     Unknown(String),
 }
 
+fn operation_outcome(handler: &HandlerOutcome) -> Option<OperationOutcome> {
+    match handler {
+        HandlerOutcome::Returned(result) => {
+            let result = match result {
+                Ok(value) => OperationResult::Success {
+                    value: value.clone(),
+                },
+                Err(error) => OperationResult::Failure {
+                    diagnostic: diagnostic(error),
+                },
+            };
+            Some(OperationOutcome::Returned { result })
+        }
+        HandlerOutcome::Unknown(error) => Some(OperationOutcome::Unknown {
+            diagnostic: diagnostic(error),
+        }),
+        HandlerOutcome::Computed | HandlerOutcome::NotInvoked(_) => None,
+    }
+}
+
 struct Failed {
     _execution: Execution<Service>,
     _scope: Scope,
@@ -1894,29 +1914,19 @@ impl Owner {
                                         HandlerOutcome::Unknown(diagnostic)
                                     };
                                 }
+                                let persisted_outcome = operation_outcome(&handler);
                                 let coalesce_outcome = state_commit.is_none()
                                     && !scope.resources.has_pending()
-                                    && matches!(
-                                        &handler,
-                                        HandlerOutcome::Returned(_) | HandlerOutcome::Unknown(_)
-                                    );
+                                    && persisted_outcome.is_some();
                                 if !coalesce_outcome {
                                     let recorded = match state_commit {
                                         Some(Ok(observation)) => Ok(observation),
                                         Some(Err(error)) if super::completion::state_conflict(&error) => Err(error),
-                                        _ => match &handler {
-                                            HandlerOutcome::Computed => unreachable!("computed completion must settle on its original claim"),
-                                            HandlerOutcome::NotInvoked(_) => store.prevent_operation_before_start(claim).await,
-                                            HandlerOutcome::Returned(result) => {
-                                                let result = match result {
-                                                    Ok(value) => OperationResult::Success { value: value.clone() },
-                                                    Err(error) => OperationResult::Failure { diagnostic: diagnostic(error) },
-                                                };
-                                                store.record_operation_outcome(claim, OperationOutcome::Returned { result }).await
-                                            }
-                                            HandlerOutcome::Unknown(error) => store.record_operation_outcome(claim, OperationOutcome::Unknown {
-                                                diagnostic: diagnostic(error),
-                                            }).await,
+                                        _ => match (&handler, persisted_outcome) {
+                                            (HandlerOutcome::Computed, _) => unreachable!("computed completion must settle on its original claim"),
+                                            (HandlerOutcome::NotInvoked(_), _) => store.prevent_operation_before_start(claim).await,
+                                            (_, Some(outcome)) => store.record_operation_outcome(claim, outcome).await,
+                                            _ => unreachable!("returned and unknown handler outcomes always map to an OperationOutcome"),
                                         },
                                     };
                                     receipt = Some(recorded.map_err(|error| operation_failure(
@@ -1925,19 +1935,7 @@ impl Owner {
                                 }
                             }
                             let deferred_outcome = if claim.is_some() && receipt.is_none() {
-                                match &handler {
-                                    HandlerOutcome::Returned(result) => {
-                                        let result = match result {
-                                            Ok(value) => OperationResult::Success { value: value.clone() },
-                                            Err(error) => OperationResult::Failure { diagnostic: diagnostic(error) },
-                                        };
-                                        Some(OperationOutcome::Returned { result })
-                                    }
-                                    HandlerOutcome::Unknown(error) => Some(OperationOutcome::Unknown {
-                                        diagnostic: diagnostic(error),
-                                    }),
-                                    _ => None,
-                                }
+                                operation_outcome(&handler)
                             } else {
                                 None
                             };

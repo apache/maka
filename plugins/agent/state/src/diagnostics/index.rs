@@ -126,41 +126,6 @@ pub(crate) fn index_fact(
     Ok(())
 }
 
-pub(super) fn needs_catch_up_scope(c: &Connection, scope: &Scope) -> Result<bool, StoreError> {
-    let owner = serde_json::to_string(&scope.owner)?;
-    let mut statement = c.prepare_cached(
-        "SELECT s.run, s.schema_version, v.revision, v.sequence
-         FROM agent_run_specs s INDEXED BY agent_run_specs_diagnostics_cover
-         LEFT JOIN agent_diagnostic_coverage v ON v.run=s.run
-         WHERE s.owner=? AND s.session=?",
-    )?;
-    let mut rows = statement.query(params![owner, scope.session])?;
-    while let Some(row) = rows.next()? {
-        let run: String = row.get(0)?;
-        let Some((revision, sequence, schema)) = super::read::tail(c, &run)? else {
-            return Ok(false);
-        };
-        if row.get::<_, u32>(1)? != SCHEMA_VERSION
-            || schema != SCHEMA_VERSION
-            || revision <= 0
-            || sequence <= 0
-        {
-            return Ok(false);
-        }
-        let cov_rev: Option<i64> = row.get(2)?;
-        let cov_seq: Option<i64> = row.get(3)?;
-        match (cov_rev, cov_seq) {
-            (None, None) => return Ok(true),
-            (Some(r), Some(s)) if r == revision && s == sequence => {}
-            (Some(r), Some(s)) if r > 0 && r < revision && s > 0 && s < sequence => {
-                return Ok(true);
-            }
-            _ => return Ok(false),
-        }
-    }
-    Ok(false)
-}
-
 pub(super) fn catch_up_scope(c: &Connection, scope: &Scope) -> Result<bool, StoreError> {
     let owner = serde_json::to_string(&scope.owner)?;
     let mut statement = c.prepare_cached(

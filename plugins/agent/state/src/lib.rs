@@ -1740,4 +1740,335 @@ mod migration_tests {
         drop((reopened_recall, reopened_diag, reopened_data));
         reopened_root.close().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn diagnostics_reads_succeed_under_concurrent_writes_and_reject_corrupt_coverage() {
+        use crate::{Admission, Change};
+        use maka_agent_facts::{
+            diagnostics::TitleFailureCause,
+            durable::{Fact, RunId, UnixMillis},
+        };
+        use maka_event_log::{
+            RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let namespaces = RootNamespaces {
+            ownership: dir.path().join("owners"),
+            control: dir.path().join("control"),
+        };
+        let root_path = dir.path().join("root");
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(super::MIGRATIONS)
+            .copied()
+            .collect();
+        let root_owner = Arc::new(RootOwner::create(&root_path, &namespaces).unwrap());
+        let root = RootStore::open(root_owner, &catalog).await.unwrap();
+        let data = root.data_writer().unwrap();
+        let store = crate::Store::new(
+            data.clone(),
+            crate::DriverDomain::new(data.clone()).unwrap(),
+        )
+        .unwrap();
+
+        let (mut spec, blobs) = crate::store::stop_tests::spec();
+        spec.session_id = "ma_diag_concurrent".into();
+        let run = RunId::new();
+        let owner = spec.owner.clone();
+        let session = spec.session_id.clone();
+        store
+            .admit(Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(1_700_000_000_000),
+                blobs,
+            ))
+            .await
+            .unwrap();
+        let claim = store.claim(run).await.unwrap();
+
+        let diag =
+            crate::diagnostics::DiagnosticsStore::new(data.clone(), owner.clone(), session.clone())
+                .unwrap();
+
+        let writer_store = store.clone();
+        let total_diagnostics = 24usize;
+        let writer = tokio::spawn(async move {
+            let mut expected = writer_store.frontier(run).await.unwrap();
+            for i in 0..total_diagnostics {
+                let ts = UnixMillis(1_700_000_001_000 + i as i64 * 10);
+                writer_store
+                    .append(
+                        &claim,
+                        (&expected).into(),
+                        vec![
+                            Change::new(
+                                Fact::SessionTitleFailed {
+                                    cause: TitleFailureCause::InvalidOutput,
+                                },
+                                ts,
+                            ),
+                            Change::new(Fact::BudgetCharged { tokens: 1 }, UnixMillis(ts.0 + 1)),
+                        ],
+                        vec![],
+                    )
+                    .await
+                    .unwrap();
+                expected = writer_store.frontier(run).await.unwrap();
+            }
+        });
+
+        let mut prev_through = 0u64;
+        while !writer.is_finished() {
+            let head = diag
+                .head()
+                .await
+                .expect("concurrent DiagnosticsStore::head must not fail with rebuild race");
+            assert!(head.through >= prev_through);
+            prev_through = head.through;
+            let page = diag
+                .page(None, None, 16, 48 * 1024)
+                .await
+                .expect("concurrent DiagnosticsStore::page must not fail with rebuild race");
+            assert!(page.through >= prev_through);
+            prev_through = page.through;
+        }
+        writer.await.unwrap();
+
+        let final_page = diag.page(None, None, 64, 48 * 1024).await.unwrap();
+        assert_eq!(final_page.entries.len(), total_diagnostics);
+
+        // Corrupt coverage past canonical tail must still fail explicitly.
+        {
+            let db =
+                rusqlite::Connection::open(root_path.join(maka_event_log::root::ROOT_DATABASE))
+                    .unwrap();
+            db.execute_batch(
+                "PRAGMA foreign_keys = OFF; UPDATE agent_diagnostic_coverage SET revision = revision + 100;",
+            )
+            .unwrap();
+        }
+        assert!(
+            diag.head().await.is_err(),
+            "corrupt diagnostic coverage must fail head() explicitly"
+        );
+        assert!(
+            diag.page(None, None, 16, 48 * 1024).await.is_err(),
+            "corrupt diagnostic coverage must fail page() explicitly"
+        );
+
+        drop((diag, store, data));
+        root.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cold_recall_catch_up_chunks_batches_and_allows_concurrent_stop() {
+        use crate::{Admission, Change};
+        use maka_agent_facts::{
+            durable::{Fact, RunId, StopRequester, Terminal, UnixMillis},
+            input::{MessageInput, RunInput},
+        };
+        use maka_event_log::{
+            RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let namespaces = RootNamespaces {
+            ownership: dir.path().join("owners"),
+            control: dir.path().join("control"),
+        };
+        let root_path = dir.path().join("root");
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(super::MIGRATIONS)
+            .copied()
+            .collect();
+        let root_owner = Arc::new(RootOwner::create(&root_path, &namespaces).unwrap());
+        let root = RootStore::open(root_owner, &catalog).await.unwrap();
+        let data = root.data_writer().unwrap();
+        let store = crate::Store::new(
+            data.clone(),
+            crate::DriverDomain::new(data.clone()).unwrap(),
+        )
+        .unwrap();
+
+        // Register sessions in session_control / session_creations for Recall catalog joins.
+        {
+            let db =
+                rusqlite::Connection::open(root_path.join(maka_event_log::root::ROOT_DATABASE))
+                    .unwrap();
+            for sid in ["ma_recall_cold_a", "ma_recall_stop_b"] {
+                db.execute(
+                    "INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration) VALUES(?1,'fp',1,1,1,0,'{}')",
+                    [sid],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO session_creations(session_id,creation_id,fingerprint,command,ready,visible) VALUES(?1,?2,'fp',NULL,1,1)",
+                    rusqlite::params![sid, uuid::Uuid::new_v4().to_string()],
+                )
+                .unwrap();
+            }
+        }
+
+        // Seed session A with > 3x CATCH_UP_BATCH_LIMIT history facts kept cold in Recall.
+        let (base_spec, _) = crate::store::stop_tests::spec();
+        let owner = base_spec.owner.clone();
+        let rounds = crate::recall::index::CATCH_UP_BATCH_LIMIT * 2 + 10;
+        for i in 0..rounds {
+            let (mut spec, mut blobs) = crate::store::stop_tests::spec();
+            spec.owner = owner.clone();
+            spec.session_id = "ma_recall_cold_a".into();
+            spec.turn_id = format!("turn-{i}");
+            spec.trigger = maka_agent_facts::durable::Trigger::Message {
+                message_id: format!("cold-msg-{i}"),
+            };
+            let msg = format!("cold-recall-chunk-row-{i}-tail-marker");
+            let input = crate::ContentBlob::json(&RunInput::Message {
+                content: MessageInput::from(msg),
+                request_fingerprint: None,
+                source_messages: vec![],
+            })
+            .unwrap();
+            spec.input = input.reference().clone();
+            blobs.push(input);
+            let run = RunId::new();
+            store
+                .admit(Admission::with_identity(
+                    run,
+                    spec,
+                    UnixMillis(1_700_000_000_000 + i as i64 * 10),
+                    blobs,
+                ))
+                .await
+                .unwrap();
+            let claim = store.claim(run).await.unwrap();
+            let view = store.frontier(run).await.unwrap();
+            store
+                .append(
+                    &claim,
+                    (&view).into(),
+                    vec![Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(1_700_000_000_005 + i as i64 * 10),
+                    )],
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+
+        // Verify a single catch-up step is bounded and leaves has_more = true.
+        {
+            let db =
+                rusqlite::Connection::open(root_path.join(maka_event_log::root::ROOT_DATABASE))
+                    .unwrap();
+            maka_event_log::content::register_sql_functions(&db).unwrap();
+            let owner_json = serde_json::to_string(&owner).unwrap();
+            let step = crate::recall::index::catch_up_session_step(
+                &db,
+                &owner,
+                &owner_json,
+                "ma_recall_cold_a",
+            )
+            .unwrap();
+            assert!(step.changed);
+            assert!(
+                step.has_more,
+                "cold catch-up step must yield after a bounded batch"
+            );
+        }
+
+        // Seed active session B to receive a concurrent Stop during cold Recall catch-up.
+        let (mut spec_b, blobs_b) = crate::store::stop_tests::spec();
+        spec_b.owner = owner.clone();
+        spec_b.session_id = "ma_recall_stop_b".into();
+        let run_b = RunId::new();
+        store
+            .admit(Admission::with_identity(
+                run_b,
+                spec_b,
+                UnixMillis(1_700_000_050_000),
+                blobs_b,
+            ))
+            .await
+            .unwrap();
+
+        let recall =
+            crate::recall::RecallStore::new(data.clone(), owner.clone(), "ma_".into()).unwrap();
+
+        // Pre-cancelled token must abort before running catch-up.
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let cancelled_res = recall
+            .search(
+                crate::recall::SearchQuery {
+                    session_id: Some("ma_recall_cold_a".into()),
+                    terms: vec![format!("cold-recall-chunk-row-{}-tail-marker", rounds - 1)],
+                    since: None,
+                    until: None,
+                    exclude: None,
+                    limit: None,
+                    transcript_only: false,
+                },
+                0,
+                0,
+                cancelled,
+            )
+            .await;
+        assert!(cancelled_res.is_err());
+
+        // Run cold Recall search concurrently with stopping session B.
+        let needle = format!("cold-recall-chunk-row-{}-tail-marker", rounds - 1);
+        let search_fut = recall.search(
+            crate::recall::SearchQuery {
+                session_id: Some("ma_recall_cold_a".into()),
+                terms: vec![needle],
+                since: None,
+                until: None,
+                exclude: None,
+                limit: None,
+                transcript_only: false,
+            },
+            0,
+            0,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let stop_fut = async {
+            let v_b = store.frontier(run_b).await.unwrap();
+            store
+                .control(
+                    run_b,
+                    (&v_b).into(),
+                    vec![Change::new(
+                        Fact::StopRequested {
+                            diagnostic: "concurrent stop during cold recall".into(),
+                            requester: StopRequester::User,
+                        },
+                        UnixMillis(1_700_000_060_000),
+                    )],
+                    vec![],
+                )
+                .await
+        };
+        let (search_res, stop_res) = tokio::join!(search_fut, stop_fut);
+        let batch = search_res.unwrap();
+        assert!(
+            !batch.hits.is_empty(),
+            "chunked cold Recall catch-up must index through the tail fact"
+        );
+        stop_res.unwrap();
+        assert!(store.frontier(run_b).await.unwrap().stopped);
+
+        drop((recall, store, data));
+        root.close().await.unwrap();
+    }
 }

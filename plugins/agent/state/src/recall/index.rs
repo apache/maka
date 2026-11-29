@@ -3827,22 +3827,38 @@ pub(crate) fn needs_catch_up_owner(c: &Connection, owner: &str) -> Result<bool, 
     Ok(lagging)
 }
 
-/// Incrementally project authoritative facts past `agent_recall_heads` for one session.
-/// Corrupt or diverged heads remain explicit errors rather than being silently overwritten.
-pub(crate) fn catch_up_session(
+/// Bound per-transaction Recall catch-up work so a cold projection yields the
+/// shared SQLite writer between small batches (~5-8 ms per 64 facts) instead of
+/// holding the WAL write lock across thousands of facts and starving concurrent
+/// session writes such as Stop.
+pub(crate) const CATCH_UP_BATCH_LIMIT: usize = 64;
+
+pub(crate) struct CatchUpStep {
+    pub changed: bool,
+    pub has_more: bool,
+}
+
+fn catch_up_session_inner(
     c: &Connection,
     expected_owner: &RunOwner,
     owner: &str,
     session: &str,
-) -> Result<bool, StoreError> {
+    batch_limit: Option<usize>,
+) -> Result<CatchUpStep, StoreError> {
     let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
-        return Ok(false);
+        return Ok(CatchUpStep {
+            changed: false,
+            has_more: false,
+        });
     };
     let latest: Option<i64> = c
         .prepare_cached("SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=?")?
         .query_row([ns_id], |r| r.get(0))?;
     let Some(latest) = latest else {
-        return Ok(false);
+        return Ok(CatchUpStep {
+            changed: false,
+            has_more: false,
+        });
     };
     let head_row: Option<(i64, String)> = c
         .prepare_cached(
@@ -3853,7 +3869,10 @@ pub(crate) fn catch_up_session(
     let mut after = match head_row {
         Some((seq, digest)) => {
             if seq == latest {
-                return Ok(false);
+                return Ok(CatchUpStep {
+                    changed: false,
+                    has_more: false,
+                });
             }
             if seq > latest || seq < 0 {
                 return Err(invalid(
@@ -3885,6 +3904,8 @@ pub(crate) fn catch_up_session(
             0
         }
     };
+    let page_limit = i64::try_from(batch_limit.unwrap_or(256))
+        .map_err(|_| invalid("Recall catch-up batch limit exceeds SQLite range"))?;
     let mut cached_spec: Option<(i64, RunSpec)> = None;
     let mut pending_fts = Vec::new();
     let mut any = false;
@@ -3898,9 +3919,9 @@ pub(crate) fn catch_up_session(
                  JOIN contents b ON b.id = f.body_content_id
                  WHERE h.namespace_id = ? AND h.sequence > ?
                  ORDER BY h.sequence
-                 LIMIT 256",
+                 LIMIT ?",
             )?
-            .query_map(params![ns_id, after], |r| {
+            .query_map(params![ns_id, after, page_limit], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<Result<_, _>>()?;
@@ -3947,16 +3968,49 @@ pub(crate) fn catch_up_session(
             after = sequence;
             any = true;
         }
+        if batch_limit.is_some() {
+            break;
+        }
     }
     flush_pending_fts(c, &mut pending_fts)?;
-    Ok(any)
+    Ok(CatchUpStep {
+        changed: any,
+        has_more: after < latest,
+    })
 }
 
-/// Incrementally project all lagging sessions for `expected_owner`.
-pub(crate) fn catch_up_owner(
+/// Incrementally project all remaining authoritative facts past `agent_recall_heads`
+/// for one session within an existing write transaction.
+pub(crate) fn catch_up_session(
     c: &Connection,
     expected_owner: &RunOwner,
+    owner: &str,
+    session: &str,
 ) -> Result<bool, StoreError> {
+    Ok(catch_up_session_inner(c, expected_owner, owner, session, None)?.changed)
+}
+
+/// Project at most one bounded batch of lagging facts for one session.
+pub(crate) fn catch_up_session_step(
+    c: &Connection,
+    expected_owner: &RunOwner,
+    owner: &str,
+    session: &str,
+) -> Result<CatchUpStep, StoreError> {
+    catch_up_session_inner(
+        c,
+        expected_owner,
+        owner,
+        session,
+        Some(CATCH_UP_BATCH_LIMIT),
+    )
+}
+
+/// Project at most one bounded batch for the first lagging session under `expected_owner`.
+pub(crate) fn catch_up_owner_step(
+    c: &Connection,
+    expected_owner: &RunOwner,
+) -> Result<CatchUpStep, StoreError> {
     let owner = serde_json::to_string(expected_owner)?;
     let sessions: Vec<String> = c
         .prepare_cached(
@@ -3968,13 +4022,21 @@ pub(crate) fn catch_up_owner(
                  SELECT 1 FROM agent_session_history h
                  WHERE h.namespace_id=ns.id
                    AND h.sequence > COALESCE(rh.sequence, 0)
-               )",
+               )
+             ORDER BY ns.id
+             LIMIT 2",
         )?
         .query_map([&owner], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    let mut any = false;
-    for session in sessions {
-        any |= catch_up_session(c, expected_owner, &owner, &session)?;
-    }
-    Ok(any)
+    let Some(first) = sessions.first() else {
+        return Ok(CatchUpStep {
+            changed: false,
+            has_more: false,
+        });
+    };
+    let step = catch_up_session_step(c, expected_owner, &owner, first)?;
+    Ok(CatchUpStep {
+        changed: step.changed,
+        has_more: step.has_more || sessions.len() > 1,
+    })
 }

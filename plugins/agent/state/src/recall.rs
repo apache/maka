@@ -238,7 +238,8 @@ impl RecallStore {
         limit: u32,
         stop: CancellationToken,
     ) -> Result<Vec<RowPosition>, StoreError> {
-        ensure_session_caught_up(&self.data, &self.owner, &cut.session).await?;
+        ensure_session_caught_up_cancellable(&self.data, &self.owner, &cut.session, Some(&stop))
+            .await?;
         self.data
             .query(find::ReadPositions(
                 self.clone(),
@@ -257,7 +258,8 @@ impl RecallStore {
         input: Find,
         stop: CancellationToken,
     ) -> Result<FindPage, StoreError> {
-        ensure_session_caught_up(&self.data, &self.owner, &cut.session).await?;
+        ensure_session_caught_up_cancellable(&self.data, &self.owner, &cut.session, Some(&stop))
+            .await?;
         self.data
             .query(find::ReadFind(self.clone(), cut, input, stop))
             .await
@@ -268,7 +270,8 @@ impl RecallStore {
         limit: u32,
         stop: CancellationToken,
     ) -> Result<Vec<Landmark>, StoreError> {
-        ensure_session_caught_up(&self.data, &self.owner, &cut.session).await?;
+        ensure_session_caught_up_cancellable(&self.data, &self.owner, &cut.session, Some(&stop))
+            .await?;
         self.data
             .query(find::ReadLandmarks(self.clone(), cut, limit, stop))
             .await
@@ -282,9 +285,10 @@ impl RecallStore {
     ) -> Result<Batch, StoreError> {
         query.normalize()?;
         if let Some(session) = query.session_id.as_deref() {
-            ensure_session_caught_up(&self.data, &self.owner, session).await?;
+            ensure_session_caught_up_cancellable(&self.data, &self.owner, session, Some(&stop))
+                .await?;
         } else {
-            ensure_owner_caught_up(&self.data, &self.owner).await?;
+            ensure_owner_caught_up_cancellable(&self.data, &self.owner, Some(&stop)).await?;
         }
         crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
             self.data.query(Search(
@@ -306,7 +310,8 @@ impl RecallStore {
         exclude: Option<ExcludedTail>,
         stop: CancellationToken,
     ) -> Result<Context, StoreError> {
-        ensure_session_caught_up(&self.data, &self.owner, &session).await?;
+        ensure_session_caught_up_cancellable(&self.data, &self.owner, &session, Some(&stop))
+            .await?;
         crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
             self.data.query(ReadContext(
                 self.clone(),
@@ -415,22 +420,70 @@ impl Query for Exclusion {
         query::exclusion(c, &self.0, self.1)
     }
 }
+async fn ensure_session_caught_up_cancellable(
+    data: &DataWriter,
+    owner: &RunOwner,
+    session: &str,
+    stop: Option<&CancellationToken>,
+) -> Result<(), StoreError> {
+    if let Some(stop) = stop {
+        check(stop)?;
+    }
+    let needs = data
+        .query(NeedsCatchUpSession(owner.clone(), session.to_owned()))
+        .await?;
+    if !needs {
+        return Ok(());
+    }
+    loop {
+        if let Some(stop) = stop {
+            check(stop)?;
+        }
+        let has_more = data
+            .write(CatchUpSession(owner.clone(), session.to_owned()))
+            .await?;
+        if !has_more {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+async fn ensure_owner_caught_up_cancellable(
+    data: &DataWriter,
+    owner: &RunOwner,
+    stop: Option<&CancellationToken>,
+) -> Result<(), StoreError> {
+    if let Some(stop) = stop {
+        check(stop)?;
+    }
+    let needs = data.query(NeedsCatchUpOwner(owner.clone())).await?;
+    if !needs {
+        return Ok(());
+    }
+    loop {
+        if let Some(stop) = stop {
+            check(stop)?;
+        }
+        let has_more = data.write(CatchUpOwner(owner.clone())).await?;
+        if !has_more {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
 #[inline(never)]
 pub fn ensure_session_caught_up<'a>(
     data: &'a DataWriter,
     owner: &'a RunOwner,
     session: &'a str,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StoreError>> + Send + 'a>> {
-    Box::pin(async move {
-        let needs = data
-            .query(NeedsCatchUpSession(owner.clone(), session.to_owned()))
-            .await?;
-        if needs {
-            data.write(CatchUpSession(owner.clone(), session.to_owned()))
-                .await?;
-        }
-        Ok(())
-    })
+    Box::pin(ensure_session_caught_up_cancellable(
+        data, owner, session, None,
+    ))
 }
 
 #[inline(never)]
@@ -438,13 +491,7 @@ pub fn ensure_owner_caught_up<'a>(
     data: &'a DataWriter,
     owner: &'a RunOwner,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StoreError>> + Send + 'a>> {
-    Box::pin(async move {
-        let needs = data.query(NeedsCatchUpOwner(owner.clone())).await?;
-        if needs {
-            data.write(CatchUpOwner(owner.clone())).await?;
-        }
-        Ok(())
-    })
+    Box::pin(ensure_owner_caught_up_cancellable(data, owner, None))
 }
 
 #[inline(never)]
@@ -456,8 +503,15 @@ pub fn ensure_owner_caught_up_if_hidden_spans<'a>(
         let needs = data
             .query(NeedsCatchUpOwnerIfHiddenSpans(owner.clone()))
             .await?;
-        if needs {
-            data.write(CatchUpOwner(owner.clone())).await?;
+        if !needs {
+            return Ok(());
+        }
+        loop {
+            let has_more = data.write(CatchUpOwner(owner.clone())).await?;
+            if !has_more {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
         Ok(())
     })
@@ -495,18 +549,20 @@ impl Query for NeedsCatchUpOwnerIfHiddenSpans {
 
 struct CatchUpSession(RunOwner, String);
 impl Statement for CatchUpSession {
-    type Value = ();
-    type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    type Value = bool;
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
         let owner = serde_json::to_string(&self.0)?;
-        let changed = index::catch_up_session(c, &self.0, &owner, &self.1)?;
+        let step = index::catch_up_session_step(c, &self.0, &owner, &self.1)?;
         Ok(Prepared {
-            value: (),
-            changed,
+            value: step.has_more,
+            changed: step.changed,
             notification: Notification::NONE,
         })
     }
-    fn committed(_: ()) {}
+    fn committed(has_more: bool) -> bool {
+        has_more
+    }
     fn isolated_rejection(e: &StoreError) -> bool {
         matches!(
             e,
@@ -517,17 +573,19 @@ impl Statement for CatchUpSession {
 
 struct CatchUpOwner(RunOwner);
 impl Statement for CatchUpOwner {
-    type Value = ();
-    type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
-        let changed = index::catch_up_owner(c, &self.0)?;
+    type Value = bool;
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+        let step = index::catch_up_owner_step(c, &self.0)?;
         Ok(Prepared {
-            value: (),
-            changed,
+            value: step.has_more,
+            changed: step.changed,
             notification: Notification::NONE,
         })
     }
-    fn committed(_: ()) {}
+    fn committed(has_more: bool) -> bool {
+        has_more
+    }
     fn isolated_rejection(e: &StoreError) -> bool {
         matches!(
             e,
