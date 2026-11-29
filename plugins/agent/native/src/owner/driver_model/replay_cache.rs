@@ -134,6 +134,18 @@ fn fact_cache_bytes(fact: &RecordedFact) -> Option<usize> {
                     .sum::<usize>()
         }
         Fact::ToolAdmitted { tool } => tool.call.capacity(),
+        Fact::ToolOriginalBound { tool, reference } => {
+            tool.call.capacity() + recovery_ref_bytes(reference)
+        }
+        Fact::OperationObserved { tool, reply } => {
+            tool.call.capacity() + operation_reply_bytes(reply)?
+        }
+        Fact::HostToolResultRecorded {
+            tool,
+            reference,
+            result,
+            ..
+        } => tool.call.capacity() + recovery_ref_bytes(reference) + result.digest.capacity(),
         Fact::ToolResultAccepted { tool, result, .. } => {
             tool.call.capacity() + result.digest.capacity()
         }
@@ -146,6 +158,26 @@ fn fact_cache_bytes(fact: &RecordedFact) -> Option<usize> {
             tool.call.capacity()
                 + result.digest.capacity()
                 + cell_observation
+                    .as_ref()
+                    .map_or(0, |reference| reference.digest.capacity())
+        }
+        Fact::ModelObserved {
+            part:
+                ModelPart::Text {
+                    text,
+                    provider_options,
+                    ..
+                },
+            continuation,
+            ..
+        } => {
+            text.chunks()
+                .map(|chunk| chunk.len() + 4 * size_of::<usize>())
+                .sum::<usize>()
+                + provider_options
+                    .as_deref()
+                    .map_or(Some(0), json_heap_bytes)?
+                + continuation
                     .as_ref()
                     .map_or(0, |reference| reference.digest.capacity())
         }
@@ -169,7 +201,8 @@ fn fact_cache_bytes(fact: &RecordedFact) -> Option<usize> {
                     .as_ref()
                     .map_or(0, |reference| reference.digest.capacity())
         }
-        // Some decoded values, such as Rope text, have opaque heap storage.
+        Fact::RunTerminated { diagnostic, .. } => diagnostic.as_ref().map_or(0, String::capacity),
+        // Uncommon or opaque variants fall back to reading from the durable cut.
         _ => return None,
     };
     Some(INLINE + heap)
@@ -268,10 +301,55 @@ fn json_heap_bytes(value: &Value) -> Option<usize> {
                     Some(bytes + key.capacity() + json_heap_bytes(value)?)
                 })?
         }
-        // Arbitrary precision can keep a private allocation for a number.
-        Value::Number(_) => return None,
+        // Under serde_json `arbitrary_precision`, a Number holds its decimal text in a String.
+        // Charge a conservative capacity upper bound so numeric JSON fields still cache.
+        Value::Number(number) => number.to_string().len().saturating_mul(2).max(16),
         Value::Null | Value::Bool(_) => 0,
     })
+}
+
+fn recovery_ref_bytes(reference: &maka_plugin_core::operation::RecoveryRef) -> usize {
+    reference.source.state_domain.capacity()
+        + reference.namespace.0.capacity() * size_of::<uuid::Uuid>()
+        + reference.export.capacity()
+        + reference.method.capacity()
+        + reference.fingerprint.capacity()
+        + reference.contract.name.capacity()
+        + reference.contract.digest.capacity()
+}
+
+fn operation_reply_bytes(
+    reply: &maka_plugin_core::operation::OperationReply<
+        maka_agent_facts::operation::RecordedOperationResult,
+    >,
+) -> Option<usize> {
+    use maka_agent_facts::operation::RecordedOperationResult;
+    use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, Receipt};
+    let mut bytes = recovery_ref_bytes(&reply.reference);
+    match &reply.receipt {
+        Receipt::Recorded { outcome, cleanup } => {
+            bytes += match outcome {
+                OperationOutcome::Returned { result } => match result {
+                    RecordedOperationResult::Success { value } => json_heap_bytes(value)?,
+                    RecordedOperationResult::Failure { diagnostic } => diagnostic.capacity(),
+                    RecordedOperationResult::Referenced { content, .. } => {
+                        content.digest.capacity()
+                    }
+                },
+                OperationOutcome::Unknown { diagnostic } => diagnostic.capacity(),
+                OperationOutcome::Unresolved | OperationOutcome::NotExecuted { .. } => 0,
+            };
+            bytes += match cleanup {
+                OperationCleanup::Failed { diagnostic } => diagnostic.capacity(),
+                OperationCleanup::Confirmed | OperationCleanup::Unconfirmed => 0,
+            };
+        }
+        Receipt::Unavailable { diagnostic } => {
+            bytes += diagnostic.capacity();
+        }
+        Receipt::NotRecorded => {}
+    }
+    Some(bytes)
 }
 
 impl ReplayCache {
@@ -411,5 +489,107 @@ impl DriverModel {
             }
         }
         Ok(replay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::{
+        accounting::Outcome,
+        durable::{Fact, ModelAttemptId, SCHEMA_VERSION, ToolKey, UnixMillis},
+        operation::RecordedOperationResult,
+    };
+    use maka_plugin_core::{
+        composition::InstanceId,
+        contract::Transport,
+        deployment::DeploymentRef,
+        operation::{
+            OperationCleanup, OperationOutcome, OperationReply, Receipt, RecoveryContract,
+            RecoveryProtocol, RecoveryRef,
+        },
+    };
+
+    #[test]
+    fn replay_cache_accounts_for_json_numbers_and_host_tool_facts() {
+        let attempt = ModelAttemptId::new();
+        let tool = ToolKey {
+            attempt,
+            call: "call-1".into(),
+        };
+        let reference = RecoveryRef {
+            source: DeploymentRef {
+                state_domain: "a".repeat(64),
+                deployment: uuid::Uuid::new_v4(),
+                revision: 1,
+            },
+            namespace: InstanceId(vec![uuid::Uuid::new_v4()]),
+            export: "files".into(),
+            method: "write".into(),
+            operation: uuid::Uuid::new_v4(),
+            fingerprint: format!("sha256-{}", "b".repeat(64)),
+            contract: RecoveryContract {
+                name: "files".into(),
+                version: 1,
+                transport: Transport::Local,
+                digest: format!("sha256-{}", "c".repeat(64)),
+            },
+            recovery: RecoveryProtocol::JournalV1,
+        };
+        let facts = [
+            Fact::ModelAttemptAdmitted {
+                attempt,
+                upstream: serde_json::json!({"bytes": 2693, "version": 1}),
+            },
+            Fact::ModelClosed {
+                attempt,
+                outcome: Outcome::Success,
+                diagnostic: None,
+                usage: Default::default(),
+                protocol: serde_json::json!({"modelTimeMs": 9}),
+            },
+            Fact::ToolOriginalBound {
+                tool: tool.clone(),
+                reference: reference.clone(),
+            },
+            Fact::OperationObserved {
+                tool: tool.clone(),
+                reply: OperationReply {
+                    reference: reference.clone(),
+                    receipt: Receipt::Recorded {
+                        outcome: OperationOutcome::Returned {
+                            result: RecordedOperationResult::Success {
+                                value: serde_json::json!({"round": 42}),
+                            },
+                        },
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                },
+            },
+            Fact::HostToolResultRecorded {
+                tool,
+                reference,
+                result: ContentRef {
+                    digest: format!("sha256:{}", "d".repeat(64)),
+                    bytes: 128,
+                },
+                is_error: false,
+            },
+        ];
+        for (i, fact) in facts.into_iter().enumerate() {
+            let record = RecordedFact {
+                schema_version: SCHEMA_VERSION,
+                id: FactId::new(),
+                run: RunId::new(),
+                revision: i as u64 + 1,
+                at: UnixMillis(1),
+                fact,
+            };
+            assert!(
+                fact_cache_bytes(&record).is_some_and(|bytes| bytes > 0),
+                "fact variant must be accounted in live replay cache: {:?}",
+                record.fact.kind()
+            );
+        }
     }
 }
