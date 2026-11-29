@@ -647,6 +647,78 @@ async fn scan_window(
                 .map_err(|e| e.to_string())?
         };
         let mut positions = positions.into_iter().peekable();
+        if shape == Shape::Steps && reverse {
+            // Advance the group extent across the already-fetched reverse batch first
+            // so in-batch calls and boundaries resolve without redundant fallback scans.
+            let mut batch_steps = Vec::new();
+            let mut hit_boundary = false;
+            while let Some(qualified) = positions.next() {
+                if stop.is_cancelled() {
+                    return Err("agent_history_cancelled".into());
+                }
+                let item = match &qualified.address {
+                    wire::HistoryRowAddress::Live { sequence, fact, .. } => {
+                        let item = if positions.peek().and_then(live_sequence) == Some(*sequence) {
+                            live.get(sequence).cloned()
+                        } else {
+                            live.remove(sequence)
+                        };
+                        SourceItem::Canonical(
+                            item.filter(|item| item.recorded.id == *fact)
+                                .ok_or("agent_history_source_missing")?,
+                        )
+                    }
+                    address => tree.item(address).await.map_err(|e| e.to_string())?,
+                };
+                if let SourceItem::Canonical(item) = &item
+                    && !projection::visible(&item.recorded.fact)
+                {
+                    continue;
+                }
+                let row =
+                    project_item(tree, &qualified.address, qualified.order, item, cache, stop)
+                        .await?;
+                if !row.row.visible
+                    || (!include_thinking && row.row.chunk.field == wire::HistoryField::Thinking)
+                    || (matches!(qualified.address, wire::HistoryRowAddress::Live { .. })
+                        && folded.is_some_and(|(run, _)| qualified.run == Some(run))
+                        && row.row.chunk.role == wire::Role::Assistant
+                        && !row.row.chunk.final_output)
+                {
+                    continue;
+                }
+                let key = turn_key(&row.row.chunk);
+                if !step(&row.row.chunk) || *steps_turn.get_or_insert_with(|| key.clone()) != key {
+                    if let Some(extent) = step_group {
+                        cache.step_groups[extent].1.bounded = true;
+                    }
+                    hit_boundary = true;
+                    break;
+                }
+                let extent = record_step_group(
+                    cache,
+                    &mut step_group,
+                    &key,
+                    &row.row.chunk.position,
+                    &row.row.chunk.order,
+                );
+                batch_steps.push((row, extent, key));
+            }
+            if !full && let Some(extent) = step_group {
+                cache.step_groups[extent].1.bounded = true;
+            }
+            for (mut row, extent, key) in batch_steps {
+                if keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
+                    rows.push(row);
+                    if rows.len() >= limit {
+                        return Ok(rows);
+                    }
+                }
+            }
+            if hit_boundary {
+                return Ok(rows);
+            }
+        }
         while let Some(qualified) = positions.next() {
             if stop.is_cancelled() {
                 return Err("agent_history_cancelled".into());
@@ -694,9 +766,6 @@ async fn scan_window(
                 Shape::Steps => {
                     let key = turn_key(&row.row.chunk);
                     if !step || *steps_turn.get_or_insert_with(|| key.clone()) != key {
-                        if reverse && let Some(extent) = step_group {
-                            cache.step_groups[extent].1.bounded = true;
-                        }
                         return Ok(rows);
                     }
                     let extent = record_step_group(
@@ -706,26 +775,8 @@ async fn scan_window(
                         &row.row.chunk.position,
                         &row.row.chunk.order,
                     );
-                    if is_empty_thinking(&mut row, stop).await? {
+                    if !keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
                         continue;
-                    }
-                    // A tool return whose call lies outside this group belongs to the call's group.
-                    if matches!(row.item, SourceItem::Canonical(_))
-                        && row
-                            .row
-                            .chunk
-                            .tool
-                            .as_ref()
-                            .is_some_and(|tool| tool.call.is_none())
-                    {
-                        let Some(call_order) =
-                            pair_with_call_order(tree, &mut row, cache, stop).await?
-                        else {
-                            continue;
-                        };
-                        if !call_in_group(tree, extent, &call_order, &key, cache, stop).await? {
-                            continue;
-                        }
                     }
                     rows.push(row);
                 }
@@ -1129,6 +1180,35 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
             fields: Vec::new(),
         },
     })
+}
+async fn keep_step_in_group(
+    tree: &SourceTree,
+    row: &mut Selected,
+    extent: usize,
+    turn: &Option<TurnKey>,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    if is_empty_thinking(row, stop).await? {
+        return Ok(false);
+    }
+    // A tool return whose call lies outside this group belongs to the call's group.
+    if matches!(row.item, SourceItem::Canonical(_))
+        && row
+            .row
+            .chunk
+            .tool
+            .as_ref()
+            .is_some_and(|tool| tool.call.is_none())
+    {
+        let Some(call_order) = pair_with_call_order(tree, row, cache, stop).await? else {
+            return Ok(false);
+        };
+        if !call_in_group(tree, extent, &call_order, turn, cache, stop).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 async fn is_empty_thinking(
     selected: &mut Selected,

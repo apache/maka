@@ -672,6 +672,90 @@ export class HistoryRows {
   }
 }
 
+/**
+ * Tracks tool settlements that may invalidate already-expanded earlier groups or
+ * in-flight step reads at older fences. Entries are pruned as soon as the window
+ * fence and all in-flight reads advance past them.
+ */
+export class PendingToolSettlements {
+  readonly #inFlightReads = new Set<{ through: number }>();
+  readonly #recent = new Map<string, number>();
+  readonly #staleIds = new Set<string>();
+
+  beginRead(through: number): { through: number } {
+    const read = { through };
+    this.#inFlightReads.add(read);
+    return read;
+  }
+
+  endRead(read: { through: number }, windowThrough: number | undefined): void {
+    this.#inFlightReads.delete(read);
+    this.prune(windowThrough);
+  }
+
+  recordSettlement(
+    toolUseId: string,
+    sequence: number,
+    pendingTools: ReadonlyMap<string, Row>,
+    windowThrough: number | undefined,
+  ): void {
+    if (pendingTools.has(toolUseId)) this.#staleIds.add(toolUseId);
+    if (this.#inFlightReads.size > 0 || (windowThrough ?? 0) < sequence) {
+      const previous = this.#recent.get(toolUseId) ?? 0;
+      if (sequence > previous) this.#recent.set(toolUseId, sequence);
+    }
+  }
+
+  observeMergedPage(
+    chunks: readonly AgentHistoryChunk[],
+    through: number,
+    pendingTools: ReadonlyMap<string, Row>,
+  ): boolean {
+    let found = false;
+    for (const chunk of chunks) {
+      const id = chunk.tool?.toolUseId;
+      if (!id || !pendingTools.has(id)) continue;
+      const settledAt = this.#recent.get(id);
+      if (settledAt !== undefined && settledAt > through) {
+        this.#staleIds.add(id);
+        found = true;
+      }
+    }
+    return found;
+  }
+
+  prune(windowThrough: number | undefined): void {
+    if (this.#recent.size === 0) return;
+    let floor = windowThrough ?? Number.POSITIVE_INFINITY;
+    for (const read of this.#inFlightReads) floor = Math.min(floor, read.through);
+    for (const [id, seq] of this.#recent) {
+      if (seq <= floor) this.#recent.delete(id);
+    }
+  }
+
+  takeStalePending(pendingTools: ReadonlyMap<string, Row>, fence: number): Row[] {
+    const rows: Row[] = [];
+    for (const id of this.#staleIds) {
+      const row = pendingTools.get(id);
+      if (row && row.position?.kind === 'live' && (row.metadataThrough ?? 0) < fence) {
+        rows.push(row);
+      }
+    }
+    this.#staleIds.clear();
+    return rows;
+  }
+
+  clear(): void {
+    this.#inFlightReads.clear();
+    this.#recent.clear();
+    this.#staleIds.clear();
+  }
+
+  get recentSize(): number {
+    return this.#recent.size;
+  }
+}
+
 export function acceptedSend(reply: any, sessionId: string): any | null {
   const receipt = reply?.receipt;
   if (receipt?.kind !== 'recorded' || receipt.outcome?.kind !== 'returned') return null;

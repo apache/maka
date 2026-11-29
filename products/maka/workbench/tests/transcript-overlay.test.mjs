@@ -34,6 +34,7 @@ import {
   applyWorkTailThought,
   groupStepsFollowCursor,
   HistoryRows,
+  PendingToolSettlements,
   historyFollowPosition,
   historyFollowTail,
   historyRowKey,
@@ -867,38 +868,156 @@ test('cross-group paired tool results do not spawn duplicate process groups or k
   assert.deepEqual(groups[1].rowIds, [stableRowId(thought)]);
 });
 
-test('HistoryRows.pendingTools tracks unsettled live tool calls and clears on settlement', () => {
+test('expanding an earlier group while its tool settles across a boundary refreshes the card without duplicating it', () => {
   const rows = new HistoryRows();
+  const settlements = new PendingToolSettlements();
   const chunk = ({ key, ...rest }) => ({ ...rest, offset: 0, totalBytes: rest.text.length });
   const put = (items, through) =>
     rows.put(mergeHistoryPage(items, (key) => rows.byKey.get(key), false, through));
 
-  const callPos = row('', '', 20).position;
-  const openCall = row('call-20', '', 20, {
+  const callPos = row('', '', 10).position;
+  const g1Work = row(undefined, '', 10, {
     role: 'tool_call',
     field: 'body',
-    tool: {
-      toolUseId: 'probe-1',
-      call: {
-        position: callPos,
-        name: 'run_command',
-        origin: 'executor',
-        ancestorToolUseIds: [],
-        presentation: null,
-      },
-      result: null,
+    work: {
+      end: { position: callPos, field: 'body', offset: 0 },
+      last: { kind: 'tool', presentation: null },
+      firstToolUseId: 't1',
+      lastCall: null,
+      kinds: [{ kind: 'tool', presentation: null }],
+      thoughts: 0,
+      tools: 1,
+      messages: 0,
+      imageCount: 0,
+      images: [],
     },
   });
-  put([chunk(openCall)], 20);
-  assert.equal(rows.pendingTools.get('probe-1')?.position?.sequence, 20);
+  const commentary = row('m1', 'Running probe.', 11, { role: 'assistant', field: 'body' });
+  put([chunk(g1Work), chunk(commentary)], 12);
 
-  const settledCall = {
-    ...openCall,
+  // User expands Group 1 at fence 12; its steps read is still in flight when T1 settles at 13.
+  const inFlight = settlements.beginRead(12);
+  settlements.recordSettlement('t1', 13, rows.pendingTools, 12);
+
+  // Chat tail follow advances the window to fence 13 (Group 2 has only its own thought, not T1).
+  const g2Thought = row('th2', 'Next step.', 14, { role: 'thinking', field: 'thinking' });
+  const g2Work = row(undefined, '', 14, {
+    role: 'thinking',
+    field: 'thinking',
+    work: {
+      end: { position: g2Thought.position, field: 'thinking', offset: 0 },
+      last: { kind: 'thought' },
+      firstToolUseId: null,
+      lastCall: null,
+      kinds: [{ kind: 'thought' }],
+      thoughts: 1,
+      tools: 0,
+      messages: 0,
+      imageCount: 0,
+      images: [],
+    },
+  });
+  put([chunk(g2Work)], 13);
+  settlements.prune(13);
+  assert.equal(settlements.takeStalePending(rows.pendingTools, 13).length, 0);
+
+  // Now the older steps@12 response lands with T1 still unsettled.
+  const staleCall = chunk(
+    row('call-10', '', 10, {
+      role: 'tool_call',
+      field: 'body',
+      tool: {
+        toolUseId: 't1',
+        call: {
+          position: callPos,
+          name: 'run_command',
+          origin: 'executor',
+          ancestorToolUseIds: [],
+          presentation: null,
+        },
+        result: null,
+      },
+    }),
+  );
+  put([staleCall], 12);
+  const needsRefresh = settlements.observeMergedPage([staleCall], 12, rows.pendingTools);
+  settlements.endRead(inFlight, 13);
+  assert.equal(needsRefresh, true);
+  assert.equal(settlements.recentSize, 0);
+
+  // Follow refreshes only the stale call at fence 13, delivering the error result to Group 1.
+  const toRefresh = settlements.takeStalePending(rows.pendingTools, 13);
+  assert.equal(toRefresh.length, 1);
+  assert.equal(toRefresh[0].tool?.toolUseId, 't1');
+  const refreshedCall = {
+    ...staleCall,
     tool: {
-      ...openCall.tool,
-      result: { position: row('', '', 22).position, isError: true, image: false },
+      ...staleCall.tool,
+      result: { position: row('', '', 13).position, isError: true, image: false },
     },
   };
-  put([chunk(settledCall)], 22);
-  assert.equal(rows.pendingTools.has('probe-1'), false);
+  put([refreshedCall], 13);
+
+  const projected = projectProcessGroups({
+    rows: orderProcessRows(rows.ordered),
+    toolActivity: [],
+    activeTurnId: 'run',
+  });
+  const groups = projected.entries.filter((entry) => entry.kind === 'process');
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].rowIds.length, 1);
+  assert.equal(projected.rowsById.get(groups[0].rowIds[0])?.tool?.result?.isError, true);
+  assert.deepEqual(groups[1].toolIds, []);
+});
+
+test('tail follow that already delivers paired results schedules zero extra per-tool refreshes', () => {
+  const rows = new HistoryRows();
+  const settlements = new PendingToolSettlements();
+  const chunk = ({ key, ...rest }) => ({ ...rest, offset: 0, totalBytes: rest.text.length });
+  const put = (items, through) =>
+    rows.put(mergeHistoryPage(items, (key) => rows.byKey.get(key), false, through));
+
+  const ids = ['t1', 't2', 't3', 't4'];
+  const calls = ids.map((id, i) =>
+    chunk(
+      row(`call-${i}`, '', 10 + i, {
+        role: 'tool_call',
+        field: 'body',
+        tool: {
+          toolUseId: id,
+          call: {
+            position: row('', '', 10 + i).position,
+            name: 'read_file',
+            origin: 'executor',
+            ancestorToolUseIds: [],
+            presentation: null,
+          },
+          result: null,
+        },
+      }),
+    ),
+  );
+  put(calls, 14);
+  for (let i = 0; i < ids.length; i++) {
+    settlements.recordSettlement(ids[i], 20 + i, rows.pendingTools, 14);
+  }
+
+  // Conversation-view tail follow returns the paired tool_result rows directly.
+  const results = ids.map((id, i) =>
+    chunk(
+      row(`res-${i}`, 'ok', 20 + i, {
+        role: 'tool_result',
+        field: 'body',
+        tool: {
+          toolUseId: id,
+          call: calls[i].tool.call,
+          result: { position: row('', '', 20 + i).position, isError: false, image: false },
+        },
+      }),
+    ),
+  );
+  put(results, 24);
+  settlements.prune(24);
+  assert.deepEqual(settlements.takeStalePending(rows.pendingTools, 24), []);
+  assert.equal(settlements.recentSize, 0);
 });
