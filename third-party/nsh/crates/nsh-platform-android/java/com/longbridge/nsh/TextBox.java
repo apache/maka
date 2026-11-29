@@ -131,6 +131,11 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
     }
 
+    /** Where its characters are: {@link TextLayouts#geometry} of its layout. */
+    Layout geometry() {
+        return TextLayouts.geometry(layout);
+    }
+
     Layout layout() {
         return layout;
     }
@@ -163,6 +168,19 @@ final class TextBox extends android.view.ViewGroup implements Node {
         invalidate();
     }
 
+    /**
+     * The taps of selectable text that does not listen to them itself: as on
+     * the Web and iOS, a tap goes on to the nearest box outwards that listens
+     * to taps (a pressable row, a terminal), and a long press that selects
+     * cancels that box's press.
+     */
+    private final Box.LongOnly taps = new Box.LongOnly(this);
+
+    private void forwardTaps(android.view.MotionEvent e, boolean selecting) {
+        if (selecting) taps.longPressed();
+        else taps.forward(e, press != null && mounter.handlesTap(id), mounter);
+    }
+
     /** Hands the touch to the press listeners, or cancels their press once a selection took over. */
     private void forwardPress(android.view.MotionEvent e, boolean selecting) {
         if (press == null) return;
@@ -186,10 +204,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
         if (areaGesture != null) {
             forwardPress(e, areaGesture.selecting());
+            forwardTaps(e, areaGesture.selecting());
             return areaGesture.onTextTouch(this, e);
         }
         if (!selectable) return press != null && press.onTouchEvent(e);
         forwardPress(e, extending);
+        forwardTaps(e, extending);
         switch (e.getActionMasked()) {
             case android.view.MotionEvent.ACTION_DOWN:
                 downX = e.getX();
@@ -439,7 +459,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     return;
                 }
                 android.graphics.RectF bounds = new android.graphics.RectF();
-                layout.getSelectionPath(selStart, selEnd, selectionPath);
+                geometry().getSelectionPath(selStart, selEnd, selectionPath);
                 selectionPath.computeBounds(bounds, true);
                 out.set(Math.round(contentX + bounds.left), Math.round(contentY + bounds.top),
                         Math.round(contentX + bounds.right), Math.round(contentY + bounds.bottom));
@@ -457,6 +477,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
         int[] at = new int[2];
         getLocationInWindow(at);
+        Layout layout = geometry();
         int startLine = layout.getLineForOffset(selStart);
         startHandle.place(at[0] + contentX + layout.getPrimaryHorizontal(selStart),
                 at[1] + contentY + layout.getLineBottom(startLine));
@@ -619,7 +640,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
             }
             highlightPaint.setColor(color);
         }
-        layout.getSelectionPath(start, end, selectionPath);
+        geometry().getSelectionPath(start, end, selectionPath);
         canvas.drawPath(selectionPath, highlightPaint);
     }
 

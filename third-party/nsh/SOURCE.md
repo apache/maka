@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `3b2fd5876b5865b0f3fe6ff875a3514164fd3134`.
+synchronized through revision `bdba103fd31a22a188bebd6b19df54a99204bb0a`.
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -79,11 +79,11 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 
 ## Retained local capabilities
 
-- **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
-  in the calling VM without deriving an image cache key on the VM thread.
 - **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
 - **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
+- **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
+  in the calling VM without deriving an image cache key on the VM thread.
 - **Terminal transport:** `crates/nsh-terminal` and `third-party/icy_sixel`
   provide Kitty, Sixel and iTerm2 pixel transport, shared with the AppKit and
   Direct2D offscreen terminal surfaces and the TUI image store. GPUI and its
@@ -94,6 +94,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   terminal inspection are required by Maka's shells and plugin composition.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
+  List geometry replays pending instant scrolls without projecting animated
+  targets; end-follow tolerates platform rounding without quantizing reading
+  anchors or native overscroll.
   Markdown without source mapping uses the upstream incremental parser,
   including chunked reads for long documents with eligible plugins.
   RichEditor exposes leased geometry for the composer and terminal surfaces.
