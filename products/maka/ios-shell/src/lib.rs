@@ -50,6 +50,7 @@ pub fn ios_bundle() -> Bundle {
 fn ui_sets(bridge: Option<&bridge::HostBridge>) -> Vec<nsh_core::element::Registry> {
     vec![
         nsh_base::registry(),
+        nsh_system_controls::registry(),
         attachments::registry(bridge.map(bridge::HostBridge::attachment_host)),
     ]
 }
@@ -104,7 +105,10 @@ pub fn run() {
         bridge.queue_pairing_uri(uri);
     }
     nsh_platform_ios::set_ui_sets(ui_sets(Some(&bridge)));
-    nsh_platform_ios::set_components(scanner::register);
+    nsh_platform_ios::set_components(|components| {
+        scanner::register(components);
+        nsh_system_controls::__nsh_native_components_ios(components);
+    });
     run_app(
         AppSource::Bundle(ios_bundle()),
         AppOptions {

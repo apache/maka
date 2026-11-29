@@ -130,12 +130,22 @@ interface SubscriptionEndedPayload {
 
 import type {
   AgentModelChoice,
+  AgentGoalChange,
+  AgentGoalRead,
+  AgentGoalResult,
+  AgentGoalView,
   AgentBackendPreference,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 export type { AgentModelChoice, AgentBackendPreference };
 
 export type {
   AgentProject,
+  AgentGoalApproval,
+  AgentGoalChange,
+  AgentGoalDetail,
+  AgentGoalView,
+  GoalControl,
+  GoalStatus,
   AgentFork,
   AgentForkResult,
   AgentInteractionResult,
@@ -159,6 +169,9 @@ export type {
   AgentHistoryPage,
   AgentRoomMessage,
   AgentDeliveryPage,
+  AgentExecution,
+  AgentSessionMetrics,
+  ThinkingLevel,
   AgentQueue,
   AgentPreviewPage,
   AgentInteractionSummary,
@@ -269,10 +282,12 @@ export async function hostQuery<T = unknown>(
   input: Record<string, unknown> = {},
   targetAnchor = hostState?.active?.session,
   rootId?: string,
+  generation?: number,
 ): Promise<T> {
   const res = (await host.call('ios.hostQuery', {
     anchorSession: rootId ? undefined : targetAnchor,
     rootId,
+    generation,
     endpoint,
     method,
     input,
@@ -364,6 +379,9 @@ export async function hostMutate<T = unknown>(
       throw new MutationNotSubmitted('mutation progress ID is already in use');
     progressListeners.set(key, onProgress);
   }
+  // Let Rust report which phase failed instead of timing out above it.
+  const chatMutation =
+    endpoint === 'agent' && (method === 'send' || method === 'continueRun' || method === 'stop');
   try {
     const res = (await host.call(
       'ios.hostMutate',
@@ -378,7 +396,7 @@ export async function hostMutate<T = unknown>(
         progressId: onProgress ? progressId : undefined,
         prepareRoomPost,
       },
-      onProgress || (endpoint === 'agent' && method === 'send') ? { timeout: 0 } : undefined,
+      onProgress || chatMutation ? { timeout: 0 } : undefined,
     )) as { value: T } | { notSubmitted: string };
     if ('notSubmitted' in res) throw new MutationNotSubmitted(res.notSubmitted);
     return res.value;
@@ -522,3 +540,28 @@ export function onHostPath(
     listener(event as unknown as Parameters<typeof listener>[0]),
   );
 }
+
+let goalWatchSeq = 0;
+
+export const goalHost = {
+  read: (rootId: string, generation: number, input: AgentGoalRead) =>
+    hostQuery<AgentGoalView>('agent', 'goal', { ...input }, undefined, rootId, generation),
+  watch: (
+    rootId: string,
+    generation: number,
+    input: AgentGoalRead,
+    onItem: (view: AgentGoalView) => void,
+    onError: (cause: unknown) => void,
+  ) =>
+    watchHost(
+      rootId,
+      generation,
+      'goal:' + ++goalWatchSeq,
+      'watchGoal',
+      { ...input },
+      onItem,
+      onError,
+    ),
+  change: (rootId: string, generation: number, input: AgentGoalChange) =>
+    hostMutate<AgentGoalResult>('agent', 'changeGoal', input, { rootId, generation }),
+};
