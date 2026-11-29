@@ -125,7 +125,7 @@ interface SessionSubscription {
   stopCatalog?: () => void;
   catalogWatchError: Signal<string | null>;
   stopBot: () => void;
-  headRequest?: object;
+  headRequest?: { watchRevision?: string };
   botRequest?: object;
 }
 const activeSubscriptions = new Map<string, SessionSubscription>();
@@ -488,6 +488,17 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
     catalogInput('all'),
     (page) => {
       if (showArchived()) return;
+      const window = sessionsByHost()[rootId];
+      if (sub.headRequest && window?.kind === 'loadingHead' && window.explicit) {
+        // The stream may still be delivering a pre-mutation page. Only a
+        // list dispatched after the edit can acknowledge the explicit read.
+        if (
+          page.revision !== window.snapshot?.catalog.revision &&
+          page.revision !== pendingHeads.get(rootId)?.revision
+        )
+          sub.headRequest.watchRevision = page.revision;
+        return;
+      }
       sub.headRequest = undefined;
       void receiveCatalogHead(rootId, hostName, page);
     },
@@ -508,7 +519,7 @@ export async function refreshHostSessions(
   if (!sub) return;
   const retry = reason === 'retry';
   watchSessionCatalog(rootId, hostName, sub);
-  const request = {};
+  const request: NonNullable<SessionSubscription['headRequest']> = {};
   sub.headRequest = request;
   sub.botRequest = request;
   const current = () =>
@@ -530,9 +541,22 @@ export async function refreshHostSessions(
   const filter = sessionFilter();
   await Promise.all([
     listSessionPage(rootId, filter)
-      .then((page) => {
-        if (current() && sub.headRequest === request)
-          return receiveCatalogHead(rootId, hostName, page);
+      .then(async (page) => {
+        if (!current() || sub.headRequest !== request) return;
+        const watchRevision = request.watchRevision;
+        sub.headRequest = undefined;
+        const applied = receiveCatalogHead(rootId, hostName, page);
+        // Neither digest orders the two replies. Sample once after both if
+        // they disagree; a subsequent stream delivery supersedes this sample.
+        if (watchRevision !== undefined && watchRevision !== page.revision && !applied) {
+          sub.headRequest = request;
+          const latest = await listSessionPage(rootId, filter);
+          if (current() && sub.headRequest === request) {
+            sub.headRequest = undefined;
+            return receiveCatalogHead(rootId, hostName, latest);
+          }
+        }
+        return applied;
       })
       .catch((cause) => {
         if (!current() || sub.headRequest !== request) return;

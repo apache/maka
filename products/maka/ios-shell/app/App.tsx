@@ -272,7 +272,7 @@ function MainTabShell() {
     if (!current()) return;
     void (async () => {
       const item =
-        known && !catalogHeadDeferred(rootId)
+        known && (generation == null || !catalogHeadDeferred(rootId))
           ? known
           : await observeSession(rootId, sessionId, hostName);
       if (!current()) return;
