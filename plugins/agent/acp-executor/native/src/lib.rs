@@ -428,10 +428,11 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
             Ok(physical) => journal.cleanup(&key, physical).await,
             Err(error) => Err(error),
         });
-        let cleanup = match cleanup {
-            Ok(()) => owner.processes.cleanup_staged_attachments(&scope).await,
-            Err(error) => Err(error),
-        };
+        if cleanup.is_ok()
+            && let Err(error) = owner.processes.cleanup_staged_attachments(&scope).await
+        {
+            eprintln!("acp native: stage=attachment_cleanup_failed error={error}");
+        }
         // Keep Root custody until callbacks and the original process have settled.
         if let Err(error) = &cleanup {
             ticket.unconfirmed(error.clone(), (origin, scope));

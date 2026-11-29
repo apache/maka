@@ -795,7 +795,6 @@ pub(super) struct CallResources {
     bridge: std::sync::OnceLock<Arc<mcp::Bridge>>,
     prelaunch_seal: std::sync::Mutex<Option<Arc<PrelaunchSeal>>>,
     materialized_dirs: std::sync::Mutex<Vec<PathBuf>>,
-    materialized_cleanup_error: std::sync::Mutex<Option<String>>,
 }
 impl CallResources {
     pub(super) fn record_materialized_dir(&self, dir: PathBuf) {
@@ -803,15 +802,6 @@ impl CallResources {
             .lock()
             .expect("materialized dir custody")
             .push(dir);
-    }
-    fn physical_root_settled(&self) -> bool {
-        self.pipes.get().is_none_or(|resources| resources.is_idle())
-            && self.bridge.get().is_none_or(|bridge| bridge.drained())
-            && self
-                .prelaunch_seal
-                .lock()
-                .expect("original prelaunch custody")
-                .is_none()
     }
     async fn cleanup_materialized_dirs(&self) -> Result<(), String> {
         let dirs = std::mem::take(
@@ -835,27 +825,14 @@ impl CallResources {
         .await
         .map_err(|error| format!("External attachment cleanup worker failed: {error}"))?;
         if failures.is_empty() {
-            *self
-                .materialized_cleanup_error
-                .lock()
-                .expect("materialized cleanup error") = None;
             return Ok(());
         }
-        let mut retained = self
-            .materialized_dirs
-            .lock()
-            .expect("materialized dir custody");
-        let mut details = Vec::with_capacity(failures.len());
-        for (dir, error) in failures {
-            details.push(format!("{}: {error}", dir.display()));
-            retained.push(dir);
-        }
+        let details: Vec<String> = failures
+            .into_iter()
+            .map(|(dir, error)| format!("{}: {error}", dir.display()))
+            .collect();
         let diagnostic = format!("External attachment cleanup failed: {}", details.join("; "));
-        tracing::error!(%diagnostic, "Original external attachment directory cleanup failed");
-        *self
-            .materialized_cleanup_error
-            .lock()
-            .expect("materialized cleanup error") = Some(diagnostic.clone());
+        tracing::warn!(%diagnostic, "Failed to remove materialized external attachment copies");
         Err(diagnostic)
     }
 }
@@ -917,26 +894,18 @@ async fn reject_prelaunch(
 }
 impl maka_agent_ports::executor::RootSettlementOwner for CallResources {
     fn original_root_cleanup(&self) -> OperationCleanup {
-        if !self.physical_root_settled() {
-            return OperationCleanup::Unconfirmed;
-        }
-        if let Some(diagnostic) = self
-            .materialized_cleanup_error
-            .lock()
-            .expect("materialized cleanup error")
-            .clone()
+        if self.pipes.get().is_none_or(|resources| resources.is_idle())
+            && self.bridge.get().is_none_or(|bridge| bridge.drained())
+            && self
+                .prelaunch_seal
+                .lock()
+                .expect("original prelaunch custody")
+                .is_none()
         {
-            return OperationCleanup::Failed { diagnostic };
+            OperationCleanup::Confirmed
+        } else {
+            OperationCleanup::Unconfirmed
         }
-        if !self
-            .materialized_dirs
-            .lock()
-            .expect("materialized dir custody")
-            .is_empty()
-        {
-            return OperationCleanup::Unconfirmed;
-        }
-        OperationCleanup::Confirmed
     }
     fn original_root_cleanup_signal(self: Arc<Self>) -> BoxFuture<'static, ()> {
         Box::pin(async move {
@@ -976,10 +945,9 @@ impl maka_agent_ports::executor::RootSettlementOwner for CallResources {
                 }
             };
             tokio::join!(seal, pipes, bridge);
-            if let Err(error) = self.cleanup_materialized_dirs().await {
-                tracing::error!(%error, "Original external attachment cleanup remains unconfirmed");
-                std::future::pending::<()>().await;
-            }
+            // Best-effort reclamation of per-turn temp copies after physical settlement;
+            // a temp-file removal error must not pin Root lease release forever.
+            let _ = self.cleanup_materialized_dirs().await;
         })
     }
 }
@@ -1006,10 +974,10 @@ impl executor::Execution for Call {
                     let _business = bridge.close().await;
                 }
             }
-            if resources.physical_root_settled() {
+            let cleanup = resources.original_root_cleanup();
+            if matches!(cleanup, OperationCleanup::Confirmed) {
                 let _ = resources.cleanup_materialized_dirs().await;
             }
-            let cleanup = resources.original_root_cleanup();
             Settlement::new(result, cleanup, resources)
         })
     }
@@ -1413,7 +1381,6 @@ mod usage_cache_tests {
 
         // While the child process ticket is still live (e.g. protocol CleanupUnconfirmed
         // before physical exit), files stay readable.
-        assert!(!resources.physical_root_settled());
         assert_eq!(
             resources.original_root_cleanup(),
             OperationCleanup::Unconfirmed
@@ -1444,7 +1411,6 @@ mod usage_cache_tests {
         let unconfirmed = Arc::new(CallResources::default());
         let _ = unconfirmed.pipes.set(unconfirmed_pipes);
         unconfirmed.record_materialized_dir(unconfirmed_dir.clone());
-        assert!(!unconfirmed.physical_root_settled());
         assert_eq!(
             unconfirmed.original_root_cleanup(),
             OperationCleanup::Unconfirmed
@@ -1467,14 +1433,8 @@ mod usage_cache_tests {
                 err.contains(&locked_dir.display().to_string()),
                 "err: {err}"
             );
-            assert!(
-                matches!(
-                    failed.original_root_cleanup(),
-                    OperationCleanup::Failed { ref diagnostic } if diagnostic.contains(&locked_dir.display().to_string())
-                ),
-                "got {:?}",
-                failed.original_root_cleanup()
-            );
+            // Temp-copy removal errors are surfaced in diagnostics without pinning Root release.
+            assert_eq!(failed.original_root_cleanup(), OperationCleanup::Confirmed);
             assert!(locked_sub.join("clip.mp4").exists());
             std::fs::set_permissions(&locked_sub, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
