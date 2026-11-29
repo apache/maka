@@ -483,6 +483,27 @@ pub struct Layout {
     pub identity: String,
     pub breakdown: PreparedContextBreakdown,
 }
+impl Layout {
+    pub(crate) async fn prefix_identity(
+        &self,
+        arena: &CaptureArena,
+        messages: usize,
+    ) -> io::Result<Option<String>> {
+        if messages == 0 || messages > self.message_count {
+            return Ok(None);
+        }
+        if messages == self.message_count {
+            return Ok(Some(self.identity.clone()));
+        }
+        let owner = Arc::new(());
+        let slot = self.index_offset + (messages as u64 - 1) * 8;
+        let record = u64::from_le_bytes(arena.read_control_owned(slot, owner.clone()).await?);
+        let root = arena
+            .read_control_owned::<32>(record + 15 * 8, owner)
+            .await?;
+        Ok(Some(hex::encode(root)))
+    }
+}
 pub(crate) struct CapturedPrompt {
     pub prompt: Prompt,
     pub layout: Layout,

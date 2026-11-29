@@ -60,6 +60,7 @@ mod replay_cache;
 pub(super) use replay_admission::{ReplayTarget, append_observed, current_context};
 mod summary_repair;
 mod tool_projection;
+mod wire_prefix;
 pub(super) use compacted::CoveredPrefix;
 use history_source::HistorySource;
 use materialize::FrozenMaterializer;
@@ -563,6 +564,16 @@ impl DriverModel {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn wire_prefix_step(&self) -> Option<StepId> {
+        self.replay_cache
+            .wire
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|prefix| prefix.step)
+    }
+
     async fn prepare_main_step(
         &self,
         view: &RunView,
@@ -920,6 +931,61 @@ impl DriverModel {
             } else {
                 None
             };
+            let mut revisions = system
+                .as_ref()
+                .map(|value| value.sources.clone())
+                .unwrap_or_default();
+            revisions.push(adapter.source().clone());
+            revisions.push(model.revision.clone());
+            let frozen_system = system.clone();
+            let surface = ContentBlob::json(&CompositionSurface {
+                system_prompt: system.map(|value| value.text),
+                tools: definitions.clone(),
+                sources: revisions,
+            })?;
+            let tool_contracts = match catalog.as_ref() {
+                Some(catalog) => driver.tool_contracts(catalog, &definitions)?,
+                None => std::collections::BTreeMap::new(),
+            };
+            let tool_contracts_blob = (!tool_contracts.is_empty())
+                .then(|| ContentBlob::json(&tool_contracts))
+                .transpose()?;
+            let previous_wire = if matches!(target, PrepareStepFor::Dispatch) {
+                self.replay_cache.wire.lock().unwrap().take()
+            } else {
+                None
+            };
+            let reusable_wire = if let Some(snapshot) = &shared_snapshot
+                && preflight.is_none()
+                && compaction_request.is_none()
+                && steering_refs.is_empty()
+                && notification_sources.is_empty()
+                && view.baseline.is_none()
+                && view.replans.is_empty()
+                && view.proactive_summary.is_none()
+                && matches!(settings.operation, ModelOperation::Inference)
+            {
+                let scope = wire_prefix::Scope::new(
+                    view, &source_evidence, surface.reference(),
+                    tool_contracts_blob.as_ref().map(ContentBlob::reference),
+                    previous_checkpoint_id.as_deref(), model,
+                )?;
+                let prior = match (&mode, previous_wire) {
+                    (Preparation::ToolContinuation { attempt }, Some(previous)) => {
+                        previous.extend(self, &scope, view, *attempt, &source_evidence, snapshot).await?
+                    }
+                    _ => None,
+                };
+                if prior.is_some() || matches!(mode, Preparation::Initial) {
+                    snapshot.prepare_chat_wire(&mut prompt, &settings, &definitions, prior, &self.cancellation)
+                        .await?
+                        .map(|wire| (scope, wire))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             preparation::prepare_wire(
                 &settings,
                 &mut prompt,
@@ -1001,7 +1067,7 @@ impl DriverModel {
                 notifications: notification_sources,
                 recovered_cells,
                 instructions: request.request.prompt.instructions().map(str::to_owned),
-                system: system.clone(),
+                system: frozen_system,
                 tool_choice: request.request.tool_choice,
                 instructions_text: None,
                 system_text: None,
@@ -1031,13 +1097,6 @@ impl DriverModel {
             if let Some(context) = request_context.as_mut() {
                 context.operation = settings.operation;
             }
-            let tool_contracts = match catalog.as_ref() {
-                Some(catalog) => driver.tool_contracts(catalog, &definitions)?,
-                None => std::collections::BTreeMap::new(),
-            };
-            let tool_contracts_blob = (!tool_contracts.is_empty())
-                .then(|| ContentBlob::json(&tool_contracts))
-                .transpose()?;
             let compaction_request = compaction_request.filter(|key| summary || matches!(mode,
                 Preparation::ToolContinuation { attempt } | Preparation::Notifications { attempt } | Preparation::Steering { attempt } if attempt == key.attempt
             ));
@@ -1054,18 +1113,7 @@ impl DriverModel {
                 "previousCheckpointId":previous_checkpoint_id,
                 "steering": steering_evidence,
             }))?;
-            let mut revisions = system
-                .as_ref()
-                .map(|value| value.sources.clone())
-                .unwrap_or_default();
-            revisions.push(adapter.source().clone());
-            revisions.push(model.revision.clone());
             let tool_catalog_digest = maka_agent_engine::digest(&definitions)?;
-            let surface = ContentBlob::json(&CompositionSurface {
-                system_prompt: system.map(|value| value.text),
-                tools: definitions,
-                sources: revisions,
-            })?;
             let composition = RequestComposition {
                 surface: surface.reference().clone(),
                 dynamic_context,
@@ -1114,7 +1162,10 @@ impl DriverModel {
                 protocol: PROTOCOL.into(),
                 protocol_version: VERSION,
             };
-            Ok(PreparedStep {
+            let next_wire = reusable_wire.map(|(scope, wire)| {
+                wire_prefix::StepWirePrefix::new(scope, wire, source_evidence, &spec, &frozen.layout)
+            }).transpose()?;
+            Ok((PreparedStep {
                 prompt: None,
                 notifications,
                 request: spec,
@@ -1137,10 +1188,10 @@ impl DriverModel {
                     contents
                 },
                 steering,
-            })
+            }, next_wire))
         })
         .await;
-        let mut prepared = if retain_prompt && prepared.is_ok() {
+        let (mut prepared, next_wire) = if retain_prompt && prepared.is_ok() {
             prepared
         } else {
             match prompt.close().await {
@@ -1162,6 +1213,9 @@ impl DriverModel {
         }
         if retain_prompt {
             prepared.prompt = Some(Box::new(prompt));
+            if let Some(next_wire) = next_wire {
+                *self.replay_cache.wire.lock().unwrap() = Some(next_wire);
+            }
         }
         Ok(prepared)
     }

@@ -42,6 +42,7 @@ pub(in crate::owner) struct ReplayCache {
     history: Mutex<HistoryPrefix>,
     steps: Mutex<BTreeMap<StepId, ModelPurpose>>,
     outputs: Mutex<ToolOutputs>,
+    pub(super) wire: Mutex<Option<super::wire_prefix::StepWirePrefix>>,
 }
 
 #[derive(Default)]

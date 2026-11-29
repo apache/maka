@@ -196,6 +196,27 @@ impl SharedSnapshot {
         Self { layout, arena }
     }
 
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub async fn prefix_identity(&self, messages: usize) -> Result<Option<String>, RunError> {
+        Ok(self.layout.prefix_identity(&self.arena, messages).await?)
+    }
+
+    pub async fn prepare_chat_wire(
+        &self,
+        prompt: &mut PreparedPrompt,
+        settings: &super::PromptSettings<'_>,
+        tools: &[Arc<maka_model::ToolDefinition>],
+        prior: Option<maka_model::ChatWirePrefix>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<maka_model::ChatWirePrefix>, RunError> {
+        prompt
+            .prepare_chat_prefix(settings, tools, prior, cancellation)
+            .await
+    }
+
     pub async fn freeze(
         self,
         resources: &ModelPreparationResources,

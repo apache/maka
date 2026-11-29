@@ -31,6 +31,8 @@ use maka_agent_facts::model::prompt_source::{
 use sha2::{Digest, Sha256};
 use std::{future::Future, pin::Pin, sync::Arc};
 
+mod chat_prefix;
+pub use chat_prefix::ChatWirePrefix;
 mod summary;
 pub use summary::SummaryWireBound;
 
@@ -269,9 +271,9 @@ impl Sink<'_> {
             Self::Count(_) => {}
             Self::Build(build) => {
                 build.starts.push(build.entries.len());
-                build.hash.update([0]);
+                build.hash.update([MESSAGE_BEGIN]);
             }
-            Self::Backed(build) => build.hash.update([0]),
+            Self::Backed(build) => build.hash.update([MESSAGE_BEGIN]),
         }
     }
     async fn item(
@@ -285,7 +287,7 @@ impl Sink<'_> {
             Self::Backed(build) => {
                 build.counts.item(&item)?;
                 check_count(&build.counts, &build.expected)?;
-                build.hash.update([1]);
+                build.hash.update([ITEM_BEGIN]);
                 if let Some(document) = item.citation {
                     build.documents.push(document);
                 }
@@ -317,18 +319,18 @@ impl Sink<'_> {
                     pending = next;
                     first = false;
                 }
-                build.hash.update([2]);
+                build.hash.update([ITEM_END]);
                 Ok(())
             }
             Self::Build(build) => {
                 build.counts.item(&item)?;
                 check_count(&build.counts, &build.expected)?;
-                build.hash.update([1]);
+                build.hash.update([ITEM_BEGIN]);
                 let mut pump = ItemPump::new(item.clone());
                 while let Some(bytes) = pump.read(budget.clone()).await? {
                     build.hash.update(&bytes);
                 }
-                build.hash.update([2]);
+                build.hash.update([ITEM_END]);
                 if let Some(wire::WireItemMetadata::Anthropic(metadata)) = &item.metadata
                     && let Some(source_id) = &metadata.source_id
                 {
@@ -361,12 +363,12 @@ impl Sink<'_> {
         let count = match self {
             Self::Count(count) => count,
             Self::Build(build) => {
-                build.hash.update([3]);
+                build.hash.update([MESSAGE_END]);
                 build.prefixes.push(build.hash.clone().finalize().into());
                 &mut build.counts
             }
             Self::Backed(build) => {
-                build.hash.update([3]);
+                build.hash.update([MESSAGE_END]);
                 let prefix = build.hash.clone().finalize().into();
                 build
                     .output
@@ -704,6 +706,11 @@ pub(super) async fn build(
         identity,
     })
 }
+const MESSAGE_BEGIN: u8 = 0;
+const ITEM_BEGIN: u8 = 1;
+const ITEM_END: u8 = 2;
+const MESSAGE_END: u8 = 3;
+
 fn initial_hash(encoding: &WireEncoding) -> Sha256 {
     let mut hash = Sha256::new();
     hash.update(b"maka-frozen-wire\0");
@@ -1029,6 +1036,138 @@ mod tests {
             self.metadata.open_metadata(start)
         }
     }
+    #[tokio::test]
+    async fn chat_wire_prefix_opens_only_new_recipes_and_matches_full_wire() {
+        use crate::prompt::{AssistantPart, ToolOutput};
+        let provider = crate::ProviderConfig {
+            adapter: None,
+            capabilities: Default::default(),
+            image_input: None,
+            network: Default::default(),
+            kind: crate::ProviderKind::OpenaiChatCompletions,
+            model: "fixture".into(),
+            base_url: "https://example.invalid".into(),
+            auth: crate::ProviderAuth::ApiKey("fixture".into()),
+            headers: Default::default(),
+            body_overlay: None,
+        };
+        let encoding = WireEncoding::new(
+            maka_agent_facts::language::Language::EN,
+            &provider,
+            &serde_json::Value::Null,
+            &[],
+        )
+        .unwrap();
+        let resources = ModelPreparationResources::new(Default::default()).unwrap();
+        let original = vec![
+            Message::System {
+                content: "Use tools only when needed.".into(),
+                provider_options: None,
+            },
+            Message::user("snow 雪"),
+        ];
+        let (prefix, first) = ChatWirePrefix::prepare(
+            &encoding,
+            Arc::new(GeneratedMessages::new(&original)),
+            resources.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut messages = original;
+        messages.extend([
+            Message::Assistant {
+                content: vec![AssistantPart::ToolCall {
+                    tool_call_id: "call-1".into(),
+                    tool_name: "lookup".into(),
+                    input: serde_json::json!({"key":"\"雪\""}).into(),
+                    provider_executed: None,
+                    provider_options: None,
+                }],
+                provider_options: None,
+            },
+            Message::tool("call-1", "lookup", ToolOutput::Text("line\n".repeat(85000))),
+            Message::notification("call-1", "ready"),
+        ]);
+        struct SuffixOnly(GeneratedMessages);
+        impl RecipeSource<MessageRecipe> for SuffixOnly {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn open(&self, start: usize) -> Box<dyn RecipeCursor<MessageRecipe>> {
+                assert_eq!(start, 2, "opening the old recipes defeats wire reuse");
+                self.0.open(start)
+            }
+        }
+        impl MessageSource for SuffixOnly {
+            fn open_metadata(&self, start: usize) -> Box<dyn RecipeCursor<MessageMetadata>> {
+                self.0.open_metadata(start)
+            }
+        }
+        let (extended, appended) = ChatWirePrefix::prepare(
+            &encoding,
+            Arc::new(SuffixOnly(GeneratedMessages::new(&messages))),
+            resources.clone(),
+            Some(prefix),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let full = encoding
+            .prepare_source(
+                Arc::new(GeneratedMessages::new(&messages)),
+                resources.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(appended.identity, full.identity);
+        for i in 0..=messages.len() {
+            assert_eq!(
+                appended.source.prefix_identity(i).await.unwrap(),
+                full.source.prefix_identity(i).await.unwrap(),
+            );
+        }
+        async fn items(mut cursor: Box<dyn wire::WireCursor>) -> Vec<(usize, Vec<u8>)> {
+            let mut items = Vec::<(usize, Vec<u8>)>::new();
+            while let Some(chunk) = cursor.next().await.unwrap() {
+                if chunk.item_start {
+                    items.push((chunk.message_index, Vec::new()));
+                }
+                items.last_mut().unwrap().1.extend_from_slice(&chunk.bytes);
+            }
+            items
+        }
+        let baseline = items(full.source.open(0)).await;
+        assert_eq!(items(appended.source.open(0)).await, baseline);
+        assert_eq!(items(first.source.open(0)).await, baseline[..2]);
+        assert_eq!(
+            items(
+                appended
+                    .source
+                    .open_at(wire::WirePosition {
+                        message_index: 3,
+                        piece_index: 0
+                    })
+                    .unwrap()
+            )
+            .await,
+            items(full.source.open(3)).await,
+        );
+
+        messages.push(Message::user("x".repeat(256 * 1024)));
+        let over_limit = ChatWirePrefix::prepare(
+            &encoding,
+            Arc::new(GeneratedMessages::new(&messages)),
+            resources,
+            Some(extended),
+        )
+        .await
+        .unwrap();
+        assert!(over_limit.is_none());
+        assert_eq!(items(appended.source.open(0)).await, baseline);
+    }
+
     #[tokio::test]
     async fn image_directory_count_defers_payload_reads_until_admitted_wire_build() {
         for kind in [

@@ -735,5 +735,6 @@ impl maka_agent_ports::model::Events for ChannelEvents {
 }
 
 pub use adapters::wire::{
-    EncodedWire, FrozenWire, SummaryWireBound, WireEncoding, WirePlan, WireSink, WireWrite,
+    ChatWirePrefix, EncodedWire, FrozenWire, SummaryWireBound, WireEncoding, WirePlan, WireSink,
+    WireWrite,
 };

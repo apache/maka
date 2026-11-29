@@ -1260,6 +1260,15 @@ impl Rig {
         &self,
         mode: maka_agent_engine::ports::Preparation,
     ) -> TestResult<(RequestSpec, ModelAttemptId, UnixMillis)> {
+        self.record_model_request_for(mode, PrepareStepFor::Publication)
+            .await
+    }
+
+    async fn record_model_request_for(
+        &self,
+        mode: maka_agent_engine::ports::Preparation,
+        target: PrepareStepFor,
+    ) -> TestResult<(RequestSpec, ModelAttemptId, UnixMillis)> {
         let driver = self.driver.as_ref().unwrap();
         let view = driver
             .state
@@ -1267,7 +1276,7 @@ impl Rig {
             .await?;
         let mut prepared = driver
             .model()?
-            .prepare_step(&view, mode, driver, PrepareStepFor::Publication)
+            .prepare_step(&view, mode, driver, target)
             .await?;
         let request = &prepared.request;
         let body = ContentBlob::json(request)?;
@@ -5549,6 +5558,174 @@ mod model_recovery {
             assert_eq!(posts.load(Ordering::SeqCst), usize::from(same_adapter));
             assert_eq!(cleanup, OperationCleanup::Confirmed);
             assert!(!blocked, "the failed attempt must not block a follow-up");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_wire_suffix_matches_full_preparation_at_the_same_tool_result_cut()
+    -> TestResult<()> {
+        use maka_agent_engine::{ModelSource, ports::Preparation, preparation};
+        use maka_agent_facts::tool_output::{
+            AcceptedToolResult, DurableToolProjection, ReturnedToolResult, ToolOutput,
+        };
+        use maka_model::prompt::WireFormat;
+
+        for changed_control in [false, true] {
+            let mut rig = Rig::new()?;
+            rig.model_overrides = json!({"llama3.2":{"apiProtocol":"openai-chat-completions"}});
+            let session = rig.start().await?;
+            rig.assemble(&session).await?;
+            let outcome = AssertUnwindSafe(async {
+                let (_, attempt, _) = rig
+                    .record_model_request_for(Preparation::Initial, PrepareStepFor::Dispatch)
+                    .await?;
+                let (tool, _) = rig
+                    .tool(attempt, "ordinary_local", "original-call", json!({}))
+                    .await?;
+                rig.finish_model_request(attempt, None).await?;
+                let text = "archive \"雪\"\n".repeat(4096);
+                let returned = ContentBlob::json(&ToolReturn {
+                    schema_version: SCHEMA_VERSION,
+                    artifacts: vec![],
+                    body: ReturnedToolResult {
+                        output: ToolOutput::Text(text.clone()),
+                        projection: DurableToolProjection::Text { text: text.clone() },
+                        is_error: false,
+                        loaded_tools: Default::default(),
+                        display_budget_chars: None,
+                    },
+                })?;
+                let accepted = ContentBlob::json(&AcceptedToolResult::Local {
+                    result: returned.reference().clone(),
+                })?;
+                rig.append(
+                    vec![
+                        Fact::LocalToolReturned {
+                            tool: tool.clone(),
+                            settlement: ToolSettlement::Returned,
+                            result: returned.reference().clone(),
+                            is_error: false,
+                            cell_observation: None,
+                        },
+                        Fact::ToolResultAccepted {
+                            tool,
+                            result: accepted.reference().clone(),
+                            outcome: AcceptedResult::Succeeded,
+                        },
+                    ],
+                    vec![returned, accepted],
+                )
+                .await?;
+
+                let driver = rig.driver.as_ref().unwrap();
+                let model = driver.model()?;
+                let run = driver.access.execution().run_id;
+                let mut view = driver.state.frontier(run).await?;
+                view.control_version += u64::from(changed_control);
+                let mode = Preparation::ToolContinuation { attempt };
+                let oracle = model
+                    .prepare_step(&view, mode.clone(), driver, PrepareStepFor::Publication)
+                    .await?;
+                let mut hot = model
+                    .prepare_step(&view, mode, driver, PrepareStepFor::Dispatch)
+                    .await?;
+                assert_eq!(
+                    model.wire_prefix_step(),
+                    (!changed_control).then_some(hot.request.step),
+                    "the ordinary continuation may extend only at the same control frontier"
+                );
+                assert_eq!(hot.request.source_capture, oracle.request.source_capture);
+                assert_eq!(
+                    hot.request.effective_source_digest,
+                    oracle.request.effective_source_digest
+                );
+                assert_eq!(hot.request.provenance, oracle.request.provenance);
+                assert_eq!(hot.request.composition, oracle.request.composition);
+                drop(oracle);
+
+                let prompt = hot.prompt.take().ok_or("missing hot prompt")?;
+                let wire = prompt
+                    .model()
+                    .wire(WireFormat::ChatCompletions)
+                    .ok_or("missing Chat wire")?
+                    .clone();
+                let body = ContentBlob::json(&hot.request)?;
+                hot.contents.push(body.clone());
+                rig.append(
+                    vec![Fact::StepPrepared {
+                        step: hot.request.step,
+                        request: body.reference().clone(),
+                        adjudications: vec![],
+                    }],
+                    hot.contents,
+                )
+                .await?;
+                let frozen: Value =
+                    serde_json::from_slice(&driver.state.content(run, hot.request.request).await?)?;
+                let cut = model.history.capture().await?;
+                let restored = preparation::restore_prompt(
+                    preparation::PreparationIo::new(&rig.lease.as_ref().unwrap().store())?,
+                    model.resources.clone(),
+                    &model.history,
+                    &cut,
+                    run,
+                    &serde_json::from_value(frozen["prompt"].clone())?,
+                    &serde_json::from_value::<Vec<_>>(frozen["promptChunks"].clone())?,
+                    &[],
+                    &serde_json::from_value(frozen["layout"].clone())?,
+                    &CancellationToken::new(),
+                )
+                .await?;
+                let provider = model.source.capture().await?;
+                let encoding = maka_model::WireEncoding::new(
+                    Language::EN,
+                    &provider.provider,
+                    &provider.options,
+                    &[],
+                )?;
+                let cold = encoding
+                    .prepare_source(restored.recipes().unwrap(), model.resources.clone())
+                    .await?;
+                assert_eq!(cold.identity, wire.identity.as_ref());
+                let items = |source: Arc<
+                    dyn maka_agent_facts::model::prompt_source::WireSource,
+                >| async move {
+                    let mut cursor = source.open(0);
+                    let mut items = Vec::<Vec<u8>>::new();
+                    while let Some(chunk) = cursor.next().await? {
+                        if chunk.item_start {
+                            items.push(Vec::new());
+                        }
+                        items.last_mut().unwrap().extend_from_slice(&chunk.bytes);
+                    }
+                    Ok::<_, maka_model::ModelError>(items)
+                };
+                let hot_items = items(wire.source).await?;
+                assert_eq!(hot_items, items(cold.source).await?);
+                let result: Value = serde_json::from_slice(hot_items.last().unwrap())?;
+                assert_eq!(result["tool_call_id"], "original-call");
+                let projection: Value = serde_json::from_str(
+                    result["content"]
+                        .as_str()
+                        .ok_or("missing archived tool content")?,
+                )?;
+                assert_eq!(projection["kind"], "maka.archived_tool_result");
+                assert_eq!(projection["toolName"], "ordinary_local");
+                assert_eq!(projection["originalBytes"], 69634);
+                prompt.close().await?;
+                restored.close().await?;
+
+                Ok::<_, Box<dyn Error + Send + Sync>>(())
+            })
+            .catch_unwind()
+            .await;
+            let cleanup = rig.finish().await;
+            assert!(cleanup.is_empty(), "{cleanup:?}");
+            match outcome {
+                Ok(result) => result?,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
         }
         Ok(())
     }

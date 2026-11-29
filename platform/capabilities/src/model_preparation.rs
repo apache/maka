@@ -27,7 +27,8 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Deployment allocation allowances, shared by every Engine on one Host.
-/// Preparation memory includes staging + resident + progress, plus fixed owner metadata.
+/// Preparation memory includes staging + resident + progress, plus the bounded
+/// optional Chat wire prefix allowance and fixed owner metadata.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparationPolicy {
     /// Frozen sources awaiting their complete request admission.
@@ -56,6 +57,7 @@ pub struct ModelPreparationResources {
     staging: Arc<Semaphore>,
     resident: Arc<Semaphore>,
     progress: Arc<Semaphore>,
+    wire_prefix: Arc<Semaphore>,
     policy: PreparationPolicy,
 }
 
@@ -79,6 +81,7 @@ impl ModelPreparationResources {
             staging: Arc::new(Semaphore::new(policy.staging_bytes)),
             resident: Arc::new(Semaphore::new(policy.resident_bytes)),
             progress: Arc::new(Semaphore::new(policy.progress_bytes)),
+            wire_prefix: Arc::new(Semaphore::new(policy.staging_bytes / 4)),
             policy,
         })
     }
@@ -109,6 +112,11 @@ impl ModelPreparationResources {
             full: self.resident.clone(),
             full_capacity: self.policy.resident_bytes,
         })
+    }
+
+    /// Reusable Chat bytes may outlive a request and must never hold up admission.
+    pub fn try_reserve_wire_prefix(&self, bytes: u32) -> Option<OwnedSemaphorePermit> {
+        self.wire_prefix.clone().try_acquire_many_owned(bytes).ok()
     }
 
     /// Admit an entire read/transform/upload envelope before its first allocation.
@@ -149,6 +157,7 @@ impl ModelPreparationResources {
         self.staging.close();
         self.resident.close();
         self.progress.close();
+        self.wire_prefix.close();
     }
 }
 
