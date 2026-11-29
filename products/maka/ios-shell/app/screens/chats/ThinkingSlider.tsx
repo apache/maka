@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { keymap, Scroll, Text, View, token } from 'nsh';
+import { Canvas, keymap, Scroll, Text, View, token } from 'nsh';
 import { Slider } from 'nsh/base';
 import { thinkingLevelLabel, tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
@@ -28,104 +28,88 @@ export function ThinkingSlider(props: {
   value: string | null;
   disabled: boolean;
   maxHeight: number;
-  horizontal: boolean;
   onChange: (level: string | null) => void;
   onCommit: (level: string | null) => void;
   onClose: () => void;
 }) {
   keymap.bind('escape', props.onClose, { when: 'always' });
-  const label = (level: string | null) =>
-    level === null ? tr('Default') : thinkingLevelLabel(level);
+  const inset = 22;
+  const index = () => Math.max(0, props.stops.indexOf(props.value));
+  const label = () => (props.value === null ? tr('Default') : thinkingLevelLabel(props.value));
   return (
     <Scroll
       testID="chat-thinking-slider"
       keyboardShouldPersistTaps="always"
       style={{ ...glassSurfaceStyle(22), width: '100%', maxWidth: 680, maxHeight: props.maxHeight }}
     >
-      <View
-        style={{
-          paddingHorizontal: 8,
-          flexDirection: props.horizontal ? 'row' : 'column',
-          alignItems: props.horizontal ? 'center' : 'stretch',
-          gap: props.horizontal ? 12 : 0,
-        }}
-      >
-        <Slider
-          min={0}
-          max={props.stops.length - 1}
-          step={1}
-          value={Math.max(0, props.stops.indexOf(props.value))}
-          accessibilityLabel={tr('Thinking level') + ' · ' + label(props.value)}
-          disabled={props.disabled}
-          style={props.horizontal ? { flex: 1, minWidth: 120 } : undefined}
-          trackStyle={{
-            height: spacing.rowMinHeight,
-            paddingHorizontal: 22,
-            justifyContent: 'center',
-          }}
-          indicatorStyle={{
-            height: 5,
-            borderRadius: 3,
-            backgroundColor: token('glass-slider-track'),
-          }}
-          rangeStyle={{ borderRadius: 3, backgroundColor: token('glass-accent') }}
-          thumbClass="focus-visible:ring-2"
-          thumbStyle={{
-            width: 22,
-            height: 22,
-            borderRadius: 11,
-            backgroundColor: token('glass-slider-thumb'),
-            borderColor: token('surface'),
-            borderWidth: 2,
-          }}
-          onChange={({ value }) => {
-            if (typeof value === 'number') props.onChange(props.stops[value]!);
-          }}
-          onChangeEnd={({ value }) => {
-            if (typeof value === 'number') props.onCommit(props.stops[value]!);
-          }}
-        />
-        <View
+      <View style={{ paddingHorizontal: 8, paddingVertical: 4 }}>
+        <Text
+          accessibilityElementsHidden
           style={{
-            flex: props.horizontal ? 2 : undefined,
-            flexDirection: 'row',
-            flexWrap: 'wrap',
+            ...type.subheadlineMedium,
+            color: token('glass-foreground'),
+            textAlign: 'center',
           }}
         >
-          <Each of={props.stops} key={(level) => level ?? ''}>
-            {(level) => (
-              <View
-                role="button"
-                accessibilityLabel={label(level())}
-                accessibilityState={{ selected: props.value === level() }}
-                disabled={props.disabled}
-                onPress={() => props.onCommit(level())}
-                activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
-                style={{
-                  flexGrow: 1,
-                  minWidth: spacing.rowMinHeight,
-                  minHeight: spacing.rowMinHeight,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  borderRadius: 16,
-                  paddingHorizontal: 5,
-                  backgroundColor:
-                    props.value === level() ? token('glass-action-bg') : 'transparent',
-                }}
-              >
-                <Text
-                  style={{
-                    ...type.caption,
-                    fontWeight: props.value === level() ? '700' : '500',
-                    color: token('glass-foreground'),
-                    textAlign: 'center',
-                  }}
-                >
-                  {label(level())}
-                </Text>
-              </View>
-            )}
-          </Each>
+          {label()}
+        </Text>
+        <View>
+          <Slider
+            min={0}
+            max={props.stops.length - 1}
+            step={1}
+            value={index()}
+            accessibilityLabel={tr('Thinking level') + ' · ' + label()}
+            disabled={props.disabled}
+            trackStyle={{
+              height: spacing.rowMinHeight,
+              paddingHorizontal: inset,
+              justifyContent: 'center',
+            }}
+            indicatorStyle={{
+              height: 24,
+              borderRadius: 12,
+              backgroundColor: token('glass-slider-track'),
+            }}
+            rangeStyle={{ borderRadius: 12, backgroundColor: token('glass-accent') }}
+            thumbClass="focus-visible:ring-2"
+            thumbStyle={{
+              ...glassSurfaceStyle(14),
+              width: 28,
+              height: 28,
+              backgroundColor: token('glass-slider-thumb'),
+              borderColor: token('glass-slider-thumb-edge'),
+            }}
+            onChange={({ value }) => {
+              if (typeof value === 'number') props.onChange(props.stops[value]!);
+            }}
+            onChangeEnd={({ value }) => {
+              if (typeof value === 'number') props.onCommit(props.stops[value]!);
+            }}
+          />
+          <Canvas
+            accessibilityElementsHidden
+            class="rtl:-scale-x-100"
+            style={{
+              position: 'absolute',
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+              pointerEvents: 'none',
+            }}
+            draw={(cx, { width, height }) => {
+              const active = index();
+              const last = props.stops.length - 1;
+              for (let i = 0; i <= last; i++) {
+                if (i === active) continue;
+                cx.fillStyle = token(i < active ? 'surface' : 'glass-muted');
+                cx.beginPath();
+                cx.arc(inset + ((width - 2 * inset) * i) / last, height / 2, 3, 0, Math.PI * 2);
+                cx.fill();
+              }
+            }}
+          />
         </View>
       </View>
     </Scroll>

@@ -2453,7 +2453,6 @@ export function ChatScreen(
                     value={thinkingLevel()}
                     disabled={modelLocked()}
                     maxHeight={Math.max(0, availableHeight() - composerHeight() - 12)}
-                    horizontal={windowSize().width - left() - right() >= 560}
                     onChange={(level) => previewThinking(context(), level)}
                     onCommit={(level) => commitThinking(context(), level)}
                     onClose={closeThinking}

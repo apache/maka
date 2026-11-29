@@ -3449,8 +3449,58 @@ async fn menu_stop_keeps_the_quoted_draft_for_sending_after_the_run_ends() {
     reply.resolve(queued_result("quote", 1));
 }
 
+// Drive the slider's track with the same touch packet UIKit sends, not a
+// synthetic press on the painted dot (the dots don't intercept gestures).
+fn tap_thinking_stop(app: &mut Headless, current: &str, fraction: f32) {
+    use nsh_core::{
+        EventKind, EventPayload, Point, PointerType, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
+    };
+
+    let thumb = app
+        .screen()
+        .id(&format!("label:Thinking level · {current}"))
+        .unwrap();
+    let nodes = app.screen().layout_nodes();
+    let node = |id| nodes.iter().find(|node| node.id == id).unwrap();
+    let rail = node(node(thumb).parent);
+    let track = node(rail.parent);
+    let page = Point::new(
+        rail.bounds.left() + rail.bounds.size.width * fraction,
+        rail.bounds.center().y,
+    );
+    let control = app.engine().control();
+    for phase in [TouchPhase::Start, TouchPhase::End] {
+        control.dispatch_event(
+            ROOT_ID,
+            EventKind::Touch,
+            EventPayload::Touch(Box::new(TouchEvent {
+                phase,
+                timestamp: if phase == TouchPhase::Start { 0. } else { 25. },
+                points: vec![TouchPoint {
+                    id: 0,
+                    target: track.id,
+                    path: vec![track.id],
+                    page,
+                    location: page - track.bounds.origin,
+                    changed: true,
+                    pointer_type: PointerType::Touch,
+                    pressure: TouchPoint::default_pressure(phase, true),
+                    tilt_x: 0.,
+                    tilt_y: 0.,
+                    coalesced: Vec::new(),
+                    eraser: false,
+                    barrel: false,
+                }],
+                activated: None,
+                modifiers: Default::default(),
+            })),
+        );
+    }
+    assert!(app.settle());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn thinking_slider_previews_steps_then_commits_and_rolls_back_a_rejected_tick() {
+async fn thinking_slider_taps_and_drags_on_one_rail_and_rolls_back_on_failure() {
     use nsh_core::geometry::Point;
 
     let mut backend = dock_model();
@@ -3465,7 +3515,8 @@ async fn thinking_slider_previews_steps_then_commits_and_rolls_back_a_rejected_t
     fx.choose_navigation("Thinking level");
     fx.app.wait_for(slider).unwrap();
     assert!(!fx.app.screen().matches("id:chat-details-scroll").unwrap());
-    fx.app.press("label:Minimal").unwrap();
+    assert!(!fx.app.screen().matches("role:button[Minimal]").unwrap());
+    tap_thinking_stop(&mut fx.app, "High", 2. / 3.);
     let (change, reply) = fx.call("selectBackend").await;
     assert_eq!(
         change["backend"],
@@ -3474,6 +3525,9 @@ async fn thinking_slider_previews_steps_then_commits_and_rolls_back_a_rejected_t
     );
     fx.app
         .wait_for("id:chat-thinking-accessory >> text:Minimal")
+        .unwrap();
+    fx.app
+        .wait_for("id:chat-thinking-slider >> text:Minimal")
         .unwrap();
     assert!(!fx.navigation_action("Thinking level").unwrap().enabled);
     reply.resolve(json!({"value":{"kind":"rejected","reason":"tools_unavailable"}}));
@@ -3560,7 +3614,7 @@ async fn thinking_drag_is_cancelled_when_observe_switches_models_mid_gesture() {
         fx.calls.try_recv().is_err(),
         "old drag committed on a replacement model"
     );
-    fx.app.press("label:Low").unwrap();
+    tap_thinking_stop(&mut fx.app, "Default", 0.5);
     let (change, reply) = fx.call("selectBackend").await;
     assert_eq!(change["backend"]["modelId"], "alternate");
     assert_eq!(change["backend"]["thinkingLevel"], "low");
@@ -3578,7 +3632,7 @@ async fn thinking_slider_can_return_to_the_host_default() {
     let x = |app: &Headless, label| app.screen().layout(label).unwrap().unwrap().bounds.origin.x;
     let first_stop = x(&fx.app, thumb);
 
-    fx.app.press("label:High").unwrap();
+    tap_thinking_stop(&mut fx.app, "Default", 1.);
     let (change, reply) = fx.call("selectBackend").await;
     assert_eq!(change["backend"]["thinkingLevel"], "high");
     fx.confirm_backend(reply, 2, change["backend"].clone());
@@ -3587,16 +3641,20 @@ async fn thinking_slider_can_return_to_the_host_default() {
 
     fx.app
         .wait_until("thinking save finished", Duration::from_secs(2), |screen| {
-            screen.enabled("label:Default").unwrap_or(false)
+            screen
+                .enabled("label:Thinking level · High")
+                .unwrap_or(false)
         })
         .unwrap();
-    fx.app.press("label:Default").unwrap();
+    tap_thinking_stop(&mut fx.app, "High", 0.);
     let (change, reply) = fx.call("selectBackend").await;
     assert_eq!(change["backend"], backend);
     fx.confirm_backend(reply, 3, change["backend"].clone());
     fx.app
         .wait_until("default saved", Duration::from_secs(2), |screen| {
-            screen.enabled("label:Default").unwrap_or(false)
+            screen
+                .enabled("label:Thinking level · Default")
+                .unwrap_or(false)
         })
         .unwrap();
     fx.app.wait_for(thumb).unwrap();
@@ -3613,7 +3671,7 @@ async fn single_explicit_thinking_level_still_offers_host_default() {
     fx.choose_navigation("Thinking level");
     fx.app.wait_for("label:Thinking level · High").unwrap();
 
-    fx.app.press("label:Default").unwrap();
+    tap_thinking_stop(&mut fx.app, "High", 0.);
     let (change, reply) = fx.call("selectBackend").await;
     assert_eq!(change["backend"], default);
     fx.confirm_backend(reply, 2, default);
@@ -4279,14 +4337,8 @@ async fn legacy_executor_alias_shows_its_effort_and_edits_the_canonical_model() 
         .wait_for("id:chat-thinking-accessory >> text:High")
         .unwrap();
     fx.choose_navigation("Thinking level");
-    let high = fx
-        .app
-        .screen()
-        .accessibility(Some("label:High"))
-        .unwrap()
-        .unwrap();
-    assert!(high.selected);
-    fx.app.press("label:Low").unwrap();
+    fx.app.wait_for("label:Thinking level · High").unwrap();
+    tap_thinking_stop(&mut fx.app, "High", 0.5);
     let (change, commit) = fx.call("selectBackend").await;
     assert_eq!(
         change["backend"],

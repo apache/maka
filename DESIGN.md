@@ -155,7 +155,7 @@ keyboard toolbar use the same material without pulling focus from the draft.
 | --- | --- | --- |
 | Send, Stop and Continue | Opaque press tint and an in-place glyph swap in the 36pt control inside the input pill (44pt touch target). A held press never changes its command. | Same |
 | Model and More | UIKit presents the menu. Telemetry refreshes do not replace menu actions. The model checkmark stays on the confirmed selection until save completes. | System setting |
-| Thinking capsule | Opens above the measured composer, without moving the draft or transcript. The thumb and tick follow each step immediately, including Default; failure restores the confirmed step. Changing model or connection ends the drag. Compact layout dismisses the capsule. | Same |
+| Thinking capsule | Opens above the measured composer, without moving the draft or transcript. Tap a dot or drag the glass thumb on one rail. The fill and current label follow each step immediately, including Default. Lift to save; failure restores the confirmed step. Changing model or connection ends the drag. Compact layout dismisses the capsule. | Same |
 | Usage & Details | Opens only from More, at one visible sheet height. Usage and speed update in place. | System setting |
 
 ### iOS chat: Session Goal
