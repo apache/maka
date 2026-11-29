@@ -19,39 +19,39 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { contracts } from '../../../../packages/plugin-sdk/src/contracts.ts';
-import facts from '../../../../plugins/agent/providers/data/catalog-facts.json' with {
-  type: 'json',
-};
 import { brandMark, brandSource, brandTint } from '../app/brandIcons.ts';
 
-test('every catalog preset and the native ChatGPT subscription resolve to artwork', () => {
-  for (const id of [...Object.keys(facts), 'chatgpt']) {
-    const mark = brandMark(id);
-    assert.notEqual(mark, 'provider', id);
-    assert.match(decodeURIComponent(brandSource(mark)), /<path\s/, id);
+test('custom relays and text-only integrations use the generic connection icon', () => {
+  for (const id of [
+    'openai-compatible',
+    'openai-responses-compatible',
+    'anthropic-compatible',
+    'github-copilot',
+    'githubcopilot',
+    'chatgpt',
+    'MiniMax-cn',
+    'claude-subscription',
+    'cloudflare-workers-ai',
+    'groq',
+    '__proto__',
+    'constructor',
+    '',
+  ]) {
+    assert.equal(brandMark(id), 'provider', id);
   }
-  assert.equal(brandMark('chatgpt'), brandMark('openai'));
 });
 
-test('external runtime identities resolve independently of model and connection names', () => {
-  const schema = contracts.agent.interface.methods.externalAgents.output;
-  for (const runtime of schema.$defs.AgentNativeRuntime.enum) {
-    assert.notEqual(brandMark(runtime, true), 'agent', runtime);
-  }
-  for (const id of ['unknown', '__proto__', 'constructor', '']) {
-    assert.equal(brandMark(id), 'provider');
-    assert.equal(brandMark(id, true), 'agent');
+test('runtime identities always use the agent icon, including names shared with providers', () => {
+  for (const id of ['codex', 'claude', 'antigravity', 'deepseek', 'unknown']) {
+    assert.equal(brandMark(id, true), 'agent', id);
   }
 });
 
-test('template artwork follows the active foreground, full-color marks retain their paints', () => {
-  for (const foreground of ['#1c1d1f', '#f0f1f3']) {
-    for (const id of ['openai', 'github-copilot', 'xai', 'openrouter', 'unknown']) {
-      assert.equal(brandTint(brandMark(id), foreground), foreground, id);
-    }
-    for (const id of ['google', 'anthropic', 'mistral']) {
-      assert.equal(brandTint(brandMark(id), foreground), undefined, id);
-    }
-  }
+test('retained providers resolve their own artwork and preserve the template paint policy', () => {
+  assert.equal(brandMark('google'), 'gemini');
+  assert.equal(brandMark('moonshot'), 'kimi');
+  assert.equal(brandMark('deepseek'), 'deepseek');
+  assert.notEqual(brandSource('provider'), brandSource('agent'));
+  assert.equal(brandTint(brandMark('moonshot'), '#eee'), '#eee');
+  assert.equal(brandTint(brandMark('google'), '#eee'), undefined);
 });
