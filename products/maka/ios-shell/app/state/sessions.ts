@@ -67,7 +67,13 @@ type SessionRetry =
 type SessionWindow =
   | { kind: 'ready'; snapshot: SessionSnapshot }
   | { kind: 'extending'; snapshot: SessionSnapshot }
-  | { kind: 'loadingHead'; snapshot?: SessionSnapshot; retry?: SessionRetry; extend: boolean }
+  | {
+      kind: 'loadingHead';
+      snapshot?: SessionSnapshot;
+      retry?: SessionRetry;
+      extend: boolean;
+      explicit: boolean;
+    }
   | (SessionRetry & { snapshot?: SessionSnapshot });
 
 const sessionsByHost = signal<Record<string, SessionWindow>>({});
@@ -106,7 +112,7 @@ export async function openHostBot(rootId: string, hostName: string): Promise<Sco
     undefined,
     rootId,
   );
-  await refreshHostSessions(rootId, hostName);
+  await refreshHostSessions(rootId, hostName, 'mutation');
   return { key: rootId + '::' + result.sessionId, rootId, hostName, session: observed.session };
 }
 
@@ -437,7 +443,7 @@ export function retryFailedSessions() {
   } of scopedWindows()) {
     const sub = activeSubscriptions.get(rootId);
     if (window.kind === 'failed' || window.kind === 'interrupted')
-      void refreshHostSessions(rootId, hostName, true);
+      void refreshHostSessions(rootId, hostName, 'retry');
     else if (sub && sub.catalogWatchError() !== null) watchSessionCatalog(rootId, hostName, sub);
   }
 }
@@ -451,14 +457,21 @@ function receiveCatalogHead(rootId: string, hostName: string, page: AgentSession
   if (
     holdsCatalog(rootId) &&
     window?.snapshot &&
-    window.kind !== 'loadingHead' &&
+    !(window.kind === 'loadingHead' && window.explicit) &&
     window.snapshot.catalog.revision !== page.revision
   ) {
     // A browse spans transport generations. Keep the last complete head apart
     // from its displayed predecessor until the reader leaves that window.
     pendingHeads.set(rootId, page);
-    if (window.kind === 'extending')
-      setWindow(rootId, { kind: 'ready', snapshot: window.snapshot });
+    if (window.kind === 'extending' || window.kind === 'loadingHead') {
+      const retry = window.kind === 'loadingHead' ? window.retry : undefined;
+      setWindow(
+        rootId,
+        retry?.extension
+          ? { ...retry, snapshot: window.snapshot }
+          : { kind: 'ready', snapshot: window.snapshot },
+      );
+    }
     return;
   }
   pendingHeads.delete(rootId);
@@ -486,10 +499,14 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
   );
 }
 
-export async function refreshHostSessions(rootId: string, hostName: string, retry = false) {
+export async function refreshHostSessions(
+  rootId: string,
+  hostName: string,
+  reason: 'background' | 'mutation' | 'retry' = 'background',
+) {
   const sub = activeSubscriptions.get(rootId);
   if (!sub) return;
-  if (retry) publishPendingHead(rootId);
+  const retry = reason === 'retry';
   watchSessionCatalog(rootId, hostName, sub);
   const request = {};
   sub.headRequest = request;
@@ -498,10 +515,11 @@ export async function refreshHostSessions(rootId: string, hostName: string, retr
     activeSubscriptions.get(rootId) === sub &&
     activeHostInfo(rootId)?.generation === sub.connectionGeneration;
   const previous = sessionsByHost()[rootId];
-  if (previous?.kind !== 'extending' && (retry || !previous?.snapshot || !holdsCatalog(rootId))) {
+  if (previous?.kind !== 'extending' || reason !== 'background') {
     const pending = pendingRetry(previous);
     setWindow(rootId, {
       kind: 'loadingHead',
+      explicit: reason !== 'background' || (previous?.kind === 'loadingHead' && previous.explicit),
       snapshot: previous?.snapshot,
       retry: retry ? undefined : pending,
       extend:
@@ -569,13 +587,13 @@ export async function togglePinSession(item: ScopedSession): Promise<boolean> {
       { rootId: item.rootId },
     );
     if (res.kind === 'revision_conflict') {
-      await refreshHostSessions(item.rootId, item.hostName);
+      await refreshHostSessions(item.rootId, item.hostName, 'mutation');
       throw new Error(tr('Refresh and try again.'));
     }
     if (res.kind === 'rejected')
       throw new Error(tr('Could not update the conversation.'), { cause: res.reason });
     hapticSelection();
-    await refreshHostSessions(item.rootId, item.hostName);
+    await refreshHostSessions(item.rootId, item.hostName, 'mutation');
     return true;
   } catch (cause) {
     hapticNotification('error');
@@ -601,13 +619,13 @@ export async function renameSession(item: ScopedSession, nextTitle: string): Pro
       { rootId: item.rootId },
     );
     if (res.kind === 'revision_conflict') {
-      await refreshHostSessions(item.rootId, item.hostName);
+      await refreshHostSessions(item.rootId, item.hostName, 'mutation');
       throw new Error(tr('Refresh and try again.'));
     }
     if (res.kind === 'rejected')
       throw new Error(tr('Could not update the conversation.'), { cause: res.reason });
     hapticNotification('success');
-    await refreshHostSessions(item.rootId, item.hostName);
+    await refreshHostSessions(item.rootId, item.hostName, 'mutation');
     return true;
   } catch (cause) {
     hapticNotification('error');
@@ -629,7 +647,7 @@ export async function deleteSession(item: ScopedSession): Promise<boolean> {
       { rootId: item.rootId },
     );
     if (res.kind === 'revision_conflict') {
-      await refreshHostSessions(item.rootId, item.hostName);
+      await refreshHostSessions(item.rootId, item.hostName, 'mutation');
       throw new Error(tr('Refresh and try again.'));
     }
     if (res.kind !== 'removed')
@@ -637,7 +655,7 @@ export async function deleteSession(item: ScopedSession): Promise<boolean> {
         cause: res.kind === 'rejected' ? res.reason : res.kind,
       });
     hapticNotification('warning');
-    await refreshHostSessions(item.rootId, item.hostName);
+    await refreshHostSessions(item.rootId, item.hostName, 'mutation');
     return true;
   } catch (cause) {
     hapticNotification('error');
@@ -754,7 +772,7 @@ export async function createHostSession(params: {
     throw new Error(tr('Could not open the conversation.'), { cause: res.reason });
   const session = res.session;
   const hostName = hostById(params.rootId)?.hostName ?? params.rootId;
-  await refreshHostSessions(params.rootId, hostName);
+  await refreshHostSessions(params.rootId, hostName, 'mutation');
   return {
     key: params.rootId + '::' + session.id,
     rootId: params.rootId,
