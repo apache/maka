@@ -51,7 +51,7 @@ const WORDS: usize = 20;
 const RECORD_BYTES: usize = WORDS * 8;
 type Record = [u64; WORDS];
 #[derive(Clone, Copy, Default)]
-struct List {
+pub(super) struct List {
     offset: u64,
     len: usize,
 }
@@ -650,33 +650,17 @@ impl Builder {
             preserve_decisions(&store, record, original, &budget, &self.cancellation).await?;
         }
         let recipe = MessageRecipe::decode(&store, record).await?;
-        let description = super::measure_source::describe_backed(
-            recipe,
-            &budget,
-            self.store.owner.clone(),
-            &self.cancellation,
-            &store,
-        )
-        .await?;
-        let names = index_identifiers(
-            &store,
-            description.local_tool_names.as_ref(),
-            &budget,
-            &self.cancellation,
-        )
-        .await?;
-        let settled = index_identifiers(
-            &store,
-            description.settled_tool_call_ids.as_ref(),
-            &budget,
-            &self.cancellation,
-        )
-        .await?;
+        let description =
+            super::measure_source::describe_backed(&recipe, &budget, &self.cancellation, &store)
+                .await?;
+        let names = description.local_tool_names;
+        let settled = description.settled_tool_call_ids;
         record[6] = names.offset;
         record[7] = names.len as u64;
         record[8] = settled.offset;
         record[9] = settled.len as u64;
-        let message_role = role(record[2])?;
+        let description = description.measurement;
+        let message_role = description.role;
         if message_role != MessageRole::System {
             self.last_non_system_stable = Some(
                 matches!(message_role, MessageRole::User | MessageRole::Tool)

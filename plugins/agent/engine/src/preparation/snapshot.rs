@@ -773,7 +773,7 @@ mod tests {
     use base64::Engine as _;
     use maka_agent_facts::model::prompt_source::source::{
         ByteCursor, ByteSource, ContentRecipe, MediaSource, ReadSource, SourceBudget, TextEncoding,
-        TextSource,
+        TextSource, text,
     };
     use maka_event_log::{
         RootStore,
@@ -781,7 +781,7 @@ mod tests {
     };
     use maka_model::{
         PreparationPolicy,
-        prompt::{ContentPart, FileData, Message},
+        prompt::{AssistantPart, ContentPart, FileData, Message, ToolOutput},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -911,6 +911,131 @@ mod tests {
         effects.settle().await.unwrap();
         lease.finish();
         std::fs::rename(renamed, marker).unwrap();
+        root.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restored_tool_identifiers_keep_message_order_and_filtering() {
+        let (_dir, root, lease, _effects) = open_io().await;
+        let resources = ModelPreparationResources::new(PreparationPolicy::default()).unwrap();
+        let cancel = CancellationToken::new();
+        let io = PreparationIo::new(&lease.store()).unwrap();
+        let stage = staging(&resources, 0, &cancel).await.unwrap();
+        let arena = CaptureArena::new(io.clone(), None).await.unwrap();
+        let mut builder = Builder::new(
+            arena.clone(),
+            resources.clone(),
+            stage.preparation.clone(),
+            cancel.clone(),
+        )
+        .unwrap();
+
+        let call = |id: &str, name: &str, provider_executed| AssistantPart::ToolCall {
+            tool_call_id: id.into(),
+            tool_name: name.into(),
+            input: serde_json::json!({}).into(),
+            provider_executed,
+            provider_options: None,
+        };
+        let assistant = Message::Assistant {
+            content: vec![
+                call("call-z", "lookup_z", None),
+                call("call-provider", "lookup_provider", Some(true)),
+                AssistantPart::ToolResult {
+                    tool_call_id: "call-provider".into(),
+                    tool_name: "lookup_provider".into(),
+                    output: ToolOutput::Text("provider output".into()),
+                    provider_options: None,
+                },
+                call("call-a", "lookup_a", Some(false)),
+            ],
+            provider_options: None,
+        };
+        let Message::Tool { mut content, .. } =
+            Message::tool("call-z", "lookup_z", ToolOutput::Text("z".into()))
+        else {
+            unreachable!();
+        };
+        for message in [
+            Message::notification("call-z", "progress"),
+            Message::tool("call-a", "lookup_a", ToolOutput::Text("a".into())),
+        ] {
+            let Message::Tool { content: parts, .. } = message else {
+                unreachable!();
+            };
+            content.extend(parts);
+        }
+        let tool = Message::Tool {
+            content,
+            provider_options: None,
+        };
+        for message in [&assistant, &tool] {
+            builder.append(message.clone(), false).await.unwrap();
+        }
+        let captured = builder.finish_captured().await.unwrap();
+        let restored = canonical_prompt::restore(
+            arena.clone(),
+            resources.clone(),
+            captured.layout.clone(),
+            Arc::from([]),
+        )
+        .await
+        .unwrap();
+        let context = restored.breakdown();
+        assert_eq!(context.assistant.content_bytes, 67);
+        assert_eq!(context.assistant.estimated_tokens, 104);
+        assert_eq!(context.tool.content_bytes, 30);
+        assert_eq!(context.tool.estimated_tokens, 77);
+        {
+            let work = resources.acquire_work().await.unwrap();
+            let budget = work.budget();
+            let source = restored.recipes().unwrap();
+            let mut metadata = source.open_metadata(0);
+            let mut recipes = source.open(0);
+            for (message, names, settled) in [
+                (
+                    assistant,
+                    &["lookup_z", "lookup_a"][..],
+                    &["call-provider"][..],
+                ),
+                (tool, &[][..], &["call-z", "call-a"][..]),
+            ] {
+                let metadata = metadata.next().await.unwrap().unwrap();
+                for (list, expected) in [
+                    (metadata.local_tool_names, names),
+                    (metadata.settled_tool_call_ids, settled),
+                ] {
+                    let mut ids = list.open(0);
+                    for value in expected {
+                        let id = ids.next().await.unwrap().unwrap();
+                        assert_eq!(
+                            read_source_bytes(&text::bytes(id.text, budget.clone()), &budget)
+                                .await
+                                .unwrap(),
+                            value.as_bytes()
+                        );
+                        assert_eq!(id.identity, <[u8; 32]>::from(Sha256::digest(value)));
+                    }
+                    assert!(ids.next().await.unwrap().is_none());
+                }
+                let recipe = recipes.next().await.unwrap().unwrap();
+                let mut json = Vec::new();
+                crate::history::serialize_source::message(
+                    &recipe,
+                    &budget,
+                    &cancel,
+                    &mut |bytes| json.write_all(bytes),
+                    &mut |_, _| unreachable!(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(serde_json::from_slice::<Message>(&json).unwrap(), message);
+            }
+        }
+        drop((restored, captured, stage));
+        arena.close().await.unwrap();
+        drop((arena, io));
+        lease.finish();
         root.close().await.unwrap();
     }
 

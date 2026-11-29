@@ -18,7 +18,10 @@
  */
 
 //! Streaming logical commitments and per-term context accounting.
-use super::frozen::{Items, MessageDescriptor};
+use super::{
+    canonical_prompt::{IdentifierBuilder, List, Store},
+    frozen::{Items, MessageDescriptor},
+};
 use maka_agent_facts::{
     context::{ContextBucket, PreparedContextBreakdown},
     model::prompt_source::source::*,
@@ -248,29 +251,11 @@ impl Measure<'_> {
     }
 }
 
-enum Identifiers {
-    Resident {
-        values: Vec<IdentifiedText>,
-        owner: Arc<dyn Send + Sync>,
-    },
-    Backed(super::canonical_prompt::IdentifierBuilder),
+enum Identifiers<'a> {
+    Resident(&'a mut Vec<IdentifiedText>),
+    Backed(&'a mut IdentifierBuilder),
 }
-impl Identifiers {
-    async fn new(
-        capacity: usize,
-        owner: Arc<dyn Send + Sync>,
-        store: Option<&super::canonical_prompt::Store>,
-    ) -> io::Result<Self> {
-        Ok(match store {
-            Some(store) => Self::Backed(
-                super::canonical_prompt::IdentifierBuilder::new(store.clone(), capacity).await?,
-            ),
-            None => Self::Resident {
-                values: Vec::with_capacity(capacity),
-                owner,
-            },
-        })
-    }
+impl Identifiers<'_> {
     async fn push(
         &mut self,
         value: IdentifiedText,
@@ -278,44 +263,98 @@ impl Identifiers {
         cancel: &CancellationToken,
     ) -> io::Result<()> {
         match self {
-            Self::Resident { values, .. } => {
+            Self::Resident(values) => {
                 values.push(value);
                 Ok(())
             }
             Self::Backed(writer) => writer.push(value, budget, cancel).await,
         }
     }
-    fn finish(self) -> Arc<dyn RecipeSource<IdentifiedText>> {
-        match self {
-            Self::Resident { values, owner } => Arc::new(Items::new(values, owner)),
-            Self::Backed(writer) => writer.finish(),
-        }
+}
+
+fn part_capacity(recipe: &MessageRecipe) -> usize {
+    match recipe {
+        MessageRecipe::Assistant { content, .. } => content.len(),
+        MessageRecipe::Tool { content, .. } => content.len(),
+        _ => 0,
     }
 }
+
+pub(super) struct MessageMeasurement {
+    pub role: MessageRole,
+    pub last_is_tool_result: bool,
+    pub is_native_checkpoint: bool,
+    pub breakdown: PreparedContextBreakdown,
+    pub commitment: [u8; 32],
+}
+
+pub(super) struct BackedDescription {
+    pub measurement: MessageMeasurement,
+    pub local_tool_names: List,
+    pub settled_tool_call_ids: List,
+}
+
 pub(crate) async fn describe(
     recipe: MessageRecipe,
     budget: &Arc<dyn SourceBudget>,
     owner: Arc<dyn Send + Sync>,
     cancellation: &CancellationToken,
 ) -> io::Result<MessageDescriptor> {
-    describe_with(recipe, budget, owner, cancellation, None).await
+    let capacity = part_capacity(&recipe);
+    let mut names = Vec::with_capacity(capacity);
+    let mut settled = Vec::with_capacity(capacity);
+    let measurement = describe_with(
+        &recipe,
+        budget,
+        cancellation,
+        Identifiers::Resident(&mut names),
+        Identifiers::Resident(&mut settled),
+    )
+    .await?;
+    Ok(MessageDescriptor {
+        recipe,
+        role: measurement.role,
+        last_is_tool_result: measurement.last_is_tool_result,
+        is_native_checkpoint: measurement.is_native_checkpoint,
+        local_tool_names: Arc::new(Items::new(names, owner.clone())),
+        settled_tool_call_ids: Arc::new(Items::new(settled, owner)),
+        breakdown: measurement.breakdown,
+        logical_identity: hex::encode(measurement.commitment).into(),
+        commitment: measurement.commitment,
+    })
 }
+
 pub(super) async fn describe_backed(
-    recipe: MessageRecipe,
+    recipe: &MessageRecipe,
     budget: &Arc<dyn SourceBudget>,
-    owner: Arc<dyn Send + Sync>,
     cancellation: &CancellationToken,
-    store: &super::canonical_prompt::Store,
-) -> io::Result<MessageDescriptor> {
-    describe_with(recipe, budget, owner, cancellation, Some(store)).await
+    store: &Store,
+) -> io::Result<BackedDescription> {
+    let capacity = part_capacity(recipe);
+    let mut names = IdentifierBuilder::new(store.clone(), capacity).await?;
+    let mut settled = IdentifierBuilder::new(store.clone(), capacity).await?;
+    let measurement = describe_with(
+        recipe,
+        budget,
+        cancellation,
+        Identifiers::Backed(&mut names),
+        Identifiers::Backed(&mut settled),
+    )
+    .await?;
+    Ok(BackedDescription {
+        measurement,
+        local_tool_names: names.finish(),
+        settled_tool_call_ids: settled.finish(),
+    })
 }
+
 async fn describe_with(
-    recipe: MessageRecipe,
+    recipe: &MessageRecipe,
     budget: &Arc<dyn SourceBudget>,
-    owner: Arc<dyn Send + Sync>,
     cancellation: &CancellationToken,
-    store: Option<&super::canonical_prompt::Store>,
-) -> io::Result<MessageDescriptor> {
+    mut local_tool_names: Identifiers<'_>,
+    mut settled: Identifiers<'_>,
+) -> io::Result<MessageMeasurement> {
     let mut measure = Measure {
         hash: Sha256::new(),
         bucket: ContextBucket::default(),
@@ -326,16 +365,9 @@ async fn describe_with(
     measure.marker(b"maka.logical-message");
     measure.counts.messages = 1;
     measure.bucket.estimated_tokens = 16;
-    let part_capacity = match &recipe {
-        MessageRecipe::Assistant { content, .. } => content.len(),
-        MessageRecipe::Tool { content, .. } => content.len(),
-        _ => 0,
-    };
-    let mut local_tool_names = Identifiers::new(part_capacity, owner.clone(), store).await?;
-    let mut settled = Identifiers::new(part_capacity, owner, store).await?;
     let mut last_is_tool_result = false;
     let mut is_native_checkpoint = false;
-    let role = match &recipe {
+    let role = match recipe {
         MessageRecipe::System {
             content,
             provider_options,
@@ -474,16 +506,11 @@ async fn describe_with(
         MessageRole::Assistant => &mut breakdown.assistant,
         MessageRole::Tool => &mut breakdown.tool,
     } = measure.bucket;
-    let commitment: [u8; 32] = measure.hash.finalize().into();
-    Ok(MessageDescriptor {
-        recipe,
+    Ok(MessageMeasurement {
         role,
         last_is_tool_result,
         is_native_checkpoint,
-        local_tool_names: local_tool_names.finish(),
-        settled_tool_call_ids: settled.finish(),
         breakdown,
-        logical_identity: hex::encode(commitment).into(),
-        commitment,
+        commitment: measure.hash.finalize().into(),
     })
 }
