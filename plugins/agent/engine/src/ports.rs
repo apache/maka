@@ -118,10 +118,6 @@ pub enum ToolValidation {
     Denied { rejection: ToolRejection },
     Blocked(BlockerKind),
 }
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Dispatch transfers committed evidence and original replies without a separate allocation"
-)]
 pub enum DispatchOutcome {
     /// Original worker already committed its evidence, even if this observer was dropped.
     Recorded {
