@@ -234,7 +234,8 @@ platform（`sdkmanager "platforms;android-36"`）：
 ### 权限
 
 manifest 会声明 NSH 自身功能需要的权限：`INTERNET`，[`network()`](./device-and-environment.md#网络) 用的 `ACCESS_NETWORK_STATE`，[通知](./sandbox-and-capabilities.md#notifications)用的 `POST_NOTIFICATIONS`，web view 的 `media`
-用的 `RECORD_AUDIO` 和 `CAMERA`。`android.permissions` 用来添加其他权限，供应用或扩展中直接调用 Android 的代码使用：不带点的名字是
+用的 `RECORD_AUDIO` 和 `CAMERA`，以及在 Android 13 之前让运行时注册的接收器只对应用自己开放的签名级权限
+`<package>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`（与 androidx 同名）。`android.permissions` 用来添加其他权限，供应用或扩展中直接调用 Android 的代码使用：不带点的名字是
 Android 自己的权限（`android.permission.<NAME>`），带点的名字按原样写入。
 
 ```json
@@ -545,11 +546,30 @@ flatpak run io.github.example.Counter
 AppImage 包含 NSH，但不包含 GTK 4 和 WebKitGTK；AppImage 启动后没有窗口，说明系统缺少它们，Flatpak 会自带。发布到
 Flathub：见[发布](./publish.md#publish-to-flathub)。
 
+### Debian 与 RPM 包
+
+```sh
+nsh package --target linux --format deb
+nsh package --target linux --format rpm
+```
+
+在目录和归档之外写出 `.nsh/out/<name>_<version>_<arch>.deb`（Debian、Ubuntu）或 `.nsh/out/<name>-<version>-1.<arch>.rpm`
+（Fedora、openSUSE），不需要安装其他工具。`<name>` 是小写的应用名；预发布版本（`1.2.0-beta.1`）写成 `1.2.0~beta.1`，两种包管理器都把它排在
+`1.2.0` 之前。包把应用装到 `/usr/lib/<id>`，从 `/usr/bin` 链接可执行文件，并把桌面条目、256×256 图标和 AppStream metainfo 装到
+`/usr/share` 下。包依赖 GTK 4 和 WebKitGTK 6.0（`libgtk-4-1`、`libwebkitgtk-6.0-4`；`gtk4`、`webkitgtk6.0`），包管理器会一并安装：
+
+```sh
+sudo apt install ./counter_1.0.0_amd64.deb
+sudo dnf install ./counter-1.0.0-1.x86_64.rpm
+```
+
+描述、主页、许可证和维护者与 metainfo 一样来自 `store` 部分。包没有签名：用户添加你的软件源而不是下载文件时，用 `rpm --addsign` 签名 `.rpm`，并从签名的软件源发布两种包。
+
 ### 分发
 
 `nsh package --target linux` 把应用写成一个目录及其 `.tar.gz`，附带桌面条目和图标。你把归档上传到你的网站或 GitHub Release，用户解压并安装桌面条目；[应用更新](./app-updates.md)让已安装的副本保持最新。
 
-`--format appimage` 和 `--format flatpak` 还会写出 AppImage 和 Flatpak（见[上文](#appimage-and-flatpak)）；`nsh package` 目前还不能写出 `.deb` 或 `.rpm` 包。发布到 Flathub 见[发布](./publish.md#publish-to-flathub)。
+`--format appimage` 和 `--format flatpak` 还会写出 AppImage 和 Flatpak（见[上文](#appimage-and-flatpak)），`--format deb` 和 `--format rpm` 写出 Debian 和 RPM 包（见[上文](#debian-and-rpm-packages)）。发布到 Flathub 见[发布](./publish.md#publish-to-flathub)。
 
 #### 首次发布之前
 
