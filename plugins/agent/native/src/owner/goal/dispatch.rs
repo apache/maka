@@ -73,6 +73,10 @@ impl Owner {
     async fn tick_goals(self: &Arc<Self>) -> Result<(Option<u64>, Vec<String>), String> {
         use maka_goal::goal::Scheduled;
         let _gate = self.goals.gate.lock().await;
+        // The ready check (`<= loaded_at`) and `next_deadline` (`> loaded_at`)
+        // must stay complementary so a deadline crossed during this tick is
+        // re-scheduled instead of being dropped.
+        let loaded_at = now();
         let index = self.goals.repository.schedule().await.map_err(reason)?;
         let waiting: Vec<_> = index
             .sessions
@@ -97,7 +101,7 @@ impl Owner {
             }
             let ready = match entry {
                 Scheduled::Ready => true,
-                Scheduled::Due { at } => at <= now(),
+                Scheduled::Due { at } => at <= loaded_at,
                 Scheduled::Waiting { run, stop } => stop || finished.contains(&run),
             };
             if !ready {
@@ -117,17 +121,7 @@ impl Owner {
             !index.sessions.is_empty() || !errors.is_empty(),
             Ordering::Release,
         );
-        Ok((
-            index
-                .sessions
-                .values()
-                .filter_map(|entry| match entry {
-                    Scheduled::Due { at } if *at > now() => Some(*at),
-                    _ => None,
-                })
-                .min(),
-            errors,
-        ))
+        Ok((index.next_deadline(loaded_at), errors))
     }
     async fn tick_goal(self: &Arc<Self>, mut saved: Saved<BackgroundGrant>) -> Result<(), String> {
         let session = saved.goal.session_id.clone();
