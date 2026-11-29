@@ -567,16 +567,12 @@ impl HostBridge {
                             Err(err) => call.reply(Err(err)),
                         }
                     } else if name == "ios.hostMutate" {
-                        let chat_mutation = data["endpoint"]
-                            .as_str()
-                            .zip(data["method"].as_str())
-                            .is_some_and(|(endpoint, method)| is_chat_mutation(endpoint, method));
                         let result = match bridge.mutate(data, Some(&call)).await {
                             Ok(value) => Ok(value),
-                            Err(MutationFailure::NotSubmitted(detail)) if chat_mutation => {
+                            Err(MutationFailure::NotSubmitted(detail)) => {
                                 Ok(json!({"notSubmitted": detail}))
                             }
-                            Err(MutationFailure::NotSubmitted(detail) | MutationFailure::Unconfirmed(detail)) => Err(detail),
+                            Err(MutationFailure::Unconfirmed(detail)) => Err(detail),
                         };
                         call.reply(result);
                     } else {
@@ -636,6 +632,15 @@ enum MutationFailure {
 impl From<String> for MutationFailure {
     fn from(cause: String) -> Self {
         Self::NotSubmitted(cause)
+    }
+}
+
+impl From<RemoteClientError> for MutationFailure {
+    fn from(cause: RemoteClientError) -> Self {
+        match cause {
+            RemoteClientError::MutationNotExecuted => Self::NotSubmitted(error(cause)),
+            _ => Self::Unconfirmed(error(cause)),
+        }
     }
 }
 
@@ -1006,9 +1011,9 @@ impl Bridge {
                     "remote Host mutation cleanup failed (operation {})",
                     reference["operation"]
                 );
-                result.map_err(|cause| MutationFailure::Unconfirmed(error(cause)))?
+                result.map_err(MutationFailure::from)?
             }
-            result => result.map_err(|cause| MutationFailure::Unconfirmed(error(cause)))?,
+            result => result.map_err(MutationFailure::from)?,
         };
         Ok(json!({"value": value}))
     }
@@ -2645,7 +2650,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             let (generation, session, _anchor) = progress_host(bridge, &listener, "root").await;
-            for method in ["continueRun", "stop"] {
+            for method in ["continueRun", "stop", "changeGoal"] {
                 let data = json!({"rootId":"root","generation":generation,"endpoint":"agent",
                     "method":method,"input":{"sessionId":"chat","runId":"run","sourceRunId":"run"}});
                 bridge.channel.send("test.mutate", data.clone()).unwrap();
@@ -2668,6 +2673,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn known_non_execution_is_retryable_after_confirm() {
+        let (_dir, host, _app, mut events) =
+            progress_fixture(PROGRESS_ACK_STALL_TIMEOUT, CHAT_MUTATION_TIMEOUT);
+        let bridge = &host.bridge;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (generation, session, _anchor) = progress_host(bridge, &listener, "root").await;
+            for method in ["send", "changeGoal"] {
+                bridge.channel.send("test.mutate", json!({
+                    "rootId":"root","generation":generation,"endpoint":"agent","method":method,
+                    "input":{"sessionId":"chat"},
+                })).unwrap();
+                let (_, mut call) = open_rpc(&listener, session).await;
+                let reference = prepare_mutation(&mut call).await;
+                send_frame(&mut call, json!({
+                    "kind":"mutation","cleanup":{"Ok":null},
+                    "reply":{"reference":reference,"receipt":{"kind":"recorded",
+                        "outcome":{"kind":"not_executed","proof":{"kind":"provider_prevented_before_start"}}}},
+                })).await;
+                let reply = events.recv().await.unwrap();
+                assert!(reply["reply"]["notSubmitted"].is_string(), "{reply}");
+                assert!(reply.get("error").is_none(), "{reply}");
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn chat_controls_losing_the_connection_after_confirm_have_no_retryable_receipt() {
         let (_dir, host, _app, mut events) =
             progress_fixture(PROGRESS_ACK_STALL_TIMEOUT, CHAT_MUTATION_TIMEOUT);
@@ -2675,7 +2707,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             let (generation, session, _anchor) = progress_host(bridge, &listener, "root").await;
-            for method in ["continueRun", "stop"] {
+            for method in ["continueRun", "stop", "changeGoal"] {
                 bridge.channel.send("test.mutate", json!({
                     "rootId":"root","generation":generation,"endpoint":"agent","method":method,
                     "input":{"sessionId":"chat","runId":"run","sourceRunId":"run"},

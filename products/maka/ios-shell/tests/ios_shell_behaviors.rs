@@ -730,7 +730,7 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         let rejected = driver.batch(json!([["ios.hostMutate", {
             "rootId":b_id, "endpoint":"web","method":"save","input":{}, "secret":secret
         }]])).await;
-        assert!(rejected[0]["error"].as_str().unwrap().contains("does not accept a secret"));
+        assert!(rejected[0]["ok"]["notSubmitted"].as_str().unwrap().contains("does not accept a secret"));
         let saved = driver.call("ios.hostMutate", json!({
             "rootId":b_id, "generation":state["connections"][&b_id]["connection"]["generation"],
             "endpoint":"web", "method":"saveKey", "secret":secret,
@@ -750,9 +750,9 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         let mut unpinned = save(&a_id);
         unpinned.as_object_mut().unwrap().remove("generation");
         let rejected = driver.batch(json!([["ios.hostMutate", unpinned]])).await;
-        assert!(rejected[0]["error"].as_str().unwrap().contains("require a connection generation"));
+        assert!(rejected[0]["ok"]["notSubmitted"].as_str().unwrap().contains("require a connection generation"));
         let rejected = driver.batch(json!([["ios.hostMutate", save(&a_id)]])).await;
-        assert!(rejected[0]["error"].as_str().unwrap().contains("anchor no longer matches UI"));
+        assert!(rejected[0]["ok"]["notSubmitted"].as_str().unwrap().contains("anchor no longer matches UI"));
 
         assert_eq!(driver.call("ios.unsubscribe", a_handle.clone()).await["cancelled"], false);
         assert_eq!(items.recv().await.unwrap()["rootId"], a_id);
@@ -3268,7 +3268,9 @@ impl ComposerDockFixture {
                 "generation":data["generation"].as_u64().unwrap()+10});
             call.resolve(handle.clone());
             if data["method"] == "watch" {
-                watch_tx.send(handle).unwrap();
+                let mut watched = handle;
+                watched["input"] = data["input"].clone();
+                watch_tx.send(watched).unwrap();
             } else if data["method"] == "watchGoal" {
                 goal_tx.send(handle).unwrap();
             } else if anchor && data["input"]["scope"]["kind"] == "side_questions" {
@@ -8155,6 +8157,7 @@ struct SideChatFixture {
     subscriptions: mpsc::UnboundedReceiver<Value>,
     unsubscribed: mpsc::UnboundedReceiver<Value>,
     main_removed: Arc<std::sync::atomic::AtomicBool>,
+    main_archived: Arc<std::sync::atomic::AtomicBool>,
     hold_side_observe: Arc<std::sync::atomic::AtomicBool>,
     side_observations: mpsc::UnboundedReceiver<(HostCall, Value)>,
     backend: Arc<std::sync::Mutex<Value>>,
@@ -8318,6 +8321,8 @@ fn side_chat_fixture_with_history(
     let observed_backend = backend.clone();
     let main_removed = Arc::new(AtomicBool::new(missing_main));
     let removed = main_removed.clone();
+    let main_archived = Arc::new(AtomicBool::new(false));
+    let archived = main_archived.clone();
     let hold_side_observe = Arc::new(AtomicBool::new(false));
     let hold = hold_side_observe.clone();
     let (observe_tx, side_observations) = mpsc::unbounded_channel();
@@ -8346,7 +8351,7 @@ fn side_chat_fixture_with_history(
         let missing_main = removed.load(Ordering::Relaxed);
         let main = json!({"id":"main","title":"Main Chat","kind":"agent","activity":"idle",
             "branch":null,"parentSessionId":null,"workspace":{"path":main_workspace},"revision":2,
-            "backend":backend});
+            "backend":backend,"archived":archived.load(Ordering::Relaxed)});
         let room = json!({"id":"room","title":"Room Chat","kind":"room","activity":"idle",
             "branch":null,"parentSessionId":null,"workspace":{"path":"/work"},"revision":1});
         let saved = side_session("saved", "Saved side question", &backend);
@@ -8499,6 +8504,7 @@ fn side_chat_fixture_with_history(
         subscriptions,
         unsubscribed,
         main_removed,
+        main_archived,
         hold_side_observe,
         side_observations,
         backend,
@@ -11583,6 +11589,14 @@ async fn approval_actions_match_the_scope_shown_and_fail_closed_for_future_grant
                 let actions = frame(&app, "id:review-actions");
                 assert!(frame_bottom(frame(&app, input)) < actions.origin.y);
             }
+            app.compose(input, "未确认").unwrap();
+            assert!(app.press("label:Submit Answer").is_err());
+            assert!(
+                rx.try_recv().is_err(),
+                "marked text must not reach the Host"
+            );
+            app.compose(input, "").unwrap();
+            app.clear(input).unwrap();
             app.type_text(input, "Include upgrade notes").unwrap();
             let submit = if inline {
                 "label:Submit Answer"
@@ -14103,4 +14117,104 @@ async fn goal_sheet_can_reconnect_only_the_watch_without_losing_or_submitting_a_
     assert_eq!(input["tokenBudget"], 3400);
     fx.goal_commit(call, goal_record("active", 1)).await;
     fx.app.wait_for("text:Goal Details").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_chats_by_deep_link_dismisses_the_goal_editor() {
+    let mut fx = side_chat_fixture(false, false);
+    fx.open_main();
+    let sub = fx.subscription("watchGoal", None).await;
+    fx.goal_frame(&sub, goal_view(Value::Null));
+    let modals = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let mounted = modals.clone();
+    fx.app.observe(move |_, batch| {
+        for item in &batch.items {
+            match item {
+                nsh_core::MountItem::Create {
+                    id,
+                    kind: nsh_core::ViewKind::Modal,
+                } => {
+                    mounted.lock().unwrap().insert(*id);
+                }
+                nsh_core::MountItem::Delete { id } => {
+                    mounted.lock().unwrap().remove(id);
+                }
+                _ => {}
+            }
+        }
+    });
+    open_goal(&mut fx.app, "New Goal…");
+    assert!(
+        !modals.lock().unwrap().is_empty(),
+        "Goal must own a native modal"
+    );
+    enter_goal_text(
+        &mut fx.app,
+        "goal-objective",
+        "Keep the destination visible",
+    );
+    fx.app.send_url_scheme("maka://settings");
+    fx.app.wait_for("label:Computer: Host").unwrap();
+    assert!(!fx.app.screen().matches("id:goal-objective").unwrap());
+    assert!(
+        modals.lock().unwrap().is_empty(),
+        "UIKit modal must be destroyed on route departure"
+    );
+    assert!(fx.mutations.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archived_chat_keeps_goal_details_read_only() {
+    let mut fx = side_chat_fixture(false, false);
+    fx.main_archived
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fx.open_main();
+    let sub = fx.subscription("watchGoal", None).await;
+    fx.goal_frame(&sub, goal_view(Value::Null));
+    fx.app.press("label:More").unwrap();
+    assert!(fx.app.choose_menu_item("New Goal…").is_err());
+    fx.app.close_menu().unwrap();
+    fx.goal_frame(&sub, goal_view(goal_record("paused", 1)));
+    open_goal(&mut fx.app, "Goal Details…");
+    assert!(!fx.app.screen().enabled("id:goal-toggle").unwrap());
+    assert!(!fx.app.screen().enabled("id:goal-edit-budget").unwrap());
+    assert!(fx.mutations.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_watch_does_not_wait_for_queue_or_skip_unread_history() {
+    use std::sync::atomic::Ordering;
+    let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    fx.observation.lock().unwrap()["through"] = json!(50);
+    fx.hold_queue.store(true, Ordering::SeqCst);
+    fx.app
+        .send_host_event("ios.hostState", dock_host(2))
+        .unwrap();
+    let (_, held_queue) = fx.call("queue").await;
+    let watch = fixture_recv(&mut fx.watches).await;
+    assert_eq!(
+        watch["input"]["after"], 1,
+        "the replay cursor must follow rendered history, not the newer observe fence"
+    );
+    held_queue.resolve(json!({"value":empty_queue()}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_composer_preserves_a_line_at_accessibility_text_sizes() {
+    let mut fx = ComposerDockFixture::start(Value::Null, dock_model(), empty_queue()).await;
+    landscape(&mut fx.app);
+    landscape_keyboard(&mut fx.app);
+    fx.app
+        .type_text("label:Message composer", "A readable line")
+        .unwrap();
+    for scale in [2., 3.] {
+        fx.app
+            .set_environment("accessibility text", |env| env.font_scale = scale)
+            .unwrap();
+        let input = frame(&fx.app, "label:Message composer");
+        assert!(input.size.height >= px(22. * scale), "{input:?} at {scale}");
+        let capsule = frame(&fx.app, "id:chat-composer-input");
+        assert!(input.origin.y >= capsule.origin.y);
+        assert!(frame_bottom(input) <= frame_bottom(capsule));
+    }
 }

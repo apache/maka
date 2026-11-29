@@ -1520,13 +1520,14 @@ export function createConversationController(
 
   const startWatch = (gen: number) => {
     stopWatch();
+    const fence = historyFence();
     const subId = 'watch:' + rootId + ':' + sessionId + ':' + String(++watchSeq);
     stopSubscription = watchHost<AgentDeliveryPage>(
       rootId,
       gen,
       subId,
       'watch',
-      { sessionId, after: lastThrough ?? 0 },
+      { sessionId, after: fence?.generation === gen ? (fence.through ?? 0) : 0 },
       (page) => applyWatchItem(page, gen),
       (cause) => console.warn('Could not watch conversation', cause),
     );
@@ -1709,13 +1710,13 @@ export function createConversationController(
     error.set(null);
     loading.set(true);
     const stop = stoppingTarget();
+    void refreshQueue();
     try {
       const [snapshot] = await Promise.all([
         loadObserve(),
         loadHistory(),
         loadInteractions(),
         loadModels(),
-        refreshQueue(),
       ]);
       if (snapshot && stop?.phase === 'unknown' && stopRequest() === stop) stopRequest.set(null);
       return snapshot;
@@ -2477,6 +2478,7 @@ export function createConversationController(
   const applyWatchItem = (page: AgentDeliveryPage, generation: number) => {
     if (page.kind === 'preview') {
       livePreview.set(accumulator.applyPreviewPage(page.page));
+      if (page.page.kind === 'empty') void loadHistory();
       return;
     }
     if (page.kind === 'queue') {
@@ -2615,6 +2617,7 @@ export function createConversationController(
     rootId,
     sessionId,
     active: () => enabled && !isRoom() && active(),
+    writable: () => !(observation()?.session.archived ?? initialSession.archived),
     approval: async (connection) => {
       const selection = selectingModel();
       if (selection && !(await selection.done)) return null;
