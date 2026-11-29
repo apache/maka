@@ -705,7 +705,7 @@ export function ChatScreen(
   const session = () => ctrl.observation()?.session ?? props.item.session;
   const side = () => !!session().branch?.side;
   const familyEnabled = computed(
-    () => !pending && !side() && props.active() && activeHostInfo(rootId) != null,
+    () => !pending && props.active() && activeHostInfo(rootId) != null,
   );
   const childrenCatalog = watchRelatedSessions(rootId, sessionId, familyEnabled, 'children');
   const familyAvailable = computed(

@@ -7912,6 +7912,12 @@ fn side_chat_fixture_with_history(
                     }
                     "room" => room,
                     "saved" => saved,
+                    "saved-worker" => {
+                        let mut worker = worker_session("idle");
+                        worker["id"] = json!("saved-worker");
+                        worker["parentSessionId"] = json!("saved");
+                        worker
+                    }
                     id @ ("worker" | "sibling") => {
                         let mut worker = worker_session("waiting");
                         worker["id"] = json!(id);
@@ -8179,6 +8185,51 @@ async fn mobile_subagents_show_live_progress_and_navigate_back_to_parent() {
     fx.app.wait_for("text:Later durable answer").unwrap();
     fx.app.press("label:Back").unwrap();
     fx.app.wait_for("text:Check tests").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn side_chat_keeps_idle_worker_navigation_and_returns_to_side_parent() {
+    let mut fx = side_chat_fixture(false, false);
+    fx.open_main();
+    let sides = fx.subscription("catalog", Some("side_questions")).await;
+    fx.app.send_host_event("ios.subscriptionItem", json!({
+        "subscriptionId":sides["subscriptionId"],"rootId":"root","generation":sides["generation"],
+        "item":{"revision":"sides-7","sessions":[side_session("saved", "Saved side question", &Value::Null)],
+            "needsYouCount":1,"before":null,"after":null}
+    })).unwrap();
+    fx.app
+        .press("label:Side questions (1) · Waiting for your response")
+        .unwrap();
+    fx.app.wait_for("text:Saved side question tail").unwrap();
+    let children = loop {
+        let sub = fx.subscription("catalog", Some("children")).await;
+        if sub["input"]["scope"]["sessionId"] == "saved" {
+            break sub;
+        }
+    };
+    let mut worker = worker_session("idle");
+    worker["id"] = json!("saved-worker");
+    worker["parentSessionId"] = json!("saved");
+    fx.app.send_host_event("ios.subscriptionItem", json!({
+        "subscriptionId":children["subscriptionId"],"rootId":"root","generation":children["generation"],
+        "item":{"revision":"workers-1","sessions":[worker],"before":null,"after":null}
+    })).unwrap();
+    fx.app.press("label:More").unwrap();
+    fx.app.choose_menu_item("Related conversations").unwrap();
+    fx.app.press("label:Review changes · Idle").unwrap();
+    loop {
+        let sub = fx.subscription("catalog", Some("children")).await;
+        if sub["input"]["scope"]["sessionId"] == "saved-worker" {
+            break;
+        }
+    }
+    fx.app.press("label:More").unwrap();
+    fx.app.choose_menu_item("Related conversations").unwrap();
+    fx.app.press("label:Open parent conversation").unwrap();
+    fx.app.wait_for("text:Saved side question tail").unwrap();
+    fx.app.wait_for("text:Side Question · Main Chat").unwrap();
+    fx.app.press("label:Bring to Main Draft").unwrap();
+    fx.app.wait_for("text:Later durable answer").unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
