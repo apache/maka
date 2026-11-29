@@ -29,11 +29,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) struct PreparedPrompt<T> {
+    pub(super) blocks: Vec<T>,
+    pub(super) staging_dir: Option<PathBuf>,
+}
+
+struct CancelOnDrop(tokio_util::sync::CancellationToken);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 impl Driver<'_> {
     pub(super) fn prompt_content<'a, T: DeserializeOwned + 'a>(
         &'a self,
         connection: &Connection,
-    ) -> impl std::future::Future<Output = Result<Vec<T>, Error>> + Send + 'a {
+    ) -> impl std::future::Future<Output = Result<PreparedPrompt<T>, Error>> + Send + 'a {
         let capabilities = match connection.peer.as_ref() {
             Some(Peer::V1(_, peer)) => Ok((
                 peer.agent_capabilities.prompt_capabilities.image,
@@ -50,7 +62,10 @@ impl Driver<'_> {
             None => Err(Error::Invalid("ACP peer has not initialized")),
         };
         async move {
-            let prepared: Result<Vec<T>, Error> = async {
+            let prepared: Result<PreparedPrompt<T>, Error> = async {
+                if self.context.cancellation.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
                 let (image, embedded) = capabilities?;
                 let (attachments, inputs_directory) = if let Some(scope) = &self.context.call {
                     let attachments = self
@@ -80,23 +95,56 @@ impl Driver<'_> {
                     self.request.instructions.as_deref(),
                     self.request.language,
                 )?;
-                let content = if attachments.is_empty() {
-                    text.into_iter()
-                        .map(|text| json!({"type":"text","text":text}))
-                        .collect()
+                let (content, staging_dir) = if attachments.is_empty() {
+                    (
+                        text.into_iter()
+                            .map(|text| json!({"type":"text","text":text}))
+                            .collect(),
+                        None,
+                    )
                 } else {
+                    let mut ticket = self
+                        .context
+                        .call
+                        .as_ref()
+                        .map(|scope| {
+                            scope.resources.reserve().map_err(|error| {
+                                Error::Output(executor::Error::Provider(format!(
+                                    "ACP attachment preparation worker rejected: {error}"
+                                )))
+                            })
+                        })
+                        .transpose()?;
+                    if let Some(ticket) = ticket.as_mut() {
+                        ticket.start();
+                    }
                     let language = self.request.language;
-                    let cancellation = self.context.cancellation.clone();
+                    let prep_cancel = self.context.cancellation.child_token();
+                    let _cancel_on_drop = CancelOnDrop(prep_cancel.clone());
+                    let worker_cancel = prep_cancel.clone();
                     tokio::task::spawn_blocking(move || {
-                        blocks(
+                        let result = blocks(
                             text,
                             attachments,
                             inputs_directory.as_deref(),
                             image,
                             embedded,
                             language,
-                            &cancellation,
-                        )
+                            &worker_cancel,
+                        );
+                        let result = match result {
+                            Ok((_, dir)) if worker_cancel.is_cancelled() => {
+                                if let Some(dir) = dir {
+                                    remove_materialized_dir(&dir);
+                                }
+                                Err(Error::Cancelled)
+                            }
+                            other => other,
+                        };
+                        if let Some(ticket) = ticket {
+                            ticket.complete(Ok(()));
+                        }
+                        result
                     })
                     .await
                     .map_err(|error| {
@@ -105,16 +153,29 @@ impl Driver<'_> {
                         )))
                     })??
                 };
-                content
+                let decoded = content
                     .into_iter()
                     .map(|block| serde_json::from_value(block).map_err(Error::from))
-                    .collect()
+                    .collect::<Result<Vec<T>, Error>>();
+                match decoded {
+                    Ok(blocks) => Ok(PreparedPrompt {
+                        blocks,
+                        staging_dir,
+                    }),
+                    Err(error) => {
+                        if let Some(dir) = staging_dir {
+                            remove_materialized_dir(&dir);
+                        }
+                        Err(error)
+                    }
+                }
             }
             .await;
             prepared.map_err(|error| match error {
-                error @ (Error::Invalid(_) | Error::Decode(_)) => {
-                    Error::RejectedBeforePrompt(Box::new(error))
-                }
+                error @ (Error::Invalid(_)
+                | Error::Decode(_)
+                | Error::AttachmentIo(_)
+                | Error::AttachmentRead(_)) => Error::RejectedBeforePrompt(Box::new(error)),
                 error => error,
             })
         }
@@ -136,7 +197,7 @@ fn blocks(
     embedded: bool,
     language: maka_agent_facts::language::Language,
     cancellation: &tokio_util::sync::CancellationToken,
-) -> Result<Vec<Value>, Error> {
+) -> Result<(Vec<Value>, Option<PathBuf>), Error> {
     let mut staging_dir: Option<PathBuf> = None;
     let result = (|| {
         let mut blocks: Vec<_> = text
@@ -238,12 +299,15 @@ fn blocks(
         }
         Ok(blocks)
     })();
-    if result.is_err()
-        && let Some(dir) = staging_dir
-    {
-        let _ = std::fs::remove_dir_all(dir);
+    match result {
+        Ok(blocks) => Ok((blocks, staging_dir)),
+        Err(error) => {
+            if let Some(dir) = staging_dir {
+                remove_materialized_dir(&dir);
+            }
+            Err(error)
+        }
     }
-    result
 }
 
 fn read_all(
@@ -256,9 +320,11 @@ fn read_all(
             return Err(Error::Cancelled);
         }
         let end = (start + 64 * 1024).min(resource.bytes());
-        let chunk = resource
-            .read(start..end)
-            .map_err(|error| Error::Output(executor::Error::Provider(error)))?;
+        let chunk = match resource.read(start..end) {
+            Ok(chunk) => chunk,
+            Err(_) if cancellation.is_cancelled() => return Err(Error::Cancelled),
+            Err(error) => return Err(Error::AttachmentRead(error)),
+        };
         if chunk.len() != end - start {
             return Err(Error::Invalid("ACP attachment read is incomplete"));
         }
@@ -327,9 +393,11 @@ fn materialize_stream(
             return Err(Error::Cancelled);
         }
         let end = (start + 64 * 1024).min(resource.bytes());
-        let chunk = resource
-            .read(start..end)
-            .map_err(|error| Error::Output(executor::Error::Provider(error)))?;
+        let chunk = match resource.read(start..end) {
+            Ok(chunk) => chunk,
+            Err(_) if cancellation.is_cancelled() => return Err(Error::Cancelled),
+            Err(error) => return Err(Error::AttachmentRead(error)),
+        };
         if chunk.len() != end - start {
             return Err(Error::Invalid("ACP attachment read is incomplete"));
         }
@@ -347,14 +415,45 @@ fn mark_read_only(path: &Path) -> Result<(), Error> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400)).map_err(io_error)?;
     }
-    let _ = path;
+    #[cfg(not(unix))]
+    {
+        let mut permissions = std::fs::metadata(path).map_err(io_error)?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions).map_err(io_error)?;
+    }
     Ok(())
 }
 
+pub fn remove_materialized_dir(dir: &Path) {
+    #[cfg(not(unix))]
+    clear_readonly_tree(dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(unix))]
+fn clear_readonly_tree(path: &Path) {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            clear_readonly_tree(&child);
+        } else if let Ok(metadata) = std::fs::metadata(&child) {
+            let mut permissions = metadata.permissions();
+            if permissions.readonly() {
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(&child, permissions);
+            }
+        }
+    }
+}
+
 fn io_error(error: std::io::Error) -> Error {
-    Error::Output(executor::Error::Provider(format!(
-        "ACP attachment I/O failed: {error}"
-    )))
+    Error::AttachmentIo(error)
 }
 
 #[cfg(test)]
@@ -392,6 +491,19 @@ mod tests {
         }
     }
 
+    fn extract_materialized_paths(blocks: &[Value]) -> Vec<PathBuf> {
+        blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .flat_map(|text| text.lines())
+            .filter_map(|line| {
+                let (_, raw) = line.split_once(", path: ")?;
+                let path: String = serde_json::from_str(raw).ok()?;
+                Some(PathBuf::from(path))
+            })
+            .collect()
+    }
+
     #[test]
     fn binary_large_text_and_unsupported_images_materialize_to_local_files_instead_of_json_blobs() {
         let inputs = tempfile::tempdir().unwrap();
@@ -400,10 +512,14 @@ mod tests {
         let large_text = vec![b'x'; MAX_INLINE_EXTERNAL_TEXT_BYTES + 1];
         let small_text = b"short note".to_vec();
 
-        let result = blocks(
+        let (result, staging_dir) = blocks(
             vec!["inspect these".into()],
             vec![
-                attachment("workgroup-weird.mp4", "video/mp4", mp4.clone()),
+                attachment(
+                    "workgroup-weird.mp4",
+                    "application/octet-stream",
+                    mp4.clone(),
+                ),
                 attachment("shot.png", "image/png", png.clone()),
                 attachment("small.txt", "text/plain", small_text.clone()),
                 attachment("huge.txt", "text/plain", large_text.clone()),
@@ -422,32 +538,33 @@ mod tests {
             "must never embed base64 blob: {rendered}"
         );
         assert!(rendered.contains("short note"));
-        assert!(rendered.contains("workgroup-weird.mp4"));
-        assert!(rendered.contains("shot.png"));
-        assert!(rendered.contains("huge.txt"));
 
-        let staging = std::fs::read_dir(inputs.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        assert_eq!(
-            std::fs::read(staging.join("0/workgroup-weird.mp4")).unwrap(),
-            mp4
-        );
-        assert_eq!(std::fs::read(staging.join("1/shot.png")).unwrap(), png);
-        assert_eq!(
-            std::fs::read(staging.join("3/huge.txt")).unwrap(),
-            large_text
-        );
+        let paths = extract_materialized_paths(&result);
+        assert_eq!(paths.len(), 3, "rendered: {rendered}");
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), mp4);
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), png);
+        assert_eq!(std::fs::read(&paths[2]).unwrap(), large_text);
+        for path in &paths {
+            let permissions = std::fs::metadata(path).unwrap().permissions();
+            assert!(permissions.readonly());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(permissions.mode() & 0o777, 0o400);
+            }
+        }
+
+        let staging_dir = staging_dir.expect("staging directory");
+        assert!(staging_dir.exists());
+        remove_materialized_dir(&staging_dir);
+        assert!(!staging_dir.exists());
     }
 
     #[test]
     fn supported_native_images_still_use_acp_image_blocks() {
         let inputs = tempfile::tempdir().unwrap();
         let png = b"\x89PNG\r\n\x1a\nfake-png".to_vec();
-        let result = blocks(
+        let (result, staging_dir) = blocks(
             vec!["see image".into()],
             vec![attachment("shot.png", "image/png", png.clone())],
             Some(inputs.path()),
@@ -458,10 +575,74 @@ mod tests {
         )
         .unwrap();
 
+        assert!(staging_dir.is_none());
         assert_eq!(result.len(), 3);
         assert_eq!(result[2]["type"], "image");
         assert_eq!(result[2]["mimeType"], "image/png");
         assert_eq!(result[2]["data"], STANDARD.encode(&png));
+        assert!(std::fs::read_dir(inputs.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn io_failure_and_cancellation_clean_up_staging_and_classify_pre_prompt_io() {
+        let inputs = tempfile::tempdir().unwrap();
+        let missing_dir = inputs.path().join("does-not-exist");
+        let io_err = blocks(
+            vec!["inspect".into()],
+            vec![attachment(
+                "clip.mp4",
+                "application/octet-stream",
+                vec![1, 2, 3],
+            )],
+            Some(&missing_dir),
+            false,
+            false,
+            Language::EN,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(io_err, Error::AttachmentIo(_)), "got {io_err:?}");
+
+        struct CancellingResource {
+            bytes: Vec<u8>,
+            cancel: tokio_util::sync::CancellationToken,
+        }
+        impl ReadResource for CancellingResource {
+            fn resource_type(&self) -> maka_plugin_core::contract::ResourceType {
+                maka_plugin_core::contract::binary_resource_type()
+            }
+            fn metadata(&self) -> Value {
+                json!({})
+            }
+            fn bytes(&self) -> usize {
+                self.bytes.len()
+            }
+            fn read(&self, range: std::ops::Range<usize>) -> Result<Vec<u8>, String> {
+                if range.start > 0 {
+                    self.cancel.cancel();
+                }
+                Ok(self.bytes[range].to_vec())
+            }
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancelled = blocks(
+            vec!["inspect".into()],
+            vec![PromptAttachment {
+                name: "big.mp4".into(),
+                mime_type: "application/octet-stream".into(),
+                resource: Arc::new(CancellingResource {
+                    bytes: vec![7u8; 256 * 1024],
+                    cancel: cancel.clone(),
+                }),
+            }],
+            Some(inputs.path()),
+            false,
+            false,
+            Language::EN,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(matches!(cancelled, Error::Cancelled), "got {cancelled:?}");
         assert!(std::fs::read_dir(inputs.path()).unwrap().next().is_none());
     }
 }

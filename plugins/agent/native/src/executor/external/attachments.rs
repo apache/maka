@@ -45,11 +45,18 @@ struct MaterializedFile {
 pub(super) struct Materials {
     pub message: String,
     pub images: Vec<Image>,
-    directory: Option<tempfile::TempDir>,
+    directory: Option<PathBuf>,
 }
 impl Materials {
     pub fn handoff(&mut self) -> Option<PathBuf> {
-        self.directory.take().map(tempfile::TempDir::keep)
+        self.directory.take()
+    }
+}
+impl Drop for Materials {
+    fn drop(&mut self) {
+        if let Some(dir) = self.directory.take() {
+            remove_materialized_dir(&dir);
+        }
     }
 }
 
@@ -286,7 +293,7 @@ pub(super) async fn prepare(
 }
 
 fn ensure_directory<'a>(
-    directory: &'a mut Option<tempfile::TempDir>,
+    directory: &'a mut Option<PathBuf>,
     material_root: &std::path::Path,
 ) -> Result<&'a std::path::Path, Error> {
     if directory.is_none() {
@@ -294,14 +301,15 @@ fn ensure_directory<'a>(
             tempfile::Builder::new()
                 .prefix("maka-native-")
                 .tempdir_in(material_root)
-                .map_err(io_error)?,
+                .map_err(io_error)?
+                .keep(),
         );
     }
-    Ok(directory.as_ref().expect("material directory").path())
+    Ok(directory.as_deref().expect("material directory"))
 }
 
 fn create_local_file(
-    directory: &mut Option<tempfile::TempDir>,
+    directory: &mut Option<PathBuf>,
     material_root: &std::path::Path,
     index: usize,
     original_name: &str,
@@ -328,7 +336,7 @@ fn create_local_file(
 }
 
 fn write_local_bytes(
-    directory: &mut Option<tempfile::TempDir>,
+    directory: &mut Option<PathBuf>,
     material_root: &std::path::Path,
     index: usize,
     attachment: &maka_agent_facts::attachment::AttachmentRef,
@@ -354,8 +362,41 @@ fn mark_read_only(path: &std::path::Path) -> Result<(), Error> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400)).map_err(io_error)?;
     }
-    let _ = path;
+    #[cfg(not(unix))]
+    {
+        let mut permissions = std::fs::metadata(path).map_err(io_error)?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions).map_err(io_error)?;
+    }
     Ok(())
+}
+
+pub(super) fn remove_materialized_dir(dir: &std::path::Path) {
+    #[cfg(not(unix))]
+    clear_readonly_tree(dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(unix))]
+fn clear_readonly_tree(path: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            clear_readonly_tree(&child);
+        } else if let Ok(metadata) = std::fs::metadata(&child) {
+            let mut permissions = metadata.permissions();
+            if permissions.readonly() {
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(&child, permissions);
+            }
+        }
+    }
 }
 
 fn io_error(error: std::io::Error) -> Error {
@@ -573,35 +614,51 @@ mod tests {
                 .contains("--- Attached files (read-only local copies for this turn) ---")
         );
 
-        let base_dir = materials
-            .directory
-            .as_ref()
-            .unwrap()
-            .path()
-            .canonicalize()
-            .unwrap();
-        let mp4_1 = base_dir.join("files/1/workgroup-weird.mp4");
-        let mp4_2 = base_dir.join("files/2/workgroup-weird.mp4");
-        let large_path = base_dir.join("files/4/huge.log");
-        let bad_utf8_path = base_dir.join("files/5/bad.txt");
-
-        assert_eq!(std::fs::read(&mp4_1).unwrap(), mp4);
-        assert_eq!(std::fs::read(&mp4_2).unwrap(), b"second-video");
-        assert_eq!(std::fs::read(&large_path).unwrap(), large_txt);
-        assert_eq!(std::fs::read(&bad_utf8_path).unwrap(), invalid_utf8_txt);
-        for path in [&mp4_1, &mp4_2, &large_path, &bad_utf8_path] {
-            let expected = serde_json::to_string(path.to_str().unwrap()).unwrap();
-            assert!(
-                materials.message.contains(&expected),
-                "missing materialized path {expected} in {}",
-                materials.message
-            );
+        let paths: Vec<PathBuf> = materials
+            .message
+            .lines()
+            .filter_map(|line| {
+                let (_, raw) = line.split_once(", path: ")?;
+                let path: String = serde_json::from_str(raw).ok()?;
+                Some(PathBuf::from(path))
+            })
+            .collect();
+        assert_eq!(paths.len(), 4, "prompt: {}", materials.message);
+        assert_ne!(paths[0], paths[1], "duplicate filenames must not collide");
+        assert_eq!(
+            paths[0].file_name().and_then(|n| n.to_str()),
+            Some("workgroup-weird.mp4")
+        );
+        assert_eq!(
+            paths[1].file_name().and_then(|n| n.to_str()),
+            Some("workgroup-weird.mp4")
+        );
+        assert_eq!(
+            paths[2].file_name().and_then(|n| n.to_str()),
+            Some("huge.log")
+        );
+        assert_eq!(
+            paths[3].file_name().and_then(|n| n.to_str()),
+            Some("bad.txt")
+        );
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), mp4);
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"second-video");
+        assert_eq!(std::fs::read(&paths[2]).unwrap(), large_txt);
+        assert_eq!(std::fs::read(&paths[3]).unwrap(), invalid_utf8_txt);
+        for path in &paths {
+            assert!(path.starts_with(material_root.canonicalize().unwrap()));
+            let permissions = std::fs::metadata(path).unwrap().permissions();
+            assert!(permissions.readonly());
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o400);
+                assert_eq!(permissions.mode() & 0o777, 0o400);
             }
         }
+        let mut materials = materials;
+        let handed_off = materials.handoff().unwrap();
+        assert!(handed_off.exists());
+        remove_materialized_dir(&handed_off);
+        assert!(!handed_off.exists());
     }
 }

@@ -220,123 +220,20 @@ fn mime(name: &str, bytes: &[u8]) -> &'static str {
     if let Some(mime) = sniff_binary_mime(bytes) {
         return mime;
     }
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
-    if let Some(mime) = sniff_media_or_archive_mime(&ext, bytes) {
-        return mime;
-    }
     let text = std::str::from_utf8(bytes).is_ok() && !bytes.contains(&0);
-    match ext.as_str() {
+    match name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "json" if text => "application/json",
         "csv" if text => "text/csv",
         "md" if text => "text/markdown",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         _ if text => "text/plain",
-        "zip" => "application/zip",
-        "tar" => "application/x-tar",
-        _ if bytes.starts_with(b"PK\x03\x04") => "application/zip",
         _ => "application/octet-stream",
-    }
-}
-
-fn sniff_media_or_archive_mime(ext: &str, bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        let brand = &bytes[8..12];
-        if brand == b"qt  " || ext == "mov" {
-            return Some("video/quicktime");
-        }
-        if matches!(brand, b"M4A " | b"M4B ") || matches!(ext, "m4a" | "m4b") {
-            return Some("audio/mp4");
-        }
-        return Some("video/mp4");
-    }
-    if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
-        return Some(if ext == "mkv" {
-            "video/x-matroska"
-        } else {
-            "video/webm"
-        });
-    }
-    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") {
-        if &bytes[8..12] == b"WAVE" {
-            return Some("audio/wav");
-        }
-        if &bytes[8..12] == b"AVI " {
-            return Some("video/x-msvideo");
-        }
-    }
-    if bytes.starts_with(b"OggS") {
-        return Some(if ext == "ogv" {
-            "video/ogg"
-        } else {
-            "audio/ogg"
-        });
-    }
-    if bytes.starts_with(b"fLaC") {
-        return Some("audio/flac");
-    }
-    if bytes.starts_with(b"ID3")
-        || (ext == "mp3" && bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0)
-    {
-        return Some("audio/mpeg");
-    }
-    if bytes.starts_with(b"\x1f\x8b") {
-        return Some("application/gzip");
-    }
-    if bytes.starts_with(b"\x28\xb5\x2f\xfd") {
-        return Some("application/zstd");
-    }
-    if bytes.starts_with(b"7z\xbc\xaf\x27\x1c") {
-        return Some("application/x-7z-compressed");
-    }
-    None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::mime;
-
-    #[test]
-    fn mime_detects_media_archives_office_and_fallbacks() {
-        assert_eq!(
-            mime(
-                "workgroup-weird.mp4",
-                b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00"
-            ),
-            "video/mp4"
-        );
-        assert_eq!(
-            mime("clip.mov", b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00"),
-            "video/quicktime"
-        );
-        assert_eq!(
-            mime("voice.m4a", b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00"),
-            "audio/mp4"
-        );
-        assert_eq!(
-            mime("screen.webm", b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81"),
-            "video/webm"
-        );
-        assert_eq!(
-            mime("sound.wav", b"RIFF\x24\x00\x00\x00WAVEfmt "),
-            "audio/wav"
-        );
-        assert_eq!(mime("track.mp3", b"ID3\x03\x00\x00\x00"), "audio/mpeg");
-        assert_eq!(
-            mime("sheet.xlsx", b"PK\x03\x04\x14\x00\x00\x00"),
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        );
-        assert_eq!(
-            mime("bundle.zip", b"PK\x03\x04\x14\x00\x00\x00"),
-            "application/zip"
-        );
-        assert_eq!(
-            mime("raw.bin", &[0xff, 0x00, 0x01]),
-            "application/octet-stream"
-        );
     }
 }

@@ -20,6 +20,10 @@
 use serde::{Deserialize, Serialize};
 
 pub const ATTACHMENT_RESOURCE_PREFIX: &str = "maka://runtime/attachments/";
+/// Representation threshold for external agents (not an admission limit):
+/// small UTF-8 text/JSON attachments up to 64 KiB stay inline in the prompt
+/// so the agent avoids an extra read round-trip, while larger text payloads
+/// materialize as read-only local files to keep CLI/JSON-RPC frames bounded.
 pub const MAX_INLINE_EXTERNAL_TEXT_BYTES: usize = 64 * 1024;
 
 pub fn native_image_extension(mime: &str) -> Option<&'static str> {

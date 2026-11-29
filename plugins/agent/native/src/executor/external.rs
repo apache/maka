@@ -790,10 +790,37 @@ struct Call {
     isolated: maka_process::isolated::TaskOwner,
 }
 #[derive(Default)]
-struct CallResources {
+pub(super) struct CallResources {
     pipes: std::sync::OnceLock<Arc<maka_plugin_core::work::resources::Resources>>,
     bridge: std::sync::OnceLock<Arc<mcp::Bridge>>,
     prelaunch_seal: std::sync::Mutex<Option<Arc<PrelaunchSeal>>>,
+    materialized_dirs: std::sync::Mutex<Vec<PathBuf>>,
+    reclaim_materialized_on_settle: std::sync::atomic::AtomicBool,
+}
+impl CallResources {
+    pub(super) fn record_materialized_dir(&self, dir: PathBuf) {
+        self.materialized_dirs
+            .lock()
+            .expect("materialized dir custody")
+            .push(dir);
+    }
+    async fn cleanup_materialized_dirs(&self) {
+        let dirs = std::mem::take(
+            &mut *self
+                .materialized_dirs
+                .lock()
+                .expect("materialized dir custody"),
+        );
+        if dirs.is_empty() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for dir in dirs {
+                attachments::remove_materialized_dir(&dir);
+            }
+        })
+        .await;
+    }
 }
 struct PrelaunchSeal {
     seal: maka_process::isolated::NoLaunchSeal,
@@ -904,6 +931,12 @@ impl maka_agent_ports::executor::RootSettlementOwner for CallResources {
                 }
             };
             tokio::join!(seal, pipes, bridge);
+            if self
+                .reclaim_materialized_on_settle
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                self.cleanup_materialized_dirs().await;
+            }
         })
     }
 }
@@ -930,7 +963,17 @@ impl executor::Execution for Call {
                     let _business = bridge.close().await;
                 }
             }
+            let can_reclaim = !matches!(
+                result,
+                Err(Error::ObservationRetired | Error::Retired | Error::CleanupUnconfirmed)
+            );
+            resources
+                .reclaim_materialized_on_settle
+                .store(can_reclaim, std::sync::atomic::Ordering::Release);
             let cleanup = resources.original_root_cleanup();
+            if can_reclaim && matches!(cleanup, OperationCleanup::Confirmed) {
+                resources.cleanup_materialized_dirs().await;
+            }
             Settlement::new(result, cleanup, resources)
         })
     }
@@ -1058,6 +1101,7 @@ impl Call {
                 inputs.clone(),
                 request.task_id,
                 material_root.clone(),
+                root_resources.clone(),
             );
             let bridge = owner
                 .bridge(&request, host_tools, material_root.join("mcp"))
@@ -1103,9 +1147,10 @@ impl Call {
                 native_request.insert(key.into(), value.into());
             }
         }
-        // Root settlement does not prove that escaping private writers are gone.
-        // Retain this one task's inputs for private-resource GC, never for reuse.
-        let _ = materials.handoff();
+        // Reclaim per-turn attachment copies once root pipes and bridge have settled.
+        if let Some(dir) = materials.handoff() {
+            root_resources.record_materialized_dir(dir);
+        }
         runtime::execute(
             runtime,
             &owner,

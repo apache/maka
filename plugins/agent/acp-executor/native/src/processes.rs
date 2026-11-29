@@ -139,6 +139,36 @@ impl Processes {
         }
     }
 
+    pub async fn cleanup_staged_attachments(&self, scope: &Scope) {
+        let Ok(issued) = self.calls.original_issued(scope) else {
+            return;
+        };
+        let running = issued.process.lock().unwrap().seal();
+        let Some(running) = running else {
+            return;
+        };
+        let Ok(paths) = running.private_paths() else {
+            return;
+        };
+        let inputs = std::path::PathBuf::from(paths.inputs_directory);
+        let _ = tokio::task::spawn_blocking(move || {
+            let Ok(entries) = std::fs::read_dir(&inputs) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("maka-acp-"))
+                {
+                    maka_external_agent::remove_materialized_dir(&path);
+                }
+            }
+        })
+        .await;
+    }
+
     pub async fn close_all(&self) -> Result<(), String> {
         self.drain.cancel();
         let entries = self
