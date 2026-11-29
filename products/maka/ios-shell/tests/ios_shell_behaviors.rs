@@ -1928,8 +1928,19 @@ async fn catalog_retry_survives_peer_reconnect_and_a_cached_empty_catalog() {
     reopen.resolve(json!({"subscriptionId":watch["subscriptionId"],"rootId":"a","generation":12}));
     let (root, retry) = fixture_recv(&mut lists).await;
     assert_eq!(root, "a");
-    retry.resolve(empty);
-    app.wait_for("text:No conversations yet").unwrap();
+    app.send_host_event(
+        "ios.subscriptionItem",
+        json!({
+            "subscriptionId":watch["subscriptionId"],"rootId":"a","generation":12,
+            "item":empty["value"]
+        }),
+    )
+    .unwrap();
+    retry.resolve(json!({"value":{"revision":"c2","after":null,"sessions":[{
+        "id":"just-created","title":"Fresh retry result","kind":"agent","activity":"idle","revision":1
+    }]}}));
+    app.wait_for("label:Conversation: Fresh retry result")
+        .unwrap();
     assert!(!app.screen().matches("label:Retry").unwrap());
 }
 
@@ -2172,6 +2183,7 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
     let is_settled = settled.clone();
     let (page_tx, mut page_rx) = mpsc::unbounded_channel();
     let (detail_tx, mut detail_rx) = mpsc::unbounded_channel();
+    let (observe_tx, mut observe_rx) = mpsc::unbounded_channel();
     let chat_list_calls = Arc::new(AtomicUsize::new(0));
     let calls = chat_list_calls.clone();
     channel.handle("ios.hostQuery", move |mut call| {
@@ -2205,6 +2217,10 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
                 return;
             }
             "botOutbox" => json!({"isBot":true,"through":2,"readThrough":0,"preview":"New bot preview"}),
+            "observe" => {
+                observe_tx.send((input["sessionId"].clone(), call)).unwrap();
+                return;
+            }
             "queue" => json!({"revision":0,"entries":[]}),
             "pendingInteractions" => {
                 let entry = |id| json!({"requestId":id,"kind":"service_approval","toolUseId":"tu"});
@@ -2358,7 +2374,13 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
     // Topology effects rerun when another peer is added, not when A's native
     // stream ends. Both original A handles must still deliver after that rerun.
     app.press("label:Chats").unwrap();
-    app.send_host_event("ios.hostState", snapshot(2, true))
+    let mut peer_online = snapshot(2, true);
+    peer_online["hosts"][1]["connected"] = json!(true);
+    peer_online["connections"]["offline"] = json!({"status":"connected","connection":{
+        "rootId":"offline","hostName":"Offline peer","generation":1,
+        "epoch":"eb","session":"sb","endpoints":[],"transport":"quic"
+    }});
+    app.send_host_event("ios.hostState", peer_online.clone())
         .unwrap();
     app.wait_for("label:Offline peer").unwrap();
     let mut chats_after_peer = first.clone();
@@ -2459,12 +2481,12 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
 
     // Two more short continuation pages (the Host may trim a page to fit its
     // wire budget). Both are committed, not just outstanding RPCs.
-    for i in 33..=34 {
+    for (i, title) in [(33, "Needle later deleted"), (34, "Needle removed")] {
         app.press("label:Load more chats").unwrap();
         let (query, reply) = fixture_recv(&mut page_rx).await;
         assert_eq!(query["input"]["position"]["cursor"], format!("s-{}", i - 1));
         reply.resolve(json!({"value":page("chats-after-error",
-            &[row(i, "Needle later deleted")], Some(&format!("s-{i}")))}));
+            &[row(i, title)], Some(&format!("s-{i}")))}));
         app.wait_for("label:Load more chats").unwrap();
     }
     // Swap rows across the boundary while a further page is outstanding.
@@ -2488,7 +2510,28 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
         old_query["input"]["position"],
         json!({"kind":"after","revision":"chats-after-error","cursor":"s-34"})
     );
+    app.scroll("id:chat-catalog", px(-48.)).unwrap();
     let calls_before_push = chat_list_calls.load(Ordering::SeqCst);
+    let anchor = "label:Conversation: Needle removed";
+    let anchor_layout = |app: &Headless| app.screen().layout(anchor).unwrap().unwrap();
+    let anchor_y = anchor_layout(&app).bounds.origin.y;
+    assert!(!anchor_layout(&app).clipped);
+    for revision in ["chats-intermediate", "chats-penultimate"] {
+        push(
+            &mut app,
+            chats_watch,
+            page(revision, &[row(92, "Temporary head")], None),
+        );
+        assert!(app.settle());
+        assert_eq!(anchor_layout(&app).bounds.origin.y, anchor_y);
+        assert!(!app.screen().matches("text:Temporary head").unwrap());
+    }
+    peer_online["revision"] = json!(3);
+    peer_online["connections"]["offline"]["connection"]["generation"] = json!(2);
+    app.send_host_event("ios.hostState", peer_online).unwrap();
+    assert!(app.settle());
+    assert_eq!(anchor_layout(&app).bounds.origin.y, anchor_y);
+
     let mut new_head = first[..31].to_vec();
     new_head.push(row(32, "Needle moved up in live catalog"));
     push(
@@ -2496,6 +2539,19 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
         chats_watch,
         page("chats-2", &new_head, Some("s-32")),
     );
+    app.press(anchor).unwrap();
+    let (id, removed) = fixture_recv(&mut observe_rx).await;
+    assert_eq!(id, "s-34");
+    removed.reject("Conversation has been removed");
+    app.wait_for("text:/Conversation has been removed/")
+        .unwrap();
+    assert!(!app.screen().matches("id:chat-transcript").unwrap());
+    assert!(app.screen().matches(anchor).unwrap());
+
+    app.press("label:Conversation: Needle later deleted")
+        .unwrap();
+    let (id, late_observe) = fixture_recv(&mut observe_rx).await;
+    assert_eq!(id, "s-33");
     app.type_text("label:Search chats or projects", "Needle")
         .unwrap();
     assert!(app.settle());
@@ -2506,9 +2562,17 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
     );
     app.wait_for("label:Conversation: Needle moved up in live catalog")
         .unwrap();
-    for title in ["Needle later deleted", "Needle moved down"] {
+    for title in [
+        "Needle later deleted",
+        "Needle moved down",
+        "Needle removed",
+    ] {
         assert!(!app.screen().matches(&format!("text:{title}")).unwrap());
     }
+    late_observe
+        .resolve(json!({"value":{"session":row(33, "Still exists"),"through":0,"run":null}}));
+    assert!(app.settle());
+    assert!(!app.screen().matches("id:chat-transcript").unwrap());
     old_reply.resolve(json!({"value":page("chats-after-error", &[row(35, "Needle stale")], None)}));
     app.press("label:Load more chats").unwrap();
     let (new_query, new_reply) = fixture_recv(&mut page_rx).await;
@@ -2532,6 +2596,18 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
             .matches("id:chat-catalog >> label:Retry")
             .unwrap()
     );
+
+    let before = chat_list_calls.load(Ordering::SeqCst);
+    new_head[0]["title"] = json!("Needle at the top");
+    push(
+        &mut app,
+        chats_watch,
+        page("chats-3", &new_head, Some("s-32")),
+    );
+    app.wait_for("label:Conversation: Needle at the top")
+        .unwrap();
+    assert!(!app.screen().matches("text:Needle inserted").unwrap());
+    assert_eq!(chat_list_calls.load(Ordering::SeqCst), before);
 
     *chats_head.lock().unwrap() = page("chats-1", &chats_after_peer, Some("s-31"));
     app.press("label:Pending").unwrap();
@@ -2561,7 +2637,7 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
     app.wait_for("text:Needle moved down").unwrap();
     app.press("label:Load more chats").unwrap();
     let (_, interrupted) = fixture_recv(&mut page_rx).await;
-    let mut offline = snapshot(3, true);
+    let mut offline = snapshot(4, true);
     offline["active"] = Value::Null;
     offline["connections"]["root"] = json!({"status":"offline","autoReconnect":false});
     app.send_host_event("ios.hostState", offline).unwrap();
@@ -2571,13 +2647,16 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
         .unwrap();
 
     // The new connection can report the same revision as the interrupted read.
-    let mut reconnected = snapshot(4, true);
+    let mut reconnected = snapshot(5, true);
     reconnected["active"]["generation"] = json!(2);
     reconnected["connections"]["root"]["connection"]["generation"] = json!(2);
     generation.store(2, Ordering::SeqCst);
     app.send_host_event("ios.hostState", reconnected).unwrap();
     for _ in 0..3 {
-        fixture_recv(&mut sub_rx).await;
+        let (request, handle) = fixture_recv(&mut sub_rx).await;
+        if request["input"]["filter"] == "all" {
+            subscriptions.insert("all".to_owned(), handle);
+        }
     }
     app.wait_for("id:chat-catalog >> label:Retry").unwrap();
     app.press("id:chat-catalog >> label:Retry").unwrap();
@@ -2596,6 +2675,45 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
             .matches("text:Needle from old connection")
             .unwrap()
     );
+    // A reconnect refresh supplies an even newer head while the reader is
+    // parked. Neither the transport change nor the list reply is a scroll.
+    app.press("label:Clear search").unwrap();
+    app.scroll("id:chat-catalog", px(2800.)).unwrap();
+    let anchor = "label:Conversation: Needle after reconnect";
+    let anchor_y = |app: &Headless| {
+        app.screen()
+            .layout(anchor)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+    };
+    let parked = anchor_y(&app);
+    push(
+        &mut app,
+        &subscriptions["all"],
+        page("top-1", &[row(93, "Outdated head")], None),
+    );
+    assert!(app.settle());
+    assert_eq!(anchor_y(&app), parked);
+    *chats_head.lock().unwrap() = page("top-2", &[row(94, "Latest head")], None);
+    let mut refreshed = snapshot(6, true);
+    refreshed["active"]["generation"] = json!(3);
+    refreshed["connections"]["root"]["connection"]["generation"] = json!(3);
+    generation.store(3, Ordering::SeqCst);
+    let before = chat_list_calls.load(Ordering::SeqCst);
+    app.send_host_event("ios.hostState", refreshed).unwrap();
+    for _ in 0..3 {
+        fixture_recv(&mut sub_rx).await;
+    }
+    assert!(app.settle());
+    assert_eq!(chat_list_calls.load(Ordering::SeqCst), before + 1);
+    assert_eq!(anchor_y(&app), parked);
+    app.scroll("id:chat-catalog", px(-2800.)).unwrap();
+    app.wait_for("label:Conversation: Latest head").unwrap();
+    assert!(!app.screen().matches(anchor).unwrap());
+    assert!(!app.screen().matches("text:Outdated head").unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
