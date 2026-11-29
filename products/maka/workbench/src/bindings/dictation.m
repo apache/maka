@@ -17,6 +17,7 @@
  * under the License.
  */
 
+#import <ApplicationServices/ApplicationServices.h>
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -293,5 +294,29 @@ void maka_record_message(const char *path, const char *uid, bool modelConnection
             return;
         }
         done(context, NULL, "dictation.error.model_connection_required");
+    });
+}
+
+int maka_microphone_status(void) {
+    return (int)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+}
+
+// AVFoundation owns the completion block until the decision arrives.
+void maka_request_microphone(void *context, void (*complete)(void *, bool)) {
+    if (![NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"]) {
+        complete(context, false);
+    } else if (maka_microphone_status() != AVAuthorizationStatusNotDetermined) {
+        complete(context, true);
+    } else {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL allowed) {
+            (void)allowed; // The settings page reads the authorization status after completion.
+            complete(context, true);
+        }];
+    }
+}
+
+void maka_request_accessibility(void) {
+    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{
+        (__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES
     });
 }

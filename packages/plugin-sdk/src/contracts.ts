@@ -20504,6 +20504,110 @@ export const contracts: {
           },
           resources: {},
         },
+        hostPermissions: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'HostPermissionsRead',
+            type: 'object',
+            properties: {
+              grants: {
+                description:
+                  'Omit for all grants. An empty selection returns only the Host identity.',
+                type: ['array', 'null'],
+                items: {
+                  $ref: '#/$defs/SystemPermissionGrant',
+                },
+              },
+            },
+            additionalProperties: false,
+            $defs: {
+              SystemPermissionGrant: {
+                description:
+                  'A macOS privacy grant (TCC) that the Host process itself needs before native\nComputer Use can run. This is operating-system state the user changes in\nSystem Settings, not a Maka grant; the Host observes it and commits the outcome.',
+                oneOf: [
+                  {
+                    description: 'System Settings > Privacy & Security > Accessibility.',
+                    type: 'string',
+                    const: 'accessibility',
+                  },
+                  {
+                    description:
+                      'System Settings > Privacy & Security > Screen & System Audio Recording.',
+                    type: 'string',
+                    const: 'screen_recording',
+                  },
+                ],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'HostPermissions',
+            type: 'object',
+            properties: {
+              stateDomain: {
+                type: 'string',
+              },
+              supported: {
+                type: 'boolean',
+              },
+              application: {
+                type: 'string',
+              },
+              bundlePath: {
+                type: ['string', 'null'],
+              },
+              grants: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/HostGrantState',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['stateDomain', 'supported', 'application', 'bundlePath', 'grants'],
+            $defs: {
+              HostGrantState: {
+                type: 'object',
+                properties: {
+                  grant: {
+                    $ref: '#/$defs/SystemPermissionGrant',
+                  },
+                  state: {
+                    $ref: '#/$defs/HostPermissionState',
+                  },
+                },
+                additionalProperties: false,
+                required: ['grant', 'state'],
+              },
+              SystemPermissionGrant: {
+                description:
+                  'A macOS privacy grant (TCC) that the Host process itself needs before native\nComputer Use can run. This is operating-system state the user changes in\nSystem Settings, not a Maka grant; the Host observes it and commits the outcome.',
+                oneOf: [
+                  {
+                    description: 'System Settings > Privacy & Security > Accessibility.',
+                    type: 'string',
+                    const: 'accessibility',
+                  },
+                  {
+                    description:
+                      'System Settings > Privacy & Security > Screen & System Audio Recording.',
+                    type: 'string',
+                    const: 'screen_recording',
+                  },
+                ],
+              },
+              HostPermissionState: {
+                description:
+                  'Effective in the resident Host, missing, or granted to a fresh process only.',
+                type: 'string',
+                enum: ['missing', 'effective', 'pendingHost'],
+              },
+            },
+          },
+          resources: {},
+        },
         import: {
           mode: 'mutation',
           input: {

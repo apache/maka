@@ -89,6 +89,7 @@ impl Candidate {
                     .map(|deployment| deployment.generation())
                     .or(self.generation),
                 handshake_timeout: Duration::from_millis(self.handshake_timeout_ms),
+                ..Default::default()
             },
             deployment
                 .as_ref()

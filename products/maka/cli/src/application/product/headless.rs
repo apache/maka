@@ -218,7 +218,10 @@ pub(crate) async fn open_host(
             crate::application::serve::native(catalog.catalog(), state, std::env::current_exe()?)?,
             Some(maka_host_js::factory(Default::default())),
             selection,
-            options,
+            Options {
+                request_permission: Some(maka_computer_use::system_permission::request),
+                ..options
+            },
         )
         .await?)
     }

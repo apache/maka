@@ -58,8 +58,14 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 use websocket::WebSocketListener;
 
+pub type RequestPermission = fn(
+    &[maka_agent_facts::interaction::SystemPermissionGrant],
+    &(dyn Fn() -> bool + Sync),
+) -> std::result::Result<(), String>;
+
 #[derive(Clone)]
 pub struct Options {
+    pub request_permission: Option<RequestPermission>,
     pub generation: Option<String>,
     pub lifecycle_mode: LifecycleMode,
     pub handshake_timeout: Duration,
@@ -67,6 +73,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            request_permission: None,
             generation: None,
             lifecycle_mode: LifecycleMode::Service,
             handshake_timeout: Duration::from_secs(10),
@@ -657,6 +664,19 @@ impl Host {
                     &Response::Revoked(self.revoke_access(credential).await),
                 )
                 .await
+            }
+            Request::RequestComputerPermission { grant } => {
+                authority.local()?;
+                let request = self
+                    .options
+                    .request_permission
+                    .ok_or("Host permission requests unavailable")?;
+                let stop = self.accept_closed.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || request(&[grant], &|| stop.is_cancelled()))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                wire::write(&mut output, &Response::ComputerPermissionRequested(result)).await
             }
             Request::RemoteAccessStatus { invite_id } => {
                 authority.local()?;
