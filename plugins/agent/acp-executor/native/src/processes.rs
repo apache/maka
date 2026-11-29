@@ -514,12 +514,11 @@ impl Running {
                 .map(str::to_owned)
                 .ok_or_else(|| "Private process input path is not UTF-8".to_owned())
         };
+        let inputs = root.join("inputs");
         Ok(maka_external_agent::ports::PrivatePaths {
             working_directory: path(root.join("workspace"))?,
-            history_file: path(
-                root.join("inputs")
-                    .join(maka_agent_authority::executor::HISTORY_FILE),
-            )?,
+            history_file: path(inputs.join(maka_agent_authority::executor::HISTORY_FILE))?,
+            inputs_directory: path(inputs)?,
         })
     }
     pub fn original(&self) -> Result<&(Uuid, String), String> {

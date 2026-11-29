@@ -995,7 +995,7 @@ impl Call {
                 )
                 .into());
             }
-            let mut materials = match attachments::prepare(
+            let mut materials = attachments::prepare(
                 &artifacts,
                 &scope,
                 &request.content,
@@ -1003,17 +1003,7 @@ impl Call {
                 &cancellation,
                 &material_root,
             )
-            .await
-            {
-                Ok(materials) => materials,
-                Err(attachments::PreparationError::Source(error)) => return Err(error.into()),
-                Err(attachments::PreparationError::Unsupported(message)) => {
-                    return Err(PrelaunchError::Rejected {
-                        code: "native_input_rejected",
-                        message,
-                    });
-                }
-            };
+            .await?;
             let command_basis = runtime::command_basis(config, cwd)?;
             let journal = journal::ProtocolSession::load(
                 owner.sessions.clone(),

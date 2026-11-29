@@ -196,7 +196,7 @@ impl<'a> Driver<'a> {
             self.request.task_id.to_string(),
         ));
         self.configure(live, &journal.record.defaults).await?;
-        let mut content = self.prompt_content(&live.connection)?;
+        let mut content = self.prompt_content(&live.connection).await?;
         content.insert(0, self.history_reference()?);
         journal
             .save(

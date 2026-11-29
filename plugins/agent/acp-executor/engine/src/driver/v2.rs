@@ -124,7 +124,7 @@ impl Driver<'_> {
             live.session_id.clone(),
             self.request.task_id.to_string(),
         ));
-        let mut content = self.prompt_content(&live.connection)?;
+        let mut content = self.prompt_content(&live.connection).await?;
         content.insert(0, self.history_reference()?);
         journal
             .save(
