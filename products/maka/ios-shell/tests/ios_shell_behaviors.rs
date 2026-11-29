@@ -4598,7 +4598,7 @@ async fn continuation_rechecks_the_entire_observed_backend_before_submitting() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_commands_preserve_the_draft_and_send_the_selected_skill_with_arguments() {
-    let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    let mut fx = ComposerDockFixture::start(Value::Null, dock_model(), empty_queue()).await;
     let composer = "label:Message composer";
     fx.app.type_text(composer, "Check the patch").unwrap();
     fx.app.press("label:Commands").unwrap();
@@ -4615,6 +4615,32 @@ async fn chat_commands_preserve_the_draft_and_send_the_selected_skill_with_argum
     assert_eq!(input["message"], "Check the patch /skill:review diff");
     assert_eq!(input["delivery"], "steer");
     reply.resolve(queued_result("review", 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_commands_do_not_offer_next_model_skills_to_a_running_turn() {
+    let mut next_backend = dock_model();
+    next_backend["modelId"] = json!("alternate");
+    let mut fx = ComposerDockFixture::start(dock_run(), next_backend, empty_queue()).await;
+    fx.app.press("label:Commands").unwrap();
+    fx.app
+        .wait_for("text:Choose skills after this turn finishes")
+        .unwrap();
+    fx.app
+        .type_text("label:Search commands and skills", "review")
+        .unwrap();
+    assert!(fx.app.settle());
+    assert!(!fx.app.shows("label:/skill:review"));
+    fx.app.press("label:Done").unwrap();
+    fx.app
+        .type_text("label:Message composer", "Keep steering this turn")
+        .unwrap();
+    fx.app.press("label:Send message").unwrap();
+    let (input, reply) = fx.call("send").await;
+    assert_eq!(input["delivery"], "steer");
+    assert_eq!(input["expectedRunId"], DOCK_RUN_ID);
+    assert!(input["backend"].is_null());
+    reply.resolve(queued_result("steered", 1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

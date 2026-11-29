@@ -337,6 +337,7 @@
   "No matching chats": "일치하는 대화가 없습니다",
   "No project MCP consent is pending.": "대기 중인 프로젝트 MCP 동의가 없습니다.",
   "No side questions yet": "아직 곁질문이 없습니다",
+  "Choose skills after this turn finishes": "이번 턴이 끝나면 스킬을 선택하세요",
   "No skills": "스킬 없음",
   "No turn is running. This message remains queued.": "실행 중인 턴이 없습니다. 이 메시지는 대기열에 남아 있습니다.",
   "No uncommitted changes": "커밋되지 않은 변경 사항 없음",

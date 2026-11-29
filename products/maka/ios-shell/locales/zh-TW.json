@@ -337,6 +337,7 @@
   "No matching chats": "找不到符合的對話",
   "No project MCP consent is pending.": "沒有待確認的專案 MCP 授權。",
   "No side questions yet": "還沒有旁問",
+  "Choose skills after this turn finishes": "本輪結束後可選擇技能",
   "No skills": "沒有技能",
   "No turn is running. This message remains queued.": "目前沒有正在執行的輪次，訊息仍在佇列中。",
   "No uncommitted changes": "尚無未提交的變更",

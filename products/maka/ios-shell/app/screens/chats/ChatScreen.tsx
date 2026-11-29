@@ -2647,6 +2647,7 @@ export function ChatScreen(
             sessionId={sessionId}
             initialQuery={picker()!.query}
             backend={ctrl.selectedBackend()}
+            skillsAvailable={!isRunning()}
             commands={composerCommands()}
             close={() => picker.set(null)}
             chooseSkill={chooseSkill}
