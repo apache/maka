@@ -2348,10 +2348,13 @@ type Route = { name: string };
 const a = createNavStack<Route>([{ name: "home" }]);
 const b = createNavStack<Route>([{ name: "more" }]);
 const tab = signal<"a" | "b">("b");
-setTimeout(() => b.push({ name: "viewer" }), 30);
-setTimeout(() => tab.set("a"), 60);
-setTimeout(() => tab.set("b"), 90);
-setTimeout(() => b.pop(), 120);
+const steps = [
+  () => b.push({ name: "viewer" }),
+  () => tab.set("a"),
+  () => tab.set("b"),
+  () => b.pop(),
+];
+let step = 0;
 
 const page = (route: Route) => (
   <NavPage
@@ -2367,6 +2370,7 @@ const page = (route: Route) => (
 
 mount(() => (
   <View style={{ flex: 1 }}>
+    <View onPress={() => steps[step++]()} />
     <View style={{ flex: 1, display: tab() === "a" ? "flex" : "none" }}>
       <NavStack state={a} style={{ flex: 1 }}>{page}</NavStack>
     </View>
@@ -2384,39 +2388,54 @@ mount(() => (
 fn the_page_shown_decides_the_orientations() {
     use nsh_core::{ModalConfig as M, platform::Os};
 
-    let (_engine, rx) = start_in(
+    let (engine, rx) = start_in(
         ORIENTATIONS,
         Environment {
             os: Os::Android,
             ..Environment::default()
         },
     );
-    let mut sent = Vec::new();
-    until(&rx, |batch| {
-        for item in &batch.items {
-            if let MountItem::Command {
-                id: ROOT_ID,
-                command: Command::Orientations(bits),
-            } = item
-            {
-                sent.push(*bits);
-            }
-        }
-        sent.len() >= 4
-    });
-    // Tab b shows a page with none (the home page with portrait is in the
-    // hidden tab): nothing sent. The viewer pushed: landscape. Tab a shown:
-    // its home page's portrait. Tab b again: the viewer's. Popped, with tab
-    // a hidden: the app's own.
+    let orientation = |item: &MountItem| match item {
+        MountItem::Command {
+            id: ROOT_ID,
+            command: Command::Orientations(bits),
+        } => Some(*bits),
+        _ => None,
+    };
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let next = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the step trigger");
     assert_eq!(
-        sent,
-        [
-            M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT,
-            M::PORTRAIT,
-            M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT,
-            0,
-        ]
+        first.items.iter().find_map(orientation),
+        None,
+        "the hidden page does not set portrait"
     );
+
+    // Wait for each native command before taking the next step; wall-clock
+    // timers can become due together and coalesce into one commit.
+    let landscape = M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT;
+    for expected in [landscape, M::PORTRAIT, landscape, 0] {
+        engine
+            .control()
+            .dispatch_event(next, EventKind::Press, EventPayload::None);
+        let batches = until(&rx, |batch| {
+            batch.items.iter().any(|item| orientation(item).is_some())
+        });
+        let sent: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(orientation)
+            .collect();
+        assert_eq!(sent, [expected]);
+    }
 }
 
 const BACK: &str = r#"import { mount, signal, Text } from "nsh";
