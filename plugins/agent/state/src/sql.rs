@@ -1193,17 +1193,16 @@ fn index_recall(
     spec: &RunSpec,
     fact: &RecordedFact,
     sequence: u64,
+    index_step_sources: bool,
 ) -> Result<(), StoreError> {
     crate::recall::index_fact(c, spec, fact, sequence)?;
-    crate::recall::index_sources(c, spec, sequence)?;
-    Ok(())
+    crate::recall::index_sources(c, spec, fact, sequence, index_step_sources)
 }
 
 fn index_derived(c: &Connection, spec: &RunSpec, fact: &RecordedFact) -> Result<(), StoreError> {
     let sequence = fact_sequence(c, fact)?;
     index_non_recall(c, spec, fact, sequence)?;
-    index_recall(c, spec, fact, sequence)?;
-    Ok(())
+    index_recall(c, spec, fact, sequence, true)
 }
 pub(crate) fn fact(
     c: &Connection,
@@ -1329,7 +1328,7 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
     }
     // Keep Recall FTS5 writes last so preceding ON CONFLICT upserts do not
     // open implicit statement savepoints that force mid-statement fts5IndexFlush.
-    index_recall(c, &view.spec, &recorded, sequence)?;
+    index_recall(c, &view.spec, &recorded, sequence, false)?;
     Ok((
         Commit {
             head: Head::from(&view),
@@ -1523,7 +1522,7 @@ pub(crate) fn append(
     insert_blobs(c, contents)?;
     let mut facts = Vec::new();
     let mut persisted_external = Vec::new();
-    let mut steering_used = false;
+    let mut consumed_steering = None;
     for (index, change) in changes.iter().enumerate() {
         if change.fact.is_admission() {
             view.check_effect_admission()?;
@@ -1624,13 +1623,13 @@ pub(crate) fn append(
                         "summary repair/fallback cannot consume new steering input",
                     ));
                 }
-                if steering_used {
+                if consumed_steering.is_some() {
                     return Err(invalid("one steering consume requires one StepPrepared"));
                 }
                 crate::queue::consume_steering(
                     c, consume, run, *step, request, change.id, change.at,
                 )?;
-                steering_used = true;
+                consumed_steering = Some(change.id);
             }
         }
         if let Fact::ProactiveSummaryPrepared { step, request, .. } = &change.fact {
@@ -1701,7 +1700,7 @@ pub(crate) fn append(
         facts.push(recorded);
         persisted_external.push(external);
     }
-    if steering.is_some() && !steering_used {
+    if steering.is_some() && consumed_steering.is_none() {
         return Err(invalid("steering consumption requires StepPrepared"));
     }
     crate::artifacts::append(c, run, &facts, artifacts)?;
@@ -1719,7 +1718,8 @@ pub(crate) fn append(
     // Keep Recall FTS5 writes last so preceding ON CONFLICT / INSERT OR IGNORE
     // statements do not trigger redundant fts5SavepointMethod -> fts5IndexFlush.
     for &(fact, sequence, _) in &indexed {
-        index_recall(c, &view.spec, fact, sequence)?;
+        let index_step_sources = consumed_steering == Some(fact.id);
+        index_recall(c, &view.spec, fact, sequence, index_step_sources)?;
     }
     Ok((
         Commit {

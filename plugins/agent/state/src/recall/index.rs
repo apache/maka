@@ -3145,57 +3145,35 @@ pub(super) fn index_fact_with_state(
 pub(crate) fn index_sources(
     c: &Connection,
     spec: &RunSpec,
+    fact: &RecordedFact,
     sequence: u64,
+    index_step_sources: bool,
 ) -> Result<(), StoreError> {
     index_sources_with_layout(
         c,
         spec,
+        fact,
         sequence,
+        index_step_sources,
         MessageLayout::Current,
         FtsMode::Immediate,
     )
 }
 
-pub(super) fn index_sources_with_layout(
+fn index_sources_with_layout(
     c: &Connection,
     spec: &RunSpec,
+    fact: &RecordedFact,
     sequence: u64,
+    index_step_sources: bool,
     layout: MessageLayout,
     fts_mode: FtsMode,
 ) -> Result<(), StoreError> {
-    let owner = serde_json::to_string(&spec.owner)?;
-    let kind: String = match layout {
-        MessageLayout::Current => {
-            let ns_id = crate::namespace::find_id(c, &owner, &spec.session_id)?
-                .ok_or(StoreError::EventConflict)?;
-            c.query_row(
-                "SELECT kind FROM agent_session_history WHERE namespace_id=? AND sequence=?",
-                params![ns_id, number(sequence)?],
-                |r| r.get(0),
-            )?
-        }
-        MessageLayout::LegacyV58OwnerSession | MessageLayout::LegacyV55Folded => c.query_row(
-            "SELECT kind FROM agent_session_history WHERE owner=? AND session=? AND sequence=?",
-            params![owner, spec.session_id, number(sequence)?],
-            |r| r.get(0),
-        )?,
-    };
-    if !matches!(
-        kind.as_str(),
-        "run_admitted" | "step_prepared" | "external_task_prepared"
-    ) {
-        return Ok(());
+    match &fact.fact {
+        Fact::RunAdmitted { .. } | Fact::ExternalTaskPrepared { .. } => {}
+        Fact::StepPrepared { .. } if index_step_sources => {}
+        _ => return Ok(()),
     }
-    let bytes: Vec<u8> = c.query_row(
-        if layout == MessageLayout::Current {
-            "SELECT maka_content_bytes(x.payload, x.encoding) FROM agent_facts f JOIN contents x ON x.id=f.body_content_id WHERE f.sequence=?"
-        } else {
-            "SELECT x.payload FROM agent_facts f JOIN contents x ON x.id=f.body_content_id WHERE f.sequence=?"
-        },
-        [number(sequence)?],
-        |r| r.get(0),
-    )?;
-    let fact: RecordedFact = serde_json::from_slice(&bytes)?;
     // On legacy pre-v60 schemas (migrations 55/60, strictly pre-v62), resolve consumed queue
     // sources directly from agent_queue_events / agent_history_queue_requests / agent_queue_content_pins
     // with the exact same strict validation enforced by session_history::sql::sources.
@@ -3358,7 +3336,7 @@ pub(super) fn index_sources_with_layout(
                 message.validate().map_err(invalid)?;
                 let mut indexed = input_message(
                     spec,
-                    &fact,
+                    fact,
                     sequence,
                     position as u64,
                     message.message.message_id,
@@ -3369,7 +3347,7 @@ pub(super) fn index_sources_with_layout(
                 insert(c, spec, indexed, layout, fts_mode)?;
             }
         }
-        return head(c, spec, sequence, layout);
+        return Ok(());
     }
     let cut = crate::session_history::capture_at(c, &spec.owner, &spec.session_id, Some(sequence))?;
     let mut after = None;
@@ -3399,7 +3377,7 @@ pub(super) fn index_sources_with_layout(
             message.validate().map_err(invalid)?;
             let mut indexed = input_message(
                 spec,
-                &fact,
+                fact,
                 sequence,
                 source.position,
                 message.message.message_id,
@@ -3415,7 +3393,7 @@ pub(super) fn index_sources_with_layout(
             break;
         }
     }
-    head(c, spec, sequence, layout)
+    Ok(())
 }
 
 pub(super) fn rebuild(
@@ -3552,6 +3530,9 @@ pub(super) fn rebuild_session_rows(
     if layout == MessageLayout::Current && current_ns.is_none() {
         return Ok(());
     }
+    let fts_mode = state
+        .as_deref()
+        .map_or(FtsMode::Immediate, RebuildState::fts_mode);
     let mut after = 0i64;
     let mut cached_spec: Option<(i64, RunSpec)> = None;
     loop {
@@ -3615,12 +3596,6 @@ pub(super) fn rebuild_session_rows(
             };
             let fact: RecordedFact = serde_json::from_slice(&bytes)?;
             let seq_u64 = unsigned(sequence)?;
-            let has_sources = matches!(
-                fact.fact,
-                Fact::RunAdmitted { .. }
-                    | Fact::StepPrepared { .. }
-                    | Fact::ExternalTaskPrepared { .. }
-            );
             index_fact_with_state(
                 c,
                 spec,
@@ -3630,12 +3605,7 @@ pub(super) fn rebuild_session_rows(
                 layout,
                 state.as_deref_mut(),
             )?;
-            if has_sources {
-                let fts_mode = state
-                    .as_deref()
-                    .map_or(FtsMode::Immediate, RebuildState::fts_mode);
-                index_sources_with_layout(c, spec, seq_u64, layout, fts_mode)?;
-            }
+            index_sources_with_layout(c, spec, &fact, seq_u64, true, layout, fts_mode)?;
             after = sequence;
         }
     }
