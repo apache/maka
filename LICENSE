@@ -504,9 +504,8 @@ Workbench provider and agent brand artwork (products/maka/workbench/app/brandMar
 
 The provider marks were adapted from Maka's Electron renderer at 4daab16b15,
 including paths from Lobe Icons (@lobehub/icons-static-svg 1.91.0 and 1.92.0,
-https://github.com/lobehub/lobe-icons). AiHubMix, GitHub Copilot, ModelScope,
-New API and Zhipu use the monochrome paths from version 1.92.0. The LocalAI
-artwork comes from https://github.com/mudler/LocalAI at
+https://github.com/lobehub/lobe-icons). AiHubMix, ModelScope, New API and Zhipu
+use the monochrome paths from version 1.92.0. The LocalAI artwork comes from https://github.com/mudler/LocalAI at
 b10e330590766ea621c0b03401e77a0589558e76 (docs/assets/images/logos/logo.svg).
 These works are distributed under the MIT License below.
 
@@ -531,8 +530,5 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-MiniMax artwork comes from simple-icons 16.32.0 (icons/minimax.svg).
-The brand owner's individual terms apply:
-https://github.com/simple-icons/simple-icons/pull/13982#issuecomment-3531627803
 Brand names and marks identify their respective services and remain the
 trademarks of their owners.
