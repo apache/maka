@@ -28,6 +28,7 @@ import {
   Text,
   View,
   token,
+  untracked,
   windowSize,
 } from 'nsh';
 import { SegmentedControl } from 'nsh-system-controls';
@@ -57,7 +58,7 @@ import {
   needsAttentionSessions,
   pinnedSessions,
   recentSessions,
-  refreshAllSessions,
+  setCatalogBrowsing,
   retryFailedSessions,
   renameSession,
   sessionSearchQuery,
@@ -335,6 +336,11 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
       connectedHosts().map(({ host, connection }) => [host.rootId, connection.generation]),
     ]),
   );
+  effect(() => {
+    pagingScope();
+    untracked(() => setCatalogBrowsing(false));
+  });
+  cleanup(() => setCatalogBrowsing(false));
   let pagingDrag: string | undefined;
   let lastCatalogScroll: { scope: string; height: number; viewport: number; y: number } | undefined;
   const viewportHeight = signal(0);
@@ -518,6 +524,7 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
             pagingDrag = canLoadMoreSessions() ? pagingScope() : undefined;
           }}
           onScroll={({ offset, delta, size, contentSize }) => {
+            setCatalogBrowsing(offset.y > 1);
             const scope = pagingScope();
             const height = contentSize.height;
             const distance = height - size.height - offset.y;
