@@ -118,78 +118,83 @@ test('development builds select capabilities once for the CLI and worker, then r
   }
 });
 
-test('desktop development stages the current macOS shell before starting Maka', async (t) => {
-  const execute = childProcess.execFileSync;
-  t.mock.method(childProcess, 'execFileSync', (command, args, options) =>
-    command === '/usr/bin/codesign' ? Buffer.alloc(0) : execute(command, args, options),
-  );
+for (const argv of [
+  ['--timeout-ms', '5000', 'desktop'],
+  ['--timeout-ms', '5000'],
+]) {
+  test(`macOS development stages the desktop shell before starting Maka: ${argv.join(' ')}`, async (t) => {
+    const execute = childProcess.execFileSync;
+    t.mock.method(childProcess, 'execFileSync', (command, args, options) =>
+      command === '/usr/bin/codesign' ? Buffer.alloc(0) : execute(command, args, options),
+    );
 
-  const directory = await mkdtemp(join(tmpdir(), 'maka-run-desktop-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  await mkdir(join(directory, 'assets'));
-  await copyFile(
-    new URL('../../assets/logo.png', import.meta.url),
-    join(directory, 'assets/logo.png'),
-  );
-  await copyFile(
-    new URL('../../locales.manifest.json', import.meta.url),
-    join(directory, 'locales.manifest.json'),
-  );
-  await writeFile(join(directory, 'Cargo.toml'), '[workspace.package]\nversion = "0.2.0"\n');
-  const output = join(directory, 'custom-target/debug');
-  const app = join(output, 'Maka.app/Contents/MacOS');
-  await mkdir(app, { recursive: true });
-  await writeFile(join(app, 'maka-desktop-shell'), 'previous desktop');
-  await writeFile(join(output, 'maka-desktop-shell'), 'current desktop');
-  await writeFile(join(output, 'maka-host-shell'), 'current host shell');
-  const executable = join(output, 'maka');
-  const launched = [];
-  t.mock.method(childProcess, 'spawn', (command, args) => {
-    const child = new EventEmitter();
-    if (command === 'cargo') {
-      assert.ok(args.includes('maka-desktop-shell'));
-      child.stdout = new PassThrough();
-      queueMicrotask(() => {
-        child.stdout.write(
-          JSON.stringify({
-            reason: 'build-script-executed',
-            package_id: 'cli-source',
-            out_dir: join(tmpdir(), 'cli-source/out'),
-          }) + '\n',
-        );
-        child.stdout.end(
-          JSON.stringify({
-            reason: 'compiler-artifact',
-            package_id: 'cli-source',
-            target: { name: 'maka', kind: ['bin'] },
-            executable,
-          }) + '\n',
-        );
-        child.emit('exit', 0, null);
-      });
-    } else {
-      assert.equal(readFileSync(join(app, 'maka-desktop-shell'), 'utf8'), 'current desktop');
-      launched.push([command, args]);
-      queueMicrotask(() => child.emit('exit', 0, null));
-    }
-    return child;
-  });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
+    const directory = await mkdtemp(join(tmpdir(), 'maka-run-desktop-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    await mkdir(join(directory, 'assets'));
+    await copyFile(
+      new URL('../../assets/logo.png', import.meta.url),
+      join(directory, 'assets/logo.png'),
+    );
+    await copyFile(
+      new URL('../../locales.manifest.json', import.meta.url),
+      join(directory, 'locales.manifest.json'),
+    );
+    await writeFile(join(directory, 'Cargo.toml'), '[workspace.package]\nversion = "0.2.0"\n');
+    const output = join(directory, 'custom-target/debug');
+    const app = join(output, 'Maka.app/Contents/MacOS');
+    await mkdir(app, { recursive: true });
+    await writeFile(join(app, 'maka-desktop-shell'), 'previous desktop');
+    await writeFile(join(output, 'maka-desktop-shell'), 'current desktop');
+    await writeFile(join(output, 'maka-host-shell'), 'current host shell');
+    const executable = join(output, 'maka');
+    const launched = [];
+    t.mock.method(childProcess, 'spawn', (command, args) => {
+      const child = new EventEmitter();
+      if (command === 'cargo') {
+        assert.ok(args.includes('maka-desktop-shell'));
+        child.stdout = new PassThrough();
+        queueMicrotask(() => {
+          child.stdout.write(
+            JSON.stringify({
+              reason: 'build-script-executed',
+              package_id: 'cli-source',
+              out_dir: join(tmpdir(), 'cli-source/out'),
+            }) + '\n',
+          );
+          child.stdout.end(
+            JSON.stringify({
+              reason: 'compiler-artifact',
+              package_id: 'cli-source',
+              target: { name: 'maka', kind: ['bin'] },
+              executable,
+            }) + '\n',
+          );
+          child.emit('exit', 0, null);
+        });
+      } else {
+        assert.equal(readFileSync(join(app, 'maka-desktop-shell'), 'utf8'), 'current desktop');
+        launched.push([command, args]);
+        queueMicrotask(() => child.emit('exit', 0, null));
+      }
+      return child;
+    });
     syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+    assert.deepEqual(
+      await runCli(argv, {
+        repositoryRoot: directory,
+        env: {},
+        platform: 'darwin',
+        osRelease: 'Darwin',
+      }),
+      { code: 0, signal: null },
+    );
+    assert.deepEqual(launched, [[executable, argv]]);
   });
-  assert.deepEqual(
-    await runCli(['--timeout-ms', '5000', 'desktop'], {
-      repositoryRoot: directory,
-      env: {},
-      platform: 'darwin',
-      osRelease: 'Darwin',
-    }),
-    { code: 0, signal: null },
-  );
-  assert.deepEqual(launched, [[executable, ['--timeout-ms', '5000', 'desktop']]]);
-});
+}
 
 // Run the public Node entrypoint while replacing only its external Cargo process.
 function invokeLauncher(event, env = {}) {
