@@ -546,7 +546,7 @@ async fn catch_up_session_batches(
     Ok(())
 }
 
-async fn ensure_session_caught_up_through(
+pub async fn ensure_session_caught_up_through(
     data: &DataWriter,
     owner: &RunOwner,
     session: &str,

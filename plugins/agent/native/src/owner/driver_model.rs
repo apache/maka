@@ -1021,6 +1021,9 @@ impl DriverModel {
                 model.provider.kind,
                 maka_model::ProviderKind::OpenaiChatCompletions
                     | maka_model::ProviderKind::OpenaiCompatible { .. }
+                    | maka_model::ProviderKind::OpenaiResponses
+                    | maka_model::ProviderKind::OpenResponses(_)
+                    | maka_model::ProviderKind::Anthropic
             );
         let (mut prompt, shared_snapshot) = if retain_prompt {
             Box::pin(preparation::prepare_dispatch_prompt(
@@ -1115,7 +1118,12 @@ impl DriverModel {
                     }
                     _ => None,
                 };
-                if prior.is_some() || matches!(mode, Preparation::Initial) {
+                if prior.is_some()
+                    || matches!(
+                        mode,
+                        Preparation::Initial | Preparation::ToolContinuation { .. }
+                    )
+                {
                     snapshot.prepare_chat_wire(&mut prompt, &settings, &definitions, prior, &self.cancellation)
                         .await?
                         .map(|wire| (scope, wire))
@@ -1124,6 +1132,31 @@ impl DriverModel {
                 }
             } else {
                 drop(cached_wire);
+                None
+            };
+            let needs_responses_confirm = self
+                .conversation
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|conversation| conversation.needs_confirmation());
+            let responses_confirm = if needs_responses_confirm
+                && retain_prompt
+                && preflight.is_none()
+                && compaction_request.is_none()
+                && steering_refs.is_empty()
+                && notification_sources.is_empty()
+                && view.replans.is_empty()
+                && matches!(
+                    model.provider.kind,
+                    maka_model::ProviderKind::OpenaiResponses
+                        | maka_model::ProviderKind::OpenResponses(_)
+                )
+                && let Preparation::ToolContinuation { attempt: prev_id } = mode
+            {
+                self.responses_confirmation_candidate(view, &source_evidence.current, prev_id)
+                    .await?
+            } else {
                 None
             };
             preparation::prepare_wire(
@@ -1420,10 +1453,10 @@ impl DriverModel {
                     contents
                 },
                 steering,
-            }, next_wire, step_launch, all_chunk_keys))
+            }, next_wire, step_launch, all_chunk_keys, responses_confirm))
         })
         .await;
-        let (mut prepared, next_wire, step_launch, all_chunk_keys) =
+        let (mut prepared, next_wire, step_launch, all_chunk_keys, responses_confirm) =
             if retain_prompt && prepared.is_ok() {
                 prepared
             } else {
@@ -1462,6 +1495,8 @@ impl DriverModel {
                 Some((prepared.request.step, all_chunk_keys));
         }
         *self.replay_cache.launch.lock().unwrap() = step_launch;
+        *self.replay_cache.responses_confirm.lock().unwrap() = responses_confirm
+            .map(|(response_id, settled)| (prepared.request.step, response_id, settled));
         Ok(prepared)
     }
 
@@ -1957,26 +1992,41 @@ impl DriverModel {
                             || matches!(t.decision, Some(ToolDecision::Rejected { .. }))
                     })
                     && !messages.has_media()
-                    && let Some(prompt_state) = messages.snapshot_prefix().await?
+                    && let Some(prompt_bytes) = messages.prefix_snapshot_bytes().await
                 {
-                    let next_prefix = replay_cache::StepPromptPrefix {
-                        run: view.run,
-                        control_version: view.control_version,
-                        source: source_evidence.clone(),
-                        input_ref: view.spec.input.clone(),
-                        target_digest,
-                        supports_vision: model.supports_vision,
-                        language: view.spec.language,
-                        system: system.clone(),
-                        previous_checkpoint_id: previous_checkpoint_id.clone(),
-                        recorded: recorded_after,
-                        allowed_attempts,
-                        last_emitted_attempt: tail.last_emitted_attempt,
-                        prompt: prompt_state,
-                    };
-                    let bytes = next_prefix.heap_bytes();
-                    let cached = self.resources.retain_idle(next_prefix, bytes);
-                    *self.replay_cache.prompt_prefix.lock().unwrap() = cached;
+                    let estimated_bytes = replay_cache::StepPromptPrefix::estimated_heap_bytes(
+                        prompt_bytes,
+                        &source_evidence,
+                        &view.spec.input,
+                        &target_digest,
+                        system.as_ref(),
+                        previous_checkpoint_id.as_deref(),
+                        &recorded_after,
+                        &allowed_attempts,
+                    );
+                    if let Some(reservation) = self
+                        .resources
+                        .try_reserve_idle::<replay_cache::StepPromptPrefix>(estimated_bytes)
+                        && let Some(prompt_state) = messages.snapshot_prefix().await?
+                    {
+                        let next_prefix = replay_cache::StepPromptPrefix {
+                            run: view.run,
+                            control_version: view.control_version,
+                            source: source_evidence.clone(),
+                            input_ref: view.spec.input.clone(),
+                            target_digest,
+                            supports_vision: model.supports_vision,
+                            language: view.spec.language,
+                            system: system.clone(),
+                            previous_checkpoint_id: previous_checkpoint_id.clone(),
+                            recorded: recorded_after,
+                            allowed_attempts,
+                            last_emitted_attempt: tail.last_emitted_attempt,
+                            prompt: prompt_state,
+                        };
+                        let cached = reservation.commit(next_prefix);
+                        *self.replay_cache.prompt_prefix.lock().unwrap() = cached;
+                    }
                 }
             }
             if summary {
@@ -3495,6 +3545,62 @@ impl DriverModel {
         Ok(())
     }
 
+    async fn responses_confirmation_candidate(
+        &self,
+        view: &RunView,
+        cut: &maka_agent_facts::history_snapshot::HistoryCut,
+        prev_id: ModelAttemptId,
+    ) -> Result<Option<(String, Vec<String>)>, RunError> {
+        let Some(prev) = view.attempts.get(&prev_id) else {
+            return Ok(None);
+        };
+        if !prev.has_tools
+            || prev.recovery.is_some()
+            || prev.retry.is_some()
+            || view.model_steered(prev_id)
+            || view.retry_pending.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(closed) = prev.closed.as_ref() else {
+            return Ok(None);
+        };
+        if closed.outcome != maka_agent_facts::accounting::Outcome::Success {
+            return Ok(None);
+        }
+        let Ok(protocol) = serde_json::from_value::<maka_agent_facts::context::ModelClosureProtocol>(
+            closed.protocol.clone(),
+        ) else {
+            return Ok(None);
+        };
+        if protocol.summary.is_some() || protocol.compaction.is_some() {
+            return Ok(None);
+        }
+        let Some(response_id) = protocol
+            .response_id
+            .or_else(|| {
+                protocol
+                    .provider_options
+                    .as_ref()
+                    .and_then(|opts| opts.get("openai"))
+                    .and_then(|openai| openai.get("responseId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(None);
+        };
+        let reader = HistorySource::live(&self.state, cut);
+        let Some(settled) = self
+            .settled_local_tools_for_attempt(&reader, view, prev_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((response_id, settled)))
+    }
+
     pub(super) async fn start_model(
         &self,
         view: &RunView,
@@ -3707,6 +3813,17 @@ impl DriverModel {
         let prefix_adapter = frozen.adapter.clone();
         let executor = self.executor.clone();
         let conversation = self.conversation.clone();
+        let confirm_candidate = if request.accounting.purpose == ModelPurpose::Main {
+            self.replay_cache
+                .responses_confirm
+                .lock()
+                .unwrap()
+                .take()
+                .filter(|(step, _, _)| *step == request.step)
+                .map(|(_, response_id, settled)| (response_id, settled))
+        } else {
+            None
+        };
         let retry_phase = view.retry_phase;
         let proactive = view.proactive_summary == Some(attempt);
         let cancellation = work.cancellation.clone();
@@ -3840,6 +3957,15 @@ impl DriverModel {
                 } else {
                     None
                 };
+                if let (Some(conversation), Some((response_id, settled_ids))) =
+                    (&conversation, confirm_candidate.as_ref())
+                    && conversation.needs_confirmation()
+                {
+                    let settled_refs: Vec<&str> = settled_ids.iter().map(String::as_str).collect();
+                    let _ = conversation
+                        .confirm(&input.prompt, &settled_refs, Some(response_id.as_str()))
+                        .await;
+                }
                 let mut stream = match executor
                     .stream_with_source(
                         input,

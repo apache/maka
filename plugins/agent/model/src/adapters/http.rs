@@ -27,7 +27,7 @@ use maka_provider_protocol::{
     anthropic as protocol_anthropic, chat_completions as chat, output::Event,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 use tokio::sync::Semaphore;
@@ -38,9 +38,36 @@ use tokio_util::sync::CancellationToken;
 // deltas share it by bytes. Active streams retain no artificial admission lease.
 const OUTPUT_WINDOW: u32 = 32 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
+const WITHOUT_USAGE_CAPACITY: usize = 1024;
+
+#[derive(Default)]
+struct BoundedRouteSet {
+    entries: HashSet<(u64, String)>,
+    order: VecDeque<(u64, String)>,
+}
+
+impl BoundedRouteSet {
+    fn contains(&self, route: &(u64, String)) -> bool {
+        self.entries.contains(route)
+    }
+
+    fn insert(&mut self, route: (u64, String)) {
+        if self.entries.contains(&route) {
+            return;
+        }
+        if self.entries.len() >= WITHOUT_USAGE_CAPACITY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(route.clone());
+        self.order.push_back(route);
+    }
+}
+
 struct Shared {
     output: Arc<Semaphore>,
-    without_usage: Mutex<HashSet<(u64, String)>>,
+    without_usage: Mutex<BoundedRouteSet>,
 }
 impl Default for Shared {
     fn default() -> Self {
@@ -375,9 +402,9 @@ async fn run_inner(
         let retry_after = super::retry::at(&response.head);
         events.evidence.retry_at_unix_ms = retry_after;
         if !(200..300).contains(&status) || !sse {
-            let read = read_body(&body.0, &response.head, context).await;
-            let bytes = match read {
-                Ok(bytes) => bytes,
+            let read = read_body(&body.0, context).await;
+            let (mut bytes, truncated) = match read {
+                Ok(result) => result,
                 Err(error)
                     if !(200..300).contains(&status)
                         && (matches!(error, ModelError::TimedOut)
@@ -395,9 +422,6 @@ async fn run_inner(
                 if text.contains("stream_options") || text.contains("include_usage") {
                     {
                         let mut cache = shared.without_usage.lock().expect("usage cache");
-                        if cache.len() >= 1024 {
-                            cache.clear();
-                        }
                         cache.insert(route.clone());
                     }
                     encoded_header = tokio::select! {
@@ -409,6 +433,9 @@ async fn run_inner(
                     body.0.close().await.map_err(body_error)?;
                     continue;
                 }
+            }
+            if truncated {
+                bytes.extend_from_slice(b" [response body truncated]");
             }
             return Err(events
                 .evidence
@@ -573,17 +600,10 @@ fn header<'a>(head: &'a http::Head, name: &str) -> Option<&'a str> {
 }
 async fn read_body(
     body: &Arc<dyn http::Body>,
-    head: &http::Head,
     context: &Context,
-) -> Result<Vec<u8>, ModelError> {
-    let limit = || ModelError::Adapter("provider response body exceeds 8 MiB".into());
-    if header(head, "content-length")
-        .and_then(|n| n.parse::<usize>().ok())
-        .is_some_and(|n| n > RESPONSE_LIMIT)
-    {
-        return Err(limit());
-    }
+) -> Result<(Vec<u8>, bool), ModelError> {
     let mut bytes = Vec::new();
+    let mut truncated = false;
     while let Some(chunk) = tokio::time::timeout(context.idle_timeout, body.next())
         .await
         .map_err(|_| ModelError::TimedOut)?
@@ -600,10 +620,34 @@ async fn read_body(
         })?
     {
         context.events.progress();
-        if chunk.len() > RESPONSE_LIMIT - bytes.len() {
-            return Err(limit());
+        let remaining = RESPONSE_LIMIT.saturating_sub(bytes.len());
+        if chunk.len() > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes)
+    Ok((bytes, truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_usage_route_cache_evicts_oldest_without_full_clear() {
+        let mut cache = BoundedRouteSet::default();
+        for i in 0..WITHOUT_USAGE_CAPACITY {
+            cache.insert((i as u64, format!("model-{i}")));
+        }
+        assert!(cache.contains(&(0, "model-0".into())));
+        assert!(cache.contains(&(1, "model-1".into())));
+
+        cache.insert((9999, "model-new".into()));
+        assert!(!cache.contains(&(0, "model-0".into())));
+        assert!(cache.contains(&(1, "model-1".into())));
+        assert!(cache.contains(&(9999, "model-new".into())));
+        assert_eq!(cache.entries.len(), WITHOUT_USAGE_CAPACITY);
+    }
 }

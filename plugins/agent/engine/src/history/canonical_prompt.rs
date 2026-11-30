@@ -606,6 +606,16 @@ impl Builder {
     pub fn has_media(&self) -> bool {
         self.breakdown.counts.media != 0
     }
+    pub async fn prefix_snapshot_bytes(&self) -> Option<usize> {
+        if self.has_media() || !matches!(self.store.media, MediaBacking::None) || self.count == 0 {
+            return None;
+        }
+        self.store
+            .arena
+            .resident_len()
+            .await?
+            .checked_add(std::mem::size_of::<PromptPrefixState>())
+    }
     pub async fn snapshot_prefix(&self) -> io::Result<Option<PromptPrefixState>> {
         if self.has_media() || !matches!(self.store.media, MediaBacking::None) || self.count == 0 {
             return Ok(None);

@@ -649,6 +649,73 @@ async fn long_direct_run_keeps_each_settled_tool_result_in_the_provider_prefix()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_ws_live_tool_continuation_sends_previous_response_id_delta() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let mut provider = Provider::start().await?;
+    let base = rig.directory.path().to_path_buf();
+    let mut boot = bootstrap_with(&base, provider.server.base_url(), |config| {
+        config["tools"] = json!([{
+            "name":"Read","description":"Read local file","target":{"kind":"import","name":"files"},
+            "method":"read","nestable":true,"result":"image","confirmation":"preapproved"
+        }]);
+    })
+    .await?;
+    boot.replay = true;
+    std::fs::write(base.join("workspace/marker.txt"), "durable replay marker")?;
+    attach(&mut rig, &boot).await?;
+    let client = rig.client.as_ref().unwrap();
+    let model = model(client, &boot.base_url, false).await?;
+    let session = create(client, &base, &model, None).await?;
+    let id = session["id"].as_str().unwrap();
+    let sent = call(
+        client,
+        "agent",
+        "send",
+        json!({"sessionId": id, "message": "Read the fixture twice."}),
+    )
+    .await?;
+    for round in 0..=2 {
+        let (request, reply) = provider.next().await?;
+        let input = request["input"]
+            .as_array()
+            .ok_or_else(|| format!("missing responses input: {request}"))?;
+        if round == 0 {
+            assert!(request.get("previous_response_id").is_none(), "{request}");
+        } else {
+            assert_eq!(
+                request["previous_response_id"].as_str(),
+                Some(format!("resp-ws-{round}").as_str()),
+                "round {round} must send previous_response_id delta: {request}"
+            );
+            assert_eq!(
+                input.len(),
+                1,
+                "round {round} delta must contain only the settled tool output: {request}"
+            );
+            assert_eq!(input[0]["type"], "function_call_output", "{request}");
+            assert_eq!(input[0]["call_id"], format!("read-{round}"), "{request}");
+        }
+        if round == 2 {
+            reply.send_plan(TurnPlan::text("Finished reading.").with_response_id("resp-ws-3"));
+        } else {
+            reply.send_plan(
+                TurnPlan::new()
+                    .with_response_id(format!("resp-ws-{}", round + 1))
+                    .push_tool_call(
+                        format!("read-{}", round + 1),
+                        "Read",
+                        json!({"path": "marker.txt"}),
+                    )
+                    .finish(FinishReason::ToolCalls),
+            );
+        }
+    }
+    quiescent_message(client, id, &sent["messageId"]).await?;
+    assert!(rig.finish().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_and_preset_tools_share_direct_execution_and_permission_denials() -> TestResult<()>
 {
     tool_matrix(false).await

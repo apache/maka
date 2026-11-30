@@ -233,10 +233,7 @@ pub(crate) enum PendingFtsOp {
     Insert { rowid: i64, folded: String },
 }
 
-pub(crate) fn flush_pending_fts(
-    c: &Connection,
-    ops: &mut Vec<PendingFtsOp>,
-) -> Result<(), StoreError> {
+fn flush_pending_fts(c: &Connection, ops: &mut Vec<PendingFtsOp>) -> Result<(), StoreError> {
     if ops.is_empty() {
         return Ok(());
     }
@@ -3839,20 +3836,18 @@ fn catch_up_session_inner(
     through: Option<u64>,
     batch_limit: Option<usize>,
 ) -> Result<CatchUpStep, StoreError> {
+    let empty = || CatchUpStep {
+        changed: false,
+        has_more: false,
+    };
     let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
-        return Ok(CatchUpStep {
-            changed: false,
-            has_more: false,
-        });
+        return Ok(empty());
     };
     let latest: Option<i64> = c
         .prepare_cached("SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=?")?
         .query_row([ns_id], |r| r.get(0))?;
     let Some(latest) = latest else {
-        return Ok(CatchUpStep {
-            changed: false,
-            has_more: false,
-        });
+        return Ok(empty());
     };
     let stop_at = match through {
         Some(t) => number(t)?.min(latest),
@@ -3881,10 +3876,7 @@ fn catch_up_session_inner(
                 return Err(invalid("Recall head digest mismatch; rebuild required"));
             }
             if seq >= stop_at {
-                return Ok(CatchUpStep {
-                    changed: false,
-                    has_more: false,
-                });
+                return Ok(empty());
             }
             seq
         }
@@ -3900,10 +3892,7 @@ fn catch_up_session_inner(
                 ));
             }
             if stop_at == 0 {
-                return Ok(CatchUpStep {
-                    changed: false,
-                    has_more: false,
-                });
+                return Ok(empty());
             }
             0
         }

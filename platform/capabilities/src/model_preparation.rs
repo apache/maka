@@ -147,22 +147,71 @@ impl ModelPreparationResources {
         value: T,
         heap_bytes: usize,
     ) -> Option<ResidentCache<T>> {
-        // An idle entry may occupy a sparse BTreeMap node on its own.
-        const IDLE_NODE_BYTES: usize = 12
-            * (size_of::<u64>() + size_of::<IdleEntry>() + size_of::<usize>())
-            + 4 * size_of::<usize>();
-        let bytes = heap_bytes
-            .checked_add(size_of::<T>() + IDLE_NODE_BYTES + size_of::<ResidentCache<T>>())?;
+        self.retain_idle_with_permit(value, heap_bytes, None)
+    }
+
+    /// Republish an updated idle owner while keeping its prior charge live until
+    /// either the merged charge is published or `value` has been dropped.
+    pub fn retain_idle_with_permit<T: Send + 'static>(
+        &self,
+        value: T,
+        heap_bytes: usize,
+        existing: Option<OwnedSemaphorePermit>,
+    ) -> Option<ResidentCache<T>> {
+        if let Some(permit) = &existing {
+            assert!(
+                Arc::ptr_eq(permit.semaphore(), &self.resident.permits),
+                "idle cache permit belongs to a different resident pool"
+            );
+        }
+        let Some(needed) = idle_charge_bytes::<T>(heap_bytes) else {
+            drop(value);
+            drop(existing);
+            return None;
+        };
         let mut idle = self.resident.idle.lock().unwrap();
-        if self.resident.waiting.load(Ordering::Acquire) != 0 {
+        if self.resident.permits.is_closed() || self.resident.waiting.load(Ordering::Acquire) != 0 {
+            drop(idle);
+            drop(value);
+            drop(existing);
             return None;
         }
-        let permit = self
-            .resident
-            .permits
-            .clone()
-            .try_acquire_many_owned(u32::try_from(bytes).ok()?)
-            .ok()?;
+        let have = existing
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits);
+        let permit = if needed <= have {
+            let mut permit = existing.expect("non-zero existing permit");
+            if let Some(surplus) = have.checked_sub(needed).filter(|&extra| extra > 0) {
+                drop(permit.split(surplus));
+            }
+            permit
+        } else {
+            let delta = needed - have;
+            let Ok(delta_u32) = u32::try_from(delta) else {
+                drop(idle);
+                drop(value);
+                drop(existing);
+                return None;
+            };
+            let Ok(extra) = self
+                .resident
+                .permits
+                .clone()
+                .try_acquire_many_owned(delta_u32)
+            else {
+                drop(idle);
+                drop(value);
+                drop(existing);
+                return None;
+            };
+            match existing {
+                Some(mut permit) => {
+                    permit.merge(extra);
+                    permit
+                }
+                None => extra,
+            }
+        };
         let key = idle.next;
         idle.next = key.checked_add(1).expect("resident cache key exhausted");
         idle.entries.insert(
@@ -172,9 +221,33 @@ impl ModelPreparationResources {
                 permit,
             },
         );
+        drop(idle);
         Some(ResidentCache {
             resident: self.resident.clone(),
             key,
+            kind: PhantomData,
+        })
+    }
+
+    /// Reserve resident budget before allocating or copying a large idle cache payload.
+    pub fn try_reserve_idle<T: Send + 'static>(
+        &self,
+        heap_bytes: usize,
+    ) -> Option<IdleReservation<T>> {
+        let bytes = idle_charge_bytes::<T>(heap_bytes)?;
+        let _idle = self.resident.idle.lock().unwrap();
+        if self.resident.permits.is_closed() || self.resident.waiting.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let permit = self
+            .resident
+            .permits
+            .clone()
+            .try_acquire_many_owned(u32::try_from(bytes).ok()?)
+            .ok()?;
+        Some(IdleReservation {
+            resident: self.resident.clone(),
+            permit,
             kind: PhantomData,
         })
     }
@@ -261,6 +334,49 @@ pub struct ResidentCache<T> {
     kind: PhantomData<T>,
 }
 
+#[derive(Debug)]
+pub struct IdleReservation<T> {
+    resident: Arc<Resident>,
+    permit: OwnedSemaphorePermit,
+    kind: PhantomData<T>,
+}
+
+fn idle_charge_bytes<T>(heap_bytes: usize) -> Option<usize> {
+    // An idle entry may occupy a sparse BTreeMap node on its own.
+    const IDLE_NODE_BYTES: usize = 12
+        * (size_of::<u64>() + size_of::<IdleEntry>() + size_of::<usize>())
+        + 4 * size_of::<usize>();
+    heap_bytes.checked_add(size_of::<T>() + IDLE_NODE_BYTES + size_of::<ResidentCache<T>>())
+}
+
+impl<T: Send + 'static> IdleReservation<T> {
+    /// Publish the reserved entry into the evictable idle pool unless the pool
+    /// closed or blocking admission began waiting while the payload was prepared.
+    pub fn commit(self, value: T) -> Option<ResidentCache<T>> {
+        let mut idle = self.resident.idle.lock().unwrap();
+        if self.resident.permits.is_closed() || self.resident.waiting.load(Ordering::Acquire) != 0 {
+            drop(idle);
+            drop(value);
+            return None;
+        }
+        let key = idle.next;
+        idle.next = key.checked_add(1).expect("resident cache key exhausted");
+        idle.entries.insert(
+            key,
+            IdleEntry {
+                value: Box::new(value),
+                permit: self.permit,
+            },
+        );
+        drop(idle);
+        Some(ResidentCache {
+            resident: self.resident,
+            key,
+            kind: PhantomData,
+        })
+    }
+}
+
 impl<T: Send + 'static> ResidentCache<T> {
     pub fn is_retained(&self) -> bool {
         self.resident
@@ -269,6 +385,17 @@ impl<T: Send + 'static> ResidentCache<T> {
             .unwrap()
             .entries
             .contains_key(&self.key)
+    }
+
+    /// Read the retained value while it remains idle without changing its charge.
+    pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let idle = self.resident.idle.lock().unwrap();
+        let entry = idle.entries.get(&self.key)?;
+        let value = entry
+            .value
+            .downcast_ref()
+            .expect("typed resident cache owner");
+        Some(f(value))
     }
 
     /// Transfer the cache value and its metadata charge to the active caller.
@@ -1193,5 +1320,65 @@ mod tests {
         assert_eq!(pending.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(bytes.len(), 8);
         assert!(budget.allocate(8).await.is_ok());
+    }
+    #[test]
+    fn idle_reservation_commit_rejects_after_close() {
+        let resources = ModelPreparationResources::new(PreparationPolicy {
+            staging_bytes: 64 * 1024,
+            resident_bytes: 64 * 1024,
+            progress_bytes: 64 * 1024,
+            work_bytes: 16 * 1024,
+        })
+        .unwrap();
+        let reservation = resources.try_reserve_idle::<Vec<u8>>(4096).unwrap();
+        resources.close();
+        assert!(reservation.commit(vec![0u8; 4096]).is_none());
+    }
+
+    #[tokio::test]
+    async fn retain_idle_with_permit_keeps_prior_charge_live_and_charges_only_delta() {
+        let mib = 1024 * 1024;
+        let resources = ModelPreparationResources::new(PreparationPolicy {
+            staging_bytes: 8 * mib,
+            resident_bytes: 8 * mib,
+            progress_bytes: 64 * 1024,
+            work_bytes: 16 * 1024,
+        })
+        .unwrap();
+        let cached = resources.retain_idle(vec![1u8; 6 * mib], 6 * mib).unwrap();
+        let (mut data, permit) = cached.take().unwrap();
+        // While the taken value is live, its prior permit must prevent over-admission.
+        let staged = resources.reserve_staging(0).await.unwrap();
+        let staged = match staged.try_promote(8 * mib).unwrap() {
+            TryPromotion::Staged(s) => s,
+            TryPromotion::Active(_) => {
+                panic!("resident pool over-admitted while old cache was live")
+            }
+        };
+        drop(staged);
+
+        // Growing from 6 MiB to 7 MiB requires only 1 MiB delta (fits in 8 MiB pool).
+        data.resize(7 * mib, 2u8);
+        let cached = resources
+            .retain_idle_with_permit(data, 7 * mib, Some(permit))
+            .expect("delta growth from 6 MiB to 7 MiB must fit inside 8 MiB pool");
+        assert!(cached.is_retained());
+
+        // Growing beyond the 8 MiB pool must reject, drop the value, and release all permits.
+        let (mut data, permit) = cached.take().unwrap();
+        data.resize(9 * mib, 3u8);
+        assert!(
+            resources
+                .retain_idle_with_permit(data, 9 * mib, Some(permit))
+                .is_none()
+        );
+        let active = resources
+            .reserve_staging(0)
+            .await
+            .unwrap()
+            .promote(8 * mib)
+            .await
+            .unwrap();
+        drop(active);
     }
 }

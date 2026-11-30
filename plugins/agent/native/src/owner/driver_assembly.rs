@@ -651,11 +651,15 @@ impl Owner {
                         "Original driver finish left cleanup unconfirmed"
                     );
                 }
-                // Preserve an uncertain original batch alongside its cleanup state.
-                if !matches!(&driven, Err(RunError::PublicationUncertain { .. })) {
-                    cleaned?;
+                // Preserve any original driver failure alongside its cleanup state;
+                // unconfirmed cleanup is still enforced below via `cleanup_confirmed`.
+                match driven {
+                    Ok(exit) => {
+                        cleaned?;
+                        Ok(exit)
+                    }
+                    Err(error) => Err(error),
                 }
-                driven
             })
             .await;
             let result = match (result, preflight_stage) {

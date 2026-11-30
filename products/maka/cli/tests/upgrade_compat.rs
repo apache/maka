@@ -1959,7 +1959,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 Attachments::new(),
             )
             .await;
-            assert_eq!(ids(&beside), [side_session_id.clone()], "{beside}");
+            assert_eq!(ids(&beside), std::slice::from_ref(side_session_id), "{beside}");
             let all = call(
                 &client,
                 "agent",

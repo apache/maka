@@ -470,7 +470,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                 .then_some((fact.id, vision));
                 let projected = driver
                     .replay_cache
-                    .tool_result(key, async {
+                    .tool_result(&driver.resources, key, async {
                         let call = reader.tool_call(view.run, tool).await?;
                         if call.provider_executed {
                             return Ok(None);

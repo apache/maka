@@ -236,10 +236,7 @@ fn page_at(c: &Connection, query: ReadPage, actual: u64) -> Result<DiagnosticPag
             + entries_bytes
             + bytes
             + usize::from(!page.entries.is_empty());
-        if size > query.max_bytes {
-            if page.entries.is_empty() {
-                return Err(invalid("diagnostic entry exceeds JSON budget"));
-            }
+        if size > query.max_bytes && !page.entries.is_empty() {
             page.next_before = page.entries.last().map(|entry| entry.sequence);
             break;
         }
