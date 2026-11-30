@@ -60,7 +60,16 @@ import { hasOpenModalSurface } from './ModalDialog';
 import { toast } from './toastStore';
 import { SettingsAnchorProvider, type AnchorRequest } from './SettingsAnchor';
 import { filterSettings, type SearchDestination } from './settingsSearch';
-import { SettingsSearch, SettingsButton, settingsGutter, settingsInset } from './SettingsPage';
+import {
+  SettingsSearch,
+  SettingsButton,
+  SettingsWideProvider,
+  settingsColumnStyle,
+  settingsColumnWidth,
+  settingsGutter,
+  settingsInset,
+  settingsWideColumnWidth,
+} from './SettingsPage';
 import {
   C,
   compact,
@@ -522,12 +531,20 @@ export function ModelSettings(props: {
       </View>
     );
   };
-  const headerPaddingRight = () =>
-    terminal
-      ? 0
-      : rail()
-        ? Math.max(settingsGutter, controlsRight(true) - PANEL_INSET)
-        : settingsGutter;
+  const wide = signal(false);
+  const panelWidth = signal(0);
+  const columnMaxWidth = () => (wide() ? settingsWideColumnWidth : settingsColumnWidth);
+  // Keep the header centered on the same axis as the body while keeping long titles
+  // and trailing actions clear of Windows/Linux window controls at medium widths.
+  const headerPaddingRight = () => {
+    if (terminal) return 0;
+    if (!rail()) return settingsGutter;
+    const clearance = controlsRight(true) - PANEL_INSET;
+    if (clearance <= 0) return settingsGutter;
+    const width = panelWidth();
+    const sideMargin = width > 0 ? Math.max(0, (width - columnMaxWidth()) / 2) : 0;
+    return settingsGutter + Math.max(0, clearance - sideMargin - settingsGutter);
+  };
   return (
     <View
       style={{
@@ -604,6 +621,9 @@ export function ModelSettings(props: {
         </View>
       </If>
       <View
+        onLayout={({ bounds: { size } }) => {
+          if (panelWidth() !== size.width) panelWidth.set(size.width);
+        }}
         style={{
           flex: 1,
           minWidth: 0,
@@ -617,59 +637,62 @@ export function ModelSettings(props: {
           overflow: 'hidden',
         }}
       >
-        <View
-          desktop={rail() ? windowDrag : undefined}
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 8,
-            minHeight: terminal ? 16 : rail() ? 56 : 48,
-            paddingLeft: settingsGutter + settingsInset,
-            paddingRight: headerPaddingRight(),
-          }}
-        >
-          <If when={page()?.nested() ?? false}>
-            <Button
-              disabled={busy()}
-              accessibilityLabel={page()?.backLabel?.() ?? tr('Back')}
-              tooltip={textTooltip(() => tr('Back'))}
-              onPress={inputAction(back, backAction())}
-              style={{
-                ...iconButton(),
-                marginLeft: terminal ? 0 : -8,
-              }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Icon name="back" color={C.secondary} />
-            </Button>
-          </If>
-          {page()?.titleIcon?.()}
-          <Text
-            role="header"
-            style={[
-              {
-                flex: 1,
-                minWidth: 0,
-                color: C.text,
-                fontWeight: '600',
-                fontSize: 18,
-                lineHeight: terminal ? 16 : 24,
-              },
-              { numberOfLines: 1, textOverflow: 'ellipsis' },
-            ]}
+        <View desktop={rail() ? windowDrag : undefined}>
+          <View
+            style={{
+              width: '100%',
+              ...(terminal ? {} : { maxWidth: columnMaxWidth(), alignSelf: 'center' as const }),
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              minHeight: terminal ? 16 : rail() ? 56 : 48,
+              paddingLeft: settingsGutter + settingsInset,
+              paddingRight: headerPaddingRight(),
+            }}
           >
-            {title()}
-          </Text>
-          <If when={action()}>
-            <SettingsButton
-              label={action()!.label}
-              disabled={operations.busy() || busy() || action()!.disabled}
-              onPress={() => action()?.run()}
-            />
-          </If>
+            <If when={page()?.nested() ?? false}>
+              <Button
+                disabled={busy()}
+                accessibilityLabel={page()?.backLabel?.() ?? tr('Back')}
+                tooltip={textTooltip(() => tr('Back'))}
+                onPress={inputAction(back, backAction())}
+                style={{
+                  ...iconButton(),
+                  marginLeft: terminal ? 0 : -8,
+                }}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
+                focusStyle={quietFocusStyle()}
+                disabledStyle={controlDisabledStyle}
+              >
+                <Icon name="back" color={C.secondary} />
+              </Button>
+            </If>
+            {page()?.titleIcon?.()}
+            <Text
+              role="header"
+              style={[
+                {
+                  flex: 1,
+                  minWidth: 0,
+                  color: C.text,
+                  fontWeight: '600',
+                  fontSize: 18,
+                  lineHeight: terminal ? 16 : 24,
+                },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {title()}
+            </Text>
+            <If when={action()}>
+              <SettingsButton
+                label={action()!.label}
+                disabled={operations.busy() || busy() || action()!.disabled}
+                onPress={() => action()?.run()}
+              />
+            </If>
+          </View>
         </View>
         <If
           when={
@@ -679,8 +702,7 @@ export function ModelSettings(props: {
         >
           <View
             style={{
-              paddingLeft: settingsGutter + settingsInset,
-              paddingRight: settingsGutter,
+              ...settingsColumnStyle(wide()),
               paddingBottom: terminal ? 0 : 8,
             }}
           >
@@ -696,9 +718,11 @@ export function ModelSettings(props: {
         <View style={{ flex: 1, minHeight: 0 }}>
           <Each of={contributed() ? [contributed()!] : []} key={(item) => item.key}>
             {(item) => (
-              <SettingsAnchorProvider value={() => anchor()}>
-                {runtime.render(item(), { sessionId: null, input: input(item()) })}
-              </SettingsAnchorProvider>
+              <SettingsWideProvider value={wide.set}>
+                <SettingsAnchorProvider value={() => anchor()}>
+                  {runtime.render(item(), { sessionId: null, input: input(item()) })}
+                </SettingsAnchorProvider>
+              </SettingsWideProvider>
             )}
           </Each>
         </View>

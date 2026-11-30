@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Canvas, platform, Scroll, signal, Text, View, windowSize, type JSX } from 'nsh';
+import { Canvas, context, platform, Scroll, signal, Text, View, windowSize, type JSX } from 'nsh';
 import type { InputRef, ScrollRef } from 'nsh';
 import { Button, Input, Select, Switch } from 'nsh/base';
 import { Icon } from './Icon';
@@ -44,6 +44,33 @@ const terminal = platform.idiom === 'terminal';
 export const settingsGutter = terminal ? 0 : 24;
 /** Where text starts inside a group; the title, section names and notes align to it. */
 export const settingsInset = terminal ? 0 : 12;
+/** Maximum width of a settings card on desktop; 680 + 24px gutters = 728px column. */
+export const settingsContentWidth = 680;
+export const settingsColumnWidth = settingsContentWidth + 2 * 24;
+/** Wide two-column layout (e.g. ThemeEditor beside preview): 24 + 680 + 32 + 440 + 24. */
+export const settingsWideColumnWidth = 1200;
+/** Centered reading column used by settings content, headers, callouts, and footers. */
+export const settingsColumnStyle = (wide = false) =>
+  terminal
+    ? ({ width: '100%' } as const)
+    : ({
+        width: '100%',
+        maxWidth: wide ? settingsWideColumnWidth : settingsColumnWidth,
+        alignSelf: 'center',
+        paddingHorizontal: settingsGutter,
+      } as const);
+
+type SettingsWideContext = (wide: boolean) => void;
+// Plugins can bundle their own copy of this module in the shared UI VM.
+const wideSlot = Symbol.for('maka.settings.wide-context');
+const sharedWide = globalThis as typeof globalThis & {
+  [wideSlot]?: ReturnType<typeof context<SettingsWideContext>>;
+};
+const wideTarget = (sharedWide[wideSlot] ??= context<SettingsWideContext>(() => {}));
+export const SettingsWideProvider = wideTarget.Provider;
+export function useSettingsWide() {
+  return wideTarget();
+}
 const inset = settingsInset;
 const rowStyle = {
   minHeight: terminal ? 16 : 44,
@@ -60,23 +87,30 @@ export const cardRaisedHoverStyle = () =>
 export const cardRaisedActiveStyle = () =>
   !terminal && isDark() ? { opacity: 0.72 } : { backgroundColor: C.pressed };
 
-function SettingsFooter(props: { render: () => JSX.Element | undefined }) {
+function SettingsFooter(props: { render: () => JSX.Element | undefined; constrained?: boolean }) {
   const content = props.render();
   return (
     <View
       style={{
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'flex-end',
-        flexWrap: 'wrap',
-        gap: 8,
-        paddingHorizontal: terminal ? 0 : 16,
-        paddingVertical: terminal ? 0 : 12,
         borderTopWidth: 1,
         borderTopColor: C.line,
       }}
     >
-      {content}
+      <View
+        style={{
+          ...(props.constrained !== false
+            ? settingsColumnStyle()
+            : { paddingHorizontal: settingsGutter }),
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'flex-end',
+          flexWrap: 'wrap',
+          gap: 8,
+          paddingVertical: terminal ? 0 : 12,
+        }}
+      >
+        {content}
+      </View>
     </View>
   );
 }
@@ -89,10 +123,13 @@ export function SettingsBody(props: {
   children: JSX.Element;
   footer?: JSX.Element;
   footerShown?: boolean;
+  /** Disable centering when an outer layout owns the page's column width (e.g. two-column editor). */
+  constrained?: boolean;
   ref?: (node: ScrollRef) => void;
   accessibilityLabel?: string;
 }) {
   const hasFooter = 'footer' in props;
+  const constrain = () => props.constrained !== false;
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
       <Scroll
@@ -102,9 +139,9 @@ export function SettingsBody(props: {
       >
         <View
           style={{
-            paddingHorizontal: settingsGutter,
-            paddingTop: terminal ? 0 : 4,
-            paddingBottom: terminal ? 0 : 24,
+            ...(constrain() ? settingsColumnStyle() : { paddingHorizontal: settingsGutter }),
+            paddingTop: terminal ? 0 : 12,
+            paddingBottom: terminal ? 0 : 40,
             gap: terminal ? 16 : 24,
           }}
         >
@@ -112,7 +149,7 @@ export function SettingsBody(props: {
         </View>
       </Scroll>
       <If when={'footerShown' in props ? props.footerShown : hasFooter}>
-        <SettingsFooter render={() => props.footer} />
+        <SettingsFooter render={() => props.footer} constrained={constrain()} />
       </If>
     </View>
   );
