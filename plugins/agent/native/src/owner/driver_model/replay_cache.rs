@@ -482,20 +482,19 @@ impl ReplayCache {
             return;
         }
         let prev = self.history.lock().unwrap().take();
-        let mut prefix = match prev.and_then(|cached| cached.take()) {
-            Some((prefix, permit)) => {
-                drop(permit);
-                prefix
-            }
-            None => HistoryPrefix::default(),
+        let (mut prefix, permit) = match prev.and_then(|cached| cached.take()) {
+            Some((prefix, permit)) => (prefix, Some(permit)),
+            None => (HistoryPrefix::default(), None),
         };
         if prefix.can_extend(after) {
             prefix.push_measured(&measured);
         } else if prefix.facts.is_empty() && prefix.steps.is_empty() {
+            drop(prefix);
+            drop(permit);
             return;
         }
         let bytes = prefix.heap_bytes();
-        let retained = resources.retain_idle(prefix, bytes);
+        let retained = resources.retain_idle_with_permit(prefix, bytes, permit);
         let mut slot = self.history.lock().unwrap();
         if slot.is_none() {
             *slot = retained;
@@ -510,19 +509,16 @@ impl ReplayCache {
     ) {
         const STEP_BYTES: usize = tree_entry_bytes::<StepId, ModelPurpose>();
         let prev = self.history.lock().unwrap().take();
-        let mut prefix = match prev.and_then(|cached| cached.take()) {
-            Some((prefix, permit)) => {
-                drop(permit);
-                prefix
-            }
-            None => HistoryPrefix::default(),
+        let (mut prefix, permit) = match prev.and_then(|cached| cached.take()) {
+            Some((prefix, permit)) => (prefix, Some(permit)),
+            None => (HistoryPrefix::default(), None),
         };
         if let std::collections::btree_map::Entry::Vacant(entry) = prefix.steps.entry(step) {
             entry.insert(purpose);
             prefix.steps_bytes = prefix.steps_bytes.saturating_add(STEP_BYTES);
         }
         let bytes = prefix.heap_bytes();
-        let retained = resources.retain_idle(prefix, bytes);
+        let retained = resources.retain_idle_with_permit(prefix, bytes, permit);
         let mut slot = self.history.lock().unwrap();
         if slot.is_none() {
             *slot = retained;
@@ -555,19 +551,16 @@ impl ReplayCache {
             && let Some(bytes) = output.cache_bytes()
         {
             let prev = self.outputs.lock().unwrap().take();
-            let mut outputs = match prev.and_then(|cached| cached.take()) {
-                Some((outputs, permit)) => {
-                    drop(permit);
-                    outputs
-                }
-                None => ToolOutputs::default(),
+            let (mut outputs, permit) = match prev.and_then(|cached| cached.take()) {
+                Some((outputs, permit)) => (outputs, Some(permit)),
+                None => (ToolOutputs::default(), None),
             };
             if let std::collections::btree_map::Entry::Vacant(entry) = outputs.entries.entry(key) {
                 entry.insert(output.clone());
                 outputs.entries_bytes = outputs.entries_bytes.saturating_add(bytes);
             }
             let total = outputs.entries_bytes;
-            let retained = resources.retain_idle(outputs, total);
+            let retained = resources.retain_idle_with_permit(outputs, total, permit);
             let mut slot = self.outputs.lock().unwrap();
             if slot.is_none() {
                 *slot = retained;

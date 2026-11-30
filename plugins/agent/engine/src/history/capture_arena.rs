@@ -174,12 +174,13 @@ impl CaptureArena {
         }
         let _serial = self.0.serial.lock().await;
         let access = self.0.access.clone().lock_owned().await;
-        if let Some(builder) = self
-            .0
-            .builder
-            .lock()
-            .expect("capture arena lock poisoned")
-            .as_mut()
+        if len <= INLINE_COPY_BYTES
+            && let Some(builder) = self
+                .0
+                .builder
+                .lock()
+                .expect("capture arena lock poisoned")
+                .as_mut()
             && builder.fits_resident(len)
         {
             builder.append_bytes(&bytes)?;
