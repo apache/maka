@@ -655,19 +655,19 @@ impl Engine {
             Err(error) => Err(error.into()),
         }
     }
-    async fn block(
+    async fn try_block(
         &self,
         claim: &DriverClaim,
         view: &RunView,
         reason: BlockerKind,
         now: UnixMillis,
-    ) -> Result<(), RunError> {
+    ) -> Result<bool, RunError> {
         if view.blockers.values().any(|blocker| {
             (blocker.reason == reason || matches!((&blocker.reason, &reason),
                 (BlockerKind::CurrentAuthorityUnavailable { stage: old, .. }, BlockerKind::CurrentAuthorityUnavailable { stage: new, .. }) if old == new))
                 && blocker.decision.is_none() && blocker.resolved_by.is_none()
         }) {
-            return Ok(());
+            return Ok(true);
         }
         self.publish(
             Some(claim),
@@ -679,8 +679,54 @@ impl Engine {
             vec![],
             now,
         )
-        .await?;
+        .await
+    }
+    async fn block(
+        &self,
+        claim: &DriverClaim,
+        view: &RunView,
+        reason: BlockerKind,
+        now: UnixMillis,
+    ) -> Result<(), RunError> {
+        self.try_block(claim, view, reason, now).await?;
         Ok(())
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Settling a decided-tool blocker retries only on same-control revision movement so queued siblings cannot bypass it"
+    )]
+    async fn settle_decided_blocker(
+        &self,
+        claim: &DriverClaim,
+        ports: &Arc<dyn DriverPorts>,
+        mut view: RunView,
+        control: u64,
+        attempt: ModelAttemptId,
+        reason: BlockerKind,
+        mut now: UnixMillis,
+        cancellation: &CancellationToken,
+        retirement: &CancellationToken,
+    ) -> Result<(), RunError> {
+        loop {
+            if self.try_block(claim, &view, reason.clone(), now).await? {
+                return Ok(());
+            }
+            if cancellation.is_cancelled() || retirement.is_cancelled() {
+                return Ok(());
+            }
+            view = self.store.frontier(claim.run()).await?;
+            now = ports.now();
+            if control != view.control_version
+                || view.stopped
+                || view.terminal.is_some()
+                || view.recovery_failure().is_some()
+                || view.finish_requested()
+                || view.model_steered(attempt)
+                || view.current_attempt != Some(attempt)
+            {
+                return Ok(());
+            }
+        }
     }
     /// Drive one original logical Run using a live Native claim. Model streaming,
     /// tool preparation and original receipt observation are polled concurrently.
@@ -1798,7 +1844,6 @@ impl Engine {
             || !matches!(view.spec.backend, BackendSpec::Model { .. })
             || control != view.control_version
             || view.stopped
-            || view.terminal.is_some()
             || view.recovery_failure().is_some()
             || view.finish_requested()
             || view.model_steered(attempt)
@@ -1811,9 +1856,38 @@ impl Engine {
             return Ok(());
         }
 
+        let Some(first) = batch.first() else {
+            return Ok(());
+        };
         let recovering = live.recovering_tools(&view);
-        let mut ready = Vec::with_capacity(batch.len());
-        let mut fallback_decided = Vec::new();
+        let incomplete = if recovering {
+            false
+        } else {
+            match reconcile::tool_incomplete(&view, &first.key) {
+                Ok(incomplete) => incomplete,
+                Err(reason) => {
+                    return self
+                        .settle_decided_blocker(
+                            claim,
+                            ports,
+                            view,
+                            control,
+                            attempt,
+                            *reason,
+                            now,
+                            cancellation,
+                            retirement,
+                        )
+                        .await;
+                }
+            }
+        };
+        let admit = !recovering && !incomplete;
+
+        let mut changes = Vec::with_capacity(if admit { batch.len() * 2 } else { batch.len() });
+        let mut contents = Vec::new();
+        let mut seen_contents = HashSet::new();
+        let mut dispatch = Vec::with_capacity(if admit { batch.len() } else { 0 });
         for item in batch {
             let Some(current) = view.tools.get(&tool_key(&item.key)) else {
                 continue;
@@ -1826,113 +1900,77 @@ impl Engine {
             {
                 continue;
             }
-            if recovering {
-                fallback_decided.push(item);
-                continue;
+            changes.push(Change::new(
+                Fact::ToolDecided {
+                    tool: item.key.clone(),
+                    decision: item.prepared.decision.clone(),
+                },
+                now,
+            ));
+            for blob in item.prepared.contents {
+                if seen_contents.insert(blob.reference().digest.clone()) {
+                    contents.push(blob);
+                }
             }
-            match reconcile::tool_incomplete(&view, &item.key) {
-                Ok(false) => ready.push(item),
-                Ok(true) => fallback_decided.push(item),
-                Err(reason) => return self.block(claim, &view, *reason, now).await,
-            }
-        }
-
-        if !ready.is_empty() {
-            let mut changes = Vec::with_capacity(ready.len() * 2);
-            let mut contents = Vec::new();
-            let mut seen_contents = HashSet::new();
-            let mut dispatch = Vec::with_capacity(ready.len());
-            for item in ready {
-                let mut tool = view.tools[&tool_key(&item.key)].clone();
-                changes.push(Change::new(
-                    Fact::ToolDecided {
-                        tool: item.key.clone(),
-                        decision: item.prepared.decision.clone(),
-                    },
-                    now,
-                ));
+            if admit {
                 changes.push(Change::new(
                     Fact::ToolAdmitted {
                         tool: item.key.clone(),
                     },
                     now,
                 ));
-                for blob in item.prepared.contents {
-                    if seen_contents.insert(blob.reference().digest.clone()) {
-                        contents.push(blob);
-                    }
-                }
+                let mut tool = current.clone();
                 tool.decision = Some(item.prepared.decision);
                 tool.admitted = true;
                 dispatch.push((item.key, tool));
             }
-            if cancellation.is_cancelled() || retirement.is_cancelled() {
-                return Ok(());
-            }
-            let publication = PendingPublication {
-                run,
-                claim: Some(claim.clone()),
-                head: Head::from(&view),
-                changes,
-                contents,
-                steering: None,
-            };
-            match publication.submit(&self.store).await {
-                Ok(_) => {
-                    for (key, tool) in dispatch {
-                        live.looked_up.remove(&key);
-                        live.work.insert(WorkKey::Dispatch(key.clone()));
-                        let ports = ports.clone();
-                        work.push(
-                            async move {
-                                Completion::Dispatched {
-                                    key,
-                                    result: ports.dispatch_tool(run, tool).await,
-                                }
+        }
+        if changes.is_empty() || cancellation.is_cancelled() || retirement.is_cancelled() {
+            return Ok(());
+        }
+        let publication = PendingPublication {
+            run,
+            claim: Some(claim.clone()),
+            head: Head::from(&view),
+            changes,
+            contents,
+            steering: None,
+        };
+        match publication.submit(&self.store).await {
+            Ok(_) => {
+                for (key, tool) in dispatch {
+                    live.looked_up.remove(&key);
+                    live.work.insert(WorkKey::Dispatch(key.clone()));
+                    let ports = ports.clone();
+                    work.push(
+                        async move {
+                            Completion::Dispatched {
+                                key,
+                                result: ports.dispatch_tool(run, tool).await,
                             }
-                            .boxed(),
-                        );
-                    }
-                    return Ok(());
+                        }
+                        .boxed(),
+                    );
                 }
-                Err(StoreError::RevisionConflict { .. }) => {
-                    // Pre-execution control/Stop fence tripped; re-read authoritative frontier.
-                    return Ok(());
-                }
-                Err(source)
-                    if matches!(
-                        source.underlying(),
-                        StoreError::CommitUnknown(_) | StoreError::OperationUnknown
-                    ) =>
-                {
-                    return Err(RunError::PublicationUncertain {
-                        publication: Box::new(publication),
-                        source,
-                    });
-                }
-                Err(error) => return Err(error.into()),
+                Ok(())
             }
-        }
-
-        if !fallback_decided.is_empty() {
-            let mut facts = Vec::with_capacity(fallback_decided.len());
-            let mut contents = Vec::new();
-            let mut seen_contents = HashSet::new();
-            for item in fallback_decided {
-                facts.push(Fact::ToolDecided {
-                    tool: item.key,
-                    decision: item.prepared.decision,
-                });
-                for blob in item.prepared.contents {
-                    if seen_contents.insert(blob.reference().digest.clone()) {
-                        contents.push(blob);
-                    }
-                }
+            Err(StoreError::RevisionConflict { .. }) => {
+                // Pre-execution control/Stop fence tripped; re-read authoritative frontier.
+                Ok(())
             }
-            self.publish(Some(claim), &view, facts, contents, now)
-                .await?;
+            Err(source)
+                if matches!(
+                    source.underlying(),
+                    StoreError::CommitUnknown(_) | StoreError::OperationUnknown
+                ) =>
+            {
+                Err(RunError::PublicationUncertain {
+                    publication: Box::new(publication),
+                    source,
+                })
+            }
+            Err(error) => Err(error.into()),
         }
-        Ok(())
     }
 
     #[expect(
@@ -2209,7 +2247,18 @@ impl Engine {
                         }
                         Ok(PrevalidatedTool::Blocked(reason))
                         | Ok(PrevalidatedTool::LookupBlocked(reason)) => {
-                            self.block(claim, &view, reason, now).await?;
+                            self.settle_decided_blocker(
+                                claim,
+                                ports,
+                                view,
+                                control,
+                                key.attempt,
+                                reason,
+                                now,
+                                cancellation,
+                                retirement,
+                            )
+                            .await?;
                             return Ok(());
                         }
                         Ok(PrevalidatedTool::Found) | Ok(PrevalidatedTool::Allowed) => {

@@ -85,7 +85,10 @@ struct MockModelStream {
     call_ids: Vec<String>,
     started: Vec<Arc<Notify>>,
     gate: Arc<Notify>,
+    close_with_length: bool,
 }
+
+type OnNowHook = Box<dyn FnMut() + Send>;
 
 struct MockDirectPorts {
     clock: AtomicI64,
@@ -97,6 +100,7 @@ struct MockDirectPorts {
     cancel_on_prepare_step: bool,
     direct_tool_batching: bool,
     model_stream: Mutex<Option<MockModelStream>>,
+    on_now: Mutex<Option<OnNowHook>>,
 }
 
 impl MockDirectPorts {
@@ -115,6 +119,7 @@ impl MockDirectPorts {
             cancel_on_prepare_step: false,
             direct_tool_batching: true,
             model_stream: Mutex::new(None),
+            on_now: Mutex::new(None),
         }
     }
 
@@ -146,6 +151,9 @@ impl DriverPorts for MockDirectPorts {
         None
     }
     fn now(&self) -> UnixMillis {
+        if let Some(hook) = self.on_now.lock().unwrap().as_mut() {
+            hook();
+        }
         UnixMillis(self.clock.fetch_add(1, Ordering::Relaxed))
     }
     fn prepare_step(
@@ -220,18 +228,45 @@ impl DriverPorts for MockDirectPorts {
                 for notify in cfg.started {
                     notify.notified().await;
                 }
-                witness
-                    .closed_with_all(
-                        None,
-                        vec![],
-                        Outcome::Aborted,
-                        Some(ModelClosure::STEERED_DIAGNOSTIC.into()),
-                        ModelUsage::default(),
-                        serde_json::json!({}),
-                        Some(OperationCleanup::Confirmed),
-                        UnixMillis(50),
-                    )
-                    .await?;
+                if cfg.close_with_length {
+                    let protocol = serde_json::to_value(ModelClosureProtocol {
+                        model_time_ms: Some(10),
+                        finish_reason: ModelFinishReason::Length,
+                        provider_options: None,
+                        cache_read_reported: None,
+                        response_id: Some("resp-length".into()),
+                        model: Some("test".into()),
+                        timestamp: None,
+                        compaction: None,
+                        summary: None,
+                    })
+                    .unwrap();
+                    witness
+                        .closed_with_all(
+                            None,
+                            vec![],
+                            Outcome::Success,
+                            None,
+                            ModelUsage::default(),
+                            protocol,
+                            Some(OperationCleanup::Confirmed),
+                            UnixMillis(50),
+                        )
+                        .await?;
+                } else {
+                    witness
+                        .closed_with_all(
+                            None,
+                            vec![],
+                            Outcome::Aborted,
+                            Some(ModelClosure::STEERED_DIAGNOSTIC.into()),
+                            ModelUsage::default(),
+                            serde_json::json!({}),
+                            Some(OperationCleanup::Confirmed),
+                            UnixMillis(50),
+                        )
+                        .await?;
+                }
                 cfg.gate.notify_waiters();
                 Ok(ModelObservation::Recorded {
                     fact: last_fact.expect("emitted at least one tool call"),
@@ -1031,6 +1066,7 @@ async fn steering_during_prevalidation_fences_entire_batch_and_supersedes_tools(
         call_ids: call_names.iter().map(|s| (*s).to_string()).collect(),
         started,
         gate,
+        close_with_length: false,
     });
     let ports = Arc::new(mock_ports);
     let res = AssertUnwindSafe(async {
@@ -1561,6 +1597,332 @@ async fn physical_cancellation_during_drain_aborts_batch_before_writer_commit() 
     .catch_unwind()
     .await;
     drop((store, witness));
+    root.close().await?;
+    match res {
+        Ok(r) => r?,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_level_blocker_non_control_revision_conflict_still_blocks_following_sibling()
+-> TestResult<()> {
+    use std::sync::atomic::AtomicBool;
+
+    // Attempt starts with unconfirmed cleanup so we can inject ModelCleanupObserved(Confirmed)
+    // right between B's frontier read and B's Fact::Blocked write (non-control RevisionConflict).
+    let (_temp, root, store, claim, attempt, witness) =
+        setup_attempt_with_tools(&["0-a", "1-b", "2-c"], true, None).await?;
+    let run = claim.run();
+    let cancel = CancellationToken::new();
+    let gate_a = Arc::new(Notify::new());
+    let gate_b = Arc::new(Notify::new());
+    let gate_c = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+    let started_c = Arc::new(Notify::new());
+    let b_finished = Arc::new(Notify::new());
+    let b_ready_flag = Arc::new(AtomicBool::new(false));
+    let conflict_injected = Arc::new(AtomicBool::new(false));
+
+    let mut behaviors = BTreeMap::new();
+    behaviors.insert(
+        "0-a".into(),
+        ToolBehavior {
+            on_prevalidate_start: Some(started_a.clone()),
+            prevalidate_gate: Some(gate_a.clone()),
+            on_prevalidate_finish: Some(gate_b.clone()),
+            ..Default::default()
+        },
+    );
+    behaviors.insert(
+        "1-b".into(),
+        ToolBehavior {
+            on_prevalidate_start: Some(started_b.clone()),
+            prevalidate_gate: Some(gate_b.clone()),
+            on_prevalidate_finish: Some(b_finished.clone()),
+            prevalidate_outcome: Some(MockPrevalidateOutcome::Blocked(Box::new(
+                BlockerKind::CurrentAuthorityUnavailable {
+                    stage: AuthorityStage::ToolBindings,
+                    diagnostic: "authority unavailable".into(),
+                },
+            ))),
+            ..Default::default()
+        },
+    );
+    behaviors.insert(
+        "2-c".into(),
+        ToolBehavior {
+            on_prevalidate_start: Some(started_c.clone()),
+            prevalidate_gate: Some(gate_c.clone()),
+            ..Default::default()
+        },
+    );
+
+    let mock_ports = MockDirectPorts::new(behaviors, 0, cancel.clone());
+    let b_ready_for_hook = b_ready_flag.clone();
+    let conflict_for_hook = conflict_injected.clone();
+    let witness_for_hook = witness.clone();
+    let post_b_now_calls = AtomicUsize::new(0);
+    *mock_ports.on_now.lock().unwrap() = Some(Box::new(move || {
+        if !b_ready_for_hook.load(Ordering::SeqCst) {
+            return;
+        }
+        // Call 1 after B finishes prevalidation is complete_decided_batch([0-a]);
+        // Call 2 is complete(1-b) right after store.frontier(run) and before try_block.
+        if post_b_now_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            let proof =
+                witness_for_hook.prepare_cleanup(OperationCleanup::Confirmed, UnixMillis(60));
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(proof.record())
+                    .unwrap();
+            });
+            conflict_for_hook.store(true, Ordering::SeqCst);
+        }
+    }));
+    let ports = Arc::new(mock_ports);
+    let b_ready_for_trigger = b_ready_flag.clone();
+    let trigger = tokio::spawn(async move {
+        started_a.notified().await;
+        started_b.notified().await;
+        started_c.notified().await;
+        gate_a.notify_one();
+        b_finished.notified().await;
+        b_ready_for_trigger.store(true, Ordering::SeqCst);
+        gate_c.notify_one();
+    });
+
+    let res = AssertUnwindSafe(async {
+        let exit = tokio::time::timeout(
+            Duration::from_secs(10),
+            Engine::new(store.clone()).drive(claim, ports.clone(), cancel),
+        )
+        .await??;
+        trigger.await?;
+        assert!(
+            conflict_injected.load(Ordering::SeqCst),
+            "expected non-control RevisionConflict to be injected right before B's blocker write"
+        );
+        assert!(
+            matches!(exit, DriverExit::Blocked { .. }),
+            "expected Run to park on CurrentAuthorityUnavailable blocker after retry, got {exit:?}"
+        );
+        let dispatched_names: BTreeSet<String> = ports
+            .dispatched()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            dispatched_names,
+            BTreeSet::from(["0-a".to_string()]),
+            "2-c must not dispatch even when 1-b hits a non-control RevisionConflict"
+        );
+        let history = store.history(run, 0, 200).await?;
+        let admitted_calls: BTreeSet<String> = history
+            .iter()
+            .filter_map(|f| match &f.fact {
+                Fact::ToolAdmitted { tool } => Some(tool.call.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            admitted_calls,
+            BTreeSet::from(["0-a".to_string()]),
+            "2-c must have zero ToolAdmitted after 1-b resolves its RevisionConflict"
+        );
+        let view = store.frontier(run).await?;
+        let c_key = ToolKey {
+            attempt,
+            call: "2-c".into(),
+        };
+        assert!(!view.tools[&tool_key(&c_key)].admitted);
+        assert!(
+            view.blockers
+                .values()
+                .any(|b| matches!(&b.reason, BlockerKind::CurrentAuthorityUnavailable { .. }))
+        );
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    drop((store, witness));
+    root.close().await?;
+    match res {
+        Ok(r) => r?,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn approved_only_fallback_batch_aborts_on_physical_cancellation_before_commit()
+-> TestResult<()> {
+    use std::sync::atomic::AtomicBool;
+
+    let call_names = ["len-0", "len-1"];
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().to_path_buf();
+    let owner = tokio::task::spawn_blocking(move || {
+        RootOwner::create(
+            &base.join("root"),
+            &RootNamespaces {
+                ownership: base.join("owners"),
+                control: base.join("control"),
+            },
+        )
+    })
+    .await??;
+    let mut migrations = maka_event_log::ROOT_MIGRATIONS.to_vec();
+    migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+    let root = RootStore::open(Arc::new(owner), &migrations).await?;
+    let data = root.data_writer()?;
+    let store = Store::new(data.clone(), DriverDomain::new(data)?)?;
+
+    let mut policy = policy_view(None);
+    let empty = ContentBlob::new(vec![]);
+    let tool_selection = ContentBlob::json(&serde_json::json!({
+        "definitions": [], "directOnly": [], "services": [], "internalBindings": {}
+    }))?;
+    let input = ContentBlob::json(&RunInput::Message {
+        content: "approved-only fallback cancellation fixture"
+            .to_string()
+            .into(),
+        request_fingerprint: None,
+        source_messages: vec![],
+    })?;
+    policy.spec.tool_selection = tool_selection.reference().clone();
+    policy.spec.input = input.reference().clone();
+    let spec = ContentBlob::json(&policy.spec)?;
+    apply_policy_fact(
+        &mut policy,
+        Fact::RunAdmitted {
+            spec: spec.reference().clone(),
+        },
+    );
+    let (_, mut request, _) = model_closure(
+        policy.clone(),
+        ModelPurpose::Main,
+        ModelFinishReason::Length,
+        Outcome::Success,
+        false,
+    );
+    let admission = Admission::new(
+        policy.spec,
+        UnixMillis(1),
+        vec![empty, tool_selection, input],
+    );
+    let run = admission.run();
+    store.admit(admission).await?;
+    let claim = store.claim(run).await?;
+    let provenance = ContentBlob::json(&serde_json::json!({
+        "estimatedInputTokens": 0,
+        "breakdown": maka_agent_facts::context::PreparedContextBreakdown::default(),
+        "modelContext": null,
+        "previousCheckpointId": null,
+    }))?;
+    let surface = ContentBlob::json(&maka_agent_facts::composition::CompositionSurface {
+        system_prompt: None,
+        tools: vec![],
+        sources: vec![],
+    })?;
+    let raw_request = ContentBlob::json(&serde_json::json!({"messages": []}))?;
+    request.request = raw_request.reference().clone();
+    request.composition.surface = surface.reference().clone();
+    request.provenance = provenance.reference().clone();
+    let encoded = ContentBlob::json(&request)?;
+    let view = store.frontier(run).await?;
+    store
+        .append(
+            &claim,
+            (&view).into(),
+            vec![Change::new(
+                Fact::StepPrepared {
+                    step: request.step,
+                    request: encoded.reference().clone(),
+                    adjudications: vec![],
+                },
+                UnixMillis(2),
+            )],
+            vec![encoded, provenance, surface, raw_request],
+        )
+        .await?;
+
+    // Stream 2 tool calls; once both enter prevalidation, close the model with FinishReason::Length
+    // so complete_decided_batch takes the Approved-only (admit == false) path, and fire physical
+    // cancellation right after frontier read before the shared pre-submit check.
+    let cancel = CancellationToken::new();
+    let gate = Arc::new(Notify::new());
+    let started: Vec<Arc<Notify>> = (0..call_names.len())
+        .map(|_| Arc::new(Notify::new()))
+        .collect();
+    let prevalidated_count = Arc::new(AtomicUsize::new(0));
+    let cancelled_before_submit = Arc::new(AtomicBool::new(false));
+    let finish_notify = Arc::new(Notify::new());
+    let mut behaviors = BTreeMap::new();
+    for (idx, name) in call_names.iter().enumerate() {
+        behaviors.insert(
+            (*name).to_string(),
+            ToolBehavior {
+                on_prevalidate_start: Some(started[idx].clone()),
+                prevalidate_gate: Some(gate.clone()),
+                on_prevalidate_finish: Some(finish_notify.clone()),
+                ..Default::default()
+            },
+        );
+    }
+    let mock_ports = MockDirectPorts::new(behaviors, 0, cancel.clone());
+    *mock_ports.model_stream.lock().unwrap() = Some(MockModelStream {
+        call_ids: call_names.iter().map(|s| (*s).to_string()).collect(),
+        started,
+        gate,
+        close_with_length: true,
+    });
+    let cancel_for_hook = cancel.clone();
+    let prevalidated_for_hook = prevalidated_count.clone();
+    let cancelled_flag_for_hook = cancelled_before_submit.clone();
+    *mock_ports.on_now.lock().unwrap() = Some(Box::new(move || {
+        if prevalidated_for_hook.load(Ordering::SeqCst) > 0
+            && !cancelled_flag_for_hook.swap(true, Ordering::SeqCst)
+        {
+            cancel_for_hook.cancel();
+        }
+    }));
+    let prevalidated_for_watcher = prevalidated_count.clone();
+    let watcher = tokio::spawn(async move {
+        finish_notify.notified().await;
+        prevalidated_for_watcher.fetch_add(1, Ordering::SeqCst);
+    });
+    let ports = Arc::new(mock_ports);
+    let res = AssertUnwindSafe(async {
+        let exit = tokio::time::timeout(
+            Duration::from_secs(10),
+            Engine::new(store.clone()).drive(claim, ports.clone(), cancel),
+        )
+        .await??;
+        watcher.await?;
+        assert!(
+            matches!(exit, DriverExit::Retired { .. }),
+            "expected Retired exit on physical cancellation before Approved-only commit, got {exit:?}"
+        );
+        assert!(
+            cancelled_before_submit.load(Ordering::SeqCst),
+            "expected cancellation hook to fire before Approved-only batch commit"
+        );
+        assert!(ports.dispatched().is_empty());
+        let history = store.history(run, 0, 200).await?;
+        assert!(
+            !history
+                .iter()
+                .any(|f| matches!(f.fact, Fact::ToolDecided { .. } | Fact::ToolAdmitted { .. })),
+            "Approved-only fallback batch must not persist ToolDecided or ToolAdmitted after physical cancellation"
+        );
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    drop(store);
     root.close().await?;
     match res {
         Ok(r) => r?,
