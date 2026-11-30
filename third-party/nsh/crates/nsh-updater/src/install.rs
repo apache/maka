@@ -56,8 +56,12 @@ fn parse_staged_owner(owner: &str) -> Option<u32> {
     }
 }
 
+/// Returns `true` only when `pid` is confirmed to have exited. Query failures
+/// (such as `EPERM` / `ERROR_ACCESS_DENIED`) return `false` so cleanup never
+/// removes a stage owned by a live process it cannot inspect.
 #[cfg(unix)]
-fn is_process_alive(pid: u32) -> bool {
+fn is_process_confirmed_exited(pid: u32) -> bool {
+    const ESRCH: i32 = 3;
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
@@ -69,13 +73,17 @@ fn is_process_alive(pid: u32) -> bool {
     }
     // SAFETY: kill(pid, 0) sends no signal and only probes whether `pid` exists.
     let rc = unsafe { kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH)
 }
 
+/// Returns `true` only when `pid` is confirmed to have exited. Query failures
+/// (such as `ERROR_ACCESS_DENIED`) return `false` so cleanup never removes a
+/// stage owned by a live process it cannot inspect.
 #[cfg(windows)]
-fn is_process_alive(pid: u32) -> bool {
+fn is_process_confirmed_exited(pid: u32) -> bool {
     use std::ffi::c_void;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
     const STILL_ACTIVE: u32 = 259;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -83,17 +91,22 @@ fn is_process_alive(pid: u32) -> bool {
         fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
+    if pid == 0 {
+        return false;
+    }
     // SAFETY: OpenProcess/GetExitCodeProcess/CloseHandle check for a null handle
     // and close any opened handle before returning.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied;
+            // For a nonzero PID, ERROR_INVALID_PARAMETER means no such process;
+            // ERROR_ACCESS_DENIED and any other failure preserve the stage.
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER);
         }
         let mut code: u32 = 0;
         let ok = GetExitCodeProcess(handle, &mut code);
         CloseHandle(handle);
-        ok != 0 && code == STILL_ACTIVE
+        ok != 0 && code != STILL_ACTIVE
     }
 }
 
@@ -185,7 +198,7 @@ impl Installation {
                 let theirs = file_name.strip_prefix(STAGED).is_some_and(|rest| {
                     rest.split_once('-').is_some_and(|(owner, app)| {
                         parse_staged_owner(owner)
-                            .is_some_and(|pid| pid != my_pid && !is_process_alive(pid))
+                            .is_some_and(|pid| pid != my_pid && is_process_confirmed_exited(pid))
                             && app == app_name
                     })
                 });

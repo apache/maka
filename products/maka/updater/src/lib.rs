@@ -346,8 +346,8 @@ fn remove_stale_leftovers_for(root: &Path, relative_executable: &Path) {
 }
 
 /// Parses `<prefix><pid>-<rest>` or `<prefix><pid>.<seq>-<rest>` and returns
-/// `Some(rest)` only when `pid` belongs to a different process that is no
-/// longer alive.
+/// `Some(rest)` only when `pid` belongs to a different process that is
+/// confirmed to have exited.
 fn stale_owner_entry<'a>(text: &'a str, prefix: &str, my_pid: u32) -> Option<&'a str> {
     let rest = text.strip_prefix(prefix)?;
     let (owner, name) = rest.split_once('-')?;
@@ -358,11 +358,14 @@ fn stale_owner_entry<'a>(text: &'a str, prefix: &str, my_pid: u32) -> Option<&'a
         }
         None => owner.parse::<u32>().ok()?,
     };
-    (pid != my_pid && !is_process_alive(pid)).then_some(name)
+    (pid != my_pid && is_process_confirmed_exited(pid)).then_some(name)
 }
 
+/// Returns `true` only when `pid` is confirmed to have exited. Query failures
+/// (such as `EPERM` / `ERROR_ACCESS_DENIED`) return `false` so cleanup never
+/// removes a directory owned by a live process it cannot inspect.
 #[cfg(unix)]
-fn is_process_alive(pid: u32) -> bool {
+fn is_process_confirmed_exited(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -371,16 +374,17 @@ fn is_process_alive(pid: u32) -> bool {
     }
     // SAFETY: kill(pid, 0) sends no signal and only probes process existence.
     let rc = unsafe { libc::kill(pid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+/// Returns `true` only when `pid` is confirmed to have exited. Query failures
+/// (such as `ERROR_ACCESS_DENIED`) return `false` so cleanup never removes a
+/// directory owned by a live process it cannot inspect.
 #[cfg(windows)]
-fn is_process_alive(pid: u32) -> bool {
+fn is_process_confirmed_exited(pid: u32) -> bool {
     use std::ffi::c_void;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
     const STILL_ACTIVE: u32 = 259;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -388,16 +392,22 @@ fn is_process_alive(pid: u32) -> bool {
         fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
-    // SAFETY: OpenProcess/GetExitCodeProcess/CloseHandle check null handle and close it before returning.
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: OpenProcess/GetExitCodeProcess/CloseHandle check for a null handle
+    // and close any opened handle before returning.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return false;
+            // For a nonzero PID, ERROR_INVALID_PARAMETER means no such process;
+            // ERROR_ACCESS_DENIED and any other failure preserve the entry.
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER);
         }
         let mut code: u32 = 0;
         let ok = GetExitCodeProcess(handle, &mut code);
         CloseHandle(handle);
-        ok != 0 && code == STILL_ACTIVE
+        ok != 0 && code != STILL_ACTIVE
     }
 }
 
