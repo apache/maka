@@ -9823,6 +9823,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "yaml-rust2",
+ "zstd 0.14.5",
 ]
 
 [[package]]
