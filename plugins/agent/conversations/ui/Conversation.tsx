@@ -91,7 +91,12 @@ import {
   View,
 } from 'nsh';
 import type { ListRef, ReadonlyListSource, ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
+import { Button, TextView } from 'nsh/base';
+import {
+  documentTargets,
+  recentLinks,
+  type SessionLink,
+} from '../../../../products/maka/workbench/app/sessionLinks';
 import { keymap, platform, reduceMotion } from 'nsh';
 import { AnimatedValue } from 'nsh';
 import {
@@ -440,7 +445,7 @@ type ConversationProps = {
   filesOpener(node: ViewRef): void;
   previewImage(image: ImagePreview): void;
   previewTerminal?(ref: string, restoreFocus: () => boolean): void;
-  openLink(target: string, restoreFocus: () => boolean): Promise<void>;
+  openLink(target: string, restoreFocus: () => boolean, sourceSessionId?: string): Promise<void>;
   openSessionBeside?(sessionId: string): void;
   /** With `compact`, a side question's card: only what was asked in it shows. */
   side?: boolean;
@@ -4611,6 +4616,89 @@ export function Conversation(props: ConversationProps) {
     return '';
   });
   const inspectorOpen = signal(false);
+  const linkHistory = signal<HistoryRows | null>(null);
+  effect(() => {
+    if (!inspectorOpen()) return;
+    let current = true;
+    cleanup(() => {
+      current = false;
+      linkHistory.set(null);
+    });
+    void (async () => {
+      const historyRows = new HistoryRows();
+      let position: HistoryPosition = { kind: 'tail' };
+      let fence: number | null = null;
+      for (;;) {
+        const page = await history(fence, position, 'chat');
+        if (!current) return;
+        fence = page.through;
+        historyRows.put(
+          mergeHistoryPage(
+            page.chunks.filter((chunk) => chunk.role === 'user' && chunk.field === 'body'),
+            (key) => historyRows.byKey.get(key),
+            true,
+            fence,
+          ),
+        );
+        if (page.before === null) break;
+        position = { kind: 'before', cursor: page.before };
+      }
+      linkHistory.set(historyRows);
+    })().catch((reason) => {
+      if (current) report(reason);
+    });
+  });
+  const parsedTargets = new WeakMap<object, ReturnType<typeof documentTargets>>();
+  const inspectorLinks = computed(() => {
+    const mentions: SessionLink[] = [];
+    if (!inspectorOpen()) return mentions;
+    const collect = (message: { text: string }, at: number, source: (target: string) => string) => {
+      let targets = parsedTargets.get(message);
+      if (!targets) {
+        targets = documentTargets(TextView.parse(message.text));
+        parsedTargets.set(message, targets);
+      }
+      for (const { target, label } of targets) {
+        if (!target || target.startsWith('#')) continue;
+        const web = /^https?:\/\//i.test(target);
+        if (
+          !web &&
+          /^[a-z][a-z0-9+.-]*:/i.test(target) &&
+          !/^(?:attachment:|file:\/\/|maka:\/\/runtime\/attachments\/|[a-z]:[\\/])/i.test(target)
+        )
+          continue;
+        const owner = source(target);
+        mentions.push({
+          target,
+          label,
+          at,
+          sessionId: owner,
+          key: web ? target : JSON.stringify([owner, target]),
+        });
+      }
+    };
+    const older = linkHistory();
+    const known = historyRows();
+    const user = (row: Row) => {
+      if (row.role !== 'user' || row.field !== 'body' || botChatHidesRow(row)) return;
+      collect(row, row.timestamp ?? 0, () => senderSession(row.origin) ?? sessionId);
+    };
+    for (const row of older?.ordered ?? []) if (!known.byKey.has(row.key)) user(row);
+    for (const row of known.ordered) user(row);
+    if (botView() === 'bot' && older) {
+      for (const [turn, messages] of bot.turns()) {
+        const reports = [...(older.byTurn.get(turn) ?? []), ...(known.byTurn.get(turn) ?? [])];
+        for (const message of messages) {
+          collect(
+            message,
+            message.at,
+            (target) => reportedImageSession(reports, target) ?? sessionId,
+          );
+        }
+      }
+    }
+    return recentLinks(mentions);
+  });
   const selectedSourceKey = signal<string | null>(null);
   const inspectorSources = () => {
     const key = selectedSourceKey();
@@ -6339,6 +6427,8 @@ export function Conversation(props: ConversationProps) {
                 selectWorktree={props.selectWorktree}
                 sources={props.sources}
                 answerSources={inspectorSources}
+                links={inspectorLinks}
+                openSessionLink={props.openLink}
                 openLink={openLink}
                 openChanges={
                   props.openChangesWithWorktree ??
