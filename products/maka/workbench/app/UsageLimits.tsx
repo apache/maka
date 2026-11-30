@@ -265,12 +265,14 @@ export function UsageLimits(props: { target: () => UsageTarget }) {
   const terminal = platform.idiom === 'terminal';
   return (
     <If when={usage() !== null} else={<UsageLimitsSkeleton label={tr('Loading usage limits…')} />}>
-      <View style={{ gap: terminal ? 0 : 6, marginTop: terminal ? 0 : 8 }}>
-        <If when={message()}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{message()}</Text>
-        </If>
-        <UsageLimitsList limits={limits} />
-      </View>
+      <If when={Boolean(message()) || limits().length > 0}>
+        <View style={{ gap: terminal ? 0 : 6, marginTop: terminal ? 0 : 8 }}>
+          <If when={message()}>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>{message()}</Text>
+          </If>
+          <UsageLimitsList limits={limits} />
+        </View>
+      </If>
     </If>
   );
 }

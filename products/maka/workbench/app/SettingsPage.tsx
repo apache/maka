@@ -334,7 +334,7 @@ export type SettingsRowProps = {
   strongLabel?: boolean;
   /** Compact subtext stacked under description beside `trailing`. */
   detail?: JSX.Element;
-  /** Full-width content placed under the top header row, aligned with `label`. */
+  /** Full-width content placed under the top header row, aligned with `label`. Mounted on `undefined` <-> defined transitions; handle internal switches inside the rendered element. */
   below?: () => JSX.Element;
   /** Something that needs action, in `warning`. */
   status?: string;
