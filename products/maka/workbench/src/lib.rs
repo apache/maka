@@ -2307,6 +2307,12 @@ mod tests {
                 app.wait_for(q).unwrap();
             } else if let Some(q) = s.strip_prefix('!') {
                 assert!(!app.screen().matches(q).unwrap(), "unexpected {q}");
+            } else if let Some(k) = s.strip_prefix('^') {
+                app.press_key(k).unwrap();
+            } else if let Some(q) = s.strip_prefix('~') {
+                app.wait_for("label:Search providers").unwrap();
+                app.clear("label:Search providers").unwrap();
+                app.type_text("label:Search providers", q).unwrap();
             } else {
                 app.wait_for(s).unwrap();
                 app.press(s).unwrap();
@@ -2997,26 +3003,48 @@ mod tests {
     fn provider_catalog_grouping_flat_search_and_empty_shortlist_navigation() {
         let mut app = fixture("models-settings.tsx");
         app.set_viewport(Size::new(px(1120.0), px(900.0))).unwrap();
-        let search = |a: &mut nsh_testing::Headless, q: &str| {
-            a.wait_for("label:Search providers").unwrap();
-            a.clear("label:Search providers").unwrap();
-            a.type_text("label:Search providers", q).unwrap();
-        };
-        app.wait_for("label:Add connection").unwrap();
-        app.press_key("f3").unwrap();
         press_all(
             &mut app,
-            "?text:Popular|?label:Connect OpenAI|?text:API key · ChatGPT sign-in · Codex|?text:API key · Claude Code|?text:API key · Antigravity|!text:External agents|!label:Connect ChatGPT Subscription|!text:Browse all providers|!label:Connect Alibaba Cloud|label:Connect OpenAI|role:tab[Codex]|?role:switch[Codex]|?text:Disabled|!label:API key|!label:Save connection|role:tab[ChatGPT sign-in]|?text:Account restriction risk|?text:OpenAI|!label:Save connection|text:Save and sign in|?text:I understand the account risk",
+            "?label:Add connection|^f3|?text:Popular|?label:Connect OpenAI|?text:API key · ChatGPT sign-in · Codex|?text:API key · Claude Code|?text:API key · Antigravity|!text:External agents|!label:Connect ChatGPT Subscription|!text:Browse all providers|!label:Connect Alibaba Cloud",
+        );
+        app.type_text("label:Search settings", "External agents")
+            .unwrap();
+        press_all(
+            &mut app,
+            "^enter|?id:settings-highlight-external-agents|^f2|label:Connect OpenAI|?text:Opening…",
+        );
+        for lc in [
+            nsh_core::platform::Lifecycle::Background,
+            nsh_core::platform::Lifecycle::Active,
+        ] {
+            app.set_environment("lc", |e| e.lifecycle = lc).unwrap();
+        }
+        press_all(&mut app, "^f2|?role:tablist[Connection method]");
+        app.type_text("label:API key", "sk-hidden").unwrap();
+        press_all(
+            &mut app,
+            "role:tab[ChatGPT sign-in]|?text:Account restriction risk|text:Advanced|!label:Base URL|^escape|role:tab[API key]",
+        );
+        assert_eq!(app.screen().input_text("label:API key").unwrap(), Some(""));
+        let tabs_id = app.screen().id("role:tablist[Connection method]").unwrap();
+        press_all(
+            &mut app,
+            "role:tab[Codex]|?role:switch[Codex]|?text:Disabled|!label:API key|!label:Save connection",
+        );
+        assert_eq!(
+            app.screen().id("role:tablist[Connection method]").unwrap(),
+            tabs_id
+        );
+        press_all(
+            &mut app,
+            "^f11|role:switch[Codex]|role:switch[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:Retry|?role:tab[Codex]|^f11|text:Retry|?role:switch[Codex]|role:tab[ChatGPT sign-in]|?text:Account restriction risk|?text:OpenAI|!label:Save connection|text:Save and sign in|?text:I understand the account risk",
         );
         assert!(!app.screen().enabled("text:Save and sign in").unwrap());
         app.press("label:I understand the account risk").unwrap();
         assert!(app.screen().enabled("text:Save and sign in").unwrap());
-        app.press_key("escape").unwrap();
-        app.wait_for("text:Account restriction risk").unwrap();
-        app.press_key("escape").unwrap();
         press_all(
             &mut app,
-            "?text:Popular|!label:Search providers|label:Add connection|?label:Search providers|?text:Popular|?text:Custom & local|?text:All providers|?label:Connect OpenAI Chat Completions|?text:Local runtime · Cloud API key|?label:Connect Alibaba Cloud|!label:Connect Ollama Cloud|!text:Alibaba Coding Plan|!text:MiniMax 中国站",
+            "^escape|?text:Account restriction risk|^escape|?text:Popular|!label:Search providers|label:Add connection|?label:Search providers|?text:Popular|?text:Custom & local|?text:All providers|?label:Connect OpenAI Chat Completions|?text:Local runtime · Cloud API key|?label:Connect Alibaba Cloud|!label:Connect Ollama Cloud|!text:Alibaba Coding Plan|!text:MiniMax 中国站",
         );
         assert!(!app.screen().selected("label:Connect OpenAI").unwrap());
         press_all(
@@ -3034,26 +3062,8 @@ mod tests {
         );
         press_all(
             &mut app,
-            "label:Back from connection settings|text:Discard changes",
+            "label:Back from connection settings|text:Discard changes|~qwen|?label:Connect Alibaba Cloud|!text:Popular|!text:Custom & local|!text:All providers|~chatgpt|label:Connect OpenAI|?text:Account restriction risk|label:Back from connection settings|~claude code|label:Connect Anthropic|role:switch[Claude Code]|role:switch[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:External agents|?role:switch[Claude Code]|!text:Popular|label:Add connection|?label:Search providers|?text:Connected|~zzzz-missing|?text:No matching providers.",
         );
-
-        search(&mut app, "qwen");
-        press_all(
-            &mut app,
-            "?label:Connect Alibaba Cloud|!text:Popular|!text:Custom & local|!text:All providers",
-        );
-        search(&mut app, "chatgpt");
-        press_all(
-            &mut app,
-            "label:Connect OpenAI|?text:Account restriction risk|label:Back from connection settings",
-        );
-        search(&mut app, "claude code");
-        press_all(
-            &mut app,
-            "label:Connect Anthropic|role:switch[Claude Code]|role:switch[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:External agents|?role:switch[Claude Code]|!text:Popular|label:Add connection|?label:Search providers|?text:Connected",
-        );
-        search(&mut app, "zzzz-missing");
-        app.wait_for("text:No matching providers.").unwrap();
         let sid = app.screen().id("label:Search providers").unwrap();
         let before = app.screen().commands().len();
         press_all(&mut app, "label:Clear search|?text:Popular");

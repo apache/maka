@@ -457,8 +457,22 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       connections: {
         kind: 'settings',
         search: () => settingsItems('connections'),
-        render: (props) =>
-          mountPage(
+        render: (props) => {
+          const openExt = signal(false);
+          effect(() => {
+            if (!openExt() || externalAgents.loading() || connections.loading()) return;
+            untracked(() => {
+              openExt.set(false);
+              const anyExt = externalAgents.runtimes().some((r) => r.enabled);
+              if (
+                !anyExt &&
+                connections.connections().length &&
+                connections.page() === 'connections'
+              )
+                connections.newConnection();
+            });
+          });
+          return mountPage(
             'connections',
             modelsOwner,
             props,
@@ -522,8 +536,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 !!externalAgents.confirmation(),
               navigation: modelsOwner.navigation,
               back: modelsOwner.back,
-              returnToRoot: () => connections.reset(),
+              revealTarget: (id) => (id === 'external-agents' && openExt.set(true), id),
+              returnToRoot: () => (openExt.set(false), connections.reset()),
               leave: (next) => {
+                openExt.set(false);
                 if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
                 connections.leave(next);
               },
@@ -532,7 +548,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               ownsError: () => connections.page() === 'providers' || !!connections.confirmation(),
             },
             () => <ConnectionSettings owner={connections} externalAgents={externalAgents} />,
-          ),
+          );
+        },
       },
       subagents: {
         kind: 'settings',

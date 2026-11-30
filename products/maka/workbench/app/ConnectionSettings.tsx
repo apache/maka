@@ -28,7 +28,7 @@ import { CatalogProviderRow, ProviderPicker } from './ProviderPicker';
 import { ConnectionModel } from './ConnectionModel';
 import { SettingsSkeleton } from './Loading';
 import { currentLocale, tr } from './locale';
-import { popularCatalogEntries } from './providerCatalog';
+import { popularCatalogEntries, subscriptionRiskDetail } from './providerCatalog';
 import { UsageLimits } from './UsageLimits';
 import {
   SettingsBody,
@@ -121,13 +121,11 @@ function ConnectionList(props: {
       <BrandIcon id={providerByModel().get(value) ?? ''} size={16} />
     </If>
   );
-  const noConnections = () =>
+  const empty = () =>
     !owner.loading() &&
     !owner.connectionsFailed() &&
     !owner.connections().length &&
-    !owner.connectionQuery().trim();
-  const empty = () =>
-    noConnections() &&
+    !owner.connectionQuery().trim() &&
     !props.externalAgents?.loading() &&
     !props.externalAgents?.runtimes().some((r) => r.enabled);
   const popular = computed(() =>
@@ -138,18 +136,22 @@ function ConnectionList(props: {
       <If when={empty()}>
         <SettingsLede>{tr('Add your first connection, then fetch or add a model.')}</SettingsLede>
         <If when={popular().length > 0}>
-          <SettingsSection title={tr('Popular')}>
-            <Each of={popular()} key={(e) => e.id}>
-              {(e) => (
-                <CatalogProviderRow
-                  e={e()}
-                  opening={e().variants.some((v) => sameValue(v.identity, owner.openingProvider()))}
-                  disabled={unavailable()}
-                  onPress={inputAction(owner.chooseProvider, e().defaultProvider.identity)}
-                />
-              )}
-            </Each>
-          </SettingsSection>
+          <SettingsAnchor id="external-agents">
+            <SettingsSection title={tr('Popular')}>
+              <Each of={popular()} key={(e) => e.id}>
+                {(e) => (
+                  <CatalogProviderRow
+                    e={e()}
+                    opening={e().variants.some((v) =>
+                      sameValue(v.identity, owner.openingProvider()),
+                    )}
+                    disabled={unavailable()}
+                    onPress={inputAction(owner.chooseProvider, e().defaultProvider.identity)}
+                  />
+                )}
+              </Each>
+            </SettingsSection>
+          </SettingsAnchor>
         </If>
       </If>
       <If when={owner.connections().length > 0}>
@@ -314,30 +316,25 @@ function SignInRiskConfirmation(props: { owner: ModelSettingsOwner }) {
   const ack = signal(false);
   const submit = () =>
     !o.editor()?.baseline || o.dirty() ? tr('Save and sign in') : tr('Sign in with ChatGPT');
-  const risk = tr(
-    'This uses personal subscription OAuth rather than the official API, which may trigger rate limits or account restrictions under provider terms. Use an API key for production or heavy workloads.',
+  const footer = (
+    <>
+      <SettingsButton
+        label={tr('Cancel')}
+        tone="quiet"
+        disabled={dis()}
+        onPress={inputAction(o.cancelSignIn, o.action())}
+      />
+      <SettingsButton
+        label={submit()}
+        tone="primary"
+        disabled={dis() || !ack()}
+        onPress={inputAction(o.confirmSignIn, o.action())}
+      />
+    </>
   );
   return (
-    <SettingsBody
-      accessibilityLabel={tr('ChatGPT sign-in')}
-      footer={
-        <>
-          <SettingsButton
-            label={tr('Cancel')}
-            tone="quiet"
-            disabled={dis()}
-            onPress={inputAction(o.cancelSignIn, o.action())}
-          />
-          <SettingsButton
-            label={submit()}
-            tone="primary"
-            disabled={dis() || !ack()}
-            onPress={inputAction(o.confirmSignIn, o.action())}
-          />
-        </>
-      }
-    >
-      <SettingsLede>{risk}</SettingsLede>
+    <SettingsBody accessibilityLabel={tr('ChatGPT sign-in')} footer={footer}>
+      <SettingsLede>{subscriptionRiskDetail()}</SettingsLede>
       <SettingsSection>
         <SettingsSwitch
           label={tr('I understand the account risk')}

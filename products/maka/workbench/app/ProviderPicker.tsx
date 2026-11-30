@@ -17,11 +17,11 @@
  * under the License.
  */
 
-import { BrandIcon } from './BrandIcon';
 import { cleanup, computed, inputAction, keymap, Text, type InputRef } from 'nsh';
 import type { SettingsProviderSummary } from '../../../../packages/plugin-sdk/src/index';
+import { sameValue } from '../../../../plugins/shared/value';
+import { BrandIcon } from './BrandIcon';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
-import type { ModelSettingsOwner } from './settings';
 import { InlineCallout } from './Feedback';
 import { SettingsSkeleton } from './Loading';
 import { currentLocale, tr } from './locale';
@@ -32,6 +32,8 @@ import {
   searchCatalogEntries,
   type ProviderCatalogEntry,
 } from './providerCatalog';
+import type { ModelSettingsOwner } from './settings';
+import { SettingsAnchor } from './SettingsAnchor';
 import {
   SettingsBody,
   SettingsButton,
@@ -41,30 +43,30 @@ import {
   SettingsSection,
 } from './SettingsPage';
 import { C, captionTextStyle } from './ui';
-import { sameValue } from '../../../../plugins/shared/value';
 
-export function CatalogProviderRow(props: {
+export function CatalogProviderRow(p: {
   e: ProviderCatalogEntry;
   opening: boolean;
   linked?: boolean;
   disabled: boolean;
   onPress: () => void;
 }) {
-  const st = () => (props.opening ? tr('Opening…') : props.linked ? tr('Connected') : '');
+  const st = () => (p.opening ? tr('Opening…') : p.linked ? tr('Connected') : '');
+  const trail = (
+    <If when={!!st()}>
+      <Text style={{ ...captionTextStyle, color: C.secondary }}>{st()}</Text>
+    </If>
+  );
   return (
     <SettingsRow
-      label={props.e.label}
-      accessibilityLabel={tr('Connect {name}', { name: props.e.label })}
-      description={props.e.description}
-      leading={<BrandIcon id={props.e.defaultProvider.identity.name} />}
-      trailing={
-        <If when={Boolean(st())}>
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>{st()}</Text>
-        </If>
-      }
-      opens={!props.opening}
-      disabled={props.disabled}
-      onPress={props.onPress}
+      label={p.e.label}
+      accessibilityLabel={tr('Connect {name}', { name: p.e.label })}
+      description={p.e.description}
+      leading={<BrandIcon id={p.e.defaultProvider.identity.name} />}
+      trailing={trail}
+      opens={!p.opening}
+      disabled={p.disabled}
+      onPress={p.onPress}
     />
   );
 }
@@ -74,43 +76,42 @@ export function ProviderPicker(props: {
   externalAgents?: ExternalAgentSettingsOwner;
 }) {
   const o = props.owner;
-  let searchInput: InputRef | undefined;
-  let removeKeys = () => {};
-  cleanup(() => removeKeys());
+  let input: InputRef | undefined;
+  let unbind = () => {};
+  cleanup(() => unbind());
   const retry = async () => {
     const f = o.failedProvider();
     await (f ? o.chooseProvider(f) : o.loadProviders(false));
-    if (o.page() === 'providers') searchInput?.focus();
+    if (o.page() === 'providers') input?.focus();
   };
-  const disabled = () =>
-    o.busy() || !o.pendingKnown() || o.pending().length > 0 || o.openingProvider() !== null;
-  const connected = computed(
+  const dis = () =>
+    o.busy() || !o.pendingKnown() || o.pending().length > 0 || !!o.openingProvider();
+  const conn = computed(
     () => new Set(o.connections().map((c) => providerIdentityKeyFromIdentity(c.provider))),
   );
-  const query = () => o.providerQuery().trim();
+  const q = () => o.providerQuery().trim();
   const ext = () => props.externalAgents?.runtimes() ?? [];
-  const sections = computed(() => groupCatalogSections(o.providers(), currentLocale(), ext()));
-  const matches = computed(() =>
-    query() ? searchCatalogEntries(o.providers(), o.providerQuery(), currentLocale(), ext()) : [],
+  const secs = computed(() => groupCatalogSections(o.providers(), currentLocale(), ext()));
+  const hits = computed(() =>
+    q() ? searchCatalogEntries(o.providers(), o.providerQuery(), currentLocale(), ext()) : [],
   );
-  const clear = () => (o.searchProviders(''), searchInput?.focus());
+  const clear = () => (o.searchProviders(''), input?.focus());
   const pick = (a: { id: SettingsProviderSummary['identity']; ext: string | null }) =>
     void o.chooseProvider(a.id, 'providers', a.ext);
-  const row = (
-    m: () => { e: ProviderCatalogEntry; t: SettingsProviderSummary; te: string | null },
-  ) => (
+  type Pick = { e: ProviderCatalogEntry; t: SettingsProviderSummary; te?: string | null };
+  const row = (m: () => Pick) => (
     <CatalogProviderRow
       e={m().e}
       opening={m().e.variants.some((v) => sameValue(v.identity, o.openingProvider()))}
       linked={
-        m().e.variants.some((v) => connected().has(providerIdentityKey(v))) ||
-        Boolean(m().e.externalRuntime?.enabled)
+        m().e.variants.some((v) => conn().has(providerIdentityKey(v))) ||
+        !!m().e.externalRuntime?.enabled
       }
-      disabled={disabled()}
-      onPress={inputAction(pick, { id: m().t.identity, ext: m().te })}
+      disabled={dis()}
+      onPress={inputAction(pick, { id: m().t.identity, ext: m().te ?? null })}
     />
   );
-
+  const has = () => o.providers().length > 0;
   return (
     <SettingsBody>
       <SettingsSearch
@@ -119,53 +120,55 @@ export function ProviderPicker(props: {
         value={o.providerQuery()}
         change={o.searchProviders}
         onSubmit={() => {
-          const top = disabled() ? undefined : matches()[0];
+          const top = dis() ? undefined : hits()[0];
           if (top) void o.chooseProvider(top.target.identity, 'providers', top.targetExternal);
         }}
         ref={(node) => {
-          searchInput = node;
-          removeKeys();
-          const onEsc = () => !disabled() && (o.providerQuery() ? clear() : o.back());
-          removeKeys = keymap.bind('escape', onEsc, { within: node, when: 'always' });
+          input = node;
+          unbind();
+          const esc = () => !dis() && (o.providerQuery() ? clear() : o.back());
+          unbind = keymap.bind('escape', esc, { within: node, when: 'always' });
         }}
       />
-      <If when={Boolean(o.error()) && o.providers().length > 0}>
+      <If when={!!o.error() && has()}>
         <InlineCallout
           tone="danger"
           message={o.error()}
           action={{ label: tr('Retry'), disabled: o.busy(), onPress: () => void retry() }}
         />
       </If>
-      <If when={o.loading() && !o.providers().length && !o.openingProvider()}>
+      <If when={o.loading() && !has() && !o.openingProvider()}>
         <SettingsSkeleton padded={false} rows={4} label={tr('Loading providers…')} />
       </If>
-      <If when={!o.loading() && Boolean(o.error()) && !o.providers().length}>
+      <If when={!o.loading() && !!o.error() && !has()}>
         <SettingsProblem message={o.error()} retry={() => void retry()} />
       </If>
-      <If when={Boolean(query()) && o.providers().length > 0}>
+      <If when={!!q() && has()}>
         <SettingsSection>
-          <Each of={matches()} key={(m) => m.entry.id}>
+          <Each of={hits()} key={(m) => m.entry.id}>
             {(m) => row(() => ({ e: m().entry, t: m().target, te: m().targetExternal }))}
           </Each>
-          <If when={!matches().length && !o.loading()}>
+          <If when={!hits().length && !o.loading()}>
             <SettingsRow
               label={tr('No matching providers.')}
               tone="muted"
               trailing={
-                <SettingsButton label={tr('Clear search')} disabled={disabled()} onPress={clear} />
+                <SettingsButton label={tr('Clear search')} disabled={dis()} onPress={clear} />
               }
             />
           </If>
         </SettingsSection>
       </If>
-      <If when={!query() && o.providers().length > 0}>
-        <Each of={sections()} key={(s) => s.id}>
+      <If when={!q() && has()}>
+        <Each of={secs()} key={(s) => s.id}>
           {(s) => (
-            <SettingsSection title={s().label}>
-              <Each of={s().entries} key={(e) => e.id}>
-                {(e) => row(() => ({ e: e(), t: e().defaultProvider, te: null }))}
-              </Each>
-            </SettingsSection>
+            <SettingsAnchor id={s().id === 'popular' ? 'external-agents' : `catalog-${s().id}`}>
+              <SettingsSection title={s().label}>
+                <Each of={s().entries} key={(e) => e.id}>
+                  {(e) => row(() => ({ e: e(), t: e().defaultProvider }))}
+                </Each>
+              </SettingsSection>
+            </SettingsAnchor>
           )}
         </Each>
         <If when={o.providerNext() !== null && !o.error()}>
@@ -173,13 +176,13 @@ export function ProviderPicker(props: {
             <SettingsRow
               label={tr('Show more')}
               tone="muted"
-              disabled={o.loading() || disabled()}
+              disabled={o.loading() || dis()}
               onPress={() => void o.loadProviders(true)}
             />
           </SettingsSection>
         </If>
       </If>
-      <If when={!o.loading() && !o.error() && !o.providers().length}>
+      <If when={!o.loading() && !o.error() && !has()}>
         <SettingsSection>
           <SettingsRow label={tr('No providers available.')} tone="muted" />
         </SettingsSection>

@@ -168,13 +168,13 @@ export function ExternalAgentSection(props: {
           label={tr('Checking external agents…')}
         />
       </If>
-      <If when={!props.runtimeId && unavailable()}>
+      <If when={unavailable()}>
         <SettingsProblem
           message={unavailable()!}
           retry={inputAction(owner.reload, owner.action())}
         />
       </If>
-      <If when={!props.runtimeId && !owner.loading() && !owner.basis() && !unavailable()}>
+      <If when={!owner.loading() && !owner.basis() && !unavailable()}>
         <SettingsProblem retry={inputAction(owner.reloadConflict, owner.action())} />
       </If>
     </>

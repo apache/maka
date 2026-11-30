@@ -71,12 +71,14 @@ function Fixture() {
     },
   ];
   let holdExternal = true;
+  let holdProvider = false;
   let failExternal = false;
   let failConnections = false;
   let failProviders = false;
   let conflictBatch = false;
   let catalogMode = false;
   let releaseExternal: (() => void) | null = null;
+  let releaseProvider: (() => void) | null = null;
   const catalogProviders =
     'chatgpt|ChatGPT Subscription|i|maka.codex;anthropic|Anthropic;openai|OpenAI;google|Google Gemini;deepseek|DeepSeek;openrouter|OpenRouter;openai-compatible|Chat Completions|c;openai-responses-compatible|Responses|c;anthropic-compatible|Anthropic Messages|c;ollama|Ollama;ollama-cloud|Ollama Cloud;alibaba|Alibaba;alibaba-cn|Alibaba (China);alibaba-coding-plan|Alibaba Coding Plan;alibaba-coding-plan-cn|Alibaba Coding Plan (China);MiniMax|MiniMax;MiniMax-cn|MiniMax 中国站;mistral|Mistral;acme-sso|Acme SSO|i|acme.plugin;acme-relay|Acme Relay|c|acme.plugin'
       .split(';')
@@ -186,23 +188,26 @@ function Fixture() {
         return { providers: catalogProviders, next: null };
       }
       if (method === 'provider') {
+        if (holdProvider) await new Promise<void>((r) => (releaseProvider = r));
         const m = catalogProviders.find(
           (i) => i.identity.packageId === input.packageId && i.identity.name === input.name,
         );
         if (!m) return definition;
+        const defaults = m.customEndpoint
+          ? {}
+          : { baseUrl: `https://${m.identity.name}.example.com/v1` };
+        const authentication = m.authentication.map((i) => ({
+          id: i.interactive ? 'oauth' : 'api-key',
+          ...i,
+        }));
         return {
           identity: m.identity,
           descriptor: {
             ...definition.descriptor,
             label: m.label,
             customEndpoint: m.customEndpoint,
-            configurationDefaults: m.customEndpoint
-              ? {}
-              : { baseUrl: `https://${m.identity.name}.example.com/v1` },
-            authentication: m.authentication.map((i) => ({
-              id: i.interactive ? 'oauth' : 'api-key',
-              ...i,
-            })),
+            configurationDefaults: defaults,
+            authentication,
           },
         };
       }
@@ -366,6 +371,10 @@ function Fixture() {
         },
         f12: () => {
           failConnections = !failConnections;
+        },
+        f2: () => {
+          holdProvider = !holdProvider;
+          if (!holdProvider) [releaseProvider?.(), (releaseProvider = null)];
         },
         f3: () => {
           installWorkbenchLocaleCatalog();

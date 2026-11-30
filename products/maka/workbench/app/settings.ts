@@ -22,7 +22,7 @@ import type { Host } from './host';
 import { invalidateUsageLimits } from './usageLimitsReading';
 import { message, UiError } from './text';
 import { sameValue } from '../../../../plugins/shared/value';
-import { requiresSubscriptionRiskAck } from './providerCatalog';
+import { providerVendorMode, requiresSubscriptionRiskAck } from './providerCatalog';
 import { providerLabel } from './settingsLabels';
 import type {
   CatalogModelReference,
@@ -341,6 +341,7 @@ export function createModelSettings(
   });
   let alive = true;
   let read = 0;
+  let openGen = 0;
   let shortlistRead = 0;
   let modelRead = 0;
   let editorInstance = restored?.editor?.instance ?? 0;
@@ -349,6 +350,7 @@ export function createModelSettings(
   cleanup(() => {
     alive = false;
     read += 1;
+    openGen += 1;
     shortlistRead += 1;
     editor.set(null);
   });
@@ -372,6 +374,7 @@ export function createModelSettings(
     model()?.originalId === request.originalId;
   const cancelRead = () => {
     read += 1;
+    openGen += 1;
     shortlistRead += 1;
     modelRead += 1;
     loading.set(false);
@@ -379,7 +382,8 @@ export function createModelSettings(
     openingProvider.set(null);
   };
   const loadConnections = async (more = false) => {
-    if (!alive || !active() || loading() || (more && next() === null)) return;
+    if (!alive || !active() || loading() || openingProvider() !== null || (more && next() === null))
+      return;
     const generation = ++read;
     const extent = more
       ? connections().length + 16
@@ -463,15 +467,8 @@ export function createModelSettings(
   };
   const loadProviders = async (more = false) => {
     const start = more ? providerNext() : 0;
-    if (
-      !alive ||
-      !active() ||
-      loading() ||
-      openingProvider() !== null ||
-      start === null ||
-      page() !== 'providers'
-    )
-      return;
+    if (!alive || !active() || loading() || openingProvider()) return;
+    if (start === null || page() !== 'providers') return;
     let offset = start;
     const generation = ++read;
     loading.set(true);
@@ -533,13 +530,12 @@ export function createModelSettings(
     for (let suffix = 2; used.has(slug); suffix++) slug = `${base}-${suffix}`;
     return slug;
   };
+  const hasApiKeyAuth = (p: SettingsProvider) =>
+    p.descriptor.authentication.some((m) => m.id === 'api-key' && !m.interactive);
+  const hasKey = (f: ConnectionEditor) => !!f.apiKey && hasApiKeyAuth(f.provider);
   const assertSupportedProvider = (p: SettingsProvider) => {
     const d = p.descriptor;
-    if (
-      d.anonymous ||
-      d.authentication.some((m) => (m.id === 'api-key' && !m.interactive) || m.interactive)
-    )
-      return;
+    if (d.anonymous || hasApiKeyAuth(p) || d.authentication.some((m) => m.interactive)) return;
     throw new UiError(
       'This provider does not offer an API key or interactive sign-in supported here.',
     );
@@ -550,17 +546,12 @@ export function createModelSettings(
     externalRuntime?: string | null,
   ) => {
     const fromProviders = page() === 'providers';
-    if (
-      !alive ||
-      !active() ||
-      busy() ||
-      openingProvider() ||
-      (!fromProviders && page() !== 'connections')
-    )
-      return;
+    if (!alive || !active() || busy() || openingProvider()) return;
+    if (!fromProviders && page() !== 'connections') return;
     selectedProvider.set(identity);
     openingProvider.set(identity);
     const generation = ++read;
+    const og = ++openGen;
     shortlistRead += 1;
     if (fromProviders) loading.set(true);
     error.set('');
@@ -599,26 +590,16 @@ export function createModelSettings(
         report(reason);
       }
     } finally {
-      if (alive && generation === read) {
-        if (fromProviders) loading.set(false);
-        openingProvider.set(null);
-      }
+      if (alive && fromProviders && generation === read) loading.set(false);
+      if (alive && og === openGen) openingProvider.set(null);
     }
   };
   const chooseProviderVariant = async (identity: SettingsProviderSummary['identity']) => {
     const cur = editor();
-    if (
-      !alive ||
-      !active() ||
-      busy() ||
-      openingProvider() ||
-      page() !== 'connection' ||
-      !cur ||
-      cur.baseline ||
-      sameValue(cur.provider.identity, identity)
-    )
-      return;
+    if (!alive || !active() || busy() || openingProvider() || page() !== 'connection') return;
+    if (!cur || cur.baseline || sameValue(cur.provider.identity, identity)) return;
     const gen = ++read;
+    const og = ++openGen;
     selectedProvider.set(identity);
     openingProvider.set(identity);
     error.set('');
@@ -633,33 +614,30 @@ export function createModelSettings(
       const [pc, nc] = [cfg(lat.provider), cfg(p)];
       const url = (c: Record<string, unknown> | null) =>
         typeof c?.baseUrl === 'string' ? c.baseUrl : '';
-      const swap = <T>(curV: T, oldD: T, newD: T) => (curV === oldD ? newD : curV);
+      const swap = <T>(v: T, o: T, n: T) => (v === o ? n : v);
+      const resetUrl =
+        requiresSubscriptionRiskAck(p.identity) || providerVendorMode(p.identity) === 'method';
+      const [pl, nl] = [
+        providerLabel(lat.provider.descriptor.label),
+        providerLabel(p.descriptor.label),
+      ];
+      const [pz, nz] = [readRequestCompression(pc, lat.provider), readRequestCompression(nc, p)];
+      const [ps, ns] = [pc?.serverSideCompaction === true, nc?.serverSideCompaction === true];
       editor.set({
         ...lat,
         provider: p,
-        name: swap(
-          lat.name,
-          providerLabel(lat.provider.descriptor.label),
-          providerLabel(p.descriptor.label),
-        ),
+        apiKey: hasApiKeyAuth(p) ? lat.apiKey : '',
+        name: swap(lat.name, pl, nl),
         slug: swap(lat.slug, suggestedSlug(lat.provider.identity), suggestedSlug(p.identity)),
-        baseUrl: swap(lat.baseUrl, url(pc), url(nc)),
-        serverSideCompaction: swap(
-          lat.serverSideCompaction,
-          pc?.serverSideCompaction === true,
-          nc?.serverSideCompaction === true,
-        ),
-        requestCompression: swap(
-          lat.requestCompression,
-          readRequestCompression(pc, lat.provider),
-          readRequestCompression(nc, p),
-        ),
+        baseUrl: resetUrl ? url(nc) : swap(lat.baseUrl, url(pc), url(nc)),
+        serverSideCompaction: swap(lat.serverSideCompaction, ps, ns),
+        requestCompression: swap(lat.requestCompression, pz, nz),
       });
       signInConfirmation.set(null);
     } catch (reason) {
       if (gen === read) report(reason);
     } finally {
-      if (alive && gen === read) openingProvider.set(null);
+      if (alive && og === openGen) openingProvider.set(null);
     }
   };
   const readDetail = async (
@@ -810,7 +788,7 @@ export function createModelSettings(
     if (!form?.baseline) return !!form;
     try {
       return (
-        !!form.apiKey ||
+        hasKey(form) ||
         (offersDictation() && !!form.useForDictation) ||
         form.name !== form.baseline.name ||
         form.enabled !== form.baseline.enabled ||
@@ -858,14 +836,15 @@ export function createModelSettings(
     return run(async () => {
       const form = editor();
       if (!form) return;
+      const apiKey = hasKey(form) ? form.apiKey : '';
       const useForDictation = offersDictation() && form.useForDictation;
-      if (useForDictation && !form.apiKey.trim() && !credential()?.configured)
+      if (useForDictation && !apiKey.trim() && !credential()?.configured)
         throw new UiError('Enter a DeepSeek API key to enable dictation.');
       if (!form.name.trim()) throw new UiError('Enter a connection name.');
       const body = overlay(form.overlay);
       const config = configuration(form);
       const refreshModels =
-        !form.baseline || !!form.apiKey || !sameValue(config, form.baseline.target.configuration);
+        !form.baseline || !!apiKey || !sameValue(config, form.baseline.target.configuration);
       let result: CatalogMutationResult | null = null;
       const original = form.baseline;
       const expectedCredential = credentialBasis(credential());
@@ -909,15 +888,11 @@ export function createModelSettings(
       let detail = original;
       if (result) {
         if (result.kind !== 'committed' || !result.connection) throw rejection(result);
-        detail = await adopt(
-          result.connection,
-          form.instance,
-          form.apiKey ? 'unchanged' : 'refresh',
-        );
+        detail = await adopt(result.connection, form.instance, apiKey ? 'unchanged' : 'refresh');
         if (!detail) return;
         notice.set(message('Connection saved.'));
       }
-      if (form.apiKey) {
+      if (apiKey) {
         if (!alive || editor()?.instance !== form.instance) return;
         if (!detail) throw new UiError('Save the connection before saving its API key.');
         if (alive) notice.set(message('Connection saved; saving API key…'));
@@ -928,7 +903,7 @@ export function createModelSettings(
             expected: detail.target,
             expectedCredential,
           },
-          form.apiKey,
+          apiKey,
         );
         if (saved.kind !== 'saved') throw rejection(saved);
         invalidateUsageLimits(host, {
@@ -1505,7 +1480,7 @@ export function createModelSettings(
     > | null;
     const slug = suggestedSlug(form.provider.identity);
     return (
-      !!form.apiKey ||
+      hasKey(form) ||
       (offersDictation() && !!form.useForDictation) ||
       form.name !== providerLabel(form.provider.descriptor.label) ||
       form.slug !== slug ||
@@ -1529,10 +1504,7 @@ export function createModelSettings(
       error.set('');
       return false;
     }
-    if (signInConfirmation()) {
-      signInConfirmation.set(null);
-      return false;
-    }
+    if (signInConfirmation()) return (signInConfirmation.set(null), false);
     if (page() === 'model') {
       if (modelDirty()) {
         discardTarget.set('model');
@@ -1570,16 +1542,8 @@ export function createModelSettings(
     else if (page() === 'model') void loadModelMetadata(modelAction());
   };
   const refresh = () => {
-    if (
-      !alive ||
-      !active() ||
-      busy() ||
-      loading() ||
-      confirmation() ||
-      signInConfirmation() ||
-      discardTarget()
-    )
-      return;
+    if (!alive || !active() || busy() || loading() || openingProvider()) return;
+    if (confirmation() || signInConfirmation() || discardTarget()) return;
     if (page() === 'connections') void loadConnections();
     else if (page() === 'connection' || page() === 'advanced') void refreshConnection();
   };
@@ -1651,9 +1615,7 @@ export function createModelSettings(
     openingProvider,
     selectedProvider,
     selectedExternal,
-    selectExternal(runtime: string | null) {
-      if (!busy()) selectedExternal.set(runtime);
-    },
+    selectExternal: (rt: string | null) => !busy() && selectedExternal.set(rt),
     failedProvider,
     modelQuery,
     filteredConnections,
@@ -1722,7 +1684,8 @@ export function createModelSettings(
     confirmSignIn,
     reloadConnection,
     editableBaseUrl: () =>
-      !!editor()?.provider.descriptor.customEndpoint || 'baseUrl' in configuration(editor()!),
+      !requiresSubscriptionRiskAck(editor()!.provider.identity) &&
+      (!!editor()?.provider.descriptor.customEndpoint || 'baseUrl' in configuration(editor()!)),
     modelAction,
     modelDirty,
     modelProblem,
