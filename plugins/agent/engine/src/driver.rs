@@ -580,6 +580,23 @@ fn take_batchable_decided(completion: Completion) -> Option<ReadyDecidedTool> {
     }
 }
 
+fn is_batch_collection_boundary(completion: &Completion) -> bool {
+    match completion {
+        Completion::Decided { result: Err(_), .. }
+        | Completion::Decided {
+            prevalidated: Some(Err(_)),
+            ..
+        }
+        | Completion::Decided {
+            prevalidated:
+                Some(Ok(PrevalidatedTool::Blocked(_) | PrevalidatedTool::LookupBlocked(_))),
+            ..
+        } => true,
+        Completion::Decided { .. } => false,
+        _ => true,
+    }
+}
+
 type Work = FuturesUnordered<BoxFuture<'static, Completion>>;
 fn read_model(
     work: &mut Work,
@@ -704,7 +721,8 @@ impl Engine {
                     &mut work,
                     &mut pending_completions,
                     completion,
-                    cancellation.is_cancelled(),
+                    &cancellation,
+                    &retirement,
                 ))
                 .await?;
                 continue;
@@ -1295,6 +1313,8 @@ impl Engine {
                         );
                     }
                     Action::Decide(key) => {
+                        let allow_direct_batch = ports.direct_tool_batching()
+                            && matches!(view.spec.backend, BackendSpec::Model { .. });
                         let attempt = key.attempt;
                         let snapshot = Arc::new(view.clone());
                         let mut next_key = Some(key);
@@ -1334,7 +1354,8 @@ impl Engine {
                                 }
                                 .boxed(),
                             );
-                            if !retiring
+                            if allow_direct_batch
+                                && !retiring
                                 && !fenced
                                 && let Action::Decide(following) = reconcile::next(
                                     &view,
@@ -1628,7 +1649,8 @@ impl Engine {
                     &mut work,
                     &mut pending_completions,
                     completion,
-                    cancellation.is_cancelled(),
+                    &cancellation,
+                    &retirement,
                 ))
                 .await?;
             }
@@ -1637,7 +1659,7 @@ impl Engine {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Coalescing already-ready parallel tool decisions threads the driver's live work and pending completion queue"
+        reason = "Coalescing already-ready parallel tool decisions threads the driver's live work, pending queue, and live cancellation tokens"
     )]
     async fn complete_next(
         &self,
@@ -1647,11 +1669,33 @@ impl Engine {
         work: &mut Work,
         pending_completions: &mut VecDeque<Completion>,
         completion: Completion,
-        cancelled: bool,
+        cancellation: &CancellationToken,
+        retirement: &CancellationToken,
     ) -> Result<(), RunError> {
+        if !ports.direct_tool_batching() {
+            return self
+                .complete(
+                    claim,
+                    ports,
+                    live,
+                    work,
+                    completion,
+                    cancellation,
+                    retirement,
+                )
+                .await;
+        }
         let Some((attempt, control)) = batchable_decided_scope(&completion) else {
             return self
-                .complete(claim, ports, live, work, completion, cancelled)
+                .complete(
+                    claim,
+                    ports,
+                    live,
+                    work,
+                    completion,
+                    cancellation,
+                    retirement,
+                )
                 .await;
         };
         let mut batch = Vec::new();
@@ -1660,6 +1704,7 @@ impl Engine {
         seen.insert(tool_key(&first.key));
         batch.push(first);
 
+        let mut hit_boundary = false;
         let mut remaining = VecDeque::with_capacity(pending_completions.len());
         while let Some(queued) = pending_completions.pop_front() {
             if batchable_decided_scope(&queued) == Some((attempt, control)) {
@@ -1669,20 +1714,30 @@ impl Engine {
                     batch.push(item);
                 }
             } else {
+                let boundary = is_batch_collection_boundary(&queued);
                 remaining.push_back(queued);
+                if boundary {
+                    remaining.append(pending_completions);
+                    hit_boundary = true;
+                    break;
+                }
             }
         }
         *pending_completions = remaining;
 
         // Non-blocking drain only: collect already-ready independent sibling decisions
-        // without waiting on slow siblings or adding any timer.
-        while let Some(next) = poll_fn(|cx| {
-            Poll::Ready(match work.poll_next_unpin(cx) {
-                Poll::Ready(item) => item,
-                Poll::Pending => None,
+        // without waiting on slow siblings or adding any timer, stopping immediately at
+        // any Run-level blocker/error or non-Decided completion boundary.
+        while !hit_boundary
+            && !cancellation.is_cancelled()
+            && !retirement.is_cancelled()
+            && let Some(next) = poll_fn(|cx| {
+                Poll::Ready(match work.poll_next_unpin(cx) {
+                    Poll::Ready(item) => item,
+                    Poll::Pending => None,
+                })
             })
-        })
-        .await
+            .await
         {
             if batchable_decided_scope(&next) == Some((attempt, control)) {
                 let item = take_batchable_decided(next).expect("validated batchable tool decision");
@@ -1690,17 +1745,31 @@ impl Engine {
                     batch.push(item);
                 }
             } else {
+                let boundary = is_batch_collection_boundary(&next);
                 pending_completions.push_back(next);
+                if boundary {
+                    break;
+                }
             }
         }
 
-        self.complete_decided_batch(claim, ports, live, work, attempt, control, batch, cancelled)
-            .await
+        self.complete_decided_batch(
+            claim,
+            ports,
+            live,
+            work,
+            attempt,
+            control,
+            batch,
+            cancellation,
+            retirement,
+        )
+        .await
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Batch admission commits prevalidated independent parallel tools atomically against one authoritative frontier"
+        reason = "Batch admission commits prevalidated independent parallel tools atomically against one authoritative frontier with live cancellation checks"
     )]
     async fn complete_decided_batch(
         &self,
@@ -1711,16 +1780,22 @@ impl Engine {
         attempt: ModelAttemptId,
         control: u64,
         batch: Vec<ReadyDecidedTool>,
-        cancelled: bool,
+        cancellation: &CancellationToken,
+        retirement: &CancellationToken,
     ) -> Result<(), RunError> {
         for item in &batch {
             live.work.remove(&WorkKey::Tool(item.key.clone()));
         }
+        if cancellation.is_cancelled() || retirement.is_cancelled() {
+            return Ok(());
+        }
         let run = claim.run();
         let view = self.store.frontier(run).await?;
         let now = ports.now();
-        let retiring = cancelled || view.terminal.is_some();
+        let retiring =
+            cancellation.is_cancelled() || retirement.is_cancelled() || view.terminal.is_some();
         if retiring
+            || !matches!(view.spec.backend, BackendSpec::Model { .. })
             || control != view.control_version
             || view.stopped
             || view.terminal.is_some()
@@ -1791,6 +1866,9 @@ impl Engine {
                 tool.admitted = true;
                 dispatch.push((item.key, tool));
             }
+            if cancellation.is_cancelled() || retirement.is_cancelled() {
+                return Ok(());
+            }
             let publication = PendingPublication {
                 run,
                 claim: Some(claim.clone()),
@@ -1857,6 +1935,10 @@ impl Engine {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Completion handling checks live physical cancellation and retirement tokens after reading the authoritative frontier"
+    )]
     async fn complete(
         &self,
         claim: &DriverClaim,
@@ -1864,12 +1946,14 @@ impl Engine {
         live: &mut Live,
         work: &mut Work,
         completion: Completion,
-        cancelled: bool,
+        cancellation: &CancellationToken,
+        retirement: &CancellationToken,
     ) -> Result<(), RunError> {
         let run = claim.run();
         let view = self.store.frontier(run).await?;
         let now = ports.now();
-        let retiring = cancelled || view.terminal.is_some();
+        let retiring =
+            cancellation.is_cancelled() || retirement.is_cancelled() || view.terminal.is_some();
         match completion {
             completion @ (Completion::PublicationPrepared { .. }
             | Completion::PublicationValidated { .. }

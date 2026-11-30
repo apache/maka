@@ -62,12 +62,21 @@ use uuid::Uuid;
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[derive(Clone)]
+enum MockPrevalidateOutcome {
+    Blocked(Box<BlockerKind>),
+    Denied(ToolRejection),
+}
+
 #[derive(Clone, Default)]
 struct ToolBehavior {
     semantics: Option<ToolSemantics>,
     approval: Option<ApprovalId>,
     prevalidate_gate: Option<Arc<Notify>>,
     on_prevalidate_start: Option<Arc<Notify>>,
+    on_prevalidate_finish: Option<Arc<Notify>>,
+    cancel_on_prevalidate_finish: Option<CancellationToken>,
+    prevalidate_outcome: Option<MockPrevalidateOutcome>,
     on_dispatch: Option<Arc<Notify>>,
     dispatch_barrier: Option<Arc<Barrier>>,
 }
@@ -86,6 +95,7 @@ struct MockDirectPorts {
     dispatched_calls: Mutex<Vec<(String, Instant)>>,
     cancel_on_all_dispatched: CancellationToken,
     cancel_on_prepare_step: bool,
+    direct_tool_batching: bool,
     model_stream: Mutex<Option<MockModelStream>>,
 }
 
@@ -103,6 +113,7 @@ impl MockDirectPorts {
             dispatched_calls: Mutex::new(Vec::new()),
             cancel_on_all_dispatched,
             cancel_on_prepare_step: false,
+            direct_tool_batching: true,
             model_stream: Mutex::new(None),
         }
     }
@@ -127,6 +138,9 @@ impl DriverPorts for MockDirectPorts {
     }
     fn cells(&self) -> Option<Arc<dyn CellPorts>> {
         None
+    }
+    fn direct_tool_batching(&self) -> bool {
+        self.direct_tool_batching
     }
     fn publication(&self) -> Option<Arc<dyn ExternalPublicationPorts>> {
         None
@@ -286,7 +300,19 @@ impl DriverPorts for MockDirectPorts {
             if let Some(gate) = &behavior.prevalidate_gate {
                 gate.notified().await;
             }
-            Ok(Some(PrevalidatedTool::Allowed))
+            if let Some(token) = &behavior.cancel_on_prevalidate_finish {
+                token.cancel();
+            }
+            if let Some(finish) = &behavior.on_prevalidate_finish {
+                finish.notify_one();
+            }
+            Ok(Some(match behavior.prevalidate_outcome {
+                None => PrevalidatedTool::Allowed,
+                Some(MockPrevalidateOutcome::Blocked(reason)) => PrevalidatedTool::Blocked(*reason),
+                Some(MockPrevalidateOutcome::Denied(rejection)) => {
+                    PrevalidatedTool::Denied(rejection)
+                }
+            }))
         })
     }
     fn validate_tool<'a>(
@@ -1203,6 +1229,340 @@ async fn model_cleanup_observed_does_not_conflict_with_batch_tool_admission() ->
     drop((store2, claim2, witness2));
     root2.close().await?;
     match res2 {
+        Ok(r) => r?,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn code_mode_does_not_batch_multiple_ready_parallel_tools() -> TestResult<()> {
+    let (_temp, root, store, claim, _attempt, witness) = setup_attempt_with_tools(
+        &["exec-0", "exec-1"],
+        true,
+        Some(OperationCleanup::Confirmed),
+    )
+    .await?;
+    let run = claim.run();
+    let cancel = CancellationToken::new();
+    let mut mock_ports = MockDirectPorts::new(BTreeMap::new(), 2, cancel.clone());
+    // Explicit execution mode gate: CodeMode disables Direct Mode tool batching.
+    mock_ports.direct_tool_batching = false;
+    let ports = Arc::new(mock_ports);
+    let res = AssertUnwindSafe(async {
+        let exit = tokio::time::timeout(
+            Duration::from_secs(10),
+            Engine::new(store.clone()).drive(claim, ports.clone(), cancel),
+        )
+        .await??;
+        assert!(matches!(exit, DriverExit::Retired { .. }));
+        assert_eq!(ports.dispatched().len(), 2);
+        let history = store.history(run, 0, 128).await?;
+        let admit_batches: BTreeSet<i64> = history
+            .iter()
+            .filter(|f| matches!(f.fact, Fact::ToolAdmitted { .. }))
+            .map(|f| f.at.0)
+            .collect();
+        assert_eq!(
+            admit_batches.len(),
+            2,
+            "CodeMode must not merge multiple ready Parallel tools into one batch publish"
+        );
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    drop((store, witness));
+    root.close().await?;
+    match res {
+        Ok(r) => r?,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_level_blocker_stops_batch_collection_without_admitting_following_sibling()
+-> TestResult<()> {
+    // Part A: Ready order A (Allowed) -> B (Run-level CurrentAuthorityUnavailable) -> C (Allowed).
+    // Collection must stop at B; C must NOT be batch-admitted alongside A.
+    {
+        let (_temp, root, store, claim, attempt, witness) = setup_attempt_with_tools(
+            &["0-a", "1-b", "2-c"],
+            true,
+            Some(OperationCleanup::Confirmed),
+        )
+        .await?;
+        let run = claim.run();
+        let cancel = CancellationToken::new();
+        let gate_a = Arc::new(Notify::new());
+        let gate_b = Arc::new(Notify::new());
+        let gate_c = Arc::new(Notify::new());
+        let started_a = Arc::new(Notify::new());
+        let started_b = Arc::new(Notify::new());
+        let started_c = Arc::new(Notify::new());
+
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert(
+            "0-a".into(),
+            ToolBehavior {
+                on_prevalidate_start: Some(started_a.clone()),
+                prevalidate_gate: Some(gate_a.clone()),
+                on_prevalidate_finish: Some(gate_b.clone()),
+                ..Default::default()
+            },
+        );
+        behaviors.insert(
+            "1-b".into(),
+            ToolBehavior {
+                on_prevalidate_start: Some(started_b.clone()),
+                prevalidate_gate: Some(gate_b.clone()),
+                on_prevalidate_finish: Some(gate_c.clone()),
+                prevalidate_outcome: Some(MockPrevalidateOutcome::Blocked(Box::new(
+                    BlockerKind::CurrentAuthorityUnavailable {
+                        stage: AuthorityStage::ToolBindings,
+                        diagnostic: "authority unavailable".into(),
+                    },
+                ))),
+                ..Default::default()
+            },
+        );
+        behaviors.insert(
+            "2-c".into(),
+            ToolBehavior {
+                on_prevalidate_start: Some(started_c.clone()),
+                prevalidate_gate: Some(gate_c.clone()),
+                ..Default::default()
+            },
+        );
+
+        let ports = Arc::new(MockDirectPorts::new(behaviors, 0, cancel.clone()));
+        let trigger = tokio::spawn(async move {
+            started_a.notified().await;
+            started_b.notified().await;
+            started_c.notified().await;
+            gate_a.notify_one();
+        });
+        let res = AssertUnwindSafe(async {
+            let exit = tokio::time::timeout(
+                Duration::from_secs(10),
+                Engine::new(store.clone()).drive(claim, ports.clone(), cancel),
+            )
+            .await??;
+            trigger.await?;
+            assert!(
+                matches!(exit, DriverExit::Blocked { .. }),
+                "expected Run to park on CurrentAuthorityUnavailable blocker, got {exit:?}"
+            );
+            let dispatched_names: BTreeSet<String> = ports
+                .dispatched()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(
+                dispatched_names,
+                BTreeSet::from(["0-a".to_string()]),
+                "only 0-a before the Run-level blocker may dispatch; 2-c must not bypass 1-b"
+            );
+            let history = store.history(run, 0, 200).await?;
+            let admitted_calls: BTreeSet<String> = history
+                .iter()
+                .filter_map(|f| match &f.fact {
+                    Fact::ToolAdmitted { tool } => Some(tool.call.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                admitted_calls,
+                BTreeSet::from(["0-a".to_string()]),
+                "2-c must have no durable ToolAdmitted fact"
+            );
+            let view = store.frontier(run).await?;
+            let c_key = ToolKey {
+                attempt,
+                call: "2-c".into(),
+            };
+            assert!(!view.tools[&tool_key(&c_key)].admitted);
+            assert!(
+                view.blockers
+                    .values()
+                    .any(|b| matches!(&b.reason, BlockerKind::CurrentAuthorityUnavailable { .. }))
+            );
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        drop((store, witness));
+        root.close().await?;
+        match res {
+            Ok(r) => r?,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    // Part B: Ordinary per-tool Denied between two Allowed siblings must NOT poison C;
+    // A and C still batch-admit together while B is rejected.
+    {
+        let (_temp, root, store, claim, _attempt, witness) = setup_attempt_with_tools(
+            &["0-a", "1-b", "2-c"],
+            true,
+            Some(OperationCleanup::Confirmed),
+        )
+        .await?;
+        let run = claim.run();
+        let cancel = CancellationToken::new();
+        let gate_a = Arc::new(Notify::new());
+        let gate_b = Arc::new(Notify::new());
+        let gate_c = Arc::new(Notify::new());
+        let started_a = Arc::new(Notify::new());
+        let started_b = Arc::new(Notify::new());
+        let started_c = Arc::new(Notify::new());
+
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert(
+            "0-a".into(),
+            ToolBehavior {
+                on_prevalidate_start: Some(started_a.clone()),
+                prevalidate_gate: Some(gate_a.clone()),
+                on_prevalidate_finish: Some(gate_b.clone()),
+                ..Default::default()
+            },
+        );
+        behaviors.insert(
+            "1-b".into(),
+            ToolBehavior {
+                on_prevalidate_start: Some(started_b.clone()),
+                prevalidate_gate: Some(gate_b.clone()),
+                on_prevalidate_finish: Some(gate_c.clone()),
+                prevalidate_outcome: Some(MockPrevalidateOutcome::Denied(
+                    ToolRejection::PolicyDenied {
+                        message: "tool denied".into(),
+                    },
+                )),
+                ..Default::default()
+            },
+        );
+        behaviors.insert(
+            "2-c".into(),
+            ToolBehavior {
+                on_prevalidate_start: Some(started_c.clone()),
+                prevalidate_gate: Some(gate_c.clone()),
+                ..Default::default()
+            },
+        );
+
+        let ports = Arc::new(MockDirectPorts::new(behaviors, 2, cancel.clone()));
+        let trigger = tokio::spawn(async move {
+            started_a.notified().await;
+            started_b.notified().await;
+            started_c.notified().await;
+            gate_a.notify_one();
+        });
+        let res = AssertUnwindSafe(async {
+            let exit = tokio::time::timeout(
+                Duration::from_secs(10),
+                Engine::new(store.clone()).drive(claim, ports.clone(), cancel),
+            )
+            .await??;
+            trigger.await?;
+            assert!(matches!(exit, DriverExit::Retired { .. }));
+            let history = store.history(run, 0, 200).await?;
+            let admit_times: BTreeMap<String, i64> = history
+                .iter()
+                .filter_map(|f| match &f.fact {
+                    Fact::ToolAdmitted { tool } => Some((tool.call.clone(), f.at.0)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(admit_times.len(), 2);
+            assert_eq!(
+                admit_times["0-a"], admit_times["2-c"],
+                "ordinary per-tool Denied must not split independent siblings A and C"
+            );
+            assert!(!admit_times.contains_key("1-b"));
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        drop((store, witness));
+        root.close().await?;
+        match res {
+            Ok(r) => r?,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn physical_cancellation_during_drain_aborts_batch_before_writer_commit() -> TestResult<()> {
+    let (_temp, root, store, claim, _attempt, witness) =
+        setup_attempt_with_tools(&["0-a", "1-b"], true, Some(OperationCleanup::Confirmed)).await?;
+    let run = claim.run();
+    let cancel = CancellationToken::new();
+    let gate_a = Arc::new(Notify::new());
+    let gate_b = Arc::new(Notify::new());
+    let started_a = Arc::new(Notify::new());
+    let started_b = Arc::new(Notify::new());
+
+    // 0-a returns Allowed while cancel is still false, entering complete_next;
+    // during complete_next's non-blocking drain, 1-b triggers physical cancellation
+    // (without writing any durable StopRequested). The live token check must abort
+    // the entire batch before handing off to the writer.
+    let mut behaviors = BTreeMap::new();
+    behaviors.insert(
+        "0-a".into(),
+        ToolBehavior {
+            on_prevalidate_start: Some(started_a.clone()),
+            prevalidate_gate: Some(gate_a.clone()),
+            on_prevalidate_finish: Some(gate_b.clone()),
+            ..Default::default()
+        },
+    );
+    behaviors.insert(
+        "1-b".into(),
+        ToolBehavior {
+            on_prevalidate_start: Some(started_b.clone()),
+            prevalidate_gate: Some(gate_b.clone()),
+            cancel_on_prevalidate_finish: Some(cancel.clone()),
+            ..Default::default()
+        },
+    );
+    let ports = Arc::new(MockDirectPorts::new(behaviors, 0, cancel.clone()));
+    let trigger = tokio::spawn(async move {
+        started_a.notified().await;
+        started_b.notified().await;
+        gate_a.notify_one();
+    });
+    let res = AssertUnwindSafe(async {
+        let exit = tokio::time::timeout(
+            Duration::from_secs(10),
+            Engine::new(store.clone()).drive(claim, ports.clone(), cancel),
+        )
+        .await??;
+        trigger.await?;
+        assert!(
+            matches!(exit, DriverExit::Retired { .. }),
+            "expected Retired exit on physical cancellation during drain, got {exit:?}"
+        );
+        assert!(
+            ports.dispatched().is_empty(),
+            "no tool may dispatch when physical cancellation fires during drain"
+        );
+        let history = store.history(run, 0, 128).await?;
+        assert!(
+            !history
+                .iter()
+                .any(|f| matches!(f.fact, Fact::ToolAdmitted { .. })),
+            "no ToolAdmitted may commit when physical cancellation fires during drain"
+        );
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    drop((store, witness));
+    root.close().await?;
+    match res {
         Ok(r) => r?,
         Err(p) => std::panic::resume_unwind(p),
     }

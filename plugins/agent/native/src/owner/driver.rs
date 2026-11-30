@@ -984,6 +984,9 @@ impl DriverPorts for NativeDriver {
         self.run_cells()
             .map(|cells| cells.clone() as Arc<dyn CellPorts>)
     }
+    fn direct_tool_batching(&self) -> bool {
+        matches!(self.backend, NativeBackend::Model { cells: None, .. })
+    }
     fn now(&self) -> UnixMillis {
         UnixMillis(now().try_into().expect("Unix milliseconds"))
     }
