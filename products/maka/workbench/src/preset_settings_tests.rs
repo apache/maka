@@ -68,6 +68,26 @@ fn start(idiom: Idiom) -> Headless {
     });
     Headless::start(config).unwrap()
 }
+
+#[test]
+fn refresh_stays_beside_the_subagent_preset_heading_as_the_window_grows() {
+    let mut app = start(Idiom::Desktop);
+    app.wait_for("text:No subagent presets.").unwrap();
+    let bounds =
+        |app: &Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let button = "role:button[Refresh]";
+    let width = bounds(&app, button).size.width;
+    app.set_viewport(Size::new(px(1280.0), px(820.0))).unwrap();
+    let heading = bounds(&app, "text:Presets");
+    let refresh = bounds(&app, button);
+    assert_eq!(refresh.size.width, width);
+    assert!(heading.origin.x + heading.size.width <= refresh.origin.x);
+    assert!(
+        refresh.origin.y <= heading.center().y
+            && heading.center().y <= refresh.origin.y + refresh.size.height
+    );
+}
+
 #[test]
 fn subagent_settings_desktop_and_terminal_keep_conflicting_drafts() {
     for idiom in [Idiom::Desktop, Idiom::Terminal] {

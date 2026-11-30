@@ -44,22 +44,21 @@ import {
 export function McpSettings(props: { owner: McpSettingsOwner }) {
   const owner = props.owner;
   return (
-    <If
-      when={!owner.discarding.asking()}
-      else={
+    <>
+      <If when={owner.editor()} else={<ServerList owner={owner} />}>
+        <ServerEditor owner={owner} />
+      </If>
+      <If when={owner.deleting() && !owner.discarding.asking()}>
+        <Removal owner={owner} />
+      </If>
+      <If when={owner.discarding.asking()}>
         <SettingsDiscard
           name={owner.editor()?.name}
           onDiscard={owner.discarding.discard}
           onKeep={owner.discarding.keep}
         />
-      }
-    >
-      <If when={!owner.deleting()} else={<Removal owner={owner} />}>
-        <If when={owner.editor()} else={<ServerList owner={owner} />}>
-          <ServerEditor owner={owner} />
-        </If>
       </If>
-    </If>
+    </>
   );
 }
 
@@ -332,7 +331,7 @@ function ServerEditor(props: { owner: McpSettingsOwner }) {
             })}
             tone="danger"
             disabled={disabled()}
-            onPress={() => owner.deleting.set(original()!)}
+            onPress={() => owner.confirmDelete(original()!)}
           />
         </SettingsSection>
       </If>
@@ -405,11 +404,12 @@ function Removal(props: { owner: McpSettingsOwner }) {
     <SettingsConfirm
       title={tr('Delete MCP server {name}?', { name: row().entry.name })}
       body={row().location.path}
+      error={owner.error()}
       confirm={tr('Delete')}
       destructive
       disabled={owner.busy() || owner.loading()}
       onConfirm={() => owner.remove(row())}
-      onCancel={() => owner.back()}
+      onCancel={owner.cancelDelete}
     />
   );
 }

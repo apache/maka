@@ -94,9 +94,17 @@ export function createSkillSettings(
         void load();
       });
   });
+  const confirmDelete = (entry: SkillLibraryEntry) => {
+    operations.error.set('');
+    deleting.set(entry);
+  };
+  const cancelDelete = () => {
+    deleting.set(null);
+    operations.error.set('');
+  };
   const back = () => {
     if (deleting()) {
-      deleting.set(null);
+      cancelDelete();
       return false;
     }
     if (screen() !== 'library') {
@@ -223,7 +231,10 @@ export function createSkillSettings(
     location,
     document,
     deleting,
+    confirmDelete,
+    cancelDelete,
     busy: scope.busy,
+    error: operations.error,
     back,
     refresh: () => {
       if (screen() !== 'library' || deleting() || scope.busy()) return;

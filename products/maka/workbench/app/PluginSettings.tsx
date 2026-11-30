@@ -54,16 +54,7 @@ export type QuickToolCheck = (instance: ManagedInstance) => boolean;
 export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: QuickToolCheck }) {
   const owner = props.owner;
   return (
-    <If
-      when={!owner.discarding.asking()}
-      else={
-        <SettingsDiscard
-          name={owner.editor()?.field.label}
-          onDiscard={owner.discarding.discard}
-          onKeep={owner.discarding.keep}
-        />
-      }
-    >
+    <>
       <If
         when={owner.inventory()}
         else={
@@ -98,7 +89,14 @@ export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: Q
           }}
         </Each>
       </If>
-    </If>
+      <If when={owner.discarding.asking()}>
+        <SettingsDiscard
+          name={owner.editor()?.field.label}
+          onDiscard={owner.discarding.discard}
+          onKeep={owner.discarding.keep}
+        />
+      </If>
+    </>
   );
 }
 

@@ -495,19 +495,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 }
               },
               action: () =>
-                connections.page() === 'connections' &&
-                !connections.confirmation() &&
-                !externalAgents.confirmation()
+                connections.page() === 'connections' && !externalAgents.confirmation()
                   ? {
                       label: tr('Add connection'),
                       run: connections.newConnection,
                       disabled: connections.loading(),
                     }
                   : null,
-              nested: () =>
-                connections.page() !== 'connections' ||
-                !!connections.confirmation() ||
-                !!externalAgents.confirmation(),
+              nested: () => connections.page() !== 'connections' || !!externalAgents.confirmation(),
               navigation: modelsOwner.navigation,
               back: modelsOwner.back,
               returnToRoot: () => connections.reset(),
@@ -517,7 +512,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               },
               backLabel: () => tr('Back from connection settings'),
               busy: operations.navigationBusy,
-              ownsError: () => connections.page() === 'providers',
+              ownsError: () => connections.page() === 'providers' || !!connections.confirmation(),
             },
             () => <ConnectionSettings owner={connections} externalAgents={externalAgents} />,
           ),
@@ -553,6 +548,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               returnToRoot: () => presets.cancel(),
               leave: presets.leave,
               busy: presets.busy,
+              ownsError: () => !!presets.deleting(),
             },
             () => <SubagentSettings owner={presets} />,
           ),
@@ -573,17 +569,18 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                     ? (skills.document()?.entry.name ?? tr('Skill details'))
                     : tr('Skills'),
               action: () =>
-                skills.screen() === 'library' && !skills.deleting() && skills.page()?.writable
+                skills.screen() === 'library' && skills.page()?.writable
                   ? { label: tr('Add skills'), run: skills.add, disabled: skills.loading() }
                   : null,
-              nested: () => skills.screen() !== 'library' || !!skills.deleting(),
+              nested: () => skills.screen() !== 'library',
               navigation: skills.navigation,
               back: skills.back,
               returnToRoot: () => {
-                skills.deleting.set(null);
+                skills.cancelDelete();
                 skills.back();
               },
               busy: operations.navigationBusy,
+              ownsError: () => !!skills.deleting(),
             },
             () => <SkillSettings owner={skills} />,
           ),
@@ -604,19 +601,20 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                     : tr('Add MCP server')
                   : tr('MCP servers'),
               action: () =>
-                !mcp.editor() && !mcp.deleting()
+                !mcp.editor()
                   ? {
                       label: tr('Add MCP server'),
                       run: () => mcp.open(null),
                       disabled: mcp.loading() || !mcp.inventory()?.locations.length,
                     }
                   : null,
-              nested: () => !!mcp.editor() || !!mcp.deleting(),
+              nested: () => !!mcp.editor(),
               navigation: mcp.navigation,
               back: mcp.back,
               returnToRoot: () => mcp.cancel(),
               leave: mcp.leave,
               busy: operations.navigationBusy,
+              ownsError: () => !!mcp.deleting(),
             },
             () => <McpSettings owner={mcp} />,
           ),
@@ -691,10 +689,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             props,
             {
               title: () => tr('Remote Access'),
-              nested: () => !!remoteAccess.confirming() || remoteAccess.discarding.asking(),
+              nested: () => false,
               navigation: remoteAccess.navigation,
               back: remoteAccess.back,
-              returnToRoot: () => remoteAccess.cancelRevoke(),
               leave: remoteAccess.leave,
               busy: remoteAccess.busy,
             },

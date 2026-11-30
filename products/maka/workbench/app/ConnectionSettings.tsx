@@ -51,24 +51,26 @@ export function ConnectionSettings(props: {
       when={!props.externalAgents?.confirmation()}
       else={<ExternalAgentConfirmation owner={props.externalAgents!} />}
     >
-      <If when={!owner.discardTarget()} else={<Discard owner={owner} />}>
-        <If when={!owner.confirmation()} else={<Removal owner={owner} />}>
-          <If when={owner.page() === 'connections'}>
-            <ConnectionList owner={owner} externalAgents={props.externalAgents} />
-          </If>
-          <If when={owner.page() === 'providers'}>
-            <ProviderPicker owner={owner} />
-          </If>
-          <If when={owner.page() === 'connection' && owner.editor()}>
-            <ConnectionForm settings={owner} />
-          </If>
-          <If when={owner.page() === 'advanced' && owner.editor()}>
-            <ConnectionAdvanced settings={owner} />
-          </If>
-          <If when={owner.page() === 'model' && owner.editor() && owner.model()}>
-            <ConnectionModel settings={owner} />
-          </If>
-        </If>
+      <If when={owner.page() === 'connections'}>
+        <ConnectionList owner={owner} externalAgents={props.externalAgents} />
+      </If>
+      <If when={owner.page() === 'providers'}>
+        <ProviderPicker owner={owner} />
+      </If>
+      <If when={owner.page() === 'connection' && owner.editor()}>
+        <ConnectionForm settings={owner} />
+      </If>
+      <If when={owner.page() === 'advanced' && owner.editor()}>
+        <ConnectionAdvanced settings={owner} />
+      </If>
+      <If when={owner.page() === 'model' && owner.editor() && owner.model()}>
+        <ConnectionModel settings={owner} />
+      </If>
+      <If when={owner.confirmation() && !owner.discardTarget()}>
+        <Removal owner={owner} />
+      </If>
+      <If when={owner.discardTarget()}>
+        <Discard owner={owner} />
       </If>
     </If>
   );
@@ -268,6 +270,7 @@ function Removal(props: { owner: ModelSettingsOwner }) {
             : tr('Remove this model from the connection?')
       }
       confirm={label()}
+      error={owner.error()}
       destructive
       disabled={owner.busy() || owner.loading()}
       onConfirm={inputAction(owner.remove, owner.removalAction())}

@@ -1230,8 +1230,10 @@ export function createModelSettings(
       !busy() &&
       (request.kind !== 'model' || model()?.originalId === request.modelId) &&
       (request.kind !== 'key' || !dirty())
-    )
+    ) {
+      error.set('');
       confirmation.set(request.kind);
+    }
   };
   const removalAction = (): RemovalAction => ({
     ...action(),
@@ -1250,13 +1252,13 @@ export function createModelSettings(
       const form = editor();
       if (!form?.baseline) return;
       const kind = confirmation();
-      confirmation.set(null);
       if (kind === 'connection') {
         const result = await mutate('settings', 'remove', {
           expected: basis(form.baseline),
         });
         if (result.kind !== 'committed') throw rejection(result);
         if (alive) {
+          confirmation.set(null);
           editor.set(null);
           model.set(null);
           page.set('connections');
@@ -1270,6 +1272,7 @@ export function createModelSettings(
           expectedConnection: form.baseline.target,
         });
         if (result.kind !== 'committed') throw rejection(result);
+        confirmation.set(null);
         invalidateUsageLimits(host, {
           kind: 'connection',
           connectionId: form.baseline.target.connectionId,
@@ -1292,6 +1295,7 @@ export function createModelSettings(
           },
         });
         if (result.kind !== 'committed' || !result.connection) throw rejection(result);
+        confirmation.set(null);
         await adopt(result.connection, form.instance);
         if (alive) {
           model.set(null);
@@ -1351,6 +1355,7 @@ export function createModelSettings(
     }
     if (confirmation()) {
       confirmation.set(null);
+      error.set('');
       return false;
     }
     if (page() === 'model') {
@@ -1501,6 +1506,7 @@ export function createModelSettings(
     },
     keepEditing: clearDiscard,
     leave(next: () => void) {
+      if (discardTarget() || confirmation()) return;
       const target =
         page() === 'model' && modelDirty()
           ? 'model'
@@ -1567,8 +1573,10 @@ export function createModelSettings(
         !busy() &&
         confirmation() === request.kind &&
         (request.kind !== 'model' || model()?.originalId === request.modelId)
-      )
+      ) {
         confirmation.set(null);
+        error.set('');
+      }
     },
     navigation: () =>
       JSON.stringify([

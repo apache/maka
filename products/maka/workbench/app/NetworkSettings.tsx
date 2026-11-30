@@ -25,8 +25,8 @@ import type { ProxyProtocol } from '../../../../packages/plugin-sdk/src/generate
 import type { NetworkSettingsOwner } from './networkSettingsState.ts';
 import {
   SettingsBody,
-  SettingsButton,
   SettingsDiscard,
+  SettingsFormFooter,
   SettingsInput,
   SettingsLede,
   SettingsProblem,
@@ -41,12 +41,16 @@ const protocols: ProxyProtocol[] = ['http', 'https', 'socks5'];
 export function NetworkSettings(props: { owner: NetworkSettingsOwner }) {
   const owner = props.owner;
   return (
-    <If
-      when={!owner.discarding.asking()}
-      else={<SettingsDiscard onDiscard={owner.discarding.discard} onKeep={owner.discarding.keep} />}
-    >
+    <>
       <NetworkForm owner={owner} />
-    </If>
+      <If when={owner.discarding.asking()}>
+        <SettingsDiscard
+          name={owner.title()}
+          onDiscard={owner.discarding.discard}
+          onKeep={owner.discarding.keep}
+        />
+      </If>
+    </>
   );
 }
 
@@ -72,22 +76,14 @@ function NetworkForm(props: { owner: NetworkSettingsOwner }) {
       <SettingsBody
         footerShown={owner.dirty()}
         footer={
-          <>
-            <SettingsButton
-              label={tr('Discard')}
-              accessibilityLabel={tr('Reload network settings')}
-              tone="quiet"
-              disabled={disabled()}
-              onPress={inputAction(owner.reload, owner.action())}
-            />
-            <SettingsButton
-              label={tr('Save')}
-              accessibilityLabel={tr('Save network settings')}
-              tone="primary"
-              disabled={disabled()}
-              onPress={inputAction(owner.save, owner.action())}
-            />
-          </>
+          <SettingsFormFooter
+            section={owner.title()}
+            discard={inputAction(owner.reload, owner.action())}
+            saveLabel={tr('Save network settings')}
+            save={inputAction(owner.save, owner.action())}
+            canSave={!disabled()}
+            busy={disabled()}
+          />
         }
       >
         <SettingsLede>
@@ -127,6 +123,7 @@ function NetworkForm(props: { owner: NetworkSettingsOwner }) {
           <SettingsAnchor id="proxy-port">
             <SettingsInput
               label={tr('Proxy port')}
+              inputMaxWidth={120}
               value={value().port}
               disabled={disabled()}
               change={(text) => owner.edit('port', text)}

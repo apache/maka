@@ -33,8 +33,9 @@ export function createSettingsDiscard(unsaved: () => boolean, discard: () => voi
   };
   return {
     asking,
-    /** Leaving again while asking replaces the held exit; the user is still asked once. */
+    /** Only the exit that opened the dialog can run after confirmation. */
     leave(exit: () => void) {
+      if (asking()) return;
       if (unsaved()) ask(exit);
       else exit();
     },

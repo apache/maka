@@ -218,10 +218,7 @@ export function LibrarySettings(props: {
     draft.set(null);
   };
   return (
-    <If
-      when={!discard.asking()}
-      else={<SettingsDiscard onDiscard={discard.discard} onKeep={discard.keep} />}
-    >
+    <>
       <SettingsBody
         footerShown={draft() !== null}
         footer={
@@ -264,6 +261,15 @@ export function LibrarySettings(props: {
           {(section) => <Section section={section()} library={library} draft={draft} />}
         </Each>
       </SettingsBody>
-    </If>
+      <If when={discard.asking()}>
+        <SettingsDiscard
+          name={
+            draft()?.name.trim() || sections.find((section) => section.kind === props.kind)!.title()
+          }
+          onDiscard={discard.discard}
+          onKeep={discard.keep}
+        />
+      </If>
+    </>
   );
 }
