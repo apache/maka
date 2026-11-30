@@ -257,10 +257,15 @@ export const C = lookColors(() => appearance.look());
 
 // Cells have a fixed 16-point row; native pixels retain the prose leading.
 export const bodyTextStyle = { fontSize: 14, lineHeight: platform.idiom === 'terminal' ? 16 : 24 };
+export const chatBodyTextStyle = () =>
+  platform.idiom !== 'terminal' && appearance.chatLineSpacing() === 'compact'
+    ? { ...bodyTextStyle, lineHeight: 22 }
+    : bodyTextStyle;
 /** A conversation's text: the body style with the look's letter spacing. */
 export const readingTextStyle = () => {
   const spacing = letterSpacing();
-  return spacing ? { ...bodyTextStyle, letterSpacing: spacing } : bodyTextStyle;
+  const body = chatBodyTextStyle();
+  return spacing ? { ...body, letterSpacing: spacing } : body;
 };
 export const secondaryTextStyle = {
   fontSize: 13,

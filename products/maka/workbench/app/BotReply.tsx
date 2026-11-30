@@ -33,7 +33,7 @@ import { Icon } from './Icon';
 export { BotWorking } from './BotWorking';
 import { splitSpecMarkdown } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
-import { C, bodyTextStyle, captionTextStyle } from './ui';
+import { C, chatBodyTextStyle, captionTextStyle } from './ui';
 
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
 export function BotReply(props: {
@@ -166,8 +166,8 @@ export function BotReply(props: {
                                     : undefined
                                 }
                                 styles={{
-                                  root: { ...bodyTextStyle, color: C.text },
-                                  paragraph: bodyTextStyle,
+                                  root: { ...chatBodyTextStyle(), color: C.text },
+                                  paragraph: chatBodyTextStyle(),
                                   link: { color: C.accentText, textDecorationColor: C.accentText },
                                   code: { color: C.accentHover, backgroundColor: C.card },
                                 }}

@@ -45,7 +45,7 @@ import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './Compac
 import { replyDetails, replyMetrics } from './replyDetails';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
 import {
-  bodyTextStyle,
+  chatBodyTextStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
@@ -642,7 +642,7 @@ export function MessageRow({
                                     selection.set(event.text, 'plain')
                                   }
                                 >
-                                  <Text style={{ color: C.text, ...bodyTextStyle }}>
+                                  <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
                                     <SourceText row={row} sourceId={sourceId()} />
                                   </Text>
                                 </View>
@@ -675,7 +675,7 @@ export function MessageRow({
                                 selection.set(event.text, 'source')
                               }
                             >
-                              <Text style={{ color: C.text, ...bodyTextStyle }}>
+                              <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
                                 <SourceText row={row} sourceId={sourceId()} />
                               </Text>
                             </View>

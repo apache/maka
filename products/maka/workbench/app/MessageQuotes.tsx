@@ -19,7 +19,7 @@
 
 import { Text, View } from 'nsh';
 import type { QuoteRef, HistoryQuote } from '../../../../packages/plugin-sdk/src/index.js';
-import { C, bodyTextStyle, captionTextStyle } from './ui';
+import { C, chatBodyTextStyle, captionTextStyle } from './ui';
 
 export function MessageQuotes(props: { quotes: () => readonly (QuoteRef | HistoryQuote)[] }) {
   const label = (quote: QuoteRef | HistoryQuote) =>
@@ -31,7 +31,7 @@ export function MessageQuotes(props: { quotes: () => readonly (QuoteRef | Histor
           <If when={label(quote())}>
             <Text style={{ ...captionTextStyle, color: C.muted }}>{label(quote())}</Text>
           </If>
-          <Text style={[{ ...bodyTextStyle, color: C.secondary }, { userSelect: 'text' }]}>
+          <Text style={[{ ...chatBodyTextStyle(), color: C.secondary }, { userSelect: 'text' }]}>
             {quote().text}
             {'truncated' in quote() && (quote() as HistoryQuote).truncated ? '…' : ''}
           </Text>

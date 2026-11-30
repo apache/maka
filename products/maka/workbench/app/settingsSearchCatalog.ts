@@ -37,6 +37,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['appearance', 'Appearance', '外观 亮色 深色'],
     ['theme', 'Theme', '主题 配色'],
     ['text-size', 'Text size', 'font font-size 字体 字号'],
+    ['chat-line-spacing', 'Chat body line spacing', 'line height 行高 行距'],
     ['language', 'Language', '语言 中文 英文'],
     ['dictation', 'Dictation', '听写 语音'],
     ['enable-dictation', 'Enable dictation', '开启听写 voice'],
