@@ -414,5 +414,13 @@
   "Other font…": "其他字體…",
   "Font": "字體",
   "Can you check this function?": "幫我睇下這個函數？",
-  "Font name": "字體名稱"
+  "Font name": "字體名稱",
+  "API key & subscription plans": "API 密鑰與訂閱計劃",
+  "All providers": "全部供應商",
+  "Custom & local": "自訂協議與本地",
+  "Endpoint & plan": "端點與計劃",
+  "OpenAI Chat Completions": "OpenAI Chat Completions 兼容介面",
+  "OpenAI Responses": "OpenAI Responses 兼容介面",
+  "Cloud API key": "雲端 API 密鑰",
+  "This uses personal subscription OAuth rather than the official API, which may trigger rate limits or account restrictions under provider terms. Use an API key for production or heavy workloads.": "此方式使用個人訂閱 OAuth 而非官方 API，根據供應商條款可能觸發限流或帳號受限。生產環境或高頻使用請改用 API 密鑰。"
 }

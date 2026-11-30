@@ -2301,6 +2301,25 @@ mod tests {
         );
     }
 
+    fn press_all(app: &mut nsh_testing::Headless, seq: &str) {
+        for s in seq.split('|') {
+            if let Some(q) = s.strip_prefix('?') {
+                app.wait_for(q).unwrap();
+            } else if let Some(q) = s.strip_prefix('!') {
+                assert!(!app.screen().matches(q).unwrap(), "unexpected {q}");
+            } else if let Some(k) = s.strip_prefix('^') {
+                app.press_key(k).unwrap();
+            } else if let Some(q) = s.strip_prefix('~') {
+                app.wait_for("label:Search providers").unwrap();
+                app.clear("label:Search providers").unwrap();
+                app.type_text("label:Search providers", q).unwrap();
+            } else {
+                app.wait_for(s).unwrap();
+                app.press(s).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn models_settings_brand_marks_rasterize_at_menu_size() {
         #[derive(serde::Deserialize)]
@@ -2364,7 +2383,7 @@ mod tests {
         app.press_key("f7").unwrap();
         app.wait_for("role:switch[Codex]").unwrap();
         app.wait_for("text:0.42.0 · 5 models available").unwrap();
-        app.wait_for("role:switch[Claude Code]").unwrap();
+        assert!(!app.screen().matches("role:switch[Claude Code]").unwrap());
         assert_eq!(
             app.screen()
                 .accessibility_state("role:switch[Codex]")
@@ -2372,18 +2391,7 @@ mod tests {
                 .checked,
             Some(nsh_core::Checked::True)
         );
-        assert_eq!(
-            app.screen()
-                .accessibility_state("role:switch[Claude Code]")
-                .unwrap()
-                .checked,
-            Some(nsh_core::Checked::False)
-        );
-        for selector in [
-            "label:Edit connection OpenAI",
-            "role:switch[Codex]",
-            "role:switch[Claude Code]",
-        ] {
+        for selector in ["label:Edit connection OpenAI", "role:switch[Codex]"] {
             let screen = app.screen();
             let center_y = screen
                 .layout(selector)
@@ -2445,9 +2453,15 @@ mod tests {
         assert!(app.screen().enabled("role:switch[Codex]").unwrap());
         assert_eq!(y_of(&app, "role:switch[Codex]"), codex_y);
 
-        app.press("role:switch[Claude Code]").unwrap();
+        press_all(
+            &mut app,
+            "label:Add connection|label:Connect Anthropic|role:tab[Claude Code]|role:switch[Claude Code]",
+        );
         app.wait_for("text:Confirm permissions and enable").unwrap();
-        app.press("label:Cancel enabling external agents").unwrap();
+        press_all(
+            &mut app,
+            "label:Cancel enabling external agents|label:Back from connection settings|label:Back from connection settings",
+        );
         app.wait_for("label:Edit connection OpenAI").unwrap();
 
         app.press("label:Edit connection OpenAI").unwrap();
@@ -2507,8 +2521,14 @@ mod tests {
         app.set_viewport(Size::new(px(1040.0), px(900.0))).unwrap();
         app.press_key("f7").unwrap();
         app.wait_for("role:switch[Codex]").unwrap();
-        app.wait_for("role:switch[Claude Code]").unwrap();
         app.wait_for("text:0.42.0 · 5 models available").unwrap();
+        assert!(!app.screen().matches("role:switch[Claude Code]").unwrap());
+        assert_eq!(
+            app.screen()
+                .press_target("text:0.42.0 · 5 models available")
+                .unwrap(),
+            None
+        );
 
         let bounds_of = |app: &nsh_testing::Headless, selector: &str| {
             let id = app.screen().id(selector).unwrap();
@@ -2520,21 +2540,18 @@ mod tests {
                 .bounds
         };
 
-        // External agent rows keep their label and description non-interactive; only the switch
-        // control on the right toggles the agent, well clear of the label and hitSlop margin.
-        let claude_label = bounds_of(&app, "text:Claude Code");
+        press_all(
+            &mut app,
+            "label:Add connection|label:Connect Anthropic|role:tab[Claude Code]",
+        );
+        app.wait_for("role:switch[Claude Code]").unwrap();
         let claude_switch = bounds_of(&app, "role:switch[Claude Code]");
+        let claude_label = bounds_of(&app, "text:Disabled");
         assert!(
             claude_label.origin.x + claude_label.size.width + px(6.0) <= claude_switch.origin.x
         );
-        assert_eq!(app.screen().press_target("text:Claude Code").unwrap(), None);
-        assert_eq!(
-            app.screen()
-                .press_target("text:0.42.0 · 5 models available")
-                .unwrap(),
-            None
-        );
-        assert!(app.press("text:Claude Code").is_err());
+        assert_eq!(app.screen().press_target("text:Disabled").unwrap(), None);
+        assert!(app.press("text:Disabled").is_err());
         assert!(
             !app.screen()
                 .matches("text:Confirm permissions and enable")
@@ -2554,7 +2571,10 @@ mod tests {
                 .matches("role:switch[I understand and accept the external agent permissions]")
                 .unwrap()
         );
-        app.press("label:Cancel enabling external agents").unwrap();
+        press_all(
+            &mut app,
+            "label:Cancel enabling external agents|label:Back from connection settings|label:Back from connection settings",
+        );
         app.wait_for("label:Edit connection OpenAI").unwrap();
 
         // Standard settings switches keep a stable accessible name while their native checked
@@ -2598,8 +2618,14 @@ mod tests {
         );
         tui.wait_for("text:Checking external agents…").unwrap();
         tui.press_key("f7").unwrap();
+        tui.wait_for("role:switch[Codex]").unwrap();
+        assert!(!tui.screen().matches("role:switch[Claude Code]").unwrap());
+        press_all(
+            &mut tui,
+            "label:Add connection|label:Connect Anthropic|label:Connection method|text:Claude Code",
+        );
         tui.wait_for("role:switch[Claude Code]").unwrap();
-        assert_eq!(tui.screen().press_target("text:Claude Code").unwrap(), None);
+        assert_eq!(tui.screen().press_target("text:Disabled").unwrap(), None);
         tui.press("role:switch[Claude Code]").unwrap();
         tui.wait_for("text:Confirm permissions and enable").unwrap();
     }
@@ -3175,6 +3201,82 @@ mod tests {
         press(&mut app, "role:button[Restore]");
         app.wait_for("label:Collapse Legacy").unwrap();
         status(&mut app, 1, 1, 280);
+    }
+
+    #[test]
+    fn provider_catalog_grouping_flat_search_and_empty_shortlist_navigation() {
+        let mut app = fixture("models-settings.tsx");
+        app.set_viewport(Size::new(px(1120.0), px(900.0))).unwrap();
+        press_all(
+            &mut app,
+            "?label:Add connection|^f3|?text:Popular|?label:Connect OpenAI|?text:API key · ChatGPT sign-in · Codex|?text:API key · Claude Code|?text:API key · Antigravity|!text:External agents|!label:Connect ChatGPT Subscription|!text:Browse all providers|!label:Connect Alibaba Cloud",
+        );
+        app.type_text("label:Search settings", "External agents")
+            .unwrap();
+        press_all(
+            &mut app,
+            "^enter|?id:settings-highlight-external-agents|^f2|label:Connect OpenAI|?text:Opening…",
+        );
+        for lc in [
+            nsh_core::platform::Lifecycle::Background,
+            nsh_core::platform::Lifecycle::Active,
+        ] {
+            app.set_environment("lc", |e| e.lifecycle = lc).unwrap();
+        }
+        press_all(&mut app, "^f2|?role:tablist[Connection method]");
+        app.type_text("label:API key", "sk-hidden").unwrap();
+        press_all(
+            &mut app,
+            "role:tab[ChatGPT sign-in]|?text:Account restriction risk|text:Advanced|!label:Base URL|^escape|role:tab[API key]",
+        );
+        assert_eq!(app.screen().input_text("label:API key").unwrap(), Some(""));
+        let tabs_id = app.screen().id("role:tablist[Connection method]").unwrap();
+        press_all(
+            &mut app,
+            "role:tab[Codex]|?role:switch[Codex]|?text:Disabled|!label:API key|!label:Save connection",
+        );
+        assert_eq!(
+            app.screen().id("role:tablist[Connection method]").unwrap(),
+            tabs_id
+        );
+        press_all(
+            &mut app,
+            "^f11|role:switch[Codex]|role:switch[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:Retry|?role:tab[Codex]|^f11|text:Retry|?role:switch[Codex]|role:tab[ChatGPT sign-in]|?text:Account restriction risk|?text:OpenAI|!label:Save connection|text:Save and sign in|?text:I understand the account risk",
+        );
+        assert!(!app.screen().enabled("text:Save and sign in").unwrap());
+        app.press("label:I understand the account risk").unwrap();
+        assert!(app.screen().enabled("text:Save and sign in").unwrap());
+        press_all(
+            &mut app,
+            "^escape|?text:Account restriction risk|^escape|?text:Popular|!label:Search providers|label:Add connection|?label:Search providers|?text:Popular|?text:Custom & local|?text:All providers|?label:Connect OpenAI Chat Completions|?text:Local runtime · Cloud API key|?label:Connect Alibaba Cloud|!label:Connect Ollama Cloud|!text:Alibaba Coding Plan|!text:MiniMax 中国站",
+        );
+        assert!(!app.screen().selected("label:Connect OpenAI").unwrap());
+        press_all(
+            &mut app,
+            "label:Connect Alibaba Cloud|?label:Endpoint & plan",
+        );
+        app.type_text("label:API key", "sk-keep-me").unwrap();
+        press_all(
+            &mut app,
+            "label:Endpoint & plan|text:Coding Plan (China)|?text:Alibaba Cloud",
+        );
+        assert_eq!(
+            app.screen().input_text("label:API key").unwrap(),
+            Some("sk-keep-me")
+        );
+        press_all(
+            &mut app,
+            "label:Back from connection settings|text:Discard changes|~qwen|?label:Connect Alibaba Cloud|!text:Popular|!text:Custom & local|!text:All providers|~chatgpt|label:Connect OpenAI|?text:Account restriction risk|label:Back from connection settings|~claude code|label:Connect Anthropic|role:switch[Claude Code]|role:switch[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:External agents|?role:switch[Claude Code]|!text:Popular|label:Add connection|?label:Search providers|?text:Connected|~zzzz-missing|?text:No matching providers.",
+        );
+        let sid = app.screen().id("label:Search providers").unwrap();
+        let before = app.screen().commands().len();
+        press_all(&mut app, "label:Clear search|?text:Popular");
+        assert!(
+            app.screen().commands()[before..]
+                .iter()
+                .any(|(id, c)| *id == sid && matches!(c, nsh_core::Command::Focus))
+        );
+        press_all(&mut app, "label:Connect Anthropic|?label:API key");
     }
 }
 

@@ -55,7 +55,10 @@ export function ConnectionLogin(props: { owner: ModelSettingsOwner; disabled: bo
                   label={label(method())}
                   tone={signedIn() ? undefined : 'primary'}
                   disabled={props.disabled}
-                  onPress={inputAction(owner.signIn, { ...owner.action(), method: method().id })}
+                  onPress={inputAction(owner.requestSignIn, {
+                    ...owner.action(),
+                    method: method().id,
+                  })}
                 />
               )}
             </Each>

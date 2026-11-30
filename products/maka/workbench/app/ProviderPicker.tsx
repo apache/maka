@@ -17,380 +17,176 @@
  * under the License.
  */
 
-import { BrandIcon } from './BrandIcon';
-import {
-  cleanup,
-  computed,
-  effect,
-  inputAction,
-  keymap,
-  List,
-  platform,
-  Text,
-  View,
-  type InputRef,
-  type ListRef,
-} from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { cleanup, computed, inputAction, keymap, Text, type InputRef } from 'nsh';
 import type { SettingsProviderSummary } from '../../../../packages/plugin-sdk/src/index';
-import type { ModelSettingsOwner } from './settings';
-import { InlineCallout, RegionEmptyError } from './Feedback';
-import { Icon } from './Icon';
-import { tr, currentLocale } from './locale';
-import { providerLabel } from './settingsLabels';
-import {
-  C,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlFocusStyle,
-  controlHoverStyle,
-  controlStyle,
-  inputTextStyle,
-  lineWidth,
-  radius,
-  textTooltip,
-} from './ui';
-import { settingsColumnStyle, settingsInset } from './SettingsPage';
 import { sameValue } from '../../../../plugins/shared/value';
+import { BrandIcon } from './BrandIcon';
+import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
+import { InlineCallout } from './Feedback';
+import { SettingsSkeleton } from './Loading';
+import { currentLocale, tr } from './locale';
+import {
+  groupCatalogSections,
+  providerIdentityKey,
+  providerIdentityKeyFromIdentity,
+  searchCatalogEntries,
+  type ProviderCatalogEntry,
+} from './providerCatalog';
+import type { ModelSettingsOwner } from './settings';
+import { SettingsAnchor } from './SettingsAnchor';
+import {
+  SettingsBody,
+  SettingsButton,
+  SettingsProblem,
+  SettingsRow,
+  SettingsSearch,
+  SettingsSection,
+} from './SettingsPage';
+import { C, captionTextStyle } from './ui';
 
-type Row =
-  | { kind: 'heading'; key: string; label: string }
-  | { kind: 'provider'; key: string; provider: SettingsProviderSummary };
-const identityKey = (provider: SettingsProviderSummary) =>
-  JSON.stringify([
-    provider.identity.packageId,
-    provider.identity.entryId,
-    provider.identity.scope,
-    provider.identity.name,
-  ]);
-
-export function ProviderPicker(props: { owner: ModelSettingsOwner }) {
-  const owner = props.owner;
-  let list: ListRef | undefined;
-  let input: InputRef | undefined;
-  let removeKeys = () => {};
-  cleanup(() => {
-    removeKeys();
-  });
-  const retryProviders = async () => {
-    const failed = owner.failedProvider();
-    if (failed) await owner.chooseProvider(failed);
-    else await owner.loadProviders(false);
-    if (owner.page() === 'providers') input?.focus();
-  };
-  const disabled = () =>
-    owner.busy() ||
-    !owner.pendingKnown() ||
-    owner.pending().length > 0 ||
-    owner.openingProvider() !== null;
-  const rows = computed<Row[]>(() => {
-    const providers = [...owner.filteredProviders()].sort(
-      (a, b) =>
-        providerLabel(a.label).localeCompare(providerLabel(b.label), currentLocale()) ||
-        identityKey(a).localeCompare(identityKey(b)),
-    );
-    const groups = [
-      {
-        key: 'account',
-        label: tr('Account sign-in'),
-        accepts: (p: SettingsProviderSummary) =>
-          !p.customEndpoint && p.authentication.some((a) => a.interactive),
-      },
-      {
-        key: 'custom',
-        label: tr('Custom endpoints'),
-        accepts: (p: SettingsProviderSummary) => p.customEndpoint,
-      },
-      {
-        key: 'api',
-        label: tr('API providers'),
-        accepts: (p: SettingsProviderSummary) =>
-          !p.customEndpoint && !p.authentication.some((a) => a.interactive),
-      },
-    ];
-    return groups.flatMap((group): Row[] => {
-      const items = providers.filter(group.accepts);
-      return items.length
-        ? [
-            { kind: 'heading', key: group.key, label: group.label },
-            ...items.map(
-              (provider): Row => ({ kind: 'provider', key: identityKey(provider), provider }),
-            ),
-          ]
-        : [];
-    });
-  });
-  const choices = () =>
-    rows().flatMap((row, index) =>
-      row.kind === 'provider' ? [{ provider: row.provider, index }] : [],
-    );
-  effect(() => {
-    const items = choices();
-    if (!items.some(({ provider }) => sameValue(provider.identity, owner.selectedProvider()))) {
-      owner.selectedProvider.set(items[0]?.provider.identity ?? null);
-      if (items.length) list?.scrollToIndex({ index: 0, animated: false });
-    }
-  });
-  const selectedIndex = () =>
-    choices().findIndex(({ provider }) => sameValue(provider.identity, owner.selectedProvider()));
-  const reveal = () => {
-    const row = choices()[selectedIndex()];
-    if (row) list?.scrollToIndex({ index: row.index, animated: false });
-  };
-  const move = (delta: number) => {
-    if (disabled()) return;
-    const items = choices();
-    const row = items[Math.max(0, Math.min(items.length - 1, selectedIndex() + delta))];
-    if (!row) return;
-    owner.selectedProvider.set(row.provider.identity);
-    reveal();
-  };
-  const choose = () => {
-    if (disabled()) return;
-    const row = choices()[selectedIndex()];
-    if (row) void owner.chooseProvider(row.provider.identity);
-  };
-  const search = (text: string) => {
-    owner.searchProviders(text);
-    owner.selectedProvider.set(null);
-    if (rows().length) list?.scrollToIndex({ index: 0, animated: false });
-  };
+export function CatalogProviderRow(p: {
+  e: ProviderCatalogEntry;
+  opening: boolean;
+  linked?: boolean;
+  disabled: boolean;
+  onPress: () => void;
+}) {
+  const st = () => (p.opening ? tr('Opening…') : p.linked ? tr('Connected') : '');
+  const trail = (
+    <If when={!!st()}>
+      <Text style={{ ...captionTextStyle, color: C.secondary }}>{st()}</Text>
+    </If>
+  );
   return (
-    <View
-      style={{
-        flex: 1,
-        minHeight: 0,
-        gap: 8,
-        paddingTop: platform.idiom === 'terminal' ? 0 : 12,
-      }}
-    >
-      <View
-        style={{ ...settingsColumnStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
-      >
-        <Input
-          accessibilityLabel={tr('Search providers')}
-          placeholder={tr('Search providers…')}
-          readonly={!!owner.openingProvider()}
-          autoCapitalize="none"
-          autoCorrect={false}
-          value={owner.providerQuery()}
-          onChange={({ value }) => search(value)}
-          onSubmit={choose}
-          submitBehavior="submit"
-          style={{
-            ...inputTextStyle,
-            flex: 1,
-            minWidth: 0,
-            height: platform.idiom === 'terminal' ? 16 : 32,
-            paddingHorizontal: settingsInset,
-            color: C.text,
-            placeholderColor: C.muted,
-            backgroundColor: C.background,
-            borderWidth: lineWidth(),
-            borderColor: C.line,
-            borderRadius: radius(8),
-          }}
-          focusStyle={{ borderColor: C.accent }}
-          ref={(node) => {
-            input = node;
-            node.focus();
-            removeKeys();
-            const remove = [
-              keymap.bind('up', () => move(-1), { within: node, when: 'always', repeat: true }),
-              keymap.bind('down', () => move(1), { within: node, when: 'always', repeat: true }),
-              keymap.bind(
-                'escape',
-                () => {
-                  owner.cancel();
-                  if (owner.page() === 'providers') input?.focus();
-                },
-                { within: node, when: 'always' },
-              ),
-            ];
-            removeKeys = () => remove.forEach((unbind) => unbind());
-          }}
-        />
-        <If when={owner.providerQuery()}>
-          <Button
-            accessibilityLabel={tr('Clear provider search')}
-            tooltip={textTooltip(() => tr('Clear provider search'))}
-            disabled={disabled()}
-            onPress={() => {
-              search('');
-              input?.focus();
-            }}
-            style={{ ...controlStyle(), width: 32, paddingHorizontal: 0 }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
-            activeStyle={{ backgroundColor: C.pressed }}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Icon name="close" color={C.secondary} />
-          </Button>
-        </If>
-      </View>
-      <If when={Boolean(owner.error()) && rows().length > 0}>
-        <View style={settingsColumnStyle()}>
-          <InlineCallout
-            tone="danger"
-            message={owner.error()}
-            action={{
-              label: tr('Retry'),
-              disabled: owner.busy(),
-              onPress: () => void retryProviders(),
-            }}
-          />
-        </View>
-      </If>
-      <List
-        ref={(node) => {
-          list = node;
-          reveal();
-        }}
-        each={rows()}
-        keyExtractor={(row) => row.key}
-        estimatedItemSize={40}
-        onLoadMore={() => {
-          if (!owner.error() && !owner.openingProvider()) void owner.loadProviders(true);
-        }}
-        empty={
-          <View style={settingsColumnStyle()}>
-            <If
-              when={!owner.loading() && Boolean(owner.error())}
-              else={
-                <If when={!owner.loading()}>
-                  <Text
-                    style={{
-                      ...captionTextStyle,
-                      color: C.muted,
-                      paddingVertical: 16,
-                      // In line with the list's headings and rows.
-                      paddingHorizontal: settingsInset,
-                    }}
-                  >
-                    {owner.providerQuery().trim()
-                      ? tr('No matching providers.')
-                      : tr('No providers available.')}
-                  </Text>
-                </If>
-              }
-            >
-              <RegionEmptyError
-                tone="danger"
-                title={owner.error()}
-                action={{
-                  label: tr('Retry'),
-                  primary: true,
-                  disabled: owner.busy(),
-                  onPress: () => void retryProviders(),
-                }}
-              />
-            </If>
-          </View>
-        }
-        contentStyle={{ paddingBottom: platform.idiom === 'terminal' ? 0 : 40 }}
-        style={{ flex: 1, minHeight: 0 }}
-      >
-        {(row) => {
-          const heading = () => {
-            const item = row();
-            return item.kind === 'heading' ? [item] : [];
-          };
-          const option = () => {
-            const item = row();
-            return item.kind === 'provider' ? [item] : [];
-          };
-          return (
-            <View style={{ ...settingsColumnStyle(), height: row().kind === 'heading' ? 32 : 40 }}>
-              <Each of={heading()} key={(item) => item.key}>
-                {(item) => (
-                  <Text
-                    role="header"
-                    style={{
-                      ...captionTextStyle,
-                      color: C.secondary,
-                      fontWeight: '600',
-                      height: 32,
-                      paddingTop: 12,
-                      paddingHorizontal: settingsInset,
-                    }}
-                  >
-                    {item().label}
-                  </Text>
-                )}
-              </Each>
-              <Each of={option()} key={(item) => item.key}>
-                {(item) => (
-                  <ProviderOption owner={owner} provider={item().provider} disabled={disabled()} />
-                )}
-              </Each>
-            </View>
-          );
-        }}
-      </List>
-      <If when={owner.loading() && !owner.openingProvider()}>
-        <View
-          style={{
-            ...settingsColumnStyle(),
-            minHeight: 28,
-            flexDirection: 'row',
-            alignItems: 'center',
-          }}
-        >
-          <Text style={{ ...captionTextStyle, color: C.muted, paddingHorizontal: settingsInset }}>
-            {tr('Loading providers…')}
-          </Text>
-        </View>
-      </If>
-    </View>
+    <SettingsRow
+      label={p.e.label}
+      accessibilityLabel={tr('Connect {name}', { name: p.e.label })}
+      description={p.e.description}
+      leading={<BrandIcon id={p.e.defaultProvider.identity.name} />}
+      trailing={trail}
+      opens={!p.opening}
+      disabled={p.disabled}
+      onPress={p.onPress}
+    />
   );
 }
 
-function ProviderOption(props: {
+export function ProviderPicker(props: {
   owner: ModelSettingsOwner;
-  provider: SettingsProviderSummary;
-  disabled: boolean;
+  externalAgents?: ExternalAgentSettingsOwner;
 }) {
-  const opening = () => sameValue(props.provider.identity, props.owner.openingProvider());
+  const o = props.owner;
+  let input: InputRef | undefined;
+  let unbind = () => {};
+  cleanup(() => unbind());
+  const retry = async () => {
+    const f = o.failedProvider();
+    await (f ? o.chooseProvider(f) : o.loadProviders(false));
+    if (o.page() === 'providers') input?.focus();
+  };
+  const dis = () =>
+    o.busy() || !o.pendingKnown() || o.pending().length > 0 || !!o.openingProvider();
+  const conn = computed(
+    () => new Set(o.connections().map((c) => providerIdentityKeyFromIdentity(c.provider))),
+  );
+  const q = () => o.providerQuery().trim();
+  const ext = () => props.externalAgents?.runtimes() ?? [];
+  const secs = computed(() => groupCatalogSections(o.providers(), currentLocale(), ext()));
+  const hits = computed(() =>
+    q() ? searchCatalogEntries(o.providers(), o.providerQuery(), currentLocale(), ext()) : [],
+  );
+  const clear = () => (o.searchProviders(''), input?.focus());
+  const pick = (a: { id: SettingsProviderSummary['identity']; ext: string | null }) =>
+    void o.chooseProvider(a.id, 'providers', a.ext);
+  type Pick = { e: ProviderCatalogEntry; t: SettingsProviderSummary; te?: string | null };
+  const row = (m: () => Pick) => (
+    <CatalogProviderRow
+      e={m().e}
+      opening={m().e.variants.some((v) => sameValue(v.identity, o.openingProvider()))}
+      linked={
+        m().e.variants.some((v) => conn().has(providerIdentityKey(v))) ||
+        !!m().e.externalRuntime?.enabled
+      }
+      disabled={dis()}
+      onPress={inputAction(pick, { id: m().t.identity, ext: m().te ?? null })}
+    />
+  );
+  const has = () => o.providers().length > 0;
   return (
-    <Button
-      accessibilityLabel={tr('Connect {name}', { name: providerLabel(props.provider.label) })}
-      tooltip={textTooltip(() => providerLabel(props.provider.label))}
-      selected={sameValue(props.provider.identity, props.owner.selectedProvider())}
-      disabled={props.disabled}
-      onPress={inputAction(props.owner.chooseProvider, props.provider.identity)}
-      style={{
-        ...controlStyle(),
-        height: 40,
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 8,
-        paddingHorizontal: settingsInset,
-      }}
-      selectedStyle={{ backgroundColor: C.raised }}
-      hoverStyle={controlHoverStyle()}
-      focusStyle={controlFocusStyle()}
-      activeStyle={{ backgroundColor: C.pressed }}
-      disabledStyle={opening() ? { opacity: 1 } : controlDisabledStyle}
-    >
-      <BrandIcon id={props.provider.identity.name} />
-      <Text
-        style={[
-          {
-            fontSize: 14,
-            lineHeight: platform.idiom === 'terminal' ? 16 : 20,
-            color: C.text,
-            flex: 1,
-            minWidth: 0,
-          },
-          { numberOfLines: 1, textOverflow: 'ellipsis' },
-        ]}
-      >
-        {providerLabel(props.provider.label)}
-      </Text>
-      <If when={opening()} else={<Icon name="right" color={C.muted} />}>
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Opening…')}</Text>
+    <SettingsBody>
+      <SettingsSearch
+        label={tr('Search providers')}
+        autoFocus
+        value={o.providerQuery()}
+        change={o.searchProviders}
+        onSubmit={() => {
+          const top = dis() ? undefined : hits()[0];
+          if (top) void o.chooseProvider(top.target.identity, 'providers', top.targetExternal);
+        }}
+        ref={(node) => {
+          input = node;
+          unbind();
+          const esc = () => !dis() && (o.providerQuery() ? clear() : o.back());
+          unbind = keymap.bind('escape', esc, { within: node, when: 'always' });
+        }}
+      />
+      <If when={!!o.error() && has()}>
+        <InlineCallout
+          tone="danger"
+          message={o.error()}
+          action={{ label: tr('Retry'), disabled: o.busy(), onPress: () => void retry() }}
+        />
       </If>
-    </Button>
+      <If when={o.loading() && !has() && !o.openingProvider()}>
+        <SettingsSkeleton padded={false} rows={4} label={tr('Loading providers…')} />
+      </If>
+      <If when={!o.loading() && !!o.error() && !has()}>
+        <SettingsProblem message={o.error()} retry={() => void retry()} />
+      </If>
+      <If when={!!q() && has()}>
+        <SettingsSection>
+          <Each of={hits()} key={(m) => m.entry.id}>
+            {(m) => row(() => ({ e: m().entry, t: m().target, te: m().targetExternal }))}
+          </Each>
+          <If when={!hits().length && !o.loading()}>
+            <SettingsRow
+              label={tr('No matching providers.')}
+              tone="muted"
+              trailing={
+                <SettingsButton label={tr('Clear search')} disabled={dis()} onPress={clear} />
+              }
+            />
+          </If>
+        </SettingsSection>
+      </If>
+      <If when={!q() && has()}>
+        <Each of={secs()} key={(s) => s.id}>
+          {(s) => (
+            <SettingsAnchor id={s().id === 'popular' ? 'external-agents' : `catalog-${s().id}`}>
+              <SettingsSection title={s().label}>
+                <Each of={s().entries} key={(e) => e.id}>
+                  {(e) => row(() => ({ e: e(), t: e().defaultProvider }))}
+                </Each>
+              </SettingsSection>
+            </SettingsAnchor>
+          )}
+        </Each>
+        <If when={o.providerNext() !== null && !o.error()}>
+          <SettingsSection>
+            <SettingsRow
+              label={tr('Show more')}
+              tone="muted"
+              disabled={o.loading() || dis()}
+              onPress={() => void o.loadProviders(true)}
+            />
+          </SettingsSection>
+        </If>
+      </If>
+      <If when={!o.loading() && !o.error() && !has()}>
+        <SettingsSection>
+          <SettingsRow label={tr('No providers available.')} tone="muted" />
+        </SettingsSection>
+      </If>
+    </SettingsBody>
   );
 }

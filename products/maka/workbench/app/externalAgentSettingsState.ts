@@ -44,6 +44,7 @@ export function createExternalAgentSettings(
   host: Host,
   operations: SettingsOperations,
   active: () => boolean,
+  onEnabled?: () => void,
 ) {
   const basis = signal<Basis | null>(null);
   const catalog = signal<AgentExternalAgents | null>(null);
@@ -229,6 +230,7 @@ export function createExternalAgentSettings(
       if (isExternalUsageRuntime(runtime))
         invalidateUsageLimits(host, { kind: 'external', runtime });
       await load();
+      if (enabled) onEnabled?.();
     });
   };
   const requestEnable = (request: ExternalAgentAction & { runtime: string }) => {
