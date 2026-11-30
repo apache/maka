@@ -25,6 +25,7 @@ import {
   inputAction,
   keymap,
   List,
+  type ListRef,
   platform,
   reduceMotion,
   signal,
@@ -249,6 +250,7 @@ function ConnectionStandardForm(props: {
   const owner = props.settings;
   const searchInput = signal<InputRef | undefined>(undefined);
   const searchComposing = signal(false);
+  let modelList: ListRef | undefined;
   const form = () => owner.editor()!;
   const disabled = () => blocked(owner);
   const auth = () => form().provider.descriptor.authentication;
@@ -265,6 +267,12 @@ function ConnectionStandardForm(props: {
     owner.defaultTarget()?.modelId === id;
   const modelQueryTrimmed = () => owner.modelQuery().trim();
   const filtered = () => owner.filteredModels();
+  const usesModelList = () => !terminal && filtered().length > MODEL_FILTER_THRESHOLD;
+  const setModelQuery = (text: string) => {
+    const keptList = usesModelList();
+    owner.modelQuery.set(text);
+    if (keptList && usesModelList()) modelList?.scrollToIndex({ index: 0, animated: false });
+  };
   const showsModelFilter = () =>
     owner.modelCount() > MODEL_FILTER_THRESHOLD || !!modelQueryTrimmed();
   effect(() => {
@@ -274,7 +282,7 @@ function ConnectionStandardForm(props: {
       keymap.bind(
         'escape',
         () => {
-          if (owner.modelQuery()) owner.modelQuery.set('');
+          if (owner.modelQuery()) setModelQuery('');
           else node.blur();
         },
         { within: node, when: 'always' },
@@ -465,7 +473,7 @@ function ConnectionStandardForm(props: {
                   }}
                   label={tr('Search models')}
                   value={owner.modelQuery()}
-                  change={(text) => owner.modelQuery.set(text)}
+                  change={setModelQuery}
                 />
               </If>
               <If when={filtered().length > 0}>
@@ -496,7 +504,7 @@ function ConnectionStandardForm(props: {
           </If>
           <If when={filtered().length > 0}>
             <If
-              when={!terminal && filtered().length > MODEL_FILTER_THRESHOLD}
+              when={usesModelList()}
               else={
                 <Each of={filtered()} key={(id) => id}>
                   {(id, index) => renderModelRow(id, index)}
@@ -504,6 +512,9 @@ function ConnectionStandardForm(props: {
               }
             >
               <List
+                ref={(node) => {
+                  modelList = node;
+                }}
                 each={filtered()}
                 keyExtractor={(id) => id}
                 estimatedItemSize={48}
@@ -525,7 +536,7 @@ function ConnectionStandardForm(props: {
                     label={tr('Clear search')}
                     tone="quiet"
                     onPress={() => {
-                      owner.modelQuery.set('');
+                      setModelQuery('');
                       searchInput()?.focus();
                     }}
                   />
@@ -678,7 +689,16 @@ export function ConnectionAdvanced(props: { settings: ModelSettingsOwner }) {
   return (
     <SettingsBody
       footerShown={!form().baseline || owner.dirty()}
-      footer={<ConnectionFooter owner={owner} />}
+      footer={
+        <ConnectionFooter
+          owner={owner}
+          note={
+            form().baseline && !owner.connectionFieldsDirty() && owner.modelsDirty()
+              ? tr('Unsaved model selection changes.')
+              : undefined
+          }
+        />
+      }
     >
       <SettingsSection
         note={
@@ -769,7 +789,7 @@ export function ConnectionAdvanced(props: { settings: ModelSettingsOwner }) {
 function ConnectionFooter(props: { owner: ModelSettingsOwner; note?: string }) {
   const owner = props.owner;
   const form = () => owner.editor()!;
-  const modelsOnly = () => !owner.connectionFieldsDirty() && owner.modelsDirty();
+  const modelsOnly = () => !owner.connectionFieldsDirty() && owner.modelsDirty() && !owner.error();
   return (
     <>
       <If when={props.note}>

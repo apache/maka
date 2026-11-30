@@ -18,6 +18,7 @@
  */
 
 import { mount, signal, Text, View, type JSX } from 'nsh';
+import { Button } from 'nsh/base';
 import type {
   UiContext,
   UiHost,
@@ -67,6 +68,20 @@ function Fixture() {
     refresh: async () => {},
     async settingsMutation(endpoint: string, method: string, input: any) {
       if (endpoint === 'settings' && method === 'update') {
+        if (input.expected?.revision !== revision) {
+          return {
+            operationId: `op-stale-${revision}`,
+            reply: {
+              receipt: {
+                kind: 'recorded',
+                outcome: {
+                  kind: 'returned',
+                  result: { kind: 'success', value: { kind: 'connection_stale' } },
+                },
+              },
+            },
+          };
+        }
         updateCount += 1;
         revision += 1;
         if (input.changes.enabledModelIds !== undefined)
@@ -95,7 +110,7 @@ function Fixture() {
       }
       throw new Error(`Unexpected mutation ${endpoint}.${method}`);
     },
-    async query(endpoint: string, method: string) {
+    async query(endpoint: string, method: string, input?: any) {
       if (method === 'assistantPreferences') return { revision: 1, language: 'auto' };
       if (endpoint === 'agent' && method === 'externalAgents')
         return {
@@ -128,7 +143,9 @@ function Fixture() {
       if (method === 'models')
         return { kind: 'ready', revision, next: null, choices: [], defaultModel: null };
       if (method === 'provider') return definition;
-      if (method === 'connection')
+      if (method === 'connection') {
+        if (input?.revision !== undefined && input.revision !== revision)
+          return { kind: 'stale', actual: basis() };
         return {
           kind: 'ready',
           name: 'OpenRouter',
@@ -146,6 +163,7 @@ function Fixture() {
             requestBodyOverlay: null,
           },
         };
+      }
       if (method === 'credentialStatus')
         return {
           kind: 'status',
@@ -207,7 +225,16 @@ function Fixture() {
 
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
-      <Text style={{ height: 1, opacity: 0 }}>{updateSummary()}</Text>
+      <View style={{ flexDirection: 'row', height: 1 }}>
+        <Text style={{ opacity: 0 }}>{updateSummary()}</Text>
+        <Button
+          accessibilityLabel="Simulate external update"
+          style={{ width: 4, height: 1 }}
+          onPress={() => {
+            revision += 1;
+          }}
+        />
+      </View>
       <If when={opened()} else={<Text>Back in app</Text>}>
         {settingsView.render({ context, runtime: context.runtime, input: viewInput })}
       </If>

@@ -3672,6 +3672,30 @@ mod tests {
         assert!(models_list.origin.y + models_list.size.height <= advanced.origin.y);
         assert!(delete.origin.y + delete.size.height <= viewport.height);
 
+        // Changing query while keeping >8 matches resets the mounted <List> scroll position to top.
+        let scroll_reset_count = |app: &nsh_testing::Headless| {
+            app.screen()
+                .commands()
+                .iter()
+                .filter(|(_, cmd)| {
+                    matches!(
+                        cmd,
+                        nsh_core::Command::ScrollTo {
+                            y,
+                            animated: false,
+                            ..
+                        } if y.0 == 0.0
+                    )
+                })
+                .count()
+        };
+        let scroll_before = scroll_reset_count(&app);
+        app.type_text("label:Search models", "openai").unwrap();
+        app.wait_for("text:3 of 15 enabled · 14 matching").unwrap();
+        assert!(scroll_reset_count(&app) > scroll_before);
+        app.press_key("escape").unwrap();
+        app.wait_for("text:3 of 15 enabled").unwrap();
+
         // Filtering to zero matches shows Clear search, resets cleanly, and restores search focus.
         app.type_text("label:Search models", "no-such-model")
             .unwrap();
@@ -3731,6 +3755,16 @@ mod tests {
         assert!(!app.screen().matches("role:alertdialog").unwrap());
         app.wait_for("text:0 of 15 enabled").unwrap();
 
+        // Advanced page explains staged model selection changes when only models are dirty.
+        app.press("label:Advanced connection settings").unwrap();
+        app.wait_for("text:Advanced request JSON").unwrap();
+        app.wait_for("text:Unsaved model selection changes.")
+            .unwrap();
+        app.wait_for("label:Discard model selection changes")
+            .unwrap();
+        app.press("label:Back from connection settings").unwrap();
+        app.wait_for("label:Search models").unwrap();
+
         // Enable all, uncheck a discovered model and the manual model, commit in 1 update.
         app.press("label:Enable all").unwrap();
         app.wait_for("text:15 of 15 enabled").unwrap();
@@ -3751,6 +3785,32 @@ mod tests {
                 .matches("text:Unsaved model selection changes.")
                 .unwrap()
         );
+
+        // Stale-revision failure on models-only save swaps Cancel to Discard changes (reload) and recovers.
+        app.press("label:Simulate external update").unwrap();
+        app.press("role:switch[custom/local-model]").unwrap();
+        app.wait_for("label:Discard model selection changes")
+            .unwrap();
+        app.press("label:Save connection").unwrap();
+        app.wait_for("text:These settings changed elsewhere. Reload before saving again.")
+            .unwrap();
+        app.wait_for("label:Discard changes and reload").unwrap();
+        assert!(
+            !app.screen()
+                .matches("label:Discard model selection changes")
+                .unwrap()
+        );
+        app.press("label:Discard changes and reload").unwrap();
+        assert!(app.settle());
+        assert!(
+            !app.screen()
+                .matches("text:These settings changed elsewhere. Reload before saving again.")
+                .unwrap()
+        );
+        app.press("role:switch[custom/local-model]").unwrap();
+        app.press("label:Save connection").unwrap();
+        app.wait_for("text:updates:2;enabled:14;manualKept:true")
+            .unwrap();
 
         // Terminal idiom stays usable and supports search + batch staging.
         let mut tui = headless_fixture_in(

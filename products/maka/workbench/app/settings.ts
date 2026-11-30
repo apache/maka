@@ -315,17 +315,18 @@ export function createModelSettings(
         .toLowerCase(),
     })),
   );
+  const emptyIds: string[] = [];
   const editing = computed(() => editor()?.baseline?.editing);
   const draftEnabledIds = (form: ConnectionEditor | null) =>
-    form?.enabledModelIds ?? form?.baseline?.editing?.enabledModelIds ?? [];
-  const enabledModels = computed(() => new Set(draftEnabledIds(editor())));
+    form?.enabledModelIds ?? form?.baseline?.editing?.enabledModelIds ?? emptyIds;
+  const draftEnabledModelIds = computed(() => draftEnabledIds(editor()));
+  const enabledModels = computed(() => new Set(draftEnabledModelIds()));
   const knownModelIds = computed(() => {
     const facts = editing();
     return new Set([
       ...(facts?.discoveredModelIds ?? []),
       ...(facts?.enabledModelIds ?? []),
       ...Object.keys(facts?.modelOverrides ?? {}),
-      ...enabledModels(),
     ]);
   });
   const modelProvider = computed(() =>
@@ -377,9 +378,11 @@ export function createModelSettings(
     shortlistRead += 1;
     editor.set(null);
   });
+  const actionEditor = computed(() => editor()?.instance ?? null);
+  const actionRevision = computed(() => editor()?.baseline?.target.revision ?? null);
   const action = (): ConnectionAction => ({
-    editor: editor()!.instance,
-    revision: editor()!.baseline?.target.revision ?? null,
+    editor: actionEditor()!,
+    revision: actionRevision(),
   });
   const current = (request: ConnectionAction) =>
     alive &&
@@ -1176,11 +1179,11 @@ export function createModelSettings(
   const discardModelSelection = (request: ConnectionAction) => {
     const form = editor();
     if (!current(request) || !form?.baseline?.editing || busy()) return;
+    if (error()) return reloadConnection(request);
     editor.set({
       ...form,
       enabledModelIds: [...form.baseline.editing.enabledModelIds],
     });
-    error.set('');
   };
   const editModel = (request: ConnectionAction & { id: string | null }) => {
     if (!current(request)) return;

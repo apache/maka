@@ -23,7 +23,46 @@ import test from 'node:test';
 
 const appRoot = new URL('../app/', import.meta.url);
 const native = {
-  nsh: `export const signal = initial => { let value = initial; const read = () => value; read.set = next => { value = next; }; return read; }; export const computed = fn => fn; export const cleanup = () => {}; export const batch = fn => fn(); export const effect = fn => fn(); export const untracked = fn => fn(); export const Clipboard = { writeText: async () => {} }; export const openUrl = async () => {};`,
+  nsh: `let tracking = null;
+const notify = subs => { for (const sub of [...subs]) sub(); };
+export const signal = initial => {
+  let value = initial, ver = 0;
+  const subs = new Set();
+  const node = { subs, version: () => ver };
+  const read = () => { if (tracking) tracking.set(node, ver); return value; };
+  read.set = next => { if (Object.is(value, next)) return; value = next; ver += 1; notify(subs); };
+  return read;
+};
+export const computed = fn => {
+  let value, ver = 0, initialized = false, dirty = true;
+  const deps = new Map(), subs = new Set();
+  const invalidate = () => { if (!dirty) { dirty = true; notify(subs); } };
+  const refresh = () => {
+    if (!dirty) return;
+    if (initialized) {
+      let changed = false;
+      for (const [dep, seen] of deps) if (dep.version() !== seen) { changed = true; break; }
+      if (!changed) { dirty = false; return; }
+    }
+    for (const dep of deps.keys()) dep.subs.delete(invalidate);
+    deps.clear();
+    const prev = tracking;
+    tracking = deps;
+    let next;
+    try { next = fn(); } finally { tracking = prev; }
+    for (const dep of deps.keys()) dep.subs.add(invalidate);
+    dirty = false;
+    if (!initialized || !Object.is(value, next)) { value = next; ver += 1; initialized = true; }
+  };
+  const node = { subs, version: () => { refresh(); return ver; } };
+  return () => { refresh(); if (tracking) tracking.set(node, ver); return value; };
+};
+export const cleanup = () => {};
+export const batch = fn => fn();
+export const effect = fn => fn();
+export const untracked = fn => { const prev = tracking; tracking = null; try { return fn(); } finally { tracking = prev; } };
+export const Clipboard = { writeText: async () => {} };
+export const openUrl = async () => {};`,
   locale: `export const tr = (key, values) => values ? key.replace(/\\{(\\w+)\\}/g, (_, name) => values[name]) : key; export const currentLocale = () => 'en'; export const applyLanguagePreference = () => {}; export const localizedPresentation = (presentation) => presentation;`,
 };
 const hooks = registerHooks({
@@ -47,6 +86,7 @@ const hooks = registerHooks({
     return next(specifier, context);
   },
 });
+const { computed } = await import('nsh');
 const { createSettingsOperations } = await import(new URL('settingsOperations.ts', appRoot));
 const { createModelSettings } = await import(new URL('settings.ts', appRoot));
 hooks.deregister();
@@ -88,7 +128,7 @@ async function openFixtureConnection({
   const updates = [];
   const host = {
     pendingSettings: async () => [],
-    async query(_endpoint, method) {
+    async query(_endpoint, method, input) {
       if (method === 'connections')
         return {
           kind: 'page',
@@ -110,7 +150,9 @@ async function openFixtureConnection({
       if (method === 'models')
         return { kind: 'ready', revision, next: null, choices: [], defaultModel: null };
       if (method === 'provider') return definition;
-      if (method === 'connection')
+      if (method === 'connection') {
+        if (input?.revision !== undefined && input.revision !== revision)
+          return { kind: 'stale', actual: { connectionId: 'openai', revision } };
         return {
           kind: 'ready',
           name: state.name,
@@ -129,6 +171,7 @@ async function openFixtureConnection({
             requestBodyOverlay: state.requestBodyOverlay,
           },
         };
+      }
       if (method === 'credentialStatus')
         return {
           kind: 'status',
@@ -144,6 +187,19 @@ async function openFixtureConnection({
     },
     async settingsMutation(endpoint, method, input) {
       if (endpoint === 'settings' && method === 'update') {
+        if (input.expected.revision !== revision) {
+          return {
+            reply: {
+              receipt: {
+                kind: 'recorded',
+                outcome: {
+                  kind: 'returned',
+                  result: { kind: 'success', value: { kind: 'connection_stale' } },
+                },
+              },
+            },
+          };
+        }
         updates.push(structuredClone(input));
         revision += 1;
         if (input.changes.name !== undefined) state.name = input.changes.name;
@@ -179,7 +235,17 @@ async function openFixtureConnection({
   const owner = createModelSettings(host, operations, () => true);
   await settled();
   await owner.openConnection({ connectionId: 'openai', revision });
-  return { owner, operations, updates, state: () => state };
+  return {
+    owner,
+    operations,
+    updates,
+    state: () => state,
+    bumpExternalRevision(patch = {}) {
+      revision += 1;
+      state = { ...state, ...patch };
+      return revision;
+    },
+  };
 }
 
 test('multiple model toggles and batch enable/disable stage locally and commit in one settings.update preserving unchecked manual models', async () => {
@@ -313,4 +379,73 @@ test('coupled connection-field edits and model toggles stay editable, commit in 
   });
   assert.equal(state().name, 'OpenAI Primary');
   assert.equal(owner.dirty(), false);
+});
+
+test('stale revision on models-only save recovers by reloading fresh baseline instead of stranding revision', async () => {
+  const { owner, updates, bumpExternalRevision } = await openFixtureConnection();
+  assert.equal(owner.editor().baseline.target.revision, 1);
+
+  // Another client updates the connection to revision 2.
+  bumpExternalRevision({ enabledModelIds: ['gpt-4.1', 'o4-mini', 'manual-plain', 'manual-named'] });
+
+  // Toggle models only and Save -> Host rejects with connection_stale.
+  owner.setModelEnabled({ ...owner.action(), id: 'gpt-5', enabled: true });
+  assert.equal(owner.modelsDirty(), true);
+  assert.equal(owner.connectionFieldsDirty(), false);
+  await owner.saveConnection(owner.action());
+  assert.equal(updates.length, 0);
+  assert.match(owner.error(), /Reload before saving again/);
+  assert.equal(owner.editor().baseline.target.revision, 1);
+
+  // Calling discardModelSelection while an error is active reloads the latest baseline from Host.
+  await owner.discardModelSelection(owner.action());
+  assert.equal(owner.error(), '');
+  assert.equal(owner.dirty(), false);
+  assert.equal(owner.editor().baseline.target.revision, 2);
+  assert.equal(owner.enabledModels().has('o4-mini'), true);
+  assert.equal(owner.enabledModels().has('gpt-5'), false);
+
+  // Subsequent toggle + Save succeeds against revision 2.
+  owner.setModelEnabled({ ...owner.action(), id: 'gpt-5', enabled: true });
+  await owner.saveConnection(owner.action());
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].expected.revision, 2);
+  assert.equal(owner.editor().baseline.target.revision, 3);
+  assert.equal(owner.dirty(), false);
+});
+
+test('connection-field edits and model toggles do not rebuild filteredModels or reallocate enabledModels unnecessarily', async () => {
+  const { owner } = await openFixtureConnection();
+  const initialModels = owner.filteredModels();
+  const initialEnabled = owner.enabledModels();
+  let bulkPayloadEvaluations = 0;
+  const bulkPayload = computed(() => {
+    bulkPayloadEvaluations += 1;
+    return { ...owner.action(), ids: owner.filteredModels() };
+  });
+  bulkPayload();
+  assert.equal(bulkPayloadEvaluations, 1);
+
+  // Connection-field edits preserve enabledModels, filteredModels, and bulk action payload.
+  owner.edit('apiKey', 'sk-test-123');
+  owner.edit('baseUrl', 'https://api.openai.com/v2');
+  owner.edit('name', 'OpenAI Edited');
+  owner.edit('overlay', '{"temperature":0.2}');
+  assert.equal(owner.enabledModels(), initialEnabled);
+  assert.equal(owner.filteredModels(), initialModels);
+  bulkPayload();
+  assert.equal(bulkPayloadEvaluations, 1);
+
+  // Model toggles update enabledModels without rebuilding modelIndex / filteredModels or bulk payloads.
+  owner.setModelEnabled({ ...owner.action(), id: 'gpt-5', enabled: true });
+  assert.notEqual(owner.enabledModels(), initialEnabled);
+  assert.equal(owner.enabledModels().has('gpt-5'), true);
+  assert.equal(owner.filteredModels(), initialModels);
+  bulkPayload();
+  assert.equal(bulkPayloadEvaluations, 1);
+
+  owner.setModelsEnabled({ ...owner.action(), ids: ['o4-mini', 'gpt-4.1-mini'], enabled: true });
+  assert.equal(owner.filteredModels(), initialModels);
+  bulkPayload();
+  assert.equal(bulkPayloadEvaluations, 1);
 });
