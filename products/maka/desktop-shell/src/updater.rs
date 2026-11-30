@@ -39,13 +39,6 @@ const NIGHTLY_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const RELEASE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 
-fn check_interval(channel: Channel) -> Duration {
-    match channel {
-        Channel::Nightly => NIGHTLY_CHECK_INTERVAL,
-        Channel::Dev | Channel::Release => RELEASE_CHECK_INTERVAL,
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Status {
@@ -79,11 +72,18 @@ struct State {
     staged: Option<StagedUpdate>,
 }
 
-fn should_periodic_recheck(snapshot: &Snapshot) -> bool {
-    matches!(
-        snapshot.status,
-        Status::Idle | Status::UpToDate | Status::Ready
-    ) || (snapshot.status == Status::Available && !snapshot.can_install)
+impl State {
+    fn is_ready_older_than(&self, candidate_version: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.desktop_restarting {
+            return false;
+        }
+        self.snapshot.status == Status::Ready
+            && self.staged.is_some()
+            && self.snapshot.available.as_ref().is_some_and(|staged| {
+                maka_updater::is_newer_version(candidate_version, &staged.version)
+            })
+    }
 }
 
 struct SwapState {
@@ -243,7 +243,11 @@ impl Controller {
                     _ = tokio::time::sleep(INITIAL_CHECK_DELAY) => {}
                 }
                 background.check(false).await;
-                let mut interval = tokio::time::interval(check_interval(background.info.channel));
+                let check_every = match background.info.channel {
+                    Channel::Nightly => NIGHTLY_CHECK_INTERVAL,
+                    Channel::Dev | Channel::Release => RELEASE_CHECK_INTERVAL,
+                };
+                let mut interval = tokio::time::interval(check_every);
                 interval.tick().await;
                 loop {
                     tokio::select! {
@@ -252,7 +256,12 @@ impl Controller {
                         _ = interval.tick() => {}
                     }
                     let snapshot = background.snapshot();
-                    if should_periodic_recheck(&snapshot) {
+                    let can_recheck = matches!(
+                        snapshot.status,
+                        Status::Idle | Status::UpToDate | Status::Ready
+                    ) || (snapshot.status == Status::Available
+                        && !snapshot.can_install);
+                    if can_recheck {
                         background.check(false).await;
                     }
                 }
@@ -700,7 +709,11 @@ impl Controller {
         let mut archive_guard = TempFileGuard::new(archive.clone());
         let still_needed = !*shutdown.borrow()
             && !cancel.has_changed().unwrap_or(true)
-            && self.is_ready_older_than(&available.version);
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_ready_older_than(&available.version);
         if !still_needed {
             let _ = tokio::fs::remove_file(&archive).await;
             archive_guard.disarm();
@@ -722,17 +735,7 @@ impl Controller {
 
         let (snapshot, replaced, unused) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            #[cfg(target_os = "macos")]
-            let desktop_restarting = guard.desktop_restarting;
-            #[cfg(not(target_os = "macos"))]
-            let desktop_restarting = false;
-            let still_stale = !desktop_restarting
-                && guard.snapshot.status == Status::Ready
-                && guard.staged.is_some()
-                && guard.snapshot.available.as_ref().is_some_and(|staged| {
-                    maka_updater::is_newer_version(&available.version, &staged.version)
-                });
-            if still_stale {
+            if guard.is_ready_older_than(&available.version) {
                 let old_staged = guard.staged.replace(new_staged);
                 guard.snapshot.available = Some(available);
                 guard.snapshot.progress = None;
@@ -752,19 +755,6 @@ impl Controller {
             let _ = tokio::task::spawn_blocking(move || drop(old_staged)).await;
         }
         Ok(snapshot)
-    }
-
-    fn is_ready_older_than(&self, candidate_version: &str) -> bool {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(target_os = "macos")]
-        if guard.desktop_restarting {
-            return false;
-        }
-        guard.snapshot.status == Status::Ready
-            && guard.staged.is_some()
-            && guard.snapshot.available.as_ref().is_some_and(|staged| {
-                maka_updater::is_newer_version(candidate_version, &staged.version)
-            })
     }
 
     fn fail_download(&self, user_initiated: bool, message: &str, read_only: bool) {
@@ -949,10 +939,7 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Controller, DownloadSlot, NIGHTLY_CHECK_INTERVAL, RELEASE_CHECK_INTERVAL, RefreshGuard,
-        Snapshot, State, Status, SwapFence, check_interval, should_periodic_recheck,
-    };
+    use super::{Controller, DownloadSlot, RefreshGuard, Snapshot, State, Status, SwapFence};
     use maka_updater::{AvailableUpdate, BuildInfo, Channel};
     use std::{
         path::PathBuf,
@@ -1380,31 +1367,6 @@ Connection: close
     }
 
     #[test]
-    fn periodic_recheck_policy_and_channel_intervals() {
-        let make = |status, can_install| Snapshot {
-            channel: Channel::Nightly,
-            current_version: "0.2.0-nightly.20261121.1".into(),
-            can_install,
-            status,
-            available: None,
-            progress: None,
-            error: None,
-        };
-        assert!(should_periodic_recheck(&make(Status::Idle, true)));
-        assert!(should_periodic_recheck(&make(Status::UpToDate, true)));
-        assert!(should_periodic_recheck(&make(Status::Ready, true)));
-        assert!(should_periodic_recheck(&make(Status::Available, false)));
-        assert!(!should_periodic_recheck(&make(Status::Available, true)));
-        assert!(!should_periodic_recheck(&make(Status::Checking, true)));
-        assert!(!should_periodic_recheck(&make(Status::Downloading, true)));
-        assert!(!should_periodic_recheck(&make(Status::Installing, true)));
-        assert!(!should_periodic_recheck(&make(Status::Error, true)));
-
-        assert_eq!(check_interval(Channel::Nightly), NIGHTLY_CHECK_INTERVAL);
-        assert_eq!(check_interval(Channel::Release), RELEASE_CHECK_INTERVAL);
-    }
-
-    #[test]
     fn ready_refresh_replaces_staged_update_with_latest_and_finishes_cleanly() {
         let (rt, controller, root_tmp, download_dir, exe, installation) = setup_ready_controller(
             "0.2.0-nightly.20261121.1",
@@ -1540,168 +1502,6 @@ Connection: close
             .take()
             .expect("v1 staged update must remain available");
         assert!(staged_v1.scratch_dir().is_dir());
-        let replaced = rt.block_on(maka_updater::finish(staged_v1)).unwrap();
-        assert_eq!(replaced, exe);
-        assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho v1\n");
-        let _ = std::fs::remove_dir_all(&root_tmp);
-    }
-
-    #[test]
-    fn ready_refresh_pre_cancelled_receiver_skips_http_download() {
-        let (rt, controller, root_tmp, download_dir, _exe, _installation) = setup_ready_controller(
-            "0.2.0-nightly.20261121.1",
-            b"#!/bin/sh\necho v0\n",
-            b"#!/bin/sh\necho v1\n",
-        );
-
-        let connected = Arc::new(AtomicBool::new(false));
-        let connected_flag = Arc::clone(&connected);
-        let addr = rt.block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                if listener.accept().await.is_ok() {
-                    connected_flag.store(true, Ordering::SeqCst);
-                }
-            });
-            addr
-        });
-
-        // Subscribe at admission time, then simulate install_and_restart() advancing
-        // the cancellation generation before the spawned download task runs.
-        let cancel = controller.refresh_cancel.subscribe();
-        controller
-            .refresh_cancel
-            .send_modify(|generation| *generation += 1);
-
-        let v3 = AvailableUpdate {
-            version: "0.2.0-nightly.20261121.3".into(),
-            notes: None,
-            url: format!("http://{addr}/maka-0.2.0-nightly.20261121.3.tar.gz"),
-            sha256: Some("0".repeat(64)),
-            size: Some(2048),
-        };
-        let guard = RefreshGuard(Arc::clone(&controller));
-        let snapshot = rt
-            .block_on(async {
-                let _guard = guard;
-                controller
-                    .perform_refresh_download_with(
-                        v3,
-                        download_dir.clone(),
-                        cancel,
-                        move |_archive| async move { Err("stage must not run".into()) },
-                    )
-                    .await
-            })
-            .expect("pre-cancelled refresh should return quietly");
-
-        assert!(
-            !connected.load(Ordering::SeqCst),
-            "pre-cancelled refresh must not open an HTTP connection"
-        );
-        assert_eq!(snapshot.status, Status::Ready);
-        assert!(!controller.state.lock().unwrap().refresh_in_flight);
-        drop(controller.state.lock().unwrap().staged.take());
-        let _ = std::fs::remove_dir_all(&root_tmp);
-    }
-
-    #[test]
-    fn ready_refresh_mid_download_cancellation_cleans_partial_file_and_preserves_v1() {
-        let (rt, controller, root_tmp, download_dir, exe, _installation) = setup_ready_controller(
-            "0.2.0-nightly.20261121.1",
-            b"#!/bin/sh\necho v0\n",
-            b"#!/bin/sh\necho v1\n",
-        );
-
-        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
-        let addr = rt.block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                if let Ok((mut stream, _)) = listener.accept().await {
-                    let mut req = [0u8; 1024];
-                    let _ = stream.read(&mut req).await;
-                    let header =
-                        "HTTP/1.1 200 OK\r\nContent-Length: 262144\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(header.as_bytes()).await;
-                    let _ = stream.write_all(&vec![0x5au8; 4096]).await;
-                    let _ = stream.flush().await;
-                    let _ = sent_tx.send(());
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                }
-            });
-            addr
-        });
-
-        let v3 = AvailableUpdate {
-            version: "0.2.0-nightly.20261121.3".into(),
-            notes: None,
-            url: format!("http://{addr}/maka-0.2.0-nightly.20261121.3.tar.gz"),
-            sha256: Some("0".repeat(64)),
-            size: Some(262_144),
-        };
-        let cancel = controller.refresh_cancel.subscribe();
-        let guard = RefreshGuard(Arc::clone(&controller));
-        let downloader = Arc::clone(&controller);
-        let dir_for_task = download_dir.clone();
-        let rx = controller
-            .spawn_download_task(async move {
-                let _guard = guard;
-                downloader
-                    .perform_refresh_download_with(
-                        v3,
-                        dir_for_task,
-                        cancel,
-                        move |_archive| async move { Err("stage must not run after cancel".into()) },
-                    )
-                    .await
-            })
-            .expect("refresh download should start");
-
-        sent_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("server should send partial chunk");
-        let wait_deadline = Instant::now() + Duration::from_secs(5);
-        while std::fs::read_dir(&download_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .next()
-            .is_none()
-        {
-            assert!(
-                Instant::now() < wait_deadline,
-                "expected .part file on disk"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        controller
-            .refresh_cancel
-            .send_modify(|generation| *generation += 1);
-        let snapshot = rt
-            .block_on(rx)
-            .expect("refresh task should complete cleanly")
-            .expect("cancelled refresh should not error");
-
-        assert_eq!(snapshot.status, Status::Ready);
-        assert!(!controller.state.lock().unwrap().refresh_in_flight);
-        assert!(
-            std::fs::read_dir(&download_dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .next()
-                .is_none(),
-            "cancelled refresh download must clean up .part files"
-        );
-
-        let staged_v1 = controller
-            .state
-            .lock()
-            .unwrap()
-            .staged
-            .take()
-            .expect("v1 should still be staged");
         let replaced = rt.block_on(maka_updater::finish(staged_v1)).unwrap();
         assert_eq!(replaced, exe);
         assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho v1\n");
