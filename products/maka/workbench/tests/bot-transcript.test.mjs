@@ -24,6 +24,7 @@ import test from 'node:test';
 import {
   botChatHidesRow,
   botTurnEnding,
+  botTurnReply,
   createBotTranscriptCore,
   reportedWorker,
   reportedImageSession,
@@ -136,6 +137,31 @@ function host({
   return { state, announce, host: { query, subscribe } };
 }
 const replies = (core, id) => core.forTurn(id).map((m) => m.text);
+
+test('turn previews update independently across consecutive SendUser deliveries', async () => {
+  const { host: h, state, announce } = host({ messages: [message(1, 'b', 'Other answer')] });
+  const core = createBotTranscriptCore(h, SESSION, () => {});
+  try {
+    await core.started;
+    await settle();
+    const preview = (turn) => botTurnReply(core.forTurn(turn));
+    assert.equal(preview('a'), undefined);
+    for (const [sequence, text] of [
+      [2, 'The build passed.'],
+      [3, 'The tests passed too.'],
+    ]) {
+      state.messages.push(message(sequence, 'a', text));
+      announce();
+      await settle();
+      assert.equal(preview('a'), text);
+      assert.equal(preview('b'), 'Other answer');
+      assert.equal(preview('c'), undefined);
+    }
+    assert.deepEqual(replies(core, 'a'), ['The build passed.', 'The tests passed too.']);
+  } finally {
+    core.close();
+  }
+});
 
 test('a forwarded table image retains the reporting session after reopening the outbox', async () => {
   const target = 'maka://runtime/attachments/tool-projection-example';
