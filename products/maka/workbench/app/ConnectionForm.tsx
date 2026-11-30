@@ -36,7 +36,7 @@ import {
 import { Tab, Tabs } from 'nsh/base';
 import type { CredentialStatus } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
-import type { ModelSettingsOwner } from './settings';
+import type { ConnectionEditor, ModelSettingsOwner } from './settings';
 import { ConnectionLogin } from './ConnectionLogin';
 import { ExternalAgentSection } from './ExternalAgentSettings';
 import { InlineCallout } from './Feedback';
@@ -75,6 +75,19 @@ const modelViewportHeight = () =>
 
 const blocked = (o: ModelSettingsOwner) =>
   o.busy() || o.loading() || !!o.openingProvider() || !o.pendingKnown() || o.pending().length > 0;
+
+const baseUrlPlaceholder = (provider: ConnectionEditor['provider']) => {
+  const defaults = provider.descriptor.configurationDefaults as Record<string, unknown> | null;
+  return typeof defaults?.baseUrl === 'string' && defaults.baseUrl.trim()
+    ? defaults.baseUrl
+    : 'https://…';
+};
+
+const submitConnection = (owner: ModelSettingsOwner) => () => {
+  const form = owner.editor();
+  if (!form || blocked(owner) || (form.baseline && !owner.dirty())) return;
+  void owner.saveConnection(owner.action());
+};
 
 function VariantMethodSwitch(p: {
   choices: Array<{ value: string; title: string }>;
@@ -196,12 +209,15 @@ export function ConnectionForm(props: {
           : [];
     return e ? [...base, { value: `external:${e.id}`, title: e.name }] : base;
   });
+  const variantSwitched = signal<number | null>(null);
   const select = (key: string) => {
+    variantSwitched.set(form().instance);
     if (key.startsWith('external:')) return o.selectExternal(key.slice(9));
     o.selectExternal(null);
     const t = variants().find((item) => providerIdentityKey(item) === key);
     if (t) void o.chooseProviderVariant(t.identity);
   };
+  const autoFocus = () => !form().baseline && variantSwitched() !== form().instance;
   const val = () =>
     activeExt()
       ? `external:${activeExt()!.id}`
@@ -216,7 +232,13 @@ export function ConnectionForm(props: {
     'This agent runs in its native full-access mode. It can read and write files, run commands and access the network outside the Maka sandbox.',
   );
   const std = (
-    <ConnectionStandardForm settings={o} variants={variants} mode={mode} select={select} />
+    <ConnectionStandardForm
+      settings={o}
+      variants={variants}
+      mode={mode}
+      select={select}
+      autoFocus={autoFocus}
+    />
   );
   const switcher = (
     <VariantMethodSwitch
@@ -246,6 +268,7 @@ function ConnectionStandardForm(props: {
   variants: () => ReturnType<typeof providerVendorVariants>;
   mode: () => ReturnType<typeof providerVendorMode>;
   select: (key: string) => void;
+  autoFocus: () => boolean;
 }) {
   const owner = props.settings;
   const searchInput = signal<InputRef | undefined>(undefined);
@@ -257,6 +280,17 @@ function ConnectionStandardForm(props: {
   const interactive = () => auth().some((x) => x.interactive);
   const keyed = () => auth().some((x) => x.id === 'api-key' && !x.interactive);
   const usageAuthentication = () => form().provider.descriptor.usageAuthentication;
+  const hasPlanSelect = () =>
+    !form().baseline && props.variants().length > 1 && props.mode() === 'plan';
+  const hasMainFields = () =>
+    Boolean(
+      hasPlanSelect() ||
+        keyed() ||
+        owner.offersDictation() ||
+        form().provider.descriptor.customEndpoint ||
+        form().baseline,
+    );
+  const submit = submitConnection(owner);
   const canDiscover = () =>
     !disabled() &&
     !owner.dirty() &&
@@ -352,56 +386,65 @@ function ConnectionStandardForm(props: {
         </If>
         <ConnectionLogin owner={owner} disabled={disabled()} />
       </If>
-      <SettingsSection>
-        <If when={!form().baseline && props.variants().length > 1 && props.mode() === 'plan'}>
-          <SettingsSelect
-            label={tr('Endpoint & plan')}
-            value={providerIdentityKeyFromIdentity(form().provider.identity)}
-            choices={props.variants().map((variant) => ({
-              value: providerIdentityKey(variant),
-              title: variantOptionLabel(variant),
-            }))}
-            disabled={disabled()}
-            change={props.select}
-          />
-        </If>
-        <If when={keyed()}>
-          <SettingsInput
-            label={tr('API key')}
-            value={form().apiKey}
-            masked
-            placeholder={owner.credential()?.configured ? tr('Stored') : undefined}
-            change={(text) => owner.edit('apiKey', text)}
-            disabled={disabled()}
-          />
-        </If>
-        <If when={owner.offersDictation()}>
-          <SettingsSwitch
-            label={tr('Use for dictation')}
-            description={tr('Saving will enable dictation with this connection.')}
-            checked={!!form().useForDictation}
-            disabled={disabled()}
-            onPress={inputAction(owner.toggleDictation, owner.action())}
-          />
-        </If>
-        <If when={form().provider.descriptor.customEndpoint}>
-          <SettingsInput
-            label={tr('Base URL')}
-            value={form().baseUrl}
-            change={(text) => owner.edit('baseUrl', text)}
-            disabled={disabled()}
-          />
-        </If>
-        <SettingsSwitch
-          label={tr('Connection enabled')}
-          checked={form().enabled}
-          disabled={disabled()}
-          onPress={inputAction(owner.toggleEnabled, {
-            ...owner.action(),
-            enabled: !form().enabled,
-          })}
-        />
-      </SettingsSection>
+      <If when={hasMainFields()}>
+        <SettingsSection>
+          <If when={hasPlanSelect()}>
+            <SettingsSelect
+              label={tr('Endpoint & plan')}
+              value={providerIdentityKeyFromIdentity(form().provider.identity)}
+              choices={props.variants().map((variant) => ({
+                value: providerIdentityKey(variant),
+                title: variantOptionLabel(variant),
+              }))}
+              disabled={disabled()}
+              change={props.select}
+            />
+          </If>
+          <If when={keyed()}>
+            <SettingsInput
+              label={tr('API key')}
+              value={form().apiKey}
+              masked
+              autoFocus={props.autoFocus()}
+              placeholder={owner.credential()?.configured ? tr('Stored') : undefined}
+              change={(text) => owner.edit('apiKey', text)}
+              onSubmit={submit}
+              disabled={disabled()}
+            />
+          </If>
+          <If when={owner.offersDictation()}>
+            <SettingsSwitch
+              label={tr('Use for dictation')}
+              description={tr('Saving will enable dictation with this connection.')}
+              checked={!!form().useForDictation}
+              disabled={disabled()}
+              onPress={inputAction(owner.toggleDictation, owner.action())}
+            />
+          </If>
+          <If when={form().provider.descriptor.customEndpoint}>
+            <SettingsInput
+              label={tr('Base URL')}
+              value={form().baseUrl}
+              autoFocus={props.autoFocus() && !keyed()}
+              placeholder={baseUrlPlaceholder(form().provider)}
+              change={(text) => owner.edit('baseUrl', text)}
+              onSubmit={submit}
+              disabled={disabled()}
+            />
+          </If>
+          <If when={form().baseline}>
+            <SettingsSwitch
+              label={tr('Connection enabled')}
+              checked={form().enabled}
+              disabled={disabled()}
+              onPress={inputAction(owner.toggleEnabled, {
+                ...owner.action(),
+                enabled: !form().enabled,
+              })}
+            />
+          </If>
+        </SettingsSection>
+      </If>
       <If
         when={
           form().baseline &&
@@ -684,6 +727,7 @@ export function ConnectionAdvanced(props: { settings: ModelSettingsOwner }) {
   const owner = props.settings;
   const form = () => owner.editor()!;
   const disabled = () => blocked(owner);
+  const submit = submitConnection(owner);
   const interactive = () =>
     form().provider.descriptor.authentication.some((method) => method.interactive);
   return (
@@ -711,12 +755,14 @@ export function ConnectionAdvanced(props: { settings: ModelSettingsOwner }) {
           label={tr('Connection name')}
           value={form().name}
           change={(text) => owner.edit('name', text)}
+          onSubmit={submit}
           disabled={disabled()}
         />
         <SettingsInput
           label={tr('Connection ID')}
           value={form().slug}
           change={(text) => owner.edit('slug', text)}
+          onSubmit={submit}
           disabled={disabled()}
           readonly={!!form().baseline}
         />
@@ -724,7 +770,9 @@ export function ConnectionAdvanced(props: { settings: ModelSettingsOwner }) {
           <SettingsInput
             label={tr('Base URL')}
             value={form().baseUrl}
+            placeholder={baseUrlPlaceholder(form().provider)}
             change={(text) => owner.edit('baseUrl', text)}
+            onSubmit={submit}
             disabled={disabled()}
           />
         </If>
