@@ -39,7 +39,7 @@ const repoRoot = resolve(directory, '../..');
 const builtIns = ['smoke-edit', 'concurrency-fanout', 'long-compaction', 'chaos-recovery', 'mcp-smoke-edit'];
 const defaultTimeoutMs = 120_000;
 const defaultClusterRssGib = 32;
-const defaultCliffSteps = '4,8,16,32,64,128,256,512,1024';
+const defaultCliffSteps = '4,8,16,32,64,128,256,512,1024,2048,4096';
 const prompt = 'Complete the benchmark task in this workspace. Use the supplied tools to inspect, edit, and verify files as directed, then return the final answer with its requested markers.';
 const usage = [
   'Usage: node tools/harness-bench/run.mjs <command> [flags]',

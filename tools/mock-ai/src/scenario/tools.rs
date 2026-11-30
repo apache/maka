@@ -672,6 +672,12 @@ pub struct Binding {
     metadata: Metadata,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodeModeLanguage {
+    JavaScript,
+    Python,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Encoding {
     Read(PathKey),
@@ -679,7 +685,11 @@ enum Encoding {
     Edit(PathKey, EditKeys),
     Command(&'static str),
     Patch(Option<&'static str>),
-    Code { freeform: bool, use_patch: bool },
+    Code {
+        freeform: bool,
+        use_patch: bool,
+        language: CodeModeLanguage,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -716,9 +726,13 @@ impl Binding {
         if let Encoding::Code {
             freeform,
             use_patch,
+            language,
         } = self.encoding
         {
-            let code = code_mode_source(workspace, actions, use_patch)?;
+            let code = match language {
+                CodeModeLanguage::JavaScript => code_mode_source(workspace, actions, use_patch)?,
+                CodeModeLanguage::Python => python_code_mode_source(workspace, actions, use_patch)?,
+            };
             return Ok(if freeform {
                 CallPayload::Freeform(code)
             } else {
@@ -939,13 +953,22 @@ fn is_patch_grammar(grammar: &str) -> bool {
 }
 
 fn code_mode(tool: &ToolDeclaration) -> Option<Encoding> {
-    if tool
+    let is_python = tool
         .description
         .as_deref()
         .is_some_and(|s| s.contains("Python") && !s.contains("JavaScript"))
-    {
-        return None;
-    }
+        || (tool
+            .format
+            .as_ref()
+            .is_some_and(|format| format["type"] == "grammar")
+            && tool.format_matches(|grammar| {
+                grammar.contains("plain_source: SOURCE") && grammar.contains("# @exec:")
+            }));
+    let language = if is_python {
+        CodeModeLanguage::Python
+    } else {
+        CodeModeLanguage::JavaScript
+    };
     let use_patch = tool.description.as_deref().is_some_and(|d| {
         (d.contains("ApplyPatch(") || d.contains("apply_patch(")) && !d.contains("Edit(")
     });
@@ -954,6 +977,7 @@ fn code_mode(tool: &ToolDeclaration) -> Option<Encoding> {
             Some(Encoding::Code {
                 freeform: false,
                 use_patch,
+                language,
             })
         }
         ToolKind::Freeform
@@ -961,17 +985,18 @@ fn code_mode(tool: &ToolDeclaration) -> Option<Encoding> {
                 .format
                 .as_ref()
                 .is_some_and(|format| format["type"] == "grammar")
-                || tool
-                    .description
-                    .as_deref()
-                    .is_some_and(|description| description.contains("JavaScript")))
+                || tool.description.as_deref().is_some_and(|description| {
+                    description.contains("JavaScript") || description.contains("Python")
+                }))
                 && tool.format_matches(|grammar| {
-                    grammar.contains("plain_source: SOURCE") && grammar.contains(r"\/\/ @exec:")
+                    grammar.contains("plain_source: SOURCE")
+                        && (grammar.contains(r"\/\/ @exec:") || grammar.contains("# @exec:"))
                 }) =>
         {
             Some(Encoding::Code {
                 freeform: true,
                 use_patch,
+                language,
             })
         }
         _ => None,
@@ -1037,6 +1062,101 @@ fn code_mode_source(
     code.push_str("])));");
     if has_large_output {
         code.push_str("\nfor (const stream of shellStreams.flat()) if (stream) text(stream);");
+    }
+    Ok(code)
+}
+
+fn py_literal(value: &Value) -> String {
+    match value {
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => serde_json::to_string(text).expect("serializing string"),
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&py_literal(item));
+            }
+            out.push(']');
+            out
+        }
+        Value::Object(map) => {
+            let mut out = String::from("{");
+            for (idx, (key, val)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&serde_json::to_string(key).expect("serializing key"));
+                out.push_str(": ");
+                out.push_str(&py_literal(val));
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
+fn python_code_mode_source(
+    workspace: &Path,
+    actions: &[ToolAction<'_>],
+    use_patch: bool,
+) -> Result<String, ToolBindError> {
+    let has_large_output = actions
+        .iter()
+        .any(|action| matches!(action, ToolAction::LargeOutput { .. }));
+    let mut code = String::new();
+    if has_large_output {
+        code.push_str("import asyncio, json, re\nshell_streams = {}\n");
+    } else {
+        code.push_str("import asyncio, json\n");
+    }
+    for (slot, action) in actions.iter().enumerate() {
+        let (tool, input) = match *action {
+            ToolAction::Read { path } => ("Read", json!({ "path": path })),
+            ToolAction::Write { .. } | ToolAction::Edit { .. } if use_patch => (
+                "ApplyPatch",
+                json!({ "patch": patch_text(workspace, *action)? }),
+            ),
+            ToolAction::Write { path, content } => {
+                ("Write", json!({ "path": path, "content": content }))
+            }
+            ToolAction::Edit { path, old, new, .. } => (
+                "Edit",
+                json!({ "path": path, "old_string": old, "new_string": new }),
+            ),
+            ToolAction::Shell { command, title } | ToolAction::LargeOutput { command, title } => {
+                ("Shell", json!({ "command": command, "title": title }))
+            }
+        };
+        let py_input = py_literal(&input);
+        if matches!(action, ToolAction::LargeOutput { .. }) {
+            writeln!(
+                code,
+                "async def _slot_{slot}():\n    result = await tools.{tool}({py_input})\n    val = result.get(\"value\") if isinstance(result, dict) else None\n    out = val.get(\"output\") if isinstance(val, dict) else None\n    if isinstance(out, dict):\n        stdout = out.pop(\"stdout\", None)\n        stderr = out.pop(\"stderr\", None)\n        m = re.search(r\"(?:^|\\n)({marker}\\d+)\\r?(?:\\n|$)\", stdout or \"\")\n        out[\"stdoutProof\"] = m.group(1) if m else None\n        shell_streams[{slot}] = [stdout, stderr]\n    return {{\"slot\": {slot}, \"result\": result}}",
+                marker = super::output::BYTE_MARKER,
+            )
+            .expect("writing to String");
+            continue;
+        }
+        writeln!(
+            code,
+            "async def _slot_{slot}():\n    return {{\"slot\": {slot}, \"result\": await tools.{tool}({py_input})}}",
+        )
+        .expect("writing to String");
+    }
+    let calls = (0..actions.len())
+        .map(|slot| format!("_slot_{slot}()"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(code, "text(json.dumps(await asyncio.gather({calls})))").expect("writing to String");
+    if has_large_output {
+        code.push_str(
+            "for _k in sorted(shell_streams):\n    for _s in shell_streams[_k]:\n        if _s:\n            text(_s)\n",
+        );
     }
     Ok(code)
 }
@@ -1415,6 +1535,62 @@ SOURCE: /[\s\S]+/"
                     CallPayload::Freeform(code.into())
                 } else {
                     CallPayload::Function(json!({"code": code}))
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn maka_python_exec_generates_monty_asyncio_source() {
+        let string = json!({"type": "string"});
+        let py_function = json!({
+            "type": "function",
+            "function": {
+                "name": "exec",
+                "description": "Orchestrate tool calls in a fresh Monty Python interpreter.",
+                "parameters": {"type": "object", "properties": {"code": string}, "required": ["code"]}
+            }
+        });
+        let py_freeform = json!({"type": "custom", "name": "exec",
+            "description": "Orchestrate tool calls in a fresh Monty Python interpreter.",
+            "format": {
+                "type": "grammar", "syntax": "lark",
+                "definition": r"start: pragma_source | plain_source
+plain_source: SOURCE
+PRAGMA_LINE: /[ 	]*# @exec:[^
+]*/
+SOURCE: /[sS]+/"
+            }
+        });
+        let read = ToolAction::Read { path: "src/a.txt" };
+        let run = ToolAction::Shell {
+            command: "printf ok",
+            title: "fixture",
+        };
+        let validators = ValidatorCache::default();
+        let workspace = Path::new("/bench/work");
+        let expected = concat!(
+            "import asyncio, json\n",
+            "async def _slot_0():\n",
+            "    return {\"slot\": 0, \"result\": await tools.Read({\"path\": \"src/a.txt\"})}\n",
+            "async def _slot_1():\n",
+            "    return {\"slot\": 1, \"result\": await tools.Shell({\"command\": \"printf ok\", \"title\": \"fixture\"})}\n",
+            "text(json.dumps(await asyncio.gather(_slot_0(), _slot_1())))\n",
+        );
+        for (tool, freeform) in [(py_function, false), (py_freeform, true)] {
+            let bound = catalog(vec![tool])
+                .bind(&validators, BenchmarkTrack::Native, workspace, &[read, run])
+                .unwrap();
+            let [only] = bound.as_slice() else {
+                panic!("expected one Python Code Mode call")
+            };
+            assert_eq!(only.recipe.slots, [0, 1]);
+            assert_eq!(
+                only.payload,
+                if freeform {
+                    CallPayload::Freeform(expected.into())
+                } else {
+                    CallPayload::Function(json!({"code": expected}))
                 }
             );
         }

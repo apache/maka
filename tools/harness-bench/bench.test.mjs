@@ -119,10 +119,10 @@ test('preflight reports all adapters and runs the version probe in isolated HOME
   const { stdout } = await invoke(['preflight', '--json'], { env });
   const probes = JSON.parse(stdout);
   assert.deepEqual(probes.map(probe => probe.id), [
-    'ref-agent', 'maka-direct', 'maka-codemode', 'claude', 'codex-ws', 'codex-http', 'codex-app-server-ws',
+    'ref-agent', 'maka-direct', 'maka-codemode', 'maka-codemode-python', 'claude', 'codex-ws', 'codex-http', 'codex-app-server-ws',
     'opencode-cold', 'opencode-attach', 'pi', 'pi-durable', 'dim', 'dsh', 'zcode',
     'kimi-openai', 'kimi-responses', 'kimi-anthropic',
-    'maka-host-direct', 'maka-host-codemode', 'maka-acp-direct', 'maka-acp-codemode', 'opencode-serve', 'pi-durable-shared',
+    'maka-host-direct', 'maka-host-codemode', 'maka-host-codemode-python', 'maka-acp-direct', 'maka-acp-codemode', 'maka-acp-codemode-python', 'opencode-serve', 'pi-durable-shared',
     'opencode-serve-api', 'dim-acp', 'dsh-acp', 'kimi-acp', 'zcode-app-server',
   ]);
   const sharedServers = ['opencode-serve-api', 'dim-acp', 'dsh-acp', 'kimi-acp', 'zcode-app-server'];
@@ -324,7 +324,7 @@ test('deep-grind generates real filesystem work and measures history growth', as
   const { dir, detail } = await laneEvidence(output, lane, ['DEEP_GRIND_OK']);
   const { stress } = await readJson(join(output, 'manifest.json'));
   assert.deepEqual(stress, { suite: 'deep-grind', turns: 10, parallel: 16, outputBytes: 16384,
-    timeoutMs: 120000, rssRailGiB: 32, tiers: [4, 8, 16, 32, 64, 128, 256, 512, 1024] });
+    timeoutMs: 120000, rssRailGiB: 32, tiers: [4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096] });
   assert.deepEqual([lane.largeOutputTurns.completed, lane.largeOutputTurns.total], [2, 10]);
   const lastMain = detail.attribution.promptBytesTrajectory.findLast(item => item.purpose === 'main');
   assert.equal(lane.lastRequestWireBytes, detail.last_main_request_wire_bytes ?? lastMain.requestWireBytes);

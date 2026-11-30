@@ -382,7 +382,7 @@ export async function startProviderProxy(origin, { discoverMcp, retryAfterMs } =
 
 const makaIpcScript = resolve(dirname(script), 'maka-ipc.mjs');
 
-function makaAdapter(id, codeMode, aliasOf, { transport = 'ipc' } = {}) {
+function makaAdapter(id, codeMode, aliasOf, { transport = 'ipc', codeLanguage = 'javascript' } = {}) {
   const tracks = codeMode ? native : both;
   return adapter({
     id, harness: 'maka', supportedTracks: tracks, shared: tracks, aliasOf, persistenceMode: 'host-store',
@@ -395,7 +395,7 @@ function makaAdapter(id, codeMode, aliasOf, { transport = 'ipc' } = {}) {
         configuration: { baseUrl: lane.v1 }, apiKey: lane.apiKey, enabledModelIds: [lane.model],
         modelOverrides: {
           [lane.model]: { codeMode, apiProtocol: chat, contextWindow: millionTokenWindow,
-            ...(codeMode ? { codeModeLanguage: 'javascript' } : {}) },
+            ...(codeMode ? { codeModeLanguage: codeLanguage } : {}) },
         },
       }));
       await runSetup(ctx, ['host', 'init', '--root', root, '--settings-stdin'], JSON.stringify({
@@ -1022,15 +1022,18 @@ function sharedServerAdapter(id, harness, installHint, configuredContextWindow =
 }
 
 const adapters = [
-  refAgent, makaAdapter('maka-direct', false), makaAdapter('maka-codemode', true), claude,
+  refAgent, makaAdapter('maka-direct', false), makaAdapter('maka-codemode', true),
+  makaAdapter('maka-codemode-python', true, undefined, { codeLanguage: 'python' }), claude,
   codexAdapter(true), codexAdapter(false), codexAppServer, opencodeAdapter('opencode-cold', both), opencodeAdapter('opencode-attach', both),
   pi, piDurableAdapter('pi-durable'), dim, dsh, zcode,
   kimiAdapter('kimi-openai', chat, 'openai'),
   kimiAdapter('kimi-responses', responses, 'openai_responses'),
   kimiAdapter('kimi-anthropic', anthropic, 'anthropic'),
   makaAdapter('maka-host-direct', false, 'maka-direct'), makaAdapter('maka-host-codemode', true, 'maka-codemode'),
+  makaAdapter('maka-host-codemode-python', true, 'maka-codemode-python', { codeLanguage: 'python' }),
   makaAdapter('maka-acp-direct', false, undefined, { transport: 'acp' }),
   makaAdapter('maka-acp-codemode', true, undefined, { transport: 'acp' }),
+  makaAdapter('maka-acp-codemode-python', true, undefined, { transport: 'acp', codeLanguage: 'python' }),
   opencodeAdapter('opencode-serve', native), piDurableAdapter('pi-durable-shared', 'pi-durable'),
   sharedServerAdapter('opencode-serve-api', 'opencode', 'Install OpenCode v2 (opencode on PATH).'),
   sharedServerAdapter('dim-acp', 'dim', 'npm install -g dimcode', 'default'),

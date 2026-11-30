@@ -63,7 +63,7 @@ Generated scenarios are deterministic. The exact input is written as `<suite>/sc
 | --- | --- | --- |
 | `deep-grind` | 200 turns, 1 lane, 120 s | Read, write, edit and verify a file, then emit 64 KiB of real shell output every fifth round. The 40 outputs total 2.5 MiB per lane. |
 | `burst-flood` | 8 turns, 1 lane, 120 s | 32 independent calls per turn for 256 calls and 8 MiB of stdout per lane. Each round mixes reads, writes, `sleep 0.1` probes and one 1 MiB UTF-8 shell output. Use `--parallel` to vary the width and compare tool-round intervals with the serialized sleep budget. |
-| `cliff-ramp` | 12 turns per lane, 120 s, 16 GiB RSS cap | Run each harness at `--steps 4,8,16,32,64,128,256,512,1024`. Each harness advances independently after a fully verified stage. Its first failed stage and highest passing stage are in `leaderboard.md` and `leaderboard.json`. A failed stage yields a nonzero exit after the leaderboard is written. |
+| `cliff-ramp` | 12 turns per lane, 120 s, 16 GiB RSS cap | Run each harness at `--steps 4,8,16,32,64,128,256,512,1024,2048,4096`. Each harness advances independently after a fully verified stage. Its first failed stage and highest passing stage are in `leaderboard.md` and `leaderboard.json`. A failed stage yields a nonzero exit after the leaderboard is written. |
 | `chaos-storm` | 16 turns, 8 lanes, 90 s | Two waves per lane at turns 1–3 and 9–11. Each emits a 429, a 503 and a disconnect after the first complete tool call. The scenario also tests invalid arguments and an undeclared tool. Native wire poisoning is enabled. HTTP clients receive `Retry-After-Ms: 80` through a loopback proxy. WebSocket clients receive the mock's protocol-native 429. Set `--turns` to 5–7 for one wave. |
 | `firehose` | 25 turns, 8 lanes | Write multibyte content from streamed tool arguments and reassemble a multibyte final answer. Always uses instant pacing. Tune chunk size with `--chunk-chars` (16 by default) and add `--wire-poison` to exercise framing boundaries. |
 
@@ -75,8 +75,9 @@ Use a freshly built mock with `--chunk-chars` and `--wire-poison` support. Wire 
 | --- | --- | --- | --- | --- |
 | `ref-agent` | Chat Completions | Native, Shared MCP | Cold Node process per lane | None; file checkpoint with resume injection |
 | `maka-direct` (`maka-host-direct` alias) | Chat Completions | Native, Shared MCP | Shared Host via local IPC for Native, ACP for Shared MCP or on Windows | Host store |
-| `maka-codemode` (`maka-host-codemode` alias) | Chat Completions | Native | Shared Host via local IPC, ACP on Windows | Host store |
-| `maka-acp-direct`, `maka-acp-codemode` | Chat Completions | Native, Shared MCP (direct only) | Shared Host + ACP | Host store |
+| `maka-codemode` (`maka-host-codemode` alias, JS/V8) | Chat Completions | Native | Shared Host via local IPC, ACP on Windows | Host store |
+| `maka-codemode-python` (`maka-host-codemode-python` alias, Python/Monty) | Chat Completions | Native | Shared Host via local IPC, ACP on Windows | Host store |
+| `maka-acp-direct`, `maka-acp-codemode`, `maka-acp-codemode-python` | Chat Completions | Native, Shared MCP (direct only) | Shared Host + ACP | Host store |
 | `claude` | Anthropic Messages | Native, Shared MCP | Cold CLI | Disabled |
 | `codex-ws` | Responses WebSocket | Native, Shared MCP | Cold `codex exec` | Session files |
 | `codex-http` | Responses HTTP | Native, Shared MCP | Cold `codex exec` | Session files |
