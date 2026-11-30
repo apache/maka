@@ -533,7 +533,6 @@ impl Store {
     pub async fn count_matching_failed_proactive_summaries(
         &self,
         run: RunId,
-        current_proactive: ModelAttemptId,
         main_step: StepId,
         options: maka_agent_facts::context::CompactionOptions,
         stop_after: u64,
@@ -541,7 +540,6 @@ impl Store {
         self.data
             .query(sql::compaction::CountMatchingFailedProactiveSummaries {
                 run,
-                current_proactive,
                 main_step,
                 options,
                 stop_after,

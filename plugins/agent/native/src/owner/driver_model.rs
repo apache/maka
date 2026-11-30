@@ -5826,7 +5826,6 @@ mod withheld_recovery_tests {
             retry: None,
             private_partial: None,
             source_failure: None,
-            proactive: false,
         }
     }
 

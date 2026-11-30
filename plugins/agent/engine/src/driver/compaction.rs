@@ -45,33 +45,11 @@ struct FrozenRouteEvidence {
     route_identity: String,
 }
 
-#[derive(Deserialize)]
-struct RequestProviderCompression {
-    provider: Option<RequestCompressionField>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RequestCompressionField {
-    #[serde(default)]
-    request_compression: maka_agent_facts::model::request::RequestCompression,
-}
-
 enum ProactiveFailureKind<'a> {
     Deterministic,
     EncodingRejected { encoding: &'a str },
     Retryable { not_before: Option<UnixMillis> },
     NonFailure,
-}
-
-fn compression_uses_encoding(
-    compression: maka_agent_facts::model::request::RequestCompression,
-    encoding: &str,
-) -> bool {
-    matches!(
-        compression,
-        maka_agent_facts::model::request::RequestCompression::Zstd
-    ) && encoding.eq_ignore_ascii_case("zstd")
 }
 
 fn classify_proactive_failure(error: &maka_model::ModelError) -> ProactiveFailureKind<'_> {
@@ -296,9 +274,7 @@ impl Engine {
                                 &summary_provenance,
                             )
                             && let Some(reason) = self
-                                .proactive_deferral(
-                                    view, request, provenance, &options, summary, original,
-                                )
+                                .proactive_deferral(view, request, provenance, &options, original)
                                 .await?
                         {
                             deferred = Some((reason, origin));
@@ -471,28 +447,12 @@ impl Engine {
         }
     }
 
-    async fn request_compression(
-        &self,
-        run: RunId,
-        request: &RequestSpec,
-        provenance: &RequestContextEvidence,
-    ) -> Result<Option<maka_agent_facts::model::request::RequestCompression>, RunError> {
-        if let Some(compression) = provenance.request_compression {
-            return Ok(Some(compression));
-        }
-        let bytes = self.store.content(run, request.request.clone()).await?;
-        Ok(serde_json::from_slice::<RequestProviderCompression>(&bytes)
-            .ok()
-            .and_then(|parsed| parsed.provider.map(|provider| provider.request_compression)))
-    }
-
     async fn proactive_deferral(
         &self,
         view: &RunView,
         main_request: &RequestSpec,
         main_provenance: &RequestContextEvidence,
         options: &CompactionOptions,
-        summary_attempt_id: ModelAttemptId,
         summary_attempt: &Attempt,
     ) -> Result<Option<ProactiveDeferral>, RunError> {
         let failed = summary_attempt.source_failure.is_some()
@@ -512,12 +472,7 @@ impl Engine {
                 Ok(Some(ProactiveDeferral::DeterministicFailure))
             }
             ProactiveFailureKind::EncodingRejected { encoding } => {
-                let current_compression = self
-                    .request_compression(view.run, main_request, main_provenance)
-                    .await?;
-                if current_compression
-                    .is_none_or(|compression| compression_uses_encoding(compression, encoding))
-                {
+                if main_provenance.encoding_matches_compression(encoding) {
                     Ok(Some(ProactiveDeferral::DeterministicFailure))
                 } else {
                     Ok(None)
@@ -533,7 +488,6 @@ impl Engine {
                     .store
                     .count_matching_failed_proactive_summaries(
                         view.run,
-                        summary_attempt_id,
                         main_request.step,
                         options.clone(),
                         stop_after,

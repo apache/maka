@@ -2893,27 +2893,42 @@ mod tests {
             )
             .await?;
             let proactive_count = store
-                .count_matching_failed_proactive_summaries(
-                    run,
-                    attempt2,
-                    main.step,
-                    Default::default(),
-                    10,
-                )
+                .count_matching_failed_proactive_summaries(run, main.step, Default::default(), 10)
                 .await?;
             assert_eq!(
                 proactive_count, 2,
                 "foreground summary failure must not be counted as proactive"
             );
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+
+            // Explicit rebuild deletes and reinserts agent_attempts in UUID order;
+            // ordering via agent_session_history.sequence DESC must yield identical counts.
+            store.rebuild(run).await?;
+            let after_rebuild_count = store
+                .count_matching_failed_proactive_summaries(run, main.step, Default::default(), 10)
+                .await?;
+            assert_eq!(
+                after_rebuild_count, 2,
+                "rebuild must preserve exact proactive failure count"
+            );
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((run, main.step))
         })
         .catch_unwind()
         .await;
-        root.shutdown().await?;
-        match res {
-            Ok(r) => r,
+        drop((store, claim));
+        root.close().await?;
+        let (run, main_step) = match res {
+            Ok(r) => r?,
             Err(p) => std::panic::resume_unwind(p),
-        }
+        };
+        // Reopening the database cold must preserve the exact count without Attempt.proactive.
+        let (reopened_root, reopened_store) =
+            fixture_root(_temp.path(), RootOwner::open_existing).await?;
+        let cold_count = reopened_store
+            .count_matching_failed_proactive_summaries(run, main_step, Default::default(), 10)
+            .await?;
+        reopened_root.shutdown().await?;
+        assert_eq!(cold_count, 2);
+        Ok(())
     }
 
     #[tokio::test]
@@ -2921,9 +2936,10 @@ mod tests {
     -> TestResult<()> {
         use crate::reconcile::{Action, CompactionLevel, Live, ProactiveDeferral, next};
         use maka_agent_facts::context::ModelFailureProtocol;
+        use maka_agent_facts::model::error::{ProviderFailure, ProviderFailureReason};
         use maka_plugin_core::operation::OperationCleanup;
 
-        let (_temp, root, store, claim, _, _) = fixture_with_retries(false, Some(2)).await?;
+        let (_temp, root, store, claim, _, _) = fixture_with_retries(false, Some(1)).await?;
         let res = AssertUnwindSafe(async {
             let run = claim.run();
             let view = store.frontier(run).await?;
@@ -3068,6 +3084,208 @@ mod tests {
                 next(&view, &Live::default(), at(), Some(&level), false),
                 Action::PrepareProactiveSummary
             ));
+
+            // 415 -> disable compression -> 429 with retries == 1:
+            // the invalidated 415 must NOT consume the retry budget for the first 429.
+            let due_ms: u64 = 1_700_000_090_000;
+            let rate_limit = serde_json::to_value(ModelFailureProtocol {
+                failure: maka_model::ModelError::Provider(ProviderFailure::new(
+                    ProviderFailureReason::RateLimit,
+                    "slow down",
+                    true,
+                    Some(due_ms),
+                )),
+                transport: None,
+            })?;
+            let mut summary_429_1 = main_plain.clone();
+            summary_429_1.step = StepId::new();
+            summary_429_1.accounting.purpose = ModelPurpose::Summary;
+            let summary_429_1_blob = ContentBlob::json(&summary_429_1)?;
+            let attempt_429_1 = ModelAttemptId::new();
+            append(
+                &store,
+                &claim,
+                vec![
+                    Fact::ProactiveSummaryPrepared {
+                        step: summary_429_1.step,
+                        request: summary_429_1_blob.reference().clone(),
+                        attempt: attempt_429_1,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: attempt_429_1,
+                        upstream: serde_json::Value::Null,
+                    },
+                    Fact::ModelClosed {
+                        attempt: attempt_429_1,
+                        outcome: Outcome::Error,
+                        diagnostic: Some("429 #1".into()),
+                        usage: Default::default(),
+                        protocol: rate_limit.clone(),
+                    },
+                    Fact::ModelCleanupObserved {
+                        attempt: attempt_429_1,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                ],
+                vec![summary_429_1_blob],
+            )
+            .await?;
+
+            // After explicit rebuild as well, only the 1 applicable 429 counts (<= retries=1).
+            store.rebuild(run).await?;
+            let view = store.frontier(run).await?;
+            let level = engine.model_level(&view, &[], false).await?;
+            assert_eq!(
+                level.compaction,
+                CompactionLevel::Deferred {
+                    reason: ProactiveDeferral::RetryBackoff {
+                        not_before: UnixMillis(due_ms as i64),
+                    },
+                    origin: maka_agent_facts::context::SummaryOrigin {
+                        run,
+                        attempt: attempt_429_1,
+                    },
+                    adopt: false,
+                },
+                "invalidated 415 must not consume 429 retry budget"
+            );
+            assert!(matches!(
+                next(
+                    &view,
+                    &Live::default(),
+                    UnixMillis(due_ms as i64),
+                    Some(&level),
+                    false
+                ),
+                Action::PrepareProactiveSummary
+            ));
+
+            // Second 429 exhausts retries == 1, before and after rebuild.
+            let mut summary_429_2 = main_plain.clone();
+            summary_429_2.step = StepId::new();
+            summary_429_2.accounting.purpose = ModelPurpose::Summary;
+            let summary_429_2_blob = ContentBlob::json(&summary_429_2)?;
+            let attempt_429_2 = ModelAttemptId::new();
+            append(
+                &store,
+                &claim,
+                vec![
+                    Fact::ProactiveSummaryPrepared {
+                        step: summary_429_2.step,
+                        request: summary_429_2_blob.reference().clone(),
+                        attempt: attempt_429_2,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: attempt_429_2,
+                        upstream: serde_json::Value::Null,
+                    },
+                    Fact::ModelClosed {
+                        attempt: attempt_429_2,
+                        outcome: Outcome::Error,
+                        diagnostic: Some("429 #2".into()),
+                        usage: Default::default(),
+                        protocol: rate_limit,
+                    },
+                    Fact::ModelCleanupObserved {
+                        attempt: attempt_429_2,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                ],
+                vec![summary_429_2_blob],
+            )
+            .await?;
+            store.rebuild(run).await?;
+            let view = store.frontier(run).await?;
+            let level = engine.model_level(&view, &[], false).await?;
+            assert_eq!(
+                level.compaction,
+                CompactionLevel::Deferred {
+                    reason: ProactiveDeferral::RetryExhausted,
+                    origin: maka_agent_facts::context::SummaryOrigin {
+                        run,
+                        attempt: attempt_429_2,
+                    },
+                    adopt: false,
+                }
+            );
+
+            // Legacy/old provenance without requestCompression must be treated as unknown
+            // (never falsely suppressed by an old 415).
+            let unknown_prov = ContentBlob::json(&serde_json::json!({
+                "resumeModel": null,
+                "compactionRequest": null,
+                "codexPreflight": null,
+                "routeIdentity": "route-same-across-compression",
+                "estimatedInputTokens": 930,
+                "breakdown": maka_agent_facts::context::PreparedContextBreakdown::default(),
+                "modelContext": {
+                    "provider_id": "test-provider",
+                    "context_window": 2000,
+                    "model_context_window": 2000,
+                    "declared_window": 1000
+                },
+                "previousCheckpointId": null
+            }))?;
+            let mut main_unknown = base_main.clone();
+            main_unknown.step = StepId::new();
+            main_unknown.provenance = unknown_prov.reference().clone();
+            let main_unknown_blob = ContentBlob::json(&main_unknown)?;
+            let mut summary_415_again = main_unknown.clone();
+            summary_415_again.step = StepId::new();
+            summary_415_again.accounting.purpose = ModelPurpose::Summary;
+            let summary_415_again_blob = ContentBlob::json(&summary_415_again)?;
+            let attempt_415_again = ModelAttemptId::new();
+            let rejected_415_again = serde_json::to_value(ModelFailureProtocol {
+                failure: maka_model::ModelError::RequestEncodingRejected {
+                    encoding: "zstd".into(),
+                    status: 415,
+                    message: Some("disable request compression".into()),
+                },
+                transport: None,
+            })?;
+            append(
+                &store,
+                &claim,
+                vec![
+                    Fact::StepPrepared {
+                        step: main_unknown.step,
+                        request: main_unknown_blob.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    Fact::ProactiveSummaryPrepared {
+                        step: summary_415_again.step,
+                        request: summary_415_again_blob.reference().clone(),
+                        attempt: attempt_415_again,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: attempt_415_again,
+                        upstream: serde_json::Value::Null,
+                    },
+                    Fact::ModelClosed {
+                        attempt: attempt_415_again,
+                        outcome: Outcome::Error,
+                        diagnostic: Some("415".into()),
+                        usage: Default::default(),
+                        protocol: rejected_415_again,
+                    },
+                    Fact::ModelCleanupObserved {
+                        attempt: attempt_415_again,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                ],
+                vec![unknown_prov, main_unknown_blob, summary_415_again_blob],
+            )
+            .await?;
+            let view = store.frontier(run).await?;
+            let level = engine.model_level(&view, &[], false).await?;
+            assert_eq!(
+                level.compaction,
+                CompactionLevel::Fresh {
+                    prepare: true,
+                    adopt: false,
+                },
+                "missing requestCompression in provenance must be treated as unknown, not matched"
+            );
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         })
         .catch_unwind()

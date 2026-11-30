@@ -101,10 +101,45 @@ fn compaction_options(
 
 pub(crate) struct CountMatchingFailedProactiveSummaries {
     pub run: RunId,
-    pub current_proactive: ModelAttemptId,
     pub main_step: StepId,
     pub options: CompactionOptions,
     pub stop_after: u64,
+}
+
+fn attempt_failure_applies(
+    c: &Connection,
+    run: RunId,
+    attempt: &Attempt,
+    main_provenance: &RequestContextEvidence,
+) -> Result<bool, StoreError> {
+    let protocol: Option<maka_agent_facts::context::ModelFailureProtocol> =
+        if let Some(reference) = &attempt.source_failure {
+            Some(original(c, run, reference)?)
+        } else if let Some(closed) = attempt
+            .closed
+            .as_ref()
+            .filter(|closed| closed.outcome == Outcome::Error)
+            && closed
+                .protocol
+                .get("failure")
+                .is_some_and(|failure| !failure.is_null())
+        {
+            Some(serde_json::from_value(closed.protocol.clone())?)
+        } else {
+            None
+        };
+    let Some(protocol) = protocol else {
+        return Ok(true);
+    };
+    Ok(match &protocol.failure {
+        maka_agent_facts::model::error::ModelError::Cancelled
+        | maka_agent_facts::model::error::ModelError::LocalAuthorization(_)
+        | maka_agent_facts::model::error::ModelError::CleanupUnconfirmed => false,
+        maka_agent_facts::model::error::ModelError::RequestEncodingRejected {
+            encoding, ..
+        } => main_provenance.encoding_matches_compression(encoding),
+        _ => true,
+    })
 }
 
 impl Query for CountMatchingFailedProactiveSummaries {
@@ -117,18 +152,29 @@ impl Query for CountMatchingFailedProactiveSummaries {
         let main_request = request(c, self.run, self.main_step)?;
         let main_provenance: RequestContextEvidence =
             original(c, self.run, &main_request.provenance)?;
+        let namespace_id: Option<i64> = c
+            .prepare_cached(
+                "SELECT n.id FROM agent_run_specs s
+                 JOIN agent_namespaces n ON n.owner=s.owner AND n.session=s.session
+                 WHERE s.run=?1",
+            )?
+            .query_row([self.run.to_string()], |row| row.get(0))
+            .optional()?;
+        let Some(namespace_id) = namespace_id else {
+            return Ok(0);
+        };
         let mut statement = c.prepare_cached(
-            "SELECT body FROM agent_attempts
-             WHERE run=?1
-               AND (json_extract(body,'$.proactive')=1 OR key=?2)
-               AND (json_extract(body,'$.sourceFailure') IS NOT NULL
-                    OR json_extract(body,'$.closed.outcome')='error')
-             ORDER BY rowid DESC",
+            "SELECT a.body
+             FROM agent_session_history h INDEXED BY agent_session_history_kind
+             JOIN agent_attempts a ON a.run=h.run AND a.key=h.attempt
+             WHERE h.namespace_id=?1
+               AND h.kind='proactive_summary_prepared'
+               AND h.run=?2
+               AND (json_extract(a.body,'$.sourceFailure') IS NOT NULL
+                    OR json_extract(a.body,'$.closed.outcome')='error')
+             ORDER BY h.sequence DESC",
         )?;
-        let mut rows = statement.query(params![
-            self.run.to_string(),
-            self.current_proactive.to_string()
-        ])?;
+        let mut rows = statement.query(params![namespace_id, self.run.to_string()])?;
         let mut count = 0u64;
         while let Some(row) = rows.next()? {
             let body: String = row.get(0)?;
@@ -151,6 +197,7 @@ impl Query for CountMatchingFailedProactiveSummaries {
                     &summary_request,
                     &summary_provenance,
                 )
+                && attempt_failure_applies(c, self.run, &attempt, &main_provenance)?
             {
                 count = count.saturating_add(1);
                 if count >= self.stop_after {

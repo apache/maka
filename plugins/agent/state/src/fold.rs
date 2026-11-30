@@ -145,8 +145,6 @@ pub struct Attempt {
     pub retry: Option<Retry>,
     pub private_partial: Option<ContentRef>,
     pub source_failure: Option<ContentRef>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub proactive: bool,
 }
 
 impl Attempt {
@@ -164,14 +162,7 @@ impl Attempt {
             retry: None,
             private_partial: None,
             source_failure: None,
-            proactive: false,
         }
-    }
-
-    fn prepared_proactive(step: StepId) -> Self {
-        let mut attempt = Self::prepared(step);
-        attempt.proactive = true;
-        attempt
     }
 
     /// A context overflow whose partial output, if any, never reached the canonical log,
@@ -1238,8 +1229,7 @@ impl RunView {
                     "run token budget exhausted",
                 )?;
                 self.steps.insert(*step, request.clone());
-                self.attempts
-                    .insert(*attempt, Attempt::prepared_proactive(*step));
+                self.attempts.insert(*attempt, Attempt::prepared(*step));
                 self.proactive_summary = Some(*attempt);
             }
             Fact::ModelTransportSelected { attempt, phase } => {

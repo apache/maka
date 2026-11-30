@@ -142,6 +142,13 @@ impl RequestContextEvidence {
                     .map(|c| &c.provider_id)
     }
 
+    pub fn encoding_matches_compression(&self, encoding: &str) -> bool {
+        matches!(
+            self.request_compression,
+            Some(crate::model::request::RequestCompression::Zstd)
+        ) && encoding.eq_ignore_ascii_case("zstd")
+    }
+
     pub fn same_compaction_input(&self, other: &Self) -> bool {
         self.previous_checkpoint_id == other.previous_checkpoint_id
             && self.compaction_request == other.compaction_request
