@@ -147,8 +147,10 @@ import { ThinkingSlider } from './ThinkingSlider';
 import { DraftQuoteStrip, HistoryQuotes, MessageBody, ReplyActions } from './ChatQuotes';
 import { ChatSheet } from './ChatSheet';
 import { ChatContextLabel, GoalContinuation, GoalSheet } from './GoalSheet';
-import { SideQuestionList } from './ChatSideQuestions';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
+import { ChatFamily, type FamilyTarget } from './ChatFamily';
+import { SideQuestionList } from './ChatSideQuestions';
+import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
   | { kind: 'thinking'; key: string; text: string }
@@ -670,11 +672,13 @@ function InlineInteractionCard(props: {
 export function ChatScreen(
   props: {
     item: ScopedSession;
+    backToChat?: boolean;
     active: Accessor<boolean>;
     onBack: () => void;
   } & (
     | {
         mainChat?: ScopedSession;
+        onFamily: (target: FamilyTarget) => void;
         onOpenProjectFiles: (item: ScopedSession) => void;
         onAskSideQuestion: (request: SideDraftRequest) => void;
         onOpenSideQuestion: (main: ScopedSession, session: AgentSession) => void;
@@ -692,6 +696,7 @@ export function ChatScreen(
           ) => void;
         };
         mainChat?: never;
+        onFamily?: never;
         onOpenProjectFiles?: never;
         onAskSideQuestion?: never;
         onOpenSideQuestion?: never;
@@ -737,6 +742,18 @@ export function ChatScreen(
 
   const session = () => ctrl.observation()?.session ?? props.item.session;
   const side = () => !!session().branch?.side;
+  const familyEnabled = computed(
+    () => !pending && props.active() && activeHostInfo(rootId) != null,
+  );
+  const childrenCatalog = watchRelatedSessions(rootId, sessionId, familyEnabled, 'children');
+  const familyAvailable = computed(
+    () =>
+      familyEnabled() &&
+      Boolean(
+        session().parentSessionId || childrenCatalog.sessions()?.length || childrenCatalog.error(),
+      ),
+  );
+  const familyOpen = signal(false);
   const sessionTitle = () => (sideDraft ? tr('Side Question') : session().title);
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const subtitleLine = () => {
@@ -1539,6 +1556,19 @@ export function ChatScreen(
       const actions = runActions();
       return [
         { id: 'files', label: tr('Files & Changes'), icon: 'folder' },
+        ...(familyAvailable()
+          ? [
+              {
+                id: 'family',
+                label: childrenCatalog.sessions()?.some((s) => s.activity === 'waiting')
+                  ? tr('{title} · Waiting for your response', {
+                      title: tr('Related conversations'),
+                    })
+                  : tr('Related conversations'),
+                icon: 'point.3.connected.trianglepath.dotted',
+              },
+            ]
+          : []),
         ...(ctrl.goal.showEntry()
           ? [
               {
@@ -1579,6 +1609,9 @@ export function ChatScreen(
     switch (id) {
       case 'files':
         return openFiles();
+      case 'family':
+        if (familyAvailable()) familyOpen.set(true);
+        return;
       case 'sides':
         return showAllSides();
       case 'pending':
@@ -1693,7 +1726,7 @@ export function ChatScreen(
         <ScreenHeader
           compact
           title={sessionTitle()}
-          backLabel={sideDraft ? tr('Cancel') : props.mainChat ? tr('Back') : tr('Chats')}
+          backLabel={sideDraft ? tr('Cancel') : props.backToChat ? tr('Back') : tr('Chats')}
           onBack={sideDraft?.busy() ? undefined : props.onBack}
           trailing={sideDraft ? undefined : headerActions()}
         />
@@ -2645,6 +2678,15 @@ export function ChatScreen(
           </InputAccessoryView>
         </If>
 
+        <If when={familyOpen() && familyEnabled()}>
+          <ChatFamily
+            rootId={rootId}
+            session={session()}
+            childrenCatalog={childrenCatalog}
+            onOpen={props.onFamily!}
+            onClose={() => familyOpen.set(false)}
+          />
+        </If>
         <If when={canAskSide() || sideDraft?.uncertain()}>
           <SideQuestionList
             open={sideList() !== null}

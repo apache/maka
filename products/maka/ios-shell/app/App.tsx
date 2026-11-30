@@ -353,10 +353,26 @@ function MainTabShell() {
               return (
                 <ChatScreen
                   item={route.item}
+                  backToChat={chatsNav.routes().indexOf(route) > 1}
                   mainChat={route.main}
                   onBack={() => chatsNav.pop()}
                   active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
                   onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
+                  onFamily={(target) => {
+                    const { rootId, hostName } = route.item;
+                    if (target.kind === 'parent')
+                      openConversation(
+                        rootId,
+                        target.id,
+                        hostName,
+                        findScopedSession(rootId, target.id),
+                      );
+                    else
+                      chatsNav.push({
+                        name: 'chat',
+                        item: scoped(rootId, hostName, target.session),
+                      });
+                  }}
                   onOpenSideQuestion={(main, session) => chatsNav.push(wireSide(main, session))}
                   onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
                 />

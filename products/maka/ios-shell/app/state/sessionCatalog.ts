@@ -37,7 +37,7 @@ export function catalogInput(
     kind: null,
     filter,
     includeArchived: filter === 'archived',
-    rootsOnly: false,
+    rootsOnly: filter === 'all' && scope.kind === 'all',
     scope,
     titleQuery: '',
     position,

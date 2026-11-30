@@ -200,30 +200,26 @@ export const filteredSessions = computed<ScopedSession[]>(() => {
   });
 });
 
-export const needsAttentionSessions = computed<ScopedSession[]>(() =>
-  filteredSessions().filter((item) => item.session.activity === 'waiting'),
+function chatSection({ session }: ScopedSession) {
+  if (session.activity === 'waiting') return 'attention';
+  if (session.activity === 'working' || session.hasActiveChildren) return 'working';
+  return session.pinned ? 'pinned' : 'recent';
+}
+
+export const needsAttentionSessions = computed(() =>
+  filteredSessions().filter((item) => chatSection(item) === 'attention'),
 );
 
-export const workingSessions = computed<ScopedSession[]>(() =>
-  filteredSessions().filter((item) => item.session.activity === 'working'),
+export const workingSessions = computed(() =>
+  filteredSessions().filter((item) => chatSection(item) === 'working'),
 );
 
-export const pinnedSessions = computed<ScopedSession[]>(() =>
-  filteredSessions().filter(
-    (item) =>
-      item.session.pinned &&
-      item.session.activity !== 'waiting' &&
-      item.session.activity !== 'working',
-  ),
+export const pinnedSessions = computed(() =>
+  filteredSessions().filter((item) => chatSection(item) === 'pinned'),
 );
 
-export const recentSessions = computed<ScopedSession[]>(() =>
-  filteredSessions().filter(
-    (item) =>
-      !item.session.pinned &&
-      item.session.activity !== 'waiting' &&
-      item.session.activity !== 'working',
-  ),
+export const recentSessions = computed(() =>
+  filteredSessions().filter((item) => chatSection(item) === 'recent'),
 );
 
 export function findScopedSession(rootId: string, sessionId: string): ScopedSession | undefined {
@@ -284,11 +280,18 @@ export function isBotSession(rootId: string, sessionId: string) {
 }
 
 export function watchSideQuestions(item: ScopedSession, enabled: () => boolean) {
-  const { rootId } = item;
-  const sessionId = item.session.id;
+  return watchRelatedSessions(item.rootId, item.session.id, enabled, 'side_questions');
+}
+
+export function watchRelatedSessions(
+  rootId: string,
+  sessionId: string,
+  enabled: () => boolean,
+  kind: 'children' | 'side_questions',
+) {
   const sessions = signal<AgentSession[] | null>(null);
   const error = signal<string | null>(null);
-  const scope = { kind: 'side_questions', sessionId } as const;
+  const scope = { kind, sessionId } as const;
   const connectedGeneration = computed(() => activeHostInfo(rootId)?.generation);
   effect(() => {
     const generation = connectedGeneration();
@@ -298,13 +301,13 @@ export function watchSideQuestions(item: ScopedSession, enabled: () => boolean) 
     let revision: string | undefined;
     let epoch = 0;
     const report = (cause: unknown) => {
-      console.warn('Could not load side questions', cause);
-      error.set(tr('Could not load side questions'));
+      console.warn('Could not load related conversations', kind, cause);
+      error.set(kind === 'children' ? errorMessage(cause) : tr('Could not load side questions'));
     };
     const stop = watchHost<AgentSessionPage>(
       rootId,
       generation,
-      'sides:' + rootId + ':' + ++subSeq,
+      kind + ':' + rootId + ':' + ++subSeq,
       'catalog',
       catalogInput('all', undefined, scope),
       (page) => {
@@ -317,9 +320,15 @@ export function watchSideQuestions(item: ScopedSession, enabled: () => boolean) 
           (catalog) => {
             if (!catalog || !current()) return;
             sessions.set(
-              catalog.sessions.filter(
-                (session) => session.branch?.side && session.branch.sessionId === sessionId,
-              ),
+              kind === 'children'
+                ? catalog.sessions
+                    .filter((s) => !s.branch?.side)
+                    .sort(
+                      (a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0) || a.id.localeCompare(b.id),
+                    )
+                : catalog.sessions.filter(
+                    (s) => s.branch?.side && s.branch.sessionId === sessionId,
+                  ),
             );
             error.set(null);
           },
