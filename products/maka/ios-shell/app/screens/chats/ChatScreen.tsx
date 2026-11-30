@@ -842,6 +842,17 @@ export function ChatScreen(
   ) => {
     if (!props.active() || composing() || (sideDraft ? !sideDraft.canSend() : !ctrl.canDeliver()))
       return;
+    const command =
+      delivery === 'steer' &&
+      !sideDraft &&
+      !ctrl.isRoom() &&
+      matchComposerCommand(composerCommands(), composerText());
+    if (command) {
+      editComposer('');
+      inputRef?.blur();
+      command.found.run();
+      return;
+    }
     if (sideDraft) void sideDraft.submit();
     else
       void ctrl.sendMessage(delivery, target).then((sent) => {
@@ -856,13 +867,9 @@ export function ChatScreen(
   cleanup(unbindComposerSend);
   const bindComposerSend = () => {
     unbindComposerSend();
-    unbindSend = keymap.bind(
-      'mod+enter',
-      () => {
-        if (props.active()) send('steer', ctrl.runTarget() ?? undefined);
-      },
-      { when: 'always' },
-    );
+    unbindSend = keymap.bind('mod+enter', () => send('steer', ctrl.runTarget() ?? undefined), {
+      when: 'always',
+    });
   };
 
   const runActions = () => {
@@ -1919,18 +1926,7 @@ export function ChatScreen(
       const action = primaryAction();
       switch (action.kind) {
         case 'send':
-          if (action.enabled) {
-            const command =
-              !sideDraft &&
-              !ctrl.isRoom() &&
-              !composing() &&
-              matchComposerCommand(composerCommands(), composerText());
-            if (command) {
-              editComposer('');
-              inputRef?.blur();
-              command.found.run();
-            } else send('steer', action.run ?? undefined);
-          }
+          if (action.enabled) send('steer', action.run ?? undefined);
           break;
         case 'stop':
           void ctrl.stopRun(action.run);

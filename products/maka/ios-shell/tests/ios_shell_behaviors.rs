@@ -3376,6 +3376,7 @@ impl ComposerDockFixture {
                     history_tx.send(()).unwrap();
                     return;
                 }
+                "gitWorkspaceDiff" => json!({"patch":"","truncated":false,"skippedFiles":0}),
                 "skillCandidates" => {
                     assert_eq!(data["rootId"], "root");
                     assert_eq!(data["input"]["backend"], backend);
@@ -4961,6 +4962,26 @@ async fn continuation_rechecks_the_entire_observed_backend_before_submitting() {
     // not model resolution or a mutation using the previous preference.
     verify_continue(&mut fx, &backend).await;
     assert!(fx.calls.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_commands_open_files_locally_from_send_and_command_return() {
+    for keyboard in [false, true] {
+        let mut fx = ComposerDockFixture::start(Value::Null, dock_model(), empty_queue()).await;
+        fx.app
+            .type_text("label:Message composer", "/files")
+            .unwrap();
+        if keyboard {
+            fx.app.press_key("mod+enter").unwrap();
+        } else {
+            fx.app.press("label:Send message").unwrap();
+        }
+        fx.app.wait_for("text:No uncommitted changes").unwrap();
+        assert!(
+            fx.calls.try_recv().is_err(),
+            "/files reached the Host send path"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
