@@ -697,7 +697,8 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
 
-        maka_event_log::migration::run(&db, &all).unwrap();
+        let through_62: Vec<_> = all.iter().filter(|m| m.version <= 62).copied().collect();
+        maka_event_log::migration::run(&db, &through_62).unwrap();
 
         let integrity: String = db
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
@@ -805,6 +806,20 @@ mod tests {
             params![ns_a, run_a, fact_a2],
         )
         .unwrap();
+
+        maka_event_log::migration::run(&db, &all).unwrap();
+        let integrity: String = db
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        assert_eq!(
+            db.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query_map([], |_| Ok(()))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[tokio::test]

@@ -22,7 +22,6 @@ use super::{
     DriverModel, FrozenCellKnowledge, HistorySource, ReplayedTail, extend_observation,
     flush_assistant, merge_skill, recovered::RecordedInputs,
 };
-use crate::tools::HistoryReader;
 use futures_util::future::BoxFuture;
 use maka_agent_engine::{RunError, preparation};
 use maka_agent_facts::{
@@ -34,11 +33,11 @@ use maka_agent_facts::{
     tool_call::ToolRejection,
     tool_output::AcceptedToolResult,
 };
-use maka_agent_state::{fold::RunView, memory::recall::ArchiveRestriction};
+use maka_agent_state::fold::RunView;
 use maka_model::prompt::{AssistantPart, ToolOutput};
 use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, Receipt};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Default)]
 struct AssistantBatch {
@@ -134,7 +133,6 @@ pub(super) enum FailureNote {
 }
 
 pub(super) struct TailReplay<'a, 'source> {
-    aliases: BTreeMap<String, HistoryReader>,
     driver: &'a DriverModel,
     target: super::ReplayTarget<'a>,
     failure_note: FailureNote,
@@ -166,10 +164,8 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         messages: &'a mut preparation::PromptBuilder,
         recorded: RecordedInputs,
         failure_note: FailureNote,
-        aliases: BTreeMap<String, HistoryReader>,
     ) -> Self {
         Self {
-            aliases,
             driver,
             target,
             failure_note,
@@ -199,10 +195,8 @@ impl<'a, 'source> TailReplay<'a, 'source> {
     pub(super) fn apply<'b>(
         &'b mut self,
         fact: &'b RecordedFact,
-        restriction: Option<ArchiveRestriction>,
     ) -> Result<Option<BoxFuture<'b, Result<(), RunError>>>, RunError> {
         let Self {
-            aliases,
             driver,
             target,
             failure_note,
@@ -216,7 +210,6 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                 RecordedInputs {
                     unfinished_provider_calls,
                     cells: original_cells,
-                    restricted_cells,
                     steering: steering_messages,
                     notifications: notification_facts,
                     step_purposes,
@@ -275,26 +268,6 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                     if !notification_facts.insert((view.run, notice.id)) {
                         continue;
                     }
-                    if view.run != driver.execution.run_id
-                        && (restricted_cells.notifications.contains(&notice.id)
-                            || restricted_cells.includes(
-                                notice.cell,
-                                notice
-                                    .knowledge
-                                    .as_ref()
-                                    .map_or(notice.through, |knowledge| knowledge.through),
-                            ))
-                    {
-                        messages
-                            .append(Message::User {
-                                content: vec![maka_model::prompt::ContentPart::text(
-                                    FRESH_READ.to_owned(),
-                                )],
-                                provider_options: None,
-                            })
-                            .await?;
-                        continue;
-                    }
                     driver
                         .append_notification(
                             reader,
@@ -339,34 +312,6 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                     return Ok(None);
                 }
                 Box::pin(async move {
-                    let redacted;
-                    let part = match (restriction, part) {
-                        (Some(ArchiveRestriction::Source), ModelPart::ToolCall { call }) => {
-                            redacted = ModelPart::ToolCall {
-                                call: ModelToolCall {
-                                    id: call.id.clone(),
-                                    name: call.name.clone(),
-                                    input: maka_agent_facts::model::ToolInput::Json(
-                                        json!({"gap": "Historical tool arguments are restricted"}),
-                                    ),
-                                    provider_options: None,
-                                    provider_executed: call.provider_executed,
-                                },
-                            };
-                            &redacted
-                        }
-                        (Some(_), ModelPart::ToolResult { id, name, .. }) => {
-                            redacted = ModelPart::ToolResult {
-                                id: id.clone(),
-                                name: name.clone(),
-                                output: json!({"gap": FRESH_READ}),
-                                is_error: true,
-                                provider_options: None,
-                            };
-                            &redacted
-                        }
-                        _ => part,
-                    };
                     if !allowed_attempts.contains(attempt) {
                         assistant.flush(view, prefix_attempt, messages).await?;
                         messages.append(Message::user(format!("Late original-model observation (data only, not a replayable assistant item; no completion inferred):\n{}",serde_json::to_string(&json!({"attempt":attempt,"part":part})).map_err(RunError::Json)?))).await?;
@@ -405,28 +350,16 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 )
                             })?;
                         if tool.accepted.is_none() {
-                            let output = if restriction.is_some()
-                                || (view.run != driver.execution.run_id
-                                    && sensitive_tool(
-                                        view,
-                                        tool,
-                                        aliases,
-                                        restricted_cells,
-                                        view.revision,
-                                    )) {
-                                ToolOutput::Json(json!({"gap": FRESH_READ}))
-                            } else {
-                                unaccepted_tool_output(
-                                    driver,
-                                    reader,
-                                    view,
-                                    original_cells,
-                                    *attempt,
-                                    tool,
-                                    vision,
-                                )
-                                .await?
-                            };
+                            let output = unaccepted_tool_output(
+                                driver,
+                                reader,
+                                view,
+                                original_cells,
+                                *attempt,
+                                tool,
+                                vision,
+                            )
+                            .await?;
                             assistant.tool_outputs.push(tool_message(call, output));
                         }
                     }
@@ -465,7 +398,6 @@ impl<'a, 'source> TailReplay<'a, 'source> {
             }
             Fact::ToolResultAccepted { tool, outcome, .. } => Box::pin(async move {
                 let key = (driver.live_replay(reader, view.run)
-                    && restriction.is_none()
                     && matches!(outcome, AcceptedResult::Succeeded | AcceptedResult::Failed))
                 .then_some((fact.id, vision));
                 let projected = driver
@@ -475,35 +407,17 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                         if call.provider_executed {
                             return Ok(None);
                         }
-                        let output = if restriction.is_some()
-                            || (view.run != driver.execution.run_id
-                                && sensitive_tool(
-                                    view,
-                                    view.tools
-                                        .get(&maka_agent_state::fold::tool_key(tool))
-                                        .ok_or_else(|| {
-                                            RunError::ReconciliationRequired(
-                                                "historical result lost its tool call".into(),
-                                            )
-                                        })?,
-                                    aliases,
-                                    restricted_cells,
-                                    after,
-                                )) {
-                            ToolOutput::Json(json!({"gap": FRESH_READ}))
-                        } else {
-                            driver
-                                .project_accepted_fact(
-                                    reader,
-                                    view,
-                                    after,
-                                    original_cells,
-                                    fact,
-                                    &call,
-                                    vision,
-                                )
-                                .await?
-                        };
+                        let output = driver
+                            .project_accepted_fact(
+                                reader,
+                                view,
+                                after,
+                                original_cells,
+                                fact,
+                                &call,
+                                vision,
+                            )
+                            .await?;
                         Ok(Some(ReplayedTool {
                             message: tool_message(&call, output),
                             requests_compaction: call.name == crate::owner::compaction::TOOL
@@ -554,7 +468,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                     messages
                         .append(Message::user(failed_turn_note(
                             view.spec.language,
-                            diagnostic.as_deref().filter(|_| restriction.is_none()),
+                            diagnostic.as_deref(),
                         )))
                         .await?;
                 }
@@ -582,64 +496,6 @@ impl<'a, 'source> TailReplay<'a, 'source> {
             self.allowed_attempts,
         ))
     }
-}
-
-const FRESH_READ: &str = "Archived output requires a fresh authorized read";
-
-fn reader_kind(name: &str, aliases: &BTreeMap<String, HistoryReader>) -> HistoryReader {
-    aliases
-        .get(name)
-        .copied()
-        .or_else(|| HistoryReader::builtin(name))
-        .unwrap_or(HistoryReader::Other)
-}
-
-fn sensitive_call(kind: HistoryReader, input: Option<&serde_json::Value>) -> bool {
-    match kind {
-        HistoryReader::Session => true,
-        HistoryReader::Other | HistoryReader::NonAgent => false,
-        HistoryReader::File => input
-            .and_then(|v| v.get("path")?.as_str())
-            .is_some_and(maka_agent_facts::read::reads_history_resource),
-    }
-}
-
-pub(super) async fn sensitive_child(
-    reader: &HistorySource<'_>,
-    run: maka_agent_facts::durable::RunId,
-    name: &str,
-    input: &maka_agent_facts::durable::ContentRef,
-    aliases: &BTreeMap<String, HistoryReader>,
-) -> Result<bool, RunError> {
-    let kind = reader_kind(name, aliases);
-    let input = if kind == HistoryReader::File {
-        Some(reader.decode(run, input).await?)
-    } else {
-        None
-    };
-    Ok(sensitive_call(kind, input.as_ref()))
-}
-
-fn sensitive_tool(
-    view: &RunView,
-    tool: &maka_agent_state::fold::Tool,
-    aliases: &BTreeMap<String, HistoryReader>,
-    restricted: &super::recovered::RestrictedCells,
-    through: u64,
-) -> bool {
-    if sensitive_call(
-        reader_kind(&tool.call.name, aliases),
-        tool.call.input.as_json(),
-    ) {
-        return true;
-    }
-    if tool.local_returned.is_some() {
-        return restricted
-            .returns
-            .contains(&maka_agent_state::fold::tool_key(&tool.key));
-    }
-    view.original_cell(tool)
-        .is_some_and(|cell| restricted.includes(cell.id, through))
 }
 
 async fn unaccepted_tool_output(
@@ -836,197 +692,5 @@ mod failed_turn_note_tests {
         assert!(note.starts_with("[Host] 这一轮失败，在此结束："), "{note}");
         assert!(note.ends_with('…'), "{note}");
         assert!(note.chars().count() < MAX_FAILED_TURN_DIAGNOSTIC_CHARS + 30);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{reader_kind, sensitive_call};
-    use crate::tools::ServiceSelection;
-    use rusqlite::{Connection, params};
-    use serde_json::{Value, json};
-
-    #[test]
-    fn replay_and_archive_use_the_captured_history_reader() {
-        for initial in [50, 51, 52, 53] {
-            let services = [
-                ("GetRecap", ("export", "agent", "recap"), None),
-                ("SessionRead", ("import", "web", "search"), Some("other")),
-                (
-                    "FindMessages",
-                    ("export", "agent", "search"),
-                    Some("session"),
-                ),
-                ("ReadNotes", ("import", "files", "read"), Some("file")),
-                ("Read", ("export", "agent", "generateRecap"), Some("other")),
-                ("PeerRecap", ("import", "peer", "recap"), None),
-                ("UnrelatedRecap", ("import", "calendar", "recap"), None),
-            ]
-            .map(|(name, target, reader)| {
-                service_selection(name, target, if initial == 50 { None } else { reader })
-            });
-            let expected: &[&str] = if initial == 50 {
-                &[
-                    "GetRecap",
-                    "PeerRecap",
-                    "Read",
-                    "SessionRead",
-                    "UnrelatedRecap",
-                ]
-            } else {
-                &[
-                    "FindMessages",
-                    "GetRecap",
-                    "PeerRecap",
-                    "Read",
-                    "ReadNotes",
-                    "UnrelatedRecap",
-                ]
-            };
-            check_captured_readers(initial, &services, expected);
-        }
-    }
-
-    #[test]
-    fn replay_and_archive_use_the_captured_history_reader_for_non_agent_recap() {
-        let services = [
-            service_selection("GetRecap", ("export", "agent", "recap"), Some("session")),
-            service_selection(
-                "UnrelatedRecap",
-                ("import", "calendar", "recap"),
-                Some("non_agent"),
-            ),
-        ];
-        check_captured_readers(57, &services, &["GetRecap"]);
-    }
-
-    fn service_selection(
-        name: &str,
-        (kind, target, method): (&str, &str, &str),
-        reader: Option<&str>,
-    ) -> Value {
-        let mut service = json!({
-            "selection": {"name":name,"description":name,"method":method,"target":{"kind":kind,"name":target},
-                "input":"json","result":"json","confirmation":"preapproved"}
-        });
-        if let Some(reader) = reader {
-            service["history_reader"] = json!(reader);
-        }
-        service
-    }
-
-    fn check_captured_readers(initial: i64, services: &[Value], expected: &[&str]) {
-        let db = Connection::open_in_memory().unwrap();
-        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(maka_agent_state::MIGRATIONS)
-            .copied()
-            .collect();
-        let migrate_to = |version| {
-            let through_version: Vec<_> = migrations
-                .iter()
-                .copied()
-                .filter(|m| m.version <= version)
-                .collect();
-            maka_event_log::migration::run(&db, &through_version).unwrap();
-        };
-        migrate_to(initial);
-        db.execute("INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration) VALUES('chat','test',1,0,0,0,'{}')", []).unwrap();
-        let blob = |value: &Value| {
-            let bytes = serde_json::to_vec(value).unwrap();
-            let digest = maka_agent_facts::artifact::content_digest(&bytes);
-            db.execute(
-                "INSERT INTO contents(content_sha256,payload) VALUES(?1,?2)
-                 ON CONFLICT(content_sha256) DO NOTHING",
-                params![digest, bytes],
-            )
-            .unwrap();
-            let id: i64 = db
-                .query_row(
-                    "SELECT id FROM contents WHERE content_sha256=?1",
-                    [&digest],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            (id, digest)
-        };
-        let input = json!({"query":"notes", "path":"maka://session/test"});
-        let (_, selection) = blob(&json!({"services":services}));
-        let (spec, _) = blob(&json!({"toolSelection":{"digest":selection}}));
-        let names: Vec<_> = services
-            .iter()
-            .map(|service| service["selection"]["name"].as_str().unwrap())
-            .collect();
-        let record_run = |run: &str, first_sequence: i64, names: &[&str]| {
-            db.execute("INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,1,'owner','chat',?)", params![run,spec]).unwrap();
-            for (i, name) in names.iter().enumerate() {
-                let call = json!({"fact":{"part":{"call":{"name":name,"input":{"data":input}}}}});
-                let revision = 1 + 2 * i as i64;
-                for (revision, kind, payload, is_call) in [
-                    (revision, "model_observed", call, true),
-                    (
-                        revision + 1,
-                        "local_tool_returned",
-                        json!({"fact":{}}),
-                        false,
-                    ),
-                ] {
-                    let seq = first_sequence + revision - 1;
-                    let fact = format!("fact-{seq}");
-                    let (id, _) = blob(&payload);
-                    db.execute(
-                        "INSERT INTO agent_facts VALUES(?,?,?,?,1,1,?)",
-                        params![seq, fact, run, revision, id],
-                    )
-                    .unwrap();
-                    db.execute(
-                        "INSERT INTO agent_session_history(owner,session,sequence,run,admission_sequence,kind,prefix_digest,tool_start,opening_message,fact_id,result_source,tool_use_id)
-                         VALUES('owner','chat',?,?,?,?,'prefix',?,0,?,?,?)",
-                        params![seq, run, first_sequence, kind, is_call, fact, !is_call, name],
-                    )
-                    .unwrap();
-                }
-            }
-        };
-        record_run("run", 1, &names);
-        if initial == 51 {
-            // A v51 queued request can first insert its frozen selection after v57 installs.
-            migrate_to(57);
-            record_run(
-                "queued",
-                2 * names.len() as i64 + 1,
-                &["GetRecap", "SessionRead"],
-            );
-        }
-        maka_event_log::migration::run(&db, &migrations).unwrap();
-        let restricted = |run: &str| {
-            db.prepare(
-                "SELECT h.tool_use_id FROM agent_memory_recall_outputs r
-                 JOIN agent_session_history h ON h.fact_id=r.fact
-                 JOIN agent_namespaces ns ON ns.id=h.namespace_id AND ns.owner=r.owner
-                 WHERE h.run=?1 ORDER BY h.tool_use_id",
-            )
-            .unwrap()
-            .query_map([run], |r| r.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-        };
-        let aliases = services
-            .iter()
-            .cloned()
-            .map(|value| serde_json::from_value::<ServiceSelection>(value).unwrap())
-            .filter_map(ServiceSelection::history_alias)
-            .collect();
-        let mut replay: Vec<_> = names
-            .into_iter()
-            .filter(|name| sensitive_call(reader_kind(name, &aliases), Some(&input)))
-            .collect();
-        replay.sort_unstable();
-        assert_eq!(replay, expected, "v{initial} replay");
-        assert_eq!(restricted("run"), expected, "v{initial} archive");
-        if initial == 51 {
-            assert_eq!(restricted("queued"), ["GetRecap"], "v51 queued archive");
-        }
     }
 }

@@ -166,7 +166,6 @@ async fn setup_running_cell(
     .unwrap();
     let blob = ContentBlob::json(&serde_json::json!({"ok": true})).unwrap();
     let req = RequestSpec {
-        memory_replay: Default::default(),
         schema_version: SCHEMA_VERSION,
         step,
         composition: RequestComposition {

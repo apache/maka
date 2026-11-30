@@ -81,14 +81,10 @@ impl Query for ReadFind {
         check(&stop)?;
         query::checked_cut(c, &store, &cut)?;
         let mut work = FindWork::default();
-        find_index(c, &store.key()?, &cut, input, &stop, 0, None, &mut work).map(|(page, _)| page)
+        find_index(c, &store.key()?, &cut, input, &stop, 0, &mut work).map(|(page, _)| page)
     }
 }
 /// Callers validate their own real scoped cut before entering this shared index.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The verified section cut, reader and shared work budget come from the enclosing history search"
-)]
 pub(crate) fn find_index(
     c: &Connection,
     owner_key: &str,
@@ -96,7 +92,6 @@ pub(crate) fn find_index(
     input: Find,
     stop: &CancellationToken,
     min_admission: u64,
-    reader: Option<&RunOwner>,
     work: &mut FindWork,
 ) -> Result<(FindPage, Option<RowPosition>), StoreError> {
     if input.query.is_empty()
@@ -215,7 +210,7 @@ pub(crate) fn find_index(
             "agent_recall_messages d"
         };
         let mut statement = c.prepare_cached(&format!(
-            r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),octet_length(d.body)),h.fact_id FROM {source}
+            r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),octet_length(d.body)) FROM {source}
              CROSS JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
              WHERE d.namespace_id=?1 AND d.sequence<=?2 AND (d.sequence,d.ordinal)>(?3,?4)
                AND h.admission_sequence>?5 AND (d.body_ref_sequence IS NULL OR d.body_ref_sequence>?2){visible} AND d.role<>'"compaction"'
@@ -246,7 +241,6 @@ pub(crate) fn find_index(
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
                     ))
                 },
             )?
@@ -258,7 +252,6 @@ pub(crate) fn find_index(
             sequence: i64,
             ordinal: i64,
             size: i64,
-            fact: String,
         },
         Unsealed(index::ExternalSegmentHeader),
     }
@@ -273,12 +266,11 @@ pub(crate) fn find_index(
         }
     }
     let mut entries = Vec::with_capacity(headers.len() + unsealed.len());
-    for (sequence, ordinal, size, fact) in headers {
+    for (sequence, ordinal, size) in headers {
         entries.push(FindEntry::Indexed {
             sequence,
             ordinal,
             size,
-            fact,
         });
     }
     for seg in unsealed {
@@ -293,37 +285,13 @@ pub(crate) fn find_index(
     for entry in &entries {
         let _ = entry.sort_key()?;
     }
-    let restrictions = if let Some(owner) = reader {
-        let mut keys = Vec::with_capacity(entries.len());
-        for (i, entry) in entries.iter().enumerate() {
-            match entry {
-                FindEntry::Indexed { ordinal, fact, .. } => {
-                    keys.push((
-                        i,
-                        crate::sql::identity(fact.clone())?,
-                        unsigned(*ordinal)?,
-                        None,
-                    ));
-                }
-                FindEntry::Unsealed(seg) => {
-                    keys.push((i, seg.fact, 0, None));
-                    if seg.tail_end_fact != seg.fact {
-                        keys.push((i, seg.tail_end_fact, 0, None));
-                    }
-                }
-            }
-        }
-        crate::memory::recall::indexed_spans(c, owner, &keys, &[])?
-    } else {
-        BTreeMap::new()
-    };
     let mut matches = vec![];
     let mut next_after = None;
     let mut position = input.after;
     let mut statement = c.prepare_cached(
         "SELECT body,fields_json,body_ref_sequence,body_ref_start,body_ref_end FROM agent_recall_messages WHERE namespace_id=? AND sequence=? AND ordinal=?"
     )?;
-    for (index, entry) in entries.into_iter().enumerate() {
+    for entry in entries {
         check(stop)?;
         match entry {
             FindEntry::Indexed {
@@ -356,15 +324,6 @@ pub(crate) fn find_index(
                     }
                     body = index::resolve_body_ref(c, ns_id, seq, ref_seq, ref_start, ref_end)?;
                 }
-                if let Some(spans) = restrictions.get(&index) {
-                    if spans.iter().any(|&(a, b)| a == 0 && b >= body.len() as u64) {
-                        continue;
-                    }
-                    crate::memory::recall::mask(&mut body, 0, spans);
-                    if body.is_empty() {
-                        continue;
-                    }
-                }
                 for span in fields {
                     if span.internal && !input.include_internal {
                         continue;
@@ -393,20 +352,11 @@ pub(crate) fn find_index(
                 };
                 position = Some(locator);
 
-                let Some(delta) = index::hydrate_external_segment(c, ns_id, &seg, None, None, &[])?
+                let Some(delta) = index::hydrate_external_segment(c, ns_id, &seg, None, None)?
                 else {
                     continue;
                 };
-                let mut body = delta.body;
-                if let Some(spans) = restrictions.get(&index) {
-                    if spans.iter().any(|&(a, b)| a == 0 && b >= body.len() as u64) {
-                        continue;
-                    }
-                    crate::memory::recall::mask(&mut body, 0, spans);
-                    if body.is_empty() {
-                        continue;
-                    }
-                }
+                let body = delta.body;
                 let field = if delta.is_thinking {
                     Field::Thinking
                 } else {
