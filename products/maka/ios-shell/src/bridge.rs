@@ -36,7 +36,7 @@ use std::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{Mutex, oneshot, watch},
+    sync::{Mutex, Semaphore, oneshot, watch},
     task::AbortHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -201,6 +201,7 @@ struct Pending {
 }
 
 struct ActiveHost {
+    image_slots: Arc<Semaphore>,
     id: u64,
     info: Value,
     calls: RemoteCallHandle,
@@ -797,11 +798,28 @@ impl Bridge {
             }
             "ios.hostQuery" => {
                 let rpc = read_only_rpc(data)?;
-                let (root, id, calls) = self.calls(&rpc).await?;
-                let value = calls
-                    .query(&rpc.endpoint, &rpc.method, rpc.input)
-                    .await
-                    .map_err(error)?;
+                let (root, id, calls, image) = {
+                    let state = self.state.lock().await;
+                    let (root, active) = Self::target(&state, &rpc)?;
+                    let image = (rpc.endpoint == "agent" && rpc.method == "attachmentImage")
+                        .then(|| (active.image_slots.clone(), active.retired.clone()));
+                    (root.clone(), active.id, active.calls.clone(), image)
+                };
+                let query = calls.query(&rpc.endpoint, &rpc.method, rpc.input);
+                let value = if let Some((slots, retired)) = image {
+                    // Bound actual remote streams across overlapping/replaced previews.
+                    // A JS host.call timeout alone doesn't drop the native query.
+                    tokio::select! {
+                        biased;
+                        _ = retired.cancelled() => return Err("remote Host changed during the call".into()),
+                        result = tokio::time::timeout(Duration::from_secs(30), async {
+                            let _slot = slots.acquire().await.expect("image slots never close");
+                            query.await
+                        }) => result.map_err(|_| "attachment image query timed out")?,
+                    }
+                } else {
+                    query.await
+                }.map_err(error)?;
                 self.check_active(&root, id).await?;
                 Ok(json!({"value": value}))
             }
@@ -1524,6 +1542,7 @@ impl Bridge {
             state.connections.insert(
                 root.into(),
                 ActiveHost {
+                    image_slots: Arc::new(Semaphore::new(4)),
                     id,
                     calls: connection.call_handle(),
                     receipt_scope,
@@ -2236,6 +2255,48 @@ mod tests {
     ) -> Value {
         let _prefix = ws.next().await.unwrap().unwrap();
         serde_json::from_slice(&ws.next().await.unwrap().unwrap().into_data()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stalled_image_pages_do_not_use_another_connections_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let attached =
+            HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current()).unwrap();
+        let bridge = &attached.bridge;
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (ga, sa, _aa) = progress_host(bridge, &a, "a").await;
+            let (gb, sb, _ab) = progress_host(bridge, &b, "b").await;
+            let read = |root: &str, generation, offset| bridge.dispatch("ios.hostQuery", json!({
+                "rootId":root,"generation":generation,"endpoint":"agent","method":"attachmentImage",
+                "input":{"sessionId":"chat","source":{"kind":"uploaded","id":"photo"},"offset":offset}
+            }));
+            let finish = json!({"kind":"finished","result":{"Ok":"page"},"cleanup":{"Ok":null}});
+            let (pages, ()) = tokio::join!(
+                futures_util::future::join_all((0..5).map(|n| read("a", ga, n * 32768))),
+                async {
+                    let mut held = Vec::new();
+                    for _ in 0..4 {
+                        held.push(open_rpc(&a, sa).await.1);
+                    }
+                    let (page, ()) = tokio::join!(read("b", gb, 0), async {
+                        let (_, mut b_page) = open_rpc(&b, sb).await;
+                        send_frame(&mut b_page, finish.clone()).await;
+                    });
+                    assert_eq!(page.unwrap()["value"], "page");
+                    assert!(futures_util::poll!(Box::pin(a.accept())).is_pending());
+                    send_frame(held.last_mut().unwrap(), finish.clone()).await;
+                    let (_, mut last) = open_rpc(&a, sa).await;
+                    send_frame(&mut last, finish.clone()).await;
+                    for stream in &mut held[..3] {
+                        send_frame(stream, finish.clone()).await;
+                    }
+                },
+            );
+            assert!(pages.into_iter().all(|page| page.unwrap()["value"] == "page"));
+        }).await.unwrap();
     }
 
     #[tokio::test]

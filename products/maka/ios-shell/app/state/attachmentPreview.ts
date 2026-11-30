@@ -65,6 +65,8 @@ function sourceKey(source: AgentAttachmentImageSource, fenced = true) {
   }
 }
 
+const pageWindow = 4;
+
 type Download = {
   data?: {
     digest: string;
@@ -133,10 +135,18 @@ function queryImagePage(
   rootId: string,
   sessionId: string,
   source: AgentAttachmentImageSource,
+  epoch: number,
   offset: number,
 ) {
   const input = { sessionId, source, offset } satisfies AgentAttachmentImageRead;
-  return hostQuery<AgentAttachmentImagePage>('agent', 'attachmentImage', input, undefined, rootId);
+  return hostQuery<AgentAttachmentImagePage>(
+    'agent',
+    'attachmentImage',
+    input,
+    undefined,
+    rootId,
+    epoch,
+  );
 }
 
 async function readImage(
@@ -145,26 +155,43 @@ async function readImage(
   source: AgentAttachmentImageSource,
   first: AgentAttachmentImagePage,
   download: Download,
+  epoch: number,
   current: () => boolean,
 ) {
   const expectedSource = JSON.stringify(sourceKey(source));
   let offset = 0;
-  for (let pages = 1; current(); pages++) {
-    const page = pages === 1 ? first : await queryImagePage(rootId, sessionId, source, offset);
-    if (!current()) return;
-
-    offset = acceptPage(download, page, expectedSource, offset);
-    const { bytes, digest, mimeType, hash } = download.data!;
-    if (offset === bytes.length) {
-      if ('sha256:' + hash.digest('hex') !== digest)
-        throw new Error('Attachment image digest mismatch');
-      return new Blob([bytes], { type: mimeType });
+  let pages = 0;
+  let shortened = false;
+  let batch = [first];
+  while (current()) {
+    for (const page of batch) {
+      const before = offset;
+      offset = acceptPage(download, page, expectedSource, offset);
+      const { bytes, digest, mimeType, hash } = download.data!;
+      if (offset === bytes.length) {
+        if ('sha256:' + hash.digest('hex') !== digest)
+          throw new Error('Attachment image digest mismatch');
+        return new Blob([bytes], { type: mimeType });
+      }
+      if (++pages >= Math.ceil(bytes.length / pageBytes) + 64)
+        throw new Error('Attachment image exceeded its page budget');
+      // The Host may shorten a page to fit the envelope. Restart at the
+      // actual end, not the next speculative offset; never hash across a gap.
+      if (offset - before !== pageBytes) {
+        shortened = true;
+        break;
+      }
     }
-    // The Host can shorten a page to fit its envelope, but an image should
-    // not take arbitrarily many round trips just because each page advances.
-    if (pages >= Math.ceil(bytes.length / pageBytes) + 64) {
-      throw new Error('Attachment image exceeded its page budget');
-    }
+    const start = offset;
+    const count = Math.min(
+      shortened ? 1 : pageWindow,
+      Math.ceil((first.totalBytes - start) / pageBytes),
+    );
+    batch = await Promise.all(
+      Array.from({ length: count }, (_, i) =>
+        queryImagePage(rootId, sessionId, source, epoch, start + i * pageBytes),
+      ),
+    );
   }
 }
 
@@ -234,11 +261,11 @@ export function createAttachmentPreview(
     const download: Download = {};
     downloading = download;
     state.set({ request: preview, kind: 'loading' });
-    // A Host query doesn't expose an abort handle. Stop at the in-flight
-    // page and discard its reply (including when reopening the same image).
+    // A Host query doesn't expose an abort handle. Stop after the in-flight
+    // window and discard its replies (including when reopening the same image).
     const current = () => downloading === download && active() && generation() === epoch;
     try {
-      const input = await queryImagePage(rootId, sessionId, location.source, 0);
+      const input = await queryImagePage(rootId, sessionId, location.source, epoch, 0);
       if (!current()) return;
       const { page } = decodePage(input, expectedSource, 0);
       // A newer history fence must authorize this address again. Matching content
@@ -262,7 +289,15 @@ export function createAttachmentPreview(
       ) {
         evict(cache.keys().next().value!);
       }
-      const blob = await readImage(rootId, sessionId, location.source, page, download, current);
+      const blob = await readImage(
+        rootId,
+        sessionId,
+        location.source,
+        page,
+        download,
+        epoch,
+        current,
+      );
       if (!blob || !current()) return;
       const url = URL.createObjectURL(blob);
       cache.set(key, {
