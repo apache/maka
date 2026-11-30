@@ -249,7 +249,7 @@ function Detail(props: { owner: SkillSettingsOwner }) {
                       })}
                       tone="danger"
                       disabled={disabled()}
-                      onPress={() => owner.deleting.set(entry)}
+                      onPress={() => owner.confirmDelete(entry)}
                     />
                   </If>
                 </SettingsSection>
@@ -347,7 +347,7 @@ function Removal(props: { owner: SkillSettingsOwner }) {
       destructive
       disabled={owner.busy() || owner.loading()}
       onConfirm={() => owner.manage({ entry: entry(), update: false })}
-      onCancel={() => owner.back()}
+      onCancel={owner.cancelDelete}
     />
   );
 }

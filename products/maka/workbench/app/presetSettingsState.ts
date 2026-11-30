@@ -219,10 +219,18 @@ export function createPresetSettings(
       await recovered(result);
     });
   };
+  const confirmDelete = (preset: Preset) => {
+    operations.error.set('');
+    deleting.set(preset);
+  };
+  const cancelDelete = () => {
+    deleting.set(null);
+    operations.error.set('');
+  };
   const back = () => {
     if (busy()) return false;
     if (deleting()) {
-      deleting.set(null);
+      cancelDelete();
       return false;
     }
     if (discarding.back()) return false;
@@ -236,6 +244,8 @@ export function createPresetSettings(
     rows,
     editor,
     deleting,
+    confirmDelete,
+    cancelDelete,
     models,
     loading,
     modelLoading,

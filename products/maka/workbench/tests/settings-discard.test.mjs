@@ -432,6 +432,20 @@ test('web search discard reads the current saved revision after another client u
   assert.equal(owner.dirty(), false);
 });
 
+test('opening and cancelling subagent delete confirmation clears stale and failed errors', async () => {
+  const { owner, operations, fail } = await presets();
+  operations.error.set('Previous save failed.');
+  owner.confirmDelete(owner.editor().original);
+  assert.equal(operations.error(), '');
+  fail({ kind: 'conflict' });
+  await owner.remove();
+  assert.match(operations.error(), /changed elsewhere/);
+  assert.ok(owner.deleting());
+  owner.cancelDelete();
+  assert.equal(owner.deleting(), null);
+  assert.equal(operations.error(), '');
+});
+
 async function presets() {
   let saved = {
     id: 'role',

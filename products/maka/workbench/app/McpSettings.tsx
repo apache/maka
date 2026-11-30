@@ -331,7 +331,7 @@ function ServerEditor(props: { owner: McpSettingsOwner }) {
             })}
             tone="danger"
             disabled={disabled()}
-            onPress={() => owner.deleting.set(original()!)}
+            onPress={() => owner.confirmDelete(original()!)}
           />
         </SettingsSection>
       </If>
@@ -409,7 +409,7 @@ function Removal(props: { owner: McpSettingsOwner }) {
       destructive
       disabled={owner.busy() || owner.loading()}
       onConfirm={() => owner.remove(row())}
-      onCancel={() => owner.back()}
+      onCancel={owner.cancelDelete}
     />
   );
 }

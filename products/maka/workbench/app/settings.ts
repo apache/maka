@@ -1230,8 +1230,10 @@ export function createModelSettings(
       !busy() &&
       (request.kind !== 'model' || model()?.originalId === request.modelId) &&
       (request.kind !== 'key' || !dirty())
-    )
+    ) {
+      error.set('');
       confirmation.set(request.kind);
+    }
   };
   const removalAction = (): RemovalAction => ({
     ...action(),
@@ -1353,6 +1355,7 @@ export function createModelSettings(
     }
     if (confirmation()) {
       confirmation.set(null);
+      error.set('');
       return false;
     }
     if (page() === 'model') {
@@ -1570,8 +1573,10 @@ export function createModelSettings(
         !busy() &&
         confirmation() === request.kind &&
         (request.kind !== 'model' || model()?.originalId === request.modelId)
-      )
+      ) {
         confirmation.set(null);
+        error.set('');
+      }
     },
     navigation: () =>
       JSON.stringify([

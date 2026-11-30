@@ -63,6 +63,7 @@ import { filterSettings, type SearchDestination } from './settingsSearch';
 import {
   SettingsSearch,
   SettingsButton,
+  SettingsDraftFocusProvider,
   SettingsWideProvider,
   settingsColumnStyle,
   settingsColumnWidth,
@@ -224,7 +225,7 @@ export function ModelSettings(props: {
     field()?.blur();
   };
   const jump = (row: SearchDestination | undefined) => {
-    if (!row || busy() || composing()) return;
+    if (!row || busy() || composing() || hasOpenModalSurface()) return;
     const from = contributed()?.key;
     clearSearch();
     leave(() => {
@@ -721,7 +722,9 @@ export function ModelSettings(props: {
             {(item) => (
               <SettingsWideProvider value={wide.set}>
                 <SettingsAnchorProvider value={() => anchor()}>
-                  {runtime.render(item(), { sessionId: null, input: input(item()) })}
+                  <SettingsDraftFocusProvider value={{}}>
+                    {runtime.render(item(), { sessionId: null, input: input(item()) })}
+                  </SettingsDraftFocusProvider>
                 </SettingsAnchorProvider>
               </SettingsWideProvider>
             )}

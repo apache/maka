@@ -178,7 +178,7 @@ export function SubagentSettings(props: { owner: PresetSettingsOwner }) {
               label={tr('Delete subagent')}
               tone="danger"
               disabled={disabled()}
-              onPress={() => owner.deleting.set(owner.editor()!.original)}
+              onPress={() => owner.confirmDelete(owner.editor()!.original!)}
             />
           </If>
         </SettingsBody>
@@ -191,7 +191,7 @@ export function SubagentSettings(props: { owner: PresetSettingsOwner }) {
           destructive
           disabled={disabled()}
           onConfirm={owner.remove}
-          onCancel={() => owner.deleting.set(null)}
+          onCancel={owner.cancelDelete}
         />
       </If>
       <If when={owner.discarding.asking()}>

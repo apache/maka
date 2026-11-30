@@ -194,6 +194,7 @@ test('a failed removal keeps the connection and its confirmation available', asy
   assert.match(owner.error(), /Connection removal failed/);
   owner.cancelRemoval(owner.removalAction());
   assert.equal(owner.confirmation(), null);
+  assert.equal(owner.error(), '');
   assert.equal(owner.editor().name, 'ChatGPT Subscription');
 });
 

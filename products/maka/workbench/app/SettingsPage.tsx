@@ -341,7 +341,14 @@ export function SettingsRow(props: SettingsRowProps) {
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       disabled={props.disabled}
       selected={props.selected}
-      onPress={props.onPress}
+      onPress={
+        typeof props.onPress === 'function'
+          ? () => {
+              clearDraftFocus();
+              props.onPress!();
+            }
+          : props.onPress
+      }
       style={{ ...rowStyle, justifyContent: 'flex-start' }}
       hoverStyle={{ backgroundColor: C.cardRaised }}
       activeStyle={{ backgroundColor: C.pressed }}
@@ -375,7 +382,14 @@ export function SettingsSwitchControl(props: {
       accessibilityLabel={props.accessibilityLabel}
       checked={props.checked}
       disabled={props.disabled}
-      onChange={props.onChange}
+      onChange={
+        typeof props.onChange === 'function'
+          ? () => {
+              clearDraftFocus();
+              props.onChange();
+            }
+          : props.onChange
+      }
       hitSlop={terminal ? undefined : 6}
       style={{
         flexShrink: 0,
@@ -494,10 +508,14 @@ export function SettingsSelect(props: {
       <Select
         items={props.choices}
         onOpenChange={({ open }) => {
-          if (open) props.onOpen?.();
+          if (open) {
+            clearDraftFocus();
+            props.onOpen?.();
+          }
         }}
         value={props.value}
         onChange={({ value }) => {
+          clearDraftFocus();
           if (value !== null && value !== props.value) props.change(value);
         }}
         accessibilityLabel={props.label}
@@ -640,12 +658,30 @@ export function SettingsFields(props: { children: JSX.Element }) {
   );
 }
 
-type DraftField = { node: InputRef; selection?: { start: number; end: number } };
-export const SettingsDraftFocus = context<{ field?: DraftField } | null>(null);
+type DraftField = {
+  node: InputRef;
+  editable(): boolean;
+  selection?: { start: number; end: number };
+};
+type DraftFocusScope = { field?: DraftField };
+// Plugins can bundle their own copy of this module in the shared UI VM.
+const draftFocusSlot = Symbol.for('maka.settings.draft-focus-context');
+const sharedDraftFocus = globalThis as typeof globalThis & {
+  [draftFocusSlot]?: ReturnType<typeof context<DraftFocusScope | null>>;
+};
+const draftFocusTarget = (sharedDraftFocus[draftFocusSlot] ??= context<DraftFocusScope | null>(
+  null,
+));
+export const SettingsDraftFocusProvider = draftFocusTarget.Provider;
+
+function clearDraftFocus() {
+  const scope = draftFocusTarget();
+  if (scope) scope.field = undefined;
+}
 
 /** A sidebar click can blur the editor before the native dialog records its previous focus. */
-function draftFieldFocus(onFocus?: () => void) {
-  const scope = SettingsDraftFocus();
+export function draftFieldFocus(editable: () => boolean, onFocus?: () => void) {
+  const scope = draftFocusTarget();
   if (!scope) return { onFocus };
   let field: DraftField | undefined;
   cleanup(() => {
@@ -653,7 +689,7 @@ function draftFieldFocus(onFocus?: () => void) {
   });
   return {
     ref: (node: InputRef) => {
-      field = { node };
+      field = { node, editable };
     },
     onFocus() {
       scope.field = field;
@@ -676,7 +712,7 @@ export function SettingsInlineInput(props: {
   disabled?: boolean;
   grow?: number;
 }) {
-  const focus = draftFieldFocus();
+  const focus = draftFieldFocus(() => !props.disabled);
   return (
     <Input
       {...focus}
@@ -754,7 +790,7 @@ export function SettingsInput(props: {
   autoFocus?: boolean;
   error?: string;
 }) {
-  const focus = draftFieldFocus();
+  const focus = draftFieldFocus(() => !props.readonly && !props.disabled);
   return (
     <View
       style={{
@@ -827,7 +863,10 @@ export function SettingsTextArea(props: {
   const padding = terminal ? 0 : 8;
   const visible = () => (props.lines ?? 8) * lineHeight;
   const focused = signal(false);
-  const focus = draftFieldFocus(() => focused.set(true));
+  const focus = draftFieldFocus(
+    () => !props.readonly && !props.disabled,
+    () => focused.set(true),
+  );
   const measured = signal(0);
   const text = () => ({
     ...inputTextStyle,
@@ -1109,14 +1148,14 @@ export function SettingsConfirm(props: {
 
 /** Asks before leaving a page with unsaved changes; the name says which draft. */
 export function SettingsDiscard(props: { name?: string; onDiscard(): void; onKeep(): void }) {
-  const scope = SettingsDraftFocus();
+  const scope = draftFocusTarget();
   const field = scope?.field;
   const selection = field?.selection;
   const keep = () => {
     props.onKeep();
-    if (field)
+    if (field?.editable())
       requestAnimationFrame(() => {
-        if (scope?.field !== field || hasOpenModalSurface()) return;
+        if (scope?.field !== field || !field.editable() || hasOpenModalSurface()) return;
         field.node.focus();
         if (selection) field.node.setSelection(selection.start, selection.end);
       });

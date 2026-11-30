@@ -31,11 +31,7 @@ import { BrandIcon } from '../../../products/maka/workbench/app/BrandIcon';
 import { ModelSettings } from '../../../products/maka/workbench/app/ModelSettings';
 import { dictationPreferences } from '../../../products/maka/workbench/app/dictationPreferences';
 import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
-import {
-  SettingsBody,
-  SettingsDraftFocus,
-  SettingsProblem,
-} from '../../../products/maka/workbench/app/SettingsPage';
+import { SettingsBody, SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
 import { GeneralSettings } from '../../../products/maka/workbench/app/GeneralSettings';
 import { SystemPermissionSettings } from '../../../products/maka/workbench/app/SystemPermissionSettings';
@@ -223,12 +219,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       else mounted.set(id, remaining);
       if (remaining === 0) owner.deactivate();
     });
-    const focus = {};
-    return (
-      <HostProvider value={host}>
-        <SettingsDraftFocus.Provider value={focus}>{render()}</SettingsDraftFocus.Provider>
-      </HostProvider>
-    );
+    return <HostProvider value={host}>{render()}</HostProvider>;
   };
   const recover = () =>
     operations.recover(async (original, value) => {
@@ -521,7 +512,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               },
               backLabel: () => tr('Back from connection settings'),
               busy: operations.navigationBusy,
-              ownsError: () => connections.page() === 'providers',
+              ownsError: () => connections.page() === 'providers' || !!connections.confirmation(),
             },
             () => <ConnectionSettings owner={connections} externalAgents={externalAgents} />,
           ),
@@ -557,6 +548,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               returnToRoot: () => presets.cancel(),
               leave: presets.leave,
               busy: presets.busy,
+              ownsError: () => !!presets.deleting(),
             },
             () => <SubagentSettings owner={presets} />,
           ),
@@ -584,10 +576,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               navigation: skills.navigation,
               back: skills.back,
               returnToRoot: () => {
-                skills.deleting.set(null);
+                skills.cancelDelete();
                 skills.back();
               },
               busy: operations.navigationBusy,
+              ownsError: () => !!skills.deleting(),
             },
             () => <SkillSettings owner={skills} />,
           ),
@@ -621,6 +614,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               returnToRoot: () => mcp.cancel(),
               leave: mcp.leave,
               busy: operations.navigationBusy,
+              ownsError: () => !!mcp.deleting(),
             },
             () => <McpSettings owner={mcp} />,
           ),
@@ -698,7 +692,6 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               nested: () => false,
               navigation: remoteAccess.navigation,
               back: remoteAccess.back,
-              returnToRoot: () => remoteAccess.cancelRevoke(),
               leave: remoteAccess.leave,
               busy: remoteAccess.busy,
             },
