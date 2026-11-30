@@ -295,6 +295,10 @@ impl ProtocolWatchdog {
         req: &NormalizedRequest,
         verified_items: usize,
     ) {
+        self.inspect(req, verified_items, false);
+    }
+
+    fn inspect(&self, req: &NormalizedRequest, verified_items: usize, compact: bool) {
         if !self.config.enabled {
             return;
         }
@@ -316,7 +320,7 @@ impl ProtocolWatchdog {
             .expect("audit session exists");
         let mut violations = Vec::new();
 
-        if self.config.check_compaction_effectiveness {
+        if !compact && self.config.check_compaction_effectiveness {
             if req.has_compaction_trigger {
                 if req.previous_response_id.is_none() {
                     state.compaction = Some(CompactionAudit::Requested {
@@ -400,6 +404,7 @@ impl ProtocolWatchdog {
                 violations.push((kind, format!("tool_result {detail} call_id '{id}'")));
             }
             if self.config.check_missing_tool_results
+                && !compact
                 && !req.has_compaction_trigger
                 && !state.pending_tool_calls.is_empty()
             {
@@ -416,7 +421,8 @@ impl ProtocolWatchdog {
             }
         }
 
-        if let Some(limit) = self.config.max_session_prompt_bytes
+        if !compact
+            && let Some(limit) = self.config.max_session_prompt_bytes
             && req.prompt_bytes > limit
         {
             violations.push((
@@ -521,6 +527,9 @@ impl ProtocolWatchdog {
     }
 
     pub fn on_compaction_requested(&self, req: &NormalizedRequest, before: HistorySize) {
+        if req.protocol.is_responses() && self.config.check_tool_accounting {
+            self.inspect(req, 0, true);
+        }
         if self.config.enabled && self.config.check_compaction_effectiveness {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner

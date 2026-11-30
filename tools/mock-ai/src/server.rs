@@ -593,7 +593,11 @@ impl ServerState {
             return Ok(TurnDecision::Plan(TurnPlan::text("OK")));
         }
         if let RequestUse::Compact(kind) = purpose {
-            let output = self.compaction(req, Some(attempt));
+            let output = if req.protocol.is_responses() {
+                self.responses_compaction(req, attempt).await?
+            } else {
+                self.compaction(req, Some(attempt))
+            };
             let mut plan = match kind {
                 CompactKind::ClientSummary => {
                     let summary = if req.harness_is("opencode") {
@@ -674,6 +678,26 @@ impl ServerState {
                     "no handler matched or scripted queue was exhausted",
                 ))
             })
+    }
+
+    async fn responses_compaction(
+        &self,
+        req: &NormalizedRequest,
+        attempt: &Attempt,
+    ) -> Result<CompactionOutput, Box<HttpErrorSpec>> {
+        if let Some(scenario) = &self.scenario {
+            let ids = scenario.observe_compact_receipts(req).await.map_err(|e| {
+                Box::new(HttpErrorSpec::new(
+                    422,
+                    "scenario_request_error",
+                    e.to_string(),
+                ))
+            })?;
+            attempt.with_span(|span, _| {
+                span.confirmed_call_ids = ids.into_iter().map(crate::routing::CallId).collect()
+            });
+        }
+        Ok(self.compaction(req, Some(attempt)))
     }
 
     fn compaction(&self, req: &NormalizedRequest, attempt: Option<&Attempt>) -> CompactionOutput {

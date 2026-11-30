@@ -1073,6 +1073,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compacted_responses_replay_only_outstanding_work_on_the_short_history() {
+        let scenario = ScenarioSpec::new("fixture", 1, "patch", BenchmarkTrack::Native)
+            .with_step(
+                "patch",
+                CanonicalAction::WriteFile {
+                    path: "result.txt".into(),
+                    content: "ok\n".into(),
+                },
+            )
+            .with_step(
+                "done",
+                CanonicalAction::FinalAnswer {
+                    text: "verified".into(),
+                    expect_markers: vec!["verified".into()],
+                },
+            );
+        let server = MockAiBuilder::new()
+            .scenario(scenario)
+            .start()
+            .await
+            .unwrap();
+        let origin = server.origin_url();
+        let client = Client::new();
+        register(&client, &origin, "patch", "codex-app-server-codemode-ws").await;
+        let url = format!("{origin}/s/run/patch/v1/responses");
+        let tools = json!([{"type":"custom","name":"exec","description":"await tools.exec_command(...)","format":{"type":"grammar","syntax":"lark","definition":"plain_source: SOURCE\n \\/\\/ @exec:"}}]);
+        let first = body(
+            post(
+                &client,
+                &url,
+                json!({"input":"old history ".repeat(8192),"tools":tools,"store":true}),
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        let call = &first["output"][0];
+        assert_eq!(call["name"], "exec");
+        let short = body(
+            post(
+                &client,
+                &format!("{url}/compact"),
+                json!({"previous_response_id": first["id"], "input":[]}),
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        let replay = body(
+            post(
+                &client,
+                &url,
+                json!({"input":short["output"],"tools":tools,"store":true}),
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_ne!(first["id"], replay["id"]);
+        assert_eq!(call, &replay["output"][0]); // A checkpoint alone is not a receipt.
+
+        let compact = |result: Value| {
+            json!({"previous_response_id":replay["id"], "input":[
+            {"type":"custom_tool_call_output","call_id":call["call_id"],"output":[
+                {"type":"input_text","text":"Script completed\nOutput:"},
+                {"type":"input_text","text":json!([{"slot":0,"result":result}]).to_string()}]},
+            {"role":"user","content":"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM."}]})
+        };
+        let bad = body(
+            post(&client, &url, compact(json!({"error":"patch failed"}))).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+        assert!(
+            bad["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("receipt")
+        );
+        let summary = body(
+            post(&client, &url, compact(json!({}))).await,
+            StatusCode::OK,
+        )
+        .await;
+        let resumed = body(
+            post(
+                &client,
+                &url,
+                json!({"input":summary["output"][0]["content"][0]["text"], "tools":tools}),
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(resumed["output"][0]["content"][0]["text"], "verified");
+        let detail = body(
+            client
+                .get(format!("{origin}/admin/sessions/patch"))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        let span = detail["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["responseId"] == summary["id"])
+            .unwrap();
+        assert_eq!(span["confirmedCallIds"], json!([call["call_id"]]));
+        assert_eq!(span["parentResponseId"], replay["id"]);
+        assert!(span["effectiveContextBytes"].as_u64().unwrap() < 2048);
+        assert!(span["inputTokens"].as_u64().unwrap() < 512);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn responses_continuations_bill_the_prefix_but_not_previous_request_options() {
         use crate::scenario::FixtureDef;
         let scenario = ScenarioSpec::new("fixture", 42, "fixture", BenchmarkTrack::Native)

@@ -809,8 +809,11 @@ async fn handle_provider_request(
     let normalized = Arc::new(normalized);
 
     if purpose == RequestUse::Compact(CompactKind::ResponsesEndpoint) {
+        let output = match state.responses_compaction(&normalized, attempt).await {
+            Ok(output) => output,
+            Err(spec) => return error_http_response(protocol, &spec, attempt),
+        };
         attempt.audit(normalized.clone(), &purpose, history);
-        let output = state.compaction(&normalized, Some(attempt));
         let id = format!("resp_compact_{}", normalized.sequence);
         let retained: Vec<_> = match &normalized.raw_body["input"] {
             Value::String(text) => vec![json!({"type":"message", "role":"user",

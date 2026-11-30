@@ -977,7 +977,7 @@ impl ScenarioEngine {
         let mut data = session.inner.lock().unwrap();
         match &data.state {
             ScenarioSessionState::FinalIssued(final_receipt)
-                if final_receipt.response_id == proof.response_id =>
+                if data.by_response.get(&proof.response_id) == Some(&final_receipt.revision) =>
             {
                 data.epoch += 1;
                 data.state = ScenarioSessionState::Verified(proof);
@@ -1017,7 +1017,7 @@ impl ScenarioEngine {
             result: receipt.result,
             evidence: ReceiptEvidence::Declared(receipt.outcome),
         });
-        self.evaluate(&session, request, receipts).await
+        self.evaluate(&session, request, receipts, None).await
     }
 
     async fn evaluate<'a>(
@@ -1025,6 +1025,7 @@ impl ScenarioEngine {
         session: &Session,
         request: ScenarioRequest<'_>,
         receipts: impl IntoIterator<Item = ReceiptInput<'a>>,
+        history: Option<u64>,
     ) -> Result<ScenarioEvaluation, ScenarioError> {
         let receipts = prepare_receipts(receipts)?;
         let constraint_digest = digest(&(
@@ -1042,20 +1043,13 @@ impl ScenarioEngine {
                 constraint_digest,
             )?;
 
-            let mut verified_outputs = 0;
-            for receipt in &mut proposal.receipts {
-                if request.dsh_history {
-                    receipt.pruned = crate::protocol::dsh_pruned_result(receipt.receipt.result)
-                        .map(|value| digest(&(&value, receipt.receipt.evidence)));
-                }
-                verified_outputs += self
-                    .check_receipt(session, &receipt.decision, receipt.slot, receipt.receipt)
-                    .await?;
-            }
+            let verified_outputs = self
+                .verify_receipts(session, &mut proposal.receipts, request.dsh_history)
+                .await?;
 
             let prepared = match proposal.next {
                 Next::Issue { step, revision } => self
-                    .prepare_decision(session, &request, step, revision, &proposal.key)
+                    .prepare_decision(session, &request, step, revision, &proposal.key, history)
                     .map(Some),
                 Next::Replay(_) => Ok(None),
             };
@@ -1129,7 +1123,16 @@ impl ScenarioEngine {
             } else {
                 plan
             };
-            plan.response_id = Some(committed.decision.response_id.clone());
+            let id = response_id(session, committed.decision.revision, history);
+            if id != committed.decision.response_id {
+                session
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .by_response
+                    .insert(id.clone(), committed.decision.revision);
+            }
+            plan.response_id = Some(id);
             self.configure_streaming(&mut plan);
             return Ok(ScenarioEvaluation {
                 decision: committed.decision,
@@ -1253,6 +1256,7 @@ impl ScenarioEngine {
         step: usize,
         revision: Revision,
         key: &RequestKey,
+        history: Option<u64>,
     ) -> Result<(Arc<IssuedDecision>, TurnPlan), ScenarioError> {
         use CanonicalAction as Action;
         let mut plan = None;
@@ -1361,7 +1365,7 @@ impl ScenarioEngine {
         let decision = Arc::new(IssuedDecision {
             revision,
             request_key: key.clone(),
-            response_id: format!("resp_{}_{}", session.id_scope, revision.0),
+            response_id: response_id(session, revision, history),
             calls,
             recipe: PlanRecipe { step, kind },
         });
@@ -1445,6 +1449,26 @@ impl ScenarioEngine {
             }
             _ => Ok(TurnPlan::new().finish(FinishReason::Stop)),
         }
+    }
+
+    async fn verify_receipts(
+        &self,
+        session: &Session,
+        receipts: &mut [NewReceipt<'_>],
+        dsh_history: bool,
+    ) -> Result<u64, ScenarioError> {
+        let mut verified_outputs = 0;
+        for receipt in receipts {
+            if dsh_history {
+                receipt.pruned = crate::protocol::dsh_pruned_result(receipt.receipt.result)
+                    .map(|value| digest(&(&value, receipt.receipt.evidence)));
+            }
+            verified_outputs += self
+                .check_receipt(session, &receipt.decision, receipt.slot, receipt.receipt)
+                .await?;
+        }
+
+        Ok(verified_outputs)
     }
 
     async fn check_receipt(
@@ -1769,6 +1793,14 @@ fn cell_code_results(header: &Value, line: &str, expected_count: usize) -> Optio
         .then_some(results)
 }
 
+fn response_id(session: &Session, revision: Revision, history: Option<u64>) -> String {
+    let id = format!("resp_{}_{}", session.id_scope, revision.0);
+    match history {
+        Some(key) => format!("{id}_{key:016x}"),
+        None => id,
+    }
+}
+
 fn checkpoint_id(decision: &IssuedDecision) -> String {
     format!(
         "cmp_{}",
@@ -1971,6 +2003,48 @@ impl SessionData {
             .collect()
     }
 
+    fn new_receipts<'a>(
+        &self,
+        session: &Session,
+        receipts: &[PreparedReceipt<'a>],
+    ) -> Result<(Revision, Vec<NewReceipt<'a>>), ScenarioError> {
+        let mut parent = Revision::default();
+        let mut new_receipts = Vec::new();
+        for &PreparedReceipt { receipt, digest } in receipts {
+            let id = receipt.call_id;
+            let Some(&(revision, slot)) = self.by_call.get(id) else {
+                if let Some(scope) = call_scope(id)
+                    && scope != session.id_scope
+                {
+                    return Err(ScenarioError::ForeignCall(id.into()));
+                }
+                return Err(ScenarioError::UnknownCall(id.into()));
+            };
+            parent = parent.max(revision);
+            if let Some(&(existing, pruned)) = self.accepted.get(id) {
+                if existing != digest && pruned != Some(digest) {
+                    return Err(ScenarioError::ChangedReceipt(id.into()));
+                }
+            } else {
+                if self.decisions[revision.0 - 1].arguments_rejected {
+                    return Err(ScenarioError::UnexpectedReceipt {
+                        call_id: id.into(),
+                        reason: "client previously rejected this call before execution".into(),
+                    });
+                }
+                new_receipts.push(NewReceipt {
+                    decision: Arc::clone(self.decision(revision)),
+                    slot,
+                    receipt,
+                    digest,
+                    pruned: None,
+                });
+            }
+        }
+
+        Ok((parent, new_receipts))
+    }
+
     fn propose<'a>(
         &self,
         session: &Session,
@@ -1990,43 +2064,11 @@ impl SessionData {
             .transpose()?
             .unwrap_or_default();
 
-        let mut incoming = HashSet::new();
-        let mut new_receipts = Vec::new();
-        for &PreparedReceipt { receipt, digest } in receipts {
-            let id = receipt.call_id;
-            let Some(&(revision, slot)) = self.by_call.get(id) else {
-                if let Some(scope) = call_scope(id)
-                    && scope != session.id_scope
-                {
-                    return Err(ScenarioError::ForeignCall(id.into()));
-                }
-                return Err(ScenarioError::UnknownCall(id.into()));
-            };
-            if request.parent_response_id.is_none() {
-                parent = parent.max(revision);
-            }
-            if let Some(&(existing, pruned)) = self.accepted.get(id) {
-                if existing != digest && pruned != Some(digest) {
-                    return Err(ScenarioError::ChangedReceipt(id.into()));
-                }
-            } else {
-                if self.decisions[revision.0 - 1].arguments_rejected {
-                    return Err(ScenarioError::UnexpectedReceipt {
-                        call_id: id.into(),
-                        reason: "client previously rejected this call before execution".into(),
-                    });
-                }
-                incoming.insert(id);
-                new_receipts.push(NewReceipt {
-                    decision: Arc::clone(self.decision(revision)),
-                    slot,
-                    receipt,
-                    digest,
-                    pruned: None,
-                });
-            }
+        let (receipt_parent, new_receipts) = self.new_receipts(session, receipts)?;
+        if request.parent_response_id.is_none() {
+            parent = receipt_parent;
         }
-
+        let incoming = new_receipts.iter().map(|r| r.receipt.call_id).collect();
         let mut checkpoint_accepted = false;
         if let Some(checkpoint) = request.checkpoint {
             let (revision, marker, mode) = self
@@ -2399,8 +2441,9 @@ impl ScenarioEngine {
     fn observe_codex_cell<'a>(
         &self,
         session: &Session,
-        catalog: &ToolCatalog,
+        catalog: Option<&ToolCatalog>,
         receipts: &mut Vec<ReceiptInput<'a>>,
+        history: Option<u64>,
     ) -> Result<Option<ScenarioEvaluation>, ScenarioError> {
         fn running(result: &Value) -> Option<&str> {
             let head = result
@@ -2467,6 +2510,9 @@ impl ScenarioEngine {
             kept += 1;
         }
         receipts.truncate(kept);
+        let Some(catalog) = catalog else {
+            return Ok(None); // A compact request observes receipts but cannot issue a wait call.
+        };
         let ScenarioSessionState::AwaitingReceipts(batch) = &data.state else {
             return Ok(None);
         };
@@ -2484,7 +2530,10 @@ impl ScenarioEngine {
         catalog.validate_wait(&self.validators, &args)?;
         tracked.polls = serial;
         let call_id = format!("wait_{serial}_{origin}");
-        let response_id = format!("resp_{call_id}");
+        let response_id = match history {
+            Some(key) => format!("resp_{call_id}_{key:016x}"),
+            None => format!("resp_{call_id}"),
+        };
         let mut plan = TurnPlan::new().push_tool_call(call_id, "wait", args);
         plan.response_id = Some(response_id.clone());
         let decision = Arc::clone(&publication.decision);
@@ -2561,12 +2610,72 @@ impl ScenarioEngine {
         Ok(Some((call.call_id.clone(), Value::String(result.into()))))
     }
 
+    pub(crate) async fn observe_compact_receipts(
+        &self,
+        request: &NormalizedRequest,
+    ) -> Result<Vec<String>, ScenarioError> {
+        let session = self.session(&request.session_key)?;
+        let (mut receipts, _) = wire_evidence(request)?;
+        if receipts.is_empty() {
+            return Ok(vec![]);
+        }
+        if request
+            .registered_harness
+            .as_deref()
+            .is_some_and(|h| h.starts_with("codex-app-server-codemode-"))
+        {
+            self.observe_codex_cell(&session, None, &mut receipts, None)?;
+        }
+        let receipts = prepare_receipts(receipts)?;
+        loop {
+            let (epoch, mut new) = {
+                let data = session.inner.lock().unwrap();
+                let (_, new) = data.new_receipts(&session, &receipts)?;
+                (data.epoch, new)
+            };
+            if new.is_empty() {
+                return Ok(vec![]);
+            }
+            let verified = self.verify_receipts(&session, &mut new, false).await?;
+            let mut data = session.inner.lock().unwrap();
+            if data.epoch != epoch {
+                continue;
+            }
+            let ids: Vec<_> = new.iter().map(|r| r.receipt.call_id.to_owned()).collect();
+            let ScenarioSessionState::AwaitingReceipts(batch) = &mut data.state else {
+                return Err(ScenarioError::UnexpectedReceipt {
+                    call_id: ids[0].clone(),
+                    reason: "no outstanding tool batch".into(),
+                });
+            };
+            if new.iter().any(|r| r.decision.revision != batch.revision) {
+                return Err(ScenarioError::UnexpectedReceipt {
+                    call_id: ids[0].clone(),
+                    reason: "receipt is not for the outstanding tool batch".into(),
+                });
+            }
+            batch.outstanding -= new.len();
+            if batch.outstanding == 0 {
+                data.step += 1;
+                data.state = ScenarioSessionState::AwaitingInput;
+            }
+            data.accept_receipts(new, None, verified);
+            data.epoch += 1;
+            return Ok(ids);
+        }
+    }
+
     async fn evaluate_wire(
         &self,
         session: &Session,
         request: &NormalizedRequest,
         parent: Option<&str>,
     ) -> Result<ScenarioEvaluation, ScenarioError> {
+        // A scenario revision identifies the decision, not the Responses history that carried it.
+        let history = request
+            .protocol
+            .is_responses()
+            .then(|| digest(&(&request.previous_response_id, &request.raw_body["input"])));
         let catalog = ToolCatalog::from_request(request);
         let mut input = ScenarioRequest::new(&catalog, request.protocol);
         let (mut receipts, checkpoint) = wire_evidence(request)?;
@@ -2574,7 +2683,8 @@ impl ScenarioEngine {
             .registered_harness
             .as_deref()
             .is_some_and(|h| h.starts_with("codex-app-server-codemode-"))
-            && let Some(wait) = self.observe_codex_cell(session, &catalog, &mut receipts)?
+            && let Some(wait) =
+                self.observe_codex_cell(session, Some(&catalog), &mut receipts, history)?
         {
             return Ok(wait);
         }
@@ -2645,7 +2755,7 @@ impl ScenarioEngine {
                     })
                     .and_then(|message| argument_rejection(&message.text))
             });
-        self.evaluate(session, input, receipts).await
+        self.evaluate(session, input, receipts, history).await
     }
 }
 
@@ -2759,6 +2869,13 @@ fn wire_evidence<'a>(request: &'a NormalizedRequest) -> Result<WireEvidence<'a>,
                                 .as_str()
                                 .and_then(|s| s.strip_prefix("mock:")),
                         ) {
+                            if marker == id
+                                && id
+                                    .strip_prefix("cmp_")
+                                    .is_some_and(|n| n.parse::<u64>().is_ok())
+                            {
+                                continue; // Unscheduled mock checkpoint, not proof of a scenario step.
+                            }
                             checkpoint = Some(CheckpointReceipt {
                                 checkpoint_id: id,
                                 proof_marker: marker,
@@ -3515,7 +3632,8 @@ mod tests {
             .evaluate_normalized("session-a", &text)
             .await
             .unwrap();
-        assert_eq!(replay.plan.response_id, issued.plan.response_id);
+        assert_eq!(replay.decision.revision, issued.decision.revision);
+        assert_ne!(replay.plan.response_id, issued.plan.response_id);
         let final_answer = engine
             .evaluate_normalized("session-a", &follow("checkpoint-proof"))
             .await
@@ -3580,7 +3698,11 @@ mod tests {
                     .evaluate_normalized("session-a", &follow(&stale))
                     .await
                     .unwrap();
-                assert_eq!(replay.plan.response_id, issued.plan.response_id);
+                assert_eq!(replay.decision.revision, issued.decision.revision);
+                assert_eq!(
+                    replay.plan.response_id != issued.plan.response_id,
+                    protocol.is_responses()
+                );
             }
             let next = engine
                 .evaluate_normalized("session-a", &follow(&checkpoint.summary))
