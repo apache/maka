@@ -284,22 +284,6 @@ pub fn can_install() -> bool {
     current_installation().is_ok_and(|install| install.can_install())
 }
 
-/// Returns the staging directory path `nsh-updater` creates for the current
-/// process beside `exe`'s installation root, so callers can confirm it is still
-/// present before retiring the Host.
-pub fn current_staged_dir() -> Result<PathBuf, Error> {
-    let exe = std::env::current_exe()?.canonicalize()?;
-    let (root, _) = installation_root_and_rel(&exe)?;
-    let name = root
-        .file_name()
-        .ok_or_else(|| Error::NotInstallable("installation root has no file name".into()))?;
-    let parent = root.parent().unwrap_or(&root);
-    let mut staged =
-        std::ffi::OsString::from(format!(".nsh-updater-staged-{}-", std::process::id()));
-    staged.push(name);
-    Ok(parent.join(staged))
-}
-
 /// Removes leftover files from previous updates while preserving any staging
 /// directory owned by another still-running process.
 pub fn remove_stale_leftovers() {
@@ -361,12 +345,19 @@ fn remove_stale_leftovers_for(root: &Path, relative_executable: &Path) {
     }
 }
 
-/// Parses `<prefix><pid>-<rest>` and returns `Some(rest)` only when `pid`
-/// belongs to a different process that is no longer alive.
+/// Parses `<prefix><pid>-<rest>` or `<prefix><pid>.<seq>-<rest>` and returns
+/// `Some(rest)` only when `pid` belongs to a different process that is no
+/// longer alive.
 fn stale_owner_entry<'a>(text: &'a str, prefix: &str, my_pid: u32) -> Option<&'a str> {
     let rest = text.strip_prefix(prefix)?;
-    let (pid_text, name) = rest.split_once('-')?;
-    let pid = pid_text.parse::<u32>().ok()?;
+    let (owner, name) = rest.split_once('-')?;
+    let pid = match owner.split_once('.') {
+        Some((pid_text, seq_text)) => {
+            seq_text.parse::<u64>().ok()?;
+            pid_text.parse::<u32>().ok()?
+        }
+        None => owner.parse::<u32>().ok()?,
+    };
     (pid != my_pid && !is_process_alive(pid)).then_some(name)
 }
 
@@ -546,26 +537,6 @@ pub async fn stage(installation: Installation, archive: PathBuf) -> Result<Stage
         .await
         .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
         .map_err(Error::from)
-}
-
-/// Drops `old_staged` before unpacking and verifying `archive` beside
-/// `installation` on a blocking thread.
-///
-/// `nsh-updater` stages one update per process under `.nsh-updater-staged-<pid>-<name>`,
-/// so dropping the previous `Staged` after `stage()` would delete the newly staged
-/// directory.
-pub async fn replace_stage(
-    old_staged: Staged,
-    installation: Installation,
-    archive: PathBuf,
-) -> Result<Staged, Error> {
-    tokio::task::spawn_blocking(move || {
-        drop(old_staged);
-        installation.stage(&archive)
-    })
-    .await
-    .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
-    .map_err(Error::from)
 }
 
 /// Swaps a verified staged update into place off the async executor.
@@ -1134,11 +1105,11 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn replace_stage_drops_previous_before_staging_newer_archive() {
+    async fn staging_newer_archive_preserves_earlier_stage_on_failure_and_until_dropped() {
         use flate2::{Compression, write::GzEncoder};
         use std::os::unix::fs::PermissionsExt as _;
 
-        fn make_archive(path: &Path, shell_body: &[u8], cli_body: &[u8]) {
+        fn make_archive(path: &Path, mode: u32, shell_body: &[u8], cli_body: &[u8]) {
             let file = std::fs::File::create(path).unwrap();
             let encoder = GzEncoder::new(file, Compression::default());
             let mut builder = tar::Builder::new(encoder);
@@ -1148,7 +1119,7 @@ mod tests {
             ] {
                 let mut header = tar::Header::new_gnu();
                 header.set_size(bytes.len() as u64);
-                header.set_mode(0o755);
+                header.set_mode(mode);
                 header.set_cksum();
                 builder.append_data(&mut header, name, bytes).unwrap();
             }
@@ -1171,19 +1142,41 @@ mod tests {
         let archive_v1 = temp.path().join("maka-v1.tar.gz");
         make_archive(
             &archive_v1,
+            0o755,
             b"#!/bin/sh\necho v1\n",
             b"#!/bin/sh\necho v1-cli\n",
+        );
+        let archive_bad = temp.path().join("maka-bad.tar.gz");
+        make_archive(
+            &archive_bad,
+            0o644,
+            b"#!/bin/sh\necho bad\n",
+            b"#!/bin/sh\necho bad-cli\n",
         );
         let archive_v3 = temp.path().join("maka-v3.tar.gz");
         make_archive(
             &archive_v3,
+            0o755,
             b"#!/bin/sh\necho v3\n",
             b"#!/bin/sh\necho v3-cli\n",
         );
 
         let install = Installation::directory(&installed, &exe).unwrap();
         let staged_v1 = stage(install.clone(), archive_v1).await.unwrap();
-        let staged_v3 = replace_stage(staged_v1, install, archive_v3).await.unwrap();
+        let v1_dir = staged_v1.scratch_dir().to_path_buf();
+
+        // A failing replacement stage must leave the earlier staged build intact.
+        assert!(stage(install.clone(), archive_bad).await.is_err());
+        assert!(v1_dir.is_dir());
+
+        // A valid replacement uses its own scratch directory, so dropping v1
+        // afterward does not disturb v3.
+        let staged_v3 = stage(install, archive_v3).await.unwrap();
+        assert_ne!(staged_v3.scratch_dir(), v1_dir.as_path());
+        drop(staged_v1);
+        assert!(!v1_dir.exists());
+        assert!(staged_v3.scratch_dir().is_dir());
+
         let replaced_exe = finish(staged_v3).await.unwrap();
         assert_eq!(replaced_exe, exe);
         assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho v3\n");
@@ -1252,8 +1245,9 @@ mod tests {
 
         let live_stage = temp
             .path()
-            .join(format!(".nsh-updater-staged-{live_pid}-maka"));
-        let dead_stage = temp.path().join(".nsh-updater-staged-99999999-maka");
+            .join(format!(".nsh-updater-staged-{live_pid}.3-maka"));
+        let dead_stage = temp.path().join(".nsh-updater-staged-99999999.2-maka");
+        let dead_stage_legacy = temp.path().join(".nsh-updater-staged-99999999-maka");
         let live_old_dir = temp
             .path()
             .join(format!(".nsh-updater-old-{live_pid}-maka"));
@@ -1262,6 +1256,7 @@ mod tests {
         let dead_old_file = app_dir.join(".nsh-updater-old-99999999-maka.exe");
         std::fs::create_dir_all(&live_stage).unwrap();
         std::fs::create_dir_all(&dead_stage).unwrap();
+        std::fs::create_dir_all(&dead_stage_legacy).unwrap();
         std::fs::create_dir_all(&live_old_dir).unwrap();
         std::fs::create_dir_all(&dead_old_dir).unwrap();
         std::fs::write(&live_old_file, b"live-rollback").unwrap();
@@ -1278,7 +1273,11 @@ mod tests {
         );
         assert!(
             !dead_stage.exists(),
-            "dead process staging directory should be cleaned"
+            "dead process sequenced staging directory should be cleaned"
+        );
+        assert!(
+            !dead_stage_legacy.exists(),
+            "dead process legacy staging directory should be cleaned"
         );
         assert!(
             live_old_dir.is_dir(),

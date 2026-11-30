@@ -30,6 +30,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::Error;
@@ -38,8 +39,22 @@ use crate::Error;
 pub(crate) const STAGING: &str = ".nsh-updater-";
 const OLD: &str = ".nsh-updater-old-";
 /// An update unpacked and checked, waiting to replace the app
-/// (`<STAGED><pid>-<app's directory name>`, [`Installation::stage`]).
+/// (`<STAGED><pid>.<seq>-<app's directory name>`, [`Installation::stage`]).
 const STAGED: &str = ".nsh-updater-staged-";
+
+static NEXT_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Parses the owner token before the first `-` in a staging directory name:
+/// either `<pid>` (legacy) or `<pid>.<seq>`.
+fn parse_staged_owner(owner: &str) -> Option<u32> {
+    match owner.split_once('.') {
+        Some((pid, seq)) => {
+            seq.parse::<u64>().ok()?;
+            pid.parse::<u32>().ok()
+        }
+        None => owner.parse::<u32>().ok(),
+    }
+}
 
 /// The app on disk.
 #[derive(Debug, Clone)]
@@ -117,21 +132,23 @@ impl Installation {
     /// that other processes staged and never finished (one that crashed
     /// before it quit).
     pub fn remove_leftovers(&self) {
-        if let (Ok(own), Some(name), Ok(entries)) = (
-            self.staged_dir(),
+        let my_pid = std::process::id();
+        if let (Some(name), Ok(entries)) = (
             self.root.file_name(),
             fs::read_dir(self.scratch_parent()),
         ) {
+            let app_name = name.to_string_lossy();
             for entry in entries.flatten() {
                 let path = entry.path();
                 let file_name = entry.file_name();
                 let file_name = file_name.to_string_lossy();
                 let theirs = file_name.strip_prefix(STAGED).is_some_and(|rest| {
-                    rest.split_once('-').is_some_and(|(pid, app)| {
-                        pid.parse::<u32>().is_ok() && *app == *name.to_string_lossy()
+                    rest.split_once('-').is_some_and(|(owner, app)| {
+                        parse_staged_owner(owner).is_some_and(|pid| pid != my_pid)
+                            && app == app_name
                     })
                 });
-                if theirs && path != own {
+                if theirs {
                     let _ = fs::remove_dir_all(&path);
                 }
             }
@@ -167,10 +184,10 @@ impl Installation {
     /// to the app and checks the new app as `install` does, without
     /// touching the installed one. [`Staged::finish`] then swaps it in, for
     /// instance as the app quits; dropping the [`Staged`] removes what was
-    /// unpacked. A process stages one update per installation at a time: a
-    /// second stage replaces the first's directory. What a process that
-    /// ended without finishing or dropping left is removed by the next
-    /// [`Installation::remove_leftovers`].
+    /// unpacked. Each call uses a distinct scratch directory for this process
+    /// so a failed or concurrent stage never disturbs an already-staged
+    /// update. What a process that ended without finishing or dropping left is
+    /// removed by the next [`Installation::remove_leftovers`].
     pub fn stage(&self, archive: &Path) -> Result<Staged, Error> {
         let scratch = self.staged_dir()?;
         let _ = fs::remove_dir_all(&scratch);
@@ -198,7 +215,8 @@ impl Installation {
             .root
             .file_name()
             .ok_or_else(|| Error::Install("the app has no directory name".into()))?;
-        let mut staged = OsString::from(format!("{STAGED}{}-", std::process::id()));
+        let seq = NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut staged = OsString::from(format!("{STAGED}{}.{seq}-", std::process::id()));
         staged.push(name);
         Ok(self.scratch_parent().join(staged))
     }
@@ -261,6 +279,11 @@ pub struct Staged {
 }
 
 impl Staged {
+    /// The scratch directory holding this staged update beside the installation.
+    pub fn scratch_dir(&self) -> &Path {
+        &self.scratch
+    }
+
     /// Swaps the staged app in for the installed one, as
     /// [`Installation::install`] does: on Linux and macOS two renames, on
     /// Windows the entries of the directory. Fails, leaving the installed
@@ -996,11 +1019,13 @@ mod tests {
         assert_eq!(version(&root), "1.0.0");
         assert_eq!(left_beside(dir.path()), Vec::<String>::new());
 
-        // Staged again (replacing an earlier stage), then finished.
+        // Staging a replacement uses a distinct scratch directory; dropping the
+        // superseded handle cleans up only its own directory before finishing.
         let first = installation.stage(&archive).unwrap();
-        std::mem::forget(first);
         let staged = installation.stage(&archive).unwrap();
         assert_eq!(version(&root), "1.0.0");
+        assert_eq!(left_beside(dir.path()).len(), 2);
+        drop(first);
         assert_eq!(left_beside(dir.path()).len(), 1);
         staged.finish().unwrap();
         assert_eq!(version(&root), "2.0.0");
@@ -1045,17 +1070,49 @@ mod tests {
         let (_, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
         let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
         let own = installation.staged_dir().unwrap();
+        let own_second = installation.staged_dir().unwrap();
+        assert_ne!(own, own_second);
         let crashed = dir.path().join(format!("{STAGED}1-{}", name()));
+        let crashed_seq = dir.path().join(format!("{STAGED}1.7-{}", name()));
         let other_app = dir.path().join(format!("{STAGED}1-Other{}", name()));
         let other_app_dashed = dir.path().join(format!("{STAGED}1-x-{}", name()));
-        for path in [&own, &crashed, &other_app, &other_app_dashed] {
+        for path in [
+            &own,
+            &own_second,
+            &crashed,
+            &crashed_seq,
+            &other_app,
+            &other_app_dashed,
+        ] {
             fs::create_dir_all(path).unwrap();
         }
         installation.remove_leftovers();
         assert!(own.exists());
+        assert!(own_second.exists());
         assert!(!crashed.exists());
+        assert!(!crashed_seq.exists());
         assert!(other_app.exists());
         assert!(other_app_dashed.exists());
+    }
+
+    #[test]
+    fn failed_second_stage_leaves_earlier_staged_update_installable() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let build = dir.path().join("build");
+        let (v2, _) = package(&build, name(), "com.example.app", "2.0.0");
+        sign(&v2);
+        let archive_v2 = tar_gz(&build, &v2, "v2.tar.gz");
+        let bad_archive = build.join("v3-bad.tar.gz");
+        fs::write(&bad_archive, b"not an archive").unwrap();
+
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+        let staged_v2 = installation.stage(&archive_v2).unwrap();
+        assert!(installation.stage(&bad_archive).is_err());
+        assert!(staged_v2.scratch_dir().is_dir());
+
+        staged_v2.finish().unwrap();
+        assert_eq!(version(&root), "2.0.0");
     }
 
     #[test]
