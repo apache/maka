@@ -153,7 +153,6 @@ async fn handle_provider_request(
     headers: BTreeMap<String, String>,
     attempt: &Attempt,
 ) -> Response<BoxBody> {
-    #[cfg(feature = "proxy")]
     let mut headers = headers;
     let protocol = attempt.0.protocol;
     // Attach early when headers suffice so an interrupted upload still has a session.
@@ -286,6 +285,61 @@ async fn handle_provider_request(
         }
     };
     attempt.body_read(body_bytes.len());
+    let body_bytes = match headers
+        .get("content-encoding")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("zstd") if !body_bytes.is_empty() => {
+            use std::io::Read as _;
+            let mut decoder = match zstd::stream::read::Decoder::new(&body_bytes[..]) {
+                Ok(decoder) => decoder,
+                Err(error) => {
+                    attempt.outcome(AttemptOutcome::ParseFailed, Some(400));
+                    return error_http_response(
+                        protocol,
+                        &HttpErrorSpec::new(
+                            400,
+                            "invalid_request_error",
+                            format!("invalid zstd request body: {error}"),
+                        ),
+                        attempt,
+                    );
+                }
+            };
+            let limit = state.tuning.max_request_bytes;
+            let mut decoded = Vec::new();
+            match (&mut decoder)
+                .take((limit as u64).saturating_add(1))
+                .read_to_end(&mut decoded)
+            {
+                Ok(_) if decoded.len() > limit => {
+                    return error_http_response(
+                        protocol,
+                        &crate::schema_synth::payload_too_large_error(protocol),
+                        attempt,
+                    );
+                }
+                Ok(_) => {
+                    headers.remove("content-encoding");
+                    Bytes::from(decoded)
+                }
+                Err(error) => {
+                    attempt.outcome(AttemptOutcome::ParseFailed, Some(400));
+                    return error_http_response(
+                        protocol,
+                        &HttpErrorSpec::new(
+                            400,
+                            "invalid_request_error",
+                            format!("zstd request decompression failed: {error}"),
+                        ),
+                        attempt,
+                    );
+                }
+            }
+        }
+        _ => body_bytes,
+    };
 
     #[cfg(feature = "proxy")]
     if let Some(proxy) = &state.proxy_recorder {

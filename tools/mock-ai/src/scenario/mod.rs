@@ -1576,6 +1576,7 @@ fn tool_content_failed(result: &Value, infer_diagnostics: bool) -> bool {
                 }) || [
                     "<tool_use_error>",
                     "error:",
+                    "error executing tool ",
                     "unknown tool",
                     "unsupported call:",
                     "failed to parse function arguments",
@@ -1591,6 +1592,7 @@ fn tool_content_failed(result: &Value, infer_diagnostics: bool) -> bool {
                     "missing required argument",
                     "missing required parameter",
                     "tool failed",
+                    "tool execution failed:",
                     "type error:",
                 ]
                 .iter()
@@ -2367,6 +2369,7 @@ impl ScenarioEngine {
 fn argument_rejection(text: &str) -> Option<&str> {
     // Kimi's temporary correction message (not a tool execution receipt).
     let text = text.trim_end();
+    let text = text.strip_suffix("</system>").unwrap_or(text).trim_end();
     let start = text.rfind("Tool call \"")?;
     let text = &text[start + "Tool call \"".len()..];
     let (name, diagnostic) =
@@ -3564,6 +3567,26 @@ mod tests {
                 matches!(&done.plan.events[0], TurnEvent::Text { text, .. } if text == "proof: files complete")
             );
         }
+    }
+
+    #[test]
+    fn dim_responses_tool_errors_and_kimi_anthropic_argument_rejection_match() {
+        assert!(tool_content_failed(
+            &json!(
+                "Error executing tool \"edit\": Tool \"edit\" input field \"newText\" expected type \"string\", got \"number\"."
+            ),
+            true,
+        ));
+        assert!(tool_content_failed(
+            &json!("Tool execution failed: Tool \"bench_unknown_chaos_tool\" is not registered."),
+            true,
+        ));
+        assert_eq!(
+            argument_rejection(
+                "<system>Tool call \"Bash\" was not executed because its arguments were invalid: /command must be string Generate a new tool call with valid arguments.</system>"
+            ),
+            Some("Bash"),
+        );
     }
 
     #[tokio::test]

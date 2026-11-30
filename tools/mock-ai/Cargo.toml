@@ -74,6 +74,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
 yaml-rust2 = { version = "0.13.2", default-features = false, optional = true }
+zstd.workspace = true
 
 [dev-dependencies]
 maka-provider-protocol.workspace = true
