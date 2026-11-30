@@ -204,16 +204,18 @@ function ConnectionList(props: {
                   }
                   leading={<BrandIcon id={item().provider.name} muted={!item().enabled} />}
                   below={
-                    <If when={item().enabled && item().usageLimits}>
-                      <UsageLimits
-                        target={() => ({
-                          kind: 'connection',
-                          connectionId: item().basis.connectionId,
-                          basis: item().basis,
-                          sourceName: item().name,
-                        })}
-                      />
-                    </If>
+                    item().enabled && item().usageLimits
+                      ? () => (
+                          <UsageLimits
+                            target={() => ({
+                              kind: 'connection',
+                              connectionId: item().basis.connectionId,
+                              basis: item().basis,
+                              sourceName: item().name,
+                            })}
+                          />
+                        )
+                      : undefined
                   }
                   opens
                   disabled={unavailable() || !item().editable}

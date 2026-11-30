@@ -20,6 +20,7 @@
 import {
   Canvas,
   cleanup,
+  computed,
   context,
   effect,
   platform,
@@ -88,18 +89,19 @@ export function useSettingsWide() {
   return wideTarget();
 }
 const inset = settingsInset;
-const rowStyle = {
+const rowBoxStyle = {
   minHeight: terminal ? 16 : 44,
   paddingHorizontal: inset,
   paddingVertical: terminal ? 0 : 8,
+} as const;
+const rowStyle = {
+  ...rowBoxStyle,
   flexDirection: 'row',
   alignItems: 'center',
   gap: 12,
 } as const;
 const belowRowStyle = {
-  minHeight: terminal ? 16 : 44,
-  paddingHorizontal: inset,
-  paddingVertical: terminal ? 0 : 8,
+  ...rowBoxStyle,
   flexDirection: 'column',
   alignItems: 'stretch',
   justifyContent: 'center',
@@ -333,7 +335,7 @@ export type SettingsRowProps = {
   /** Compact subtext stacked under description beside `trailing`. */
   detail?: JSX.Element;
   /** Full-width content placed under the top header row, aligned with `label`. */
-  below?: JSX.Element;
+  below?: () => JSX.Element;
   /** Something that needs action, in `warning`. */
   status?: string;
   leading?: JSX.Element;
@@ -349,8 +351,61 @@ export type SettingsRowProps = {
   selected?: boolean;
 };
 
+function SettingsRowBelow(props: {
+  leading?: JSX.Element;
+  header: JSX.Element;
+  render: () => JSX.Element | undefined;
+  clickable: boolean;
+}) {
+  const leading = props.leading;
+  const header = props.header;
+  const content = props.render();
+  // box-none keeps child tooltips interactive inside clickable rows while clicks bubble to Button.
+  const belowBlock = (
+    <View
+      style={[
+        { minWidth: 0 },
+        props.clickable ? ({ pointerEvents: 'box-none' } as const) : undefined,
+      ]}
+    >
+      {content}
+    </View>
+  );
+  if (leading === undefined) {
+    return (
+      <>
+        {header}
+        {belowBlock}
+      </>
+    );
+  }
+  return (
+    <View
+      style={{
+        display: 'grid',
+        gridTemplateColumns: 'max-content minmax(0, 1fr)',
+        columnGap: 12,
+        rowGap: 0,
+      }}
+    >
+      <View
+        style={[
+          { alignSelf: 'center' },
+          props.clickable ? ({ pointerEvents: 'none' } as const) : undefined,
+        ]}
+      >
+        {leading}
+      </View>
+      {header}
+      {/* Explicit cell keeps column 2 alignment in terminal grids (sequential auto-placement). */}
+      <View accessibilityElementsHidden style={{ pointerEvents: 'none' }} />
+      {belowBlock}
+    </View>
+  );
+}
+
 export function SettingsRow(props: SettingsRowProps) {
-  const below = props.below;
+  const hasBelow = computed(() => props.below !== undefined);
   const passThrough = () => (props.onPress ? ({ pointerEvents: 'none' } as const) : undefined);
   const labelBlock = () => (
     <View style={[{ flex: 1, minWidth: 0, gap: textGap }, passThrough()]}>
@@ -385,60 +440,30 @@ export function SettingsRow(props: SettingsRowProps) {
       </If>
     </>
   );
-  const content = () => {
-    if (below === undefined) {
-      return (
+  const content = () => (
+    <If
+      when={hasBelow()}
+      else={
         <>
           {props.leading}
           {labelBlock()}
           {trailingBlock()}
         </>
-      );
-    }
-    const leading = props.leading;
-    const headerRow = (
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, minWidth: 0 }}>
-        {labelBlock()}
-        {trailingBlock()}
-      </View>
-    );
-    // box-none keeps child tooltips interactive inside clickable rows while clicks bubble to Button.
-    const belowBlock = (
-      <View
-        style={[
-          { minWidth: 0 },
-          props.onPress ? ({ pointerEvents: 'box-none' } as const) : undefined,
-        ]}
-      >
-        {below}
-      </View>
-    );
-    if (leading === undefined) {
-      return (
-        <>
-          {headerRow}
-          {belowBlock}
-        </>
-      );
-    }
-    return (
-      <View
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'max-content minmax(0, 1fr)',
-          columnGap: 12,
-          rowGap: 0,
-        }}
-      >
-        <View style={[{ alignSelf: 'center' }, passThrough()]}>{leading}</View>
-        {headerRow}
-        {/* Explicit cell keeps column 2 alignment in terminal grids (sequential auto-placement). */}
-        <View accessibilityElementsHidden style={{ pointerEvents: 'none' }} />
-        {belowBlock}
-      </View>
-    );
-  };
-  const containerStyle = below !== undefined ? belowRowStyle : rowStyle;
+      }
+    >
+      <SettingsRowBelow
+        leading={props.leading}
+        header={
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, minWidth: 0 }}>
+            {labelBlock()}
+            {trailingBlock()}
+          </View>
+        }
+        render={() => props.below?.()}
+        clickable={Boolean(props.onPress)}
+      />
+    </If>
+  );
   return props.onPress ? (
     <Button
       accessibilityLabel={props.accessibilityLabel ?? props.label}
@@ -452,9 +477,7 @@ export function SettingsRow(props: SettingsRowProps) {
             }
           : props.onPress
       }
-      style={
-        below !== undefined ? containerStyle : { ...containerStyle, justifyContent: 'flex-start' }
-      }
+      style={hasBelow() ? belowRowStyle : { ...rowStyle, justifyContent: 'flex-start' }}
       hoverStyle={{ backgroundColor: C.cardRaised }}
       activeStyle={{ backgroundColor: C.pressed }}
       focusStyle={quietFocusStyle()}
@@ -466,7 +489,7 @@ export function SettingsRow(props: SettingsRowProps) {
       {content()}
     </Button>
   ) : (
-    <View style={containerStyle}>
+    <View style={hasBelow() ? belowRowStyle : rowStyle}>
       <If when={props.line !== false}>
         <RowLine />
       </If>
@@ -534,7 +557,7 @@ export function SettingsSwitch(props: {
   label: string;
   description?: string;
   detail?: JSX.Element;
-  below?: JSX.Element;
+  below?: () => JSX.Element;
   leading?: JSX.Element;
   tone?: 'muted';
   checked: boolean;

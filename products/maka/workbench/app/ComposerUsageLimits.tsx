@@ -204,7 +204,7 @@ function ComposerUsagePopover(props: {
             </If>
           </View>
         </If>
-        <UsageLimitsList limits={props.limits} compact />
+        <UsageLimitsList limits={props.limits} layout="compact" />
       </View>
     </Popover>
   );

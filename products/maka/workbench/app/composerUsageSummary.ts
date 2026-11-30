@@ -18,13 +18,19 @@
  */
 
 import {
+  DAY_SECONDS,
+  formatCurrencySymbol,
+  formatUsageBalance,
+  HOUR_SECONDS,
+  MINUTE_SECONDS,
   remainingShare,
+  usageSeverity,
   type UsageLimit as UsageLimitEntry,
   type UsagePeriod,
+  type UsageTone,
 } from './usageLimitsPresentation.ts';
 
-export type { UsageLimitEntry };
-export type UsageTone = 'normal' | 'warning' | 'danger';
+export { usageSeverity, type UsageLimitEntry, type UsageTone };
 
 export type ComposerUsageSummary =
   | {
@@ -45,30 +51,14 @@ export function remainingPercent(usedPercent: number): number {
   return Math.round(remainingShare(usedPercent));
 }
 
-export function formatUsageBalance(
-  amount: number,
-  unit: string | null | undefined,
-  formatNumber: (value: number) => string = (value) => String(Math.round(value * 100) / 100),
-): string {
-  const formatted = formatNumber(amount);
-  const trimmed = unit?.trim() ?? '';
-  return trimmed === '$' || trimmed === '€' || trimmed === '£' || trimmed === '¥'
-    ? `${trimmed}${formatted}`
-    : [formatted, trimmed].filter(Boolean).join(' ');
-}
-
-export function usageSeverity(usedPercent: number): UsageTone {
-  return usedPercent >= 95 ? 'danger' : usedPercent >= 80 ? 'warning' : 'normal';
-}
-
 export function shortUsagePeriod(period: UsagePeriod | null | undefined): string {
   if (!period) return '';
   if (period.kind === 'monthly') return '1m';
   const seconds = period.seconds;
   if (seconds <= 0) return '';
-  if (seconds % 86400 === 0) return `${seconds / 86400}d`;
-  if (seconds % 3600 === 0) return `${seconds / 3600}h`;
-  if (seconds % 60 === 0) return `${seconds / 60}m`;
+  if (seconds % DAY_SECONDS === 0) return `${seconds / DAY_SECONDS}d`;
+  if (seconds % HOUR_SECONDS === 0) return `${seconds / HOUR_SECONDS}h`;
+  if (seconds % MINUTE_SECONDS === 0) return `${seconds / MINUTE_SECONDS}m`;
   return `${seconds}s`;
 }
 
@@ -135,15 +125,8 @@ function formatCompactBalance(
 ): string {
   const trimmed = unit?.trim() ?? '';
   const value = Math.abs(amount) >= 10 ? Math.sign(amount) * Math.round(Math.abs(amount)) : amount;
-  const formatted = formatNumber(value);
   const symbol =
     COMPACT_CURRENCY_SYMBOLS[trimmed.toUpperCase()] ?? COMPACT_CURRENCY_SYMBOLS[trimmed];
-  if (symbol) {
-    const absFormatted = formatNumber(Math.abs(value));
-    if (formatted.endsWith(absFormatted) && formatted.length > absFormatted.length) {
-      return `${formatted.slice(0, formatted.length - absFormatted.length)}${symbol}${absFormatted}`;
-    }
-    return `${symbol}${formatted}`;
-  }
-  return [formatted, trimmed].filter(Boolean).join(' ');
+  if (symbol) return formatCurrencySymbol(symbol, value, formatNumber);
+  return [formatNumber(value), trimmed].filter(Boolean).join(' ');
 }

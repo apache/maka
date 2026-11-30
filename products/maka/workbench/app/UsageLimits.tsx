@@ -17,20 +17,29 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, lifecycle, platform, signal, Text, View } from 'nsh';
-import { formatUsageBalance, usageSeverity, type UsageTone } from './composerUsageSummary';
+import { cleanup, computed, effect, lifecycle, platform, signal, Text, untracked, View } from 'nsh';
 import { formatDuration } from './duration';
 import { useHost } from './host';
 import { currentLocale, tr } from './locale';
 import { formatDecimal } from './numberFormat';
 import {
+  compactGroupHeading,
+  DAY_SECONDS,
   describeRelativeReset,
   describeUsageLayout,
+  formatUsageBalance,
+  HOUR_SECONDS,
+  MINUTE_SECONDS,
+  needsCountdownTick,
   paceRemainingPercent,
   remainingShare,
+  USAGE_BAR_MAX_WIDTH,
+  usageSeverity,
   WEEK_SECONDS,
+  type UsageLayoutMode,
   type UsageLimit,
   type UsagePeriod,
+  type UsageTone,
 } from './usageLimitsPresentation';
 import {
   peekUsageLimits,
@@ -41,7 +50,7 @@ import {
   type UsageTarget,
 } from './usageLimitsReading';
 import { C, captionTextStyle, textTooltip } from './ui';
-import { UsageLimitsSkeleton } from './Loading';
+import { SkeletonBlock, SkeletonGroup } from './Loading';
 import { TokenCount } from './TokenCount';
 
 export type { UsageLimit };
@@ -49,11 +58,42 @@ type UsageQuantity = NonNullable<Extract<UsageLimit, { kind: 'window' }>['quanti
 
 const DURATION_UNITS = [
   ['week', WEEK_SECONDS],
-  ['day', 86_400],
-  ['hour', 3_600],
-  ['minute', 60],
+  ['day', DAY_SECONDS],
+  ['hour', HOUR_SECONDS],
+  ['minute', MINUTE_SECONDS],
   ['second', 1],
 ] as const;
+
+const MINUTE_TICK_MS = 60_000;
+const createMinuteClock = () => signal(Date.now());
+type MinuteClock = ReturnType<typeof createMinuteClock>;
+let sharedMinuteClock: MinuteClock | undefined;
+let minuteClockSubscribers = 0;
+let minuteClockTimer: ReturnType<typeof setInterval> | undefined;
+
+function getMinuteClock(): MinuteClock {
+  return (sharedMinuteClock ??= createMinuteClock());
+}
+
+function syncMinuteClock(clock: MinuteClock) {
+  const now = Date.now();
+  if (now !== untracked(clock)) clock.set(now);
+}
+
+function subscribeMinuteClock(clock: MinuteClock) {
+  if (minuteClockSubscribers++ === 0) {
+    minuteClockTimer = setInterval(() => clock.set(Date.now()), MINUTE_TICK_MS);
+  }
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    if (--minuteClockSubscribers === 0 && minuteClockTimer !== undefined) {
+      clearInterval(minuteClockTimer);
+      minuteClockTimer = undefined;
+    }
+  };
+}
 
 function formatUnitDuration(seconds: number) {
   const [unit, size] = DURATION_UNITS.find(([, step]) => seconds % step === 0) ?? DURATION_UNITS[4];
@@ -121,6 +161,37 @@ function formatResetTooltip(resetsAt: number) {
       minute: '2-digit',
     }),
   });
+}
+
+/** Matches `UsageLimitsList` row geometry without an initial delay to avoid layout shift. */
+function UsageLimitsSkeleton(props?: { rows?: number; label?: string }) {
+  const rows = Array.from({ length: props?.rows ?? 2 }, (_, index) => index);
+  return (
+    <SkeletonGroup
+      delay={0}
+      label={props?.label ?? tr('Loading usage limits…')}
+      style={{
+        display: 'grid',
+        gridTemplateColumns: `84px minmax(48px, ${USAGE_BAR_MAX_WIDTH}px) 32px 54px`,
+        columnGap: 12,
+        rowGap: 8,
+        alignItems: 'center',
+        justifyContent: 'start',
+        marginTop: 8,
+      }}
+    >
+      {rows.map((index) => (
+        <>
+          <View style={{ height: 16, justifyContent: 'center' }}>
+            <SkeletonBlock width={index === 0 ? 84 : 56} height={11} radius={3} />
+          </View>
+          <SkeletonBlock width="100%" height={4} radius={2} />
+          <SkeletonBlock width={32} height={11} radius={3} />
+          <SkeletonBlock width={54} height={11} radius={3} />
+        </>
+      ))}
+    </SkeletonGroup>
+  );
 }
 
 export function useUsageLimits(target: () => UsageTarget | null) {
@@ -214,29 +285,6 @@ const numericRight = {
 export const usageToneColor = (tone: UsageTone | undefined) =>
   tone === 'danger' ? C.danger : tone === 'warning' ? C.warning : C.secondary;
 
-function tableColumns(
-  hasWindow: boolean,
-  hasPeriod: boolean,
-  hasReset: boolean,
-  compact: boolean,
-  terminal: boolean,
-) {
-  if (terminal) {
-    const count = hasWindow ? (hasPeriod ? 2 : 1) + 1 + (hasReset ? 1 : 0) : hasPeriod ? 3 : 2;
-    return Array(count).fill('max-content').join(' ');
-  }
-  if (!hasWindow) {
-    return !compact && hasPeriod
-      ? 'max-content max-content minmax(48px, 1fr)'
-      : 'minmax(0, 1fr) max-content';
-  }
-  const bar = compact ? 'minmax(48px, 1fr)' : 'minmax(48px, 180px)';
-  const tracks = !compact && hasPeriod ? ['max-content', 'max-content', bar] : ['max-content', bar];
-  tracks.push('max-content');
-  if (hasReset) tracks.push('max-content');
-  return tracks.join(' ');
-}
-
 function UsageBar(props: {
   remaining: () => number;
   tone: () => UsageTone;
@@ -321,33 +369,26 @@ function UsageQuantityRow(props: { quantity: () => UsageQuantity | null; termina
 
 export function UsageLimitsList(props: {
   limits: () => UsageLimit[];
-  /** Narrow popover layout: places group names on sub-header rows above aligned metric rows. */
-  compact?: boolean;
+  /** `compact` places group names on sub-header rows for narrow popovers; ignored in terminal mode. */
+  layout?: 'table' | 'compact';
 }) {
   const terminal = platform.idiom === 'terminal';
-  const compact = () => Boolean(props.compact) && !terminal;
-  const clock = signal(Date.now());
-  const layout = computed(() => describeUsageLayout(props.limits()));
-  const needsTick = computed(() => {
-    const nowMs = Math.max(clock(), Date.now());
-    return props.limits().some((limit) => {
-      if (limit.kind !== 'window' || limit.resetsAt == null) return false;
-      const diffMs = limit.resetsAt * 1000 - nowMs;
-      return diffMs > 0 && diffMs <= WEEK_SECONDS * 1000;
-    });
-  });
+  const mode = (): UsageLayoutMode =>
+    terminal ? 'terminal' : props.layout === 'compact' ? 'compact' : 'table';
+  const clock = getMinuteClock();
+  const layout = computed(() => describeUsageLayout(props.limits(), mode()));
+  const needsTick = computed(() =>
+    needsCountdownTick(props.limits(), Math.max(clock(), Date.now())),
+  );
 
   effect(() => {
     if (lifecycle() !== 'active') return;
-    clock.set(Date.now());
+    syncMinuteClock(clock);
     if (!needsTick()) return;
-    const id = setInterval(() => clock.set(Date.now()), 60_000);
-    cleanup(() => clearInterval(id));
+    cleanup(subscribeMinuteClock(clock));
   });
 
-  const groupedInline = () => !compact() && layout().hasPeriodColumn;
-  const disabledSpan = () =>
-    Math.max(1, (layout().hasWindow ? (terminal ? 1 : 2) : 0) + (layout().hasResetColumn ? 1 : 0));
+  const columnGap = () => (mode() === 'terminal' ? 16 : mode() === 'compact' ? 8 : 12);
 
   return (
     <If when={layout().rows.length > 0}>
@@ -355,16 +396,10 @@ export function UsageLimitsList(props: {
         style={{
           width: '100%',
           minWidth: 0,
-          maxWidth: !terminal && !compact() && !layout().hasWindow ? 360 : undefined,
+          maxWidth: mode() === 'table' && !layout().hasWindow ? 360 : undefined,
           display: 'grid',
-          gridTemplateColumns: tableColumns(
-            layout().hasWindow,
-            layout().hasPeriodColumn,
-            layout().hasResetColumn,
-            compact(),
-            terminal,
-          ),
-          columnGap: terminal ? 16 : compact() ? 8 : 12,
+          gridTemplateColumns: layout().gridTemplateColumns,
+          columnGap: columnGap(),
           rowGap: terminal ? 0 : 8,
           alignItems: 'center',
           justifyContent: 'start',
@@ -372,38 +407,47 @@ export function UsageLimitsList(props: {
       >
         <Each of={layout().rows} key={(item) => item.key}>
           {(entry, index) => {
-            const limit = () => entry().limit;
-            const win = () => {
-              const current = limit();
-              return current.kind === 'window' ? current : null;
-            };
             const summary = () => {
-              const current = limit();
-              return current.kind === 'balance' || current.kind === 'unlimited' ? current : null;
+              const row = entry();
+              return row.kind === 'summary' ? row.limit : null;
+            };
+            const metric = () => {
+              const row = entry();
+              return row.kind === 'summary' ? null : row;
+            };
+            const win = () => {
+              const row = entry();
+              return row.kind === 'window' ? row.limit : null;
             };
             const periodText = () => {
-              const current = limit();
-              return current.kind === 'window' || current.kind === 'disabled'
-                ? compactPeriod(current.period)
-                : '';
+              const row = metric();
+              return row ? compactPeriod(row.limit.period) : '';
             };
             const primaryText = () => {
-              const { limit: current, paired, groupHeading } = entry();
-              if (paired) return groupHeading ?? '';
-              return current.label || periodText() || tr('Usage limit');
+              const row = metric();
+              if (!row) return '';
+              if (row.paired) return row.groupHeading ?? '';
+              return row.limit.label || periodText() || tr('Usage limit');
             };
             const compactHeading = () => {
-              const heading = entry().groupHeading;
-              if (!heading) return null;
-              return heading.toLowerCase() === periodText().toLowerCase() ? null : heading;
+              const row = metric();
+              return row
+                ? compactGroupHeading(row.groupHeading, row.singletonGroup, periodText())
+                : null;
             };
             const resetAt = () => win()?.resetsAt ?? null;
             const tone = () => usageSeverity(win()?.usedPercent ?? 0);
             const remaining = () => remainingShare(win()?.usedPercent ?? 0);
+            const labelMaxWidth = () => {
+              const currentMode = mode();
+              if (currentMode === 'terminal') return undefined;
+              if (currentMode === 'compact') return 112;
+              return (metric()?.labelSpan ?? 1) > 1 ? 260 : 220;
+            };
 
             return (
               <>
-                <If when={compact() && compactHeading() !== null}>
+                <If when={mode() === 'compact' && compactHeading() !== null}>
                   <Text
                     style={[
                       {
@@ -424,26 +468,20 @@ export function UsageLimitsList(props: {
                   else={
                     <>
                       <If
-                        when={groupedInline() && entry().paired}
+                        when={metric()?.inlineGroup}
                         else={
                           <Text
                             style={[
                               {
-                                gridColumn: groupedInline() ? 'span 2' : undefined,
+                                gridColumn: (metric()?.labelSpan ?? 1) > 1 ? 'span 2' : undefined,
                                 ...captionTextStyle,
-                                color: entry().paired ? C.muted : C.secondary,
-                                maxWidth: compact()
-                                  ? 112
-                                  : terminal
-                                    ? undefined
-                                    : groupedInline()
-                                      ? 260
-                                      : 220,
+                                color: metric()?.paired ? C.muted : C.secondary,
+                                maxWidth: labelMaxWidth(),
                               },
                               truncate,
                             ]}
                           >
-                            {entry().paired ? periodText() : primaryText()}
+                            {metric()?.paired ? periodText() : primaryText()}
                           </Text>
                         }
                       >
@@ -471,7 +509,9 @@ export function UsageLimitsList(props: {
                             style={[
                               {
                                 gridColumn:
-                                  disabledSpan() > 1 ? `span ${disabledSpan()}` : undefined,
+                                  layout().disabledSpan > 1
+                                    ? `span ${layout().disabledSpan}`
+                                    : undefined,
                                 ...captionTextStyle,
                                 color: C.muted,
                                 textAlign: 'right',
@@ -523,7 +563,7 @@ export function UsageLimitsList(props: {
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'space-between',
-                      gap: terminal ? 16 : compact() ? 8 : 12,
+                      gap: columnGap(),
                       minWidth: 0,
                     }}
                   >
