@@ -2519,8 +2519,18 @@ export function createConversationUi(
     })().catch(() => undefined);
   });
   const composerTarget = context.configuration.composer as UiTarget;
-  const ComposerView = (input: ComposerViewInput<JSX.Element>) =>
-    runtime.renderView(composerTarget, composerViewContract, input);
+  const ComposerView = (input: ComposerViewInput<JSX.Element>) => (
+    <View
+      style={{
+        flex: (input.session()?.empty() ?? true) ? 1 : 'initial',
+        flexShrink: 1,
+        minHeight: 0,
+        paddingRight: handle()?.inspectorInset() ?? 0,
+      }}
+    >
+      {runtime.renderView(composerTarget, composerViewContract, input)}
+    </View>
+  );
   const commandCandidates = computed(() =>
     runtime
       .contributions()

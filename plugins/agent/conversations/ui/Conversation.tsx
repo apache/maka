@@ -340,6 +340,7 @@ export type ConversationHandle = Omit<
   ComposerSession,
   'attachments' | 'modelDetails' | 'permissions' | 'projectMcp' | 'completion' | 'checklist'
 > & {
+  inspectorInset(): number;
   attachments: AttachmentDraft;
   sendExternalPrompt(text: string): boolean;
   goal: ReturnType<typeof createSessionGoal>;
@@ -4619,7 +4620,10 @@ export function Conversation(props: ConversationProps) {
     inspectorOpen.set(true);
   };
   const inspectorSideBySide = signal(false);
+  const inspectorWidth = 284;
   const ownHandle: ConversationHandle = {
+    inspectorInset: () =>
+      inspectorOpen() && inspectorSideBySide() && !ownHandle.empty() ? inspectorWidth : 0,
     sessionId,
     prediction,
     title: () => (title() === null ? null : title() || tr('Untitled conversation')),
@@ -6294,7 +6298,7 @@ export function Conversation(props: ConversationProps) {
           <View
             style={
               inspectorSideBySide()
-                ? { width: 284, flexShrink: 0, minHeight: 0 }
+                ? { width: inspectorWidth, flexShrink: 0, minHeight: 0 }
                 : [
                     { position: 'absolute', top: 0, bottom: 0, right: 0 },
                     { pointerEvents: 'box-none' },
