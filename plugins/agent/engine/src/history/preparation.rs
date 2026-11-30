@@ -79,6 +79,25 @@ impl RequestPreparation {
         }
     }
 
+    pub fn try_plan_optional_directory(
+        &self,
+        bytes: usize,
+        headroom_bytes: usize,
+    ) -> io::Result<Option<maka_model::DirectoryLease>> {
+        let phase = self
+            .phase
+            .lock()
+            .expect("request preparation lock poisoned");
+        match &*phase {
+            Phase::Staged(staged) => staged.try_plan_optional_directory(bytes, headroom_bytes),
+            Phase::Active { .. } => Ok(None),
+            Phase::Promoting | Phase::Closed => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "request planning is closed",
+            )),
+        }
+    }
+
     pub fn active(&self) -> Option<Arc<ActivePreparation>> {
         let phase = self
             .phase

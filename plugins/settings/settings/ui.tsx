@@ -32,6 +32,7 @@ import { ModelSettings } from '../../../products/maka/workbench/app/ModelSetting
 import { dictationPreferences } from '../../../products/maka/workbench/app/dictationPreferences';
 import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
 import {
+  SettingsBody,
   SettingsDraftFocus,
   SettingsProblem,
 } from '../../../products/maka/workbench/app/SettingsPage';
@@ -437,9 +438,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 <If
                   when={form.editor() !== null}
                   else={
-                    <If when={!!operations.error()} else={<SettingsSkeleton rows={3} />}>
-                      <SettingsProblem retry={() => void open()} />
-                    </If>
+                    <SettingsBody>
+                      <If
+                        when={!!operations.error()}
+                        else={<SettingsSkeleton padded={false} rows={3} />}
+                      >
+                        <SettingsProblem retry={() => void open()} />
+                      </If>
+                    </SettingsBody>
                   }
                 >
                   <ConnectionSettings owner={form} />

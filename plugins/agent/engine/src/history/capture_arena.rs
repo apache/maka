@@ -128,18 +128,7 @@ impl CaptureArena {
         if capacity == 0 {
             return Ok(None);
         }
-        match preparation.plan_directory(capacity) {
-            Ok(lease) => Ok(Some(lease)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::InvalidInput
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
+        preparation.try_plan_optional_directory(capacity, policy.staging_bytes / 4)
     }
 
     pub(crate) async fn snapshot_resident(&self) -> io::Result<Option<Arc<Vec<u8>>>> {

@@ -19,10 +19,35 @@
 
 //! Original Unix process-group lifetime shared by pipe and PTY transports.
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, waitid};
+#[cfg(target_os = "macos")]
+use std::os::unix::process::ExitStatusExt;
 use std::{io, process::ExitStatus, time::Duration};
 
+enum OwnedChild {
+    Tokio(tokio::process::Child),
+    #[cfg(target_os = "macos")]
+    Direct {
+        pid: Pid,
+        reaped: bool,
+    },
+}
+
+impl OwnedChild {
+    async fn wait_reap(&mut self) -> io::Result<ExitStatus> {
+        match self {
+            Self::Tokio(child) => child.wait().await,
+            #[cfg(target_os = "macos")]
+            Self::Direct { pid, reaped } => {
+                let status = reap_exited(*pid)?;
+                *reaped = true;
+                Ok(status)
+            }
+        }
+    }
+}
+
 pub(crate) struct Group {
-    child: tokio::process::Child,
+    child: OwnedChild,
     pid: Pid,
     status: Option<ExitStatus>,
     changed: tokio::signal::unix::Signal,
@@ -35,7 +60,20 @@ impl Group {
         let pid = Pid::from_raw(child.id().expect("spawned process has a PID") as i32)
             .expect("positive child PID");
         Self {
-            child,
+            child: OwnedChild::Tokio(child),
+            pid,
+            status: None,
+            changed,
+            cleaned: false,
+            signalled: false,
+            terminate_on_drop: true,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn from_pid(pid: Pid, changed: tokio::signal::unix::Signal) -> Self {
+        Self {
+            child: OwnedChild::Direct { pid, reaped: false },
             pid,
             status: None,
             changed,
@@ -135,7 +173,7 @@ impl Group {
             // macOS can report EPERM for a group containing only our zombie.
             // Reap the known-exited root, then still require the group to vanish.
             // A live unsignallable descendant is NOT treated as successful cleanup.
-            self.status = Some(self.child.wait().await?);
+            self.status = Some(self.child.wait_reap().await?);
         }
         if !self.cleaned {
             // Observation after reaping is harmless even if a group ID is reused:
@@ -146,6 +184,65 @@ impl Group {
         Ok(self.status.expect("root was reaped"))
     }
 }
+#[cfg(target_os = "macos")]
+fn reap_exited(pid: Pid) -> io::Result<ExitStatus> {
+    let raw = pid.as_raw_nonzero().get();
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: caller already confirmed the owned child exited via waitid(NOWAIT).
+        let waited = unsafe { libc::waitpid(raw, &mut status, 0) };
+        if waited == raw {
+            return Ok(ExitStatus::from_raw(status));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reap_orphan(pid: Pid) {
+    let raw = pid.as_raw_nonzero().get();
+    let mut status: libc::c_int = 0;
+    // SAFETY: pid is our unreaped child; WNOHANG never blocks Drop.
+    let waited = unsafe { libc::waitpid(raw, &mut status, libc::WNOHANG) };
+    if waited == raw
+        || (waited == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD))
+    {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let mut sigchld =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
+            loop {
+                let mut status: libc::c_int = 0;
+                // SAFETY: pid remains our unreaped child until waitpid returns raw or ECHILD.
+                let waited = unsafe { libc::waitpid(raw, &mut status, libc::WNOHANG) };
+                if waited == raw {
+                    return;
+                }
+                if waited == -1 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return;
+                    }
+                    continue;
+                }
+                match &mut sigchld {
+                    Some(sig) => {
+                        if sig.recv().await.is_none() {
+                            return;
+                        }
+                    }
+                    None => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        });
+    }
+}
+
 pub(crate) async fn wait_group_closed(pid: Pid) -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -174,6 +271,10 @@ impl Drop for Group {
         // Emergency signal only; callers must await the real group-exit fence.
         if self.terminate_on_drop {
             let _ = self.terminate();
+        }
+        #[cfg(target_os = "macos")]
+        if let OwnedChild::Direct { pid, reaped: false } = self.child {
+            reap_orphan(pid);
         }
     }
 }
