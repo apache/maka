@@ -239,12 +239,14 @@ export function SessionInspector(props: {
     return { top, height };
   };
 
-  const sectionTitleStyle = {
+  const linksExpanded = signal(false);
+  const previewLinkCount = 3;
+  const sectionTitleStyle = () => ({
     fontSize: 12,
     lineHeight: 16,
     fontWeight: '500' as const,
     color: C.muted,
-  };
+  });
   const divider = () => (
     <View style={{ height: 1, backgroundColor: C.line, marginHorizontal: 12 }} />
   );
@@ -284,70 +286,101 @@ export function SessionInspector(props: {
         >
           <If when={props.answerSources().length > 0}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
-              <Text style={sectionTitleStyle}>{tr('Answer sources')}</Text>
+              <Text style={sectionTitleStyle()}>{tr('Answer sources')}</Text>
               <AnswerSourceList sources={props.answerSources} openLink={props.openLink} />
             </View>
             {divider()}
           </If>
-          {/* 1. Worktree reference & switcher */}
           <If when={props.links().length > 0}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
-              <Text style={sectionTitleStyle}>{tr('Session links')}</Text>
-              <Each of={props.links()} key={(link) => link.key}>
-                {(link) => {
-                  let ref: import('nsh').ViewRef | undefined;
-                  cleanup(() => {
-                    ref = undefined;
-                  });
-                  return (
-                    <Button
-                      ref={(node) => {
-                        ref = node;
-                      }}
-                      role="link"
-                      accessibilityLabel={link().label || link().target}
-                      tooltip={textTooltip(() => link().target)}
-                      onPress={() =>
-                        void props.openSessionLink(
-                          link().target,
-                          () => {
-                            if (!ref) return false;
-                            ref.focus();
-                            return true;
-                          },
-                          link().sessionId,
-                        )
-                      }
-                      style={menuRowStyle()}
-                      hoverStyle={menuRowHoverStyle()}
-                      focusStyle={quietFocusStyle()}
-                    >
-                      <View style={{ flex: 1, minWidth: 0 }}>
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.accentText },
-                            { numberOfLines: 1 },
-                          ]}
+              <Text style={sectionTitleStyle()}>{tr('Session links')}</Text>
+              <Scroll style={{ maxHeight: 192, flexShrink: 0 }}>
+                <View>
+                  <Each
+                    of={linksExpanded() ? props.links() : props.links().slice(0, previewLinkCount)}
+                    key={(link) => link.key}
+                  >
+                    {(link) => {
+                      let ref: import('nsh').ViewRef | undefined;
+                      cleanup(() => {
+                        ref = undefined;
+                      });
+                      return (
+                        <Button
+                          ref={(node) => {
+                            ref = node;
+                          }}
+                          role="link"
+                          accessibilityLabel={link().label || link().target}
+                          tooltip={textTooltip(() => link().target)}
+                          onPress={() =>
+                            void props.openSessionLink(
+                              link().target,
+                              () => {
+                                if (!ref) return false;
+                                ref.focus();
+                                return true;
+                              },
+                              link().sessionId,
+                            )
+                          }
+                          style={{ ...menuRowStyle(), paddingVertical: 4 }}
+                          hoverStyle={menuRowHoverStyle()}
+                          focusStyle={quietFocusStyle()}
                         >
-                          {link().label || link().target}
-                        </Text>
-                        <If when={Boolean(link().label) && link().label !== link().target}>
-                          <Text style={[captionTextStyle, { numberOfLines: 1 }]}>
-                            {link().target}
-                          </Text>
-                        </If>
-                      </View>
-                    </Button>
-                  );
-                }}
-              </Each>
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <Text
+                              style={[
+                                { ...captionTextStyle, color: C.accentText },
+                                {
+                                  numberOfLines: 1,
+                                  textOverflow: link().label ? 'ellipsis' : 'ellipsis-middle',
+                                },
+                              ]}
+                            >
+                              {link().label || link().target}
+                            </Text>
+                            <If when={Boolean(link().label) && link().label !== link().target}>
+                              <Text
+                                style={[
+                                  { fontSize: 12, lineHeight: 16, color: C.secondary },
+                                  { numberOfLines: 1, textOverflow: 'ellipsis-middle' },
+                                ]}
+                              >
+                                {link().target}
+                              </Text>
+                            </If>
+                          </View>
+                        </Button>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </Scroll>
+              <If when={props.links().length > previewLinkCount}>
+                <Button
+                  onPress={() => linksExpanded.set(!linksExpanded())}
+                  style={{ ...menuRowStyle(), paddingVertical: 2 }}
+                  hoverStyle={menuRowHoverStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                    {linksExpanded()
+                      ? tr('Collapse {name}', { name: tr('Session links') }) +
+                        ' (' +
+                        formatCount(props.links().length) +
+                        ')'
+                      : tr('Show all ({count})', { count: props.links().length })}
+                  </Text>
+                </Button>
+              </If>
             </View>
             {divider()}
           </If>
           <If when={Boolean(effectivePath())}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 8 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Text style={{ ...sectionTitleStyle, flex: 1 }}>{tr('Worktree reference')}</Text>
+                <Text style={{ ...sectionTitleStyle(), flex: 1 }}>{tr('Worktree reference')}</Text>
                 <Button
                   accessibilityLabel={tr('Refresh')}
                   tooltip={textTooltip(() => tr('Refresh'))}
@@ -368,7 +401,7 @@ export function SessionInspector(props: {
                 </Button>
               </View>
               <If when={Boolean(repositoryError())}>
-                <Text style={captionTextStyle}>{repositoryError()}</Text>
+                <Text style={{ ...captionTextStyle, color: C.danger }}>{repositoryError()}</Text>
               </If>
               <If
                 when={worktrees().length > 1 && props.selectWorktree !== undefined}
@@ -430,7 +463,7 @@ export function SessionInspector(props: {
                   marginBottom: 4,
                 }}
               >
-                <Text style={{ ...sectionTitleStyle, flex: 1 }}>{repoLabel()}</Text>
+                <Text style={{ ...sectionTitleStyle(), flex: 1 }}>{repoLabel()}</Text>
                 <Popover
                   open={repoMenuOpen()}
                   onOpenChange={({ open }) => repoMenuOpen.set(open)}
@@ -544,7 +577,7 @@ export function SessionInspector(props: {
                 </If>
               </Button>
               <If when={Boolean(changesError())}>
-                <Text style={captionTextStyle}>{changesError()}</Text>
+                <Text style={{ ...captionTextStyle, color: C.danger }}>{changesError()}</Text>
               </If>
             </View>
             {divider()}
@@ -553,7 +586,7 @@ export function SessionInspector(props: {
           {/* 3. Pull requests */}
           <If when={githubRepo() !== null && props.openPullRequest !== undefined}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
-              <Text style={{ ...sectionTitleStyle, marginBottom: 4 }}>{tr('Pull requests')}</Text>
+              <Text style={{ ...sectionTitleStyle(), marginBottom: 4 }}>{tr('Pull requests')}</Text>
               <If
                 when={pulls().length > 0}
                 else={
@@ -624,7 +657,7 @@ export function SessionInspector(props: {
                 marginBottom: 4,
               }}
             >
-              <Text style={{ ...sectionTitleStyle, flex: 1 }}>{tr('Open tabs')}</Text>
+              <Text style={{ ...sectionTitleStyle(), flex: 1 }}>{tr('Open tabs')}</Text>
               <If when={props.openFiles !== undefined}>
                 <Button
                   accessibilityLabel={tr('Browse files')}
