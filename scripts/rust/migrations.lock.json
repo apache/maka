@@ -269,6 +269,10 @@
       "plugins/agent/state/migrations/0068_retire_session_recap.sql": {
         "version": 68,
         "sha384": "cf81ebbb20116d859ef079b8c6483998825c96967a60ea2eb9fb8c687c3793fd3add453b7363c67debbbf22368b77c92"
+      },
+      "plugins/agent/state/migrations/0069_agent_facts_run_sequence_index.sql": {
+        "version": 69,
+        "sha384": "79fa3eb0dbeab6acc2ac80a75395fe42e0523d44814ebdebeaaa794c10119d32b3ae652fbdec2f8e27a08332f7af68ad"
       }
     },
     "checkpoint-repository": {

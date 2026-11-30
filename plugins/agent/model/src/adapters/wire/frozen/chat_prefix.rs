@@ -382,7 +382,14 @@ async fn push_item(
     let (metadata, metadata_permit) = if retain_item_metadata {
         match item.metadata.clone() {
             Some(wire::WireItemMetadata::Anthropic(meta)) => {
-                if meta.document.is_some() {
+                if meta.document.is_some()
+                    || meta.caller.as_ref().is_some_and(|caller| {
+                        !matches!(
+                            caller.caller,
+                            maka_provider_protocol::anthropic::prompt::Caller::Direct
+                        )
+                    })
+                {
                     return Ok(false);
                 }
                 if let Some(source_id) = &meta.source_id {
@@ -391,6 +398,26 @@ async fn push_item(
                     }
                     tail.source_ids.values.push(source_id.identity);
                 }
+                // Detach any TextSource handles so cached wire metadata never
+                // retains references into a closed turn's capture arena.
+                let meta = if meta.source_id.is_some()
+                    || meta.mcp_id.is_some()
+                    || meta.caller.is_some()
+                {
+                    Arc::new(meta.map_text(|text| {
+                        maka_agent_facts::model::prompt_source::source::IdentifiedText {
+                            text: maka_agent_facts::model::prompt_source::source::TextSource::new(
+                                maka_agent_facts::model::prompt_source::source::SourceBytes::Inline(
+                                    Bytes::new(),
+                                ),
+                                maka_agent_facts::model::prompt_source::source::TextEncoding::Utf8,
+                            ),
+                            identity: text.identity,
+                        }
+                    }))
+                } else {
+                    meta
+                };
                 let Some(meta_bytes) = size_of_val(meta.as_ref())
                     .checked_add(2 * size_of::<usize>())
                     .and_then(|bytes| bytes.checked_add(meta.local_allocation_bytes()))
@@ -465,6 +492,9 @@ impl ChatWire {
     fn cursor(&self, item: usize, metadata_start: usize) -> Box<dyn wire::WireCursor> {
         Box::new(Cursor {
             store: self.store.clone(),
+            resources: self.resources.clone(),
+            work: None,
+            budget: None,
             end: self.items,
             item,
             offset: 0,
@@ -584,6 +614,9 @@ impl wire::WireMetadataCursor for AnthropicMetadata {
 
 struct Cursor {
     store: Arc<Store>,
+    resources: ModelPreparationResources,
+    work: Option<maka_capabilities::model_preparation::WorkLease>,
+    budget: Option<Arc<dyn SourceBudget>>,
     end: usize,
     item: usize,
     offset: usize,
@@ -591,10 +624,21 @@ struct Cursor {
 }
 
 impl wire::WireCursor for Cursor {
+    fn budget(&self) -> Option<Arc<dyn SourceBudget>> {
+        self.budget.clone()
+    }
+
     fn next(&mut self) -> wire::NextWire<'_> {
         Box::pin(async move {
             if self.item >= self.end {
+                self.budget = None;
+                self.work = None;
                 return Ok(None);
+            }
+            if self.store.anthropic && self.work.is_none() {
+                let work = self.resources.acquire_work().await.map_err(error)?;
+                self.budget = Some(work.budget());
+                self.work = Some(work);
             }
             let (bytes, end, item_end, message_index, first, item_metadata) = {
                 let log = self.store.log.lock().unwrap();

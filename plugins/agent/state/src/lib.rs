@@ -475,6 +475,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: Some(retire_session_recap),
     },
+    maka_event_log::migration::Migration {
+        version: 69,
+        description: "index agent_facts by (run, sequence) for cursor inspection",
+        sql: include_str!("../migrations/0069_agent_facts_run_sequence_index.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {

@@ -1362,4 +1362,280 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn anthropic_wire_prefix_rejects_programmatic_caller_and_survives_closed_source() {
+        use crate::prompt::{AssistantPart, Message, ToolOutput};
+        use futures_util::StreamExt;
+        use maka_agent_facts::model::prompt_source::source::{
+            self,
+            generated::{GeneratedMessages, GeneratedRecipes},
+            MessageMetadata, MessageRecipe, MessageSource, RecipeCursor, RecipeSource, SourceBytes,
+            SourceRead,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ClosableBytes {
+            bytes: Bytes,
+            closed: Arc<AtomicBool>,
+        }
+        impl source::ByteSource for ClosableBytes {
+            fn len(&self) -> Option<u64> {
+                Some(self.bytes.len() as u64)
+            }
+            fn open(&self, _budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
+                struct Cursor {
+                    bytes: Bytes,
+                    offset: usize,
+                    closed: Arc<AtomicBool>,
+                }
+                impl ByteCursor for Cursor {
+                    fn read_chunk(&mut self, mut buffer: ChargedBuffer) -> ReadSource<'_> {
+                        Box::pin(async move {
+                            if self.closed.load(Ordering::SeqCst) {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::BrokenPipe,
+                                    "capture arena closed",
+                                ));
+                            }
+                            let remaining = &self.bytes[self.offset..];
+                            let n = remaining.len().min(buffer.capacity());
+                            buffer.as_mut()[..n].copy_from_slice(&remaining[..n]);
+                            self.offset += n;
+                            Ok(SourceRead {
+                                buffer,
+                                bytes_read: n,
+                                eof: self.offset == self.bytes.len(),
+                            })
+                        })
+                    }
+                }
+                Box::new(Cursor {
+                    bytes: self.bytes.clone(),
+                    offset: 0,
+                    closed: self.closed.clone(),
+                })
+            }
+            fn slice(&self, range: std::ops::Range<u64>) -> std::io::Result<Arc<dyn ByteSource>> {
+                Ok(Arc::new(Self {
+                    bytes: self.bytes.slice(range.start as usize..range.end as usize),
+                    closed: self.closed.clone(),
+                }))
+            }
+        }
+
+        let provider = crate::ProviderConfig {
+            adapter: None,
+            capabilities: Default::default(),
+            image_input: None,
+            network: Default::default(),
+            kind: crate::ProviderKind::Anthropic,
+            model: "claude-sonnet-4-6".into(),
+            base_url: "https://example.invalid".into(),
+            auth: crate::ProviderAuth::ApiKey("fixture".into()),
+            headers: Default::default(),
+            body_overlay: None,
+        };
+        let encoding = WireEncoding::new(
+            maka_agent_facts::language::Language::EN,
+            &provider,
+            &serde_json::Value::Null,
+            &[],
+        )
+        .unwrap();
+        let resources = ModelPreparationResources::new(Default::default()).unwrap();
+
+        // 1. Programmatic caller (Code20250825) needs tool_id.text at replay time,
+        // so cross-turn ChatWirePrefix must refuse to retain it.
+        let programmatic = vec![
+            Message::user("run code"),
+            Message::Assistant {
+                content: vec![
+                    AssistantPart::ToolCall {
+                        tool_call_id: "srvtoolu_1".into(),
+                        tool_name: "code_execution".into(),
+                        input: serde_json::json!({"code": "print(1)"}).into(),
+                        provider_executed: Some(true),
+                        provider_options: Some(serde_json::json!({
+                            "anthropic": { "type": "code_execution_20250825" }
+                        })),
+                    },
+                    AssistantPart::ToolCall {
+                        tool_call_id: "toolu_local_1".into(),
+                        tool_name: "lookup".into(),
+                        input: serde_json::json!({"q": "x"}).into(),
+                        provider_executed: None,
+                        provider_options: Some(serde_json::json!({
+                            "anthropic": {
+                                "caller": {
+                                    "type": "code_execution_20250825",
+                                    "toolId": "srvtoolu_1"
+                                }
+                            }
+                        })),
+                    },
+                ],
+                provider_options: None,
+            },
+            Message::tool("toolu_local_1", "lookup", ToolOutput::Text("ok".into())),
+        ];
+        assert!(
+            ChatWirePrefix::prepare(
+                &encoding,
+                Arc::new(GeneratedMessages::new(&programmatic)),
+                resources.clone(),
+                None,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "Anthropic programmatic caller metadata must opt out of cross-turn wire prefix"
+        );
+
+        // 2. Non-programmatic Anthropic tool call with closable TextSource (simulating
+        // CaptureArena::close() between turns) must still stream cleanly after the
+        // original turn's source is closed.
+        let closed = Arc::new(AtomicBool::new(false));
+        let closable_text = |value: &'static str| {
+            source::TextSource::new(
+                SourceBytes::Source(Arc::new(ClosableBytes {
+                    bytes: Bytes::from_static(value.as_bytes()),
+                    closed: closed.clone(),
+                })),
+                source::TextEncoding::Utf8,
+            )
+        };
+        let closable_json = |value: &'static [u8]| {
+            source::JsonSource::new(SourceBytes::Source(Arc::new(ClosableBytes {
+                bytes: Bytes::from_static(value),
+                closed: closed.clone(),
+            })))
+        };
+        struct ClosableTurn1 {
+            recipes: GeneratedRecipes<MessageRecipe>,
+            metadata: GeneratedMessages,
+        }
+        impl RecipeSource<MessageRecipe> for ClosableTurn1 {
+            fn len(&self) -> usize {
+                self.recipes.len()
+            }
+            fn open(&self, start: usize) -> Box<dyn RecipeCursor<MessageRecipe>> {
+                self.recipes.open(start)
+            }
+        }
+        impl MessageSource for ClosableTurn1 {
+            fn open_metadata(&self, start: usize) -> Box<dyn RecipeCursor<MessageMetadata>> {
+                self.metadata.open_metadata(start)
+            }
+        }
+        let turn1_recipes = vec![
+            MessageRecipe::User {
+                is_pinned_memory: false,
+                content: Arc::new(GeneratedRecipes::new(vec![
+                    source::ContentRecipe::Text {
+                        text: closable_text("hello"),
+                        provider_options: None,
+                    },
+                ])),
+                provider_options: None,
+            },
+            MessageRecipe::Assistant {
+                content: Arc::new(GeneratedRecipes::new(vec![
+                    source::AssistantRecipe::ToolCall {
+                        tool_call_id: closable_text("call-1"),
+                        tool_name: closable_text("lookup"),
+                        input: source::ToolInputRecipe::Json(closable_json(br#"{"k":"v"}"#)),
+                        kind: source::ToolCallKind::Function,
+                        provider_executed: None,
+                        provider_options: Some(closable_json(
+                            br#"{"anthropic":{"caller":{"type":"direct"}}}"#,
+                        )),
+                    },
+                ])),
+                provider_options: None,
+            },
+        ];
+        let turn1_meta = GeneratedMessages::new(&[
+            Message::user("hello"),
+            Message::Assistant {
+                content: vec![AssistantPart::ToolCall {
+                    tool_call_id: "call-1".into(),
+                    tool_name: "lookup".into(),
+                    input: serde_json::json!({"k": "v"}).into(),
+                    provider_executed: None,
+                    provider_options: Some(serde_json::json!({
+                        "anthropic": { "caller": { "type": "direct" } }
+                    })),
+                }],
+                provider_options: None,
+            },
+        ]);
+        let (prefix, _) = ChatWirePrefix::prepare(
+            &encoding,
+            Arc::new(ClosableTurn1 {
+                recipes: GeneratedRecipes::new(turn1_recipes),
+                metadata: turn1_meta,
+            }),
+            resources.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("direct Anthropic turn should cache in ChatWirePrefix");
+
+        // Simulate DriverModel closing turn 1's CaptureArena before turn 2 runs.
+        closed.store(true, Ordering::SeqCst);
+
+        let turn2_messages = vec![
+            Message::user("hello"),
+            Message::Assistant {
+                content: vec![AssistantPart::ToolCall {
+                    tool_call_id: "call-1".into(),
+                    tool_name: "lookup".into(),
+                    input: serde_json::json!({"k": "v"}).into(),
+                    provider_executed: None,
+                    provider_options: Some(serde_json::json!({
+                        "anthropic": { "caller": { "type": "direct" } }
+                    })),
+                }],
+                provider_options: None,
+            },
+            Message::tool("call-1", "lookup", ToolOutput::Text("result".into())),
+        ];
+        let (_, extended) = ChatWirePrefix::prepare(
+            &encoding,
+            Arc::new(GeneratedMessages::new(&turn2_messages)),
+            resources.clone(),
+            Some(prefix),
+        )
+        .await
+        .unwrap()
+        .expect("extending cached Anthropic prefix after closing turn 1 must succeed");
+
+        let prepared_wire = crate::prompt::PreparedWire {
+            format: crate::prompt::WireFormat::Anthropic,
+            codec: Arc::from(encoding.codec()),
+            source: extended.source,
+            identity: extended.identity.into(),
+        };
+        let metadata = crate::adapters::anthropic::metadata(&prepared_wire)
+            .await
+            .expect("Anthropic metadata scan must not read closed turn 1 source");
+        let header = crate::adapters::http_header::Header::freeze(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "stream": true
+        }))
+        .await;
+        let body = crate::adapters::anthropic::body(header, prepared_wire, metadata.context)
+            .expect("Anthropic body assembly must succeed after turn 1 source closes");
+        let mut stream = body.into_stream();
+        let mut uploaded = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            uploaded.extend_from_slice(&chunk.expect("streaming cached prefix must not fail"));
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&uploaded).expect("uploaded Anthropic request must be valid JSON");
+        assert_eq!(parsed["messages"].as_array().unwrap().len(), 3);
+    }
 }

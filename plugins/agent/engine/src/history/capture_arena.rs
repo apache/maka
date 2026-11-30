@@ -129,17 +129,42 @@ impl CaptureArena {
         preparation.try_plan_optional_directory(capacity, policy.staging_bytes / 4)
     }
 
-    pub(crate) async fn snapshot_resident(&self) -> io::Result<Option<Arc<Vec<u8>>>> {
+    pub(crate) async fn resident_len(&self) -> Option<usize> {
         let _serial = self.0.serial.lock().await;
         let _access = self.0.access.lock().await;
         let guard = self.0.builder.lock().expect("capture arena lock poisoned");
-        let Some(builder) = guard.as_ref() else {
-            return Ok(None);
-        };
-        let Some(slice) = builder.resident_slice() else {
-            return Ok(None);
-        };
-        Ok(Some(Arc::new(slice.to_vec())))
+        guard
+            .as_ref()
+            .and_then(|builder| builder.resident_slice().map(<[u8]>::len))
+    }
+
+    pub(crate) async fn snapshot_resident(&self) -> io::Result<Option<Arc<Vec<u8>>>> {
+        let _serial = self.0.serial.lock().await;
+        let access = self.0.access.clone().lock_owned().await;
+        {
+            let guard = self.0.builder.lock().expect("capture arena lock poisoned");
+            let Some(builder) = guard.as_ref() else {
+                return Ok(None);
+            };
+            let Some(slice) = builder.resident_slice() else {
+                return Ok(None);
+            };
+            if slice.len() <= INLINE_COPY_BYTES {
+                return Ok(Some(Arc::new(slice.to_vec())));
+            }
+        }
+        let arena = self.clone();
+        self.0
+            .io
+            .with_local_io(move || {
+                let _access = access;
+                arena.with_writer_sync(|builder| {
+                    Ok(builder
+                        .resident_slice()
+                        .map(|slice| Arc::new(slice.to_vec())))
+                })
+            })
+            .await
     }
 
     pub(crate) async fn append_prefix_bytes(&self, bytes: Arc<Vec<u8>>) -> io::Result<()> {

@@ -159,6 +159,9 @@ impl PromptBuilder {
             preparation,
         }))
     }
+    pub async fn prefix_snapshot_bytes(&self) -> Option<usize> {
+        self.builder.prefix_snapshot_bytes().await
+    }
     pub async fn snapshot_prefix(&self) -> Result<Option<PromptPrefixState>, RunError> {
         Ok(self.builder.snapshot_prefix().await?)
     }

@@ -147,13 +147,18 @@ impl ModelPreparationResources {
         value: T,
         heap_bytes: usize,
     ) -> Option<ResidentCache<T>> {
+        self.try_reserve_idle::<T>(heap_bytes)?.commit(value)
+    }
+
+    /// Reserve resident budget before allocating or copying a large idle cache payload.
+    pub fn try_reserve_idle<T: Send + 'static>(&self, heap_bytes: usize) -> Option<IdleReservation<T>> {
         // An idle entry may occupy a sparse BTreeMap node on its own.
         const IDLE_NODE_BYTES: usize = 12
             * (size_of::<u64>() + size_of::<IdleEntry>() + size_of::<usize>())
             + 4 * size_of::<usize>();
         let bytes = heap_bytes
             .checked_add(size_of::<T>() + IDLE_NODE_BYTES + size_of::<ResidentCache<T>>())?;
-        let mut idle = self.resident.idle.lock().unwrap();
+        let _idle = self.resident.idle.lock().unwrap();
         if self.resident.waiting.load(Ordering::Acquire) != 0 {
             return None;
         }
@@ -163,18 +168,9 @@ impl ModelPreparationResources {
             .clone()
             .try_acquire_many_owned(u32::try_from(bytes).ok()?)
             .ok()?;
-        let key = idle.next;
-        idle.next = key.checked_add(1).expect("resident cache key exhausted");
-        idle.entries.insert(
-            key,
-            IdleEntry {
-                value: Box::new(value),
-                permit,
-            },
-        );
-        Some(ResidentCache {
+        Some(IdleReservation {
             resident: self.resident.clone(),
-            key,
+            permit,
             kind: PhantomData,
         })
     }
@@ -261,6 +257,40 @@ pub struct ResidentCache<T> {
     kind: PhantomData<T>,
 }
 
+#[derive(Debug)]
+pub struct IdleReservation<T> {
+    resident: Arc<Resident>,
+    permit: OwnedSemaphorePermit,
+    kind: PhantomData<T>,
+}
+
+impl<T: Send + 'static> IdleReservation<T> {
+    /// Publish the reserved entry into the evictable idle pool unless blocking
+    /// admission began waiting while the payload was being prepared.
+    pub fn commit(self, value: T) -> Option<ResidentCache<T>> {
+        let mut idle = self.resident.idle.lock().unwrap();
+        if self.resident.waiting.load(Ordering::Acquire) != 0 {
+            drop(idle);
+            return None;
+        }
+        let key = idle.next;
+        idle.next = key.checked_add(1).expect("resident cache key exhausted");
+        idle.entries.insert(
+            key,
+            IdleEntry {
+                value: Box::new(value),
+                permit: self.permit,
+            },
+        );
+        drop(idle);
+        Some(ResidentCache {
+            resident: self.resident,
+            key,
+            kind: PhantomData,
+        })
+    }
+}
+
 impl<T: Send + 'static> ResidentCache<T> {
     pub fn is_retained(&self) -> bool {
         self.resident
@@ -269,6 +299,14 @@ impl<T: Send + 'static> ResidentCache<T> {
             .unwrap()
             .entries
             .contains_key(&self.key)
+    }
+
+    /// Read the retained value while it remains idle without changing its charge.
+    pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let idle = self.resident.idle.lock().unwrap();
+        let entry = idle.entries.get(&self.key)?;
+        let value = entry.value.downcast_ref().expect("typed resident cache owner");
+        Some(f(value))
     }
 
     /// Transfer the cache value and its metadata charge to the active caller.

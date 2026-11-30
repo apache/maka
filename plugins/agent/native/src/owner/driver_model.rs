@@ -1134,7 +1134,14 @@ impl DriverModel {
                 drop(cached_wire);
                 None
             };
-            let responses_confirm = if retain_prompt
+            let needs_responses_confirm = self
+                .conversation
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|conversation| conversation.needs_confirmation());
+            let responses_confirm = if needs_responses_confirm
+                && retain_prompt
                 && preflight.is_none()
                 && compaction_request.is_none()
                 && steering_refs.is_empty()
@@ -1985,26 +1992,41 @@ impl DriverModel {
                             || matches!(t.decision, Some(ToolDecision::Rejected { .. }))
                     })
                     && !messages.has_media()
-                    && let Some(prompt_state) = messages.snapshot_prefix().await?
+                    && let Some(prompt_bytes) = messages.prefix_snapshot_bytes().await
                 {
-                    let next_prefix = replay_cache::StepPromptPrefix {
-                        run: view.run,
-                        control_version: view.control_version,
-                        source: source_evidence.clone(),
-                        input_ref: view.spec.input.clone(),
-                        target_digest,
-                        supports_vision: model.supports_vision,
-                        language: view.spec.language,
-                        system: system.clone(),
-                        previous_checkpoint_id: previous_checkpoint_id.clone(),
-                        recorded: recorded_after,
-                        allowed_attempts,
-                        last_emitted_attempt: tail.last_emitted_attempt,
-                        prompt: prompt_state,
-                    };
-                    let bytes = next_prefix.heap_bytes();
-                    let cached = self.resources.retain_idle(next_prefix, bytes);
-                    *self.replay_cache.prompt_prefix.lock().unwrap() = cached;
+                    let estimated_bytes = replay_cache::StepPromptPrefix::estimated_heap_bytes(
+                        prompt_bytes,
+                        &source_evidence,
+                        &view.spec.input,
+                        &target_digest,
+                        system.as_ref(),
+                        previous_checkpoint_id.as_deref(),
+                        &recorded_after,
+                        &allowed_attempts,
+                    );
+                    if let Some(reservation) = self
+                        .resources
+                        .try_reserve_idle::<replay_cache::StepPromptPrefix>(estimated_bytes)
+                        && let Some(prompt_state) = messages.snapshot_prefix().await?
+                    {
+                        let next_prefix = replay_cache::StepPromptPrefix {
+                            run: view.run,
+                            control_version: view.control_version,
+                            source: source_evidence.clone(),
+                            input_ref: view.spec.input.clone(),
+                            target_digest,
+                            supports_vision: model.supports_vision,
+                            language: view.spec.language,
+                            system: system.clone(),
+                            previous_checkpoint_id: previous_checkpoint_id.clone(),
+                            recorded: recorded_after,
+                            allowed_attempts,
+                            last_emitted_attempt: tail.last_emitted_attempt,
+                            prompt: prompt_state,
+                        };
+                        let cached = reservation.commit(next_prefix);
+                        *self.replay_cache.prompt_prefix.lock().unwrap() = cached;
+                    }
                 }
             }
             if summary {
