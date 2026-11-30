@@ -150,6 +150,7 @@ pub(in crate::owner) struct PrefixReuseStats {
     pub wire_misses: usize,
     pub last_prompt_start_after: Option<u64>,
     pub last_prompt_covered_through: Option<u64>,
+    pub fast_launch_hits: usize,
 }
 
 #[derive(Default)]

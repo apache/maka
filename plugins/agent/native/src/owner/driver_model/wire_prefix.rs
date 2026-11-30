@@ -46,6 +46,7 @@ impl Scope {
         source: &RequestSource,
         surface: &ContentRef,
         tools: Option<&ContentRef>,
+        baseline: Option<&ContentRef>,
         checkpoint: Option<&str>,
         model: &maka_agent_engine::PreparedModel,
     ) -> Result<Self, RunError> {
@@ -62,7 +63,7 @@ impl Scope {
                 model.main_output_limit,
                 view.spec.language,
             ))?,
-            baseline: view.baseline.clone(),
+            baseline: baseline.cloned(),
             checkpoint: checkpoint.map(str::to_owned),
         })
     }

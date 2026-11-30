@@ -6455,13 +6455,17 @@ mod model_recovery {
                     prev_cp_id: Option<String>,
                     call_id: &'static str,
                     call_output: &'static str,
-                ) -> TestResult<(String, u64, ModelAttemptId, usize, usize)> {
+                ) -> TestResult<(String, u64, u64, ModelAttemptId)> {
+                    use maka_agent_engine::ports::CompactionAdoption;
+                    use maka_agent_facts::context::SummaryOrigin;
+                    use maka_agent_state::Change;
+
                     let driver = rig.driver.as_ref().unwrap();
                     let model = driver.model()?;
                     let run = driver.access.execution().run_id;
 
                     // Commit a pending Main step that hits no-output ContextOverflow while a
-                    // proactive summary succeeds in the background, mirroring real adoption.
+                    // proactive summary succeeds in the background, mirroring production adoption.
                     let view_pending = driver.state.frontier(run).await?;
                     let mut pending_main = model
                         .prepare_step(
@@ -6549,7 +6553,7 @@ mod model_recovery {
                             .content(run, sum.request.source_capture.clone())
                             .await?,
                     )?;
-                    let baseline = ContentBlob::json(&CompactedContext {
+                    let material = CompactedContext {
                         memory_replay: sum.request.memory_replay,
                         summary_origin: None,
                         source_capture: sum.request.source_capture.clone(),
@@ -6562,88 +6566,94 @@ mod model_recovery {
                             summary_step_id: sum.request.step,
                         },
                         native: None,
-                    })?;
-                    rig.append(
-                        vec![Fact::ContextCompacted {
+                    };
+                    let baseline = ContentBlob::json(&material)?;
+                    let checkpoint_change = Change::new(
+                        Fact::ContextCompacted {
                             baseline: baseline.reference().clone(),
-                        }],
-                        vec![baseline],
-                    )
-                    .await?;
-                    let history = driver.state.history(run, 0, 256).await?;
-                    let cp_fact_id = history
-                        .iter()
-                        .rev()
-                        .find_map(|f| {
-                            matches!(f.fact, Fact::ContextCompacted { .. })
-                                .then(|| f.id.to_string())
-                        })
-                        .ok_or("missing ContextCompacted fact")?;
+                        },
+                        at(),
+                    );
+                    let cp_fact_id = checkpoint_change.id.to_string();
 
-                    // Record pre-adoption stats right before the first step under the new baseline.
-                    let stats_before_adopt = model.prefix_reuse_stats();
-                    let view_adopted = driver.state.frontier(run).await?;
+                    // Run the REAL production Preparation::AdoptCompaction path, which builds
+                    // the compacted Main step and directly seeds both prompt and wire prefixes.
+                    let view_adopt = driver.state.frontier(run).await?;
                     let mut adopted_step = model
                         .prepare_step(
-                            &view_adopted,
-                            Preparation::Initial,
+                            &view_adopt,
+                            Preparation::AdoptCompaction(Box::new(CompactionAdoption {
+                                origin: SummaryOrigin { run, attempt: bg },
+                                checkpoint: checkpoint_change.id,
+                                baseline: baseline.reference().clone(),
+                                material,
+                            })),
                             driver,
                             PrepareStepFor::Publication,
                         )
                         .await?;
-                    let stats_after_adopt = model.prefix_reuse_stats();
+                    assert!(model.has_prompt_prefix());
+                    assert!(model.has_wire_prefix());
                     let adopted_body = ContentBlob::json(&adopted_step.request)?;
                     adopted_step.contents.push(adopted_body.clone());
+                    adopted_step.contents.push(baseline);
                     let adopted_attempt = ModelAttemptId::new();
-                    rig.append(
-                        vec![
-                            Fact::StepPrepared {
-                                step: adopted_step.request.step,
-                                request: adopted_body.reference().clone(),
-                                adjudications: vec![],
-                            },
-                            Fact::ModelAttemptPrepared {
-                                attempt: adopted_attempt,
-                                step: adopted_step.request.step,
-                            },
-                            Fact::ModelAttemptAdmitted {
-                                attempt: adopted_attempt,
-                                upstream: json!({"fixture": "adopted-main"}),
-                            },
-                        ],
-                        adopted_step.contents,
-                    )
-                    .await?;
+                    driver
+                        .state
+                        .append(
+                            driver.access.claim(),
+                            (&view_adopt).into(),
+                            vec![
+                                checkpoint_change,
+                                Change::new(
+                                    Fact::StepPrepared {
+                                        step: adopted_step.request.step,
+                                        request: adopted_body.reference().clone(),
+                                        adjudications: vec![],
+                                    },
+                                    at(),
+                                ),
+                                Change::new(
+                                    Fact::ModelAttemptPrepared {
+                                        attempt: adopted_attempt,
+                                        step: adopted_step.request.step,
+                                    },
+                                    at(),
+                                ),
+                                Change::new(
+                                    Fact::ModelAttemptAdmitted {
+                                        attempt: adopted_attempt,
+                                        upstream: json!({"fixture": "adopted-main"}),
+                                    },
+                                    at(),
+                                ),
+                            ],
+                            adopted_step.contents,
+                        )
+                        .await?;
                     record_accepted_local_tool(rig, adopted_attempt, call_id, call_output).await?;
                     Ok((
                         cp_fact_id,
                         sum_capture.current_revision,
+                        view_pending.revision,
                         adopted_attempt,
-                        stats_after_adopt.prompt_misses - stats_before_adopt.prompt_misses,
-                        stats_after_adopt.prompt_hits - stats_before_adopt.prompt_hits,
                     ))
                 }
 
-                // --- Adoption #1: None -> CP1 ---
+                // --- Adoption #1: None -> CP1 (real Preparation::AdoptCompaction) ---
                 assert!(model.has_prompt_prefix());
                 assert!(model.has_wire_prefix());
-                let (cp1_id, cp1_covered_rev, cp1_attempt0, cp1_adopt_misses, cp1_adopt_hits) =
-                    adopt_checkpoint(
-                        &rig,
-                        attempt2,
-                        "CHECKPOINT_ONE_SUMMARY",
-                        None,
-                        "cp1-call-0",
-                        "AFTER_CP1_TAIL_0",
-                    )
-                    .await?;
-                assert_eq!(
-                    cp1_adopt_misses, 1,
-                    "first step after CP1 adoption must invalidate pre-compaction prompt prefix"
-                );
-                assert_eq!(cp1_adopt_hits, 0);
+                let (cp1_id, cp1_covered_rev, cp1_capture_rev, cp1_attempt0) = adopt_checkpoint(
+                    &rig,
+                    attempt2,
+                    "CHECKPOINT_ONE_SUMMARY",
+                    None,
+                    "cp1-call-0",
+                    "AFTER_CP1_TAIL_0",
+                )
+                .await?;
 
-                // First Dispatch step under CP1: wire prefix must strictly miss & re-seed under CP1.
+                // VERY FIRST ToolContinuation under CP1: BOTH prompt & wire HIT immediately!
                 let view_cp1_1 = driver.state.frontier(run).await?;
                 let stats_before = model.prefix_reuse_stats();
                 let hot_cp1_1 = model
@@ -6658,12 +6668,22 @@ mod model_recovery {
                     .await?;
                 let stats_after = model.prefix_reuse_stats();
                 assert_eq!(
-                    stats_after.wire_misses,
-                    stats_before.wire_misses + 1,
-                    "first Dispatch step under CP1 must invalidate pre-compaction wire prefix"
+                    stats_after.prompt_hits,
+                    stats_before.prompt_hits + 1,
+                    "first ToolContinuation after AdoptCompaction must hit prompt prefix"
                 );
-                assert_eq!(stats_after.wire_hits, stats_before.wire_hits);
-                assert_eq!(stats_after.prompt_hits, stats_before.prompt_hits + 1);
+                assert_eq!(stats_after.prompt_misses, stats_before.prompt_misses);
+                assert_eq!(
+                    stats_after.wire_hits,
+                    stats_before.wire_hits + 1,
+                    "first ToolContinuation after AdoptCompaction must hit wire prefix"
+                );
+                assert_eq!(stats_after.wire_misses, stats_before.wire_misses);
+                assert_eq!(stats_after.last_prompt_start_after, Some(cp1_capture_rev));
+                assert_eq!(
+                    stats_after.last_prompt_covered_through,
+                    Some(cp1_covered_rev)
+                );
                 assert!(model.has_prompt_prefix());
                 assert!(model.has_wire_prefix());
                 let (cp1_attempt1, items_cp1_1) =
@@ -6672,17 +6692,14 @@ mod model_recovery {
                     .iter()
                     .map(|b| String::from_utf8_lossy(b))
                     .collect::<Vec<_>>()
-                    .join(
-                        "
-",
-                    );
+                    .join("\n");
                 assert!(joined_cp1_1.contains("CHECKPOINT_ONE_SUMMARY"));
                 assert!(joined_cp1_1.contains("AFTER_CP1_TAIL_0"));
                 assert!(!joined_cp1_1.contains("BEFORE_CP1_MARKER"));
                 record_accepted_local_tool(&rig, cp1_attempt1, "cp1-call-1", "AFTER_CP1_TAIL_1")
                     .await?;
 
-                // Second Dispatch step under stable CP1: BOTH prompt prefix AND wire prefix HIT!
+                // Second ToolContinuation under stable CP1: BOTH prompt & wire prefixes HIT!
                 let view_cp1_2 = driver.state.frontier(run).await?;
                 let stats_before = model.prefix_reuse_stats();
                 let hot_cp1_2 = model
@@ -6713,34 +6730,25 @@ mod model_recovery {
                     .iter()
                     .map(|b| String::from_utf8_lossy(b))
                     .collect::<Vec<_>>()
-                    .join(
-                        "
-",
-                    );
+                    .join("\n");
                 assert!(joined_cp1_2.contains("CHECKPOINT_ONE_SUMMARY"));
                 assert!(joined_cp1_2.contains("AFTER_CP1_TAIL_1"));
                 assert!(!joined_cp1_2.contains("BEFORE_CP1_MARKER"));
                 record_accepted_local_tool(&rig, cp1_attempt2, "cp1-call-2", "AFTER_CP1_TAIL_2")
                     .await?;
 
-                // --- Adoption #2: CP1 -> CP2 ---
-                let (_, cp2_covered_rev, cp2_attempt0, cp2_adopt_misses, cp2_adopt_hits) =
-                    adopt_checkpoint(
-                        &rig,
-                        cp1_attempt2,
-                        "CHECKPOINT_TWO_SUMMARY",
-                        Some(cp1_id),
-                        "cp2-call-0",
-                        "AFTER_CP2_TAIL_0",
-                    )
-                    .await?;
-                assert_eq!(
-                    cp2_adopt_misses, 1,
-                    "second adoption must invalidate CP1 prompt prefix"
-                );
-                assert_eq!(cp2_adopt_hits, 0);
+                // --- Adoption #2: CP1 -> CP2 (real Preparation::AdoptCompaction) ---
+                let (_, cp2_covered_rev, cp2_capture_rev, cp2_attempt0) = adopt_checkpoint(
+                    &rig,
+                    cp1_attempt2,
+                    "CHECKPOINT_TWO_SUMMARY",
+                    Some(cp1_id),
+                    "cp2-call-0",
+                    "AFTER_CP2_TAIL_0",
+                )
+                .await?;
 
-                // First Dispatch step under CP2: wire prefix strictly misses CP1 and re-seeds CP2.
+                // VERY FIRST ToolContinuation under CP2: BOTH prompt & wire HIT CP2 (no CP1 bleed)!
                 let view_cp2_1 = driver.state.frontier(run).await?;
                 let stats_before = model.prefix_reuse_stats();
                 let hot_cp2_1 = model
@@ -6755,21 +6763,29 @@ mod model_recovery {
                     .await?;
                 let stats_after = model.prefix_reuse_stats();
                 assert_eq!(
-                    stats_after.wire_misses,
-                    stats_before.wire_misses + 1,
-                    "first Dispatch step under CP2 must invalidate CP1 wire prefix"
+                    stats_after.prompt_hits,
+                    stats_before.prompt_hits + 1,
+                    "first ToolContinuation under CP2 must hit CP2 prompt prefix"
                 );
-                assert_eq!(stats_after.wire_hits, stats_before.wire_hits);
+                assert_eq!(stats_after.prompt_misses, stats_before.prompt_misses);
+                assert_eq!(
+                    stats_after.wire_hits,
+                    stats_before.wire_hits + 1,
+                    "first ToolContinuation under CP2 must hit CP2 wire prefix"
+                );
+                assert_eq!(stats_after.wire_misses, stats_before.wire_misses);
+                assert_eq!(stats_after.last_prompt_start_after, Some(cp2_capture_rev));
+                assert_eq!(
+                    stats_after.last_prompt_covered_through,
+                    Some(cp2_covered_rev)
+                );
                 let (cp2_attempt1, items_cp2_1) =
                     commit_hot_and_assert_wire_matches_cold(&rig, hot_cp2_1, format).await?;
                 let joined_cp2_1 = items_cp2_1
                     .iter()
                     .map(|b| String::from_utf8_lossy(b))
                     .collect::<Vec<_>>()
-                    .join(
-                        "
-",
-                    );
+                    .join("\n");
                 assert!(joined_cp2_1.contains("CHECKPOINT_TWO_SUMMARY"));
                 assert!(joined_cp2_1.contains("AFTER_CP2_TAIL_0"));
                 assert!(!joined_cp2_1.contains("CHECKPOINT_ONE_SUMMARY"));
@@ -7166,6 +7182,476 @@ mod model_recovery {
             )
             .await?;
             commit_hot_and_assert_wire_matches_cold(&rig, hot_final, WireFormat::ChatCompletions)
+                .await?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = rig.finish().await;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        match outcome {
+            Ok(result) => result?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_summary_start_model_does_not_steal_main_fast_launch() -> TestResult<()> {
+        use maka_agent_engine::{DriverExit, Engine, ports::Preparation};
+        use std::sync::atomic::AtomicUsize;
+
+        let mut rig = Rig::new()?;
+        rig.model_overrides = json!({"llama3.2":{"apiProtocol":"openai-chat-completions"}});
+        let posts = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::from_std(rig.model_listener.try_clone()?)?;
+        let server = serve(listener, posts.clone(), None).await?;
+        let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(30), async {
+            let session = rig.start().await?;
+            rig.assemble_model(
+                &session,
+                Budget {
+                    tokens: None,
+                    retries: 0,
+                    deadline: None,
+                },
+                false,
+            )
+            .await?;
+            let driver = rig.driver.as_ref().unwrap();
+            let model = driver.model()?;
+            let run = driver.access.execution().run_id;
+
+            // Step 1 -> tool 1 accepted so a background summary has logical messages to summarize.
+            let (_, attempt1, _) = rig
+                .record_model_request_for(Preparation::Initial, PrepareStepFor::Dispatch)
+                .await?;
+            record_accepted_local_tool(&rig, attempt1, "call-1", "payload-1").await?;
+
+            // Prepare Main Step 2 (Dispatch) -> populates replay_cache.launch for Main Step 2!
+            let view_main = driver.state.frontier(run).await?;
+            let mut main2 = model
+                .prepare_step(
+                    &view_main,
+                    Preparation::ToolContinuation { attempt: attempt1 },
+                    driver,
+                    PrepareStepFor::Dispatch,
+                )
+                .await?;
+            assert!(model.has_launch_cache());
+            let main2_prompt = main2.prompt.take();
+            let main2_body = ContentBlob::json(&main2.request)?;
+            main2.contents.push(main2_body.clone());
+            let main2_attempt = ModelAttemptId::new();
+            rig.append(
+                vec![
+                    Fact::StepPrepared {
+                        step: main2.request.step,
+                        request: main2_body.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    Fact::ModelAttemptPrepared {
+                        attempt: main2_attempt,
+                        step: main2.request.step,
+                    },
+                ],
+                main2.contents,
+            )
+            .await?;
+            if let Some(prompt) = main2_prompt {
+                prompt.close().await?;
+            }
+
+            // Prepare and commit background Summary so Engine::drive prioritizes starting the
+            // background Summary BEFORE Main Step 2.
+            let view_sum = driver.state.frontier(run).await?;
+            let mut sum = model
+                .prepare_step(
+                    &view_sum,
+                    Preparation::Summary,
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            assert!(
+                model.has_launch_cache(),
+                "Preparation::Summary must not overwrite Main launch cache"
+            );
+            let sum_body = ContentBlob::json(&sum.request)?;
+            sum.contents.push(sum_body.clone());
+            let bg_attempt = ModelAttemptId::new();
+            rig.append(
+                vec![Fact::ProactiveSummaryPrepared {
+                    step: sum.request.step,
+                    request: sum_body.reference().clone(),
+                    attempt: bg_attempt,
+                }],
+                sum.contents,
+            )
+            .await?;
+
+            // Drive the real Engine: background summary starts first via start_model, then Main
+            // Step 2 starts via start_model and must still hit its cached fast launch!
+            let engine = Engine::new(driver.state.clone());
+            let mut changes = driver.state.subscribe()?;
+            loop {
+                changes.borrow_and_update();
+                match engine
+                    .drive(
+                        driver.access.claim().clone(),
+                        driver.clone(),
+                        CancellationToken::new(),
+                    )
+                    .await?
+                {
+                    DriverExit::Waiting { .. } => changes.changed().await?,
+                    DriverExit::Terminal {
+                        terminal: Terminal::Completed,
+                        ..
+                    } => break,
+                    other => {
+                        return Err(format!("unexpected exit: {other:?}").into());
+                    }
+                }
+            }
+            assert!(
+                posts.load(Ordering::SeqCst) >= 2,
+                "expected both background Summary and Main Step 2 to execute via start_model"
+            );
+            assert_eq!(
+                model.prefix_reuse_stats().fast_launch_hits,
+                1,
+                "Main Step 2 must still consume its cached fast launch after background Summary start_model"
+            );
+            assert!(!model.has_launch_cache());
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        }))
+        .catch_unwind()
+        .await;
+        server.shutdown().await;
+        let cleanup = rig.finish().await;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        match outcome {
+            Ok(result) => result??,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prefix_resumes_after_compaction_following_historical_risk_adjudication()
+    -> TestResult<()> {
+        use maka_agent_engine::{
+            ports::{CompactionAdoption, Preparation},
+            preparation::RequestSource,
+        };
+        use maka_agent_facts::context::{
+            CheckpointContent, CheckpointMode, CompactedContext, ContextCheckpoint, SummaryOrigin,
+        };
+        use maka_agent_state::Change;
+        use maka_model::prompt::WireFormat;
+
+        let mut rig = Rig::new()?;
+        rig.model_overrides = json!({"llama3.2":{"apiProtocol":"openai-chat-completions"}});
+        let session = rig.start().await?;
+        rig.assemble(&session).await?;
+        let outcome = AssertUnwindSafe(async {
+            let driver = rig.driver.as_ref().unwrap();
+            let model = driver.model()?;
+            let run = driver.access.execution().run_id;
+
+            // Step 1 -> record a historical RiskAdjudicated + adjudicated replan StepPrepared.
+            let (orig_step, orig_attempt, _) = rig
+                .record_model_request_for(Preparation::Initial, PrepareStepFor::Dispatch)
+                .await?;
+            rig.finish_model_request(orig_attempt, None).await?;
+            let view_block = driver.state.frontier(run).await?;
+            let blocker = BlockerId::new();
+            rig.append(
+                vec![
+                    Fact::Blocked {
+                        blocker,
+                        reason: BlockerKind::UnsupportedProtocol {
+                            protocol: "test-replan".into(),
+                            version: 1,
+                        },
+                    },
+                    Fact::RiskAdjudicated {
+                        blocker,
+                        decision: RiskDecision::AuthorizeReplan {
+                            evidence: view_block.spec.input.clone(),
+                        },
+                        scope: RiskActionScope::ModelReplan {
+                            attempt: orig_attempt,
+                            base_step: orig_step.step,
+                        },
+                    },
+                ],
+                vec![],
+            )
+            .await?;
+            let view_replan = driver.state.frontier(run).await?;
+            let mut replan_step = model
+                .prepare_step(
+                    &view_replan,
+                    Preparation::Initial,
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            replan_step.request.projection = None;
+            replan_step.request.adjudications = vec![AdjudicationBasis {
+                blocker,
+                evidence: view_block.spec.input.clone(),
+            }];
+            let replan_body = ContentBlob::json(&replan_step.request)?;
+            replan_step.contents.push(replan_body.clone());
+            let replan_attempt = ModelAttemptId::new();
+            rig.append(
+                vec![
+                    Fact::StepPrepared {
+                        step: replan_step.request.step,
+                        request: replan_body.reference().clone(),
+                        adjudications: vec![blocker],
+                    },
+                    Fact::ModelAttemptPrepared {
+                        attempt: replan_attempt,
+                        step: replan_step.request.step,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: replan_attempt,
+                        upstream: json!({"fixture": "replan-main"}),
+                    },
+                ],
+                replan_step.contents,
+            )
+            .await?;
+            record_accepted_local_tool(&rig, replan_attempt, "replan-call", "BEFORE_CP_B").await?;
+
+            // Confirm historical risk adjudication exists in durable history while active replans are empty.
+            let cut_now = model.history.capture().await?;
+            assert!(model.history.has_risk_adjudication(&cut_now, run).await?);
+            assert!(driver.state.frontier(run).await?.replans.is_empty());
+
+            // Pending Main step -> no-output ContextOverflow -> background summary -> real AdoptCompaction CP B.
+            let view_pending = driver.state.frontier(run).await?;
+            let mut pending_main = model
+                .prepare_step(
+                    &view_pending,
+                    Preparation::ToolContinuation {
+                        attempt: replan_attempt,
+                    },
+                    driver,
+                    PrepareStepFor::Dispatch,
+                )
+                .await?;
+            let pending_prompt = pending_main.prompt.take();
+            let pending_body = ContentBlob::json(&pending_main.request)?;
+            pending_main.contents.push(pending_body.clone());
+            let overflow_attempt = ModelAttemptId::new();
+            rig.append(
+                vec![
+                    Fact::StepPrepared {
+                        step: pending_main.request.step,
+                        request: pending_body.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    Fact::ModelAttemptPrepared {
+                        attempt: overflow_attempt,
+                        step: pending_main.request.step,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: overflow_attempt,
+                        upstream: json!({"fixture": "overflow-after-risk"}),
+                    },
+                ],
+                pending_main.contents,
+            )
+            .await?;
+            if let Some(prompt) = pending_prompt {
+                prompt.close().await?;
+            }
+
+            let view_sum = driver.state.frontier(run).await?;
+            let mut sum = model
+                .prepare_step(
+                    &view_sum,
+                    Preparation::Summary,
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            let sum_body = ContentBlob::json(&sum.request)?;
+            sum.contents.push(sum_body.clone());
+            let bg = ModelAttemptId::new();
+            rig.append(
+                vec![
+                    Fact::ProactiveSummaryPrepared {
+                        step: sum.request.step,
+                        request: sum_body.reference().clone(),
+                        attempt: bg,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: bg,
+                        upstream: json!({"fixture": "bg-cp-b"}),
+                    },
+                    Fact::ModelInterrupted {
+                        attempt: overflow_attempt,
+                        diagnostic: "context_length_exceeded".into(),
+                    },
+                    Fact::AttemptRecoveryRecorded {
+                        attempt: overflow_attempt,
+                        recovery: AttemptRecovery::ContextOverflow {
+                            observed_output: false,
+                        },
+                    },
+                    Fact::ModelCleanupObserved {
+                        attempt: overflow_attempt,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                ],
+                sum.contents,
+            )
+            .await?;
+            rig.finish_model_request(bg, Some("CHECKPOINT_B_AFTER_RISK"))
+                .await?;
+
+            let sum_capture: RequestSource = serde_json::from_slice(
+                &driver
+                    .state
+                    .content(run, sum.request.source_capture.clone())
+                    .await?,
+            )?;
+            let material = CompactedContext {
+                memory_replay: sum.request.memory_replay,
+                summary_origin: None,
+                source_capture: sum.request.source_capture.clone(),
+                checkpoint: ContextCheckpoint {
+                    mode: CheckpointMode::PreTurn,
+                    covered_through: sum_capture.current.through_sequence,
+                    source_digest: sum.request.source_digest.clone(),
+                    previous_checkpoint_id: None,
+                    summary: CheckpointContent::Text("CHECKPOINT_B_AFTER_RISK".into()),
+                    summary_step_id: sum.request.step,
+                },
+                native: None,
+            };
+            let baseline = ContentBlob::json(&material)?;
+            let checkpoint_change = Change::new(
+                Fact::ContextCompacted {
+                    baseline: baseline.reference().clone(),
+                },
+                at(),
+            );
+            let view_adopt = driver.state.frontier(run).await?;
+            let mut adopted = model
+                .prepare_step(
+                    &view_adopt,
+                    Preparation::AdoptCompaction(Box::new(CompactionAdoption {
+                        origin: SummaryOrigin { run, attempt: bg },
+                        checkpoint: checkpoint_change.id,
+                        baseline: baseline.reference().clone(),
+                        material,
+                    })),
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            let adopted_body = ContentBlob::json(&adopted.request)?;
+            adopted.contents.push(adopted_body.clone());
+            adopted.contents.push(baseline);
+            let adopted_attempt = ModelAttemptId::new();
+            driver
+                .state
+                .append(
+                    driver.access.claim(),
+                    (&view_adopt).into(),
+                    vec![
+                        checkpoint_change,
+                        Change::new(
+                            Fact::StepPrepared {
+                                step: adopted.request.step,
+                                request: adopted_body.reference().clone(),
+                                adjudications: vec![],
+                            },
+                            at(),
+                        ),
+                        Change::new(
+                            Fact::ModelAttemptPrepared {
+                                attempt: adopted_attempt,
+                                step: adopted.request.step,
+                            },
+                            at(),
+                        ),
+                        Change::new(
+                            Fact::ModelAttemptAdmitted {
+                                attempt: adopted_attempt,
+                                upstream: json!({"fixture": "adopted-cp-b"}),
+                            },
+                            at(),
+                        ),
+                    ],
+                    adopted.contents,
+                )
+                .await?;
+            record_accepted_local_tool(&rig, adopted_attempt, "cp-b-0", "AFTER_CP_B_0").await?;
+
+            // First ToolContinuation under CP B: hits both prompt & wire despite historical risk_adjudicated!
+            let view_b1 = driver.state.frontier(run).await?;
+            let s_before = model.prefix_reuse_stats();
+            let hot_b1 = model
+                .prepare_step(
+                    &view_b1,
+                    Preparation::ToolContinuation {
+                        attempt: adopted_attempt,
+                    },
+                    driver,
+                    PrepareStepFor::Dispatch,
+                )
+                .await?;
+            let s_after = model.prefix_reuse_stats();
+            assert_eq!(s_after.prompt_hits, s_before.prompt_hits + 1);
+            assert_eq!(s_after.wire_hits, s_before.wire_hits + 1);
+            let (attempt_b1, items_b1) =
+                commit_hot_and_assert_wire_matches_cold(&rig, hot_b1, WireFormat::ChatCompletions)
+                    .await?;
+            let joined_b1 = items_b1
+                .iter()
+                .map(|b| String::from_utf8_lossy(b))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined_b1.contains("CHECKPOINT_B_AFTER_RISK"));
+            assert!(joined_b1.contains("AFTER_CP_B_0"));
+            assert!(!joined_b1.contains("BEFORE_CP_B"));
+            record_accepted_local_tool(&rig, attempt_b1, "cp-b-1", "AFTER_CP_B_1").await?;
+
+            // Second ToolContinuation under CP B: ALSO hits both prompt & wire + matches cold oracle!
+            let view_b2 = driver.state.frontier(run).await?;
+            let s_before = model.prefix_reuse_stats();
+            let hot_b2 = model
+                .prepare_step(
+                    &view_b2,
+                    Preparation::ToolContinuation {
+                        attempt: attempt_b1,
+                    },
+                    driver,
+                    PrepareStepFor::Dispatch,
+                )
+                .await?;
+            let s_after = model.prefix_reuse_stats();
+            assert_eq!(s_after.prompt_hits, s_before.prompt_hits + 1);
+            assert_eq!(s_after.wire_hits, s_before.wire_hits + 1);
+            assert_eq!(s_after.last_prompt_start_after, Some(view_b1.revision));
+            assert_hot_request_matches_cold_oracle(
+                &rig,
+                &view_b2,
+                Preparation::ToolContinuation {
+                    attempt: attempt_b1,
+                },
+                &hot_b2,
+            )
+            .await?;
+            commit_hot_and_assert_wire_matches_cold(&rig, hot_b2, WireFormat::ChatCompletions)
                 .await?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })

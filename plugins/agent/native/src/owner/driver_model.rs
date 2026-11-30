@@ -142,6 +142,23 @@ type TailReplayOutcome = (
     std::collections::BTreeSet<ModelAttemptId>,
 );
 
+fn dynamic_context_section(view: &RunView) -> String {
+    format!(
+        "{}\n{}",
+        maka_agent_facts::i18n::session::context_data_heading(view.spec.language),
+        json!({"cwd": view.spec.workspace, "sessionId": view.spec.session_id})
+    )
+}
+
+pub(super) fn render_system_text(system: Option<&str>, view: &RunView) -> String {
+    let mut rendered = system.unwrap_or_default().to_owned();
+    if !rendered.is_empty() {
+        rendered.push_str("\n\n");
+    }
+    rendered.push_str(&dynamic_context_section(view));
+    rendered
+}
+
 fn native_compaction(
     options: &CompactionOptions,
     model: &maka_agent_engine::PreparedModel,
@@ -1048,22 +1065,11 @@ impl DriverModel {
             quote: Some(source.quote(model).await?),
         };
         let adapter = self.executor.binding(&model.provider)?;
-        let dynamic_context = vec![format!(
-            "{}\n{}",
-            maka_agent_facts::i18n::session::context_data_heading(view.spec.language),
-            json!({"cwd": view.spec.workspace, "sessionId": view.spec.session_id})
-        )];
-        let mut rendered = system
-            .as_ref()
-            .map(|value| value.text.clone())
-            .unwrap_or_default();
-        for section in &dynamic_context {
-            if !rendered.is_empty() {
-                rendered.push_str("\n\n");
-            }
-            rendered.push_str(section);
-        }
-        let rendered = Arc::new(rendered);
+        let dynamic_context = vec![dynamic_context_section(view)];
+        let rendered = Arc::new(render_system_text(
+            system.as_ref().map(|value| value.text.as_str()),
+            view,
+        ));
         let mut retain_prompt = matches!(target, PrepareStepFor::Dispatch)
             && purpose == ModelPurpose::Main
             && matches!(
@@ -1151,9 +1157,13 @@ impl DriverModel {
                 && matches!(settings.operation, ModelOperation::Inference)
             {
                 let scope = wire_prefix::Scope::new(
-                    view, &source_evidence, surface.reference(),
+                    view,
+                    &source_evidence,
+                    surface.reference(),
                     tool_contracts_blob.as_ref().map(ContentBlob::reference),
-                    previous_checkpoint_id.as_deref(), model,
+                    view.baseline.as_ref(),
+                    previous_checkpoint_id.as_deref(),
+                    model,
                 )?;
                 let prior = match (&mode, cached_wire) {
                     (Preparation::ToolContinuation { attempt }, Some(cached)) => {
@@ -1766,14 +1776,6 @@ impl DriverModel {
                 source_evidence.current = before;
                 source_evidence.current_revision = 0;
             } else if view.baseline.is_some() {
-                let no_risk_adjudication = match prefetched_risk {
-                    Some(has_risk) => !has_risk,
-                    None => {
-                        !history
-                            .has_risk_adjudication(&source_evidence.current, view.run)
-                            .await?
-                    }
-                };
                 let prompt_prefix_eligible = !summary
                     && !conversion
                     && prefix_attempt.is_none()
@@ -1782,8 +1784,7 @@ impl DriverModel {
                     && view.terminal.is_none()
                     && view.cells.is_empty()
                     && view.external.is_none()
-                    && view.replans.is_empty()
-                    && no_risk_adjudication;
+                    && view.replans.is_empty();
                 let target_digest = prompt_prefix_eligible
                     .then(|| {
                         maka_agent_engine::digest(&(
@@ -2105,25 +2106,45 @@ impl DriverModel {
         })
     }
 
-    async fn no_compaction_in_delta(
+    async fn no_base_change_in_delta(
         &self,
         reader: &HistorySource<'_>,
         view: &RunView,
         prev_revision: u64,
+        own_checkpoint_id: Option<&str>,
         prefetched: Option<(u64, &[Arc<RecordedFact>])>,
     ) -> Result<bool, RunError> {
-        if view.baseline.is_none() || prev_revision >= view.revision {
+        if prev_revision >= view.revision {
             return Ok(true);
         }
+        let mut base_changed = false;
+        let mut inspect = |facts: &[Arc<RecordedFact>]| -> bool {
+            for fact in facts {
+                match &fact.fact {
+                    Fact::ContextCompacted { .. } => {
+                        if own_checkpoint_id == Some(fact.id.to_string().as_str()) {
+                            // The checkpoint this prefix was seeded for supersedes any earlier
+                            // pre-compaction StepPrepared in the same delta.
+                            base_changed = false;
+                        } else {
+                            return false;
+                        }
+                    }
+                    Fact::StepPrepared { adjudications, .. } if !adjudications.is_empty() => {
+                        base_changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            true
+        };
         if let Some((after, facts)) = prefetched
             && after == prev_revision
             && facts
                 .last()
                 .is_some_and(|fact| fact.revision == view.revision)
         {
-            return Ok(!facts
-                .iter()
-                .any(|fact| matches!(fact.fact, Fact::ContextCompacted { .. })));
+            return Ok(inspect(facts) && !base_changed);
         }
         let mut after = prev_revision;
         while after < view.revision {
@@ -2133,15 +2154,12 @@ impl DriverModel {
             let Some(last) = page.last() else {
                 break;
             };
-            if page
-                .iter()
-                .any(|fact| matches!(fact.fact, Fact::ContextCompacted { .. }))
-            {
+            if !inspect(&page) {
                 return Ok(false);
             }
             after = last.revision;
         }
-        Ok(true)
+        Ok(!base_changed)
     }
 
     #[expect(
@@ -2198,10 +2216,11 @@ impl DriverModel {
                             == prev.source.current
                     })
                     && self
-                        .no_compaction_in_delta(
+                        .no_base_change_in_delta(
                             reader,
                             view,
                             prev.source.current_revision,
+                            prev.previous_checkpoint_id.as_deref(),
                             prefetched_slice,
                         )
                         .await? =>
@@ -2285,13 +2304,11 @@ impl DriverModel {
             || tail.compaction_request.is_some()
             || !recorded_after.cells.is_empty()
             || !recorded_after.unfinished_provider_calls.is_empty()
-            || !allowed_attempts.iter().all(|id| {
-                view.attempts.get(id).is_none_or(|a| {
-                    a.closed.is_some()
-                        || (a.interrupted.is_some()
-                            && a.cleanup
-                                == maka_plugin_core::operation::OperationCleanup::Confirmed)
-                })
+            || view.attempts.iter().any(|(id, a)| {
+                allowed_attempts.contains(id)
+                    && a.closed.is_none()
+                    && !(a.interrupted.is_some()
+                        && a.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed)
             })
             || !view.tools.values().all(|t| {
                 t.accepted.is_some()
@@ -3957,19 +3974,32 @@ impl DriverModel {
         let work = self.original_cleanup.work(attempt, &self.cancellation);
         let _activation = work.activate()?;
         self.original_cleanup.own(attempt, witness.clone());
-        let cached = self
-            .replay_cache
-            .launch
-            .lock()
-            .unwrap()
-            .take()
-            .filter(|launch| {
-                launch.step == input.request.step
-                    && launch.request_ref == input.request.request
-                    && launch.surface_ref == input.request.composition.surface
-                    && launch.provenance_ref == input.request.provenance
-                    && launch.recovery_ref == input.request.recovery_contract
-            });
+        let cached = if input.request.accounting.purpose == ModelPurpose::Main {
+            let hit = self
+                .replay_cache
+                .launch
+                .lock()
+                .unwrap()
+                .take()
+                .filter(|launch| {
+                    launch.step == input.request.step
+                        && launch.request_ref == input.request.request
+                        && launch.surface_ref == input.request.composition.surface
+                        && launch.provenance_ref == input.request.provenance
+                        && launch.recovery_ref == input.request.recovery_contract
+                });
+            #[cfg(test)]
+            if hit.is_some() {
+                self.replay_cache
+                    .prefix_stats
+                    .lock()
+                    .unwrap()
+                    .fast_launch_hits += 1;
+            }
+            hit
+        } else {
+            None
+        };
         let result = async {
             let fast_launch = match (cached, driver.installed_step_tools(input.request.step)) {
                 (Some(launch), Some(bound_catalog)) => {
