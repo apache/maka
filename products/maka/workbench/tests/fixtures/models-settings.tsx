@@ -260,6 +260,10 @@ function Fixture() {
       contributions: () => [contribution],
       ready: () => true,
       settings: () => [contribution],
+      settingsSearch() {
+        const entry = activated.exports?.connections;
+        return entry?.kind === 'settings' ? (entry.search?.() ?? []) : [];
+      },
       render: (_target: unknown, props: UiViewProps<JSX.Element>) => {
         const entry = activated.exports?.connections;
         if (entry?.kind !== 'settings') throw new Error('Missing connections settings export');

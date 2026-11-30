@@ -343,6 +343,10 @@ impl Query for Inspect {
 
 impl Snapshot {
     pub fn deterministic(&self, writes: &[MemoryWrite]) -> Option<Decisions> {
+        self.comparisons(writes).complete(Vec::new()).ok()
+    }
+
+    pub fn comparisons(&self, writes: &[MemoryWrite]) -> Comparisons {
         let mut result = Vec::new();
         for (i, write) in writes.iter().enumerate() {
             let mut row = Vec::new();
@@ -364,10 +368,10 @@ impl Snapshot {
                 });
             if suppressed {
                 result.push(vec![
-                    Judgment {
+                    Some(Judgment {
                         relation: Relation::Independent,
                         replacement_quote: None
-                    };
+                    });
                     self.candidates.len() + i
                 ]);
                 continue;
@@ -382,10 +386,10 @@ impl Snapshot {
                 if j < self.candidates.len()
                     && target(&write.edit).is_some_and(|(id, _)| id == &self.candidates[j].id)
                 {
-                    row.push(Judgment {
+                    row.push(Some(Judgment {
                         relation: Relation::Independent,
                         replacement_quote: None,
-                    });
+                    }));
                     continue;
                 }
                 // Different confirmed aliases can share a deduplicated candidate assertion.
@@ -407,16 +411,56 @@ impl Snapshot {
                         Relation::Independent
                     }
                     (None, _) | (_, None) => Relation::Independent,
-                    _ => return None,
+                    _ => {
+                        row.push(None);
+                        continue;
+                    }
                 };
-                row.push(Judgment {
+                row.push(Some(Judgment {
                     relation,
                     replacement_quote: None,
-                });
+                }));
             }
             result.push(row);
         }
-        Some(result)
+        Comparisons(result)
+    }
+}
+
+pub struct Comparisons(Vec<Vec<Option<Judgment>>>);
+
+impl Comparisons {
+    pub fn unresolved(&self) -> Vec<(usize, usize)> {
+        self.0
+            .iter()
+            .enumerate()
+            .flat_map(|(i, row)| {
+                row.iter()
+                    .enumerate()
+                    .filter_map(move |(j, value)| value.is_none().then_some((i, j)))
+            })
+            .collect()
+    }
+
+    pub fn complete(self, judgments: Vec<Judgment>) -> Result<Decisions, StoreError> {
+        let mut remaining = judgments.into_iter();
+        let decisions = self
+            .0
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|known| {
+                        known
+                            .or_else(|| remaining.next())
+                            .ok_or_else(|| invalid("missing memory relation"))
+                    })
+                    .collect()
+            })
+            .collect::<Result<_, _>>()?;
+        if remaining.next().is_some() {
+            return Err(invalid("too many memory relations"));
+        }
+        Ok(decisions)
     }
 }
 
@@ -487,10 +531,139 @@ fn observed(source: &MemorySource) -> i64 {
         | MemorySource::UserOperation { observed_at, .. } => *observed_at,
     }
 }
+fn generation_method(source: &MemorySource) -> &'static str {
+    match source {
+        MemorySource::Conversation { .. } => "extraction",
+        MemorySource::UserOperation { .. } => "user_input",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtractionGrant {
+    Remember,
+    Incidental,
+}
+
+#[derive(Clone)]
+pub struct ExtractionGuard {
+    pub history: super::extraction::Guard,
+    pub source: Scope,
+    pub destination: Scope,
+    pub destination_revision: Option<u64>,
+}
+
+impl ExtractionGuard {
+    fn check_scope(&self, c: &Connection) -> Result<(), StoreError> {
+        self.history.check(c)?;
+        self.source.validate(c)?;
+        self.destination.validate(c)?;
+        if self.source.binding.as_ref().map(|(id, _)| id) != Some(&self.history.cut.session)
+            || self.source.namespace != serde_json::to_string(&self.history.cut.owner)?
+            || self.destination.namespace != self.source.namespace
+            || (self.destination.location != "personal"
+                && self.destination.location != self.source.location)
+        {
+            return Err(invalid("memory extraction scope mismatch"));
+        }
+        Ok(())
+    }
+}
+
+impl Query for ExtractionGuard {
+    type Output = ();
+    fn execute(self, c: &Connection) -> Result<(), StoreError> {
+        self.check_scope(c)?;
+        if let Some(revision) = self.destination_revision
+            && scope_revision(c, &self.destination)? != revision
+        {
+            return Err(invalid("memory scope changed during extraction"));
+        }
+        Ok(())
+    }
+}
+
+pub struct ExtractionCommit {
+    pub verify_project: Box<dyn Fn() -> Result<(), StoreError> + Send>,
+    pub plan: Option<Commit>,
+    pub grants: Vec<ExtractionGrant>,
+    pub guard: ExtractionGuard,
+    pub cancellation: tokio_util::sync::CancellationToken,
+}
+
+impl ExtractionCommit {
+    fn revoked(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+    fn retryable() -> Prepared<MemoryBatchResult> {
+        Prepared {
+            value: MemoryBatchResult::Retryable {
+                reason: "memory extraction authorization changed".into(),
+            },
+            changed: false,
+            notification: Notification::NONE,
+        }
+    }
+}
+
+impl Statement for ExtractionCommit {
+    type Value = MemoryBatchResult;
+    type Output = MemoryBatchResult;
+    const PREPARE_OFF_THREAD: bool = true;
+    fn prepare(self) -> Result<Self, StoreError> {
+        (self.verify_project)()?;
+        Ok(self)
+    }
+    fn execute(mut self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        self.guard.check_scope(c)?;
+        if self.revoked() {
+            return Ok(Self::retryable());
+        }
+        match self.plan.take() {
+            Some(plan)
+                if plan.writes.len() == self.grants.len()
+                    && plan.scope.namespace == self.guard.destination.namespace
+                    && plan.scope.location == self.guard.destination.location
+                    && self.guard.destination_revision == Some(plan.snapshot.revision) =>
+            {
+                plan.execute_authorized(c, Some(&self))
+            }
+            None if self.grants.is_empty() => Ok(Prepared {
+                value: MemoryBatchResult::Committed {
+                    results: Vec::new(),
+                },
+                changed: false,
+                notification: Notification::NONE,
+            }),
+            _ => Err(invalid("memory extraction plan mismatch")),
+        }
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+
 impl Statement for Commit {
     type Value = MemoryBatchResult;
     type Output = MemoryBatchResult;
     fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        self.execute_authorized(c, None)
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+impl Commit {
+    fn execute_authorized(
+        self,
+        c: &Connection,
+        extraction: Option<&ExtractionCommit>,
+    ) -> Result<Prepared<MemoryBatchResult>, StoreError> {
         self.scope.validate(c)?;
         for scope in &self.source_scopes {
             scope.validate(c)?;
@@ -531,9 +704,17 @@ impl Statement for Commit {
         let sources: Vec<_> = self
             .writes
             .iter()
-            .map(|w| match &w.evidence {
-                Some(reference) => verified_source(c, &self.scope, reference, self.operation),
-                None => Ok(MemorySource::UserOperation {
+            .map(|w| match (&w.evidence, extraction) {
+                (Some(reference), Some(extraction)) => Ok(MemorySource::Conversation {
+                    reference: reference.clone(),
+                    observed_at: extraction.guard.history.verify_evidence(c, reference)?,
+                    operation_id: self.operation,
+                }),
+                (None, Some(_)) => Err(invalid("missing extraction evidence")),
+                (Some(reference), None) => {
+                    verified_source(c, &self.scope, reference, self.operation)
+                }
+                (None, None) => Ok(MemorySource::UserOperation {
                     operation_id: self.operation,
                     observed_at: self.at,
                 }),
@@ -558,8 +739,12 @@ impl Statement for Commit {
             }
         }
         c.execute_batch("SAVEPOINT memory_resolution")?;
-        let result = self.apply(c, &sources);
+        let result = self.apply(c, &sources, extraction.map(|e| e.grants.as_slice()));
         match result {
+            Ok(_) if extraction.is_some_and(ExtractionCommit::revoked) => {
+                c.execute_batch("ROLLBACK TO memory_resolution; RELEASE memory_resolution")?;
+                Ok(ExtractionCommit::retryable())
+            }
             Ok(results) => {
                 c.execute_batch("RELEASE memory_resolution")?;
                 Ok(Prepared {
@@ -574,22 +759,20 @@ impl Statement for Commit {
             }
         }
     }
-    fn committed(value: Self::Value) -> Self::Output {
-        value
-    }
-    fn isolated_rejection(_: &StoreError) -> bool {
-        false
-    }
-}
-impl Commit {
     fn apply(
         &self,
         c: &Connection,
         sources: &[MemorySource],
+        grants: Option<&[ExtractionGrant]>,
     ) -> Result<Vec<MemoryResult>, StoreError> {
         let mut results = Vec::new();
         let mut batch = Vec::<Option<Candidate>>::new();
         for (index, write) in self.writes.iter().enumerate() {
+            let grant = grants.map(|grants| &grants[index]);
+            let automatic = grant.map_or_else(
+                || write.evidence.is_some(),
+                |grant| matches!(grant, ExtractionGrant::Incidental),
+            );
             let Some((text, meta)) = body(&write.edit) else {
                 let mut edit = write.edit.clone();
                 let (id, expected_revision) = match &mut edit {
@@ -786,17 +969,10 @@ impl Commit {
                     .as_ref()
                     .filter(|other| other.state == MemoryState::Unresolved)
                 {
-                    self.evidence(c, other, text, source, write.evidence.is_none())?;
+                    self.evidence(c, other, text, source, !automatic)?;
                     self.current(c, &other.id)?
                 } else {
-                    self.insert(
-                        c,
-                        text,
-                        meta,
-                        source,
-                        MemoryState::Unresolved,
-                        write.evidence.is_some(),
-                    )?
+                    self.insert(c, text, meta, source, MemoryState::Unresolved, automatic)?
                 };
                 for other in &conflicts {
                     self.relate(c, &record, other, "conflict")?;
@@ -817,7 +993,7 @@ impl Commit {
                     record,
                 )
             } else if let Some(other) = equivalent {
-                self.evidence(c, &other, text, source, write.evidence.is_none())?;
+                self.evidence(c, &other, text, source, !automatic)?;
                 let current = self.current(c, &other.id)?;
                 (
                     MemoryResult::EvidenceAdded {
@@ -834,7 +1010,7 @@ impl Commit {
                     text,
                     meta,
                     source,
-                    true,
+                    automatic,
                     false,
                 )?;
                 (
@@ -863,14 +1039,7 @@ impl Commit {
                     current,
                 )
             } else {
-                let current = self.insert(
-                    c,
-                    text,
-                    meta,
-                    source,
-                    MemoryState::Active,
-                    write.evidence.is_some(),
-                )?;
+                let current = self.insert(c, text, meta, source, MemoryState::Active, automatic)?;
                 (
                     MemoryResult::Created {
                         id: current.id.clone(),
@@ -1020,7 +1189,7 @@ impl Commit {
         let id = MemoryId(uuid::Uuid::new_v4());
         let key = id.0.to_string();
         c.execute("INSERT INTO agent_memories(namespace,scope,id,revision,assertion,mode,state,created_at,modified_at) VALUES(?,?,?,1,1,?,?,?,?)",params![self.scope.namespace,self.scope.location,key,if automatic {"auto_recall"}else{"user_recall"},if state==MemoryState::Active {"active"}else{"unresolved"},self.at,self.at])?;
-        c.execute("INSERT INTO agent_memory_versions(namespace,scope,id,revision,body,source,digest,disposition,metadata,method) VALUES(?,?,?,1,?,?,?,'current',?,?)",params![self.scope.namespace,self.scope.location,key,text,serde_json::to_string(source)?,matching::digest(text),serde_json::to_string(meta)?,if automatic {"extraction"}else{"user_input"}])?;
+        c.execute("INSERT INTO agent_memory_versions(namespace,scope,id,revision,body,source,digest,disposition,metadata,method) VALUES(?,?,?,1,?,?,?,'current',?,?)",params![self.scope.namespace,self.scope.location,key,text,serde_json::to_string(source)?,matching::digest(text),serde_json::to_string(meta)?,generation_method(source)])?;
         self.initial_evidence(c, &id, MemoryRevision(1), source)?;
         self.bump(c)?;
         self.current(c, &id)
@@ -1143,7 +1312,7 @@ impl Commit {
                 ],
             )?;
         }
-        c.execute("UPDATE agent_memory_versions SET source=?1,method=?2 WHERE namespace=?3 AND scope=?4 AND id=?5 AND revision=?6",params![serde_json::to_string(source)?,if automatic {"extraction"}else{"user_input"},self.scope.namespace,self.scope.location,id.0.to_string(),revision.0 as i64])?;
+        c.execute("UPDATE agent_memory_versions SET source=?1,method=?2 WHERE namespace=?3 AND scope=?4 AND id=?5 AND revision=?6",params![serde_json::to_string(source)?,generation_method(source),self.scope.namespace,self.scope.location,id.0.to_string(),revision.0 as i64])?;
         c.execute("DELETE FROM agent_memory_evidence WHERE namespace=? AND scope=? AND id=? AND assertion=?",params![self.scope.namespace,self.scope.location,id.0.to_string(),revision.0 as i64])?;
         self.initial_evidence(c, id, revision, source)?;
         if automatic {
@@ -1966,7 +2135,7 @@ mod tests {
         );
     }
     fn automatic(c: &Connection, text: &str, at: i64) -> MemoryWrite {
-        c.execute_batch("CREATE TABLE IF NOT EXISTS session_control(id TEXT PRIMARY KEY,configuration TEXT,archived INTEGER); CREATE TABLE IF NOT EXISTS session_retirements(session_id TEXT,remove_session INTEGER); CREATE TABLE IF NOT EXISTS agent_namespaces(id INTEGER PRIMARY KEY, owner TEXT NOT NULL, session TEXT NOT NULL, UNIQUE(owner, session)); CREATE TABLE IF NOT EXISTS agent_recall_messages(namespace_id INTEGER,sequence INTEGER,ordinal INTEGER,body TEXT,at INTEGER,internal INTEGER,body_ref_sequence INTEGER,body_ref_start INTEGER,body_ref_end INTEGER); CREATE TABLE IF NOT EXISTS agent_session_history(namespace_id INTEGER,sequence INTEGER,fact_id TEXT);").unwrap();
+        super::super::tests::setup_evidence(c);
         c.execute(
             "INSERT OR IGNORE INTO session_control VALUES('s','{}',0)",
             [],
@@ -2033,6 +2202,123 @@ mod tests {
         };
         results
     }
+    #[test]
+    fn extraction_protects_only_requested_items_and_preserves_conversation_provenance() {
+        let c = db();
+        let writes = vec![
+            automatic(&c, "Default language Chinese", 10),
+            automatic(&c, "For work emails use English", 11),
+        ];
+        let snapshot = inspect(&c, &writes);
+        let comparisons = snapshot.comparisons(&writes);
+        assert_eq!(comparisons.unresolved(), vec![(1, 0)]);
+        let decisions = comparisons
+            .complete(vec![Judgment {
+                relation: Relation::Independent,
+                replacement_quote: None,
+            }])
+            .unwrap();
+        let operation = uuid::Uuid::new_v4();
+        let sources: Vec<_> = writes
+            .iter()
+            .map(|w| {
+                verified_source(&c, &scope(), w.evidence.as_ref().unwrap(), operation).unwrap()
+            })
+            .collect();
+        let plan = Commit {
+            scope: scope(),
+            source_scopes: Vec::new(),
+            writes,
+            snapshot,
+            decisions,
+            operation,
+            at: 100,
+        };
+        let grants = [ExtractionGrant::Remember, ExtractionGrant::Incidental];
+        let results = plan.apply(&c, &sources, Some(&grants)).unwrap();
+        for (i, mode) in [MemoryMode::UserRecall, MemoryMode::AutoRecall]
+            .into_iter()
+            .enumerate()
+        {
+            let id = id(&results[i]);
+            assert_eq!(record(&c, &scope(), &id).unwrap().unwrap().mode, mode);
+            let history = History {
+                scope: scope(),
+                id: id.clone(),
+                after: None,
+                limit: 10,
+            }
+            .execute(&c)
+            .unwrap();
+            assert_eq!(history[0].generation, MemoryGeneration::Extraction);
+            let evidence = Evidence {
+                scope: scope(),
+                id,
+                assertion: history[0].revision,
+                after: None,
+                limit: 10,
+            }
+            .execute(&c)
+            .unwrap();
+            assert!(
+                matches!(&evidence[0].source, MemorySource::Conversation { reference, operation_id, .. }
+                 if *operation_id == operation && reference == plan.writes[i].evidence.as_ref().unwrap())
+            );
+        }
+        let replacement = automatic(&c, "Default language is now French instead of Chinese", 20);
+        assert!(matches!(
+            replace(&c, vec![replacement])[0],
+            MemoryResult::Unresolved { .. }
+        ));
+        assert_eq!(
+            record(&c, &scope(), &id(&results[0]))
+                .unwrap()
+                .unwrap()
+                .body,
+            "Default language Chinese"
+        );
+    }
+
+    #[test]
+    fn requested_extraction_leaves_a_replacement_of_user_owned_text_unresolved() {
+        let c = db();
+        let original = "Default language Chinese";
+        let target = id(&commit(&c, vec![write(original)], Relation::Independent)[0]);
+        let body = "Default language now English instead of Chinese";
+        let writes = vec![automatic(&c, body, 200)];
+        let operation = uuid::Uuid::new_v4();
+        let source = verified_source(
+            &c,
+            &scope(),
+            writes[0].evidence.as_ref().unwrap(),
+            operation,
+        )
+        .unwrap();
+        let plan = Commit {
+            scope: scope(),
+            source_scopes: vec![],
+            snapshot: inspect(&c, &writes),
+            writes,
+            operation,
+            at: 201,
+            decisions: vec![vec![Judgment {
+                relation: Relation::Replaces,
+                replacement_quote: Some(body.into()),
+            }]],
+        };
+        let results = plan
+            .apply(&c, &[source], Some(&[ExtractionGrant::Remember]))
+            .unwrap();
+        assert!(matches!(
+            results.as_slice(),
+            [MemoryResult::Unresolved { .. }]
+        ));
+        assert_eq!(
+            record(&c, &scope(), &target).unwrap().unwrap().body,
+            original
+        );
+    }
+
     #[test]
     fn batch_edits_follow_revisions_created_by_earlier_evidence() {
         for action in ["delete", "pin", "correct", "evidence"] {

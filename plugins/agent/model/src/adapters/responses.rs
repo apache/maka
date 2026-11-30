@@ -20,7 +20,6 @@
 //! Responses execution, canonical projection, and disposable connection state.
 mod adapter;
 pub(super) mod body;
-mod budget;
 mod decode;
 mod lane;
 pub(super) mod request;

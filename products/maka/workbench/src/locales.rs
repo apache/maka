@@ -17,22 +17,30 @@
  * under the License.
  */
 
-//! Explicit generation and read-only recovery of session recaps.
-use super::*;
-pub use maka_session_recap::recap::Receipt as RecapReceipt;
+include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
-#[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "AgentRecapRead")]
-pub struct RecapRead {
-    pub session_id: String,
-    #[serde(default)]
-    pub operation_id: Option<uuid::Uuid>,
+fn decode(frame: &[u8]) -> String {
+    String::from_utf8(zstd::decode_all(frame).expect("bundled workbench locale frame"))
+        .expect("bundled workbench locale JSON")
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "AgentRecapGenerate")]
-pub struct RecapGenerate {
-    pub session_id: String,
-    pub model: ModelSelection,
+
+pub(crate) fn read(locale: &str) -> Option<String> {
+    frame(locale).map(decode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_non_english_locales_decode_to_valid_json() {
+        assert!(!NON_ENGLISH_TAGS.is_empty());
+        for &tag in NON_ENGLISH_TAGS {
+            let raw = read(tag).expect(tag);
+            let parsed: serde_json::Value = serde_json::from_str(&raw).expect(tag);
+            assert!(parsed.is_object(), "{tag} must be a JSON object");
+        }
+        assert!(read("en").is_none());
+        assert!(read("unknown").is_none());
+    }
 }

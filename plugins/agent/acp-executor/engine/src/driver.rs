@@ -27,9 +27,10 @@ use crate::{
 use agent_client_protocol::{self as sdk, v1::schema as acp};
 use maka_agent_ports::executor;
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 mod attachments;
+pub use attachments::remove_materialized_dir;
 mod configure;
 mod events;
 mod v2;
@@ -41,6 +42,7 @@ pub(crate) struct Driver<'a> {
     projection: Option<Projection>,
     replay: bool,
     v2: Option<v2::Projection>,
+    staged_attachments: Vec<PathBuf>,
 }
 impl<'a> Driver<'a> {
     pub fn new(
@@ -55,7 +57,12 @@ impl<'a> Driver<'a> {
             projection: None,
             replay: false,
             v2: None,
+            staged_attachments: Vec::new(),
         }
+    }
+
+    pub(crate) fn take_staged_attachments(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.staged_attachments)
     }
 
     pub async fn connect(
@@ -196,7 +203,11 @@ impl<'a> Driver<'a> {
             self.request.task_id.to_string(),
         ));
         self.configure(live, &journal.record.defaults).await?;
-        let mut content = self.prompt_content(&live.connection)?;
+        let prepared = self.prompt_content(&live.connection).await?;
+        if let Some(dir) = prepared.staging_dir {
+            self.staged_attachments.push(dir);
+        }
+        let mut content = prepared.blocks;
         content.insert(0, self.history_reference()?);
         journal
             .save(

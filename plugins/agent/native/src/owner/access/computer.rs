@@ -38,7 +38,7 @@ use maka_plugin_core::{
 };
 use tokio_util::sync::CancellationToken;
 
-struct BoundCall {
+pub(crate) struct BoundCall {
     access: Arc<RunAccess>,
     call: ToolCallContext,
     target: AuthorizationObligation,
@@ -55,9 +55,8 @@ impl RunAccess {
         file_approval_base: Option<maka_sandbox::Sandbox>,
         cancellation: CancellationToken,
         computer: bool,
-    ) -> Result<Arc<NativeCallContext>, ToolError> {
-        let target = self.target_for_context(&call).await?;
-        self.check_tool(&call, &tool).await?;
+    ) -> Result<(Arc<NativeCallContext>, Arc<BoundCall>), ToolError> {
+        let (target, _) = self.check_call_origin_fast(&call, Some(&tool)).await?;
         let bound = Arc::new(BoundCall {
             access: self.clone(),
             call,
@@ -67,11 +66,12 @@ impl RunAccess {
             cancellation,
             host_original: Default::default(),
         });
-        Ok(Arc::new(if computer {
-            NativeCallContext::Computer(bound)
+        let capsule = Arc::new(if computer {
+            NativeCallContext::Computer(bound.clone())
         } else {
-            NativeCallContext::Agent(bound)
-        }))
+            NativeCallContext::Agent(bound.clone())
+        });
+        Ok((capsule, bound))
     }
     pub(crate) async fn computer_output(&self, id: String) -> Result<Option<Vec<u8>>, ToolError> {
         let owner = self.owner().map_err(ToolError::Failed)?;
@@ -112,6 +112,13 @@ impl RunAccess {
     }
 }
 impl BoundCall {
+    pub(crate) fn tool_original_binding(&self) -> Option<&RecoveryRef> {
+        match &self.target {
+            AuthorizationObligation::Tool { .. } => self.host_original.get(),
+            _ => None,
+        }
+    }
+
     fn id(&self, action: &str, operation: &str) -> FactId {
         let digest = Sha256::digest(
             serde_json::to_vec(&(&self.call.execution, &self.target, action, operation))
@@ -144,7 +151,6 @@ impl BoundCall {
         Ok(computer::ComputerStore::new(data))
     }
     async fn original(&self, reference: &RecoveryRef) -> Result<(), ToolError> {
-        self.current().await?;
         let operation_id = match &self.target {
             AuthorizationObligation::Tool { tool } => format!("{}:{}", tool.attempt, tool.call),
             AuthorizationObligation::Cell { cell, operation } => format!("cell:{cell}:{operation}"),
@@ -329,11 +335,13 @@ impl NativeCallAccess for BoundCall {
     }
     fn current(&self) -> BoxFuture<'_, Result<ResolvedConfiguration, ToolError>> {
         Box::pin(async move {
-            self.access.check_tool(&self.call, &self.tool).await?;
-            if self.access.target_for_context(&self.call).await? != self.target {
+            let (target, current) = self
+                .access
+                .check_call_origin_fast(&self.call, Some(&self.tool))
+                .await?;
+            if target != self.target {
                 return Err(ToolError::Failed("Native source changed".into()));
             }
-            let current = self.access.live_configuration().await?;
             let owner = self.access.owner().map_err(ToolError::Failed)?;
             crate::workspace::validate(
                 &owner.workspace_roots,

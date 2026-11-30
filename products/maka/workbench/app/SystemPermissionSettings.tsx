@@ -17,7 +17,16 @@
  * under the License.
  */
 
-import { cleanup, Text, View } from 'nsh';
+import {
+  cleanup,
+  effect,
+  Notifications,
+  signal,
+  Text,
+  untracked,
+  View,
+  type NotificationPermission,
+} from 'nsh';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
   SettingsBody,
@@ -37,6 +46,83 @@ import {
   type Grant,
   type Subject,
 } from './permissionSettingsState';
+
+const notificationStatuses: Record<NotificationPermission, MessageKey> = {
+  default: 'Not requested',
+  granted: 'Allowed',
+  denied: 'Denied',
+  unavailable: 'Unavailable',
+};
+
+function NotificationPermissionRow({
+  owner,
+}: {
+  owner: ReturnType<typeof createPermissionSettings>;
+}) {
+  const status = signal<NotificationPermission | null>(null);
+  const busy = signal(false);
+  const error = signal('');
+  async function update(request = false) {
+    if (busy() || (request && status() !== 'default')) return;
+    busy.set(true);
+    error.set('');
+    try {
+      status.set(await (request ? Notifications.requestPermission() : Notifications.permission()));
+    } catch (reason) {
+      status.set(null);
+      error.set(String(reason));
+    } finally {
+      busy.set(false);
+    }
+  }
+  const statusText = () => {
+    const current = status();
+    return tr(current ? notificationStatuses[current] : busy() ? 'Loading…' : 'Unknown');
+  };
+  effect(() => {
+    // The page refreshes desktop status on mount, on focus and from its Refresh button.
+    owner.desktop();
+    untracked(() => void update());
+  });
+  return (
+    <SettingsRow
+      strongLabel
+      label={tr('permissionSettings.notifications')}
+      description={tr(
+        status() === 'denied'
+          ? 'permissionSettings.notificationsDenied'
+          : 'permissionSettings.notificationsPurpose',
+      )}
+      detail={
+        <If when={error()}>
+          <SettingsProblem message={error()} retry={() => void update()} />
+        </If>
+      }
+      trailing={
+        <View class="flex-row items-center gap-2">
+          <Text
+            style={{
+              ...captionTextStyle,
+              color:
+                status() === 'granted' ? C.success : status() === 'denied' ? C.warning : C.muted,
+            }}
+          >
+            {statusText()}
+          </Text>
+          <If when={status() === 'default'}>
+            <SettingsButton
+              label={tr('Allow')}
+              accessibilityLabel={tr('Allow') + ' · ' + tr('permissionSettings.notifications')}
+              tone="primary"
+              disabled={busy()}
+              onPress={() => void update(true)}
+            />
+          </If>
+        </View>
+      }
+    />
+  );
+}
 
 export function SystemPermissionSettings({
   owner,
@@ -101,7 +187,7 @@ export function SystemPermissionSettings({
             </If>
             <If when={subject === 'desktop' && owner.restartHint() === grant && value() === false}>
               <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                {tr('permissionGuide.restartHint')}
+                {tr('permissionGuide.restartHint', { application: desktop()!.application })}
               </Text>
             </If>
           </>
@@ -136,7 +222,7 @@ export function SystemPermissionSettings({
               <If when={local() && !pendingHost()}>
                 <If when={showRestart()}>
                   <SettingsButton
-                    label={tr('permissionGuide.restart')}
+                    label={tr('permissionGuide.restart', { application: desktop()!.application })}
                     disabled={owner.busy()}
                     onPress={() => void owner.act('desktop', 'restart', grant)}
                   />
@@ -183,12 +269,20 @@ export function SystemPermissionSettings({
       <If when={owner.actionError()}>
         <SettingsProblem message={owner.actionError()} />
       </If>
-      <If when={owner.desktop()?.supported !== false}>
+      <If when={desktopAvailable || owner.desktop()?.supported !== false}>
         <SettingsSection
           titleTag={desktop()?.application}
           title={tr('Desktop features')}
+          description={
+            <If when={desktop()?.bundlePath}>
+              <SettingsLede>{desktop()!.bundlePath!}</SettingsLede>
+            </If>
+          }
           trailing={<If when={desktop()?.canReveal}>{finder('desktop')}</If>}
         >
+          <If when={desktopAvailable}>
+            <NotificationPermissionRow owner={owner} />
+          </If>
           <If when={owner.desktopError()}>
             <SettingsProblem message={owner.desktopError()} retry={owner.refresh} />
           </If>

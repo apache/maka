@@ -329,6 +329,39 @@ export function reportedWorker(
   return undefined;
 }
 
+/** Source attribution comes from the delivered report in the same turn. */
+export function reportedImageSession(
+  rows: Iterable<Pick<import('./history.ts').Row, 'role' | 'field' | 'text' | 'origin'>>,
+  target: string,
+): string | undefined {
+  const address = /^(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)$/.exec(target);
+  if (!address) return undefined;
+  let source: string | undefined;
+  for (const row of rows) {
+    const origin = row.origin;
+    if (row.role !== 'user' || row.field !== 'body' || !origin) continue;
+    const sender =
+      origin.kind === 'session'
+        ? origin.execution.sessionId
+        : origin.kind === 'session_completion' ||
+            origin.kind === 'discovery_report' ||
+            origin.kind === 'bot_worker'
+          ? origin.sessionId
+          : undefined;
+    if (!sender) continue;
+    const references = row.text.matchAll(
+      /(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)/g,
+    );
+    for (const match of references) {
+      if (match[1] !== address[1]) continue;
+      if (source !== undefined && source !== sender) return undefined;
+      source = sender;
+      break;
+    }
+  }
+  return source;
+}
+
 type Session = { id: string };
 type Page<S extends Session = Session> = { revision: string; after?: string | null; sessions: S[] };
 

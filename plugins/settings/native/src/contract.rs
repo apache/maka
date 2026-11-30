@@ -99,6 +99,9 @@ pub struct ModelCursor {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "SettingsModelChoice")]
 pub struct ModelChoice {
+    /// Provider preset behind this connection, independent of its editable display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<ModelToolPreferences>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

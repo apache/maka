@@ -124,7 +124,11 @@ impl Driver<'_> {
             live.session_id.clone(),
             self.request.task_id.to_string(),
         ));
-        let mut content = self.prompt_content(&live.connection)?;
+        let prepared = self.prompt_content(&live.connection).await?;
+        if let Some(dir) = prepared.staging_dir {
+            self.staged_attachments.push(dir);
+        }
+        let mut content = prepared.blocks;
         content.insert(0, self.history_reference()?);
         journal
             .save(

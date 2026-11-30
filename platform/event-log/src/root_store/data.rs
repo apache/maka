@@ -311,6 +311,9 @@ impl<S: Statement> Statement for ScopedResult<S> {
     type Value = S::Value;
     type Output = S::Output;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
+    fn needs_prepare(&self) -> bool {
+        self.statement.needs_prepare()
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut retained = self.statement.retain();
         retained.push(self.custody.clone());
@@ -324,6 +327,12 @@ impl<S: Statement> Statement for ScopedResult<S> {
         self.custody.connection.require_same_writer(connection)?;
         self.custody.owned_root()?;
         self.statement.execute(connection)
+    }
+    fn finalize_batch(
+        value: &mut Self::Value,
+        connection: &SqliteConnection,
+    ) -> Result<(), StoreError> {
+        S::finalize_batch(value, connection)
     }
     fn committed(value: Self::Value) -> Self::Output {
         S::committed(value)
@@ -399,12 +408,24 @@ impl<S: Statement, R: CompletionResult<S::Value>> Statement for WithOutcome<S, R
     type Value = CombinedValue<S::Value>;
     type Output = OperationObservation;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD || WriteOutcome::PREPARE_OFF_THREAD;
+    fn needs_prepare(&self) -> bool {
+        self.statement.needs_prepare() || WriteOutcome::PREPARE_OFF_THREAD
+    }
     fn prepare(self) -> Result<Self, StoreError> {
         Ok(Self {
             statement: self.statement.prepare()?,
             completion: self.completion,
             result: self.result,
         })
+    }
+    fn finalize_batch(
+        value: &mut Self::Value,
+        connection: &SqliteConnection,
+    ) -> Result<(), StoreError> {
+        if let Some(state) = value.state.as_mut() {
+            S::finalize_batch(state, connection)?;
+        }
+        WriteOutcome::finalize_batch(&mut value.outcome, connection)
     }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         self.statement.retain()

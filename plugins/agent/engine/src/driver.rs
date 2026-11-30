@@ -216,6 +216,216 @@ impl PendingPublication {
             }
         }
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preparation publication threads optional model admission for coalesced pre-model dispatch"
+    )]
+    fn prepared_step(
+        claim: &DriverClaim,
+        view: RunView,
+        live: &Live,
+        model_admission: Option<ModelAdmissionFn<'_>>,
+        prepared: PreparedStep,
+        try_attempt: bool,
+        compaction: Option<Box<CompactionCommit>>,
+        now: UnixMillis,
+    ) -> Result<(Self, Option<PreparedStepPrompt>, Option<AdmittedLaunch>), RunError> {
+        let request = ContentBlob::json(&prepared.request)?;
+        let step = prepared.request.step;
+        let change = Change::new(
+            Fact::StepPrepared {
+                step,
+                request: request.reference().clone(),
+                adjudications: prepared
+                    .request
+                    .adjudications
+                    .iter()
+                    .map(|basis| basis.blocker)
+                    .collect(),
+            },
+            now,
+        );
+        let run = view.run;
+        let head = Head::from(&view);
+        let paired = if try_attempt && compaction.is_none() {
+            attempt_after_step(view, live, model_admission, &prepared, &change)
+        } else {
+            None
+        };
+        let mut changes = vec![change];
+        let mut admitted_attempt = None;
+        if let Some(paired) = paired {
+            changes.push(paired.prepared);
+            if let Some((attempt_id, admitted_change)) = paired.admitted {
+                changes.push(admitted_change);
+                admitted_attempt = Some(attempt_id);
+            }
+        }
+        let mut contents = prepared.contents;
+        let frozen_request_bytes = admitted_attempt.and_then(|_| {
+            contents
+                .iter()
+                .find(|blob| blob.reference() == &prepared.request.request)
+                .and_then(|blob| blob.memory_bytes().map(ToOwned::to_owned))
+        });
+        contents.push(request);
+        if let Some(compaction) = compaction {
+            let CompactionCommit {
+                mut checkpoint,
+                baseline,
+                ..
+            } = *compaction;
+            checkpoint.at = now;
+            changes.insert(0, checkpoint);
+            contents.push(baseline);
+        }
+        for notice in prepared.notifications {
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: maka_agent_facts::cells::CellEvent::NotificationConsumed {
+                        cell: notice.cell,
+                        notification: notice.id,
+                        step,
+                    },
+                },
+                now,
+            ));
+        }
+        let (prompt, launch) = match (admitted_attempt, frozen_request_bytes) {
+            (Some(attempt), Some(bytes)) => (
+                None,
+                Some(AdmittedLaunch {
+                    attempt,
+                    input: AdmittedModelInput {
+                        request: prepared.request,
+                        bytes,
+                        prompt: prepared.prompt,
+                    },
+                }),
+            ),
+            _ => (
+                prepared.prompt.map(|prompt| PreparedStepPrompt {
+                    step,
+                    request: prepared.request.request,
+                    prompt,
+                }),
+                None,
+            ),
+        };
+        Ok((
+            Self {
+                run,
+                claim: Some(claim.clone()),
+                head,
+                changes,
+                contents,
+                steering: prepared.steering,
+            },
+            prompt,
+            launch,
+        ))
+    }
+}
+
+struct AdmittedLaunch {
+    attempt: ModelAttemptId,
+    input: AdmittedModelInput,
+}
+
+struct PairedAttempt {
+    prepared: Change,
+    admitted: Option<(ModelAttemptId, Change)>,
+}
+
+type ModelAdmissionFn<'a> =
+    &'a dyn Fn(RunId, ModelAttemptId, &RequestSpec) -> Result<serde_json::Value, RunError>;
+
+fn attempt_after_step(
+    mut view: RunView,
+    live: &Live,
+    model_admission: Option<ModelAdmissionFn<'_>>,
+    prepared: &PreparedStep,
+    step: &Change,
+) -> Option<PairedAttempt> {
+    if !live.work.is_empty()
+        || live.preparation_failure.is_some()
+        || view.spec.budget.deadline.is_some()
+        || view.retry_pending.is_some()
+        || !view.replans.is_empty()
+        || !view.waits.is_empty()
+        || !prepared.request.adjudications.is_empty()
+        || !prepared.notifications.is_empty()
+        || prepared.steering.is_some()
+        || !compaction::ordinary_main(&view, prepared)
+    {
+        return None;
+    }
+    // For this plain Main the new request has no planner work of its own.
+    // Project only the new Step and let reconciliation order the existing work.
+    let recorded = RecordedFact {
+        schema_version: SCHEMA_VERSION,
+        id: step.id,
+        run: view.run,
+        revision: view.revision.checked_add(1)?,
+        at: step.at,
+        fact: step.fact.clone(),
+    };
+    view.apply(&recorded).ok()?;
+    let step_id = prepared.request.step;
+    if !matches!(reconcile::next(&view, live, step.at, None, false), Action::Attempt(next) if next == step_id)
+    {
+        return None;
+    }
+    let attempt_id = ModelAttemptId::new();
+    let attempt = Change::new(
+        Fact::ModelAttemptPrepared {
+            attempt: attempt_id,
+            step: step_id,
+        },
+        step.at,
+    );
+    // Keep the standalone Step when the original fold would reject the next action.
+    view.apply(&RecordedFact {
+        schema_version: SCHEMA_VERSION,
+        id: attempt.id,
+        run: view.run,
+        revision: view.revision.checked_add(1)?,
+        at: attempt.at,
+        fact: attempt.fact.clone(),
+    })
+    .ok()?;
+    // Coalesce ModelAttemptAdmitted into the exact same atomic pre-model authority
+    // fence when the planner would immediately dispatch this attempt and admission succeeds.
+    let admitted = (|| {
+        if !matches!(reconcile::next(&view, live, step.at, None, false), Action::Start(next) if next == attempt_id)
+        {
+            return None;
+        }
+        view.check_effect_admission().ok()?;
+        let upstream = model_admission?(view.run, attempt_id, &prepared.request).ok()?;
+        let admitted_change = Change::new(
+            Fact::ModelAttemptAdmitted {
+                attempt: attempt_id,
+                upstream,
+            },
+            step.at,
+        );
+        view.apply(&RecordedFact {
+            schema_version: SCHEMA_VERSION,
+            id: admitted_change.id,
+            run: view.run,
+            revision: view.revision.checked_add(1)?,
+            at: admitted_change.at,
+            fact: admitted_change.fact.clone(),
+        })
+        .ok()?;
+        Some((attempt_id, admitted_change))
+    })();
+    Some(PairedAttempt {
+        prepared: attempt,
+        admitted,
+    })
 }
 
 struct CompactionCommit {
@@ -264,6 +474,7 @@ enum Completion {
     },
     Prepared {
         control: u64,
+        try_attempt: bool,
         compaction: Option<Box<CompactionCommit>>,
         result: Result<PreparedStep, RunError>,
     },
@@ -275,6 +486,7 @@ enum Completion {
         key: ToolKey,
         control: u64,
         result: Result<PreparedDecision, RunError>,
+        prevalidated: Option<Result<PrevalidatedTool, RunError>>,
     },
     Looked {
         key: ToolKey,
@@ -835,6 +1047,7 @@ impl Engine {
                                 async move {
                                     Completion::Prepared {
                                         control,
+                                        try_attempt: false,
                                         compaction: Some(compaction),
                                         result: ports.prepare_step(snapshot, preparation).await,
                                     }
@@ -852,6 +1065,10 @@ impl Engine {
                             .await?;
                     }
                     Action::Prepare(preparation) => {
+                        let try_attempt = matches!(
+                            preparation,
+                            Preparation::Initial | Preparation::ToolContinuation { .. },
+                        );
                         live.work.insert(WorkKey::Prepare);
                         let ports = ports.clone();
                         let snapshot = view.clone();
@@ -860,6 +1077,7 @@ impl Engine {
                             async move {
                                 Completion::Prepared {
                                     control,
+                                    try_attempt,
                                     compaction: None,
                                     result: ports.prepare_step(snapshot, preparation).await,
                                 }
@@ -1017,10 +1235,29 @@ impl Engine {
                                 let result = ports
                                     .decide_tool(&snapshot, &snapshot.tools[&tool_key(&key)])
                                     .await;
+                                let prevalidated = match &result {
+                                    Ok(prepared)
+                                        if matches!(
+                                            prepared.decision,
+                                            ToolDecision::Approved { approval: None, .. }
+                                        ) =>
+                                    {
+                                        ports
+                                            .prevalidate_decided_tool(
+                                                &snapshot,
+                                                &snapshot.tools[&tool_key(&key)],
+                                                prepared,
+                                            )
+                                            .await
+                                            .transpose()
+                                    }
+                                    _ => None,
+                                };
                                 Completion::Decided {
                                     key,
                                     control: snapshot.control_version,
                                     result,
+                                    prevalidated,
                                 }
                             }
                             .boxed(),
@@ -1346,6 +1583,7 @@ impl Engine {
             }
             Completion::Prepared {
                 control,
+                try_attempt,
                 compaction,
                 result,
             } => {
@@ -1392,58 +1630,39 @@ impl Engine {
                     }
                     Err(error) => return self.port_failure(claim, &view, error, now).await,
                 };
-                let request = ContentBlob::json(&prepared.request)?;
-                let mut contents = prepared.contents;
-                contents.push(request.clone());
-                let mut publication = PendingPublication {
-                    run,
-                    claim: Some(claim.clone()),
-                    head: Head::from(&view),
-                    changes: vec![Change::new(
-                        Fact::StepPrepared {
-                            step: prepared.request.step,
-                            request: request.reference().clone(),
-                            adjudications: prepared
-                                .request
-                                .adjudications
-                                .iter()
-                                .map(|basis| basis.blocker)
-                                .collect(),
-                        },
-                        now,
-                    )],
-                    contents,
-                    steering: prepared.steering,
-                };
-                if let Some(compaction) = compaction {
-                    let CompactionCommit {
-                        mut checkpoint,
-                        baseline,
-                        ..
-                    } = *compaction;
-                    checkpoint.at = now;
-                    publication.changes.insert(0, checkpoint);
-                    publication.contents.push(baseline);
-                }
-                for notice in prepared.notifications {
-                    publication.changes.push(Change::new(
-                        Fact::Cell {
-                            event: maka_agent_facts::cells::CellEvent::NotificationConsumed {
-                                cell: notice.cell,
-                                notification: notice.id,
-                                step: prepared.request.step,
-                            },
-                        },
-                        now,
-                    ));
-                }
+                let admit =
+                    |run, attempt, req: &RequestSpec| ports.model_admission(run, attempt, req);
+                let (publication, prompt, launch) = PendingPublication::prepared_step(
+                    claim,
+                    view,
+                    live,
+                    Some(&admit),
+                    prepared,
+                    try_attempt,
+                    compaction,
+                    now,
+                )?;
                 match publication.submit(&self.store).await {
                     Ok(_) => {
-                        live.prepared_prompt = prepared.prompt.map(|prompt| PreparedStepPrompt {
-                            step: prepared.request.step,
-                            request: prepared.request.request,
-                            prompt,
-                        });
+                        live.prepared_prompt = prompt;
+                        if let Some(launch) = launch {
+                            let attempt = launch.attempt;
+                            live.work.insert(WorkKey::Model(attempt));
+                            let ports = ports.clone();
+                            let witness =
+                                ModelWitness::new(self.store.clone(), claim.clone(), attempt);
+                            work.push(
+                                async move {
+                                    Completion::Connected {
+                                        attempt,
+                                        result: ports
+                                            .start_model(run, attempt, launch.input, witness)
+                                            .await,
+                                    }
+                                }
+                                .boxed(),
+                            );
+                        }
                     }
                     Err(StoreError::RevisionConflict { .. }) => {}
                     Err(source)
@@ -1498,6 +1717,7 @@ impl Engine {
                 key,
                 control,
                 result,
+                prevalidated,
             } => {
                 live.work.remove(&WorkKey::Tool(key.clone()));
                 if retiring {
@@ -1516,6 +1736,98 @@ impl Engine {
                     Ok(value) => value,
                     Err(error) => return self.port_failure(claim, &view, error, now).await,
                 };
+                if let Some(prevalidated) = prevalidated {
+                    match prevalidated {
+                        Ok(PrevalidatedTool::Allowed)
+                            if !live.recovering_tools(&view)
+                                && !matches!(reconcile::tool_incomplete(&view, &key), Ok(true)) =>
+                        {
+                            if let Err(reason) = reconcile::tool_incomplete(&view, &key) {
+                                return self.block(claim, &view, *reason, now).await;
+                            }
+                            let mut tool = view.tools[&tool_key(&key)].clone();
+                            let publication = PendingPublication {
+                                run,
+                                claim: Some(claim.clone()),
+                                head: Head::from(&view),
+                                changes: vec![
+                                    Change::new(
+                                        Fact::ToolDecided {
+                                            tool: key.clone(),
+                                            decision: decision.decision.clone(),
+                                        },
+                                        now,
+                                    ),
+                                    Change::new(Fact::ToolAdmitted { tool: key.clone() }, now),
+                                ],
+                                contents: decision.contents,
+                                steering: None,
+                            };
+                            match publication.submit(&self.store).await {
+                                Ok(_) => {
+                                    live.looked_up.remove(&key);
+                                    tool.decision = Some(decision.decision);
+                                    tool.admitted = true;
+                                    live.work.insert(WorkKey::Dispatch(key.clone()));
+                                    let ports = ports.clone();
+                                    work.push(
+                                        async move {
+                                            Completion::Dispatched {
+                                                key,
+                                                result: ports.dispatch_tool(run, tool).await,
+                                            }
+                                        }
+                                        .boxed(),
+                                    );
+                                    return Ok(());
+                                }
+                                Err(StoreError::RevisionConflict { .. }) => {
+                                    // Pre-execution control/Stop fence tripped; re-read authoritative frontier.
+                                    return Ok(());
+                                }
+                                Err(source)
+                                    if matches!(
+                                        source.underlying(),
+                                        StoreError::CommitUnknown(_) | StoreError::OperationUnknown
+                                    ) =>
+                                {
+                                    return Err(RunError::PublicationUncertain {
+                                        publication: Box::new(publication),
+                                        source,
+                                    });
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                        Ok(PrevalidatedTool::Denied(rejection)) => {
+                            let display = decision.decision.display().clone();
+                            self.publish(
+                                Some(claim),
+                                &view,
+                                vec![Fact::ToolDecided {
+                                    tool: key,
+                                    decision: ToolDecision::Rejected { rejection, display },
+                                }],
+                                vec![],
+                                now,
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        Ok(PrevalidatedTool::Blocked(reason))
+                        | Ok(PrevalidatedTool::LookupBlocked(reason)) => {
+                            self.block(claim, &view, reason, now).await?;
+                            return Ok(());
+                        }
+                        Ok(PrevalidatedTool::Found) | Ok(PrevalidatedTool::Allowed) => {
+                            // Fall through to standalone ToolDecided so recovery or existing
+                            // tool-ordering rules run cleanly on the authoritative frontier.
+                        }
+                        Err(error) => {
+                            return self.port_failure(claim, &view, error, now).await;
+                        }
+                    }
+                }
                 self.publish(
                     Some(claim),
                     &view,
@@ -1789,12 +2101,7 @@ impl Engine {
                         .await?;
                         live.observed.insert(key);
                     }
-                    Ok(DispatchOutcome::Recorded { fact }) => {
-                        let original = self.store.fact(run, fact).await?.ok_or_else(|| {
-                            RunError::Internal(
-                                "tool worker acknowledged an absent original fact".into(),
-                            )
-                        })?;
+                    Ok(DispatchOutcome::Recorded { original }) => {
                         let matches = match &original.fact {
                             Fact::LocalToolReturned { tool, .. }
                             | Fact::HostToolResultRecorded { tool, .. }
@@ -1802,7 +2109,7 @@ impl Engine {
                             | Fact::OperationObserved { tool, .. } => tool == &key,
                             _ => false,
                         };
-                        if !matches {
+                        if original.run != run || !matches {
                             return Err(RunError::Internal(
                                 "tool worker acknowledged evidence for another original operation"
                                     .into(),

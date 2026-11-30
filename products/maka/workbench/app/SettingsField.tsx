@@ -20,6 +20,7 @@
 import { Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import { windowSize } from 'nsh';
+import { draftFieldFocus } from './SettingsPage';
 import { C, compact, inputBorderRadius, inputTextStyle, lineWidth, raisedShadow } from './ui';
 
 type SettingsInputProps = {
@@ -45,8 +46,10 @@ const inputStyle = (disabled?: boolean) => ({
 });
 
 export function SettingsEditor(props: SettingsInputProps) {
+  const focus = draftFieldFocus(() => !props.readonly && !props.disabled);
   return (
     <Input
+      {...focus}
       accessibilityLabel={props.label}
       autoFocus={props.autoFocus}
       value={props.value}
@@ -75,10 +78,12 @@ export function SettingsField(
     error?: string;
   },
 ) {
+  const focus = draftFieldFocus(() => !props.readonly && !props.disabled);
   return (
     <View style={{ gap: 8 }}>
       <Text style={{ color: C.secondary, fontSize: 13, fontWeight: '500' }}>{props.label}</Text>
       <Input
+        {...focus}
         accessibilityLabel={props.label}
         autoFocus={props.autoFocus}
         value={props.value}

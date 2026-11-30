@@ -39,6 +39,10 @@ pub trait Statement: Send + Sized + 'static {
     type Value: Send + 'static;
     type Output: Send + 'static;
     const PREPARE_OFF_THREAD: bool = false;
+    /// Return whether this instance should run `prepare` on the off-thread pool.
+    fn needs_prepare(&self) -> bool {
+        Self::PREPARE_OFF_THREAD
+    }
     /// Drop-only owners of prepared inputs, retained through writer settlement.
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         Vec::new()
@@ -47,6 +51,15 @@ pub trait Statement: Send + Sized + 'static {
         Ok(self)
     }
     fn execute(self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError>;
+    /// Optional deterministic derived-index finalization executed inside the
+    /// same outer SQLite transaction after all per-request savepoints release
+    /// and before `COMMIT`. Any error aborts the entire transaction atomically.
+    fn finalize_batch(
+        _value: &mut Self::Value,
+        _connection: &Connection,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
     // Pure domain conversion; sealed effect tokens are constructed only here.
     fn committed(value: Self::Value) -> Self::Output;
     fn isolated_rejection(error: &StoreError) -> bool;
@@ -215,6 +228,12 @@ impl<S: Statement> ErasedRequest for Pending<S> {
     fn reject(&mut self, error: StoreError, isolated: bool) {
         self.state = State::Rejected { error, isolated };
     }
+    fn finalize_batch(&mut self, connection: &Connection) -> Result<(), StoreError> {
+        if let State::Prepared(prepared) = &mut self.state {
+            S::finalize_batch(&mut prepared.value, connection)?;
+        }
+        Ok(())
+    }
     fn finish(self: Box<Self>, transaction: &Result<(), Aborted>) {
         let result = match self.state {
             State::Rejected { error, isolated }
@@ -248,6 +267,7 @@ trait ErasedRequest: Send {
     fn prepare(&mut self, connection: &Connection) -> Result<bool, StoreError>;
     fn isolated_rejection(&self, error: &StoreError) -> bool;
     fn reject(&mut self, error: StoreError, isolated: bool);
+    fn finalize_batch(&mut self, connection: &Connection) -> Result<(), StoreError>;
     fn finish(self: Box<Self>, transaction: &Result<(), Aborted>);
 }
 impl Request {
@@ -259,6 +279,9 @@ impl Request {
     }
     fn reject(&mut self, error: StoreError, isolated: bool) {
         self.0.reject(error, isolated);
+    }
+    fn finalize_batch(&mut self, connection: &Connection) -> Result<(), StoreError> {
+        self.0.finalize_batch(connection)
     }
     fn finish(self, transaction: &Result<(), Aborted>) {
         self.0.finish(transaction);
@@ -303,23 +326,26 @@ pub(crate) fn commit(
     })
 }
 
+fn exec_cached(connection: &Connection, sql: &str) -> Result<(), rusqlite::Error> {
+    connection.prepare_cached(sql)?.execute([])?;
+    Ok(())
+}
+
 fn transaction(
     connection: &Connection,
     requests: &mut [Request],
     validate: &(impl Fn() -> Result<(), StoreError> + Sync),
 ) -> Result<bool, Aborted> {
     validate().map_err(Aborted::rejected)?;
-    connection
-        .execute_batch("BEGIN IMMEDIATE")
-        .map_err(|error| Aborted {
-            cause: Arc::new(error.into()),
-            unknown: false,
-            reusable: connection.is_autocommit() && validate().is_ok(),
-        })?;
+    exec_cached(connection, "BEGIN IMMEDIATE").map_err(|error| Aborted {
+        cause: Arc::new(error.into()),
+        unknown: false,
+        reusable: connection.is_autocommit() && validate().is_ok(),
+    })?;
     let prepared =
         panic::catch_unwind(AssertUnwindSafe(|| prepare(connection, requests, validate)));
     match prepared {
-        Ok(Ok(true)) => match connection.execute_batch("COMMIT") {
+        Ok(Ok(true)) => match exec_cached(connection, "COMMIT") {
             Ok(()) => Ok(true),
             Err(error) => Err(abort(
                 connection,
@@ -351,7 +377,7 @@ fn transaction(
 
 fn rollback(connection: &Connection) -> Result<(), rusqlite::Error> {
     if !connection.is_autocommit() {
-        connection.execute_batch("ROLLBACK")?;
+        exec_cached(connection, "ROLLBACK")?;
     }
     Ok(())
 }
@@ -386,27 +412,185 @@ fn prepare(
 ) -> Result<bool, StoreError> {
     let mut changed = false;
     let isolate = requests.len() > 1;
-    for request in requests {
+    for request in requests.iter_mut() {
         if isolate {
-            connection.execute_batch("SAVEPOINT durable_request")?;
+            exec_cached(connection, "SAVEPOINT durable_request")?;
         }
         match request.prepare(connection) {
             Ok(written) => {
                 if isolate {
-                    connection.execute_batch("RELEASE durable_request")?;
+                    exec_cached(connection, "RELEASE durable_request")?;
                 }
                 changed |= written;
             }
             Err(error) if request.isolated_rejection(&error) => {
                 if isolate {
-                    connection
-                        .execute_batch("ROLLBACK TO durable_request; RELEASE durable_request")?;
+                    exec_cached(connection, "ROLLBACK TO durable_request")?;
+                    exec_cached(connection, "RELEASE durable_request")?;
                 }
                 request.reject(error, isolate);
             }
             Err(cause) => return Err(cause),
         }
     }
+    if changed {
+        for request in requests.iter_mut() {
+            request.finalize_batch(connection)?;
+        }
+    }
     validate()?;
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use std::sync::{Arc, Mutex, atomic::AtomicU64};
+    use tokio::sync::{oneshot, watch};
+
+    struct BatchStep {
+        id: &'static str,
+        fail_prepare: bool,
+        fail_finalize: bool,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Statement for BatchStep {
+        type Value = (&'static str, bool, Arc<Mutex<Vec<String>>>);
+        type Output = &'static str;
+
+        fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+            self.log.lock().unwrap().push(format!("exec:{}", self.id));
+            c.execute("INSERT INTO items(name) VALUES(?)", [self.id])?;
+            if self.fail_prepare {
+                return Err(StoreError::EventConflict);
+            }
+            Ok(Prepared {
+                value: (self.id, self.fail_finalize, self.log),
+                changed: true,
+                notification: Notification::NONE,
+            })
+        }
+
+        fn finalize_batch(value: &mut Self::Value, c: &Connection) -> Result<(), StoreError> {
+            value.2.lock().unwrap().push(format!("fin:{}", value.0));
+            if value.1 {
+                return Err(StoreError::InvalidTransition("finalize boom".into()));
+            }
+            c.execute("INSERT INTO fts_items(name) VALUES(?)", [value.0])?;
+            Ok(())
+        }
+
+        fn committed(value: Self::Value) -> Self::Output {
+            value.0
+        }
+
+        fn isolated_rejection(error: &StoreError) -> bool {
+            matches!(error, StoreError::EventConflict)
+        }
+    }
+
+    fn make_req(step: BatchStep) -> (Request, oneshot::Receiver<Result<&'static str, StoreError>>) {
+        let (tx, rx) = oneshot::channel();
+        let req = Pending::new(
+            step,
+            crate::commits::CommitHub::new().notice(),
+            tx,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .prepare()
+        .into_request();
+        (req, rx)
+    }
+
+    #[test]
+    fn finalize_batch_runs_after_all_savepoints_and_skips_isolated_rejections() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE items(name TEXT); CREATE TABLE fts_items(name TEXT);")
+            .unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (r1, rx1) = make_req(BatchStep {
+            id: "a",
+            fail_prepare: false,
+            fail_finalize: false,
+            log: log.clone(),
+        });
+        let (r2, rx2) = make_req(BatchStep {
+            id: "b",
+            fail_prepare: true,
+            fail_finalize: false,
+            log: log.clone(),
+        });
+        let (r3, rx3) = make_req(BatchStep {
+            id: "c",
+            fail_prepare: false,
+            fail_finalize: false,
+            log: log.clone(),
+        });
+        let (changed, _) = watch::channel(());
+        let (reusable, finish) = commit(&mut c, vec![r1, r2, r3], &|| Ok(()), &changed);
+        finish();
+        assert!(reusable);
+        assert_eq!(rx1.blocking_recv().unwrap().unwrap(), "a");
+        assert!(matches!(
+            rx2.blocking_recv().unwrap(),
+            Err(StoreError::EventConflict)
+        ));
+        assert_eq!(rx3.blocking_recv().unwrap().unwrap(), "c");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["exec:a", "exec:b", "exec:c", "fin:a", "fin:c"]
+        );
+        let items: Vec<String> = c
+            .prepare("SELECT name FROM items ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let fts: Vec<String> = c
+            .prepare("SELECT name FROM fts_items ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(items, vec!["a", "c"]);
+        assert_eq!(fts, vec!["a", "c"]);
+    }
+
+    #[test]
+    fn finalize_batch_error_rolls_back_entire_outer_transaction() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE items(name TEXT); CREATE TABLE fts_items(name TEXT);")
+            .unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (r1, rx1) = make_req(BatchStep {
+            id: "a",
+            fail_prepare: false,
+            fail_finalize: false,
+            log: log.clone(),
+        });
+        let (r2, rx2) = make_req(BatchStep {
+            id: "b",
+            fail_prepare: false,
+            fail_finalize: true,
+            log: log.clone(),
+        });
+        let (changed, _) = watch::channel(());
+        let (reusable, finish) = commit(&mut c, vec![r1, r2], &|| Ok(()), &changed);
+        finish();
+        assert!(reusable);
+        assert!(rx1.blocking_recv().unwrap().is_err());
+        assert!(rx2.blocking_recv().unwrap().is_err());
+        let count: i64 = c
+            .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        let fts_count: i64 = c
+            .query_row("SELECT count(*) FROM fts_items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(fts_count, 0);
+    }
 }

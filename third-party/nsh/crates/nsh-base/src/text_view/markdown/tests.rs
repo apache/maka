@@ -2281,3 +2281,43 @@ fn prose_math_does_not_leak_escapes_into_inline_code_autolinks_or_math() {
         .join(" ");
     assert_eq!(blocks(&many), vec![p(vec![t(&many)])]);
 }
+
+#[test]
+fn container_multiline_inline_code_and_leading_escape_provenance() {
+    let parser = Parser::new();
+    let prices_and_code = "**估算 ~$2,400（窗口 $600）**，按 `$3/M in + $0.15/M cache + $15/M out` 计费，折合 **$24**。";
+    let streaming = Parser::new().options(MarkdownOptions {
+        streaming: true,
+        preserve_line_breaks: true,
+        ..options()
+    });
+    for (i, _) in prices_and_code
+        .char_indices()
+        .chain(std::iter::once((prices_and_code.len(), '\0')))
+    {
+        let _ = streaming.markdown_projection(&prices_and_code[..i]);
+    }
+
+    for (input, expected) in [
+        ("> ` foo\n> `", " foo\n"),
+        ("> ` foo\n>  `", "foo\n"),
+        ("> ` > `", ">"),
+        ("- ` foo\n  `", " foo\n"),
+        ("- ` foo\n   `", "foo\n"),
+        ("1. ` foo\n   `", " foo\n"),
+        ("> - ` foo\n>   `", " foo\n"),
+        ("- > ` foo\n  > `", " foo\n"),
+        ("- - ` foo\n    `", " foo\n"),
+        ("- a\n\ta", "a \ta"),
+        ("\\\\-\\>", "\\->"),
+        ("\\\\(\\[", "\\(["),
+        ("\\&amp;\n)", "&amp; )"),
+        ("https://example.com/\\.", "https://example.com/\\."),
+    ] {
+        assert_eq!(
+            parser.markdown_projection(input).plain_text(),
+            expected,
+            "input: {input:?}"
+        );
+    }
+}

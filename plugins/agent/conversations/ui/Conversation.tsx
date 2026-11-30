@@ -139,6 +139,7 @@ import {
   historyFollowTail,
   compareRows,
   HistoryRows,
+  PendingToolSettlements,
   mergeHistoryPage,
   type ConversationHistoryPage,
   openingUserMessage,
@@ -218,7 +219,10 @@ import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetai
 import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
 import { sameValue } from '../../../shared/value';
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
-import { quoteBotMessage } from '../../../../products/maka/workbench/app/botTranscriptCore';
+import {
+  quoteBotMessage,
+  reportedImageSession,
+} from '../../../../products/maka/workbench/app/botTranscriptCore';
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { SideQuestionRequest } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
@@ -336,6 +340,7 @@ export type ConversationHandle = Omit<
   ComposerSession,
   'attachments' | 'modelDetails' | 'permissions' | 'projectMcp' | 'completion' | 'checklist'
 > & {
+  inspectorInset(): number;
   attachments: AttachmentDraft;
   sendExternalPrompt(text: string): boolean;
   goal: ReturnType<typeof createSessionGoal>;
@@ -1401,7 +1406,7 @@ export function Conversation(props: ConversationProps) {
   });
   type DisplayEntry =
     | TrajectoryEntry
-    | { kind: 'summary'; key: string; turnKey: string }
+    | { kind: 'summary'; key: string; turnKey: string; followedByReply?: boolean }
     | { kind: 'sources'; key: string; sources: AnswerSource[]; citationRowIds?: string[] }
     | { kind: 'process'; key: string; group: ProcessGroup }
     | {
@@ -1560,13 +1565,17 @@ export function Conversation(props: ConversationProps) {
         // A Turn the Bot started because a worker finished carries that worker as the
         // origin of its opening message; the reply can then link to the worker's record.
         const worker = sent ? reportedWorker(section.rowsById.values(), openTurn) : undefined;
-        if (sent)
+        if (sent) {
+          const previous = result.at(-1);
+          if (previous?.kind === 'summary' && previous.turnKey === openTurn)
+            previous.followedByReply = true;
           result.push({
             kind: 'bot',
             key: `bot/${openTurn}`,
             turnId: openTurn,
             ...(worker !== undefined ? { worker } : {}),
           });
+        }
         // Silence is valid and gets no marker; a Turn that neither sent nor slept would
         // look the same, so say so.
         const turn = section.turns.get(openTurn);
@@ -2125,6 +2134,8 @@ export function Conversation(props: ConversationProps) {
     hydrateAttachmentMetadata();
   };
   const executorTextChanges = new Set<string>();
+  const toolSettlements = new PendingToolSettlements();
+  let reconcilePendingOnTail = false;
   const requestMetadata = (row: Pick<Row, 'position' | 'order' | 'field'> | undefined) => {
     if (!row?.position || !row.order) return;
     const next = { position: row.position, order: row.order, field: row.field };
@@ -2230,6 +2241,8 @@ export function Conversation(props: ConversationProps) {
         deferOlderUntilScroll = jumpToTail;
         if (jumpToTail) historyScrollInput = 'idle';
         historyRows.set(new HistoryRows());
+        toolSettlements.clear();
+        reconcilePendingOnTail = false;
         turnPages.clear();
         stepWindows.clear();
         historyWindow.set({
@@ -2411,9 +2424,14 @@ export function Conversation(props: ConversationProps) {
     }
     const window = state;
     window.reading = true;
+    const read = toolSettlements.beginRead(through);
     void history(through, position, 'steps')
       .then((page) => {
-        if (!alive || stepWindows.get(id) !== window) return;
+        if (!alive || stepWindows.get(id) !== window) {
+          const currentWindow = historyWindow();
+          toolSettlements.endRead(read, currentWindow?.through, currentWindow?.after === null);
+          return;
+        }
         if (position.kind !== 'after') window.before = page.before;
         if (position.kind !== 'before') {
           window.after = page.after;
@@ -2426,7 +2444,18 @@ export function Conversation(props: ConversationProps) {
               offset: last.totalBytes,
             };
         }
-        mergePage(page.chunks, through, position.kind === 'before');
+        const canonical = mergePage(page.chunks, through, position.kind === 'before');
+        const currentWindow = historyWindow();
+        const tailFollowing = currentWindow?.after === null;
+        const staleSettled = toolSettlements.observeMergedPage(
+          page.chunks,
+          through,
+          canonical.pendingTools,
+          currentWindow?.through,
+          tailFollowing,
+        );
+        toolSettlements.endRead(read, currentWindow?.through, tailFollowing);
+        if (staleSettled) void follow().catch(report);
         window.reading = false;
         const pending = window.pending;
         window.pending = undefined;
@@ -2453,6 +2482,8 @@ export function Conversation(props: ConversationProps) {
         else loadGroupSteps(key);
       })
       .catch((reason) => {
+        const currentWindow = historyWindow();
+        toolSettlements.endRead(read, currentWindow?.through, currentWindow?.after === null);
         if (!alive || stepWindows.get(id) !== window) return;
         window.reading = false;
         window.pending = undefined;
@@ -2679,6 +2710,35 @@ export function Conversation(props: ConversationProps) {
               }
             }
           });
+          toolSettlements.prune(fence, true);
+          if (reconcilePendingOnTail) {
+            reconcilePendingOnTail = false;
+            toolSettlements.reconcilePending(historyRows().pendingTools, fence);
+          }
+          // Refresh only calls that remain unsettled after tail follow (e.g. an already-expanded
+          // earlier work group whose tool returned after a later assistant message closed it).
+          const staleTools = toolSettlements.takeStalePending(historyRows().pendingTools, fence);
+          if (staleTools.length) {
+            const refreshed: AgentHistoryChunk[] = [];
+            await Promise.all(
+              staleTools.map(async (row) => {
+                const page = await history(fence, {
+                  kind: 'row',
+                  position: row.position!,
+                  field: row.field as 'body' | 'thinking',
+                });
+                if (!ownsWindow(owner.identity)) return;
+                refreshed.push(
+                  ...page.chunks.filter(
+                    (chunk) =>
+                      sameHistoryRow(chunk.position, row.position!) && chunk.field === row.field,
+                  ),
+                );
+              }),
+            );
+            if (!ownsWindow(owner.identity)) return;
+            if (refreshed.length) publishHistory(refreshed, fence);
+          }
         }
         const last = rows().at(-1);
         if (refresh !== null && last?.position) {
@@ -2809,13 +2869,24 @@ export function Conversation(props: ConversationProps) {
           break;
         case 'tool_input_ready':
         case 'tool_dispatched':
+        case 'executor_tool_start':
+          changed = true;
+          break;
         case 'tool_rejected':
         case 'tool_settled':
         case 'provider_tool_result':
-        case 'executor_tool_start':
-        case 'executor_tool_result':
+        case 'executor_tool_result': {
+          const currentWindow = historyWindow();
+          toolSettlements.recordSettlement(
+            fact.toolUseId,
+            event.sequence,
+            historyRows().pendingTools,
+            currentWindow?.through,
+            currentWindow?.after === null,
+          );
           changed = true;
           break;
+        }
         case 'executor_text_changed': {
           const id = `${fact.messageId}/${fact.thinking ? 'thinking' : 'body'}`;
           if (atHistoryTail() || historyRows().byMessage.has(id)) executorTextChanges.add(id);
@@ -2983,8 +3054,10 @@ export function Conversation(props: ConversationProps) {
             historyWindow.set({ ...current, [direction]: page[direction] });
             publishHistory(page.chunks, page.through, direction === 'before');
           });
-          if (historyWindow()?.after === null && latestKnown > page.through)
+          if (historyWindow()?.after === null && latestKnown > page.through) {
+            if (direction === 'after' && page.after === null) reconcilePendingOnTail = true;
             void follow().catch(report);
+          }
           return true;
         }
         position = { kind: direction, cursor: page[direction]! };
@@ -4551,7 +4624,10 @@ export function Conversation(props: ConversationProps) {
     inspectorOpen.set(true);
   };
   const inspectorSideBySide = signal(false);
+  const inspectorWidth = 284;
   const ownHandle: ConversationHandle = {
+    inspectorInset: () =>
+      inspectorOpen() && inspectorSideBySide() && !ownHandle.empty() ? inspectorWidth : 0,
     sessionId,
     prediction,
     title: () => (title() === null ? null : title() || tr('Untitled conversation')),
@@ -5282,6 +5358,10 @@ export function Conversation(props: ConversationProps) {
               <TurnSummary
                 turn={turn}
                 state={turnState(initial.turnKey)}
+                followedByReply={(() => {
+                  const current = entry();
+                  return current.kind === 'summary' && current.followedByReply;
+                })()}
                 groups={groups}
                 row={currentRow}
                 expanded={() => turnExpanded(turn())}
@@ -5484,6 +5564,10 @@ export function Conversation(props: ConversationProps) {
                         },
                       }
                     : undefined
+                }
+                imageSession={(target) =>
+                  reportedImageSession(historyRows().byTurn.get(initial.turnId) ?? [], target) ??
+                  sessionId
                 }
                 messages={() => bot.forTurn(initial.turnId)}
                 sessionId={sessionId}
@@ -6222,7 +6306,7 @@ export function Conversation(props: ConversationProps) {
           <View
             style={
               inspectorSideBySide()
-                ? { width: 284, flexShrink: 0, minHeight: 0 }
+                ? { width: inspectorWidth, flexShrink: 0, minHeight: 0 }
                 : [
                     { position: 'absolute', top: 0, bottom: 0, right: 0 },
                     { pointerEvents: 'box-none' },

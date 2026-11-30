@@ -78,7 +78,6 @@ members = [
     "plugins/agent/scheduler/engine",
     "plugins/settings/native",
     "plugins/agent/session-import",
-    "plugins/agent/session-recap",
     "plugins/agent/session-title",
     "plugins/skills/core",
     "plugins/agent/tool-catalog",
@@ -194,7 +193,6 @@ maka-sandbox = { path = "platform/sandbox" }
 maka-scheduler = { path = "plugins/agent/scheduler/engine" }
 maka-settings-native = { path = "plugins/settings/native" }
 maka-session-import = { path = "plugins/agent/session-import" }
-maka-session-recap = { path = "plugins/agent/session-recap" }
 maka-session-title = { path = "plugins/agent/session-title" }
 maka-skills = { path = "plugins/skills/core" }
 maka-tool-catalog = { path = "plugins/agent/tool-catalog" }

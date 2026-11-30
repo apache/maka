@@ -23,7 +23,7 @@
 use futures_util::StreamExt as _;
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::host::Client as HostClient;
-use nsh_updater::install::{Installation, Staged};
+use nsh_updater::install::Staged;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::ffi::OsString;
@@ -36,7 +36,7 @@ use std::{
 use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 
-pub use nsh_updater::install::Staged as StagedUpdate;
+pub use nsh_updater::install::{Installation, Staged as StagedUpdate};
 
 /// Application identifier shared across desktop bundles and `latest.json`.
 pub const APP_ID: &str = "org.apache.maka.desktop";
@@ -206,6 +206,18 @@ pub fn accepts_version(channel: Channel, version: &str) -> bool {
     }
 }
 
+/// Returns `true` when both strings parse as SemVer versions and `candidate`
+/// is strictly newer than `current`.
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    let (Ok(candidate), Ok(current)) = (
+        semver::Version::parse(candidate),
+        semver::Version::parse(current),
+    ) else {
+        return false;
+    };
+    candidate > current
+}
+
 /// Resolves the self-updatable installation directory for `exe`.
 ///
 /// Only self-contained desktop/CLI installations qualify:
@@ -272,22 +284,6 @@ pub fn can_install() -> bool {
     current_installation().is_ok_and(|install| install.can_install())
 }
 
-/// Returns the staging directory path `nsh-updater` creates for the current
-/// process beside `exe`'s installation root, so callers can confirm it is still
-/// present before retiring the Host.
-pub fn current_staged_dir() -> Result<PathBuf, Error> {
-    let exe = std::env::current_exe()?.canonicalize()?;
-    let (root, _) = installation_root_and_rel(&exe)?;
-    let name = root
-        .file_name()
-        .ok_or_else(|| Error::NotInstallable("installation root has no file name".into()))?;
-    let parent = root.parent().unwrap_or(&root);
-    let mut staged =
-        std::ffi::OsString::from(format!(".nsh-updater-staged-{}-", std::process::id()));
-    staged.push(name);
-    Ok(parent.join(staged))
-}
-
 /// Removes leftover files from previous updates while preserving any staging
 /// directory owned by another still-running process.
 pub fn remove_stale_leftovers() {
@@ -349,17 +345,27 @@ fn remove_stale_leftovers_for(root: &Path, relative_executable: &Path) {
     }
 }
 
-/// Parses `<prefix><pid>-<rest>` and returns `Some(rest)` only when `pid`
-/// belongs to a different process that is no longer alive.
+/// Parses `<prefix><pid>-<rest>` or `<prefix><pid>.<seq>-<rest>` and returns
+/// `Some(rest)` only when `pid` belongs to a different process that is
+/// confirmed to have exited.
 fn stale_owner_entry<'a>(text: &'a str, prefix: &str, my_pid: u32) -> Option<&'a str> {
     let rest = text.strip_prefix(prefix)?;
-    let (pid_text, name) = rest.split_once('-')?;
-    let pid = pid_text.parse::<u32>().ok()?;
-    (pid != my_pid && !is_process_alive(pid)).then_some(name)
+    let (owner, name) = rest.split_once('-')?;
+    let pid = match owner.split_once('.') {
+        Some((pid_text, seq_text)) => {
+            seq_text.parse::<u64>().ok()?;
+            pid_text.parse::<u32>().ok()?
+        }
+        None => owner.parse::<u32>().ok()?,
+    };
+    (pid != my_pid && is_process_confirmed_exited(pid)).then_some(name)
 }
 
+/// Returns `true` only when `pid` is confirmed to have exited. Query failures
+/// (such as `EPERM` / `ERROR_ACCESS_DENIED`) return `false` so cleanup never
+/// removes a directory owned by a live process it cannot inspect.
 #[cfg(unix)]
-fn is_process_alive(pid: u32) -> bool {
+fn is_process_confirmed_exited(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -368,16 +374,17 @@ fn is_process_alive(pid: u32) -> bool {
     }
     // SAFETY: kill(pid, 0) sends no signal and only probes process existence.
     let rc = unsafe { libc::kill(pid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+/// Returns `true` only when `pid` is confirmed to have exited. Query failures
+/// (such as `ERROR_ACCESS_DENIED`) return `false` so cleanup never removes a
+/// directory owned by a live process it cannot inspect.
 #[cfg(windows)]
-fn is_process_alive(pid: u32) -> bool {
+fn is_process_confirmed_exited(pid: u32) -> bool {
     use std::ffi::c_void;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
     const STILL_ACTIVE: u32 = 259;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -385,16 +392,22 @@ fn is_process_alive(pid: u32) -> bool {
         fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
-    // SAFETY: OpenProcess/GetExitCodeProcess/CloseHandle check null handle and close it before returning.
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: OpenProcess/GetExitCodeProcess/CloseHandle check for a null handle
+    // and close any opened handle before returning.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return false;
+            // For a nonzero PID, ERROR_INVALID_PARAMETER means no such process;
+            // ERROR_ACCESS_DENIED and any other failure preserve the entry.
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER);
         }
         let mut code: u32 = 0;
         let ok = GetExitCodeProcess(handle, &mut code);
         CloseHandle(handle);
-        ok != 0 && code == STILL_ACTIVE
+        ok != 0 && code != STILL_ACTIVE
     }
 }
 
@@ -834,6 +847,29 @@ mod tests {
     }
 
     #[test]
+    fn newer_version_uses_semver_ordering() {
+        assert!(is_newer_version(
+            "0.2.0-nightly.20261121.10",
+            "0.2.0-nightly.20261121.9"
+        ));
+        assert!(is_newer_version(
+            "0.2.0-nightly.20261122.1",
+            "0.2.0-nightly.20261121.99"
+        ));
+        assert!(is_newer_version("0.2.1", "0.2.0"));
+        assert!(!is_newer_version(
+            "0.2.0-nightly.20261121.1",
+            "0.2.0-nightly.20261121.1"
+        ));
+        assert!(!is_newer_version(
+            "0.2.0-nightly.20261121.1",
+            "0.2.0-nightly.20261121.2"
+        ));
+        assert!(!is_newer_version("not-a-version", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "not-a-version"));
+    }
+
+    #[test]
     fn nightly_config_requires_public_key_and_targets_nightly_tag() {
         let missing = BuildInfo {
             channel: Channel::Nightly,
@@ -1136,8 +1172,9 @@ mod tests {
 
         let live_stage = temp
             .path()
-            .join(format!(".nsh-updater-staged-{live_pid}-maka"));
-        let dead_stage = temp.path().join(".nsh-updater-staged-99999999-maka");
+            .join(format!(".nsh-updater-staged-{live_pid}.3-maka"));
+        let dead_stage = temp.path().join(".nsh-updater-staged-99999999.2-maka");
+        let dead_stage_legacy = temp.path().join(".nsh-updater-staged-99999999-maka");
         let live_old_dir = temp
             .path()
             .join(format!(".nsh-updater-old-{live_pid}-maka"));
@@ -1146,6 +1183,7 @@ mod tests {
         let dead_old_file = app_dir.join(".nsh-updater-old-99999999-maka.exe");
         std::fs::create_dir_all(&live_stage).unwrap();
         std::fs::create_dir_all(&dead_stage).unwrap();
+        std::fs::create_dir_all(&dead_stage_legacy).unwrap();
         std::fs::create_dir_all(&live_old_dir).unwrap();
         std::fs::create_dir_all(&dead_old_dir).unwrap();
         std::fs::write(&live_old_file, b"live-rollback").unwrap();
@@ -1162,7 +1200,11 @@ mod tests {
         );
         assert!(
             !dead_stage.exists(),
-            "dead process staging directory should be cleaned"
+            "dead process sequenced staging directory should be cleaned"
+        );
+        assert!(
+            !dead_stage_legacy.exists(),
+            "dead process legacy staging directory should be cleaned"
         );
         assert!(
             live_old_dir.is_dir(),

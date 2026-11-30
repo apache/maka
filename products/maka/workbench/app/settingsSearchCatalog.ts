@@ -1,0 +1,130 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { tr, searchLabels, type MessageKey } from './locale';
+
+const definitions: Record<string, readonly (readonly [string, MessageKey, string])[]> = {
+  general: [
+    ['interface-scale', 'Interface scale', '界面缩放 zoom scale'],
+    ['personalization', 'Personalization', '个性偏好'],
+    ['conversations', 'Conversations', '对话'],
+    ['prediction-settings', 'Prediction settings…', '预测设置…'],
+    ['automatic-shell-titles', 'Automatic shell titles', '自动生成 Shell 标题'],
+    ['bash-tool-shell', 'Bash tool shell', 'Bash 工具 shell'],
+    ['instructions', 'Instructions', '指令'],
+    ['compaction-prompt', 'Compaction prompt', '压缩提示词'],
+    ['updates', 'Updates', '软件更新'],
+    ['composer', 'Composer', '输入栏'],
+    ['usage-limits', 'Usage limits', '使用额度'],
+    ['context-usage', 'Context usage', '上下文占用'],
+    ['appearance-language', 'Appearance & language', '外观 语言'],
+    ['appearance', 'Appearance', '外观 亮色 深色'],
+    ['theme', 'Theme', '主题 配色'],
+    ['text-size', 'Text size', 'font font-size 字体 字号'],
+    ['chat-line-spacing', 'Chat body line spacing', 'line height 行高 行距'],
+    ['language', 'Language', '语言 中文 英文'],
+    ['dictation', 'Dictation', '听写 语音'],
+    ['enable-dictation', 'Enable dictation', '开启听写 voice'],
+    ['default-sandbox-policy', 'Default sandbox policy', 'sandbox 沙盒 权限'],
+    ['workspace-instructions', 'Workspace instructions', '工作区指令'],
+    ['global-instructions', 'Global instructions', '全局指令'],
+    ['message-predictions', 'Message predictions', '消息预测'],
+  ],
+  connections: [
+    ['default-model', 'Default model', '默认模型'],
+    ['connections', 'Connections', '模型连接 providers'],
+    ['external-agents', 'External agents', '外部 Agent 外部代理 ACP'],
+  ],
+  subagents: [['refresh', 'Refresh', '刷新']],
+  skills: [['skills', 'Skills', '技能']],
+  mcp: [
+    ['mcp-servers', 'MCP servers', 'MCP 服务器'],
+    ['project-mcp-trust', 'Project MCP trust', '项目信任'],
+  ],
+  'web-search': [
+    ['search-connection', 'Search connection', '搜索连接'],
+    ['api-key', 'API key', 'API 密钥'],
+    ['test-search-connection', 'Test search connection', '测试搜索连接'],
+    ['search-request', 'Search request', '搜索请求'],
+    ['http-method', 'HTTP method', 'HTTP 方法'],
+    ['extra-url-parameters-json', 'Extra URL parameters (JSON)', '额外 URL 参数（JSON）'],
+    ['search-authentication', 'Search authentication', '搜索认证'],
+    ['search-result-mapping', 'Search result mapping', '搜索结果字段映射'],
+    ['web-tools', 'Web tools', '网页搜索 联网'],
+    ['preferred-search-source', 'Preferred search source', '首选搜索源'],
+    ['custom-search-provider', 'Custom search provider', '自定义搜索提供商'],
+  ],
+  network: [
+    ['proxy-authentication', 'Proxy authentication', '代理认证'],
+    ['proxy-username', 'Proxy username', '代理用户名'],
+    ['proxy-password', 'Proxy password', '代理密码'],
+    ['proxy-bypass-rules', 'Proxy bypass rules', '代理绕过规则'],
+    ['proxy', 'Proxy', '网络代理'],
+    ['protocol', 'Protocol', '代理协议'],
+    ['proxy-host', 'Proxy host', '代理主机'],
+    ['proxy-port', 'Proxy port', '代理端口'],
+  ],
+  'remote-access': [
+    ['connected-relays', 'Connected relays', '已连接的中继'],
+    ['configuration', 'Configuration', '配置'],
+    ['enable-remote-access', 'Enable Remote Access', '启用远程访问'],
+    ['relay-only-disable-direct-p2p', 'Relay only (disable direct P2P)', '仅中继（禁用 P2P 直连）'],
+    ['relays', 'Relays', '中继'],
+    ['paired-devices', 'Paired devices', '已配对的设备'],
+    ['pair-new-device', 'Pair new device', '配对新设备'],
+    ['connection-status', 'Connection status', '远程连接状态'],
+    ['remote-access', 'Remote Access', '远程访问'],
+    ['host-peer-id', 'Host Peer ID', '主机标识'],
+  ],
+  plugins: [
+    ['maka-plugins', 'Maka plugins', '已安装插件'],
+    ['quick-tools', 'Quick tools', '快捷工具插件'],
+  ],
+  marketplace: [['search-plugins', 'Search plugins', '搜索插件']],
+  'clipboard-history': [
+    ['entries-kept', 'Entries kept', '剪贴板 历史条数'],
+    ['clear-history', 'Clear history', '清除历史'],
+  ],
+  'file-search': [
+    ['add-a-search-folder', 'Add a search folder', '添加搜索文件夹'],
+    ['search-folders', 'Search folders', '文件搜索 目录'],
+  ],
+  dictation: [
+    ['listen-when-quick-tools-opens', 'Listen when Quick Tools opens', '打开快捷面板时听写'],
+    ['enable-dictation', 'Enable dictation', '语音 听写'],
+    ['microphone', 'Microphone', '麦克风'],
+  ],
+  screenshot: [
+    ['color', 'Color', '颜色'],
+    ['line-width', 'Line width', '粗细'],
+    ['save-to', 'Save to', '保存到'],
+    ['snap-to-boxes-in-the-picture', 'Snap to boxes in the picture', '吸附画面中的矩形'],
+    ['saving', 'Saving', '截图 保存'],
+    ['marks', 'Marks', '标注'],
+    ['snapping', 'Snapping', '吸附'],
+  ],
+};
+
+export function settingsItems(page: string) {
+  return (definitions[page] ?? []).map(([id, key, aliases]) => ({
+    id,
+    title: tr(key),
+    keywords: [...searchLabels(key), ...aliases.split(' ')],
+  }));
+}

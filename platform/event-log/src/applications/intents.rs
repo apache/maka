@@ -99,8 +99,14 @@ impl RecordedIntent {
     pub fn intent(&self) -> &CallerIntent {
         &self.intent
     }
+    pub(crate) fn new(intent: CallerIntent, owner: Arc<RootOwner>) -> Self {
+        Self {
+            intent,
+            _owner: owner,
+        }
+    }
 }
-fn consumer_valid(consumer: &InstanceId) -> Result<(), StoreError> {
+pub(crate) fn consumer_valid(consumer: &InstanceId) -> Result<(), StoreError> {
     consumer
         .validate()
         .map_err(|error| invalid(error.to_string()))
@@ -279,6 +285,7 @@ impl EventLog {
                     recovery,
                     encoded,
                     encoded_recovery,
+                    preencoded: None,
                     owner,
                 },
                 commits,
@@ -360,6 +367,94 @@ impl EventLog {
     }
 }
 
+pub(crate) struct PreencodedIntent {
+    pub(crate) reference: (Vec<u8>, i64),
+    pub(crate) recovery: (Vec<u8>, i64),
+}
+
+pub(crate) fn encode_intent_fields(
+    encoded_reference: &str,
+    encoded_recovery: &str,
+) -> Result<PreencodedIntent, StoreError> {
+    let enc_ref = crate::content::encode(encoded_reference.as_bytes())?;
+    let enc_rec = crate::content::encode(encoded_recovery.as_bytes())?;
+    Ok(PreencodedIntent {
+        reference: (enc_ref.payload.into_owned(), enc_ref.encoding),
+        recovery: (enc_rec.payload.into_owned(), enc_rec.encoding),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_intent(
+    connection: &Connection,
+    domain: &str,
+    caller: DeploymentRef,
+    consumer: InstanceId,
+    reference: RecoveryRef,
+    recovery: serde_json::Value,
+    encoded: &str,
+    encoded_recovery: &str,
+    preencoded: Option<PreencodedIntent>,
+) -> Result<(CallerIntent, bool), StoreError> {
+    let old = read(
+        connection,
+        domain,
+        caller.deployment,
+        &consumer,
+        reference.operation,
+    )?;
+    let changed = old.is_none();
+    let intent = if let Some(old) = old {
+        if old.reference != reference || old.recovery != recovery {
+            return Err(StoreError::EventConflict);
+        }
+        // The first source and original reference survive later caller updates.
+        old
+    } else {
+        super::operations::require_source(connection, &caller)?;
+        let (ref_bytes, ref_enc, rec_bytes, rec_enc) = match preencoded {
+            Some(pre) => (
+                std::borrow::Cow::Owned(pre.reference.0),
+                pre.reference.1,
+                std::borrow::Cow::Owned(pre.recovery.0),
+                pre.recovery.1,
+            ),
+            None => {
+                let enc_ref = crate::content::encode(encoded.as_bytes())?;
+                let enc_rec = crate::content::encode(encoded_recovery.as_bytes())?;
+                (
+                    enc_ref.payload,
+                    enc_ref.encoding,
+                    enc_rec.payload,
+                    enc_rec.encoding,
+                )
+            }
+        };
+        connection
+            .prepare_cached("INSERT INTO application_intents (deployment,consumer,operation,source_revision,reference_json,reference_encoding,recovery_json,recovery_encoding) VALUES (?,?,?,?,?,?,?,?)")?
+            .execute(params![
+                caller.deployment.to_string(),
+                serde_json::to_string(&consumer)?,
+                reference.operation.to_string(),
+                caller.revision as i64,
+                ref_bytes.as_ref(),
+                ref_enc,
+                rec_bytes.as_ref(),
+                rec_enc,
+            ])?;
+        let intent = CallerIntent {
+            cursor: connection.last_insert_rowid() as u64,
+            caller,
+            consumer,
+            reference,
+            recovery,
+        };
+        intent.validate()?;
+        intent
+    };
+    Ok((intent, changed))
+}
+
 pub(crate) struct WriteIntent {
     domain: String,
     caller: DeploymentRef,
@@ -368,6 +463,7 @@ pub(crate) struct WriteIntent {
     recovery: serde_json::Value,
     encoded: String,
     encoded_recovery: String,
+    preencoded: Option<PreencodedIntent>,
     owner: Arc<RootOwner>,
 }
 pub(crate) struct IntentValue {
@@ -377,6 +473,11 @@ pub(crate) struct IntentValue {
 impl crate::writeback::Statement for WriteIntent {
     type Value = IntentValue;
     type Output = RecordedIntent;
+    const PREPARE_OFF_THREAD: bool = true;
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        self.preencoded = Some(encode_intent_fields(&self.encoded, &self.encoded_recovery)?);
+        Ok(self)
+    }
     fn execute(
         self,
         connection: &Connection,
@@ -389,37 +490,20 @@ impl crate::writeback::Statement for WriteIntent {
             recovery,
             encoded,
             encoded_recovery,
+            preencoded,
             owner,
         } = self;
-        let old = read(
+        let (intent, changed) = execute_intent(
             connection,
             &domain,
-            caller.deployment,
-            &consumer,
-            reference.operation,
+            caller,
+            consumer,
+            reference,
+            recovery,
+            &encoded,
+            &encoded_recovery,
+            preencoded,
         )?;
-        let changed = old.is_none();
-        let intent = if let Some(old) = old {
-            if old.reference != reference || old.recovery != recovery {
-                return Err(StoreError::EventConflict);
-            }
-            // The first source and original reference survive later caller updates.
-            old
-        } else {
-            super::operations::require_source(connection, &caller)?;
-            let enc_ref = crate::content::encode(encoded.as_bytes())?;
-            let enc_rec = crate::content::encode(encoded_recovery.as_bytes())?;
-            connection.execute("INSERT INTO application_intents (deployment,consumer,operation,source_revision,reference_json,reference_encoding,recovery_json,recovery_encoding) VALUES (?,?,?,?,?,?,?,?)", params![caller.deployment.to_string(), serde_json::to_string(&consumer)?, reference.operation.to_string(), caller.revision as i64, enc_ref.payload.as_ref(), enc_ref.encoding, enc_rec.payload.as_ref(), enc_rec.encoding])?;
-            let intent = CallerIntent {
-                cursor: connection.last_insert_rowid() as u64,
-                caller,
-                consumer,
-                reference,
-                recovery,
-            };
-            intent.validate()?;
-            intent
-        };
         Ok(crate::writeback::Prepared {
             value: IntentValue { intent, owner },
             changed,
@@ -427,10 +511,7 @@ impl crate::writeback::Statement for WriteIntent {
         })
     }
     fn committed(IntentValue { intent, owner }: Self::Value) -> Self::Output {
-        RecordedIntent {
-            intent,
-            _owner: owner,
-        }
+        RecordedIntent::new(intent, owner)
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         matches!(

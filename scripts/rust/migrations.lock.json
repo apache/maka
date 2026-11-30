@@ -265,6 +265,18 @@
       "plugins/agent/state/migrations/0067_catalog_live_runs_index.sql": {
         "version": 67,
         "sha384": "ba3edfc423b5363554af4e0a3c7a9bce6b0101216e097d4bc855bd99891e14a15ba091b1b1f25b6ad91439acdac8f48a"
+      },
+      "plugins/agent/state/migrations/0068_retire_session_recap.sql": {
+        "version": 68,
+        "sha384": "cf81ebbb20116d859ef079b8c6483998825c96967a60ea2eb9fb8c687c3793fd3add453b7363c67debbbf22368b77c92"
+      },
+      "plugins/agent/state/migrations/0069_agent_facts_run_sequence_index.sql": {
+        "version": 69,
+        "sha384": "79fa3eb0dbeab6acc2ac80a75395fe42e0523d44814ebdebeaaa794c10119d32b3ae652fbdec2f8e27a08332f7af68ad"
+      },
+      "plugins/agent/state/migrations/0070_message_backend_index.sql": {
+        "version": 70,
+        "sha384": "5b1a6adb844375e4447cdacda27b2f9a08fb940521570f67585d5a6161fe011313b2c64e3761bb6418bcab76bef0fe67"
       }
     },
     "checkpoint-repository": {

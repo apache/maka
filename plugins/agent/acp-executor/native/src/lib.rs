@@ -325,6 +325,7 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
             },
         );
         let retired = authority.0.observation_retired();
+        let execution_cancellation = scope.cancellation.child_token();
         let (result, cancelled) = {
             let execution_future = provider.execute(
                 executor::Request {
@@ -338,7 +339,7 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
                     settings: input.settings,
                 },
                 executor::Context {
-                    cancellation: CancellationToken::new(),
+                    cancellation: execution_cancellation.clone(),
                     output: Arc::new(journal::Output {
                         journal: journal.clone(),
                         key: key.clone(),
@@ -351,10 +352,12 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
             tokio::select! {
                 biased;
                 () = retired.cancelled() => {
+                    execution_cancellation.cancel();
                     eprintln!("acp native: stage=provider_select source=Retired");
                     (Err(executor::Error::Unknown), true)
                 },
                 () = origin.scope().cancellation.cancelled() => {
+                    execution_cancellation.cancel();
                     eprintln!("acp native: stage=provider_select source=OriginCancelled");
                     (Err(executor::Error::Unknown), true)
                 },
@@ -425,6 +428,11 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
             Ok(physical) => journal.cleanup(&key, physical).await,
             Err(error) => Err(error),
         });
+        if cleanup.is_ok()
+            && let Err(error) = owner.processes.cleanup_staged_attachments(&scope).await
+        {
+            eprintln!("acp native: stage=attachment_cleanup_failed error={error}");
+        }
         // Keep Root custody until callbacks and the original process have settled.
         if let Err(error) = &cleanup {
             ticket.unconfirmed(error.clone(), (origin, scope));

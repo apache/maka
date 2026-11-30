@@ -35,7 +35,6 @@ mod index;
 mod read;
 pub(crate) use bootstrap::ensure_owner;
 pub(crate) use index::index_fact;
-const MAX_BYTES: usize = 48 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -90,26 +89,36 @@ impl DiagnosticsStore {
         limit: u32,
         max_bytes: usize,
     ) -> Result<DiagnosticPage, StoreError> {
-        if !(1..=128).contains(&limit) || !(1..=MAX_BYTES).contains(&max_bytes) {
+        if !(1..=128).contains(&limit) || max_bytes == 0 {
             return Err(invalid("invalid diagnostic page limit or JSON budget"));
         }
-        self.data
-            .query_barrier(ReadPage {
-                scope: self.scope.clone(),
-                through,
-                before,
-                limit,
-                max_bytes,
-            })
-            .await
+        let query = ReadPage {
+            scope: self.scope.clone(),
+            through,
+            before,
+            limit,
+            max_bytes,
+        };
+        if let Some(page) = self.data.query_barrier(TryReadPage(query.clone())).await? {
+            return Ok(page);
+        }
+        Box::pin(self.data.write(CatchUpAndPage(query))).await
     }
     pub async fn head(&self) -> Result<DiagnosticHead, StoreError> {
-        self.data.query_barrier(ReadHead(self.scope.clone())).await
+        if let Some(head) = self
+            .data
+            .query_barrier(TryReadHead(self.scope.clone()))
+            .await?
+        {
+            return Ok(head);
+        }
+        Box::pin(self.data.write(CatchUpAndHead(self.scope.clone()))).await
     }
     pub async fn rebuild(&self) -> Result<(), StoreError> {
         self.data.write(Rebuild(self.scope.clone())).await
     }
 }
+#[derive(Clone)]
 struct ReadPage {
     scope: Scope,
     through: Option<u64>,
@@ -117,17 +126,64 @@ struct ReadPage {
     limit: u32,
     max_bytes: usize,
 }
-impl Query for ReadPage {
-    type Output = DiagnosticPage;
+struct TryReadPage(ReadPage);
+impl Query for TryReadPage {
+    type Output = Option<DiagnosticPage>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        read::page(c, self)
+        read::try_page(c, self.0)
     }
 }
-struct ReadHead(Scope);
-impl Query for ReadHead {
-    type Output = DiagnosticHead;
+struct TryReadHead(Scope);
+impl Query for TryReadHead {
+    type Output = Option<DiagnosticHead>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        read::head(c, self.0)
+        read::try_head(c, self.0)
+    }
+}
+struct CatchUpAndPage(ReadPage);
+impl Statement for CatchUpAndPage {
+    type Value = DiagnosticPage;
+    type Output = DiagnosticPage;
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let changed = index::catch_up_scope(c, &self.0.scope)?;
+        let page = read::page(c, self.0)?;
+        Ok(Prepared {
+            value: page,
+            changed,
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        matches!(
+            error,
+            StoreError::InvalidTransition(_) | StoreError::EventConflict
+        )
+    }
+}
+struct CatchUpAndHead(Scope);
+impl Statement for CatchUpAndHead {
+    type Value = DiagnosticHead;
+    type Output = DiagnosticHead;
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let changed = index::catch_up_scope(c, &self.0)?;
+        let head = read::head(c, self.0)?;
+        Ok(Prepared {
+            value: head,
+            changed,
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        matches!(
+            error,
+            StoreError::InvalidTransition(_) | StoreError::EventConflict
+        )
     }
 }
 struct Rebuild(Scope);

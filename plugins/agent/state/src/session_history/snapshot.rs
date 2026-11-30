@@ -126,6 +126,14 @@ impl SessionHistory {
         request: CaptureRequest,
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<Snapshot, StoreError> {
+        crate::recall::ensure_session_caught_up_through(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+            Some(request.cut.through_sequence),
+            Some(&stop),
+        )
+        .await?;
         let manifest = self
             .data
             .write(capture::Capture(
@@ -135,7 +143,7 @@ impl SessionHistory {
             ))
             .await?;
         let snapshot = self.bind_captured_snapshot(request.id, manifest);
-        snapshot.ensure_navigation(stop).await?;
+        Box::pin(snapshot.ensure_navigation(stop)).await?;
         Ok(snapshot)
     }
     pub async fn capture_snapshot_guarded(
@@ -149,6 +157,14 @@ impl SessionHistory {
                 "source revision guard belongs to another actual Root/session",
             ));
         }
+        crate::recall::ensure_session_caught_up_through(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+            Some(request.cut.through_sequence),
+            Some(&stop),
+        )
+        .await?;
         let manifest = self
             .data
             .write(capture::Capture(

@@ -121,8 +121,6 @@ pub(crate) struct ShaderState {
     owner: Option<NodeId>,
     /// It mounts a screen effect or transition: its layer is the root's.
     screen: bool,
-    /// When the transition that runs ends.
-    until: Option<Instant>,
     /// What a transition started from, shown until its first frame (with
     /// the serial of the frame shown when it started).
     start: Option<(u64, Pixels)>,
@@ -416,7 +414,7 @@ impl ShaderState {
         match self.role() {
             Some(ShaderRole::Effect | ShaderRole::Screen) => true,
             Some(ShaderRole::Transition | ShaderRole::ScreenTransition) => {
-                self.until.is_some_and(|u| Instant::now() < u)
+                self.view.is_transitioning(Instant::now())
             }
             _ => false,
         }
@@ -531,7 +529,6 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
         if layer.is_none() {
             *shader.drawn.get_mut() = None;
             *shader.opened.get_mut() = None;
-            shader.until = None;
             shader.start = None;
         }
         shader.owner = (screen && layer.is_some()).then(|| view.id());
@@ -586,17 +583,33 @@ pub(crate) fn start_pending() {
     }
 }
 
-/// Its size changed: a frame of the new size is rendered.
+/// Its size changed: a frame of the new size is rendered, or retired
+/// synchronously when collapsed to zero area.
 pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
-    {
+    let redraw = {
         let mut state = view.state_mut();
         let size = state.frame.size;
         let Some(shader) = state.shader.as_mut() else {
             return;
         };
-        shader.view.set_size(size, surface.scale());
+        match shader.view.set_size(size, surface.scale()) {
+            nsh_engine::shader::SizeChange::Collapsed => {
+                *shader.drawn.get_mut() = None;
+                *shader.opened.get_mut() = None;
+                shader.start = None;
+                shader.pictured = None;
+                true
+            }
+            nsh_engine::shader::SizeChange::Resized | nsh_engine::shader::SizeChange::Unchanged => {
+                false
+            }
+        }
+    };
+    if redraw {
+        view.redraw();
+    } else {
+        tick(view);
     }
-    tick(view);
 }
 
 /// How far beyond its box a view's shader draws, in points.
@@ -679,7 +692,6 @@ pub(crate) fn start_transition(surface: &Rc<Surface>, view: &NshView, duration: 
         }
         let now = Instant::now();
         shader.view.start_transition(duration, now);
-        shader.until = Some(now + duration);
         shader.given[ShaderInput::To.index()] = None;
         shader.pictured = None;
     }
@@ -783,18 +795,26 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> bool {
         let Some(renderer) = shader.renderer.clone() else {
             return false;
         };
-        shader.view.set_size(
-            size(Points(frame_size.width.0), Points(frame_size.height.0)),
-            scale,
+        let had_transition = shader.view.has_transition();
+        let collapsed = matches!(
+            shader.view.set_size(
+                size(Points(frame_size.width.0), Points(frame_size.height.0)),
+                scale,
+            ),
+            nsh_engine::shader::SizeChange::Collapsed
         );
         let now = Instant::now();
-        // A transition that ended: the children show as they are again.
-        let ended = shader.until.is_some_and(|u| now >= u);
-        if ended {
-            shader.until = None;
+        let new = shader.view.render(&renderer, now);
+        let ended = had_transition && !shader.view.has_transition();
+        if collapsed {
+            *shader.drawn.get_mut() = None;
+            *shader.opened.get_mut() = None;
+            shader.start = None;
+            shader.pictured = None;
+        } else if ended {
             shader.start = None;
         }
-        shader.view.render(&renderer, now) || ended
+        collapsed || new || ended
     };
     // Its own frame: no change of the children it pictures.
     if draw {
@@ -803,7 +823,7 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> bool {
     view.state()
         .shader
         .as_ref()
-        .is_some_and(|s| s.view.wants_frame() || s.until.is_some())
+        .is_some_and(|s| s.view.wants_frame())
 }
 
 /// Whether `view` may show: attached to its surface, with neither it nor
@@ -924,6 +944,9 @@ pub(crate) fn effect(state: &ViewState) -> bool {
 pub(crate) fn draw_effect(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) -> bool {
     let (input, reads, o, frame) = {
         let s = view.state();
+        if s.frame.size.width.0 <= 0.0 || s.frame.size.height.0 <= 0.0 {
+            return false;
+        }
         let Some(shader) = s.shader.as_ref() else {
             return false;
         };
@@ -1484,7 +1507,7 @@ mod tests {
         );
         assert!(!effect(&transition.state()));
         let s = transition.state();
-        assert!(s.shader.as_ref().is_some_and(|s| s.until.is_none()));
+        assert!(s.shader.as_ref().is_some_and(|s| !s.view.has_transition()));
         drop(s);
         mount(&surface, 6, ShaderRole::Screen);
         assert!(!effect(&surface.root.state()));

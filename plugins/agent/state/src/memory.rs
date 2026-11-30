@@ -27,6 +27,7 @@ use maka_event_log::{
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+pub mod extraction;
 mod matching;
 pub(crate) mod migrate_pinned;
 pub mod pinned;
@@ -404,6 +405,16 @@ fn append_evidence(
     if state != "active" || current_assertion as u64 != assertion.0 {
         return Ok(MemoryResult::InvalidState);
     }
+    if let Ok(expected_owner) =
+        serde_json::from_str::<maka_agent_facts::durable::RunOwner>(&scope.namespace)
+    {
+        let _ = crate::recall::index::catch_up_session(
+            c,
+            &expected_owner,
+            &scope.namespace,
+            &reference.session_id,
+        )?;
+    }
     let (body, fact, observed_at) = evidence_source(
         c,
         &scope.namespace,
@@ -487,6 +498,46 @@ impl Query for Evidence {
     }
 }
 
+// A queued message can wait across a manual correction. Its last submitted
+// version is the observation, even when it is delivered much later.
+fn evidence_time(
+    c: &Connection,
+    session: &str,
+    request: Option<&str>,
+    fact_at: i64,
+) -> Result<i64, StoreError> {
+    let Some(request) = request else {
+        return Ok(fact_at);
+    };
+    let mut statement = c.prepare_cached(
+        "SELECT e.at,json_extract(maka_content_text(b.payload,b.encoding),
+                '$.edit.kind','$.edit.request.source.digest','$.edit.request.spec.backend.descriptor.digest')
+         FROM agent_history_queue_requests k
+         JOIN agent_queue_events e ON e.session=k.session AND e.revision=k.revision AND e.id=k.event_id
+         JOIN contents b ON b.id=e.body_content_id
+         WHERE k.session=? AND k.request=? ORDER BY k.revision DESC",
+    )?;
+    let mut versions = statement.query(params![session, request])?;
+    let mut later = None;
+    while let Some(version) = versions.next()? {
+        let at: i64 = version.get(0)?;
+        let (edit, source, backend): (String, String, Option<String>) =
+            serde_json::from_str(&version.get::<_, String>(1)?)?;
+        // User edits retain the backend, even if the user resubmits identical text.
+        // A dispatch-time descriptor refresh retains the source and changes the backend.
+        if let Some((later_at, later_source, later_backend)) = later
+            && (source != later_source || backend == later_backend)
+        {
+            return Ok(later_at);
+        }
+        if edit == "enqueue" {
+            return Ok(at);
+        }
+        later = Some((at, source, backend));
+    }
+    Err(invalid("memory evidence queue source unavailable"))
+}
+
 fn evidence_source(
     c: &Connection,
     namespace: &str,
@@ -507,11 +558,18 @@ fn evidence_source(
         String,
         i64,
         String,
+        Option<String>,
     );
     let source: Option<EvidenceSourceRow> = c
         .query_row(
-            "SELECT d.body,d.body_ref_sequence,d.body_ref_start,d.body_ref_end,h.fact_id,d.at,s.configuration FROM agent_recall_messages d JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence JOIN session_control s ON s.id=?2 WHERE d.namespace_id=?1 AND d.sequence=?3 AND d.ordinal=?4 AND d.internal=0 AND s.archived=0 AND NOT EXISTS(SELECT 1 FROM session_retirements WHERE session_id=?2 AND remove_session=1)",
-            params![ns_id, session, seq_i64, ord_i64],
+            "SELECT d.body,d.body_ref_sequence,d.body_ref_start,d.body_ref_end,h.fact_id,d.at,s.configuration,q.request
+             FROM agent_recall_messages d JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
+             JOIN session_control s ON s.id=?2
+             LEFT JOIN agent_queue_items q ON q.session=?2 AND q.message=d.message AND q.owner=?5
+                    AND q.accepted_run=d.run AND q.state='delivered' AND d.role='\"user\"'
+             WHERE d.namespace_id=?1 AND d.sequence=?3 AND d.ordinal=?4 AND d.internal=0 AND s.archived=0
+               AND NOT EXISTS(SELECT 1 FROM session_retirements WHERE session_id=?2 AND remove_session=1)",
+            params![ns_id, session, seq_i64, ord_i64, namespace],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -521,11 +579,13 @@ fn evidence_source(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )
         .optional()?;
-    let Some((mut body, ref_seq, ref_start, ref_end, fact, observed_at, configuration)) = source
+    let Some((mut body, ref_seq, ref_start, ref_end, fact, fact_at, configuration, request)) =
+        source
     else {
         return Err(invalid("memory evidence source unavailable"));
     };
@@ -542,7 +602,11 @@ fn evidence_source(
     {
         return Err(invalid("memory evidence source is incognito"));
     }
-    Ok((body, fact, observed_at))
+    Ok((
+        body,
+        fact,
+        evidence_time(c, session, request.as_deref(), fact_at)?,
+    ))
 }
 pub struct CaptureEvidence {
     pub scope: Scope,
@@ -594,6 +658,17 @@ mod tests {
         c.execute_batch(include_str!("../migrations/0046_memory_resolution.sql"))
             .unwrap();
         c
+    }
+    pub(super) fn setup_evidence(c: &Connection) {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_control(id TEXT PRIMARY KEY,configuration TEXT,archived INTEGER);
+             CREATE TABLE IF NOT EXISTS session_retirements(session_id TEXT,remove_session INTEGER);
+             CREATE TABLE IF NOT EXISTS agent_namespaces(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,session TEXT NOT NULL,UNIQUE(owner,session));
+             CREATE TABLE IF NOT EXISTS agent_recall_messages(namespace_id INTEGER,sequence INTEGER,ordinal INTEGER,body TEXT,at INTEGER,internal INTEGER,
+                 body_ref_sequence INTEGER,body_ref_start INTEGER,body_ref_end INTEGER,message TEXT,run TEXT,role TEXT);
+             CREATE TABLE IF NOT EXISTS agent_queue_items(session TEXT,message TEXT,owner TEXT,accepted_run TEXT,state TEXT,request TEXT);
+             CREATE TABLE IF NOT EXISTS agent_session_history(namespace_id INTEGER,sequence INTEGER,fact_id TEXT);"
+        ).unwrap();
     }
     fn scope(namespace: &str, location: &str) -> Scope {
         Scope {
@@ -1098,7 +1173,7 @@ mod tests {
     #[test]
     fn evidence_is_verified_incremental_and_never_carried_to_a_correction() {
         let c = setup();
-        c.execute_batch("CREATE TABLE session_control(id TEXT PRIMARY KEY, configuration TEXT, archived INTEGER); CREATE TABLE session_retirements(session_id TEXT, remove_session INTEGER); CREATE TABLE agent_namespaces(id INTEGER PRIMARY KEY, owner TEXT NOT NULL, session TEXT NOT NULL, UNIQUE(owner, session)); CREATE TABLE agent_recall_messages(namespace_id INTEGER,sequence INTEGER,ordinal INTEGER,body TEXT,at INTEGER,internal INTEGER,body_ref_sequence INTEGER,body_ref_start INTEGER,body_ref_end INTEGER); CREATE TABLE agent_session_history(namespace_id INTEGER,sequence INTEGER,fact_id TEXT);").unwrap();
+        setup_evidence(&c);
         let text = "Prefer 中文";
         let fact = uuid::Uuid::new_v4();
         c.execute("INSERT INTO session_control VALUES('s','{}',0)", [])

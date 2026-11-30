@@ -337,9 +337,17 @@ export function createMcpSettings(
       }
     });
   };
+  const confirmDelete = (row: McpRow) => {
+    operations.error.set('');
+    deleting.set(row);
+  };
+  const cancelDelete = () => {
+    deleting.set(null);
+    operations.error.set('');
+  };
   const back = () => {
     if (deleting() && !discarding.asking()) {
-      deleting.set(null);
+      cancelDelete();
       return false;
     }
     if (discarding.back()) return false;
@@ -355,6 +363,7 @@ export function createMcpSettings(
     deleting,
     query,
     busy: scope.busy,
+    error: operations.error,
     rows,
     open,
     change,
@@ -362,6 +371,8 @@ export function createMcpSettings(
     addPair,
     removePair,
     save,
+    confirmDelete,
+    cancelDelete,
     remove,
     setProjectTrust,
     back,

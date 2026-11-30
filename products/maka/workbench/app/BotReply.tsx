@@ -30,16 +30,17 @@ import { tr } from './locale';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
-import { ShimmerText, ThinkingMark } from './Loading';
+export { BotWorking } from './BotWorking';
 import { splitSpecMarkdown } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
-import { C, bodyTextStyle, captionTextStyle } from './ui';
+import { C, chatBodyTextStyle, captionTextStyle } from './ui';
 
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
 export function BotReply(props: {
   messages: () => BotTranscriptMessage[];
   bindToc?: BindTextViewToc;
   sessionId?: string;
+  imageSession?(target: string): string;
   metrics?(at: number): ReturnType<typeof replyMetrics>;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
@@ -147,19 +148,27 @@ export function BotReply(props: {
                                 renderImage={
                                   props.sessionId
                                     ? (image, context) => (
-                                        <MarkdownImageView
-                                          image={() => image}
-                                          sessionId={props.sessionId!}
-                                          linked={context.link != null}
-                                          flow={context.flow}
-                                          lineHeight={context.lineHeight}
-                                        />
+                                        <Each
+                                          of={[props.imageSession?.(image.src) ?? props.sessionId!]}
+                                          key={(id) => id}
+                                        >
+                                          {(id) => (
+                                            <MarkdownImageView
+                                              image={() => image}
+                                              sessionId={id()}
+                                              linked={context.link != null}
+                                              flow={context.flow}
+                                              lineHeight={context.lineHeight}
+                                            />
+                                          )}
+                                        </Each>
                                       )
                                     : undefined
                                 }
                                 styles={{
-                                  root: { ...bodyTextStyle, color: C.text },
-                                  paragraph: bodyTextStyle,
+                                  root: { ...chatBodyTextStyle(), color: C.text },
+                                  paragraph: chatBodyTextStyle(),
+                                  link: { color: C.accentText, textDecorationColor: C.accentText },
                                   code: { color: C.accentHover, backgroundColor: C.card },
                                 }}
                               />
@@ -319,31 +328,8 @@ export function BotWaiting(props: {
           focusStyle={{ backgroundColor: C.pressed }}
           onPress={() => expanded.set(!expanded())}
         >
-          <Text style={captionTextStyle}>{toggleLabel()}</Text>
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>{toggleLabel()}</Text>
         </Button>
-      </If>
-    </View>
-  );
-}
-
-/** Shown at the end of Chat while a Turn is at work and has no header of its own yet. */
-export function BotWorking(props: { detail: () => string }) {
-  const text = () => (props.detail() ? `${tr('Working…')} · ${props.detail()}` : tr('Working…'));
-  return (
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 8 }}>
-      <If
-        when={platform.idiom === 'terminal'}
-        else={
-          <>
-            <ThinkingMark />
-            <ShimmerText text={text()} style={captionTextStyle} />
-          </>
-        }
-      >
-        <Icon name="activity" color={C.accentText} />
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
-          {text()}
-        </Text>
       </If>
     </View>
   );

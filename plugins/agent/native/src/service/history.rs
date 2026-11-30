@@ -395,6 +395,7 @@ pub(super) async fn requests(
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn model_text_page(
     owner: &Owner,
     scope: &Scope,

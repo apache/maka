@@ -228,7 +228,7 @@ pub(crate) fn check_bytes(bytes: &[u8], digest: &str) -> Result<(), StoreError> 
     }
     Ok(())
 }
-pub(super) fn capture(
+pub(crate) fn capture(
     c: &Connection,
     history: &HistoryNamespace,
     before: Option<RunId>,
@@ -277,22 +277,22 @@ fn check_cut(
         return Err(invalid("foreign or invalid history cut"));
     }
     let ns_id = crate::namespace::find_id(c, &owner, &history.session)?;
-    let expected = if cut.through_sequence == 0 {
-        seed(&history.owner, &history.session)?
-    } else {
-        let Some(ns_id) = ns_id else {
-            return Err(invalid(
-                "history cut is not retained; explicit rebuild required",
-            ));
-        };
-        c.query_row(
+    let expected =
+        if cut.through_sequence == 0 {
+            seed(&history.owner, &history.session)?
+        } else {
+            let Some(ns_id) = ns_id else {
+                return Err(invalid(
+                    "history cut is not retained; explicit rebuild required",
+                ));
+            };
+            c.prepare_cached(
             "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
-            params![ns_id, bind_u64(cut.through_sequence)?],
-            |r| r.get(0),
-        )
+        )?
+        .query_row(params![ns_id, bind_u64(cut.through_sequence)?], |r| r.get(0))
         .optional()?
         .ok_or_else(|| invalid("history cut is not retained; explicit rebuild required"))?
-    };
+        };
     if cut.digest != expected {
         return Err(StoreError::EventConflict);
     }
@@ -554,12 +554,13 @@ fn blocker_attempt(reason: &BlockerKind) -> Option<ModelAttemptId> {
     }
 }
 fn fact_scope(c: &Connection, record: &RecordedFact) -> Result<HistoryScope, StoreError> {
-    fact_scope_with_cell_encoding(c, record, true)
+    fact_scope_with_attempts(c, record, true, None)
 }
-fn fact_scope_with_cell_encoding(
+fn fact_scope_with_attempts(
     c: &Connection,
     record: &RecordedFact,
     encoded_cell_body: bool,
+    attempts: Option<&std::collections::BTreeMap<ModelAttemptId, crate::fold::Attempt>>,
 ) -> Result<HistoryScope, StoreError> {
     let attempt = match &record.fact {
         Fact::Cell { event } => {
@@ -642,10 +643,114 @@ fn fact_scope_with_cell_encoding(
         _ => None,
     };
     attempt
-        .map(|a| attempt_scope(c, record.run, a))
+        .map(|a| {
+            if let Some(known) = attempts.and_then(|map| map.get(&a)) {
+                Ok(HistoryScope {
+                    step: Some(known.step),
+                    attempt: Some(a),
+                })
+            } else {
+                attempt_scope(c, record.run, a)
+            }
+        })
         .transpose()
         .map(|s| s.unwrap_or_default())
 }
+
+pub(crate) struct HistoryBatchCursor {
+    ns_id: crate::namespace::NamespaceId,
+    last_sequence: u64,
+    last_prefix: String,
+}
+
+/// Fast path for freshly inserted canonical facts whose `sequence`, body digest,
+/// owner/session, and `admission_sequence` are already known in memory.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn index_new_fact(
+    c: &Connection,
+    spec_value: &RunSpec,
+    owner_json: &str,
+    admission_sequence: u64,
+    sequence: u64,
+    body_digest: &str,
+    record: &RecordedFact,
+    attempts: Option<&std::collections::BTreeMap<ModelAttemptId, crate::fold::Attempt>>,
+    cursor: &mut Option<HistoryBatchCursor>,
+) -> Result<(crate::namespace::NamespaceId, String), StoreError> {
+    let (ns_id, previous) = if let Some(state) = cursor.as_ref() {
+        if state.last_sequence >= sequence {
+            return Err(invalid("history index requires canonical commit order"));
+        }
+        (state.ns_id, state.last_prefix.clone())
+    } else {
+        let ns_id = crate::namespace::ensure_id(c, owner_json, &spec_value.session_id)?;
+        let previous: Option<(u64, String)> = c
+            .prepare_cached("SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=? ORDER BY sequence DESC LIMIT 1")?
+            .query_row([ns_id], |r| Ok((read_u64(r, 0)?, r.get(1)?)))
+            .optional()?;
+        let previous = match previous {
+            Some((prior, digest)) if prior < sequence => digest,
+            Some(_) => return Err(invalid("history index requires canonical commit order")),
+            None => {
+                let earlier: bool = c
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_run_specs s JOIN agent_facts f ON f.run=s.run WHERE s.owner=? AND s.session=? AND f.sequence<? LIMIT 1)")?
+                    .query_row(params![owner_json, &spec_value.session_id, bind_u64(sequence)?], |row| row.get(0))?;
+                if earlier {
+                    return Err(invalid(
+                        "session history prefix index missing; explicit rebuild required",
+                    ));
+                }
+                seed(&spec_value.owner, &spec_value.session_id)?
+            }
+        };
+        (ns_id, previous)
+    };
+    let prefix = chain(&previous, sequence, body_digest)?;
+    let scope = fact_scope_with_attempts(c, record, true, attempts)?;
+    let locator = tool_locator(record);
+    let historical = if let Fact::RunAdmitted { spec: expected } = &record.fact {
+        let (value, reference) = spec(
+            c,
+            &HistoryNamespace {
+                owner: spec_value.owner.clone(),
+                session: spec_value.session_id.clone(),
+            },
+            record.run,
+        )?;
+        if &reference != expected {
+            return Err(invalid("history admission names another Run specification"));
+        }
+        historical_backend(&value)?
+    } else {
+        false
+    };
+    c.prepare_cached(
+        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    )?
+    .execute(params![
+        ns_id,
+        bind_u64(sequence)?,
+        record.run.to_string(),
+        bind_u64(admission_sequence)?,
+        scope.step.map(|v| v.to_string()),
+        scope.attempt.map(|v| v.to_string()),
+        record.fact.kind(),
+        &prefix,
+        locator.as_ref().map(|value| value.0.as_str()),
+        locator.as_ref().is_some_and(|value| value.1),
+        false,
+        record.id.to_string(),
+        result_source(&record.fact),
+        historical,
+    ])?;
+    *cursor = Some(HistoryBatchCursor {
+        ns_id,
+        last_sequence: sequence,
+        last_prefix: prefix.clone(),
+    });
+    Ok((ns_id, prefix))
+}
+
 /// Called after canonical insertion and immutable Step/attempt registration in
 /// the same transaction. Only index data is written; no new semantic fact.
 pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreError> {
@@ -780,7 +885,7 @@ pub(crate) fn index_legacy_owner_session(
         None => seed(&owner_value, &session)?,
     };
     let prefix = chain(&previous, sequence, &digest)?;
-    let scope = fact_scope_with_cell_encoding(c, record, false)?;
+    let scope = fact_scope_with_attempts(c, record, false, None)?;
     let locator = if let Fact::ExternalEffect { event } = &record.fact {
         let key = event.key();
         let original = match event {
@@ -868,6 +973,17 @@ pub(crate) fn index_retained_with_external(
         sequence,
         external,
     )
+}
+
+pub(crate) fn index_retained_known(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+    record: &RecordedFact,
+    sequence: u64,
+    external: Option<&crate::external_effects::PersistedExternalEffect>,
+) -> Result<(), StoreError> {
+    index_refs(c, owner, session, record, sequence, external)
 }
 fn index_refs(
     c: &Connection,
@@ -1322,13 +1438,91 @@ pub(super) fn with_content<T>(
     reference: &ContentRef,
     consume: impl FnOnce(&mut CheckedBlob<'_, '_>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    let (owner, _) = check_cut(c, history, cut)?;
-    reference.validate().map_err(invalid)?;
-    let row: Option<i64> = c.prepare_cached("SELECT b.id FROM contents b WHERE b.content_sha256=?5 AND COALESCE(b.logical_bytes,length(b.payload))=?6 AND EXISTS(SELECT 1 FROM agent_history_content h WHERE h.owner=?1 AND h.session=?2 AND h.run=?3 AND h.content_id=b.id AND h.first_sequence<=?4 AND (h.inherited=1 OR EXISTS(SELECT 1 FROM agent_run_content p WHERE p.run=h.run AND p.content_id=b.id)))")?.query_row(params![owner,history.session,run.to_string(),bind_u64(cut.through_sequence)?,reference.digest,bind_u64(reference.bytes)?], |r|r.get(0)).optional()?;
-    let row = row.ok_or_else(|| {
-        invalid("content is not owned by this Run within the captured source cut")
-    })?;
-    read_blob(c, row, reference, consume)
+    RunContentAtCut::new(c, history, cut, run)?.with_content(reference, consume)
+}
+
+pub(super) struct RunContentAtCut<'a> {
+    connection: &'a Connection,
+    lookup: rusqlite::CachedStatement<'a>,
+    owner: String,
+    session: &'a str,
+    run: String,
+    through: i64,
+}
+
+impl<'a> RunContentAtCut<'a> {
+    pub(super) fn new(
+        c: &'a Connection,
+        history: &'a HistoryNamespace,
+        cut: &HistoryCut,
+        run: RunId,
+    ) -> Result<Self, StoreError> {
+        let (owner, _) = check_cut(c, history, cut)?;
+        let lookup = c.prepare_cached(
+            "SELECT b.id FROM contents b
+             WHERE b.content_sha256=?5 AND COALESCE(b.logical_bytes,length(b.payload))=?6
+               AND EXISTS(SELECT 1 FROM agent_history_content h
+                          WHERE h.owner=?1 AND h.session=?2 AND h.run=?3 AND h.content_id=b.id
+                            AND h.first_sequence<=?4 AND (h.inherited=1 OR EXISTS(
+                                SELECT 1 FROM agent_run_content p WHERE p.run=h.run AND p.content_id=b.id)))",
+        )?;
+        Ok(Self {
+            connection: c,
+            lookup,
+            owner,
+            session: &history.session,
+            run: run.to_string(),
+            through: bind_u64(cut.through_sequence)?,
+        })
+    }
+
+    pub(super) fn verify_ref(&mut self, reference: &ContentRef) -> Result<(), StoreError> {
+        reference.validate().map_err(invalid)?;
+        let row: Option<i64> = self
+            .lookup
+            .query_row(
+                params![
+                    self.owner,
+                    self.session,
+                    self.run,
+                    self.through,
+                    reference.digest,
+                    bind_u64(reference.bytes)?
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        row.ok_or_else(|| {
+            invalid("content is not owned by this Run within the captured source cut")
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn with_content<T>(
+        &mut self,
+        reference: &ContentRef,
+        consume: impl FnOnce(&mut CheckedBlob<'_, '_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        reference.validate().map_err(invalid)?;
+        let row: Option<i64> = self
+            .lookup
+            .query_row(
+                params![
+                    self.owner,
+                    self.session,
+                    self.run,
+                    self.through,
+                    reference.digest,
+                    bind_u64(reference.bytes)?
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let row = row.ok_or_else(|| {
+            invalid("content is not owned by this Run within the captured source cut")
+        })?;
+        read_blob(self.connection, row, reference, consume)
+    }
 }
 pub(super) struct CheckedBlob<'a, 'c> {
     blob: &'a mut maka_event_log::content::ContentReader<'c>,
@@ -1527,6 +1721,28 @@ pub(super) fn run_revision_through(
     Ok(run_fact_through(c, &run, through)?.map_or(0, |(_, revision)| revision))
 }
 
+pub(crate) fn has_risk_adjudication(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+) -> Result<bool, StoreError> {
+    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+        return Ok(false);
+    };
+    Ok(c.prepare_cached(
+        "SELECT EXISTS (
+            SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run
+            WHERE run=?1 AND step IS NULL AND kind='risk_adjudicated'
+              AND sequence<=?2 AND namespace_id=?3
+        )",
+    )?
+    .query_row(
+        params![run.to_string(), bind_u64(cut.through_sequence)?, ns_id],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn capture_at(
     c: &Connection,
     owner: &RunOwner,
@@ -1549,23 +1765,24 @@ pub(crate) fn capture_at(
                 "history cut is not an exact boundary in this namespace",
             ));
         };
-        c.query_row(
-            "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
-            params![ns_id, bind_u64(through)?],
-            |r| r.get(0),
-        )
+        c.prepare_cached(
+            "SELECT h.prefix_digest FROM agent_namespaces n
+             JOIN agent_session_history h ON h.namespace_id=n.id
+             JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run
+             JOIN agent_run_specs r ON r.run=f.run AND r.owner=n.owner AND r.session=n.session
+             JOIN agent_facts admission ON admission.run=f.run AND admission.revision=1
+             WHERE n.id=? AND h.sequence=? AND admission.sequence=h.admission_sequence",
+        )?
+        .query_row(params![ns_id, bind_u64(through)?], |r| r.get(0))
         .optional()?
         .ok_or_else(|| invalid("history cut is not an exact boundary in this namespace"))?
     };
-    let cut = HistoryCut {
+    Ok(HistoryCut {
         owner: owner.clone(),
         session: session.into(),
         through_sequence: through,
         digest,
-    };
-    check_cut(c, &history, &cut)?;
-    validate_tail(c, &history, through, through)?;
-    Ok(cut)
+    })
 }
 pub(crate) fn validate_cut(
     c: &Connection,

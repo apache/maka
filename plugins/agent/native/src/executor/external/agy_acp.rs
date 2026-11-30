@@ -33,9 +33,13 @@ const HOST_SERVER: &str = "maka";
 const HOST_GUIDANCE: &str = "Use Maka MCP tools (mcp_maka_* or mcp_maka_exec) to read, write, \
 and edit workspace files, run commands, coordinate sessions and Rooms, ask the user questions \
 (AskUserQuestion), and manage automation. Pass maka:// resource URIs directly to Maka's Read tool. \
-Avoid Antigravity's built-in file, terminal, and interactive question tools. You can use the \
-built-in search_web for web searches. Do not spawn subagents or leave background processes or \
-tasks running. Maka shuts down this agy process tree at the end of each turn.";
+For read-only local attachment files or prior conversation context files provided in the prompt \
+outside the workspace, use Antigravity's built-in read_file tool (which natively supports text, \
+images, PDFs, video, and audio), since Maka's Read tool only decodes UTF-8 text and common images \
+and sandboxed workspace modes deny Host private task directories. Otherwise, avoid Antigravity's \
+built-in file, terminal, and interactive question tools. You can use the built-in search_web for \
+web searches. Do not spawn subagents or leave background processes or tasks running. Maka shuts \
+down this agy process tree at the end of each turn.";
 
 #[expect(
     clippy::too_many_arguments,

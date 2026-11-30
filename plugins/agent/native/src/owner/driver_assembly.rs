@@ -63,28 +63,32 @@ impl Owner {
         cache.push((reference, snapshot));
     }
 
+    pub(super) fn cached_selection_snapshot(
+        &self,
+        reference: &ContentRef,
+    ) -> Option<Arc<crate::tools::SelectionSnapshot>> {
+        let mut cache = self
+            .selection_cache
+            .lock()
+            .expect("selection snapshot cache poisoned");
+        cache
+            .iter()
+            .position(|(key, _)| key == reference)
+            .map(|index| {
+                let entry = cache.remove(index);
+                let snapshot = Arc::clone(&entry.1);
+                cache.push(entry);
+                snapshot
+            })
+    }
+
     pub(super) async fn selection_snapshot(
         &self,
         state: &maka_agent_state::Store,
         run: RunId,
         reference: &ContentRef,
     ) -> Result<Arc<crate::tools::SelectionSnapshot>, RunError> {
-        let cached = {
-            let mut cache = self
-                .selection_cache
-                .lock()
-                .expect("selection snapshot cache poisoned");
-            cache
-                .iter()
-                .position(|(key, _)| key == reference)
-                .map(|index| {
-                    let entry = cache.remove(index);
-                    let snapshot = Arc::clone(&entry.1);
-                    cache.push(entry);
-                    snapshot
-                })
-        };
-        if let Some(snapshot) = cached {
+        if let Some(snapshot) = self.cached_selection_snapshot(reference) {
             state.verify_owned_content(run, reference.clone()).await?;
             return Ok(snapshot);
         }
@@ -647,11 +651,15 @@ impl Owner {
                         "Original driver finish left cleanup unconfirmed"
                     );
                 }
-                // Preserve an uncertain original batch alongside its cleanup state.
-                if !matches!(&driven, Err(RunError::PublicationUncertain { .. })) {
-                    cleaned?;
+                // Preserve any original driver failure alongside its cleanup state;
+                // unconfirmed cleanup is still enforced below via `cleanup_confirmed`.
+                match driven {
+                    Ok(exit) => {
+                        cleaned?;
+                        Ok(exit)
+                    }
+                    Err(error) => Err(error),
                 }
-                driven
             })
             .await;
             let result = match (result, preflight_stage) {

@@ -87,11 +87,14 @@ impl Store {
                 append: Append {
                     run: claim.run(),
                     expected: Some(head),
+                    hint_revision: None,
+                    slot: Some(claim.ticket.slot.clone()),
                     changes: vec![original],
                     contents,
                     steering: None,
                     mode: Mode::Driver(claim.clone()),
                     artifacts: crate::artifacts::ArtifactBatch::new(normalized_artifacts),
+                    precomputed_facts: Vec::new(),
                 },
                 business,
             })
@@ -205,6 +208,12 @@ impl<S: Statement> Statement for LocalWith<S> {
             changed,
             notification,
         })
+    }
+    fn finalize_batch(value: &mut Self::Value, connection: &Connection) -> Result<(), StoreError> {
+        if let Some(business) = value.business.as_mut() {
+            S::finalize_batch(business, connection)?;
+        }
+        Ok(())
     }
     fn committed(value: Self::Value) -> Self::Output {
         if let Some(business) = value.business {

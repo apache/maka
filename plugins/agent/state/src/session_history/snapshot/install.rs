@@ -168,6 +168,7 @@ impl Statement for AdoptSnapshot {
             crate::sql::AppendMaterial {
                 contents: vec![],
                 artifacts: &crate::artifacts::ArtifactBatch::default(),
+                precomputed_facts: Vec::new(),
             },
             &Mode::Historical,
             None,

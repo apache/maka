@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -300,5 +301,21 @@ test('importing workbench locale.ts never mutates nsh/i18n and resolves UI local
     delete globalThis.__testSetLocaleCount;
     delete globalThis[Symbol.for('maka.workbench.i18n')];
     localeHooks.deregister();
+  }
+});
+
+test('launcher action search has a localized accessible name in all supported locales', () => {
+  const catalogs = Object.fromEntries(
+    SUPPORTED_LOCALES.map(({ tag }) => [
+      tag,
+      JSON.parse(readFileSync(new URL('../locales/' + tag + '.json', import.meta.url), 'utf8')),
+    ]),
+  );
+  const i18n = createI18n(catalogs);
+  const key = 'Search actions';
+  for (const { tag } of SUPPORTED_LOCALES) {
+    const expected = catalogs[tag][key] ?? (tag === 'zh-HK' ? catalogs['zh-TW'][key] : undefined);
+    assert.ok(expected, tag + ' ' + key);
+    assert.equal(i18n.t(tag, key), expected);
   }
 });

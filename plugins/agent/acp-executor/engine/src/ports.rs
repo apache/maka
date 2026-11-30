@@ -46,6 +46,7 @@ pub struct PromptAttachment {
 pub struct PrivatePaths {
     pub working_directory: String,
     pub history_file: String,
+    pub inputs_directory: String,
 }
 
 /// Each callback identity belongs to one accepted protocol callback. Repeated

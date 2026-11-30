@@ -24,7 +24,7 @@ import {
   stableRowId,
   type Row,
 } from './history.ts';
-import type { HistoryOrder } from '../../../../packages/plugin-sdk/src/index.js';
+import type { HistoryOrder, HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ToolActivity } from './toolActivity';
 
 /** Source identity, ordering, failure text and whether text has appeared. */
@@ -301,6 +301,32 @@ export function sameProcessActivity(
   );
 }
 
+function compareRowAddress(left: HistoryRowAddress, right: HistoryRowAddress): number | null {
+  if (left.kind !== right.kind) return null;
+  if (left.kind === 'live' && right.kind === 'live') {
+    return left.sequence - right.sequence || left.itemIndex - right.itemIndex;
+  }
+  if (left.kind === 'snapshot' && right.kind === 'snapshot') {
+    if (
+      left.snapshot !== right.snapshot ||
+      left.path.length !== right.path.length ||
+      left.path.some((id, index) => id !== right.path[index])
+    )
+      return null;
+    return left.sequence - right.sequence || left.itemIndex - right.itemIndex;
+  }
+  if (left.kind === 'imported' && right.kind === 'imported') {
+    if (
+      left.snapshot !== right.snapshot ||
+      left.path.length !== right.path.length ||
+      left.path.some((id, index) => id !== right.path[index])
+    )
+      return null;
+    return left.messageOrdinal - right.messageOrdinal || left.partOrdinal - right.partOrdinal;
+  }
+  return null;
+}
+
 function memberId(member: MemberRef): string {
   if (member.kind === 'activity') return `tool/${member.toolUseId}`;
   return member.toolUseId ? `tool/${member.toolUseId}` : member.rowId;
@@ -328,6 +354,7 @@ export function projectProcessGroups(input: {
   const canonicalTools = new Set<string>();
   const timingThrough = new Map<string, number | null>();
   const progressed = new Set<string>();
+  const lastBoundary = new Map<string, HistoryRowAddress>();
   const turn = (turnKey: string) => {
     let value = turns.get(turnKey);
     if (!value) {
@@ -544,6 +571,7 @@ export function projectProcessGroups(input: {
       row.role === 'compaction';
     if (!rowTurn || outside) {
       flush(true);
+      if (rowTurn && row.position) lastBoundary.set(rowTurn, row.position);
       // A failure the turn recovered from folds away with its work.
       if (row.role === 'failure' && rowTurn) turn(rowTurn).worked = true;
       // A provider that keeps refusing (a rate limit, an overload) fails each retry
@@ -583,6 +611,16 @@ export function projectProcessGroups(input: {
       }
       entries.push(message);
     } else {
+      // A paired return whose call sits before a message boundary belongs to the call's group.
+      const boundary = lastBoundary.get(rowTurn);
+      if (
+        row.role === 'tool_result' &&
+        row.tool?.call?.position &&
+        boundary &&
+        (compareRowAddress(row.tool.call.position, boundary) ?? 0) < 0
+      ) {
+        continue;
+      }
       append(rowTurn, {
         kind: 'row',
         rowId: position.rowId,

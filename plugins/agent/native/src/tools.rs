@@ -27,7 +27,6 @@ mod web;
 use crate::contract::{ServiceTool, ToolConfirmation, ToolInput, ToolResult};
 use crate::owner::access::RunAccess;
 use futures_util::FutureExt;
-use maka_agent_authority::permissions::Access;
 use maka_agent_facts::execution::EditingTools;
 use maka_agent_facts::language::Language;
 use maka_agent_facts::tool_call::ToolRejection;
@@ -971,7 +970,7 @@ impl Service {
             if check_after_approval {
                 access.require_execution().await?;
             }
-            access.check_tool(&context, &selection.name).await?;
+            let configuration = access.check_tool(&context, &selection.name).await?;
             let input = match selection.input {
                 ToolInput::Json => input,
                 ToolInput::Shell => {
@@ -995,7 +994,6 @@ impl Service {
                     serde_json::json!({"input":input,"basis":basis})
                 }
                 ToolInput::Skill => {
-                    let configuration = access.live_configuration().await?;
                     let editing = match &access.spec().backend {
                         maka_agent_facts::durable::BackendSpec::Model { descriptor, .. } => {
                             let owner_model: crate::model::AcceptedModel =
@@ -1040,7 +1038,7 @@ impl Service {
                 Some(approval) => (approval, (selection.method == "writeStdin").then_some(base)),
                 None => (base, None),
             };
-            let capsule = access
+            let (capsule, bound) = access
                 .native_call(
                     context.clone(),
                     selection.name.clone(),
@@ -1201,6 +1199,10 @@ impl Service {
                         observation,
                     })
                 }
+                (Ok(result), _) => Ok(match bound.tool_original_binding() {
+                    Some(reference) => result.with_confirmed_operation_binding(reference),
+                    None => result,
+                }),
                 (result, _) => result,
             }
         })

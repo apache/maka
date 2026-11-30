@@ -37,11 +37,12 @@ mod network;
 pub mod reasoning;
 pub use conversation::Conversation;
 pub use maka_agent_facts::model::ModelEvent;
+use maka_agent_facts::model::ModelUsage;
 pub use maka_agent_facts::model::assembly::StepBuilder;
 pub use maka_agent_facts::tools::ToolDefinition;
 pub use maka_agent_ports::model::Emission;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -177,6 +178,7 @@ pub struct ModelStream {
     cancellation: CancellationToken,
     worker: StreamWorker,
     cleanup: ModelCleanupObserver,
+    terminal_usage: TerminalUsage,
     output: StreamOutput,
     pending_delta: Option<delta::PendingDelta>,
 }
@@ -192,7 +194,24 @@ enum StreamOutput {
     Ended,
 }
 
+/// Re-run immediately before each transport send (including redirects and adapter retries).
+pub type SendAuthorization =
+    Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, Result<(), ModelError>> + Send + Sync>;
+
+/// Remains readable after the original stream worker finishes cleanup.
+#[derive(Clone, Default)]
+pub struct TerminalUsage(Arc<OnceLock<ModelUsage>>);
+impl TerminalUsage {
+    pub fn get(&self) -> Option<&ModelUsage> {
+        self.0.get()
+    }
+}
+
 impl ModelStream {
+    pub fn terminal_usage(&self) -> TerminalUsage {
+        self.terminal_usage.clone()
+    }
+
     pub fn cleanup_observer(&self) -> ModelCleanupObserver {
         self.cleanup.clone()
     }
@@ -466,13 +485,43 @@ impl ModelExecutor {
         }
     }
 
+    /// Opens an accounted request whose authorization check runs immediately before
+    /// each transport send, including redirects and adapter compatibility retries.
+    pub async fn stream_authorized(
+        &self,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+        authorize: SendAuthorization,
+    ) -> Result<ModelStream, ModelError> {
+        let binding = self.binding(&request.provider)?;
+        self.open_stream(request, cancellation, None, binding, None, Some(authorize))
+            .await
+            .map_err(|error| match error {
+                StreamOpeningError::Preparation(error) => error,
+                StreamOpeningError::Cleanup(_) => unreachable!("no retained prompt source"),
+            })
+    }
+
     pub async fn stream_with_source(
+        &self,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+        conversation: Option<Conversation>,
+        binding: maka_agent_ports::model::Binding,
+        source: Option<maka_agent_ports::model::RequestSource>,
+    ) -> Result<ModelStream, StreamOpeningError> {
+        self.open_stream(request, cancellation, conversation, binding, source, None)
+            .await
+    }
+
+    async fn open_stream(
         &self,
         mut request: ModelRequest,
         cancellation: CancellationToken,
         conversation: Option<Conversation>,
         binding: maka_agent_ports::model::Binding,
         source: Option<maka_agent_ports::model::RequestSource>,
+        authorize: Option<SendAuthorization>,
     ) -> Result<ModelStream, StreamOpeningError> {
         let cancellation = cancellation.child_token();
         let prepared = async {
@@ -517,7 +566,9 @@ impl ModelExecutor {
             {
                 return Err(error.clone());
             }
-            if let Some(source) = &source {
+            if let Some(source) = &source
+                && (authenticated.is_err() || matches!(authenticated, Ok(true)))
+            {
                 source.frozen.authorize(cancellation.clone()).await?;
             }
             authenticated?;
@@ -593,15 +644,21 @@ impl ModelExecutor {
         let watchdog = !binding.enforces_idle_timeout();
         let (cleanup_sender, cleanup_observer) = ModelCleanupObserver::channel(source.clone());
         let original_cleanup = cleanup_observer.clone();
+        let terminal_usage = TerminalUsage::default();
+        let observed_usage = terminal_usage.clone();
         let worker = tokio::spawn(async move {
             let failure_sender = sender.clone();
             let adapter_cancel = worker_cancel.child_token();
             let _settlement = adapter_cancel.clone().drop_guard();
             let (activity, mut progress) = tokio::sync::watch::channel(tokio::time::Instant::now());
-            let events: Arc<dyn maka_agent_ports::model::Events> =
-                Arc::new(ChannelEvents { sender, activity });
+            let events: Arc<dyn maka_agent_ports::model::Events> = Arc::new(ChannelEvents {
+                sender,
+                activity,
+                terminal_usage: observed_usage,
+            });
             let network = Arc::new(network::Call {
                 transport: network,
+                authorize,
                 events: events.clone(),
                 cancellation: adapter_cancel.clone(),
                 source: source.clone(),
@@ -709,6 +766,7 @@ impl ModelExecutor {
             cancellation,
             worker: StreamWorker::Running(worker),
             cleanup: cleanup_observer,
+            terminal_usage,
             output: StreamOutput::Receiving,
             pending_delta: None,
         })
@@ -718,8 +776,15 @@ impl ModelExecutor {
 struct ChannelEvents {
     sender: mpsc::Sender<Result<Emission, ModelError>>,
     activity: tokio::sync::watch::Sender<tokio::time::Instant>,
+    terminal_usage: TerminalUsage,
 }
 impl maka_agent_ports::model::Events for ChannelEvents {
+    fn observe_terminal_usage(&self, usage: ModelUsage) {
+        if usage != ModelUsage::default() {
+            self.terminal_usage.0.get_or_init(|| usage);
+        }
+    }
+
     fn progress(&self) {
         self.activity.send_replace(tokio::time::Instant::now());
     }
@@ -735,5 +800,6 @@ impl maka_agent_ports::model::Events for ChannelEvents {
 }
 
 pub use adapters::wire::{
-    EncodedWire, FrozenWire, SummaryWireBound, WireEncoding, WirePlan, WireSink, WireWrite,
+    ChatWirePrefix, EncodedWire, FrozenWire, SummaryWireBound, WireEncoding, WirePlan, WireSink,
+    WireWrite,
 };

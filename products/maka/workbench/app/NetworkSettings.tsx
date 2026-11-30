@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from './SettingsAnchor';
 import { SettingsSkeleton } from './Loading';
 import { inputAction } from 'nsh';
 import { tr } from './locale';
@@ -24,8 +25,8 @@ import type { ProxyProtocol } from '../../../../packages/plugin-sdk/src/generate
 import type { NetworkSettingsOwner } from './networkSettingsState.ts';
 import {
   SettingsBody,
-  SettingsButton,
   SettingsDiscard,
+  SettingsFormFooter,
   SettingsInput,
   SettingsLede,
   SettingsProblem,
@@ -40,12 +41,16 @@ const protocols: ProxyProtocol[] = ['http', 'https', 'socks5'];
 export function NetworkSettings(props: { owner: NetworkSettingsOwner }) {
   const owner = props.owner;
   return (
-    <If
-      when={!owner.discarding.asking()}
-      else={<SettingsDiscard onDiscard={owner.discarding.discard} onKeep={owner.discarding.keep} />}
-    >
+    <>
       <NetworkForm owner={owner} />
-    </If>
+      <If when={owner.discarding.asking()}>
+        <SettingsDiscard
+          name={owner.title()}
+          onDiscard={owner.discarding.discard}
+          onKeep={owner.discarding.keep}
+        />
+      </If>
+    </>
   );
 }
 
@@ -71,58 +76,59 @@ function NetworkForm(props: { owner: NetworkSettingsOwner }) {
       <SettingsBody
         footerShown={owner.dirty()}
         footer={
-          <>
-            <SettingsButton
-              label={tr('Discard')}
-              accessibilityLabel={tr('Reload network settings')}
-              tone="quiet"
-              disabled={disabled()}
-              onPress={inputAction(owner.reload, owner.action())}
-            />
-            <SettingsButton
-              label={tr('Save')}
-              accessibilityLabel={tr('Save network settings')}
-              tone="primary"
-              disabled={disabled()}
-              onPress={inputAction(owner.save, owner.action())}
-            />
-          </>
+          <SettingsFormFooter
+            section={owner.title()}
+            discard={inputAction(owner.reload, owner.action())}
+            saveLabel={tr('Save network settings')}
+            save={inputAction(owner.save, owner.action())}
+            canSave={!disabled()}
+            busy={disabled()}
+          />
         }
       >
         <SettingsLede>
           {tr('Applies to new requests. Requests already running keep their settings.')}
         </SettingsLede>
         <SettingsSection>
-          <SettingsSwitch
-            label={tr('Proxy')}
-            checked={value().proxy.enabled}
-            disabled={disabled()}
-            onPress={() =>
-              choose({ ...owner.action(), kind: 'enabled', value: !value().proxy.enabled })
-            }
-          />
-          <SettingsSelect
-            label={tr('Protocol')}
-            value={value().proxy.protocol}
-            disabled={disabled()}
-            choices={protocols.map((protocol) => ({ value: protocol, title: protocol }))}
-            change={(protocol) =>
-              choose({ ...owner.action(), kind: 'protocol', value: protocol as ProxyProtocol })
-            }
-          />
-          <SettingsInput
-            label={tr('Proxy host')}
-            description={tr('Hostname or IP address; enter the port separately.')}
-            value={value().proxy.host}
-            disabled={disabled()}
-            change={(text) => owner.edit('host', text)}
-          />
-          <SettingsInput
-            label={tr('Proxy port')}
-            value={value().port}
-            disabled={disabled()}
-            change={(text) => owner.edit('port', text)}
-          />
+          <SettingsAnchor id="proxy">
+            <SettingsSwitch
+              label={tr('Proxy')}
+              checked={value().proxy.enabled}
+              disabled={disabled()}
+              onPress={() =>
+                choose({ ...owner.action(), kind: 'enabled', value: !value().proxy.enabled })
+              }
+            />
+          </SettingsAnchor>
+          <SettingsAnchor id="protocol">
+            <SettingsSelect
+              label={tr('Protocol')}
+              value={value().proxy.protocol}
+              disabled={disabled()}
+              choices={protocols.map((protocol) => ({ value: protocol, title: protocol }))}
+              change={(protocol) =>
+                choose({ ...owner.action(), kind: 'protocol', value: protocol as ProxyProtocol })
+              }
+            />
+          </SettingsAnchor>
+          <SettingsAnchor id="proxy-host">
+            <SettingsInput
+              label={tr('Proxy host')}
+              description={tr('Hostname or IP address; enter the port separately.')}
+              value={value().proxy.host}
+              disabled={disabled()}
+              change={(text) => owner.edit('host', text)}
+            />
+          </SettingsAnchor>
+          <SettingsAnchor id="proxy-port">
+            <SettingsInput
+              label={tr('Proxy port')}
+              inputMaxWidth={120}
+              value={value().port}
+              disabled={disabled()}
+              change={(text) => owner.edit('port', text)}
+            />
+          </SettingsAnchor>
         </SettingsSection>
         <SettingsSection
           note={
@@ -133,41 +139,50 @@ function NetworkForm(props: { owner: NetworkSettingsOwner }) {
               : tr('Saving with proxy authentication disabled deletes its stored password.')
           }
         >
-          <SettingsSwitch
-            label={tr('Proxy authentication')}
-            checked={value().proxy.authEnabled}
-            disabled={disabled()}
-            onPress={() =>
-              choose({
-                ...owner.action(),
-                kind: 'authentication',
-                value: !value().proxy.authEnabled,
-              })
-            }
-          />
-          <If when={value().proxy.authEnabled}>
-            <SettingsInput
-              label={tr('Proxy username')}
-              value={value().proxy.username}
+          <SettingsAnchor
+            id="proxy-authentication"
+            includes={value().proxy.authEnabled ? [] : ['proxy-username', 'proxy-password']}
+          >
+            <SettingsSwitch
+              label={tr('Proxy authentication')}
+              checked={value().proxy.authEnabled}
               disabled={disabled()}
-              change={(text) => owner.edit('username', text)}
-            />
-            <SettingsSelect
-              label={tr('Proxy password')}
-              value={value().credential === 'replace' ? 'replace' : 'keep'}
-              disabled={disabled()}
-              choices={[
-                { value: 'keep', title: tr('Keep stored password') },
-                { value: 'replace', title: tr('Replace password') },
-              ]}
-              change={(credential) =>
+              onPress={() =>
                 choose({
                   ...owner.action(),
-                  kind: 'credential',
-                  value: credential as 'keep' | 'replace',
+                  kind: 'authentication',
+                  value: !value().proxy.authEnabled,
                 })
               }
             />
+          </SettingsAnchor>
+          <If when={value().proxy.authEnabled}>
+            <SettingsAnchor id="proxy-username">
+              <SettingsInput
+                label={tr('Proxy username')}
+                value={value().proxy.username}
+                disabled={disabled()}
+                change={(text) => owner.edit('username', text)}
+              />
+            </SettingsAnchor>
+            <SettingsAnchor id="proxy-password">
+              <SettingsSelect
+                label={tr('Proxy password')}
+                value={value().credential === 'replace' ? 'replace' : 'keep'}
+                disabled={disabled()}
+                choices={[
+                  { value: 'keep', title: tr('Keep stored password') },
+                  { value: 'replace', title: tr('Replace password') },
+                ]}
+                change={(credential) =>
+                  choose({
+                    ...owner.action(),
+                    kind: 'credential',
+                    value: credential as 'keep' | 'replace',
+                  })
+                }
+              />
+            </SettingsAnchor>
             <If when={value().credential === 'replace'}>
               <SettingsInput
                 label={tr('New password')}
@@ -180,25 +195,27 @@ function NetworkForm(props: { owner: NetworkSettingsOwner }) {
             </If>
           </If>
         </SettingsSection>
-        <SettingsSection
-          title={tr('Proxy bypass rules')}
-          note={
-            owner.snapshot()!.proxy.autoBypassDomains.length > 0
-              ? tr('Automatic bypass: {domains}', {
-                  domains: owner.snapshot()!.proxy.autoBypassDomains.join(', '),
-                })
-              : tr('One bypass rule per line. Automatic rules are retained.')
-          }
-        >
-          <SettingsTextArea
-            label={tr('Proxy bypass rules')}
-            value={value().bypass}
-            lines={5}
-            monospace
-            disabled={disabled()}
-            change={(text) => owner.edit('bypass', text)}
-          />
-        </SettingsSection>
+        <SettingsAnchor id="proxy-bypass-rules">
+          <SettingsSection
+            title={tr('Proxy bypass rules')}
+            note={
+              owner.snapshot()!.proxy.autoBypassDomains.length > 0
+                ? tr('Automatic bypass: {domains}', {
+                    domains: owner.snapshot()!.proxy.autoBypassDomains.join(', '),
+                  })
+                : tr('One bypass rule per line. Automatic rules are retained.')
+            }
+          >
+            <SettingsTextArea
+              label={tr('Proxy bypass rules')}
+              value={value().bypass}
+              lines={5}
+              monospace
+              disabled={disabled()}
+              change={(text) => owner.edit('bypass', text)}
+            />
+          </SettingsSection>
+        </SettingsAnchor>
       </SettingsBody>
     </If>
   );

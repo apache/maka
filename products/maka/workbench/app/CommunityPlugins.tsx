@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from './SettingsAnchor';
 import { cleanup, effect, openUrl, signal, View, Text, platform, reduceMotion } from 'nsh';
 import { host } from 'maka/host';
 import { Icon } from './Icon';
@@ -145,7 +146,9 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
           }}
         >
           <View style={{ flex: 1, minWidth: 0 }}>
-            <SettingsSearch label={tr('Search plugins')} value={query()} change={query.set} />
+            <SettingsAnchor id="search-plugins">
+              <SettingsSearch label={tr('Search plugins')} value={query()} change={query.set} />
+            </SettingsAnchor>
           </View>
           <SettingsButton
             label={tr('Refresh')}

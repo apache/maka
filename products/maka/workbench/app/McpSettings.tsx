@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from './SettingsAnchor';
 import { SettingsSkeleton } from './Loading';
 import type { McpSettingsOwner, McpEditor } from './mcpSettingsState';
 import { mcpLaunch, mcpDisabled } from './mcpSettingsState';
@@ -43,22 +44,21 @@ import {
 export function McpSettings(props: { owner: McpSettingsOwner }) {
   const owner = props.owner;
   return (
-    <If
-      when={!owner.discarding.asking()}
-      else={
+    <>
+      <If when={owner.editor()} else={<ServerList owner={owner} />}>
+        <ServerEditor owner={owner} />
+      </If>
+      <If when={owner.deleting() && !owner.discarding.asking()}>
+        <Removal owner={owner} />
+      </If>
+      <If when={owner.discarding.asking()}>
         <SettingsDiscard
           name={owner.editor()?.name}
           onDiscard={owner.discarding.discard}
           onKeep={owner.discarding.keep}
         />
-      }
-    >
-      <If when={!owner.deleting()} else={<Removal owner={owner} />}>
-        <If when={owner.editor()} else={<ServerList owner={owner} />}>
-          <ServerEditor owner={owner} />
-        </If>
       </If>
-    </If>
+    </>
   );
 }
 
@@ -84,70 +84,74 @@ function ServerList(props: { owner: McpSettingsOwner }) {
         <SettingsProblem retry={owner.refresh} />
       </If>
       <If when={owner.inventory()?.projectTrust}>
-        <SettingsSection title={tr('Project MCP trust')}>
-          <SettingsRow
-            label={
-              owner.inventory()!.projectTrust!.decision === 'trusted'
-                ? tr('Trusted')
-                : owner.inventory()!.projectTrust!.decision === 'declined'
-                  ? tr('Not loaded')
-                  : tr('Needs confirmation')
-            }
-            description={owner.inventory()!.projectTrust!.path}
-            trailing={
-              owner.inventory()!.projectTrust!.decision === 'trusted' ? (
-                <SettingsButton
-                  label={tr("Don't load")}
-                  disabled={disabled()}
-                  onPress={() => owner.setProjectTrust('declined')}
-                />
-              ) : (
-                <SettingsButton
-                  tone="primary"
-                  label={tr('Trust configuration')}
-                  disabled={disabled()}
-                  onPress={() => owner.setProjectTrust('trusted')}
-                />
-              )
-            }
-          />
-        </SettingsSection>
+        <SettingsAnchor id="project-mcp-trust">
+          <SettingsSection title={tr('Project MCP trust')}>
+            <SettingsRow
+              label={
+                owner.inventory()!.projectTrust!.decision === 'trusted'
+                  ? tr('Trusted')
+                  : owner.inventory()!.projectTrust!.decision === 'declined'
+                    ? tr('Not loaded')
+                    : tr('Needs confirmation')
+              }
+              description={owner.inventory()!.projectTrust!.path}
+              trailing={
+                owner.inventory()!.projectTrust!.decision === 'trusted' ? (
+                  <SettingsButton
+                    label={tr("Don't load")}
+                    disabled={disabled()}
+                    onPress={() => owner.setProjectTrust('declined')}
+                  />
+                ) : (
+                  <SettingsButton
+                    tone="primary"
+                    label={tr('Trust configuration')}
+                    disabled={disabled()}
+                    onPress={() => owner.setProjectTrust('trusted')}
+                  />
+                )
+              }
+            />
+          </SettingsSection>
+        </SettingsAnchor>
       </If>
       <If when={owner.inventory()}>
-        <SettingsSection title={tr('MCP servers')}>
-          <Each of={owner.rows()} key={(row) => `${row.location.location}:${row.entry.name}`}>
-            {(row) => (
-              <SettingsRow
-                label={row().entry.name}
-                tone={
-                  row().entry.shadowedBy || mcpDisabled(row().entry.configuration)
-                    ? 'muted'
-                    : undefined
-                }
-                description={[
-                  row().entry.shadowedBy
-                    ? tr('Overridden')
-                    : mcpDisabled(row().entry.configuration)
-                      ? tr('Disabled')
-                      : null,
-                  mcpLaunch(row().entry.configuration),
-                ]
-                  .filter(Boolean)
-                  .join(' · ')}
-                accessibilityLabel={tr('Edit MCP server {name} at {path}', {
-                  name: row().entry.name,
-                  path: row().location.path,
-                })}
-                opens
-                disabled={disabled()}
-                onPress={() => owner.open(row())}
-              />
-            )}
-          </Each>
-          <If when={!owner.rows().length}>
-            <SettingsRow label={tr('No MCP servers found.')} tone="muted" />
-          </If>
-        </SettingsSection>
+        <SettingsAnchor id="mcp-servers">
+          <SettingsSection title={tr('MCP servers')}>
+            <Each of={owner.rows()} key={(row) => `${row.location.location}:${row.entry.name}`}>
+              {(row) => (
+                <SettingsRow
+                  label={row().entry.name}
+                  tone={
+                    row().entry.shadowedBy || mcpDisabled(row().entry.configuration)
+                      ? 'muted'
+                      : undefined
+                  }
+                  description={[
+                    row().entry.shadowedBy
+                      ? tr('Overridden')
+                      : mcpDisabled(row().entry.configuration)
+                        ? tr('Disabled')
+                        : null,
+                    mcpLaunch(row().entry.configuration),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                  accessibilityLabel={tr('Edit MCP server {name} at {path}', {
+                    name: row().entry.name,
+                    path: row().location.path,
+                  })}
+                  opens
+                  disabled={disabled()}
+                  onPress={() => owner.open(row())}
+                />
+              )}
+            </Each>
+            <If when={!owner.rows().length}>
+              <SettingsRow label={tr('No MCP servers found.')} tone="muted" />
+            </If>
+          </SettingsSection>
+        </SettingsAnchor>
       </If>
     </SettingsBody>
   );
@@ -327,7 +331,7 @@ function ServerEditor(props: { owner: McpSettingsOwner }) {
             })}
             tone="danger"
             disabled={disabled()}
-            onPress={() => owner.deleting.set(original()!)}
+            onPress={() => owner.confirmDelete(original()!)}
           />
         </SettingsSection>
       </If>
@@ -400,11 +404,12 @@ function Removal(props: { owner: McpSettingsOwner }) {
     <SettingsConfirm
       title={tr('Delete MCP server {name}?', { name: row().entry.name })}
       body={row().location.path}
+      error={owner.error()}
       confirm={tr('Delete')}
       destructive
       disabled={owner.busy() || owner.loading()}
       onConfirm={() => owner.remove(row())}
-      onCancel={() => owner.back()}
+      onCancel={owner.cancelDelete}
     />
   );
 }

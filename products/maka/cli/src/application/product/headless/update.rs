@@ -37,12 +37,28 @@ pub(in super::super) async fn synchronize(
     store: &RootStore,
     apply: bool,
 ) -> Result<Outcome, HostError> {
+    synchronize_loaded_deployment(store, apply, None).await
+}
+
+pub(super) async fn synchronize_loaded_deployment(
+    store: &RootStore,
+    apply: bool,
+    preloaded: Option<&maka_event_log::applications::LoadedDeployment>,
+) -> Result<Outcome, HostError> {
     let record = store
         .application_launch()
         .await?
         .ok_or("public Host selection missing")?;
-    let current = store.load_application(record.deployment).await?;
-    let base = if let (Some(pending), Some(current)) = (&record.pending, &current) {
+    let reused = preloaded.filter(|loaded| {
+        record.pending.is_none() && loaded.source().reference.deployment == record.deployment
+    });
+    let owned_current = if reused.is_some() {
+        None
+    } else {
+        store.load_application(record.deployment).await?
+    };
+    let current = reused.or(owned_current.as_ref());
+    let base = if let (Some(pending), Some(current)) = (&record.pending, current) {
         let preparation: Preparation = serde_json::from_slice(pending)?;
         let mut reference = current.source().reference.clone();
         reference.revision = preparation.expected_revision.max(1);
@@ -70,13 +86,13 @@ pub(in super::super) async fn preview(
     } else {
         None
     };
-    synchronize_loaded(None, record, current, base).await
+    synchronize_loaded(None, record, current.as_ref(), base).await
 }
 
 async fn synchronize_loaded(
     apply: Option<&RootStore>,
     record: Launch,
-    current: Option<maka_event_log::applications::LoadedDeployment>,
+    current: Option<&maka_event_log::applications::LoadedDeployment>,
     base: Option<maka_event_log::applications::LoadedDeployment>,
 ) -> Result<Outcome, HostError> {
     let selection: Selection = serde_json::from_value(record.configuration.clone())?;
@@ -85,7 +101,7 @@ async fn synchronize_loaded(
         let preparation: Preparation = serde_json::from_slice(pending)?;
         let packages = launch::decode_packages(preparation.packages.clone())?;
         validate_target(&preparation.input, &packages)?;
-        let previous = check_pending(current.as_ref(), base.as_ref(), &preparation, &packages)?;
+        let previous = check_pending(current, base.as_ref(), &preparation, &packages)?;
         let initializing = preparation.expected_revision == 0;
         let mut outcome = Outcome {
             scope: if initializing {
@@ -128,17 +144,16 @@ async fn synchronize_loaded(
         }
         return Ok(outcome);
     }
+    let loaded = current.ok_or("public Host source missing")?;
+    if !loaded.source().remote_exports.is_empty() {
+        return Err("public Host source cannot use remote observations".into());
+    }
     let version = super::super::bundle_fingerprint()?;
+    if baseline::is_current(&loaded.source().input, loaded.packages(), &version)? {
+        return finish_unchanged(apply, &record, loaded).await;
+    }
     let (packages, authoring) = tokio::task::spawn_blocking(super::super::load_product).await??;
-    synchronize_loaded_packages(
-        apply,
-        record,
-        current.ok_or("public Host source missing")?,
-        packages,
-        &authoring,
-        &version,
-    )
-    .await
+    synchronize_loaded_packages(apply, record, loaded, packages, &authoring, &version).await
 }
 
 /// Read the ordinary management query through the live Host, never its database.
@@ -249,8 +264,6 @@ pub(crate) async fn live_update_available(
         return Err("Host management read returned another deployment".into());
     }
     let version = super::super::bundle_fingerprint()?;
-    let (packages, _) = tokio::task::spawn_blocking(super::super::load_product).await??;
-    let replacements = bundled_replacements(&packages)?;
     if let Some(base) = &metadata.source.input.base
         && base.package.id == baseline::ID
     {
@@ -276,6 +289,8 @@ pub(crate) async fn live_update_available(
         }
         return Ok(false);
     }
+    let (packages, _) = tokio::task::spawn_blocking(super::super::load_product).await??;
+    let replacements = bundled_replacements(&packages)?;
 
     if pins(&metadata.source.input)
         .values()
@@ -380,18 +395,34 @@ async fn live_plan_needs_update(
     }
 }
 
+async fn finish_unchanged(
+    apply: Option<&RootStore>,
+    record: &Launch,
+    loaded: &maka_event_log::applications::LoadedDeployment,
+) -> Result<Outcome, HostError> {
+    let (_, changes) = super::launch_update_unchanged(loaded, &record.configuration)?;
+    let changed = !changes.is_empty();
+    let mut outcome = Outcome {
+        scope: Scope::SelectedPackages,
+        changed,
+        changes,
+        ..Default::default()
+    };
+    if let Some(store) = apply {
+        super::publication::synchronize(store, loaded).await?;
+        outcome.applied = outcome.changed;
+    }
+    Ok(outcome)
+}
+
 async fn synchronize_loaded_packages(
     apply: Option<&RootStore>,
     record: Launch,
-    loaded: maka_event_log::applications::LoadedDeployment,
+    loaded: &maka_event_log::applications::LoadedDeployment,
     bundled: BTreeMap<String, Package>,
     source: &str,
     release: &str,
 ) -> Result<Outcome, HostError> {
-    if !loaded.source().remote_exports.is_empty() {
-        return Err("public Host source cannot use remote observations".into());
-    }
-    validate_target(&loaded.source().input, loaded.packages())?;
     let replacements = bundled_replacements(&bundled)?;
     let mut available = BTreeMap::new();
     for package in loaded.packages().iter().chain(bundled.values()) {
@@ -430,19 +461,7 @@ async fn synchronize_loaded_packages(
         ..Default::default()
     };
     if !outcome.changed {
-        let target = PreparedApplication::new(
-            loaded.source().input.clone(),
-            loaded.source().remote_exports.clone(),
-            loaded.packages().to_vec(),
-        )?;
-        let (_, changes) = super::launch_update(&loaded, &target, &record.configuration)?;
-        outcome.changed = !changes.is_empty();
-        outcome.changes.extend(changes);
-        if let Some(store) = apply {
-            super::publication::synchronize(store, &loaded).await?;
-            outcome.applied = outcome.changed;
-        }
-        return Ok(outcome);
+        return finish_unchanged(apply, &record, loaded).await;
     }
     let mut old_required: BTreeSet<_> = loaded
         .plan()
@@ -466,7 +485,7 @@ async fn synchronize_loaded_packages(
     let target = PreparedApplication::new(next, vec![], packages)?;
     outcome
         .changes
-        .extend(super::launch_update(&loaded, &target, &record.configuration)?.1);
+        .extend(super::launch_update(loaded, &target, &record.configuration)?.1);
     if let Some(store) = apply {
         let preparation = Preparation {
             expected_revision: loaded.source().reference.revision,

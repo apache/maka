@@ -31,6 +31,7 @@ mount(() => {
     desktopPermissionSettings: async () => ({
       supported: true,
       application: 'Maka Dev',
+      bundlePath: '/Applications/Maka Dev.app',
       canReveal: true,
       canRestart: true,
       microphone,

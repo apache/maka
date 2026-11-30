@@ -39,6 +39,15 @@ pub(crate) fn remember_executable() {
 // Set only after the ordinary Quit path accepted the request.
 pub(crate) static RESTARTING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static DIRECT_LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn enable_direct_relaunch() {
+    DIRECT_LAUNCH.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn launcher_supported() -> bool {
+    std::env::var(maka_updater::RELAUNCH_SUPPORTED_ENV).as_deref() == Ok("1")
+}
 
 pub(crate) fn restart(call: Sender<Result<(), String>>, updater: Arc<crate::updater::Controller>) {
     use nsh_platform_macos::objc2::MainThreadMarker;
@@ -64,6 +73,6 @@ pub(crate) fn restart(call: Sender<Result<(), String>>, updater: Arc<crate::upda
 }
 
 pub(crate) fn supported() -> bool {
-    std::env::var(maka_updater::RELAUNCH_SUPPORTED_ENV).as_deref() == Ok("1")
+    (launcher_supported() || DIRECT_LAUNCH.load(std::sync::atomic::Ordering::Acquire))
         && executable_identity().is_some_and(|id| STARTED_EXECUTABLE.get() == Some(&id))
 }

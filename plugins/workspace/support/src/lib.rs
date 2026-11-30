@@ -520,7 +520,15 @@ pub fn open_workspace_observation_sync(
         }
         path.as_path()
     };
-    if !roots.iter().any(|root| root.validate(authorized).is_ok()) {
+    let matched = if selected.worktree.is_some() {
+        roots.iter().any(|root| root.validate(authorized).is_ok())
+    } else {
+        roots
+            .iter()
+            .filter(|root| authorized.starts_with(root.directory.path()))
+            .any(|root| root.validate(authorized).is_ok())
+    };
+    if !matched {
         return Err("agent_workspace_unavailable".into());
     }
     Ok((path, directory, identity))

@@ -43,6 +43,8 @@ mod output;
 mod route;
 mod usage;
 
+pub use output::fixed_thinking_tokens;
+
 pub const ID: &str = "maka.providers";
 
 /// Catalog metadata and configured execution choices remain distinct: `info`

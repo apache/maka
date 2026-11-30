@@ -121,6 +121,11 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   surface copies share the submission queue with surface and readback draws.
   Apple and Windows surface pools keep frames that finish during collection
   when they are newer than the selected frame.
+  `ShaderView::set_size` synchronously retires displayed/in-flight frames and
+  active transitions on zero-area collapse, keeps collapsed and idle
+  transitions off the frame clock, and platform layout hooks clear displayed
+  surfaces and child masks immediately (including UIKit and desktop root
+  resizes for screen shaders).
 - **iOS keyboard geometry:** `nsh-platform-ios` ignores floating or undocked
   keyboard frames that leave the bottom edge clear when the docked guide covers
   only the safe area. Animated updates start from the notification's end
@@ -144,6 +149,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   fits the byte budget, even past the view-sized long-edge limit.
 
 ## Maintenance and verification
+
+On macOS, a queued window resignation captures the close-on-blur policy at the
+time focus was lost and rechecks the current policy and key window at delivery.
 
 The Web mouse fixtures use upstream's pointer metadata assertions (#3566).
 AppKit's local `menu_labels`, `menu_lifetime` and `text_view_selection` tests

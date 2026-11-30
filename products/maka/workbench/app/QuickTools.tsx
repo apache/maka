@@ -20,7 +20,17 @@
 // The quick tools as one model, which the launcher and Settings › Quick tools both show: the same
 // commands and the same pages, so a change in one is the change in the other.
 
-import { cleanup, keymap, signal, Storage, View, type JSX, type Signal } from 'nsh';
+import {
+  cleanup,
+  keymap,
+  platform,
+  signal,
+  Storage,
+  Scroll,
+  View,
+  type JSX,
+  type Signal,
+} from 'nsh';
 import type {
   UiContributionRef,
   UiRuntime,
@@ -31,9 +41,14 @@ import {
   type SettingsPageInput,
   type SettingsPageNavigation,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import { SettingsAnchor } from './SettingsAnchor';
+import { settingsItems } from './settingsSearchCatalog';
+import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
+import { createSettingsList } from './settingsList';
+import { C } from './ui';
 import { PluginIcon } from './PluginIcon';
 import { sameValue } from '../../../../plugins/shared/value';
-import { localizedPresentation, tr } from './locale';
+import { localizedPresentation, searchLabels, tr } from './locale';
 import { contributionTitle } from './plugins/context';
 import {
   CommandSettings,
@@ -51,7 +66,7 @@ import {
   SettingsSection,
   SettingsSwitch,
   SettingsSwitchControl,
-  settingsGutter,
+  settingsColumnStyle,
   settingsInset,
 } from './SettingsPage';
 import { errorText, renderText } from './text';
@@ -239,7 +254,66 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
   };
 }
 
-/** One tool's settings: its commands' aliases and shortcuts, then its plugin's page, if any. */
+export function quickSettingsItems(quick: QuickTools): SettingsSearchItem[] {
+  const rows: SettingsSearchItem[] = [
+    {
+      id: 'enabled',
+      title: tr('Turn on quick tools'),
+      keywords: [...searchLabels('Turn on quick tools'), 'quick tools', '快捷工具'],
+    },
+    {
+      id: 'shortcut',
+      title: tr('Quick launcher'),
+      keywords: [...searchLabels('Quick launcher'), 'shortcut', 'hotkey', '启动快捷键', '快捷键'],
+    },
+  ];
+  const entries = quick.entries();
+  for (const tool of quick.tools()) {
+    const title = quick.title(tool);
+    const child = (anchor: string | null) => JSON.stringify([tool.key, anchor]);
+    const presentation = tool.instance.presentation;
+    const names = [
+      quickPluginName(tool),
+      tool.instance.package.id,
+      tool.id,
+      presentation?.displayName ?? '',
+      ...Object.values(presentation?.localizations ?? {}).map(
+        (locale) => locale?.displayName ?? '',
+      ),
+    ];
+    rows.push({ id: child(null), title, keywords: names });
+    const page = quick.page(tool);
+    const pluginItems = page && quick.runtime.settingsSearch?.(page);
+    for (const item of pluginItems?.length
+      ? pluginItems
+      : settingsItems(tool.instance.package.id.replace(/^maka\./, ''))) {
+      rows.push({
+        ...item,
+        id: child(item.id),
+        group: title,
+        keywords: [...item.keywords, ...names],
+      });
+    }
+    for (const item of entries.filter((entry) => entry.tool.key === tool.key)) {
+      rows.push({
+        id: child(item.key),
+        title: item.entry.title,
+        group: title,
+        keywords: [
+          ...names,
+          ...item.entry.keywords,
+          'shortcut',
+          'alias',
+          '快捷键',
+          '别名',
+          quick.commands.choice(item.key)?.alias ?? '',
+        ],
+      });
+    }
+  }
+  return rows;
+}
+
 export function QuickToolSettings(props: {
   quick: QuickTools;
   tool: UiContributionRef;
@@ -248,12 +322,14 @@ export function QuickToolSettings(props: {
   attach(navigation: SettingsPageNavigation): () => void;
 }): JSX.Element {
   const { quick } = props;
+  const terminal = platform.idiom === 'terminal';
   const entries = () => quick.entries().filter((item) => item.tool.key === props.tool.key);
   const page = () => quick.page(props.tool);
+  const hasConversationSync = () => conversationTool(props.tool);
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
-      <If when={conversationTool(props.tool)}>
-        <View style={{ paddingHorizontal: settingsGutter }}>
+      <If when={hasConversationSync()}>
+        <View style={{ ...settingsColumnStyle(), paddingTop: terminal ? 0 : 12 }}>
           <SettingsSection>
             <SettingsSwitch
               label={tr('Save new quick questions to conversations')}
@@ -267,17 +343,31 @@ export function QuickToolSettings(props: {
         </View>
       </If>
       <If when={entries().length > 0}>
-        <View style={{ paddingHorizontal: settingsGutter, paddingBottom: 24 }}>
-          <CommandSettings
-            entries={entries()}
-            all={quick.entries()}
-            commands={quick.commands}
-            recording={props.recording}
-          />
-        </View>
+        <Scroll
+          style={{ maxHeight: page() ? '50%' : '100%', flexShrink: 1 }}
+          contentStyle={{
+            paddingTop: terminal ? 0 : hasConversationSync() ? 24 : 12,
+            paddingBottom: terminal ? 0 : page() ? 12 : 40,
+          }}
+        >
+          <View style={settingsColumnStyle()}>
+            <CommandSettings
+              entries={entries()}
+              all={quick.entries()}
+              commands={quick.commands}
+              recording={props.recording}
+            />
+          </View>
+        </Scroll>
       </If>
       <If when={quick.commands.failure() !== null}>
-        <View style={{ paddingHorizontal: settingsGutter, paddingBottom: 12 }}>
+        <View
+          style={{
+            ...settingsColumnStyle(),
+            paddingTop: terminal ? 0 : 12,
+            paddingBottom: terminal ? 0 : 12,
+          }}
+        >
           <SettingsProblem
             message={renderText(
               errorText(quick.commands.failure(), 'Could not load or save quick tool settings.'),
@@ -330,11 +420,21 @@ export function createToolNavigation() {
 export function QuickToolsSettings(props: {
   quick: QuickTools;
   input: SettingsPageInput | undefined;
+  initialTool?: UiContributionRef | null;
+  exitTool?: (() => void) | undefined;
 }): JSX.Element {
   const { quick } = props;
-  const selected = signal<UiContributionRef | null>(null);
+  const selected = signal<UiContributionRef | null>(props.initialTool ?? null);
   const tool = createToolNavigation();
-  const close = () => tool.leave(() => selected.set(null));
+  const list = createSettingsList(
+    () => quick.tools().map((item) => item.key),
+    () => !selected() && quick.enabled() && !tool.recording(),
+  );
+  const open = (item: UiContributionRef) => {
+    list.select(item.key);
+    selected.set(item);
+  };
+  const close = () => tool.leave(props.exitTool ?? (() => selected.set(null)));
   const parent = props.input?.settings;
   if (parent)
     cleanup(
@@ -343,6 +443,23 @@ export function QuickToolsSettings(props: {
           selected() === null
             ? tr('Quick tools')
             : (tool.inner()?.title() ?? quick.title(selected()!)),
+        recording: () => tool.recording() !== null,
+        returnToRoot: () => selected.set(null),
+        revealTarget(id) {
+          tool.recording.set(null);
+          if (id === 'enabled' || id === 'shortcut' || !quick.enabled()) {
+            selected.set(null);
+            return !quick.enabled() ? 'enabled' : id;
+          }
+          const [key, anchor] = JSON.parse(id) as [string, string | null];
+          const next = quick.tools().find((item) => item.key === key);
+          if (!next || !quick.configurable(next)) {
+            selected.set(null);
+            return key;
+          }
+          open(next);
+          return anchor;
+        },
         nested: () => selected() !== null,
         navigation: () =>
           selected() === null ? '' : `${selected()!.key}/${tool.inner()?.navigation() ?? ''}`,
@@ -380,31 +497,39 @@ export function QuickToolsSettings(props: {
     <If
       when={selected() === null}
       else={
-        <QuickToolSettings
-          quick={quick}
-          tool={selected()!}
-          recording={tool.recording}
-          attach={tool.attach}
-        />
+        <Each of={selected() ? [selected()!] : []} key={(item) => item.key}>
+          {(item) => (
+            <QuickToolSettings
+              quick={quick}
+              tool={item()}
+              recording={tool.recording}
+              attach={tool.attach}
+            />
+          )}
+        </Each>
       }
     >
       <SettingsBody>
         <SettingsSection>
-          <SettingsSwitch
-            label={tr('Turn on quick tools')}
-            description={tr(
-              'Press {shortcut} anywhere to open the quick launcher, with its tools, commands and Maka Bot. Still being refined.',
-              { shortcut: keymap.label(quick.commands.launcher()) },
-            )}
-            checked={quick.enabled()}
-            onPress={() => quick.setEnabled(!quick.enabled())}
-          />
-          <If when={quick.enabled()}>
-            <LauncherShortcutRow
-              all={quick.entries()}
-              commands={quick.commands}
-              recording={tool.recording}
+          <SettingsAnchor id="enabled">
+            <SettingsSwitch
+              label={tr('Turn on quick tools')}
+              description={tr(
+                'Press {shortcut} anywhere to open the quick launcher, with its tools, commands and Maka Bot. Still being refined.',
+                { shortcut: keymap.label(quick.commands.launcher()) },
+              )}
+              checked={quick.enabled()}
+              onPress={() => quick.setEnabled(!quick.enabled())}
             />
+          </SettingsAnchor>
+          <If when={quick.enabled()}>
+            <SettingsAnchor id="shortcut">
+              <LauncherShortcutRow
+                all={quick.entries()}
+                commands={quick.commands}
+                recording={tool.recording}
+              />
+            </SettingsAnchor>
           </If>
         </SettingsSection>
         <If when={quick.failure() !== null || quick.commands.failure() !== null}>
@@ -424,51 +549,69 @@ export function QuickToolsSettings(props: {
               { shortcut: keymap.label('mod+,') },
             )}
           >
-            <Each of={quick.tools()} key={(item: UiContributionRef) => item.key}>
-              {(item) => (
-                <If
-                  when={quick.configurable(item())}
-                  else={
-                    <SettingsSwitch
-                      label={quick.title(item())}
-                      leading={mark(item())}
-                      checked={quick.toolEnabled(item())}
-                      disabled={!quick.ready()}
-                      onPress={() => quick.toggleTool(item())}
-                    />
-                  }
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                    <RowLine />
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <SettingsRow
-                        label={quick.title(item())}
-                        leading={mark(item())}
-                        description={summary(item()) || undefined}
-                        opens
-                        line={false}
-                        onPress={() => selected.set(item())}
-                      />
-                    </View>
+            <View ref={list.root} focusable>
+              <Each of={quick.tools()} key={(item: UiContributionRef) => item.key}>
+                {(item) => (
+                  <SettingsAnchor id={item().key} onReveal={() => list.focus(item().key)}>
                     <View
+                      ref={(node) =>
+                        list.row(item().key, node, () => {
+                          if (quick.configurable(item())) open(item());
+                          else if (quick.ready()) quick.toggleTool(item());
+                        })
+                      }
+                      focusable
+                      onFocus={() => list.select(item().key)}
                       style={{
-                        paddingHorizontal: settingsInset,
-                        alignSelf: 'stretch',
-                        alignItems: 'center',
-                        justifyContent: 'center',
+                        backgroundColor: list.active() === item().key ? C.raised : undefined,
                       }}
                     >
-                      <SettingsSwitchControl
-                        accessibilityLabel={quick.title(item())}
-                        checked={quick.toolEnabled(item())}
-                        disabled={!quick.ready()}
-                        onChange={() => quick.toggleTool(item())}
-                      />
+                      <If
+                        when={quick.configurable(item())}
+                        else={
+                          <SettingsSwitch
+                            label={quick.title(item())}
+                            leading={mark(item())}
+                            checked={quick.toolEnabled(item())}
+                            disabled={!quick.ready()}
+                            onPress={() => quick.toggleTool(item())}
+                          />
+                        }
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                          <RowLine />
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <SettingsRow
+                              label={quick.title(item())}
+                              leading={mark(item())}
+                              description={summary(item()) || undefined}
+                              opens
+                              line={false}
+                              onPress={() => open(item())}
+                            />
+                          </View>
+                          <View
+                            style={{
+                              paddingHorizontal: settingsInset,
+                              alignSelf: 'stretch',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                          >
+                            <SettingsSwitchControl
+                              accessibilityLabel={quick.title(item())}
+                              checked={quick.toolEnabled(item())}
+                              disabled={!quick.ready()}
+                              onChange={() => quick.toggleTool(item())}
+                            />
+                          </View>
+                        </View>
+                      </If>
                     </View>
-                  </View>
-                </If>
-              )}
-            </Each>
+                  </SettingsAnchor>
+                )}
+              </Each>
+            </View>
             <If when={quick.tools().length === 0}>
               <SettingsRow label={tr('No quick tools to set up.')} tone="muted" />
             </If>

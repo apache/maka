@@ -249,6 +249,9 @@ impl Lane {
         } else {
             "openai"
         };
+        if request.provider_options.is_null() {
+            request.provider_options = serde_json::json!({});
+        }
         let Some(options) = request.provider_options.as_object_mut() else {
             return 0;
         };

@@ -31,7 +31,9 @@ mod chat_source;
 mod frozen;
 mod responses;
 pub(super) mod source;
-pub use frozen::{EncodedWire, FrozenWire, SummaryWireBound, WirePlan, WireSink, WireWrite};
+pub use frozen::{
+    ChatWirePrefix, EncodedWire, FrozenWire, SummaryWireBound, WirePlan, WireSink, WireWrite,
+};
 
 fn effective_options(provider: &ProviderConfig, options: &Value) -> Result<Value, ModelError> {
     let mut options = options.clone();

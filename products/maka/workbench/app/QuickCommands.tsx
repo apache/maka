@@ -42,6 +42,9 @@ import {
   type CommandChoices,
 } from './quick-commands';
 import { SettingsButton, SettingsInlineInput, SettingsRow, SettingsSection } from './SettingsPage';
+import { SettingsAnchor } from './SettingsAnchor';
+import { createSettingsList } from './settingsList';
+import type { InputRef } from 'nsh';
 import { C, lineWidth, radius } from './ui';
 
 const KEY = 'maka.quick-launcher.commands';
@@ -199,12 +202,14 @@ function ShortcutRecorder(props: {
 }
 
 function CommandRow(props: {
+  list: ReturnType<typeof createSettingsList>;
   item: ToolEntry;
   all: readonly ToolEntry[];
   commands: Commands;
   recording: Signal<string | null>;
 }) {
   const { item, commands } = props;
+  let aliasInput: InputRef | undefined;
   const alias = signal(commands.choice(item.key)?.alias ?? '');
   const problem = signal<string | null>(null);
   const holder = (taken: (choice: CommandChoice | undefined) => boolean) =>
@@ -237,31 +242,49 @@ function CommandRow(props: {
   };
   const shortcut = () => commands.choice(item.key)?.shortcut;
   return (
-    <SettingsRow
-      label={item.entry.title}
-      status={problem() ?? commands.shortcutProblem(shortcut())}
-      trailing={
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, width: 300 }}>
-          <SettingsInlineInput
-            label={tr('Alias')}
-            // The first keyword is the built-in alias, until the user gives their own.
-            placeholder={item.entry.keywords[0]}
-            value={alias()}
-            change={changeAlias}
-          />
-          <ShortcutRecorder
-            shortcut={shortcut()}
-            recording={props.recording() === item.key}
-            start={() => {
-              problem.set(null);
-              props.recording.set(item.key);
-            }}
-            record={record}
-            clear={() => commands.choose(item.key, { shortcut: null })}
-          />
-        </View>
-      }
-    />
+    <SettingsAnchor id={item.key} onReveal={() => props.list.focus(item.key)}>
+      <View
+        focusable
+        ref={(node) => props.list.row(item.key, node, () => aliasInput?.focus())}
+        onFocus={() => props.list.select(item.key)}
+        style={{ backgroundColor: props.list.active() === item.key ? C.raised : undefined }}
+      >
+        <SettingsRow
+          label={item.entry.title}
+          status={problem() ?? commands.shortcutProblem(shortcut())}
+          trailing={
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, width: 300 }}>
+              <SettingsInlineInput
+                ref={(node) => {
+                  aliasInput = node;
+                  cleanup(
+                    keymap.bind('escape', () => props.list.focus(item.key), {
+                      within: node,
+                      when: 'always',
+                    }),
+                  );
+                }}
+                label={tr('Alias')}
+                // The first keyword is the built-in alias, until the user gives their own.
+                placeholder={item.entry.keywords[0]}
+                value={alias()}
+                change={changeAlias}
+              />
+              <ShortcutRecorder
+                shortcut={shortcut()}
+                recording={props.recording() === item.key}
+                start={() => {
+                  problem.set(null);
+                  props.recording.set(item.key);
+                }}
+                record={record}
+                clear={() => commands.choose(item.key, { shortcut: null })}
+              />
+            </View>
+          }
+        />
+      </View>
+    </SettingsAnchor>
   );
 }
 
@@ -272,24 +295,31 @@ export function CommandSettings(props: {
   commands: Commands;
   recording: Signal<string | null>;
 }): JSX.Element {
+  const list = createSettingsList(
+    () => props.entries.map((item) => item.key),
+    () => !props.recording(),
+  );
   return (
-    <SettingsSection
-      title={tr('Commands')}
-      note={tr(
-        'A shortcut runs the command from any app. Typing the alias finds it; left empty, the built-in alias is used.',
-      )}
-    >
-      <Each of={props.entries} key={(item: ToolEntry) => item.key}>
-        {(item) => (
-          <CommandRow
-            item={item()}
-            all={props.all}
-            commands={props.commands}
-            recording={props.recording}
-          />
+    <View ref={list.root} focusable>
+      <SettingsSection
+        title={tr('Commands')}
+        note={tr(
+          'A shortcut runs the command from any app. Typing the alias finds it; left empty, the built-in alias is used.',
         )}
-      </Each>
-    </SettingsSection>
+      >
+        <Each of={props.entries} key={(item: ToolEntry) => item.key}>
+          {(item) => (
+            <CommandRow
+              list={list}
+              item={item()}
+              all={props.all}
+              commands={props.commands}
+              recording={props.recording}
+            />
+          )}
+        </Each>
+      </SettingsSection>
+    </View>
   );
 }
 

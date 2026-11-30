@@ -137,6 +137,111 @@ async fn preview_evidence_keeps_an_observed_part_visible_at_its_original_cut() -
     Ok(())
 }
 
+#[tokio::test]
+async fn replan_history_respects_cut_and_reuses_consumed_request() -> TestResult<()> {
+    use maka_agent_facts::history_snapshot::RequestSource;
+
+    let mut rig = Rig::new()?;
+    let result = AssertUnwindSafe(async {
+        let session = rig.start().await?;
+        rig.assemble(&session).await?;
+        let driver = rig.driver.as_ref().unwrap();
+        let run = driver.access.execution().run_id;
+        let (original, attempt) = rig.record_model_reply(Preparation::Initial, None).await?;
+        let history = &driver.model()?.history;
+        let before = history.capture().await?;
+
+        let view = driver.state.frontier(run).await?;
+        let mut replan = driver
+            .model()?
+            .prepare_step(
+                &view,
+                Preparation::Initial,
+                driver,
+                PrepareStepFor::Publication,
+            )
+            .await?;
+        assert_eq!(replan.request.source_digest, original.source_digest);
+        let blocker = BlockerId::new();
+        let evidence = view.spec.input.clone();
+        rig.append(
+            vec![
+                Fact::Blocked {
+                    blocker,
+                    reason: BlockerKind::UnsupportedProtocol {
+                        protocol: "test-replan".into(),
+                        version: 1,
+                    },
+                },
+                Fact::RiskAdjudicated {
+                    blocker,
+                    decision: RiskDecision::AuthorizeReplan {
+                        evidence: evidence.clone(),
+                    },
+                    scope: RiskActionScope::ModelReplan {
+                        attempt,
+                        base_step: original.step,
+                    },
+                },
+            ],
+            vec![],
+        )
+        .await?;
+        let adjudicated = history.capture().await?;
+
+        // Give the frozen replan a distinct source cut to observe which base replay selects.
+        let source = ContentBlob::json(&RequestSource {
+            cut: before.clone(),
+            current: before.clone(),
+            current_revision: view.revision,
+        })?;
+        replan.request.source_capture = source.reference().clone();
+        replan.request.source_digest = before.digest.clone();
+        replan.request.projection = None;
+        replan.request.adjudications = vec![AdjudicationBasis { blocker, evidence }];
+        let request = ContentBlob::json(&replan.request)?;
+        replan.contents.extend([source, request.clone()]);
+        rig.append(
+            vec![Fact::StepPrepared {
+                step: replan.request.step,
+                request: request.reference().clone(),
+                adjudications: vec![blocker],
+            }],
+            replan.contents,
+        )
+        .await?;
+
+        assert!(!history.has_risk_adjudication(&before, run).await?);
+        for (view, expected) in [
+            (
+                history.view_at(&adjudicated, run).await?,
+                &original.source_digest,
+            ),
+            (driver.state.frontier(run).await?, &before.digest),
+        ] {
+            let next = driver
+                .model()?
+                .prepare_step(
+                    &view,
+                    Preparation::Initial,
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            assert_eq!(&next.request.source_digest, expected);
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.finish().await;
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 fn package(
     id: &str,
     definition: NativeDefinition,
@@ -558,6 +663,8 @@ impl Rig {
                 "recall",
                 "changeMemory",
                 "reconcileMemories",
+                "extractMemories",
+                "rememberConversation",
                 "pendingMemories",
                 "presets",
                 "preset",
@@ -590,8 +697,6 @@ impl Rig {
                 "historyImages",
                 "tools",
                 "predictNextMessage",
-                "generateRecap",
-                "recap",
                 "changeSession",
                 "askQuickQuestion",
                 "import",
@@ -610,6 +715,9 @@ impl Rig {
                 "editQueue",
                 "openBot",
                 "botOutbox",
+                "watchBotOutbox",
+                "markBotRead",
+                "catalog",
                 "watchWorkerProgress",
                 "sessionList",
                 "sessionRead",
@@ -642,8 +750,10 @@ impl Rig {
                 "memorySource",
                 "changeMemory",
                 "history",
+                "watch",
                 "historyRequests",
                 "observe",
+                "watch",
                 "send",
                 "work",
                 "source",
@@ -1155,6 +1265,15 @@ impl Rig {
         &self,
         mode: maka_agent_engine::ports::Preparation,
     ) -> TestResult<(RequestSpec, ModelAttemptId, UnixMillis)> {
+        self.record_model_request_for(mode, PrepareStepFor::Publication)
+            .await
+    }
+
+    async fn record_model_request_for(
+        &self,
+        mode: maka_agent_engine::ports::Preparation,
+        target: PrepareStepFor,
+    ) -> TestResult<(RequestSpec, ModelAttemptId, UnixMillis)> {
         let driver = self.driver.as_ref().unwrap();
         let view = driver
             .state
@@ -1162,7 +1281,7 @@ impl Rig {
             .await?;
         let mut prepared = driver
             .model()?
-            .prepare_step(&view, mode, driver, PrepareStepFor::Publication)
+            .prepare_step(&view, mode, driver, target)
             .await?;
         let request = &prepared.request;
         let body = ContentBlob::json(request)?;
@@ -5312,6 +5431,7 @@ mod model_recovery {
 
         for same_adapter in [true, false] {
             let mut rig = Rig::new()?;
+            rig.model_overrides = json!({"llama3.2":{"apiProtocol":"openai-chat-completions"}});
             let session = rig.start().await?;
             rig.assemble_model(
                 &session,
@@ -5326,13 +5446,15 @@ mod model_recovery {
             let driver = rig.driver.as_ref().unwrap();
             let run = driver.access.execution().run_id;
             let view = driver.state.frontier(run).await?;
+            let model = driver.model()?;
+            let before = model.history.capture().await?;
             let mut prepared = driver
                 .model()?
                 .prepare_step(
                     &view,
                     Preparation::Initial,
                     driver,
-                    PrepareStepFor::Publication,
+                    PrepareStepFor::Dispatch,
                 )
                 .await?;
             let step = prepared.request.step;
@@ -5347,6 +5469,32 @@ mod model_recovery {
                 prepared.contents,
             )
             .await?;
+            // Dispatch must rebuild the wire from the durable bytes after losing the live arena.
+            prepared
+                .prompt
+                .ok_or("live dispatch prompt missing")?
+                .close()
+                .await?;
+            let frozen: Value = serde_json::from_slice(
+                &driver.state.content(run, prepared.request.request).await?,
+            )?;
+            let denied = model
+                .history
+                .verify_prompt_refs(
+                    &before,
+                    run,
+                    &serde_json::from_value(frozen["prompt"].clone())?,
+                    &serde_json::from_value::<Vec<_>>(frozen["promptChunks"].clone())?,
+                )
+                .await;
+            assert!(
+                matches!(
+                    denied,
+                    Err(maka_event_log::StoreError::InvalidTransition(ref message))
+                        if message == "content is not owned by this Run within the captured source cut"
+                ),
+                "{denied:?}"
+            );
 
             let driver = Arc::get_mut(rig.driver.as_mut().unwrap())
                 .ok_or("driver shared before dispatch")?;
@@ -5412,6 +5560,248 @@ mod model_recovery {
             assert_eq!(posts.load(Ordering::SeqCst), usize::from(same_adapter));
             assert_eq!(cleanup, OperationCleanup::Confirmed);
             assert!(!blocked, "the failed attempt must not block a follow-up");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_history_resumes_at_the_byte_budget_and_preserves_the_old_cut() -> TestResult<()> {
+        let mut rig = Rig::new()?;
+        let session = rig.start().await?;
+        rig.assemble(&session).await?;
+        let outcome = AssertUnwindSafe(async {
+            let driver = rig.driver.as_ref().unwrap();
+            let model = driver.model()?;
+            let run = driver.access.execution().run_id;
+            let mut expected = Vec::new();
+            for _ in 0..32 {
+                let commit = rig
+                    .append(vec![Fact::BudgetCharged { tokens: 0 }; 256], vec![])
+                    .await?;
+                expected.extend(commit.facts);
+            }
+            let view = driver.state.frontier(run).await?;
+            let cut = model.history.capture().await?;
+            // Read once to warm the prefix, then append a fact beyond the old cut.
+            let mut after = 0;
+            while after < view.revision {
+                let page = model.replay_live_history_page(&cut, &view, after).await?;
+                after = page.last().expect("whole history through the cut").revision;
+            }
+            rig.append(vec![Fact::BudgetCharged { tokens: 0 }], vec![])
+                .await?;
+
+            let mut after = 0;
+            let mut returned = Vec::new();
+            loop {
+                let page = model.replay_live_history_page(&cut, &view, after).await?;
+                if page.is_empty() {
+                    break;
+                }
+                after = page.last().unwrap().revision;
+                returned.extend(page.into_iter().map(|fact| (fact.revision, fact.id)));
+            }
+            assert_eq!(after, view.revision);
+            assert_eq!(
+                returned
+                    .into_iter()
+                    .filter(|(rev, _)| *rev >= expected[0].revision)
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|fact| (fact.revision, fact.id))
+                    .collect::<Vec<_>>(),
+            );
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = rig.finish().await;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        match outcome {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_wire_suffix_matches_full_preparation_at_the_same_tool_result_cut()
+    -> TestResult<()> {
+        use maka_agent_engine::{ModelSource, ports::Preparation, preparation};
+        use maka_agent_facts::tool_output::{
+            AcceptedToolResult, DurableToolProjection, ReturnedToolResult, ToolOutput,
+        };
+        use maka_model::prompt::WireFormat;
+
+        for (changed_control, resident_pressure) in [(false, false), (true, false), (false, true)] {
+            let mut rig = Rig::new()?;
+            rig.model_overrides = json!({"llama3.2":{"apiProtocol":"openai-chat-completions"}});
+            let session = rig.start().await?;
+            rig.assemble(&session).await?;
+            let outcome = AssertUnwindSafe(async {
+                let (_, attempt, _) = rig
+                    .record_model_request_for(Preparation::Initial, PrepareStepFor::Dispatch)
+                    .await?;
+                let (tool, _) = rig
+                    .tool(attempt, "ordinary_local", "original-call", json!({}))
+                    .await?;
+                rig.finish_model_request(attempt, None).await?;
+                let text = "archive \"雪\"\n".repeat(4096);
+                let returned = ContentBlob::json(&ToolReturn {
+                    schema_version: SCHEMA_VERSION,
+                    artifacts: vec![],
+                    body: ReturnedToolResult {
+                        output: ToolOutput::Text(text.clone()),
+                        projection: DurableToolProjection::Text { text: text.clone() },
+                        is_error: false,
+                        loaded_tools: Default::default(),
+                        display_budget_chars: None,
+                    },
+                })?;
+                let accepted = ContentBlob::json(&AcceptedToolResult::Local {
+                    result: returned.reference().clone(),
+                })?;
+                rig.append(
+                    vec![
+                        Fact::LocalToolReturned {
+                            tool: tool.clone(),
+                            settlement: ToolSettlement::Returned,
+                            result: returned.reference().clone(),
+                            is_error: false,
+                            cell_observation: None,
+                        },
+                        Fact::ToolResultAccepted {
+                            tool,
+                            result: accepted.reference().clone(),
+                            outcome: AcceptedResult::Succeeded,
+                        },
+                    ],
+                    vec![returned, accepted],
+                )
+                .await?;
+
+                let driver = rig.driver.as_ref().unwrap();
+                let model = driver.model()?;
+                let run = driver.access.execution().run_id;
+                let mut view = driver.state.frontier(run).await?;
+                view.control_version += u64::from(changed_control);
+                let mode = Preparation::ToolContinuation { attempt };
+                let oracle = model
+                    .prepare_step(&view, mode.clone(), driver, PrepareStepFor::Publication)
+                    .await?;
+                let pressure = if resident_pressure {
+                    // The existing prefix fits, but the complete tool payload cannot be retained
+                    // in this headroom. Normal dispatch can evict this unrelated idle owner.
+                    let resources = &model.resources;
+                    let occupied = resources.policy().resident_bytes - 32 * 1024;
+                    let idle = resources.try_retain_resident(occupied).unwrap();
+                    let pressure = resources.retain_idle(idle, 0).unwrap();
+                    assert!(model.has_wire_prefix());
+                    Some(pressure)
+                } else {
+                    None
+                };
+                let mut hot = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    model.prepare_step(&view, mode, driver, PrepareStepFor::Dispatch),
+                )
+                .await??;
+                assert_eq!(
+                    model.has_wire_prefix(),
+                    !changed_control && !resident_pressure
+                );
+                drop(pressure);
+                assert_eq!(hot.request.source_capture, oracle.request.source_capture);
+                assert_eq!(
+                    hot.request.effective_source_digest,
+                    oracle.request.effective_source_digest
+                );
+                assert_eq!(hot.request.provenance, oracle.request.provenance);
+                assert_eq!(hot.request.composition, oracle.request.composition);
+                drop(oracle);
+
+                let prompt = hot.prompt.take().ok_or("missing hot prompt")?;
+                let wire = prompt
+                    .model()
+                    .wire(WireFormat::ChatCompletions)
+                    .ok_or("missing Chat wire")?
+                    .clone();
+                let body = ContentBlob::json(&hot.request)?;
+                hot.contents.push(body.clone());
+                rig.append(
+                    vec![Fact::StepPrepared {
+                        step: hot.request.step,
+                        request: body.reference().clone(),
+                        adjudications: vec![],
+                    }],
+                    hot.contents,
+                )
+                .await?;
+                let frozen: Value =
+                    serde_json::from_slice(&driver.state.content(run, hot.request.request).await?)?;
+                let cut = model.history.capture().await?;
+                let restored = preparation::restore_prompt(
+                    preparation::PreparationIo::new(&rig.lease.as_ref().unwrap().store())?,
+                    model.resources.clone(),
+                    &model.history,
+                    &cut,
+                    run,
+                    &serde_json::from_value(frozen["prompt"].clone())?,
+                    &serde_json::from_value::<Vec<_>>(frozen["promptChunks"].clone())?,
+                    &[],
+                    &serde_json::from_value(frozen["layout"].clone())?,
+                    &CancellationToken::new(),
+                )
+                .await?;
+                let provider = model.source.capture().await?;
+                let encoding = maka_model::WireEncoding::new(
+                    Language::EN,
+                    &provider.provider,
+                    &provider.options,
+                    &[],
+                )?;
+                let cold = encoding
+                    .prepare_source(restored.recipes().unwrap(), model.resources.clone())
+                    .await?;
+                assert_eq!(cold.identity, wire.identity.as_ref());
+                let items = |source: Arc<
+                    dyn maka_agent_facts::model::prompt_source::WireSource,
+                >| async move {
+                    let mut cursor = source.open(0);
+                    let mut items = Vec::<Vec<u8>>::new();
+                    while let Some(chunk) = cursor.next().await? {
+                        if chunk.item_start {
+                            items.push(Vec::new());
+                        }
+                        items.last_mut().unwrap().extend_from_slice(&chunk.bytes);
+                    }
+                    Ok::<_, maka_model::ModelError>(items)
+                };
+                let hot_items = items(wire.source).await?;
+                assert_eq!(hot_items, items(cold.source).await?);
+                let result: Value = serde_json::from_slice(hot_items.last().unwrap())?;
+                assert_eq!(result["tool_call_id"], "original-call");
+                let projection: Value = serde_json::from_str(
+                    result["content"]
+                        .as_str()
+                        .ok_or("missing archived tool content")?,
+                )?;
+                assert_eq!(projection["kind"], "maka.archived_tool_result");
+                assert_eq!(projection["toolName"], "ordinary_local");
+                assert_eq!(projection["originalBytes"], 69634);
+                prompt.close().await?;
+                restored.close().await?;
+
+                Ok::<_, Box<dyn Error + Send + Sync>>(())
+            })
+            .catch_unwind()
+            .await;
+            let cleanup = rig.finish().await;
+            assert!(cleanup.is_empty(), "{cleanup:?}");
+            match outcome {
+                Ok(result) => result?,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
         }
         Ok(())
     }
@@ -6024,6 +6414,110 @@ mod model_recovery {
         let cleanup = rig.finish().await;
         assert!(cleanup.is_empty(), "{cleanup:?}");
         result.expect("native steering test timed out").unwrap();
+    }
+
+    #[tokio::test]
+    async fn steering_during_open_text_part_advances_to_steered_turn() {
+        let mut rig = Rig::new().unwrap();
+        let mut server = MockAiBuilder::new().interactive(3).start().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            let base = rig.directory.path().to_path_buf();
+            let boot = bootstrap_with(&base, server.base_url(), |c| {
+                c["todo"] = json!(false);
+            })
+            .await?;
+            rig.attach_host(root(&base, false).await?, boot.deployment, boot.gateway, true, None)
+                .await?;
+            let client = rig.client.as_ref().unwrap();
+            let catalog = call(client, "settings", "connections", json!({"kind":"start"})).await?;
+            let connection = call(client, "settings", "create", json!({
+                "expectedCatalogRevision": catalog["revision"],
+                "connection": {
+                    "slug": "open-part-steer",
+                    "name": "open-part-steer",
+                    "provider": {"packageId": "maka.providers", "entryId": "maka.providers", "scope": "profile", "name": "ollama"},
+                    "configuration": {"baseUrl": boot.base_url},
+                    "enabled": true,
+                    "enabledModelIds": ["llama3.2"],
+                    "modelOverrides": {"llama3.2": {"codeMode": false, "apiProtocol": "openai-chat-completions"}}
+                }
+            }))
+            .await?;
+            let backend = json!({
+                "kind": "model",
+                "connectionId": connection["connection"]["connectionId"],
+                "modelId": "llama3.2"
+            });
+            let created = call(client, "agent", "create", json!({
+                "title": "Open-part steer",
+                "automaticTitle": false,
+                "labels": [],
+                "tools": [],
+                "workspace": {"kind": "directory", "path": rig.directory.path().join("workspace")}
+            }))
+            .await?;
+            let session = created["session"]["id"].as_str().ok_or("missing session")?;
+            let first = call(client, "agent", "send", json!({
+                "sessionId": session,
+                "message": "Start streaming a reply.",
+                "backend": backend,
+                "delivery": "steer"
+            }))
+            .await?;
+
+            let step = server.next_turn().await.ok_or("missing initial model request")?;
+            // Emit a first text delta without closing the part or finishing the stream.
+            step.delta("Partial open delta before steering").await;
+
+            let observed = call(client, "agent", "observe", json!({"sessionId": session})).await?;
+            let run: RunId = serde_json::from_value(observed["run"]["runId"].clone())?;
+
+            // Wait until the Host live preview observes the open delta (so pending_first_token is set).
+            let owner = rig.captured.lock().unwrap().clone().ok_or("missing owner")?;
+            let mut preview = owner
+                .preview_reader(session)
+                .await
+                .ok_or("missing live preview reader")?;
+            loop {
+                let seen = preview.borrow_and_update().as_ref().is_some_and(|cut| {
+                    cut.revision > 0
+                        && format!("{cut:?}").contains("Partial open delta before steering")
+                });
+                if seen {
+                    break;
+                }
+                preview.changed().await?;
+            }
+
+            let steered = call(client, "agent", "send", json!({
+                "sessionId": session,
+                "message": "Interrupt mid-part with new direction.",
+                "backend": backend,
+                "delivery": "steer",
+                "expectedRunId": run
+            }))
+            .await?;
+            assert_eq!(steered["kind"], "queued");
+
+            // The original stream must abort cleanly and trigger the next steered model request.
+            let next = server
+                .next_turn()
+                .await
+                .ok_or("missing steered model request after open-part steer")?;
+            let next_body = next.body().to_string();
+            assert!(
+                next_body.contains("Interrupt mid-part with new direction."),
+                "{next_body}"
+            );
+            next.reply_text_with_usage("Steered answer.", Usage::new(10, 5));
+            completed_message(client, session, &first["messageId"]).await?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await;
+        server.shutdown().await;
+        let cleanup = rig.finish().await;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        result.expect("open-part steering test timed out").unwrap();
     }
 
     #[tokio::test]
@@ -8156,6 +8650,46 @@ async fn run_result_extracts_last_message_and_failure_without_tail_rolloff_narra
             .fact_sequence(&cut, run1, committed.facts[1].id)
             .await?
             .ok_or("missing final reply address")?;
+        let mut watch = rig
+            .client
+            .as_ref()
+            .unwrap()
+            .call(
+                "agent",
+                "watch".into(),
+                json!({"sessionId": session, "after": sequence}),
+                Attachments::new(),
+            )
+            .await?;
+        watch.start().await?;
+        assert!(matches!(watch.receive().await?, Reply::Subscribed));
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let Reply::Item { value } = watch.pull().await? else {
+                    return Err("watch ended before replaying the event page".into());
+                };
+                if let crate::contract::DeliveryPage::Events { events, .. } =
+                    serde_json::from_value(value)?
+                {
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(events);
+                }
+            }
+        })
+        .await??;
+        watch.cancel().await?;
+        let mut turns = events
+            .iter()
+            .map(|event| (event.run_id, event.turn_id.as_str()))
+            .collect::<Vec<_>>();
+        turns.dedup();
+        assert_eq!(
+            turns,
+            [
+                (run1, view1.spec.turn_id.as_str()),
+                (run2, view2.spec.turn_id.as_str())
+            ]
+        );
+
         tool_history::suppress_history_quotes(&rig, &session, &[(sequence, 0, "BEGIN_MARKER")])
             .await?;
         let model = owner

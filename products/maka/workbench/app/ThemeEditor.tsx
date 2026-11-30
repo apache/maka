@@ -25,6 +25,7 @@ import {
   Clipboard,
   colorScheme,
   computed,
+  effect,
   platform,
   signal,
   Text,
@@ -71,7 +72,11 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsSelect,
+  settingsColumnStyle,
+  settingsContentWidth,
   settingsGutter,
+  settingsWideColumnWidth,
+  useSettingsWide,
 } from './SettingsPage';
 import { errorText, renderText } from './text';
 import { Specimen } from './ThemeSpecimen';
@@ -186,9 +191,14 @@ export function ThemeEditor() {
     const current = layout();
     return current.kind === 'beside' ? current : null;
   };
+  const setWide = useSettingsWide();
+  effect(() => {
+    setWide(beside() !== null);
+  });
+  cleanup(() => setWide(false));
   const previewLook = () => dragged() ?? appearance.look();
   const controls = (
-    <SettingsBody>
+    <SettingsBody constrained={beside() === null}>
       <ThemeStatus />
       <SettingsSection>
         <SettingsSelect
@@ -240,28 +250,37 @@ export function ThemeEditor() {
       <If when={layout().kind === 'above'}>
         <View
           style={{
-            paddingHorizontal: settingsGutter,
-            paddingTop: 4,
+            paddingTop: 12,
             paddingBottom: 12,
             borderBottomWidth: 1,
             borderBottomColor: C.line,
           }}
         >
-          <View style={{ borderRadius: radius(12), overflow: 'hidden' }}>
-            <Specimen look={previewLook} compact />
+          <View style={settingsColumnStyle()}>
+            <View style={{ borderRadius: radius(12), overflow: 'hidden' }}>
+              <Specimen look={previewLook} compact />
+            </View>
           </View>
         </View>
       </If>
-      <View style={{ flex: 1, minHeight: 0, flexDirection: 'row' }}>
+      <View
+        style={{
+          flex: 1,
+          minHeight: 0,
+          flexDirection: 'row',
+          width: '100%',
+          ...(beside() ? { maxWidth: settingsWideColumnWidth, alignSelf: 'center' as const } : {}),
+        }}
+      >
         {controls}
         <If when={beside()}>
           {(column) => (
             <View
               style={{
-                width: column().width,
+                width: column().width + settingsGutter,
                 // SettingsBody already pads its right edge by settingsGutter.
                 marginLeft: besideGap - settingsGutter,
-                paddingTop: 4,
+                paddingTop: 12,
                 paddingRight: settingsGutter,
               }}
             >
@@ -286,10 +305,9 @@ type PreviewLayout =
   | { kind: 'above' }
   | { kind: 'beside'; width: number; compact: boolean };
 
-const besideFrom = 840;
+const besideFrom = 1000;
 const besideMinWidth = 360;
-const besideMaxWidth = 480;
-const besideShare = 0.44;
+const besideMaxWidth = 440;
 const besideGap = 32;
 const besideMinHeight = 300;
 const besideCompactBelow = 500;
@@ -300,9 +318,11 @@ const aboveFrom = 560;
 function previewLayout(size: PageSize | null): PreviewLayout {
   if (!size) return { kind: 'unmeasured' };
   if (size.width >= besideFrom && size.height >= besideMinHeight) {
+    const effective = Math.min(size.width, settingsWideColumnWidth);
+    const available = effective - (2 * settingsGutter + besideGap + settingsContentWidth);
     return {
       kind: 'beside',
-      width: Math.min(Math.max(size.width * besideShare, besideMinWidth), besideMaxWidth),
+      width: Math.min(Math.max(available, besideMinWidth), besideMaxWidth),
       compact: size.height < besideCompactBelow,
     };
   }

@@ -164,7 +164,7 @@ function connectionEditor(dictation) {
     dictation?.enable,
   );
 
-  return { owner };
+  return { owner, api };
 }
 
 test('leaving a connection runs the exit at once when clean and only after discarding edits', async () => {
@@ -177,9 +177,25 @@ test('leaving a connection runs the exit at once when clean and only after disca
   owner.keepEditing();
   assert.equal(owner.editor().name, 'A personal name');
   owner.leave(() => ran.push('discarded'));
+  owner.leave(() => ran.push('later section'));
   owner.discardEdits(owner.action());
   assert.deepEqual(ran, ['clean', 'discarded']);
   assert.equal(owner.page(), 'connections');
+});
+
+test('a failed removal keeps the connection and its confirmation available', async () => {
+  const { owner, api } = connectionEditor();
+  api.settingsMutation = async () => {
+    throw new Error('Connection removal failed.');
+  };
+  owner.confirm({ ...owner.action(), kind: 'connection', modelId: null });
+  await owner.remove(owner.removalAction());
+  assert.equal(owner.confirmation(), 'connection');
+  assert.match(owner.error(), /Connection removal failed/);
+  owner.cancelRemoval(owner.removalAction());
+  assert.equal(owner.confirmation(), null);
+  assert.equal(owner.error(), '');
+  assert.equal(owner.editor().name, 'ChatGPT Subscription');
 });
 
 test('model key saves apply dictation only after an opted-in DeepSeek credential commits', async () => {

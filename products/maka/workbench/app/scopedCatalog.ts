@@ -17,10 +17,11 @@
  * under the License.
  */
 
-import { cleanup, effect, signal } from 'nsh';
+import { batch, cleanup, effect, signal } from 'nsh';
 import type {
   AgentSession,
   AgentSessionFilter,
+  AgentSessionKind,
   AgentSessionListScope,
   AgentSessionPage,
 } from '../../../../packages/plugin-sdk/src/index.js';
@@ -29,6 +30,7 @@ import { assembleChildren } from './botTranscriptCore';
 import { isObservationCancelled } from './text';
 
 export type ScopedCatalogOptions = {
+  kind?: AgentSessionKind;
   filter?: AgentSessionFilter;
   rootsOnly?: boolean;
 };
@@ -45,9 +47,11 @@ export function createScopedCatalog(
   const filter = options?.filter ?? 'all';
   const rootsOnly = options?.rootsOnly;
   const children = signal<readonly AgentSession[]>([]);
+  const ready = signal(false);
   let shown = '';
   effect(() => {
     const scope = scoped();
+    ready.set(false);
     if (!scope) {
       if (shown !== '') {
         shown = '';
@@ -65,6 +69,7 @@ export function createScopedCatalog(
       for (let reconnects = 0; !stopped; ) {
         try {
           const opened = await host.subscribe('agent', 'catalog', {
+            ...(options?.kind && { kind: options.kind }),
             filter,
             includeArchived: false,
             ...(rootsOnly !== undefined ? { rootsOnly } : {}),
@@ -81,13 +86,7 @@ export function createScopedCatalog(
             while (!stopped) {
               const page = await opened.next();
               if (stopped) return;
-              if (page === null) {
-                if (shown !== '') {
-                  shown = '';
-                  children.set([]);
-                }
-                return;
-              }
+              if (page === null) throw new Error('client subscription cancelled');
               reconnects = 0;
               if (page.revision === lastRevision) continue;
               try {
@@ -95,6 +94,7 @@ export function createScopedCatalog(
                   page,
                   (previous) =>
                     host.query('agent', 'list', {
+                      ...(options?.kind && { kind: options.kind }),
                       filter,
                       includeArchived: false,
                       ...(rootsOnly !== undefined ? { rootsOnly } : {}),
@@ -110,10 +110,13 @@ export function createScopedCatalog(
                   lastRevision = page.revision;
                   // The catalog revision moves with any conversation: keep the list when it did not.
                   const key = JSON.stringify(rows);
-                  if (key !== shown) {
-                    shown = key;
-                    children.set(rows);
-                  }
+                  batch(() => {
+                    if (key !== shown) {
+                      shown = key;
+                      children.set(rows);
+                    }
+                    ready.set(true);
+                  });
                 }
               } catch {
                 // The catalog moved or a read failed: keep the last list. A moved catalog pushes
@@ -128,6 +131,7 @@ export function createScopedCatalog(
           }
         } catch (reason) {
           if (stopped) return;
+          ready.set(false);
           if (isObservationCancelled(reason) && reconnects < 3) {
             reconnects += 1;
             if (reconnects > 1)
@@ -150,5 +154,5 @@ export function createScopedCatalog(
       if (open) void open.close().catch(() => {});
     });
   });
-  return () => children();
+  return Object.assign(() => children(), { ready: () => ready() });
 }

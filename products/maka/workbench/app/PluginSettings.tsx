@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from './SettingsAnchor';
 import { inputAction, List } from 'nsh';
 import { tr } from './locale';
 import type {
@@ -53,16 +54,7 @@ export type QuickToolCheck = (instance: ManagedInstance) => boolean;
 export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: QuickToolCheck }) {
   const owner = props.owner;
   return (
-    <If
-      when={!owner.discarding.asking()}
-      else={
-        <SettingsDiscard
-          name={owner.editor()?.field.label}
-          onDiscard={owner.discarding.discard}
-          onKeep={owner.discarding.keep}
-        />
-      }
-    >
+    <>
       <If
         when={owner.inventory()}
         else={
@@ -97,7 +89,14 @@ export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: Q
           }}
         </Each>
       </If>
-    </If>
+      <If when={owner.discarding.asking()}>
+        <SettingsDiscard
+          name={owner.editor()?.field.label}
+          onDiscard={owner.discarding.discard}
+          onKeep={owner.discarding.keep}
+        />
+      </If>
+    </>
   );
 }
 
@@ -119,20 +118,26 @@ function PluginList(props: {
           change={(value) => owner.query.set(value)}
         />
       </If>
-      <PluginGroup
-        owner={owner}
-        request={props.request}
-        title={tr('Maka plugins')}
-        note={tr('Manage plugins for this connection. Your conversation and draft stay open.')}
-        instances={owner.filtered().filter((instance) => !props.quickTool(instance))}
-      />
-      <PluginGroup
-        owner={owner}
-        request={props.request}
-        title={tr('Quick tools')}
-        note={tr('Tools in the quick launcher. Their commands and settings are under Quick tools.')}
-        instances={owner.filtered().filter(props.quickTool)}
-      />
+      <SettingsAnchor id="maka-plugins">
+        <PluginGroup
+          owner={owner}
+          request={props.request}
+          title={tr('Maka plugins')}
+          note={tr('Manage plugins for this connection. Your conversation and draft stay open.')}
+          instances={owner.filtered().filter((instance) => !props.quickTool(instance))}
+        />
+      </SettingsAnchor>
+      <SettingsAnchor id="quick-tools">
+        <PluginGroup
+          owner={owner}
+          request={props.request}
+          title={tr('Quick tools')}
+          note={tr(
+            'Tools in the quick launcher. Their commands and settings are under Quick tools.',
+          )}
+          instances={owner.filtered().filter(props.quickTool)}
+        />
+      </SettingsAnchor>
       <If when={!owner.filtered().length}>
         <SettingsSection>
           <SettingsRow label={tr('No matching plugins.')} tone="muted" />

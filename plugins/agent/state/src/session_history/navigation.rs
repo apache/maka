@@ -68,6 +68,8 @@ impl SessionHistory {
         &self,
         landmarks: Vec<SourceLandmark>,
     ) -> Result<Vec<SourceLandmark>, StoreError> {
+        crate::recall::ensure_owner_caught_up_if_hidden_spans(&self.data, &self.namespace.owner)
+            .await?;
         self.data
             .query(ModelLandmarks(self.namespace.owner.clone(), landmarks))
             .await

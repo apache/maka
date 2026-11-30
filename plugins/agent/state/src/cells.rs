@@ -32,8 +32,8 @@ mod sql;
 pub(crate) use loaded::apply_tools_loaded;
 mod standalone;
 pub(crate) use sql::{
-    apply, clear_run, load_run, native_source_pending, read_cell, rebuild_run, replay,
-    verify_native_source,
+    apply, clear_run, load_run, native_source_pending, notifications as read_notifications,
+    read_cell, rebuild_run, replay, verify_native_source,
 };
 pub use standalone::{StandaloneBatch, StandaloneEvent};
 

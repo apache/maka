@@ -33,7 +33,8 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub(crate) struct CaptureArena(Arc<Inner>);
-// The optional prefix follows the request's own staging and active envelopes.
+// Initial resident prefix target; larger prefixes scale against the request's
+// own staging and resident budgets rather than a separate hard byte wall.
 const RESIDENT_PREFIX_BYTES: usize = 1024 * 1024;
 const INLINE_COPY_BYTES: usize = 32 * 1024;
 
@@ -96,25 +97,106 @@ impl CaptureArena {
         preparation: &super::preparation::RequestPreparation,
         resources: &maka_model::ModelPreparationResources,
     ) -> io::Result<Option<maka_model::DirectoryLease>> {
+        Self::reserve_prefix_for(preparation, resources, RESIDENT_PREFIX_BYTES, 32)
+    }
+
+    pub(crate) fn reserve_prefix_with_min(
+        preparation: &super::preparation::RequestPreparation,
+        resources: &maka_model::ModelPreparationResources,
+        min_bytes: usize,
+    ) -> io::Result<Option<maka_model::DirectoryLease>> {
+        if min_bytes <= RESIDENT_PREFIX_BYTES {
+            Self::reserve_prefix(preparation, resources)
+        } else {
+            let target = min_bytes.checked_next_power_of_two().unwrap_or(min_bytes);
+            Self::reserve_prefix_for(preparation, resources, target, 4)
+        }
+    }
+
+    fn reserve_prefix_for(
+        preparation: &super::preparation::RequestPreparation,
+        resources: &maka_model::ModelPreparationResources,
+        target: usize,
+        staging_divisor: usize,
+    ) -> io::Result<Option<maka_model::DirectoryLease>> {
         let policy = resources.policy();
-        let capacity = RESIDENT_PREFIX_BYTES
-            .min(policy.staging_bytes / 32)
-            .min(policy.resident_bytes / 32);
+        let capacity = target
+            .min(policy.staging_bytes / staging_divisor)
+            .min(policy.resident_bytes / 4);
         if capacity == 0 {
             return Ok(None);
         }
-        match preparation.plan_directory(capacity) {
-            Ok(lease) => Ok(Some(lease)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::InvalidInput
-                ) =>
-            {
-                Ok(None)
+        preparation.try_plan_optional_directory(capacity, policy.staging_bytes / 4)
+    }
+
+    pub(crate) async fn resident_len(&self) -> Option<usize> {
+        let _serial = self.0.serial.lock().await;
+        let _access = self.0.access.lock().await;
+        let guard = self.0.builder.lock().expect("capture arena lock poisoned");
+        guard
+            .as_ref()
+            .and_then(|builder| builder.resident_slice().map(<[u8]>::len))
+    }
+
+    pub(crate) async fn snapshot_resident(&self) -> io::Result<Option<Arc<Vec<u8>>>> {
+        let _serial = self.0.serial.lock().await;
+        let access = self.0.access.clone().lock_owned().await;
+        {
+            let guard = self.0.builder.lock().expect("capture arena lock poisoned");
+            let Some(builder) = guard.as_ref() else {
+                return Ok(None);
+            };
+            let Some(slice) = builder.resident_slice() else {
+                return Ok(None);
+            };
+            if slice.len() <= INLINE_COPY_BYTES {
+                return Ok(Some(Arc::new(slice.to_vec())));
             }
-            Err(error) => Err(error),
         }
+        let arena = self.clone();
+        self.0
+            .io
+            .with_local_io(move || {
+                let _access = access;
+                arena.with_writer_sync(|builder| {
+                    Ok(builder
+                        .resident_slice()
+                        .map(|slice| Arc::new(slice.to_vec())))
+                })
+            })
+            .await
+    }
+
+    pub(crate) async fn append_prefix_bytes(&self, bytes: Arc<Vec<u8>>) -> io::Result<()> {
+        let len = bytes.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let _serial = self.0.serial.lock().await;
+        let access = self.0.access.clone().lock_owned().await;
+        if len <= INLINE_COPY_BYTES
+            && let Some(builder) = self
+                .0
+                .builder
+                .lock()
+                .expect("capture arena lock poisoned")
+                .as_mut()
+            && builder.fits_resident(len)
+        {
+            builder.append_bytes(&bytes)?;
+            return Ok(());
+        }
+        let arena = self.clone();
+        self.0
+            .io
+            .with_local_io(move || {
+                let _access = access;
+                arena.with_writer_sync(|builder| {
+                    builder.append_bytes(&bytes)?;
+                    Ok(())
+                })
+            })
+            .await
     }
 
     pub async fn new(

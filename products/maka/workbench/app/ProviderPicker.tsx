@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { BrandIcon } from './BrandIcon';
 import {
   cleanup,
   computed,
@@ -49,7 +50,7 @@ import {
   radius,
   textTooltip,
 } from './ui';
-import { settingsGutter, settingsInset } from './SettingsPage';
+import { settingsColumnStyle, settingsInset } from './SettingsPage';
 import { sameValue } from '../../../../plugins/shared/value';
 
 type Row =
@@ -160,11 +161,12 @@ export function ProviderPicker(props: { owner: ModelSettingsOwner }) {
         flex: 1,
         minHeight: 0,
         gap: 8,
-        paddingHorizontal: settingsGutter,
-        paddingTop: platform.idiom === 'terminal' ? 0 : 4,
+        paddingTop: platform.idiom === 'terminal' ? 0 : 12,
       }}
     >
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+      <View
+        style={{ ...settingsColumnStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
+      >
         <Input
           accessibilityLabel={tr('Search providers')}
           placeholder={tr('Search providers…')}
@@ -228,15 +230,17 @@ export function ProviderPicker(props: { owner: ModelSettingsOwner }) {
         </If>
       </View>
       <If when={Boolean(owner.error()) && rows().length > 0}>
-        <InlineCallout
-          tone="danger"
-          message={owner.error()}
-          action={{
-            label: tr('Retry'),
-            disabled: owner.busy(),
-            onPress: () => void retryProviders(),
-          }}
-        />
+        <View style={settingsColumnStyle()}>
+          <InlineCallout
+            tone="danger"
+            message={owner.error()}
+            action={{
+              label: tr('Retry'),
+              disabled: owner.busy(),
+              onPress: () => void retryProviders(),
+            }}
+          />
+        </View>
       </If>
       <List
         ref={(node) => {
@@ -250,39 +254,41 @@ export function ProviderPicker(props: { owner: ModelSettingsOwner }) {
           if (!owner.error() && !owner.openingProvider()) void owner.loadProviders(true);
         }}
         empty={
-          <If
-            when={!owner.loading() && Boolean(owner.error())}
-            else={
-              <If when={!owner.loading()}>
-                <Text
-                  style={{
-                    ...captionTextStyle,
-                    color: C.muted,
-                    paddingVertical: 16,
-                    // In line with the list's headings and rows.
-                    paddingHorizontal: settingsInset,
-                  }}
-                >
-                  {owner.providerQuery().trim()
-                    ? tr('No matching providers.')
-                    : tr('No providers available.')}
-                </Text>
-              </If>
-            }
-          >
-            <RegionEmptyError
-              tone="danger"
-              title={owner.error()}
-              action={{
-                label: tr('Retry'),
-                primary: true,
-                disabled: owner.busy(),
-                onPress: () => void retryProviders(),
-              }}
-            />
-          </If>
+          <View style={settingsColumnStyle()}>
+            <If
+              when={!owner.loading() && Boolean(owner.error())}
+              else={
+                <If when={!owner.loading()}>
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      color: C.muted,
+                      paddingVertical: 16,
+                      // In line with the list's headings and rows.
+                      paddingHorizontal: settingsInset,
+                    }}
+                  >
+                    {owner.providerQuery().trim()
+                      ? tr('No matching providers.')
+                      : tr('No providers available.')}
+                  </Text>
+                </If>
+              }
+            >
+              <RegionEmptyError
+                tone="danger"
+                title={owner.error()}
+                action={{
+                  label: tr('Retry'),
+                  primary: true,
+                  disabled: owner.busy(),
+                  onPress: () => void retryProviders(),
+                }}
+              />
+            </If>
+          </View>
         }
-        contentStyle={{ paddingRight: platform.idiom === 'terminal' ? 0 : 8 }}
+        contentStyle={{ paddingBottom: platform.idiom === 'terminal' ? 0 : 40 }}
         style={{ flex: 1, minHeight: 0 }}
       >
         {(row) => {
@@ -295,7 +301,7 @@ export function ProviderPicker(props: { owner: ModelSettingsOwner }) {
             return item.kind === 'provider' ? [item] : [];
           };
           return (
-            <View style={{ height: row().kind === 'heading' ? 32 : 40 }}>
+            <View style={{ ...settingsColumnStyle(), height: row().kind === 'heading' ? 32 : 40 }}>
               <Each of={heading()} key={(item) => item.key}>
                 {(item) => (
                   <Text
@@ -323,8 +329,17 @@ export function ProviderPicker(props: { owner: ModelSettingsOwner }) {
         }}
       </List>
       <If when={owner.loading() && !owner.openingProvider()}>
-        <View style={{ minHeight: 28, flexDirection: 'row', alignItems: 'center' }}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Loading providers…')}</Text>
+        <View
+          style={{
+            ...settingsColumnStyle(),
+            minHeight: 28,
+            flexDirection: 'row',
+            alignItems: 'center',
+          }}
+        >
+          <Text style={{ ...captionTextStyle, color: C.muted, paddingHorizontal: settingsInset }}>
+            {tr('Loading providers…')}
+          </Text>
         </View>
       </If>
     </View>
@@ -358,6 +373,7 @@ function ProviderOption(props: {
       activeStyle={{ backgroundColor: C.pressed }}
       disabledStyle={opening() ? { opacity: 1 } : controlDisabledStyle}
     >
+      <BrandIcon id={props.provider.identity.name} />
       <Text
         style={[
           {

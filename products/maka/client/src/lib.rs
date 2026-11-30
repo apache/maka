@@ -137,6 +137,7 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
                     | "deletePreset"
                     | "changeMemory"
                     | "reconcileMemories"
+                    | "extractMemories"
                     | "saveGitHubToken"
                     | "deleteGitHubToken"
             ))
@@ -2013,6 +2014,7 @@ mod preset_settings_tests {
             "deletePreset",
             "changeMemory",
             "reconcileMemories",
+            "extractMemories",
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("client.sqlite");

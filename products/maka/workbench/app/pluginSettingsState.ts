@@ -382,6 +382,12 @@ export function createPluginSettings(
       }
     },
     back,
+    returnToRoot() {
+      cancelRead();
+      closeEditor();
+      selected.set(null);
+      fields.set(null);
+    },
     cancel() {
       if (!operations.busy()) closeEditor();
     },

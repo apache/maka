@@ -20,7 +20,6 @@
 import {
   host,
   nativeComponent,
-  openUrl,
   type NativeComponentRef,
   platform,
   signal,
@@ -58,9 +57,6 @@ const terms = () =>
 type Failure = { message: string; permission: boolean };
 type Rect = { x: number; y: number; width: number; height: number };
 type Size = { width: number; height: number };
-
-const SCREEN_RECORDING_SETTINGS =
-  'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture';
 
 /** The desktop shell's frozen display: it selects a region, takes marks on it, and copies, saves or pins it. */
 const Stage = nativeComponent<
@@ -327,6 +323,7 @@ function Overlay(props: {
   initialFailure?: Failure;
   scale: number;
   finish(): void;
+  openSystemPermissions(): void;
   setVisible(visible: boolean): void;
 }) {
   let stage: NativeComponentRef | undefined;
@@ -344,6 +341,10 @@ function Overlay(props: {
     draft = '';
     if (value?.trim()) stage?.command('text', { value });
     else if (platform.os === 'windows') stage?.command('discardText');
+  };
+  const openPermissions = () => {
+    props.finish();
+    props.openSystemPermissions();
   };
   const window = currentWindow();
   let saving = false;
@@ -499,10 +500,7 @@ function Overlay(props: {
             <Text style={hint()}>
               {tr('Allow Accessibility to snap to the controls inside windows.')}
             </Text>
-            <CardButton
-              label={tr('Allow')}
-              onPress={() => stage?.command('requestAccessibility')}
-            />
+            <CardButton label={tr('System permissions')} onPress={openPermissions} />
           </View>
         </View>
       </If>
@@ -527,31 +525,17 @@ function Overlay(props: {
           >
             <Text style={{ fontSize: 14, lineHeight: 20, color: C.text }}>
               {failure()!.permission
-                ? tr(
-                    'Allow Maka under Screen & System Audio Recording in System Settings, then take the screenshot again.',
-                  )
+                ? tr('permissionSetup.enable', {
+                    permission: tr('Screen & System Audio Recording'),
+                  })
                 : tr('The screenshot failed: {reason}', { reason: failure()!.message })}
             </Text>
             <If when={failure()!.permission}>
-              <Text style={hint()}>{tr('permissionSetup.helpBody')}</Text>
-              <View style={{ flexDirection: 'row', gap: 8, marginVertical: 4 }}>
-                <CardButton
-                  label={tr('Open System Settings')}
-                  primary
-                  onPress={() => {
-                    // The stage floats above System Settings, so it closes first.
-                    props.finish();
-                    void openUrl(SCREEN_RECORDING_SETTINGS);
-                  }}
-                />
-                <CardButton
-                  label={tr('permissionSetup.finder')}
-                  onPress={() => {
-                    // The stage closes itself once Finder shows Maka.
-                    stage?.command('revealApplication');
-                    void openUrl(SCREEN_RECORDING_SETTINGS);
-                  }}
-                />
+              <View style={{ gap: 6 }}>
+                <Text style={hint()}>
+                  {tr('Desktop features') + ' → ' + tr('Screen & System Audio Recording')}
+                </Text>
+                <CardButton label={tr('System permissions')} primary onPress={openPermissions} />
               </View>
             </If>
             <Text style={hint()}>{tr('Press any key to close')}</Text>
@@ -565,7 +549,12 @@ function Overlay(props: {
 /** One frozen stage per display; finishing on any of them closes them all. */
 let capturing = false;
 
-function capture(preferences: Preferences, freeze?: string, initialFailure?: Failure) {
+function capture(
+  preferences: Preferences,
+  openSystemPermissions: () => void,
+  freeze?: string,
+  initialFailure?: Failure,
+) {
   const windows: WindowRef[] = [];
   let finished = false;
   const finish = () => {
@@ -586,6 +575,7 @@ function capture(preferences: Preferences, freeze?: string, initialFailure?: Fai
             initialFailure={initialFailure}
             scale={display.scaleFactor}
             finish={finish}
+            openSystemPermissions={openSystemPermissions}
             setVisible={(visible) => {
               for (const window of windows) {
                 if (visible) window.show();
@@ -636,7 +626,7 @@ function Screenshot(props: { input: QuickToolInput; settings: ScreenshotSettings
           capturing = true;
           const preferences = settings.current();
           if (platform.os !== 'windows') {
-            capture(preferences);
+            capture(preferences, input.openSystemPermissions);
             return;
           }
           let id: unknown;
@@ -644,10 +634,13 @@ function Screenshot(props: { input: QuickToolInput; settings: ScreenshotSettings
             id = await host.call('screenshot.capture', {});
             if (typeof id !== 'string') throw new Error('Missing screenshot identifier');
           } catch (error) {
-            capture(preferences, undefined, { message: String(error), permission: false });
+            capture(preferences, input.openSystemPermissions, undefined, {
+              message: String(error),
+              permission: false,
+            });
             return;
           }
-          capture(preferences, id);
+          capture(preferences, input.openSystemPermissions, id);
         },
       },
     ],

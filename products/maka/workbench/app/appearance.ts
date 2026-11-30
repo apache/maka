@@ -50,13 +50,20 @@ export const trayIcons: TrayIcon[] =
   platform.os === 'macos' ? ['line', 'bold', 'tile', 'none'] : ['line', 'bold', 'tile'];
 
 const THEME = 'appearance-theme';
+export type ChatLineSpacing = 'standard' | 'compact';
+const CHAT_LINE_SPACING = 'appearance-chat-line-spacing';
 const TEXT_SIZE = 'appearance-text-size';
 const LOOK = 'appearance-look';
 // The palette and custom recipe Settings kept before looks: read once into a look.
 const PALETTE = 'appearance-palette';
 const CUSTOM_PALETTE = 'appearance-custom-palette';
 const TRAY_ICON = 'appearance-tray-icon';
-type StorageKey = typeof THEME | typeof TEXT_SIZE | typeof LOOK | typeof TRAY_ICON;
+type StorageKey =
+  | typeof THEME
+  | typeof TEXT_SIZE
+  | typeof CHAT_LINE_SPACING
+  | typeof LOOK
+  | typeof TRAY_ICON;
 // Steps a look's edits can be undone.
 const UNDO_LIMIT = 50;
 type Initialization =
@@ -80,6 +87,7 @@ const validRecipe = (value: unknown): value is PaletteRecipe => {
 function createAppearanceOwner() {
   const theme = signal<ColorTheme>('system');
   const textSize = signal(1);
+  const chatLineSpacing = signal<ChatLineSpacing>('standard');
   // Null: the default look unchanged, which the window's own colors draw.
   const look = signal<Look | null>(null);
   // The looks before each saved change, latest last.
@@ -89,7 +97,7 @@ function createAppearanceOwner() {
   const trayIconKnown = signal(platform.os !== 'macos' || !ownTitleBar);
   let initialization: Initialization = {
     kind: 'uninitialized',
-    pending: new Set([THEME, TEXT_SIZE, LOOK, TRAY_ICON]),
+    pending: new Set([THEME, TEXT_SIZE, CHAT_LINE_SPACING, LOOK, TRAY_ICON]),
   };
   let persistence: Persistence = { kind: 'idle' };
   // The look last saved, which an undo step goes back to.
@@ -215,6 +223,12 @@ function createAppearanceOwner() {
       persist(THEME, value);
     },
     chooseTextSize,
+    chatLineSpacing: () => chatLineSpacing(),
+    chooseChatLineSpacing(value: ChatLineSpacing) {
+      selected(CHAT_LINE_SPACING);
+      chatLineSpacing.set(value);
+      persist(CHAT_LINE_SPACING, value);
+    },
     /** The look shown, the default's when none is set. */
     shown: (): Look => look() ?? presetLooks.default,
     /** Starts over from a preset. */
@@ -266,6 +280,9 @@ function createAppearanceOwner() {
         restore(TRAY_ICON, (value) => {
           if (trayIcons.includes(value as TrayIcon)) trayIcon.set(value as TrayIcon);
         }).then(() => trayIconKnown.set(true)),
+        restore(CHAT_LINE_SPACING, (value) => {
+          if (value === 'standard' || value === 'compact') chatLineSpacing.set(value);
+        }),
         restore(TEXT_SIZE, (value) => {
           const scale = Number(value);
           if (value !== null && validTextScale(scale)) {

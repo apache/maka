@@ -425,6 +425,70 @@ export type AgentExternalUsageLimitsOutput_UsagePeriod =
   | {
       kind: 'monthly';
     };
+export type AgentExtractMemoriesInput_MemoryScope =
+  | {
+      kind: 'personal';
+    }
+  | {
+      kind: 'project';
+      sessionId: string;
+    };
+export type AgentExtractMemoriesInput_MemoryExtractionIntent =
+  | {
+      kind: 'remember';
+      instruction: string;
+    }
+  | {
+      kind: 'organize';
+    };
+export type AgentExtractMemoriesOutput_MemoryResult =
+  | {
+      kind: 'created';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'revised';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'unresolved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    }
+  | {
+      kind: 'evidence_added';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'suppressed';
+    }
+  | {
+      kind: 'saved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'deleted';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'conflict';
+      actual: number;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'invalid_state';
+    };
 export type AgentGitCompareInput_AgentGitCompareSpec =
   | {
       kind: 'branch';
@@ -1159,6 +1223,56 @@ export type AgentReconcileMemoriesInput_MemoryTemporal =
       end?: number | null;
     };
 export type AgentReconcileMemoriesOutput_MemoryResult =
+  | {
+      kind: 'created';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'revised';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'unresolved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    }
+  | {
+      kind: 'evidence_added';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'suppressed';
+    }
+  | {
+      kind: 'saved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'deleted';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'conflict';
+      actual: number;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'invalid_state';
+    };
+export type AgentRememberConversationInput_ConversationMemoryScope = 'project' | 'personal';
+export type AgentRememberConversationInput_ConversationMemoryMode = 'remember' | 'organize';
+export type AgentRememberConversationOutput_MemoryResult =
   | {
       kind: 'created';
       id: string;
@@ -3377,6 +3491,25 @@ export interface ServiceMethods {
             kind: 'unavailable';
           };
     };
+    extractMemories: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        model: AgentExtractMemoriesInput_ModelSelection;
+        scope: AgentExtractMemoriesInput_MemoryScope;
+        range: AgentExtractMemoriesInput_MemoryExtractionRange;
+        intent: AgentExtractMemoriesInput_MemoryExtractionIntent;
+      };
+      output:
+        | {
+            kind: 'committed';
+            results: AgentExtractMemoriesOutput_MemoryResult[];
+          }
+        | {
+            kind: 'retryable';
+            reason: string;
+          };
+    };
     fileCandidates: {
       mode: 'subscription';
       input: Runtime.AgentFileCandidatesRead;
@@ -3391,11 +3524,6 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentForkReceipt;
       output: Runtime.AgentForkReceiptResult;
-    };
-    generateRecap: {
-      mode: 'mutation';
-      input: Runtime.AgentRecapGenerate;
-      output: Runtime.AgentRecapReceipt;
     };
     gitCompare: {
       mode: 'query';
@@ -4206,11 +4334,6 @@ export interface ServiceMethods {
       input: Runtime.RecallQuery;
       output: Runtime.AgentRecallPage;
     };
-    recap: {
-      mode: 'query';
-      input: Runtime.AgentRecapRead;
-      output: Runtime.AgentRecapReceipt | null;
-    };
     reconcileMemories: {
       mode: 'mutation';
       input: {
@@ -4222,6 +4345,25 @@ export interface ServiceMethods {
         | {
             kind: 'committed';
             results: AgentReconcileMemoriesOutput_MemoryResult[];
+          }
+        | {
+            kind: 'retryable';
+            reason: string;
+          };
+    };
+    rememberConversation: {
+      mode: 'mutation';
+      /**
+       * The Host derives the instruction, model and source range from the calling Run.
+       */
+      input: {
+        scope?: AgentRememberConversationInput_ConversationMemoryScope & string;
+        mode?: AgentRememberConversationInput_ConversationMemoryMode & string;
+      };
+      output:
+        | {
+            kind: 'committed';
+            results: AgentRememberConversationOutput_MemoryResult[];
           }
         | {
             kind: 'retryable';
@@ -6109,6 +6251,25 @@ export interface AgentExternalUsageLimitsOutput_UsageQuantity {
   used: number;
   limit: number;
   unit?: string | null;
+}
+/**
+ * Selected model and optional service tier, resolved from the connection at admission.
+ */
+export interface AgentExtractMemoriesInput_ModelSelection {
+  serviceTier?: string | null;
+  connectionId: string;
+  modelId: string;
+  [k: string]: unknown | undefined;
+}
+export interface AgentExtractMemoriesInput_MemoryExtractionRange {
+  /**
+   * Exclusive lower bound of the authorized history range.
+   */
+  afterSequence: number;
+  /**
+   * Inclusive upper bound identifying an exact committed history boundary.
+   */
+  throughSequence: number;
 }
 export interface AgentGitCompareOutput_AgentGitCompare {
   baseOid: string | null;

@@ -23,11 +23,11 @@ use std::{
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::PermissionsExt,
+        io::{AsRawFd, RawFd},
         process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, RecvTimeoutError},
     time::{Duration, Instant},
 };
 
@@ -107,9 +107,18 @@ fn account_shell() -> Option<PathBuf> {
     }
 }
 
-enum Chunk {
-    Bytes(Vec<u8>),
-    Overflow,
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: F_GETFL / F_SETFL operate on an owned pipe fd without aliasing memory.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 struct Probe {
@@ -177,62 +186,79 @@ impl Drop for Probe {
 fn capture(shell: &Path, timeout: Duration) -> Result<OsString, String> {
     let mark = format!("__MAKA_PATH_{}__", uuid::Uuid::new_v4().simple());
     let (mut probe, mut stdout) = Probe::spawn(shell, &mark)?;
-    let (tx, rx) = mpsc::sync_channel(16);
-    std::thread::spawn(move || {
-        let mut total = 0usize;
-        let mut chunk = [0u8; 4096];
-        while let Ok(count) = stdout.read(&mut chunk) {
-            if count == 0 {
-                break;
-            }
-            total += count;
-            if total > MAX_CAPTURE_BYTES {
-                let _ = tx.send(Chunk::Overflow);
-                break;
-            }
-            if tx.send(Chunk::Bytes(chunk[..count].to_vec())).is_err() {
-                break;
-            }
-        }
-    });
+    let fd = stdout.as_raw_fd();
+    set_nonblocking(fd).map_err(|error| format!("{}: {error}", shell.display()))?;
 
     let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
+    let mut chunk = [0u8; 4096];
     let mut eof = false;
     loop {
-        if let Some(parsed) = extract(&output, mark.as_bytes()) {
-            return parsed.map_err(str::to_owned);
-        }
-        if eof
-            && let Some(status) = probe
-                .child
-                .try_wait()
-                .map_err(|error| format!("{}: {error}", shell.display()))?
-        {
-            return if status.success() {
-                Err(format!("missing PATH markers from {}", shell.display()))
-            } else {
-                Err(format!("{} exited with {status}", shell.display()))
-            };
+        if eof {
+            match probe.child.try_wait() {
+                Ok(Some(status)) => {
+                    return if status.success() {
+                        Err(format!("missing PATH markers from {}", shell.display()))
+                    } else {
+                        Err(format!("{} exited with {status}", shell.display()))
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => return Err(format!("{}: {error}", shell.display())),
+            }
         }
         let now = Instant::now();
         if now >= deadline {
             return Err(format!("timed out waiting for {}", shell.display()));
         }
+        let remaining = deadline - now;
         if eof {
-            std::thread::sleep(Duration::from_millis(5).min(deadline - now));
+            std::thread::sleep(Duration::from_millis(5).min(remaining));
             continue;
         }
-        match rx.recv_timeout((deadline - now).min(Duration::from_millis(50))) {
-            Ok(Chunk::Bytes(bytes)) => output.extend_from_slice(&bytes),
-            Ok(Chunk::Overflow) => {
-                return Err(format!(
-                    "{} output exceeded {MAX_CAPTURE_BYTES} bytes",
-                    shell.display()
-                ));
+        let timeout_ms = libc::c_int::try_from(remaining.as_millis().clamp(1, 50)).unwrap_or(50);
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pollfd is a valid stack-allocated descriptor for our owned stdout fd.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
             }
-            Err(RecvTimeoutError::Disconnected) => eof = true,
-            Err(RecvTimeoutError::Timeout) => {}
+            return Err(format!("{}: {error}", shell.display()));
+        }
+        if ready == 0 {
+            continue;
+        }
+        if (pollfd.revents & libc::POLLNVAL) != 0 {
+            return Err(format!("{}: invalid stdout descriptor", shell.display()));
+        }
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(count) => {
+                    if output.len() + count > MAX_CAPTURE_BYTES {
+                        return Err(format!(
+                            "{} output exceeded {MAX_CAPTURE_BYTES} bytes",
+                            shell.display()
+                        ));
+                    }
+                    output.extend_from_slice(&chunk[..count]);
+                    if let Some(parsed) = extract(&output, mark.as_bytes()) {
+                        return parsed.map_err(str::to_owned);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(format!("{}: {error}", shell.display())),
+            }
         }
     }
 }
@@ -327,5 +353,59 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         panic!("descendant {pid} survived timeout cleanup");
+    }
+
+    #[test]
+    fn detached_grandchild_holding_stdout_does_not_block_timeout() {
+        let dir =
+            std::env::temp_dir().join(format!("maka-login-detached-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = dir.join("detached-shell");
+        let pid_file = dir.join("grandchild.pid");
+        // Intentionally leave stdout (fd 1) inherited by the setsid grandchild so the pipe stays open past timeout.
+        std::fs::write(
+            &shell,
+            format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "[ \"$1\" = warmup ] && exit 0\n",
+                    "if command -v setsid >/dev/null 2>&1; then\n",
+                    "  setsid sh -c 'printf \"%s\" \"$$\" > \"$1\"; exec sleep 60' sh '{pid}' </dev/null 2>/dev/null &\n",
+                    "else\n",
+                    "  /usr/bin/perl -MPOSIX=setsid -e 'my $p = fork // die; exit 0 if $p; setsid() or die; open my $f, \">\", $ARGV[0] or die; print $f $$; close $f; exec \"sleep\", \"60\";' '{pid}' </dev/null 2>/dev/null\n",
+                    "fi\n",
+                    "sleep 60\n",
+                ),
+                pid = pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            Command::new(&shell)
+                .arg("warmup")
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let started = Instant::now();
+        let error = capture(&shell, Duration::from_millis(300)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "detached grandchild blocked timeout for {elapsed:?}"
+        );
+
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
+        {
+            // SAFETY: clean up the intentionally detached test grandchild.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

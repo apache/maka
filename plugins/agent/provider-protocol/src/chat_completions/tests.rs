@@ -55,6 +55,35 @@ fn usage_preserves_reported_cache_reads_and_writes() {
 }
 
 #[test]
+fn content_filter_keeps_only_reported_counters_from_a_trailing_usage_chunk() {
+    for (raw, output, reasoning) in [
+        (json!({"prompt_tokens":31}), None, None),
+        (
+            json!({"prompt_tokens":31,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":0}}),
+            Some(0),
+            Some(0),
+        ),
+    ] {
+        let mut stream = Stream::new("vendor".into());
+        let wire = format!(
+            "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"content_filter\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{raw}}}\n\ndata: [DONE]\n\n"
+        );
+        let mut id = || "id".into();
+        stream.push(wire.as_bytes(), &mut id).unwrap();
+        let events = stream.finish(&mut id).unwrap();
+        let [Event::Finish(finish)] = events.as_slice() else {
+            panic!("expected a terminal: {events:?}");
+        };
+        assert_eq!(finish.reason, Stop::ContentFilter);
+        let usage = finish.usage.as_ref().unwrap();
+        assert_eq!(
+            (usage.input, usage.output, usage.reasoning),
+            (Some(31), output, reasoning)
+        );
+    }
+}
+
+#[test]
 fn done_stops_current_batch_and_finish_is_idempotent() {
     let wire = concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"before\"},\"finish_reason\":\"stop\"}]}\n\n",

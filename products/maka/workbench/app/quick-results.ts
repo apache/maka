@@ -115,3 +115,12 @@ export function homeRecommendations<Row, Tool extends Row>(
   }
   return starters;
 }
+
+export type RowSelection = { key: string; index: number } | null;
+
+export function selectedRowIndex(rows: readonly { key: string }[], selection: RowSelection) {
+  if (!rows.length) return -1;
+  if (!selection) return 0;
+  const current = rows.findIndex((row) => row.key === selection.key);
+  return current >= 0 ? current : Math.min(selection.index, rows.length - 1);
+}

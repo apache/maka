@@ -123,6 +123,14 @@ impl RequestBackingBuilder {
             .map_or(0, |resident| resident.lease.capacity())
     }
 
+    pub(super) fn resident_slice(&self) -> Option<&[u8]> {
+        self.storage
+            .as_ref()?
+            .resident
+            .as_ref()
+            .map(|resident| resident.bytes.as_slice())
+    }
+
     pub(super) fn fits_resident(&self, growth: usize) -> bool {
         self.storage
             .as_ref()
