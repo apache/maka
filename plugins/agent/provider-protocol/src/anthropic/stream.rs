@@ -205,7 +205,7 @@ impl Stream {
                     self.has_output = true
                 }
                 Event::ToolCall(_) => self.has_output = true,
-                Event::Error(_) | Event::ProviderError(_) => self.has_error = true,
+                Event::Error(_) | Event::ProviderError { .. } => self.has_error = true,
                 _ => {}
             }
         }
@@ -255,12 +255,16 @@ impl Stream {
                     return Err(error);
                 }
                 let patch: UsagePatch = parse(&message.usage)?;
-                self.usage.input_tokens = patch.input_tokens.ok_or_else(|| {
-                    Error::invalid("message_start requires input_tokens.", raw.clone())
-                })?;
-                self.usage.cache_creation_input_tokens =
-                    Some(patch.cache_creation_input_tokens.unwrap_or(0));
-                self.usage.cache_read_input_tokens = patch.cache_read_input_tokens;
+                self.usage = Usage {
+                    input_tokens: patch.input_tokens.ok_or_else(|| {
+                        Error::invalid("message_start requires input_tokens.", raw.clone())
+                    })?,
+                    output_tokens: patch.output_tokens.unwrap_or_default(),
+                    cache_creation_input_tokens: patch.cache_creation_input_tokens,
+                    cache_read_input_tokens: patch.cache_read_input_tokens,
+                    output_tokens_details: patch.output_tokens_details,
+                    iterations: patch.iterations,
+                };
                 self.raw_usage = message.usage;
                 self.decoder.server_calls.clear();
                 self.decoder.mcp_calls.clear();
@@ -341,14 +345,24 @@ impl Stream {
                 self.lifecycle = Lifecycle::Idle;
                 if self.end.stop_reason.as_deref() == Some("model_context_window_exceeded") {
                     // Input and output filled the context window: an overflow, not an output limit.
-                    events.push(Event::ProviderError(output::ProviderError {
-                        message: Some("The response filled the model context window.".into()),
-                        kind: Some("model_context_window_exceeded".into()),
-                        code: None,
-                        status: None,
-                        retryable: None,
-                        data: Value::Null,
-                    }));
+                    events.push(Event::ProviderError {
+                        // Invalid aggregate counters do not change the overflow error.
+                        usage: response::finish::normalized_usage(
+                            &self.usage,
+                            &self.raw_usage,
+                            true,
+                        )
+                        .ok()
+                        .map(Box::new),
+                        error: output::ProviderError {
+                            message: Some("The response filled the model context window.".into()),
+                            kind: Some("model_context_window_exceeded".into()),
+                            code: None,
+                            status: None,
+                            retryable: None,
+                            data: Value::Null,
+                        },
+                    });
                 } else {
                     let finish = response::finish::from_usage(
                         &self.usage,
@@ -370,21 +384,24 @@ impl Stream {
             Chunk::ContentBlockDelta { index, delta } => events.extend(self.delta(index, delta)?),
             Chunk::ContentBlockStop { index } => events.extend(self.stop(index, next_id)),
             Chunk::Error { error } => {
-                events.push(Event::ProviderError(output::ProviderError {
-                    message: Some(error.message),
-                    kind: Some(error.r#type),
-                    code: error.code.map(|v| json!(v)),
-                    status: error.status,
-                    retryable: error.retryable,
-                    data: raw["error"].get("data").cloned().unwrap_or_else(|| {
-                        let mut data = raw["error"].clone();
-                        data.as_object_mut().unwrap().retain(|key, _| {
-                            ["type", "message", "code", "statusCode", "isRetryable"]
-                                .contains(&key.as_str())
-                        });
-                        data
-                    }),
-                }));
+                events.push(Event::ProviderError {
+                    usage: None,
+                    error: output::ProviderError {
+                        message: Some(error.message),
+                        kind: Some(error.r#type),
+                        code: error.code.map(|v| json!(v)),
+                        status: error.status,
+                        retryable: error.retryable,
+                        data: raw["error"].get("data").cloned().unwrap_or_else(|| {
+                            let mut data = raw["error"].clone();
+                            data.as_object_mut().unwrap().retain(|key, _| {
+                                ["type", "message", "code", "statusCode", "isRetryable"]
+                                    .contains(&key.as_str())
+                            });
+                            data
+                        }),
+                    },
+                });
             }
         }
         Ok(events)

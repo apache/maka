@@ -711,6 +711,18 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     assert_eq!(manifest.publication.to_string(), id);
                 }
             }
+            if has_runs > 0 && versions.contains(&70) {
+                let mismatches: i64 = conn.query_row(
+                    "SELECT count(*) FROM agent_catalog_runs k JOIN agent_run_specs s ON s.run=k.run
+                     JOIN contents b ON b.id=s.spec_content_id WHERE k.message_backend IS NOT
+                     (maka_content_text(b.payload,b.encoding)->>'$.origin.kind'='local' AND maka_content_text(b.payload,b.encoding)->>'$.trigger.kind' IN ('message','checkpoint_handoff'))",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(
+                    mismatches, 0,
+                    "message backend index differs from admitted RunSpecs in {rel}"
+                );
+            }
             if has_runs > 0 && versions.contains(&53) {
                 let mut streaks = conn
                     .prepare("SELECT run, retry_streak FROM agent_runs")
@@ -2026,6 +2038,21 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             "persisted personal memory body mismatch after upgrade: {memory}"
         );
 
+        let history = call(
+            &client, "agent", "memoryHistory",
+            json!({"scope": {"kind":"personal"}, "id":manifest.memory_id, "limit":1}),
+            Attachments::new(),
+        ).await;
+        let version = &history["versions"][0];
+        assert_eq!(version["generation"], "user_input");
+        assert_eq!(version["source"]["kind"], "user_operation");
+        let evidence = call(
+            &client, "agent", "memoryEvidence",
+            json!({"scope":{"kind":"personal"}, "id":manifest.memory_id, "assertion":memory["assertion"], "limit":1}),
+            Attachments::new(),
+        ).await;
+        assert_eq!(evidence["evidence"][0]["source"], version["source"]);
+
         // Recall sweep.
         let pre_recall = recall_search(&client, &manifest.nonce).await;
         let pre_recall_json = serde_json::to_string(&pre_recall).unwrap();
@@ -2107,6 +2134,29 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         )
         .await;
         assert_eq!(enabled["kind"], "committed", "{enabled}");
+        let extraction_session = call(
+            &client, "agent", "create",
+            json!({
+                "title": "Compat memory extraction", "automaticTitle": false, "labels": [],
+                "workspace": {"kind": "directory", "path": dirs.workspace}
+            }),
+            Attachments::new(),
+        ).await;
+        assert_eq!(extraction_session["kind"], "created", "{extraction_session}");
+        let (empty, reference) = call_with_ref(
+            &client, "agent", "extractMemories",
+            json!({
+                "sessionId": extraction_session["session"]["id"],
+                "model": {"connectionId": manifest.connection_id, "modelId": "gpt-4.1"},
+                "scope": {"kind": "personal"},
+                "range": {"afterSequence": 0, "throughSequence": 0},
+                "intent": {"kind": "organize"}
+            }),
+            Attachments::new(),
+        ).await;
+        assert_eq!(empty, json!({"kind":"committed","results":[]}));
+        let recovered = call(&client, "receipts", "read", reference.unwrap(), Attachments::new()).await;
+        assert_eq!(recovered["receipt"]["outcome"]["result"]["value"], empty);
         let pin = call(
             &client,
             "agent",

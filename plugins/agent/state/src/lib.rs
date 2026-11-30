@@ -482,6 +482,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    maka_event_log::migration::Migration {
+        version: 70,
+        description: "index local message and checkpoint handoff admissions by session",
+        sql: include_str!("../migrations/0070_message_backend_index.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {
@@ -578,7 +585,7 @@ mod migration_tests {
             .chain(super::MIGRATIONS)
             .copied()
             .collect();
-        for through in [0, 41].into_iter().chain(46..=67) {
+        for through in [0, 41].into_iter().chain(46..=69) {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("root.sqlite");
             let db = rusqlite::Connection::open(&path).unwrap();

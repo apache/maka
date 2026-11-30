@@ -42,7 +42,7 @@ pub(crate) use find::{
 pub(crate) mod index;
 pub(crate) mod migrate_v58;
 mod query;
-pub(crate) use query::checked_source_cut;
+pub(crate) use query::{checked_source_cut, checked_source_range};
 pub(crate) mod terms;
 pub use find::{Find, FindPage, Found, Landmark};
 pub(crate) use index::migrate_external_effect_observations;

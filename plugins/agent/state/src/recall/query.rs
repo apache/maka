@@ -205,19 +205,28 @@ fn checked_cut_head(
     cut: &HistoryCut,
 ) -> Result<u64, StoreError> {
     store.session(&cut.session)?;
-    checked_source_cut_head(c, &store.owner, cut)
+    checked_source_cut_head(c, &store.owner, cut, 0)
 }
 pub(crate) fn checked_source_cut(
     c: &Connection,
     namespace: &RunOwner,
     cut: &HistoryCut,
 ) -> Result<(), StoreError> {
-    checked_source_cut_head(c, namespace, cut).map(|_| ())
+    checked_source_range(c, namespace, cut, 0)
+}
+pub(crate) fn checked_source_range(
+    c: &Connection,
+    namespace: &RunOwner,
+    cut: &HistoryCut,
+    after: u64,
+) -> Result<(), StoreError> {
+    checked_source_cut_head(c, namespace, cut, after).map(drop)
 }
 fn checked_source_cut_head(
     c: &Connection,
     namespace: &RunOwner,
     cut: &HistoryCut,
+    after: u64,
 ) -> Result<u64, StoreError> {
     crate::session_history::validate_cut(c, namespace, &cut.session, cut)?;
     let owner = serde_json::to_string(namespace)?;
@@ -252,7 +261,7 @@ fn checked_source_cut_head(
         }
         head_seq = unsigned(sequence)?;
     }
-    let gap:Option<(i64,String)>=c.query_row("SELECT sequence,reason FROM agent_recall_gaps WHERE owner=? AND session=? AND sequence<=? ORDER BY sequence LIMIT 1",params![owner,cut.session,number(cut.through_sequence)?],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let gap:Option<(i64,String)>=c.query_row("SELECT sequence,reason FROM agent_recall_gaps WHERE owner=? AND session=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT 1",params![owner,cut.session,number(after)?,number(cut.through_sequence)?],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     if let Some((sequence, reason)) = gap {
         return Err(invalid(format!(
             "Recall source {sequence} unreadable: {reason}"

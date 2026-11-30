@@ -20,6 +20,8 @@
 use super::*;
 mod ax_session_tools;
 mod code_mode_budget;
+mod extract_management;
+mod grounded_memory;
 mod keyed_submission;
 mod mcp_connection;
 pub(super) mod pinned_memory;

@@ -530,8 +530,7 @@ impl SessionStore {
                     .map(|reference| gates::Key::Binding(reference.id)),
             )
             .await?;
-        let authority = owner.owned_root()?;
-        let workspace = self.workspace_work_pin(workspace).await?;
+        let (workspace, authority) = self.workspace_work_pin(workspace).await?;
         self.gates.start_work()?;
         let guards = Arc::new(Guards {
             physical: Some(PhysicalGuards {

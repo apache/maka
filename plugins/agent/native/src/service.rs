@@ -308,6 +308,37 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
+            "rememberConversation" => handler_rpc(&mut args, |owner, input, context| async move {
+                let request = decode(input)?;
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                owner
+                    .remember_conversation(
+                        request,
+                        operation,
+                        context.scope(),
+                        context
+                            .operation_scope()
+                            .ok_or("agent_mutation_required")?
+                            .clone(),
+                    )
+                    .await?
+                    .complete(&context)
+            }),
+            "extractMemories" => handler_rpc(&mut args, |owner, input, context| async move {
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                owner
+                    .extract_memories(
+                        decode(input)?,
+                        operation,
+                        context.scope(),
+                        context
+                            .operation_scope()
+                            .ok_or("agent_mutation_required")?
+                            .clone(),
+                    )
+                    .await?
+                    .complete(&context)
+            }),
             "createPreset" => handler_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
                 owner

@@ -78,6 +78,7 @@ impl std::error::Error for MetadataFailure {
 pub(super) struct Journal {
     original: AuxiliaryJournal,
     pending: Arc<Mutex<Option<Arc<MetadataFailure>>>>,
+    pub(super) terminal_usage: Option<maka_model::TerminalUsage>,
 }
 fn unknown(error: &usage::Error) -> bool {
     matches!(error,usage::Error::Store(error) if matches!(error.underlying(),maka_event_log::StoreError::CommitUnknown(_)|maka_event_log::StoreError::OperationUnknown))
@@ -87,6 +88,7 @@ impl Journal {
         Self {
             original,
             pending: Arc::default(),
+            terminal_usage: None,
         }
     }
     pub(super) fn id(&self) -> Uuid {
@@ -149,6 +151,9 @@ impl Journal {
         outcome: Outcome,
         at: UnixMillis,
     ) -> Result<(), Arc<MetadataFailure>> {
+        if let Some(usage) = self.terminal_usage.as_ref().and_then(|usage| usage.get()) {
+            self.observe(usage.clone(), at).await?;
+        }
         self.append(self.original.settlement(outcome, at), true)
             .await
     }

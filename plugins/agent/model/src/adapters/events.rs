@@ -110,7 +110,7 @@ impl Events {
         }
         if !matches!(
             event,
-            Event::Raw(_) | Event::Response { .. } | Event::Error(_) | Event::ProviderError(_)
+            Event::Raw(_) | Event::Response { .. } | Event::Error(_) | Event::ProviderError { .. }
         ) || has_metadata
         {
             self.evidence.observed = true;
@@ -312,22 +312,8 @@ impl Events {
                     Stop::Stop => ModelFinishReason::Stop,
                     Stop::ToolCalls => ModelFinishReason::ToolCalls,
                     Stop::Length => ModelFinishReason::Length,
-                    Stop::Interrupted => {
-                        return Err(self.evidence.interrupted(
-                            crate::ProviderFailureReason::StreamTruncated,
-                            "model stream ended without finish",
-                        ));
-                    }
-                    Stop::ContentFilter | Stop::Other => {
-                        let raw = finish.raw_reason.as_deref().unwrap_or("no provider reason");
-                        return Err(self.evidence.interrupted(
-                            crate::ProviderFailureReason::Withheld,
-                            if finish.reason == Stop::ContentFilter {
-                                format!("the model provider refused to return this response ({raw})")
-                            } else {
-                                format!("the model provider ended this response with an unrecognized finish reason ({raw})")
-                            },
-                        ));
+                    Stop::Interrupted | Stop::ContentFilter | Stop::Other => {
+                        unreachable!("unsuccessful stop already handled")
                     }
                     Stop::Error => {
                         return Err(ModelError::Adapter("model did not complete: Error".into()));
@@ -338,13 +324,7 @@ impl Events {
                 ModelEvent::Finished {
                     compaction: None,
                     reason,
-                    usage: ModelUsage {
-                        input_tokens: usage.input,
-                        output_tokens: usage.output,
-                        cache_read_tokens: usage.cache_read,
-                        cache_write_tokens: usage.cache_write,
-                        reasoning_tokens: usage.reasoning,
-                    },
+                    usage: model_usage(&usage),
                     provider_options: options(finish.extensions),
                 }
             }
@@ -357,9 +337,7 @@ impl Events {
                 ));
             }
             Event::Error(error) => return Err(failure(error)),
-            Event::ProviderError(error) => {
-                return Err(self.evidence.provider(error, None));
-            }
+            Event::ProviderError { error, .. } => return Err(self.evidence.provider(error, None)),
             Event::Custom { kind, .. } => {
                 return Err(ModelError::Adapter(format!(
                     "unsupported provider event: {kind}"
@@ -374,6 +352,15 @@ impl Events {
             .filter(|part| part.open && part.kind == kind)
             .map(|part| part.id.clone())
             .ok_or_else(|| ModelError::Adapter("unknown or mismatched text part".into()))
+    }
+}
+pub(super) fn model_usage(usage: &maka_provider_protocol::output::Usage) -> ModelUsage {
+    ModelUsage {
+        input_tokens: usage.input,
+        output_tokens: usage.output,
+        cache_read_tokens: usage.cache_read,
+        cache_write_tokens: usage.cache_write,
+        reasoning_tokens: usage.reasoning,
     }
 }
 fn options(extensions: Extensions) -> Option<Value> {

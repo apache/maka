@@ -103,6 +103,8 @@ pub trait Events: Send + Sync {
     /// Observed provider progress (including heartbeats and partial wire items)
     /// resets the idle deadline without inventing a canonical model event.
     fn progress(&self) {}
+    /// Captures reported terminal counters before delivery of decoded output can stop.
+    fn observe_terminal_usage(&self, _usage: maka_agent_facts::model::ModelUsage) {}
     /// Backpressure is observed before the next event is produced.
     fn emit(&self, event: Emission) -> BoxFuture<'_, Result<(), Error>>;
 }

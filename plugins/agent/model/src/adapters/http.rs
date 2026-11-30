@@ -20,7 +20,7 @@
 use super::{anthropic, anthropic_documents, body, error, events, request};
 
 use crate::{ModelError, ProviderFailureReason};
-use maka_agent_facts::model::budget;
+use maka_agent_facts::model::{ModelUsage, budget};
 use maka_agent_ports::model::{Context, Emission, Lifetime, ProviderAdapter, Request, Session};
 use maka_capabilities::http;
 use maka_provider_protocol::{
@@ -193,6 +193,54 @@ impl Decoder {
                 Ok(events)
             }
         }
+    }
+    fn terminal_usage(&self, batch: &[Event]) -> Option<ModelUsage> {
+        use maka_provider_protocol::output::Stop;
+
+        // Chat emits its Finish at the end of the stream. A Messages batch can
+        // contain several messages, of which the adapter consumes only the first.
+        if matches!(self, Self::Chat(stream) if !stream.terminal()) {
+            return None;
+        }
+        for event in batch {
+            match event {
+                Event::Error(_) => return None,
+                Event::ProviderError { usage, .. } => {
+                    return usage.as_deref().map(events::model_usage);
+                }
+                Event::Finish(finish) => {
+                    if matches!(finish.reason, Stop::Interrupted | Stop::Error) {
+                        return None;
+                    }
+                    let usage = finish.usage.as_ref()?;
+                    let mut observed = events::model_usage(usage);
+                    if matches!(finish.reason, Stop::ContentFilter | Stop::Other) {
+                        return Some(observed);
+                    }
+                    // The completed generation also exposes protocol defaults.
+                    // The independent observation retains only reported counters.
+                    let raw = usage.raw.as_ref()?;
+                    match self {
+                        Self::Chat(_) => {
+                            observed.output_tokens = raw["completion_tokens"].as_u64();
+                            observed.reasoning_tokens =
+                                raw["completion_tokens_details"]["reasoning_tokens"].as_u64();
+                        }
+                        Self::Anthropic { .. } => {
+                            observed.input_tokens =
+                                raw["input_tokens"].as_u64().and(observed.input_tokens);
+                            observed.output_tokens =
+                                raw["output_tokens"].as_u64().and(observed.output_tokens);
+                            observed.cache_write_tokens =
+                                raw["cache_creation_input_tokens"].as_u64();
+                        }
+                    }
+                    return Some(observed);
+                }
+                _ => {}
+            }
+        }
+        None
     }
     async fn resolve(
         &self,
@@ -470,9 +518,8 @@ async fn run_inner(
                     // Bound the vector of decoded events even if an HTTP peer
                     // combines many records into one transport chunk.
                     for bytes in bytes.chunks(16 * 1024) {
-                        let mut decoded = decoder.push(bytes)?;
-                        decoder.resolve(&mut decoded, &context.cancellation).await?;
-                        emit(decoded, &mut events, context, &shared).await?;
+                        let decoded = decoder.push(bytes)?;
+                        emit(&decoder, decoded, &mut events, context, &shared).await?;
                         if events.finished {
                             body.0.close().await.map_err(body_error)?;
                             return Ok(());
@@ -480,9 +527,8 @@ async fn run_inner(
                     }
                 }
                 None => {
-                    let mut decoded = decoder.finish()?;
-                    decoder.resolve(&mut decoded, &context.cancellation).await?;
-                    emit(decoded, &mut events, context, &shared).await?;
+                    let decoded = decoder.finish()?;
+                    emit(&decoder, decoded, &mut events, context, &shared).await?;
                     return if events.finished {
                         Ok(())
                     } else {
@@ -561,11 +607,16 @@ async fn dispatch(
 }
 
 async fn emit(
-    decoded: Vec<Event>,
+    decoder: &Decoder,
+    mut decoded: Vec<Event>,
     events: &mut events::Events,
     context: &Context,
     shared: &Shared,
 ) -> Result<(), ModelError> {
+    if let Some(usage) = decoder.terminal_usage(&decoded) {
+        context.events.observe_terminal_usage(usage);
+    }
+    decoder.resolve(&mut decoded, &context.cancellation).await?;
     for event in decoded {
         if let Some(event) = events.push(event)? {
             let size = budget::reservation(&event, OUTPUT_WINDOW)?;
@@ -649,5 +700,67 @@ mod tests {
         assert!(cache.contains(&(1, "model-1".into())));
         assert!(cache.contains(&(9999, "model-new".into())));
         assert_eq!(cache.entries.len(), WITHOUT_USAGE_CAPACITY);
+    }
+}
+
+#[cfg(test)]
+mod terminal_usage_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn chat_terminal_observation_excludes_defaulted_counters() {
+        let mut decoder = Decoder::Chat(Box::new(chat::Stream::new("test".into())));
+        let interim = decoder.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"prefix\"},\"finish_reason\":\"length\"}]}\n\n").unwrap();
+        assert!(decoder.terminal_usage(&interim).is_none());
+        let terminal = decoder.push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":31,\"completion_tokens_details\":{\"reasoning_tokens\":0}}}\n\ndata: [DONE]\n\n").unwrap();
+        let usage = decoder.terminal_usage(&terminal).unwrap();
+        assert_eq!(
+            usage,
+            ModelUsage {
+                input_tokens: Some(31),
+                reasoning_tokens: Some(0),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn messages_batch_stops_at_first_terminal_or_error() {
+        let message = |input: u64| {
+            [
+                json!({"type":"message_start","message":{"id":input.to_string(),"usage":{"input_tokens":input}}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}),
+                json!({"type":"message_stop"}),
+            ]
+        };
+        for (first, expected) in [
+            (message(13).to_vec(), Some(13)),
+            (
+                vec![
+                    json!({"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}),
+                ],
+                None,
+            ),
+        ] {
+            let wire = first
+                .into_iter()
+                .chain(message(24))
+                .map(|frame| format!("data: {frame}\n\n"))
+                .collect::<String>();
+            let mut decoder = Decoder::Anthropic {
+                stream: Box::new(protocol_anthropic::stream::Stream::new(Default::default())),
+                documents: None,
+            };
+            let batch = decoder.push(wire.as_bytes()).unwrap();
+            assert_eq!(
+                decoder.terminal_usage(&batch),
+                expected.map(|input| ModelUsage {
+                    input_tokens: Some(input),
+                    output_tokens: Some(0),
+                    ..Default::default()
+                })
+            );
+        }
     }
 }

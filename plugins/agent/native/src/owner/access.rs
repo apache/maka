@@ -130,7 +130,8 @@ impl Owner {
             return Err("agent_run_access_mismatch".into());
         }
         self.store
-            .session_for_work(custody.as_ref(), &execution.session_id)
+            .session_for_work_async(custody.as_ref(), &execution.session_id)
+            .await
             .map_err(|error| error.to_string())?;
         access
             .live_configuration()
@@ -376,7 +377,8 @@ impl RunAccess {
         }
         owner
             .store
-            .session_for_work(self.custody.as_ref(), &self.execution.session_id)
+            .session_for_work_async(self.custody.as_ref(), &self.execution.session_id)
+            .await
             .map_err(|error| error.to_string())?;
         let view = if allow_stopped {
             owner.durable.original_driver_frontier(&self.claim).await
@@ -417,7 +419,8 @@ impl RunAccess {
         }
         owner
             .store
-            .session_for_work(self.custody.as_ref(), &self.execution.session_id)
+            .session_for_work_async(self.custody.as_ref(), &self.execution.session_id)
+            .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
         if !owner.owns(&self.execution.session_id) {
             return Err(ToolError::Failed("agent_session_unavailable".into()));

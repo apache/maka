@@ -228,6 +228,11 @@ export function installation(
       'Delete an explicitly requested shared preset by stable ID and expectedRevision. Existing sessions keep their applied role; on revision conflict, re-read before retrying.',
     ],
     [
+      'rememberConversation',
+      'RememberConversation',
+      'Save a grounded memory when the user asks to remember something. Use scope="personal" for a personal preference across projects. The default scope is the current project. Use mode="organize" when asked to organize the discussion. The Host reads the original user request. Report the actual outcome returned by the tool.',
+    ],
+    [
       'sessionList',
       'SessionList',
       'List or search Agent conversations and Rooms. Filter by kind ("agent" | "room"), scope ("all" | "children" | "archived"), query (matches title or workspace path), workspacePath, or activity ("idle" | "working" | "waiting"). With scope="children", parentSessionId defaults to your own Session. Pass nextCursor as cursor to paginate.',

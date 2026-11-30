@@ -196,7 +196,8 @@ mod tests {
                ('maka.session-recap','profile','deleted',5,NULL);"#,
         )
         .unwrap();
-        maka_event_log::migration::run(&db, &catalog).unwrap();
+        let through_58: Vec<_> = catalog.into_iter().filter(|m| m.version <= 58).collect();
+        maka_event_log::migration::run(&db, &through_58).unwrap();
         let mut rows = db
             .prepare("SELECT revision,value_json->>'kind',value_json->>'text' FROM plugin_data ORDER BY revision")
             .unwrap();

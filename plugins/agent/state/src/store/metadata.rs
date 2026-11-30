@@ -259,25 +259,49 @@ struct LatestMessageBackend(RunOwner, String);
 impl Query for LatestMessageBackend {
     type Output = Option<(RunId, BackendSpec)>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let mut statement=c.prepare_cached("SELECT run,schema_version,owner,session,json_object('schemaVersion',json_extract(spec_doc,'$.schemaVersion'),'owner',json_extract(spec_doc,'$.owner'),'sessionId',json_extract(spec_doc,'$.sessionId'),'origin',json_extract(spec_doc,'$.origin'),'trigger',json_extract(spec_doc,'$.trigger'),'mcpRevision',json_extract(spec_doc,'$.mcpRevision')),json_extract(spec_doc,'$.backend') FROM (SELECT k.run,s.schema_version,s.owner,s.session,CASE WHEN b.id IS NOT NULL THEN jsonb(maka_content_text(b.payload,b.encoding)) END AS spec_doc FROM agent_catalog_runs k INDEXED BY agent_catalog_latest_run LEFT JOIN agent_run_specs s ON s.run=k.run LEFT JOIN contents b ON b.id=s.spec_content_id WHERE k.owner=?1 AND k.session=?2 ORDER BY k.admission_sequence DESC)")?;
-        let mut rows = statement.query(params![serde_json::to_string(&self.0)?, self.1])?;
-        while let Some(row) = rows.next()? {
-            let spec = run_metadata(row, &self.0)?;
-            if spec.session_id != self.1 {
-                return Err(invalid("catalog Run belongs to another session"));
-            }
-            if matches!(spec.origin, RunOrigin::Local)
-                && matches!(
-                    spec.trigger,
-                    Trigger::Message { .. } | Trigger::CheckpointHandoff { .. }
-                )
-            {
-                let backend = serde_json::from_str(&row.get::<_, String>(5)?)?;
-                return Ok(Some((run_id(row.get(0)?)?, backend)));
-            }
-        }
-        Ok(None)
+        latest_message_backend(c, &self.0, &self.1)
     }
+}
+
+pub(crate) fn latest_message_backend(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+) -> Result<Option<(RunId, BackendSpec)>, StoreError> {
+    let mut statement = c.prepare_cached(
+        "WITH latest AS MATERIALIZED (
+           SELECT k.run,s.schema_version,s.owner,s.session,
+                  CASE WHEN b.id IS NOT NULL THEN jsonb(maka_content_text(b.payload,b.encoding)) END AS doc
+           FROM agent_catalog_runs k LEFT JOIN agent_run_specs s ON s.run=k.run
+           LEFT JOIN contents b ON b.id=s.spec_content_id
+           WHERE k.owner=? AND k.session=? AND k.message_backend=1
+           ORDER BY k.admission_sequence DESC LIMIT 1)
+         SELECT run,schema_version,owner,session,
+                json_object('schemaVersion',doc->'$.schemaVersion','owner',doc->'$.owner',
+                            'sessionId',doc->'$.sessionId','origin',doc->'$.origin',
+                            'trigger',doc->'$.trigger','mcpRevision',doc->'$.mcpRevision'),
+                doc->'$.backend' FROM latest",
+    )?;
+    let mut rows = statement.query(params![serde_json::to_string(owner)?, session])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let spec = run_metadata(row, owner)?;
+    if spec.session_id != session
+        || !matches!(spec.origin, RunOrigin::Local)
+        || !matches!(
+            spec.trigger,
+            Trigger::Message { .. } | Trigger::CheckpointHandoff { .. }
+        )
+    {
+        return Err(invalid(
+            "message backend index differs from canonical RunSpec",
+        ));
+    }
+    Ok(Some((
+        run_id(row.get(0)?)?,
+        serde_json::from_str(&row.get::<_, String>(5)?)?,
+    )))
 }
 
 struct ReferencedMcpRevisions(RunOwner);

@@ -1766,21 +1766,23 @@ pub(crate) fn capture_at(
             ));
         };
         c.prepare_cached(
-            "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
+            "SELECT h.prefix_digest FROM agent_namespaces n
+             JOIN agent_session_history h ON h.namespace_id=n.id
+             JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run
+             JOIN agent_run_specs r ON r.run=f.run AND r.owner=n.owner AND r.session=n.session
+             JOIN agent_facts admission ON admission.run=f.run AND admission.revision=1
+             WHERE n.id=? AND h.sequence=? AND admission.sequence=h.admission_sequence",
         )?
         .query_row(params![ns_id, bind_u64(through)?], |r| r.get(0))
         .optional()?
         .ok_or_else(|| invalid("history cut is not an exact boundary in this namespace"))?
     };
-    let cut = HistoryCut {
+    Ok(HistoryCut {
         owner: owner.clone(),
         session: session.into(),
         through_sequence: through,
         digest,
-    };
-    check_cut(c, &history, &cut)?;
-    validate_tail(c, &history, through, through)?;
-    Ok(cut)
+    })
 }
 pub(crate) fn validate_cut(
     c: &Connection,

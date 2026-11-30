@@ -17,10 +17,15 @@
  * under the License.
  */
 
+mod conversation;
+mod extraction;
+mod workflow;
+
 use super::*;
 use maka_agent_state::memory as stored;
 use maka_capabilities::call::{Identity, Scope};
 use maka_plugin_core::operation::RecoveryRef;
+use workflow::{ExtractionAuthority, ExtractionStage};
 
 fn management(scope: &Scope) -> Result<(), String> {
     if !matches!(scope.identity, Identity::Native | Identity::Remote { .. }) {
@@ -29,17 +34,78 @@ fn management(scope: &Scope) -> Result<(), String> {
     Ok(())
 }
 
-async fn project_scope(
-    path: &std::path::Path,
-    observed: &maka_fs_tools::directory::Observation,
-) -> Result<String, String> {
-    let resolved = maka_fs_tools::workspace::project::resolve_selected(path)
-        .await
-        .map_err(|e| e.to_string())?;
-    if resolved.path != path || &resolved.observation != observed {
-        return Err("agent_memory_workspace_changed".into());
+struct MemoryProject {
+    path: std::path::PathBuf,
+    directory: cap_std::fs::Dir,
+}
+
+impl MemoryProject {
+    fn location(&self) -> Result<String, String> {
+        let resolved = maka_fs_tools::workspace::project::resolve_selected_sync(&self.path)
+            .map_err(|e| e.to_string())?;
+        if resolved.path != self.path
+            || !resolved
+                .observation
+                .matches(&self.directory)
+                .map_err(|e| e.to_string())?
+        {
+            return Err("agent_memory_workspace_changed".into());
+        }
+        resolved.identity().map_err(|e| e.to_string())
     }
-    resolved.identity().map_err(|e| e.to_string())
+
+    fn verify(&self, expected: &str) -> Result<(), String> {
+        if self.location()? != expected {
+            return Err("agent_memory_workspace_changed".into());
+        }
+        Ok(())
+    }
+}
+
+struct MemoryGeneration {
+    resolution: MemoryResolution,
+    reference: RecoveryRef,
+    dispatch: maka_event_log::applications::operations::OperationDispatchScope,
+    system: String,
+    prompt: String,
+    attempt: u32,
+    authority: Option<Arc<ExtractionAuthority>>,
+}
+
+const MEMORY_REPLY_TOKENS: u64 = 8192;
+
+fn memory_input_limit(
+    context: Option<&maka_agent_facts::context::ModelRequestContext>,
+    admitted: Option<u64>,
+) -> u64 {
+    // An unadvertised window still needs a finite per-stage token budget.
+    maka_agent_facts::context::effective_input_limit(
+        context.and_then(|c| c.model_context_window),
+        context.and_then(|c| c.context_window),
+    )
+    .or(admitted)
+    .unwrap_or(MEMORY_REPLY_TOKENS)
+}
+
+fn visible_reply_limit(
+    prompt: u64,
+    input: Option<u64>,
+    total: Option<u64>,
+    thinking: u64,
+    output: Option<u64>,
+) -> Result<u64, String> {
+    let available = total.map_or(u64::MAX, |window| {
+        window.saturating_sub(prompt).saturating_sub(thinking)
+    });
+    let visible = available
+        .min(output.unwrap_or(u64::MAX))
+        .min(MEMORY_REPLY_TOKENS);
+    if visible == 0 || input.is_some_and(|limit| prompt > limit) {
+        return Err(
+            "memory request exceeds the selected model input window; select a smaller range".into(),
+        );
+    }
+    Ok(visible)
 }
 
 impl Owner {
@@ -312,17 +378,34 @@ impl Owner {
         session: &str,
         configuration: &ResolvedConfiguration,
     ) -> Result<stored::Scope, String> {
-        let (path, _directory, observed) = workspace::open_workspace_observation(
-            &self.workspace_roots,
-            &configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await?;
-        Ok(stored::Scope {
-            namespace: serde_json::to_string(&self.run_owner()).map_err(|e| e.to_string())?,
-            location: project_scope(&path, &observed).await?,
-            binding: Some((session.into(), configuration.permission_basis())),
+        Ok(self.observed_project_scope(session, configuration).await?.0)
+    }
+
+    async fn observed_project_scope(
+        &self,
+        session: &str,
+        configuration: &ResolvedConfiguration,
+    ) -> Result<(stored::Scope, MemoryProject), String> {
+        let roots = self.workspace_roots.clone();
+        let selected = configuration.workspace.clone();
+        let managed = self.managed_worktrees.clone();
+        let (project, location) = tokio::task::spawn_blocking(move || {
+            let (path, directory, _) =
+                workspace::open_workspace_observation_sync(&roots, &selected, &managed)?;
+            let project = MemoryProject { path, directory };
+            let location = project.location()?;
+            Ok::<_, String>((project, location))
         })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok((
+            stored::Scope {
+                namespace: serde_json::to_string(&self.run_owner()).map_err(|e| e.to_string())?,
+                location,
+                binding: Some((session.into(), configuration.permission_basis())),
+            },
+            project,
+        ))
     }
 
     pub(super) async fn memory_read_access(
@@ -641,18 +724,22 @@ impl Owner {
                         &serde_json::json!({"writes":input.writes,"snapshot":snapshot}),
                     )
                     .map_err(|e| e.to_string())?;
-                    if prompt.len() > 40000 {
-                        return Ok(Err("memory semantic input budget exceeded".into()));
-                    }
-                    self.memory_judgments(
-                        call,
-                        resolution,
-                        operation.clone(),
-                        dispatch.clone(),
-                        prompt,
-                        attempt,
-                    )
-                    .await?
+                    let text = self
+                        .generate_memory(
+                            call,
+                            MemoryGeneration {
+                                resolution,
+                                reference: operation.clone(),
+                                dispatch: dispatch.clone(),
+                                system: include_str!("memory/resolution-prompt.md").into(),
+                                prompt,
+                                attempt,
+                                authority: None,
+                            },
+                        )
+                        .await?;
+                    extraction::parse_json(&text)
+                        .map_err(|e| format!("invalid memory semantic response: {e}"))?
                 }
             };
             let current = writer
@@ -683,15 +770,42 @@ impl Owner {
         unreachable!()
     }
 
-    async fn memory_judgments(
+    async fn memory_model_source(
+        &self,
+        model: ModelSelection,
+        session: String,
+    ) -> Result<crate::model::Source, maka_agent_facts::tools::ToolError> {
+        crate::model::Source::select(
+            self.configuration.clone(),
+            self.catalog.clone(),
+            self.credentials.clone(),
+            model,
+            None,
+            session,
+            self.revision.clone(),
+        )
+        .await
+        .map_err(auxiliary::failed)
+    }
+
+    async fn generate_memory(
         self: &Arc<Self>,
         parent: &Scope,
-        resolution: MemoryResolution,
-        reference: RecoveryRef,
-        dispatch: maka_event_log::applications::operations::OperationDispatchScope,
-        prompt: String,
-        attempt: u32,
-    ) -> Result<maka_agent_state::memory::resolution::Decisions, String> {
+        arguments: MemoryGeneration,
+    ) -> Result<String, String> {
+        let MemoryGeneration {
+            resolution,
+            reference,
+            dispatch,
+            system,
+            prompt,
+            attempt,
+            authority,
+        } = arguments;
+        let attempt_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let deadline = authority
+            .as_ref()
+            .map_or(attempt_deadline, |a| a.deadline.min(attempt_deadline));
         use auxiliary::{failed, persistence};
         use futures_util::FutureExt;
         use maka_agent_facts::tools::ToolError;
@@ -706,12 +820,12 @@ impl Owner {
             .map_err(|e| e.to_string())?;
         let language = self.resolve_language(&policy);
         let generation = async {
+            self.check_memory_resolution(&scope, &resolution.session_id)
+                .await?;
             let runs = self.runs.lock().await;
             if runs.closing {
                 return Err(failed("Agent owner closing"));
             }
-            self.check_memory_resolution(&scope, &resolution.session_id)
-                .await?;
             let mut call_ticket = scope.resources.reserve().map_err(failed)?;
             let mut original_ticket = parent.resources.reserve().map_err(failed)?;
             let mut owner_ticket = self.auxiliary.resources.reserve().map_err(failed)?;
@@ -728,22 +842,37 @@ impl Owner {
                     let cancellation = scope.cancellation.child_token();
                     let _cancel = cancellation.clone().drop_guard();
                     let operation = async {
-                        let source = crate::model::Source::select(
-                            owner.configuration.clone(),
-                            owner.catalog.clone(),
-                            owner.credentials.clone(),
-                            model,
-                            None,
-                            session.clone(),
-                            owner.revision.clone(),
-                        )
-                        .await
-                        .map_err(failed)?;
+                        let source = owner.memory_model_source(model, session.clone()).await?;
+                        if let Some(authority) = &authority {
+                            authority
+                                .authorize_route(&source.accepted)
+                                .map_err(failed)?;
+                        }
                         let source = match &owner.pricing {
                             Some(pricing) => source.with_pricing(Arc::clone(pricing)),
                             None => source,
                         };
                         let prepared = source.capture_auxiliary().await.map_err(failed)?;
+                        let messages = vec![
+                            Message::System {
+                                content: system,
+                                provider_options: None,
+                            },
+                            Message::user(prompt),
+                        ];
+                        let context = prepared.context.as_ref();
+                        let visible = visible_reply_limit(
+                            maka_agent_facts::context::measure::estimate(&messages),
+                            if authority.is_some() {
+                                Some(memory_input_limit(context, source.accepted.input_limit))
+                            } else {
+                                context.and_then(|c| c.context_window)
+                            },
+                            context.and_then(|c| c.model_context_window),
+                            maka_providers::api::fixed_thinking_tokens(&prepared.options),
+                            prepared.main_output_limit,
+                        )
+                        .map_err(failed)?;
                         let quote = source.quote(&prepared).await.map_err(persistence)?;
                         owner.check_memory_resolution(&scope, &session).await?;
                         let admission = auxiliary::IdleLease(Some(
@@ -752,14 +881,6 @@ impl Owner {
                                 .await
                                 .map_err(ToolError::from)?,
                         ));
-                        let messages = vec![
-                            Message::System {
-                                content: include_str!("memory/resolution-prompt.md").into(),
-                                provider_options: None,
-                            },
-                            Message::user(prompt),
-                        ];
-                        let requested = 8192;
                         owner
                             .auxiliary
                             .generate(
@@ -771,15 +892,24 @@ impl Owner {
                                     tools: Vec::new(),
                                     tool_choice: Default::default(),
                                     provider_options: prepared.options,
-                                    max_output_tokens: Some(
-                                        prepared
-                                            .main_output_limit
-                                            .map_or(requested, |limit| limit.min(requested)),
-                                    ),
+                                    max_output_tokens: Some(visible),
                                 },
                                 cancellation.clone(),
                                 &owner.store,
                                 auxiliary::Admission::Operation {
+                                    authorize_send: authority.map(|authority| {
+                                        Arc::new(move || {
+                                            let authority = Arc::clone(&authority);
+                                            Box::pin(async move {
+                                                authority.check().await.map_err(
+                                                    maka_model::ModelError::LocalAuthorization,
+                                                )
+                                            })
+                                                as BoxFuture<'static, _>
+                                        })
+                                            as maka_model::SendAuthorization
+                                    }),
+                                    final_answer_only: true,
                                     reference: Box::new(reference),
                                     attempt: std::num::NonZeroU32::new(attempt),
                                     scope: Box::new(dispatch),
@@ -811,6 +941,15 @@ impl Owner {
                             Err(auxiliary::Error::Tool(ToolError::OutcomeUnknown(
                                 "Auxiliary generation cancelled; read its original receipt".into(),
                             )))
+                        }
+                        Err(auxiliary::Error::Model(error)) if !error.cleanup_unconfirmed() => {
+                            match error.failure_cause() {
+                                Some(cause) => {
+                                    Err(failed(format!("memory model request failed: {cause:?}"))
+                                        .into())
+                                }
+                                None => Err(auxiliary::Error::Model(error)),
+                            }
                         }
                         result => result,
                     }
@@ -872,19 +1011,16 @@ impl Owner {
                 .await
                 .map_err(|e| ToolError::CleanupUnconfirmed(e.to_string()))?
         };
-        let result = tokio::time::timeout(std::time::Duration::from_secs(45), generation).await;
+        let result = tokio::time::timeout_at(deadline, generation).await;
         scope.cancellation.cancel();
         owned.finish().await.map_err(|e| e.to_string())?;
         let generation = result
             .map_err(|_| "memory semantic resolution timed out")?
             .map_err(|e| e.to_string())?;
-        if generation.finish_reason != maka_agent_facts::model::ModelFinishReason::Stop
-            || generation.text.len() > 65536
-        {
+        if generation.finish_reason != maka_agent_facts::model::ModelFinishReason::Stop {
             return Err("memory semantic resolution incomplete".into());
         }
-        serde_json::from_str(&generation.text)
-            .map_err(|e| format!("invalid memory semantic response: {e}"))
+        Ok(generation.text)
     }
 
     async fn check_memory_resolution(
@@ -910,36 +1046,75 @@ impl Owner {
 
 #[cfg(test)]
 mod tests {
-    use super::project_scope;
+    use super::MemoryProject;
 
-    #[tokio::test]
-    async fn project_scope_rejects_directory_replacement_after_authorization() {
+    #[test]
+    fn thinking_reserves_total_window_before_limiting_visible_output() {
+        assert_eq!(
+            super::visible_reply_limit(100, None, Some(200_000), 8192, None).unwrap(),
+            8192
+        );
+        assert_eq!(
+            super::visible_reply_limit(100, None, Some(8500), 8192, Some(1024)).unwrap(),
+            208
+        );
+        assert!(super::visible_reply_limit(100, None, Some(8292), 8192, None).is_err());
+    }
+
+    fn observe(path: &std::path::Path) -> MemoryProject {
+        let (path, directory, _) = maka_fs_tools::directory::capture_directory(path).unwrap();
+        MemoryProject { path, directory }
+    }
+
+    #[test]
+    fn initializing_a_repository_changes_the_frozen_project() {
+        let base = tempfile::tempdir().unwrap();
+        let project = observe(base.path());
+        let folder = project.location().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(base.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            project.verify(&folder).unwrap_err(),
+            "agent_memory_workspace_changed"
+        );
+        let repository = project.location().unwrap();
+        project.verify(&repository).unwrap();
+    }
+
+    #[test]
+    fn project_scope_rejects_directory_replacement_after_authorization() {
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("selected");
         std::fs::create_dir(&path).unwrap();
-        let (path, _held, observed) = maka_fs_tools::directory::capture_directory(&path).unwrap();
-        assert!(project_scope(&path, &observed).await.is_ok());
+        let project = observe(&path);
+        assert!(project.location().is_ok());
         std::fs::rename(&path, base.path().join("original")).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert_eq!(
-            project_scope(&path, &observed).await.unwrap_err(),
+            project.location().unwrap_err(),
             "agent_memory_workspace_changed"
         );
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn project_scope_rejects_redirection_after_authorization() {
+    #[test]
+    fn project_scope_rejects_redirection_after_authorization() {
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("selected");
         let other = base.path().join("other-project");
         std::fs::create_dir(&path).unwrap();
         std::fs::create_dir(&other).unwrap();
-        let (path, _held, observed) = maka_fs_tools::directory::capture_directory(&path).unwrap();
+        let project = observe(&path);
         std::fs::rename(&path, base.path().join("original")).unwrap();
         std::os::unix::fs::symlink(&other, &path).unwrap();
         assert_eq!(
-            project_scope(&path, &observed).await.unwrap_err(),
+            project.location().unwrap_err(),
             "agent_memory_workspace_changed"
         );
     }

@@ -273,6 +273,10 @@
       "plugins/agent/state/migrations/0069_agent_facts_run_sequence_index.sql": {
         "version": 69,
         "sha384": "79fa3eb0dbeab6acc2ac80a75395fe42e0523d44814ebdebeaaa794c10119d32b3ae652fbdec2f8e27a08332f7af68ad"
+      },
+      "plugins/agent/state/migrations/0070_message_backend_index.sql": {
+        "version": 70,
+        "sha384": "5b1a6adb844375e4447cdacda27b2f9a08fb940521570f67585d5a6161fe011313b2c64e3761bb6418bcab76bef0fe67"
       }
     },
     "checkpoint-repository": {

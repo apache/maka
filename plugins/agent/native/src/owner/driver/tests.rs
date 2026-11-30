@@ -663,6 +663,8 @@ impl Rig {
                 "recall",
                 "changeMemory",
                 "reconcileMemories",
+                "extractMemories",
+                "rememberConversation",
                 "pendingMemories",
                 "presets",
                 "preset",
