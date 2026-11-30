@@ -257,12 +257,10 @@ pub(super) fn validate_batch(
     }
     Ok(())
 }
-pub(super) fn project(
+pub(crate) fn persist_view(
     c: &Connection,
     session: &str,
     run: Option<RunId>,
-    id: FactId,
-    event: &CellEvent,
     view: &CellView,
 ) -> Result<(), StoreError> {
     let original: Option<(String, Option<String>)> = c
@@ -282,6 +280,17 @@ pub(super) fn project(
     let raw_body = serde_json::to_string(view)?;
     let encoded = maka_event_log::content::encode(raw_body.as_bytes())?;
     c.execute("INSERT INTO agent_cells(cell,session,run,pending,owner_attempt,owner_call,body,body_encoding) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(cell) DO UPDATE SET pending=excluded.pending,owner_attempt=excluded.owner_attempt,owner_call=excluded.owner_call,body=excluded.body,body_encoding=excluded.body_encoding",params![view.id.to_string(),session,run.map(|r|r.to_string()),view.pending(),owner_attempt,owner_call,encoded.payload.as_ref(),encoded.encoding])?;
+    Ok(())
+}
+
+pub(crate) fn project_side_tables(
+    c: &Connection,
+    session: &str,
+    run: Option<RunId>,
+    id: FactId,
+    event: &CellEvent,
+    sequence: Option<u64>,
+) -> Result<(), StoreError> {
     match event {
         CellEvent::ChildBound { .. } => {}
         CellEvent::SessionValuePublished { key, value, .. } => {
@@ -300,16 +309,22 @@ pub(super) fn project(
             notification,
             content,
         } => {
-            let table = if run.is_some() {
-                "agent_facts"
-            } else {
-                "agent_standalone_cell_events"
+            let sequence: i64 = match sequence {
+                Some(seq) => i64::try_from(seq)
+                    .map_err(|_| invalid("Cell notification sequence exceeds SQLite integer"))?,
+                None => {
+                    let table = if run.is_some() {
+                        "agent_facts"
+                    } else {
+                        "agent_standalone_cell_events"
+                    };
+                    c.query_row(
+                        &format!("SELECT sequence FROM {table} WHERE id=?"),
+                        [id.to_string()],
+                        |r| r.get(0),
+                    )?
+                }
             };
-            let sequence: i64 = c.query_row(
-                &format!("SELECT sequence FROM {table} WHERE id=?"),
-                [id.to_string()],
-                |r| r.get(0),
-            )?;
             let inserted=c.execute("INSERT INTO agent_cell_notifications(notification,cell,session,run,content_id,queued_fact,queued_sequence) VALUES(?,?,?,?,?,?,?) ON CONFLICT(notification) DO NOTHING",params![notification.to_string(),cell.to_string(),session,run.map(|r|r.to_string()),content_id(c,content)?,id.to_string(),sequence])?;
             if inserted != 1 {
                 return Err(StoreError::EventConflict);
@@ -327,23 +342,29 @@ pub(super) fn project(
     }
     Ok(())
 }
-pub(crate) fn apply(
+
+pub(super) fn project(
     c: &Connection,
     session: &str,
+    run: Option<RunId>,
+    id: FactId,
+    event: &CellEvent,
+    view: &CellView,
+) -> Result<(), StoreError> {
+    persist_view(c, session, run, view)?;
+    project_side_tables(c, session, run, id, event, None)
+}
+
+pub(crate) fn validate_event(
+    c: &Connection,
+    run_view: &crate::fold::RunView,
     recorded: &RecordedFact,
     changes: &[Change],
 ) -> Result<(), StoreError> {
-    if matches!(&recorded.fact, Fact::ContextCompacted { .. }) {
-        c.execute(
-            "DELETE FROM agent_session_loaded_tools WHERE session=?",
-            [session],
-        )?;
-        return Ok(());
-    }
     let Fact::Cell { event } = &recorded.fact else {
         return Ok(());
     };
-    let view = if let CellEvent::Started { owner, .. } = event {
+    if let CellEvent::Started { owner, .. } = event {
         if owner.run() != Some(recorded.run) {
             return Err(invalid("Cell belongs to another Run"));
         }
@@ -353,14 +374,14 @@ pub(crate) fn apply(
         match owner {
             CellOwner::Agent { link, call } => {
                 let row_exists: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_attempt_ids WHERE attempt=? AND run=? AND step=?)",
-            params![
-                link.attempt.to_string(),
-                link.run.to_string(),
-                link.step.to_string()
-            ],
-            |r| r.get(0),
-        )?;
+                    "SELECT EXISTS(SELECT 1 FROM agent_attempt_ids WHERE attempt=? AND run=? AND step=?)",
+                    params![
+                        link.attempt.to_string(),
+                        link.run.to_string(),
+                        link.step.to_string()
+                    ],
+                    |r| r.get(0),
+                )?;
                 if !row_exists {
                     return Err(invalid("Cell owner is not an actual admitted Agent step"));
                 }
@@ -368,16 +389,10 @@ pub(crate) fn apply(
                     attempt: link.attempt,
                     call: call.clone(),
                 };
-                let body: Option<String> = c
-                    .query_row(
-                        "SELECT body FROM agent_tools WHERE run=? AND key=?",
-                        params![recorded.run.to_string(), crate::fold::tool_key(&key)],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let parent: crate::fold::Tool = serde_json::from_str(
-                    &body.ok_or_else(|| invalid("Cell parent T1 was not recorded"))?,
-                )?;
+                let parent = run_view
+                    .tools
+                    .get(&crate::fold::tool_key(&key))
+                    .ok_or_else(|| invalid("Cell parent T1 was not recorded"))?;
                 if parent.key != key || !parent.admitted || parent.accepted.is_some() {
                     return Err(invalid("Cell parent has not passed actual T1 admission"));
                 }
@@ -393,21 +408,27 @@ pub(crate) fn apply(
         if exists(c, event.cell(), Some(recorded.id))? {
             return Err(StoreError::EventConflict);
         }
-        CellView::started(event).map_err(transition_error)?
     } else {
-        let mut view =
-            read(c, session, event.cell())?.ok_or_else(|| invalid("Cell has not started"))?;
-        if view.owner.run() != Some(recorded.run) {
+        let cell_view = match run_view.cells.get(&event.cell()) {
+            Some(view) => view,
+            None => {
+                if read(c, &run_view.spec.session_id, event.cell())?.is_some() {
+                    return Err(invalid("Cell belongs to another Run"));
+                }
+                return Err(invalid("Cell has not started"));
+            }
+        };
+        if cell_view.owner.run() != Some(recorded.run) {
             return Err(invalid("Cell belongs to another Run"));
         }
-        validate_batch(&view, event, changes)?;
-        validate_notification(c, &view, event)?;
+        validate_batch(cell_view, event, changes)?;
+        validate_notification(c, cell_view, event)?;
         match event {
             CellEvent::Interrupted { cell, report } => {
                 let bytes = maka_event_log::content::read(c, &report.digest)?
                     .ok_or_else(|| invalid("missing Cell interruption report"))?;
                 let report: CellInterruption = serde_json::from_slice(&bytes)?;
-                if report.cell != *cell || report.children.keys().ne(view.children.keys()) {
+                if report.cell != *cell || report.children.keys().ne(cell_view.children.keys()) {
                     return Err(invalid(
                         "Cell interruption report must contain every original child obligation",
                     ));
@@ -432,7 +453,7 @@ pub(crate) fn apply(
                 {
                     return Err(invalid("Cell Host return schema or status mismatch"));
                 }
-                let child = view
+                let child = cell_view
                     .children
                     .get(operation)
                     .ok_or_else(|| invalid("Cell Host child not prepared"))?;
@@ -480,34 +501,35 @@ pub(crate) fn apply(
                 resources,
             )?,
             CellEvent::ChildApprovalConsumed {
-                cell,
                 operation,
                 approval,
+                ..
             } => {
-                let child = view
-                    .children
-                    .get(operation)
-                    .ok_or_else(|| invalid("Cell approval child not prepared"))?;
-                crate::interactions::consume_cell_approval(
+                crate::interactions::consume_cell_approval_with_view(
                     c,
                     recorded.run,
-                    *cell,
+                    run_view,
+                    cell_view,
                     *operation,
                     *approval,
-                    &child.input,
-                    &child.resources,
                 )?;
             }
             _ => {}
         }
-        view.apply(event).map_err(transition_error)?;
-        view
-    };
+    }
     // Content validation is independent from execution grants and runs inside the writer transaction.
     for reference in event.content_refs() {
         content_id(c, reference)?;
     }
-    project(c, session, Some(recorded.run), recorded.id, event, &view)
+    Ok(())
+}
+
+pub(crate) fn clear_session_loaded_tools(c: &Connection, session: &str) -> Result<(), StoreError> {
+    c.execute(
+        "DELETE FROM agent_session_loaded_tools WHERE session=?",
+        [session],
+    )?;
+    Ok(())
 }
 pub(crate) fn clear_run(c: &Connection, run: RunId) -> Result<(), StoreError> {
     c.execute(
@@ -575,6 +597,7 @@ pub(super) fn rebuild_session(c: &Connection, session: &str) -> Result<(), Store
         FROM agent_standalone_cell_events e JOIN contents c ON c.id=e.body_content_id WHERE e.session=?1
     ) ORDER BY position,source,tie")?;
     let mut rows = q.query([session])?;
+    let mut cells: BTreeMap<CellId, (Option<RunId>, CellView)> = BTreeMap::new();
     while let Some(r) = rows.next()? {
         let source: u32 = r.get(0)?;
         let bytes: Vec<u8> = r.get(1)?;
@@ -607,16 +630,27 @@ pub(super) fn rebuild_session(c: &Connection, session: &str) -> Result<(), Store
             let event: StandaloneEvent = serde_json::from_slice(&bytes)?;
             (event.id, None, event.event)
         };
-        let view = match &event {
-            CellEvent::Started { .. } => CellView::started(&event).map_err(transition_error)?,
+        match &event {
+            CellEvent::Started { .. } => {
+                let view = CellView::started(&event).map_err(transition_error)?;
+                if cells.insert(view.id, (run, view)).is_some() {
+                    return Err(StoreError::EventConflict);
+                }
+            }
             _ => {
-                let mut v = read(c, session, event.cell())?
+                let (cell_run, view) = cells
+                    .get_mut(&event.cell())
                     .ok_or_else(|| invalid("missing Cell start during rebuild"))?;
-                v.apply(&event).map_err(transition_error)?;
-                v
+                if *cell_run != run {
+                    return Err(StoreError::EventConflict);
+                }
+                view.apply(&event).map_err(transition_error)?;
             }
         };
-        project(c, session, run, id, &event, &view)?;
+        project_side_tables(c, session, run, id, &event, None)?;
+    }
+    for (_, (run, view)) in cells {
+        persist_view(c, session, run, &view)?;
     }
     drop(rows);
     drop(q);

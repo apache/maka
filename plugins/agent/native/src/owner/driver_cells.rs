@@ -1806,6 +1806,100 @@ impl NativeCellPort {
         }
     }
 
+    async fn commit_child_admission(
+        &self,
+        cell: CellId,
+        operation: Uuid,
+        input: ContentRef,
+        changes: Vec<CellChange>,
+        contents: Vec<CellContent>,
+    ) -> Result<u64, ToolError> {
+        self.run.check_work()?;
+        let contents = tokio::task::spawn_blocking(move || {
+            contents
+                .into_iter()
+                .map(|content| {
+                    let blob = ContentBlob::new(content.bytes);
+                    if blob.reference() != &content.reference {
+                        return Err(persistence("Cell immutable content differs"));
+                    }
+                    Ok(blob)
+                })
+                .collect::<Result<Vec<_>, ToolError>>()
+        })
+        .await
+        .map_err(persistence)??;
+        let changes: Vec<_> = changes
+            .into_iter()
+            .map(|change| Change {
+                id: change.id,
+                at: change.at,
+                fact: Fact::Cell {
+                    event: change.event,
+                },
+            })
+            .collect();
+        let admission = maka_agent_state::CellChildAdmission {
+            cell,
+            owner: self.cell_owner(),
+            operation,
+            input,
+        };
+        loop {
+            if self.admission_closed.is_cancelled() || !self.run.cleanup.confirmed() {
+                return Err(ToolError::Failed("Cell admission is stopped".into()));
+            }
+            match self
+                .run
+                .state
+                .append_cell_child_admission(
+                    self.run.access.claim(),
+                    admission.clone(),
+                    changes.clone(),
+                    contents.clone(),
+                )
+                .await
+            {
+                Ok(maka_agent_state::CellChildAdmissionOutcome::Committed(commit)) => {
+                    return Ok(commit
+                        .facts
+                        .last()
+                        .map(|fact| fact.revision)
+                        .unwrap_or(commit.head.revision));
+                }
+                Ok(maka_agent_state::CellChildAdmissionOutcome::Rejected(reason)) => {
+                    return Err(ToolError::Failed(reason));
+                }
+                Err(error)
+                    if matches!(
+                        error.underlying(),
+                        maka_event_log::StoreError::CommitUnknown(_)
+                            | maka_event_log::StoreError::OperationUnknown
+                    ) =>
+                {
+                    let original = self.run.retain_publication(
+                        changes.clone(),
+                        contents.clone(),
+                        vec![],
+                        true,
+                        None,
+                    )?;
+                    match self.run.observe_original(&original.changes).await? {
+                        Some(revision) => {
+                            self.run.release_publication(&original)?;
+                            return Ok(revision);
+                        }
+                        None => {
+                            self.run.release_publication(&original)?;
+                            continue;
+                        }
+                    }
+                }
+                Err(error) => return Err(persistence(error)),
+            }
+        }
+    }
+
     fn change(&self, event: CellEvent) -> CellChange {
         CellChange::new(event, self.now())
     }
@@ -1882,13 +1976,17 @@ impl NativeCellPort {
         let semantics = catalog
             .semantics(&name)
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        self.commit(
+        let input_ref = content.reference.clone();
+        self.commit_child_admission(
+            cell,
+            operation,
+            input_ref.clone(),
             vec![self.change(CellEvent::ChildPrepared {
                 cell,
                 operation,
                 name: name.clone(),
                 semantics,
-                input: content.reference.clone(),
+                input: input_ref.clone(),
                 resources: vec![],
             })],
             vec![content],
@@ -1965,7 +2063,10 @@ impl NativeCellPort {
             }
         }
         admitted.push(self.change(CellEvent::ChildAdmitted { cell, operation }));
-        let sequence = match self.commit(admitted, vec![]).await {
+        let sequence = match self
+            .commit_child_admission(cell, operation, input_ref, admitted, vec![])
+            .await
+        {
             Ok(sequence) => sequence,
             Err(error @ ToolError::Failed(_)) => {
                 self.commit(

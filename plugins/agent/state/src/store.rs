@@ -979,6 +979,42 @@ impl Store {
         }
         self.data.query(ReadClaimedCleanup(claim.clone())).await
     }
+    /// Narrow Cell child admission command: validates driver claim, Cell owner,
+    /// operation/input identity, Stop, quarantine, finish, and approval validity
+    /// atomically against the writer's current frontier without conflicting on
+    /// unrelated sibling revision advances.
+    pub async fn append_cell_child_admission(
+        &self,
+        claim: &DriverClaim,
+        admission: CellChildAdmission,
+        changes: Vec<Change>,
+        contents: Vec<ContentBlob>,
+    ) -> Result<CellChildAdmissionOutcome, StoreError> {
+        if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
+            return Err(invalid("foreign driver claim"));
+        }
+        if claim.purpose() != DriverPurpose::Business {
+            return Err(invalid(
+                "Cell child admission requires a business driver claim",
+            ));
+        }
+        let rev = claim
+            .ticket
+            .slot
+            .last_revision
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.data
+            .write(AppendCellChildAdmission {
+                run: claim.run(),
+                claim: claim.clone(),
+                admission,
+                hint_revision: (rev > 0).then_some(rev),
+                changes,
+                contents,
+                precomputed_facts: Vec::new(),
+            })
+            .await
+    }
     pub async fn append(
         &self,
         claim: &DriverClaim,
@@ -1370,6 +1406,120 @@ impl Statement for Admit {
         )
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellChildAdmission {
+    pub cell: maka_agent_facts::cells::CellId,
+    pub owner: maka_agent_facts::cells::CellOwner,
+    pub operation: uuid::Uuid,
+    pub input: ContentRef,
+}
+
+#[derive(Clone, Debug)]
+pub enum CellChildAdmissionOutcome {
+    Committed(Commit),
+    Rejected(String),
+}
+
+struct AppendCellChildAdmission {
+    run: RunId,
+    claim: DriverClaim,
+    admission: CellChildAdmission,
+    hint_revision: Option<u64>,
+    changes: Vec<Change>,
+    contents: Vec<ContentBlob>,
+    precomputed_facts: Vec<(u64, ContentBlob)>,
+}
+
+impl Statement for AppendCellChildAdmission {
+    const PREPARE_OFF_THREAD: bool = true;
+    fn needs_prepare(&self) -> bool {
+        (self.hint_revision.is_some() && !self.changes.is_empty())
+            || self.contents.iter().any(ContentBlob::needs_encode)
+    }
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        for blob in &mut self.contents {
+            blob.prepare_encoded()?;
+        }
+        if let Some(mut next_rev) = self.hint_revision
+            && !self.changes.is_empty()
+        {
+            let mut prepared = Vec::with_capacity(self.changes.len());
+            for change in &self.changes {
+                let Some(rev) = next_rev.checked_add(1) else {
+                    break;
+                };
+                next_rev = rev;
+                let recorded = RecordedFact {
+                    schema_version: SCHEMA_VERSION,
+                    id: change.id,
+                    run: self.run,
+                    revision: rev,
+                    at: change.at,
+                    fact: change.fact.clone(),
+                };
+                let mut blob = ContentBlob::json(&recorded)?;
+                blob.prepare_encoded()?;
+                prepared.push((rev, blob));
+            }
+            self.precomputed_facts = prepared;
+        }
+        Ok(self)
+    }
+    fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
+        vec![Arc::new(self.contents.clone())]
+    }
+    type Value = CellChildAdmissionOutcome;
+    type Output = CellChildAdmissionOutcome;
+    fn execute(self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let _current_guard = {
+            let current = self.claim.ticket.slot.current.blocking_read();
+            if !Weak::ptr_eq(&current, &Arc::downgrade(&self.claim.ticket)) {
+                return Err(invalid("superseded driver claim"));
+            }
+            current
+        };
+        let empty_artifacts = crate::artifacts::ArtifactBatch::default();
+        let (value, changed) = sql::append_cell_child_admission(
+            connection,
+            self.run,
+            &self.admission,
+            &self.changes,
+            sql::AppendMaterial {
+                contents: self.contents,
+                precomputed_facts: self.precomputed_facts,
+                artifacts: &empty_artifacts,
+            },
+        )?;
+        if let CellChildAdmissionOutcome::Committed(commit) = &value {
+            self.claim
+                .ticket
+                .slot
+                .last_revision
+                .fetch_max(commit.head.revision, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut notification = sql::notification(connection, self.run, changed)?;
+        if changed {
+            notification = notification.with_topic(CommitTopic::RunScheduling);
+        }
+        Ok(Prepared {
+            value,
+            changed,
+            notification,
+        })
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        matches!(
+            error,
+            StoreError::InvalidTransition(_)
+                | StoreError::EventConflict
+                | StoreError::RevisionConflict { .. }
+        )
+    }
+}
+
 pub(crate) enum Mode {
     Historical,
     Driver(DriverClaim),
@@ -1904,5 +2054,7 @@ impl Statement for StopRun {
     }
 }
 
+#[cfg(test)]
+mod cell_admission_tests;
 #[cfg(test)]
 pub(crate) mod stop_tests;

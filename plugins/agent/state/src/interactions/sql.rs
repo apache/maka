@@ -1114,21 +1114,46 @@ pub(crate) fn validate_cell_approval(
     }
     require_boundary(c, &record)
 }
-pub(crate) fn consume_cell_approval(
+pub(crate) fn consume_cell_approval_with_view(
     c: &Connection,
     run: RunId,
-    cell: CellId,
+    run_view: &RunView,
+    cell_view: &maka_agent_facts::cells::CellView,
     operation: Uuid,
     approval: ApprovalId,
-    input: &ContentRef,
-    resources: &[ResourceRecovery],
 ) -> Result<(), StoreError> {
-    validate_cell_approval(c, run, cell, operation, approval, input, resources)?;
-    let view = crate::cells::read_cell(c, run, cell)?;
-    let child = view
+    if operation.is_nil() {
+        return Err(invalid("nil Cell child operation"));
+    }
+    let child = cell_view
         .children
         .get(&operation)
-        .ok_or_else(|| invalid("Cell child disappeared before approval consumption"))?;
+        .ok_or_else(|| invalid("Cell approval child not prepared"))?;
+    let (record, binding) = approved(c, run, approval)?;
+    if binding.target
+        != (AuthorizationObligation::Cell {
+            cell: cell_view.id,
+            operation,
+        })
+        || binding.input != child.input
+        || binding.resources != child.resources
+    {
+        return Err(invalid(
+            "Cell approval differs from canonical human answer binding",
+        ));
+    }
+    if !live(run_view)
+        || !matches!(binding.phase, ApprovalPhase::Preparation)
+        || !matches!(cell_view.status, CellStatus::Running)
+        || child.admitted
+        || child.known()
+        || child.reference.is_some()
+    {
+        return Err(invalid(
+            "Cell approval cannot authorize a stopped or settled obligation",
+        ));
+    }
+    require_boundary(c, &record)?;
     if child.approvals.get(&approval) != Some(&false) {
         return Err(invalid("Cell approval is absent or already consumed"));
     }
