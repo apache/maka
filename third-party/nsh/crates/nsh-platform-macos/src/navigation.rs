@@ -1521,11 +1521,13 @@ pub(crate) fn in_focus_scope(surface: &Surface, view: &NSView) -> bool {
 /// `onBackPress`): whether something took it. The mouse's back button
 /// calls it too.
 pub(crate) fn go_back(surface: &Rc<Surface>) -> bool {
+    let root = crate::input::event_root(surface);
+    go_back_in(surface, &root)
+}
+
+fn go_back_in(surface: &Rc<Surface>, root: &NshView) -> bool {
     match surface.nav.try_borrow_mut() {
-        Ok(mut nav) => {
-            let root = crate::input::event_root(surface);
-            crate::surface::quiet(|| nav.go_back(surface, &root))
-        }
+        Ok(mut nav) => crate::surface::quiet(|| nav.go_back(surface, root)),
         Err(_) => false,
     }
 }
@@ -1555,8 +1557,9 @@ fn focused_field(root: &NshView) -> bool {
 /// A focused field normally keeps Escape from navigating away from a form.
 /// Windows opting into `closeOnEscape` instead dismiss on the first unused
 /// Escape, with their inner modals/stacks taking priority over the window.
-pub(crate) fn escape_focused(surface: &Rc<Surface>) -> bool {
-    crate::window::closes_on_escape(surface) && (go_back(surface) || crate::window::escape(surface))
+pub(crate) fn escape_focused(surface: &Rc<Surface>, root: &NshView) -> bool {
+    crate::window::closes_on_escape(surface, root)
+        && (go_back_in(surface, root) || crate::window::escape(surface, root))
 }
 
 /// A key nothing in the window used: Escape, Option+Left and Command+[ go
@@ -1588,7 +1591,7 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     }
     let root = crate::input::event_root(surface);
     if escape && (focused_field(&root) || crate::native::web_focused(surface)) {
-        if escape_focused(surface) {
+        if escape_focused(surface, &root) {
             return true;
         }
         if let Some(window) = root.ns().window() {
@@ -1598,7 +1601,7 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     }
     // In the window the key is in (the main one, a window of the app's
     // own): its modals and stacks, then its `closeOnEscape`.
-    (back && go_back(surface)) || (escape && crate::window::escape(surface))
+    (back && go_back_in(surface, &root)) || (escape && crate::window::escape(surface, &root))
 }
 
 /// A screen was pushed (`added`) or popped in `stack`.

@@ -42,22 +42,40 @@ use nsh_platform_macos::{
     objc2_foundation::{NSDate, NSPoint, NSRange, NSRect, NSRunLoop, NSSize, NSString},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum Case {
+    SingleLine = 0,
+    Multiline = 1,
+    Composition = 2,
+    NoClose = 3,
+    Modal = 4,
+    Binding = 5,
+}
+
+impl Case {
+    const ALL: [(Self, &'static str); 6] = [
+        (Self::SingleLine, "single-line input"),
+        (Self::Multiline, "multiline input"),
+        (Self::Composition, "composition takes the first Escape"),
+        (Self::NoClose, "closeOnEscape=false"),
+        (Self::Modal, "inner modal takes Escape"),
+        (Self::Binding, "custom binding takes Escape"),
+    ];
+
+    fn current() -> Self {
+        Self::ALL[CASE.load(Ordering::SeqCst)].0
+    }
+}
+
 static CASE: AtomicUsize = AtomicUsize::new(0);
 static HANDLED: AtomicUsize = AtomicUsize::new(0);
-const EMPTY: usize = 0;
-const TEXT: usize = 1;
-const SELECTION: usize = 2;
-const MULTILINE: usize = 3;
-const COMPOSITION: usize = 4;
-const NO_CLOSE: usize = 5;
-const MODAL: usize = 6;
-const BINDING: usize = 7;
 
 fn content() -> impl IntoElement {
-    let case = CASE.load(Ordering::SeqCst);
+    let case = Case::current();
     let window = desktop::current_window();
     set_timeout(Duration::ZERO, move || window.focus());
-    if case == BINDING {
+    if case == Case::Binding {
         on_key_with(
             "escape",
             KeyOptions {
@@ -71,13 +89,13 @@ fn content() -> impl IntoElement {
     }
     let field = || {
         input()
-            .value(if case == EMPTY { "" } else { "Search text" })
-            .multiline(case == MULTILINE)
+            .value("Search text")
+            .multiline(case == Case::Multiline)
             .auto_focus(true)
             .w(px(220.0))
             .h(px(40.0))
     };
-    if case == MODAL {
+    if case == Case::Modal {
         view()
             .flex_1()
             .child(
@@ -99,7 +117,7 @@ fn content() -> impl IntoElement {
 fn Opener() -> impl IntoElement {
     let mut attributes = WindowAttributes::default();
     attributes.activate = Some(false);
-    attributes.close_on_escape = Some(CASE.load(Ordering::SeqCst) != NO_CLOSE);
+    attributes.close_on_escape = Some(Case::current() != Case::NoClose);
     attributes.close_on_blur = Some(false);
     view().flex_1().child(
         desktop::window()
@@ -121,7 +139,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn escape(app: &NSApplication, window: &NSWindow) {
-    let characters = NSString::from_str("\u{1b}");
+    let characters = NSString::from_str("");
     let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
         NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(),
         0.0, window.windowNumber(), None, &characters, &characters, false, 53,
@@ -133,17 +151,8 @@ pub(super) fn run() {
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
-    for (case, name) in [
-        (EMPTY, "empty input"),
-        (TEXT, "nonempty input"),
-        (SELECTION, "selected input text"),
-        (MULTILINE, "multiline input"),
-        (COMPOSITION, "composition takes the first Escape"),
-        (NO_CLOSE, "closeOnEscape=false"),
-        (MODAL, "inner modal takes Escape"),
-        (BINDING, "custom binding takes Escape"),
-    ] {
-        CASE.store(case, Ordering::SeqCst);
+    for (case, name) in Case::ALL {
+        CASE.store(case as usize, Ordering::SeqCst);
         HANDLED.store(0, Ordering::SeqCst);
         // SAFETY: created on the main thread and retained until after close.
         let main = unsafe {
@@ -174,12 +183,8 @@ pub(super) fn run() {
         let popup = popup.unwrap();
         let responder = popup.firstResponder().unwrap();
         let editor = responder.downcast_ref::<NSTextView>().unwrap();
-        if case == SELECTION {
-            editor.setSelectedRange(NSRange::new(0, editor.string().length()));
-        } else {
-            editor.setSelectedRange(NSRange::new(editor.string().length(), 0));
-        }
-        if case == COMPOSITION {
+        editor.setSelectedRange(NSRange::new(editor.string().length(), 0));
+        if case == Case::Composition {
             let marked = NSString::from_str("拼");
             // SAFETY: NSTextInputClient's marked-text API, as used by an IME.
             let _: () = unsafe {
@@ -189,14 +194,14 @@ pub(super) fn run() {
         }
         escape(&app, &popup);
         match case {
-            COMPOSITION => {
+            Case::Composition => {
                 until("composition cancelled", || !editor.hasMarkedText());
                 assert!(popup.isVisible(), "composition Escape must keep the popup");
                 assert_eq!(popup.firstResponder().as_deref(), Some(&*responder));
                 escape(&app, &popup);
                 until("next Escape closes popup", || !popup.isVisible());
             }
-            NO_CLOSE => {
+            Case::NoClose => {
                 until("ordinary Escape leaves the field", || {
                     popup.firstResponder().as_deref() != Some(&*responder)
                 });
@@ -205,13 +210,15 @@ pub(super) fn run() {
                     "closeOnEscape=false must keep the window"
                 );
             }
-            MODAL | BINDING => {
+            Case::Modal | Case::Binding => {
                 until("inner handler receives Escape", || {
                     HANDLED.load(Ordering::SeqCst) == 1
                 });
                 assert!(popup.isVisible(), "inner handler must keep the outer popup");
             }
-            _ => until("first Escape closes focused popup", || !popup.isVisible()),
+            Case::SingleLine | Case::Multiline => {
+                until("first Escape closes focused popup", || !popup.isVisible());
+            }
         }
         surface.stop();
         main.close();

@@ -1027,18 +1027,20 @@ impl Ctx {
                 }
                 return true;
             }
+            let surface = self.surface.upgrade();
+            if let Some(surface) = &surface {
+                disarm(surface);
+            }
             self.key_press("Escape");
-            if let Some(surface) = self.surface.upgrade() {
-                disarm(&surface);
-                // AppKit consumes cancelOperation here instead of sending
-                // it through NshView's navigation path. Use this editor's
-                // window, not the window of the last pointer event.
-                if let Some(window) = text_view.window() {
-                    crate::input::enter(&surface, crate::window::root_in(&surface, &window));
-                    if crate::navigation::escape_focused(&surface) {
-                        return true;
-                    }
-                }
+            // AppKit consumes cancelOperation here instead of bubbling through
+            // NshView's navigation path. Resolve the editor's own window
+            // explicitly rather than mutating input's event_root.
+            if let Some(surface) = surface
+                && let Some(window) = text_view.window()
+                && let Some(root) = crate::window::root_in(&surface, &window)
+                && crate::navigation::escape_focused(&surface, &root)
+            {
+                return true;
             }
             self.unfocus();
             return true;
