@@ -117,9 +117,9 @@ export function generateStressScenario(suite, options) {
 
 export async function climbCliff({ adapters, steps, runStage, signal }) {
   const rows = adapters.map(({ id }) => ({ harness: id, maxPassedLanes: null, breakingPoint: null, stages: [] }));
-  for (const lanes of steps) {
+  climb: for (const lanes of steps) {
     for (const row of rows) {
-      if (signal.aborted) return rows;
+      if (signal.aborted) break climb;
       if (row.breakingPoint) continue;
       const stage = await runStage(row.harness, lanes);
       row.stages.push(stage);
@@ -127,7 +127,8 @@ export async function climbCliff({ adapters, steps, runStage, signal }) {
       else row.breakingPoint = stage;
     }
   }
+  const passingMakespan = row => row.stages.findLast(stage => stage.passed)?.batchMakespanMs ?? Infinity;
   return rows.sort((a, b) => (b.maxPassedLanes ?? 0) - (a.maxPassedLanes ?? 0)
-    || (b.breakingPoint?.lanes ?? Infinity) - (a.breakingPoint?.lanes ?? Infinity)
+    || passingMakespan(a) - passingMakespan(b)
     || a.harness.localeCompare(b.harness));
 }

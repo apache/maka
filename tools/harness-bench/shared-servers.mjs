@@ -226,6 +226,7 @@ export function prepareSharedServerBatch(id, ctx, lanes) {
   return {
     command: process.execPath,
     args: [script, id],
+    reportsDaemon: true,
     stdinText: json({
       command: ctx.command, isolatedDir: ctx.isolatedDir,
       lanes: lanes.map((lane, index) => ({
@@ -486,6 +487,7 @@ async function main(id) {
   const server = startServer(command, args, env);
   let run;
   try {
+    if (server.child.pid) process.send?.({ daemonPid: server.child.pid });
     run = await open(server, env);
     await Promise.all(lanes.map(async lane => {
       const start = performance.now();

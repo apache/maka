@@ -215,12 +215,13 @@ function adapter({ id, harness = id, binary = harness, protocol = chat, supporte
   });
 }
 
-function spawnDaemon(command, args, { env, workspace, monitor }, stdin = 'ignore') {
+function spawnDaemon(command, args, { env, workspace, monitor, onDaemon }, stdin = 'ignore') {
   monitor?.signal.throwIfAborted();
   const child = spawn(command, args, {
     env, cwd: workspace, detached: true, stdio: [stdin, 'pipe', 'pipe'],
   });
   const observation = monitor?.watch(child.pid);
+  if (observation) onDaemon?.(observation.metrics);
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-8192); });
   let spawnError;

@@ -65,13 +65,41 @@ async function stateBytes(path) {
   }
 }
 
+function processMetrics() {
+  return { samples: [], peakRssKib: 0, peakCpuPercent: null, peakProcessCount: 0 };
+}
+
+function sample(metrics, atNs, rows) {
+  let rssKib = 0, cpuPercent = 0, processCount = 0;
+  for (const row of rows) {
+    if (!row.live) continue;
+    rssKib += row.rssKib;
+    cpuPercent += row.cpuPercent;
+    processCount++;
+  }
+  metrics.samples.push({ atNs, rssKib, cpuPercent, processCount });
+  metrics.peakRssKib = Math.max(metrics.peakRssKib, rssKib);
+  if (processCount) metrics.peakCpuPercent = Math.max(metrics.peakCpuPercent ?? 0, cpuPercent);
+  metrics.peakProcessCount = Math.max(metrics.peakProcessCount, processCount);
+  return rssKib;
+}
+
+function descendants(queue, children) {
+  const tree = new Map();
+  for (const row of queue) {
+    if (tree.has(row.pid)) continue;
+    tree.set(row.pid, row);
+    for (const child of children.get(row.pid) ?? []) queue.push(child);
+  }
+  return tree;
+}
+
 export class ClusterMonitor {
   #roots = new Map();
   #timer;
   #sample;
   #diskSample;
-  #peakRssKib = 0;
-  #peakProcessCount = 0;
+  #cluster = processMetrics();
   #diskPeaks = new Map();
   #controller = new AbortController();
   #closed = false;
@@ -104,7 +132,7 @@ export class ClusterMonitor {
 
   watch(pid) {
     if (!pid) return;
-    const root = { pid, escaped: [], samples: [], peakRssKib: 0, peakProcessCount: 0, killed: false };
+    const root = { pid, escaped: [], metrics: processMetrics(), killed: false };
     this.#roots.set(pid, root);
     if (this.signal.aborted) this.terminate(root);
     else this.#tick();
@@ -142,32 +170,22 @@ export class ClusterMonitor {
     const byPid = new Map(table.map(row => [row.pid, row]));
     const cluster = new Map();
     for (const root of this.#roots.values()) {
-      const tree = new Map();
-      const queue = [...(groups.get(root.pid) ?? []), ...root.escaped.map(pid => byPid.get(pid)).filter(Boolean)];
-      for (const row of queue) {
-        if (tree.has(row.pid)) continue;
-        tree.set(row.pid, row);
-        for (const child of children.get(row.pid) ?? []) queue.push(child);
-      }
+      const tree = descendants([...(groups.get(root.pid) ?? []),
+        ...root.escaped.map(pid => byPid.get(pid)).filter(Boolean)], children);
       root.escaped = [];
-      let rssKib = 0;
-      let cpuPercent = 0;
-      let processCount = 0;
       for (const row of tree.values()) {
         if (!row.live) continue;
         cluster.set(row.pid, row);
         if (row.group !== root.pid) root.escaped.push(row.pid);
-        rssKib += row.rssKib;
-        cpuPercent += row.cpuPercent;
-        processCount++;
       }
-      root.samples.push({ atNs, rssKib, cpuPercent, processCount });
-      root.peakRssKib = Math.max(root.peakRssKib, rssKib);
-      root.peakProcessCount = Math.max(root.peakProcessCount, processCount);
+      sample(root.metrics, atNs, tree.values());
+      if (root.daemon) {
+        // Observation only: a driver-reported PID never becomes a kill target.
+        const server = tree.get(root.daemon.pid);
+        sample(root.daemon.metrics, atNs, descendants(server ? [server] : [], children).values());
+      }
     }
-    const rssKib = [...cluster.values()].reduce((total, row) => total + row.rssKib, 0);
-    this.#peakRssKib = Math.max(this.#peakRssKib, rssKib);
-    this.#peakProcessCount = Math.max(this.#peakProcessCount, cluster.size);
+    const rssKib = sample(this.#cluster, atNs, cluster.values());
     if (rssKib > this.limitKib) this.#controller.abort(new Error('cluster_rss_limit_exceeded'));
   }
 
@@ -190,8 +208,10 @@ export class ClusterMonitor {
     }
     if (this.#error) throw this.#error;
     return {
-      peakClusterRssMib: this.#peakRssKib / 1024,
-      peakClusterProcessCount: this.#peakProcessCount,
+      peakClusterRssMib: this.#cluster.peakRssKib / 1024,
+      peakClusterProcessCount: this.#cluster.peakProcessCount,
+      peakClusterCpuPercent: this.#cluster.peakCpuPercent,
+      clusterSamples: this.#cluster.samples,
       diskStateMib: Object.fromEntries([...this.#diskPeaks].map(([name, bytes]) => [name, bytes / 1024 ** 2])),
     };
   }
@@ -226,7 +246,7 @@ async function collectOutput(stream, onLine) {
 
 export async function runMonitoredProcess({
   command, args = [], cwd, env, stdinText, timeoutMs, sampleIntervalMs = 100, sigkillAfterMs,
-  onStdoutLine, onStderrLine, signal, monitor, onTimeout,
+  onStdoutLine, onStderrLine, signal, monitor, onTimeout, reportsDaemon = false,
 }) {
   for (const [name, value, minimum] of [
     ['sampleIntervalMs', sampleIntervalMs, 1],
@@ -247,7 +267,7 @@ export async function runMonitoredProcess({
     cwd,
     env,
     detached: true,
-    stdio: [stdinText === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+    stdio: [stdinText === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe', ...(reportsDaemon ? ['ipc'] : [])],
   });
   const ownedMonitor = monitor ? undefined : new ClusterMonitor({ signal, sampleIntervalMs });
   monitor ??= ownedMonitor;
@@ -277,6 +297,13 @@ export async function runMonitoredProcess({
 
   child.on('error', fail);
   const observation = monitor.watch(child.pid);
+  if (reportsDaemon) child.on('message', message => {
+    if (!Number.isSafeInteger(message?.daemonPid) || message.daemonPid <= 0 || observation.daemon) {
+      fail(new Error('Invalid shared driver daemon announcement'));
+      return;
+    }
+    observation.daemon = { pid: message.daemonPid, metrics: processMetrics() };
+  });
   child.once('exit', () => {
     endNs = process.hrtime.bigint();
     clearTimeout(timeout);
@@ -312,6 +339,7 @@ export async function runMonitoredProcess({
   try {
     const [exit, stdout, stderr] = await Promise.all([closed, ...outputs]);
     if (failure) throw failure;
+    if (reportsDaemon && exit.code === 0 && !observation.daemon) throw new Error('Shared driver did not announce its daemon');
     return {
       ...exit,
       termination,
@@ -319,9 +347,8 @@ export async function runMonitoredProcess({
       startNs: startNs.toString(),
       endNs: endNs.toString(),
       wallMs: Number(endNs - startNs) / 1e6,
-      peakRssKib: observation?.peakRssKib ?? 0,
-      peakProcessCount: observation?.peakProcessCount ?? 0,
-      samples: observation?.samples ?? [],
+      ...observation.metrics,
+      ...(observation.daemon && { daemonProcess: observation.daemon.metrics }),
       stdout: stdout.text,
       stderr: stderr.text,
       stdoutTruncated: stdout.truncated,

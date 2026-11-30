@@ -26,7 +26,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadScenario, materializeWorkspace, verifyWorkspace } from './fixtures.mjs';
 import { MockAdminClient, startMockAi } from './mock-client.mjs';
-import { runMonitoredProcess } from './proc-monitor.mjs';
+import { ClusterMonitor, runMonitoredProcess } from './proc-monitor.mjs';
 import { prepareSharedServerBatch } from './shared-servers.mjs';
 
 test('OpenCode batches two sessions and reports their SSE outcomes independently', async t => {
@@ -85,8 +85,10 @@ const server = createServer(async (req, res) => {
 server.listen(0, '127.0.0.1', () => console.log('server listening on http://127.0.0.1:' + server.address().port));
 `);
   const rows = new Map();
+  let resources;
+  const monitor = new ClusterMonitor({ sampleIntervalMs: 10 });
   const result = await runMonitoredProcess({
-    cwd, timeoutMs: 5_000,
+    cwd, monitor, timeoutMs: 5_000,
     ...prepareSharedServerBatch('opencode-serve-api', { command: process.execPath, isolatedDir: cwd, model: 'default-model' },
       ['a', 'b'].map(name => ({
         logicalLane: name, workspace: join(cwd, name), scopedOrigin: 'http://127.0.0.1:9001',
@@ -99,9 +101,18 @@ server.listen(0, '127.0.0.1', () => console.log('server listening on http://127.
       assert.ok(!rows.has(logicalLane));
       rows.set(logicalLane, row);
     },
-  });
+  }).finally(async () => { resources = await monitor.close(); });
   assert.equal(result.termination, null, result.stderr);
   assert.equal(result.code, 0, result.stderr);
+  assert.ok(result.daemonProcess.peakRssKib > 0);
+  const parentSamples = new Map(result.samples.map(row => [row.atNs, row]));
+  for (const daemon of result.daemonProcess.samples.filter(row => row.processCount > 0)) {
+    const parent = parentSamples.get(daemon.atNs);
+    assert.ok(parent.processCount > daemon.processCount && parent.rssKib > daemon.rssKib);
+    assert.ok(parent.cpuPercent >= daemon.cpuPercent);
+  }
+  assert.deepEqual(resources.clusterSamples.filter(row => row.processCount > 0), result.samples.filter(row => row.processCount > 0),
+    'the driver tree already includes its daemon');
   assert.deepEqual(rows, new Map([
     ['a', { answer: 'Lane A done', error: null }],
     ['b', { answer: null, error: 'OpenCode session.execution.failed: {"sessionID":"b","error":"fixture rejected"}' }],

@@ -28,8 +28,8 @@ import { delimiter, join, resolve } from 'node:path';
 import { before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { reconcileLaneResult } from './report.mjs';
-import { generateStressScenario } from './stress.mjs';
+import { aggregateComparison, reconcileLaneResult, renderCliffLeaderboard } from './report.mjs';
+import { climbCliff, generateStressScenario } from './stress.mjs';
 import { resolveMockAiBinary } from './mock-client.mjs';
 
 const cli = fileURLToPath(new URL('run.mjs', import.meta.url));
@@ -202,6 +202,10 @@ test('smoke-edit runs four concurrent lanes per repeat and exports proof before 
   assert.match(report, /\| smoke-edit \| native \| ref-agent \| 8 \| 100\.0% \| 100\.0% \|/);
   for (const repeat of [1, 2]) {
     const times = [];
+    const laneCpu = new Map();
+    const batch = results.batches.find(batch => batch.repeat === repeat);
+    assert.equal(batch.daemonProcess, undefined);
+    assert.equal(batch.sharedProcess, undefined);
     const lanes = results.lanes.filter(lane => lane.artifacts.startsWith('repeat-' + repeat + '/'));
     assert.deepEqual(lanes.map(lane => lane.logicalLane), ['lane-1', 'lane-2', 'lane-3', 'lane-4']);
     for (const lane of lanes) {
@@ -212,9 +216,17 @@ test('smoke-edit runs four concurrent lanes per repeat and exports proof before 
       assert.deepEqual(detail.violations, []);
       const [segment] = evidence.process;
       assert.equal(segment.code, 0);
+      for (const { atNs, cpuPercent } of segment.samples) {
+        laneCpu.set(atNs, (laneCpu.get(atNs) ?? 0) + cpuPercent);
+      }
       assert.match(await readFile(join(dir, segment.stdoutLog), 'utf8'), /SMOKE_EDIT_OK/);
       times.push([BigInt(segment.startNs), BigInt(segment.endNs)]);
     }
+    assert.ok(laneCpu.size > 0);
+    for (const { atNs, cpuPercent } of batch.clusterSamples) {
+      assert.ok(Math.abs(cpuPercent - (laneCpu.get(atNs) ?? 0)) < 1e-8);
+    }
+    assert.equal(batch.peakClusterCpuPercent, Math.max(...batch.clusterSamples.map(row => row.cpuPercent)));
     times.sort(([a], [b]) => a < b ? -1 : 1);
     assert.ok(times.some(([, end], index) => index + 1 < times.length && end > times[index + 1][0]),
       'Expected CLI process windows to overlap');
@@ -289,7 +301,15 @@ test('matrix rotates candidates and distinguishes an unavailable compatible adap
   assert.match(report, /\| smoke-edit \| native \| pi \| 0\/2 passed \|/);
   assert.match(report, /\| mcp-smoke-edit \| sharedMcp \| pi \| N\/A \(unsupported track\) \|/);
   assert.match(report, /\| mcp-smoke-edit \| sharedMcp \| ref-agent \| 2\/2 passed \|/);
+  for (const scenario of ['smoke-edit | native', 'mcp-smoke-edit | sharedMcp']) {
+    assert.deepEqual(report.split('\n').filter(line => line.startsWith('| ' + scenario + ' |'))
+      .map(line => line.split(' | ')[2]), ['ref-agent', 'pi']);
+  }
   const native = await readJson(join(output, 'scenario-1', 'results.json'));
+  const stageReport = await readFile(join(output, 'scenario-1', 'report.md'), 'utf8');
+  const batchHarnesses = stageReport.split('\n').filter(line => /^\| (ref-agent|pi) \|/.test(line))
+    .map(line => line.slice(2).split(' | ')[0]);
+  assert.deepEqual(batchHarnesses, ['ref-agent', 'ref-agent', 'pi', 'pi', 'ref-agent', 'ref-agent', 'pi', 'pi']);
   assert.deepEqual(native.lanes.map(lane => [lane.harness, lane.success]), [
     ['pi', false], ['ref-agent', true], ['ref-agent', true], ['pi', false],
   ]);
@@ -540,6 +560,10 @@ async function finalized(url) {
   const results = await readJson(join(output, 'results.json'));
   const [batch] = results.batches;
   assert.equal(batch.termination, null);
+  assert.equal(batch.sharedProcess, undefined, 'Codex runs directly in the runner-owned app-server');
+  assert.ok(batch.daemonProcess.peakProcessCount > 0);
+  assert.deepEqual(batch.clusterSamples.filter(row => row.processCount > 0), batch.daemonProcess.samples.filter(row => row.processCount > 0));
+  assert.equal(batch.daemonProcess.peakCpuPercent, batch.peakClusterCpuPercent);
   assert.ok(batch.daemonStartupMs > 0 && batch.batchMakespanMs >= batch.daemonStartupMs + batch.p95LaneWallMs);
   for (const lane of results.lanes) {
     const path = join(output, lane.artifacts);
@@ -566,6 +590,29 @@ test('firehose reassembles fragmented multibyte JSON and final SSE text', async 
     assert.ok(detail.items.every(item => item.simulatedDelayNs === 0));
   }
   await assertCleanServer(results);
+});
+
+test('comparison ranks success, verified work and then wall time within a track', () => {
+  const records = [
+    ['fast-fail', false, false, 1], ['verified-fail', false, true, 10],
+    ['slow-pass', true, true, 20], ['fast-pass', true, true, 10],
+  ].map(([harness, success, verifiedWork, laneWallMs]) => ({
+    scenario: 'smoke-edit', track: 'native', harness, success, verifiedWork, laneWallMs,
+  }));
+  assert.deepEqual(aggregateComparison(records).map(row => row.harness),
+    ['fast-pass', 'slow-pass', 'verified-fail', 'fast-fail']);
+});
+
+test('cliff breaks a tie on time at the highest passing stage, not a quick failure', async () => {
+  const rows = await climbCliff({
+    adapters: [{ id: 'a' }, { id: 'z' }], steps: [4, 8], signal: new AbortController().signal,
+    runStage: async (harness, lanes) => ({
+      lanes, passed: lanes === 4, batchMakespanMs: (harness === 'z') === (lanes === 4) ? 10 : 20,
+      report: 'report.md', errors: [],
+    }),
+  });
+  assert.deepEqual(rows.map(row => row.harness), ['z', 'a']);
+  assert.match(renderCliffLeaderboard(rows), /\| z \| 4 \| 10\.0 .*\n\| a \| 4 \| 20\.0 /);
 });
 
 test('cliff-ramp continues passing harnesses and stops at the first failed stage', async t => {

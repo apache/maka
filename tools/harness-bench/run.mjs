@@ -29,7 +29,7 @@ import { getAdapter, listAdapters, probeAllAdapters, startProviderProxy } from '
 import { loadScenario, materializeWorkspace, verifyWorkspace } from './fixtures.mjs';
 import { MockAdminClient, probeMockAiVersion, resolveMockAiBinary, startMockAi } from './mock-client.mjs';
 import { ClusterMonitor, runMonitoredProcess } from './proc-monitor.mjs';
-import { aggregateComparison, distribution, reconcileLaneResult, renderMarkdownReport, renderCliffLeaderboard } from './report.mjs';
+import { aggregateComparison, comparePerformance, distribution, reconcileLaneResult, renderMarkdownReport, renderCliffLeaderboard } from './report.mjs';
 
 import { climbCliff, generateStressScenario, stressParameters, stressSuites } from './stress.mjs';
 
@@ -247,7 +247,7 @@ async function executeLane(lane, { adapter, options, monitor, abortBatch, shared
   lane.startNs = process.hrtime.bigint();
   try {
     monitor.signal.throwIfAborted();
-    const ctx = { ...lane.context, monitor, abortBatch };
+    const ctx = { ...lane.context, monitor, abortBatch, onDaemon(metrics) { lane.daemonProcess = metrics; } };
     if (sharedDaemon?.runLane) {
       const timeout = setTimeout(abortBatch, options.timeoutMs);
       try {
@@ -350,7 +350,7 @@ async function recordLane(lane, { admin, spec, diskStateMib, termination }) {
   }
   result.success &&= result.failures.length === 0;
   const record = {
-    ...result, artifacts: lane.artifactDir, diskStateMib,
+    ...result, artifacts: lane.artifactDir, diskStateMib, daemonProcess: lane.daemonProcess,
     mockCompleted: sessionDetail?.scenarioCompleted === true, sessionDeleted: lane.deletion?.deleted === true,
   };
   await json(join(laneDir, 'lane.json'), {
@@ -380,6 +380,7 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
   let stopping = false;
   let resources;
   let daemonStartupMs = null;
+  let daemonProcess;
   let sharedProcess;
   let sharedStderr;
   let driverEndNs;
@@ -388,7 +389,8 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
     monitor.signal.throwIfAborted();
     const active = lanes.filter(lane => lane.context);
     if (shared && active.length) {
-      const ctx = { ...active[0].context, workspace: sharedDir, isolatedDir: sharedDir, monitor, abortBatch };
+      const ctx = { ...active[0].context, workspace: sharedDir, isolatedDir: sharedDir, monitor, abortBatch,
+        onDaemon(metrics) { daemonProcess = metrics; } };
       const contexts = active.map(lane => lane.context);
       await mkdir(sharedDir);
       if ((useSharedProcess || !adapter.prepareInvocation) && options.sigkillAfterMs !== undefined) {
@@ -422,12 +424,15 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
         if (!proc.termination && (proc.code !== 0 || proc.stdinError)) {
           errors.push(adapter.id + ' shared process failed (' + (proc.stdinError ?? proc.signal ?? proc.code) + ')');
         }
-        const { stdout, stderr, ...metrics } = proc;
-        sharedProcess = { ...metrics, stderrLog: join(batchArtifact, 'shared.stderr.log') };
+        const { stdout, stderr, daemonProcess: nestedDaemon, ...metrics } = proc;
+        if (nestedDaemon) daemonProcess = nestedDaemon;
+        sharedProcess = { ...metrics,
+          role: adapter.launchMode === 'shared-sdk' ? 'sdk' : 'driver', stderrLog: join(batchArtifact, 'shared.stderr.log'),
+        };
         sharedStderr = stderr;
         for (const lane of pending.values()) {
           if (proc.code === 0) lane.errors.push('Shared process did not return a lane result');
-          lane.segments.push({ ...proc, stdout: '', stderr: '', peakRssKib: 0, samples: [] });
+          lane.segments.push({ code: proc.code, signal: proc.signal, termination: proc.termination, stdinError: proc.stdinError, stdout: '', stderr: '' });
           endLane(lane, admin, driverEndNs);
         }
       }
@@ -479,10 +484,11 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
   const completedToolRounds = records.reduce((sum, lane) => sum + (lane.completedToolRounds ?? 0), 0);
   return { records, batch: {
     repeat: repeat + 1, harness: adapter.id, lanes: options.lanes, successfulLanes,
-    successRate: successfulLanes / options.lanes, termination, completedToolRounds,
+    successRate: successfulLanes / options.lanes, verifiedWorkRate: records.filter(row => row.verifiedWork).length / options.lanes,
+    termination, completedToolRounds,
     batchMakespanMs, medianLaneWallMs, p95LaneWallMs, daemonStartupMs,
     effectiveTurnsPerSec: batchMakespanMs > 0 ? completedToolRounds * 1000 / batchMakespanMs : null,
-    sharedProcess, ...resources,
+    sharedProcess, daemonProcess, ...resources,
   } };
 }
 
@@ -618,7 +624,14 @@ function overview(rows) {
     '| Scenario | Track | Adapter | Result | Lane wall ms (median) | Mock union ms | Outside mock ms |',
     '| --- | --- | --- | --- | ---: | ---: | ---: |',
   ];
-  for (const { scenario, track, harness, result, summary } of rows) {
+  const ranked = rows.toSorted((a, b) => {
+    const group = a.scenario.localeCompare(b.scenario) || a.track.localeCompare(b.track);
+    if (group) return group;
+    if (a.summary && b.summary) return comparePerformance(a.summary, b.summary);
+    if (a.summary || b.summary) return a.summary ? -1 : 1;
+    return Number(a.unsupported) - Number(b.unsupported) || a.harness.localeCompare(b.harness);
+  });
+  for (const { scenario, track, harness, result, summary } of ranked) {
     lines.push('| ' + [
       scenario, track, harness, result,
       ms(summary?.medianLaneWallMs), ms(summary?.mockUnionMs.median), ms(summary?.outsideMockWallMs.median),
@@ -627,10 +640,10 @@ function overview(rows) {
   return lines.join('\n');
 }
 
-function overviewRow(scenario, track, harness, summary) {
-  const result = summary
+function overviewRow(scenario, track, harness, summary, unsupported = false) {
+  const result = unsupported ? 'N/A (unsupported track)' : summary
     ? Math.round(summary.runs * summary.successRate) + '/' + summary.runs + ' passed' : 'Failed';
-  return { scenario, track, harness, result, summary };
+  return { scenario, track, harness, result, summary, unsupported };
 }
 
 async function matrix({ scenarios, adapters, provenance, output, options, signal }) {
@@ -656,9 +669,8 @@ async function matrix({ scenarios, adapters, provenance, output, options, signal
         + (result.passed ? '' : ' (failed)'));
     }
     for (const adapter of adapters) {
-      const row = overviewRow(name, track, adapter.id, summary.find(item => item.harness === adapter.id));
-      if (!adapter.supportedTracks.includes(track)) row.result = 'N/A (unsupported track)';
-      rows.push(row);
+      rows.push(overviewRow(name, track, adapter.id, summary.find(item => item.harness === adapter.id),
+        !adapter.supportedTracks.includes(track)));
     }
   }
   const table = overview(rows);

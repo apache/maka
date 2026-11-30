@@ -242,6 +242,11 @@ export function distribution(records, field) {
   };
 }
 
+export function comparePerformance(a, b, duration = 'medianLaneWallMs') {
+  return b.successRate - a.successRate || b.verifiedWorkRate - a.verifiedWorkRate
+    || (a[duration] ?? Infinity) - (b[duration] ?? Infinity) || a.harness.localeCompare(b.harness);
+}
+
 export function aggregateComparison(runRecords) {
   const groups = new Map();
   for (const record of runRecords) {
@@ -283,7 +288,7 @@ export function aggregateComparison(runRecords) {
       retriesTotal: records.reduce((sum, lane) => sum + (lane.retries ?? 0), 0),
     };
   }).sort((a, b) => a.scenario.localeCompare(b.scenario) || a.track.localeCompare(b.track)
-    || a.harness.localeCompare(b.harness));
+    || comparePerformance(a, b));
 }
 
 function markdownText(value) {
@@ -304,7 +309,7 @@ export function renderMarkdownReport(manifest, summary, lanes, batches) {
   if (summary.length === 0) lines.push('No benchmark runs recorded.');
   else {
     lines.push(
-      '| Scenario | Track | Harness | Runs | Success | Verified work | Lane wall median (ms) | Lane wall p95 (ms) | Outside mock median (ms) | Mock union median (ms) | Peak RSS median (MiB) | Retries | Violations |',
+      '| Scenario | Track | Harness | Runs | Success | Verified work | Lane wall median (ms) | Lane wall p95 (ms) | Outside mock median (ms) | Mock union median (ms) | Lane process peak RSS median (MiB) | Retries | Violations |',
       '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     );
     for (const row of summary) {
@@ -321,26 +326,40 @@ export function renderMarkdownReport(manifest, summary, lanes, batches) {
 
   if (batches?.length) {
     const daemonOwners = new Map(manifest.candidates?.map(({ id, daemonOwner }) => [id, daemonOwner]));
+    const ranked = batches.toSorted((a, b) => comparePerformance(a, b, 'batchMakespanMs') || a.repeat - b.repeat);
     lines.push('', '## Concurrent batches', '',
       'Makespan starts after fixture setup and lane registration and includes startup and all lane work. '
         + 'The shared driver exit is included, along with any daemon shutdown inside that driver. '
         + 'Runner-managed daemon shutdown and evidence export are outside makespan. '
         + 'Daemon startup is broken out only for runner-managed daemons. Lane wall is measured separately for each lane.', '',
-      'Cluster RSS and process count sample the driver, lane processes and daemons with their live process trees every 100 ms. '
-        + 'Each process counts once. The benchmark runner and mock model are outside the sampled cluster. '
-        + 'Effective tool rounds/s uses the batch makespan.', '',
-      '| Harness | Daemon owner | Repeat | Passed | Batch makespan (ms) | Daemon startup (ms, included) | Effective tool rounds/s | Peak cluster RSS (MiB) | Peak processes | Max lane disk (MiB) | Shared disk (MiB) | Median degradation ratio | Termination |',
-      '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |');
-    for (const batch of batches) {
+      'Effective tool rounds/s is confirmed tool rounds divided by batch makespan, including startup; it is not steady-state throughput.', '',
+      '| Harness | Daemon owner | Repeat | Passed | Verified work | Batch makespan (ms) | Daemon startup (ms, included) | Effective tool rounds/s | Median degradation ratio | Termination |',
+      '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |');
+    for (const batch of ranked) {
       const ratios = lanes.filter(lane => lane.harness === batch.harness && lane.artifacts.startsWith('repeat-' + batch.repeat + '/'))
         .map(lane => lane.turnLatencyCurve?.degradationRatio).filter(Number.isFinite).sort((a, b) => a - b);
-      const { shared, ...laneDisk } = batch.diskStateMib ?? {};
       lines.push('| ' + [
         batch.harness, daemonOwners.get(batch.harness) ?? '—',
-        batch.repeat, batch.successfulLanes + '/' + batch.lanes, measurement(batch.batchMakespanMs),
-        measurement(batch.daemonStartupMs), measurement(batch.effectiveTurnsPerSec), measurement(batch.peakClusterRssMib),
-        batch.peakClusterProcessCount ?? '—', measurement(Math.max(...Object.values(laneDisk))),
-        measurement(shared), measurement(median(ratios)), batch.termination ?? '—',
+        batch.repeat, batch.successfulLanes + '/' + batch.lanes, rate(batch.verifiedWorkRate), measurement(batch.batchMakespanMs),
+        measurement(batch.daemonStartupMs), measurement(batch.effectiveTurnsPerSec), measurement(median(ratios)),
+        batch.termination ?? '—',
+      ].map(markdownText).join(' | ') + ' |');
+    }
+    lines.push('', '## Sampled batch resources', '',
+      'Peaks from 100 ms process-tree samples. Cluster is the union of all monitored live PIDs, excluding the runner and mock. '
+        + 'CPU is summed ps %CPU (can exceed 100%). Do not add tree peaks. A driver-owned server is inside the shared driver tree; '
+        + 'a shared SDK executes in that tree without a separate daemon. Per-lane processes are included in the cluster.', '',
+      '| Harness | Repeat | Cluster peak CPU (%) | Cluster peak RSS (MiB) | Peak processes | Shared daemon peak CPU (%) | Shared daemon peak RSS (MiB) | Shared driver/SDK tree peak CPU (%) | Shared driver/SDK tree peak RSS (MiB) | Max lane disk (MiB) | Shared disk (MiB) |',
+      '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+    const treePeaks = tree => [
+      measurement(tree?.peakCpuPercent), measurement(tree?.peakProcessCount ? tree.peakRssKib / 1024 : null),
+    ];
+    for (const batch of ranked) {
+      const { shared, ...laneDisk } = batch.diskStateMib ?? {};
+      lines.push('| ' + [
+        batch.harness, batch.repeat, measurement(batch.peakClusterCpuPercent), measurement(batch.peakClusterRssMib),
+        batch.peakClusterProcessCount ?? '—', ...treePeaks(batch.daemonProcess), ...treePeaks(batch.sharedProcess),
+        measurement(Math.max(...Object.values(laneDisk))), measurement(shared),
       ].map(markdownText).join(' | ') + ' |');
     }
   }
@@ -384,13 +403,13 @@ export function renderMarkdownReport(manifest, summary, lanes, batches) {
 export function renderCliffLeaderboard(rows) {
   const lines = [
     '# Breaking-Point Cliff Leaderboard', '',
-    '| Harness | Highest passing stage | First failed stage | Passed lanes | Termination | Tool rounds/s at last stage | Peak RSS MiB at last stage |',
-    '| --- | ---: | ---: | ---: | --- | ---: | ---: |',
+    '| Harness | Highest passing stage | Highest passing stage makespan (ms) | First failed stage | Passed lanes at last stage | Termination | Tool rounds/s at last stage | Peak cluster RSS MiB at last stage |',
+    '| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |',
   ];
   for (const { harness, maxPassedLanes, breakingPoint, stages } of rows) {
     const last = stages.at(-1);
     lines.push('| ' + [
-      markdownText(harness), maxPassedLanes ?? '—',
+      markdownText(harness), maxPassedLanes ?? '—', measurement(stages.findLast(stage => stage.passed)?.batchMakespanMs),
       breakingPoint ? `[${breakingPoint.lanes}](${breakingPoint.report})` : '—',
       last ? (last.successfulLanes ?? 0) + '/' + last.lanes : '—',
       breakingPoint ? markdownText(breakingPoint.termination ?? breakingPoint.errors[0] ?? 'lane verification failed') : '—',
