@@ -139,7 +139,14 @@ async fn extraction_management_recovers_receipt_and_accounts_for_each_schema_att
         Ok::<_, Box<dyn Error + Send + Sync>>(reference)
     };
     let models = async {
+        let (first, answer) = provider.next().await?;
+        assert_eq!(first["stream_options"]["include_usage"], true, "{first}");
+        answer.send_plan(TurnPlan::http_error(HttpErrorSpec::plain(
+            400,
+            "unsupported stream_options",
+        )));
         let (request, answer) = provider.next().await?;
+        assert!(request.get("stream_options").is_none(), "{request}");
         assert!(text_messages(&request).contains(FACT));
         let prefs = call(client, "settings", "assistantPreferences", json!({})).await?;
         let changed = call(client, "settings", "updateAssistantPreferences", json!({

@@ -898,14 +898,18 @@ impl Owner {
                                 &owner.store,
                                 auxiliary::Admission::Operation {
                                     authorize_send: authority.map(|authority| {
-                                        Box::pin(async move {
-                                            authority
-                                                .check()
-                                                .await
-                                                .map_err(maka_model::ModelError::LocalAuthorization)
+                                        Arc::new(move || {
+                                            let authority = Arc::clone(&authority);
+                                            Box::pin(async move {
+                                                authority.check().await.map_err(
+                                                    maka_model::ModelError::LocalAuthorization,
+                                                )
+                                            })
+                                                as BoxFuture<'static, _>
                                         })
-                                            as BoxFuture<'static, _>
+                                            as maka_model::SendAuthorization
                                     }),
+                                    final_answer_only: true,
                                     reference: Box::new(reference),
                                     attempt: std::num::NonZeroU32::new(attempt),
                                     scope: Box::new(dispatch),

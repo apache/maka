@@ -40,7 +40,7 @@ pub(super) struct Call {
     pub events: Arc<dyn maka_agent_ports::model::Events>,
     pub cancellation: CancellationToken,
     pub source: Option<maka_agent_ports::model::RequestSource>,
-    pub authorize_once: Option<Mutex<Option<BoxFuture<'static, Result<(), Error>>>>>,
+    pub authorize: Option<crate::SendAuthorization>,
 }
 
 impl Call {
@@ -48,16 +48,11 @@ impl Call {
         if let Some(source) = &self.source {
             source.frozen.authorize(stop.clone()).await?;
         }
-        if let Some(check) = &self.authorize_once {
-            let check = check.lock().unwrap().take().ok_or_else(|| {
-                Error::LocalAuthorization(
-                    "model transport replay requires a new accounted attempt".into(),
-                )
-            })?;
+        if let Some(check) = &self.authorize {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => return Err(Error::Cancelled),
-                result = check => result?,
+                result = check() => result?,
             }
         }
         Ok(())

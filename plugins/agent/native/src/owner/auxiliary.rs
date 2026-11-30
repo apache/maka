@@ -116,7 +116,8 @@ pub(super) enum Admission {
         execution: Execution,
     },
     Operation {
-        authorize_send: Option<futures_util::future::BoxFuture<'static, Result<(), ModelError>>>,
+        authorize_send: Option<maka_model::SendAuthorization>,
+        final_answer_only: bool,
         reference: Box<maka_plugin_core::operation::RecoveryRef>,
         attempt: Option<std::num::NonZeroU32>,
         scope: Box<maka_event_log::applications::operations::OperationDispatchScope>,
@@ -162,53 +163,65 @@ impl Auxiliary {
         if cancellation.is_cancelled() {
             return Err(Error::Model(ModelError::Cancelled));
         }
-        let (source, binding, purpose, execution, session, operation, authorize_send) =
-            match admission {
-                Admission::Operation {
-                    authorize_send,
-                    reference,
+        let (
+            source,
+            binding,
+            purpose,
+            execution,
+            session,
+            operation,
+            authorize_send,
+            final_answer_only,
+        ) = match admission {
+            Admission::Operation {
+                authorize_send,
+                final_answer_only,
+                reference,
+                attempt,
+                scope,
+                execution,
+                binding,
+                purpose,
+                session_id,
+            } => {
+                let source = AuxiliarySource::ApplicationOperation {
+                    source: reference.source.clone(),
+                    namespace: reference.namespace.clone(),
+                    operation: reference.operation,
+                    fingerprint: reference.fingerprint.clone(),
                     attempt,
-                    scope,
-                    execution,
-                    binding,
-                    purpose,
-                    session_id,
-                } => {
-                    let source = AuxiliarySource::ApplicationOperation {
-                        source: reference.source.clone(),
-                        namespace: reference.namespace.clone(),
-                        operation: reference.operation,
-                        fingerprint: reference.fingerprint.clone(),
-                        attempt,
-                    };
-                    (
-                        source,
-                        binding,
-                        purpose,
-                        execution,
-                        session_id,
-                        Some((reference, scope)),
-                        authorize_send,
-                    )
-                }
-                Admission::Source {
+                };
+                (
                     source,
                     binding,
                     purpose,
                     execution,
-                } => {
-                    let session = match &source {
-                        AuxiliarySource::SessionTitle { execution }
-                        | AuxiliarySource::Agent { execution, .. } => execution.session_id.clone(),
-                        _ => {
-                            return Err(Error::Admission(failed(
-                                "Auxiliary source requires an original Session or operation claim",
-                            )));
-                        }
-                    };
-                    (source, binding, purpose, execution, session, None, None)
-                }
-            };
+                    session_id,
+                    Some((reference, scope)),
+                    authorize_send,
+                    final_answer_only,
+                )
+            }
+            Admission::Source {
+                source,
+                binding,
+                purpose,
+                execution,
+            } => {
+                let session = match &source {
+                    AuxiliarySource::SessionTitle { execution }
+                    | AuxiliarySource::Agent { execution, .. } => execution.session_id.clone(),
+                    _ => {
+                        return Err(Error::Admission(failed(
+                            "Auxiliary source requires an original Session or operation claim",
+                        )));
+                    }
+                };
+                (
+                    source, binding, purpose, execution, session, None, None, false,
+                )
+            }
+        };
         let (mut pending, data, retention) = {
             let log = Arc::clone(log);
             let session = session.clone();
@@ -265,11 +278,10 @@ impl Auxiliary {
         let id = custody.journal().id();
         let model_id = request.provider.model.clone();
         let result = async {
-            let final_answer_only = authorize_send.is_some();
             let stream = match authorize_send {
                 Some(check) => {
                     self.models
-                        .stream_once(request, cancellation.clone(), check)
+                        .stream_authorized(request, cancellation.clone(), check)
                         .await
                 }
                 None => self.models.stream(request, cancellation.clone()).await,

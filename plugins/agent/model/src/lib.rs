@@ -194,6 +194,10 @@ enum StreamOutput {
     Ended,
 }
 
+/// Re-run immediately before each transport send (including redirects and adapter retries).
+pub type SendAuthorization =
+    Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, Result<(), ModelError>> + Send + Sync>;
+
 /// Remains readable after the original stream worker finishes cleanup.
 #[derive(Clone, Default)]
 pub struct TerminalUsage(Arc<OnceLock<ModelUsage>>);
@@ -481,13 +485,13 @@ impl ModelExecutor {
         }
     }
 
-    /// Opens one accounted request. Authorization runs immediately before the transport
-    /// sends its body; a redirect or adapter retry must obtain a new attempt.
-    pub async fn stream_once(
+    /// Opens an accounted request whose authorization check runs immediately before
+    /// each transport send, including redirects and adapter compatibility retries.
+    pub async fn stream_authorized(
         &self,
         request: ModelRequest,
         cancellation: CancellationToken,
-        authorize: futures_util::future::BoxFuture<'static, Result<(), ModelError>>,
+        authorize: SendAuthorization,
     ) -> Result<ModelStream, ModelError> {
         let binding = self.binding(&request.provider)?;
         self.open_stream(request, cancellation, None, binding, None, Some(authorize))
@@ -517,7 +521,7 @@ impl ModelExecutor {
         conversation: Option<Conversation>,
         binding: maka_agent_ports::model::Binding,
         source: Option<maka_agent_ports::model::RequestSource>,
-        authorize: Option<futures_util::future::BoxFuture<'static, Result<(), ModelError>>>,
+        authorize: Option<SendAuthorization>,
     ) -> Result<ModelStream, StreamOpeningError> {
         let cancellation = cancellation.child_token();
         let prepared = async {
@@ -654,7 +658,7 @@ impl ModelExecutor {
             });
             let network = Arc::new(network::Call {
                 transport: network,
-                authorize_once: authorize.map(|check| std::sync::Mutex::new(Some(check))),
+                authorize,
                 events: events.clone(),
                 cancellation: adapter_cancel.clone(),
                 source: source.clone(),
