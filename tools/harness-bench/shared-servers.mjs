@@ -51,125 +51,172 @@ async function privateFile(path, contents) {
   await writeFile(path, contents, { mode: 0o600 });
 }
 
-async function configureOpenCode(dir, env, lanes) {
-  const config = join(dir, 'opencode.json');
-  Object.assign(env, {
-    OPENCODE_CONFIG: config,
-    OPENCODE_DISABLE_AUTOUPDATE: '1',
-    OPENCODE_DISABLE_MODELS_FETCH: '1',
-    OPENCODE_DISABLE_PROJECT_CONFIG: '1',
-    OPENCODE_PASSWORD: randomBytes(24).toString('hex'),
-  });
-  await privateFile(config, json({
-    model: lanes[0].provider + '/' + lanes[0].model,
-    permissions: fullAccess,
-    providers: Object.fromEntries(lanes.map(({ provider, base, apiKey, model }) => [provider, {
-      name: provider, package: '@opencode/ai/providers/openai-compatible',
-      settings: { baseURL: base + '/v1', apiKey },
-      models: { [model]: { name: model, limit: { context: millionTokenWindow } } },
-    }])),
-  }));
-}
-
-async function configureDim(_dir, env, lanes, command, cwd) {
-  const setup = async args => {
-    const { stderr } = await execute(command, ['provider', ...args], { cwd, env });
-    if (stderr) process.stderr.write(stderr);
+function makeOpenCodeConfigure(pkg, useBareBase = false) {
+  return async function configureOpenCode(dir, env, lanes) {
+    const config = join(dir, 'opencode.json');
+    Object.assign(env, {
+      OPENCODE_CONFIG: config,
+      OPENCODE_DISABLE_AUTOUPDATE: '1',
+      OPENCODE_DISABLE_MODELS_FETCH: '1',
+      OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+      OPENCODE_PASSWORD: randomBytes(24).toString('hex'),
+    });
+    await privateFile(config, json({
+      model: lanes[0].provider + '/' + lanes[0].model,
+      permissions: fullAccess,
+      providers: Object.fromEntries(lanes.map(({ provider, base, apiKey, model }) => [provider, {
+        name: provider, package: pkg,
+        settings: { baseURL: useBareBase ? base : base + '/v1', apiKey },
+        models: { [model]: { name: model, limit: { context: millionTokenWindow } } },
+      }])),
+    }));
   };
-  for (const { provider, base, apiKey, model } of lanes) {
-    await setup(['add', provider, '--adapter', 'openai', '--base-url', base + '/v1',
-      '--api-key', apiKey, '--model', model]);
-  }
-  await setup(['switch', lanes[0].provider, '--model', lanes[0].model]);
 }
 
-async function configureDsh(dir, env, lanes) {
-  env.DSH_HOME = join(dir, 'dsh');
-  env.DSH_PERMISSION_MODE = 'danger-full-access';
-  const providers = Object.fromEntries(lanes.map(({ provider, model, base, apiKey }, index) => {
-    const apiKeyEnv = 'HARNESS_BENCH_DSH_KEY_' + index;
-    env[apiKeyEnv] = apiKey;
-    return [provider, { api: 'openai-completions', baseURL: base + '/v1', apiKeyEnv, models: [{ id: model }] }];
-  }));
-  const { provider, model } = lanes[0];
-  await privateFile(join(env.DSH_HOME, 'cordis.patch.yml'), json([
-    { id: 'llm-pi-ai', config: { providers } },
-    { id: 'acp', config: { provider, model } },
-  ]));
+function makeDimConfigure(adapterName, useBareBase = false) {
+  return async function configureDim(_dir, env, lanes, command, cwd) {
+    const setup = async args => {
+      const { stderr } = await execute(command, ['provider', ...args], { cwd, env });
+      if (stderr) process.stderr.write(stderr);
+    };
+    for (const { provider, base, apiKey, model } of lanes) {
+      await setup(['add', provider, '--adapter', adapterName, '--base-url', useBareBase ? base : base + '/v1',
+        '--api-key', apiKey, '--model', model]);
+    }
+    await setup(['switch', lanes[0].provider, '--model', lanes[0].model]);
+  };
 }
 
-async function configureKimi(dir, env, lanes) {
-  env.KIMI_CODE_HOME = join(dir, 'kimi');
-  env.KIMI_CODE_NO_AUTO_UPDATE = '1';
-  await privateFile(join(env.KIMI_CODE_HOME, 'config.toml'), [
-    'default_model = ' + json(lanes[0].provider), 'telemetry = false',
-    ...lanes.flatMap(({ provider, model, base, apiKey }) => [
-      '[providers.' + provider + ']', 'type = "openai"', 'base_url = ' + json(base + '/v1'),
-      'api_key = ' + json(apiKey), '[models.' + provider + ']', 'provider = ' + json(provider),
-      'model = ' + json(model), 'max_context_size = ' + millionTokenWindow,
-    ]),
-    '',
-  ].join('\n'));
+function makeDshConfigure(api, useBareBase = false) {
+  return async function configureDsh(dir, env, lanes) {
+    env.DSH_HOME = join(dir, 'dsh');
+    env.DSH_PERMISSION_MODE = 'danger-full-access';
+    const providers = Object.fromEntries(lanes.map(({ provider, model, base, apiKey }, index) => {
+      const apiKeyEnv = 'HARNESS_BENCH_DSH_KEY_' + index;
+      env[apiKeyEnv] = apiKey;
+      return [provider, { api, baseURL: useBareBase ? base : base + '/v1', apiKeyEnv, models: [{ id: model }] }];
+    }));
+    const { provider, model } = lanes[0];
+    await privateFile(join(env.DSH_HOME, 'cordis.patch.yml'), json([
+      { id: 'llm-pi-ai', config: { providers } },
+      { id: 'acp', config: { provider, model } },
+    ]));
+  };
 }
 
-async function configureZCode(_dir, env, lanes) {
-  const home = join(env.HOME, '.zcode', 'v2');
-  env.ZCODE_DATA_BASE_DIR = env.HOME;
-  env.ZCODE_CREDENTIAL_SECRET_FILE = join(home, 'credential-secret');
-  await privateFile(env.ZCODE_CREDENTIAL_SECRET_FILE, randomBytes(32).toString('hex'));
-  const selections = lanes.map(zcodeSelection);
-  await privateFile(join(home, 'provider_config.json'), json({
-    schemaVersion: 1,
-    config: {
-      providerConfigRules: { providerRules: lanes.map(({ provider, base, apiKey, model }) => ({
-        providerId: provider, providerName: provider, enabled: true,
-        config: {
-          group: 'standard-personal', api: { type: 'openai-chat-completions', baseUrl: base + '/v1' },
-          access: { type: 'api-key', apiKey }, personalModelIds: [model],
-        },
-      })) },
-      modelConfigRules: {
-        providerModelRules: selections.map(({ providerId, modelId }) => ({
-          providerId, modelId,
+function makeKimiConfigure(type) {
+  return async function configureKimi(dir, env, lanes) {
+    env.KIMI_CODE_HOME = join(dir, 'kimi');
+    env.KIMI_CODE_NO_AUTO_UPDATE = '1';
+    await privateFile(join(env.KIMI_CODE_HOME, 'config.toml'), [
+      'default_model = ' + json(lanes[0].provider), 'telemetry = false',
+      ...lanes.flatMap(({ provider, model, base, apiKey }) => [
+        '[providers.' + provider + ']', 'type = ' + json(type),
+        'base_url = ' + json(type === 'anthropic' ? base : base + '/v1'),
+        'api_key = ' + json(apiKey), '[models.' + provider + ']', 'provider = ' + json(provider),
+        'model = ' + json(model), 'max_context_size = ' + millionTokenWindow,
+      ]),
+      '',
+    ].join('\n'));
+  };
+}
+
+function makeZCodeConfigure(apiType) {
+  return async function configureZCode(_dir, env, lanes) {
+    const home = join(env.HOME, '.zcode', 'v2');
+    env.ZCODE_DATA_BASE_DIR = env.HOME;
+    env.ZCODE_CREDENTIAL_SECRET_FILE = join(home, 'credential-secret');
+    await privateFile(env.ZCODE_CREDENTIAL_SECRET_FILE, randomBytes(32).toString('hex'));
+    const selections = lanes.map(zcodeSelection);
+    await privateFile(join(home, 'provider_config.json'), json({
+      schemaVersion: 1,
+      config: {
+        providerConfigRules: { providerRules: lanes.map(({ provider, base, apiKey, model }) => ({
+          providerId: provider, providerName: provider, enabled: true,
           config: {
-            enabled: true, properties: { contextWindow: millionTokenWindow },
-            optionSpecs: { reasoningLevel: { values: ['disabled'], map: '{}' } },
+            group: 'standard-personal',
+            api: { type: apiType, baseUrl: apiType === 'anthropic-messages' ? base : base + '/v1' },
+            access: { type: 'api-key', apiKey }, personalModelIds: [model],
           },
-        })),
-        manualProviderModelRules: [],
+        })) },
+        modelConfigRules: {
+          providerModelRules: selections.map(({ providerId, modelId }) => ({
+            providerId, modelId,
+            config: {
+              enabled: true, properties: { contextWindow: millionTokenWindow },
+              optionSpecs: { reasoningLevel: { values: ['disabled'], map: '{}' } },
+            },
+          })),
+          manualProviderModelRules: [],
+        },
+        defaultModelSelection: selections[0],
       },
-      defaultModelSelection: selections[0],
-    },
-  }));
-  await privateFile(join(env.HOME, '.zcode', 'cli', 'setting.json'), json({
-    plugins: { enabled: false }, features: { mcp: false },
-  }));
+    }));
+    await privateFile(join(env.HOME, '.zcode', 'cli', 'setting.json'), json({
+      plugins: { enabled: false }, features: { mcp: false },
+    }));
+  };
 }
 
 function zcodeSelection(lane) {
   return { providerId: lane.provider, modelId: lane.model, options: { reasoningLevel: 'disabled' } };
 }
 
+const openDimAcp = child => openAcp(child, lane => [['model', lane.provider + '/' + lane.model], ['permission', 'full-access']]);
+const openDshAcp = child => openAcp(child, lane => [['model', json([lane.provider, lane.model])]]);
+const openKimiAcp = child => openAcp(child, lane => [['model', lane.provider], ['mode', 'yolo']]);
+
 const drivers = {
   'opencode-serve-api': {
     args: ['serve', '--hostname', '127.0.0.1', '--port', '0'],
-    configure: configureOpenCode,
+    configure: makeOpenCodeConfigure('@opencode/ai/providers/openai-compatible'),
+    open: openOpenCode,
+  },
+  'opencode-serve-api-responses': {
+    args: ['serve', '--hostname', '127.0.0.1', '--port', '0'],
+    configure: makeOpenCodeConfigure('@opencode/ai/providers/openai-compatible-responses'),
+    open: openOpenCode,
+  },
+  'opencode-serve-api-anthropic': {
+    args: ['serve', '--hostname', '127.0.0.1', '--port', '0'],
+    configure: makeOpenCodeConfigure('@opencode/ai/providers/anthropic-compatible', true),
     open: openOpenCode,
   },
   'dim-acp': {
-    args: ['acp'], configure: configureDim,
-    open: child => openAcp(child, lane => [['model', lane.provider + '/' + lane.model], ['permission', 'full-access']]),
+    args: ['acp'], configure: makeDimConfigure('openai'), open: openDimAcp,
+  },
+  'dim-acp-responses': {
+    args: ['acp'], configure: makeDimConfigure('openai-responses'), open: openDimAcp,
+  },
+  'dim-acp-anthropic': {
+    args: ['acp'], configure: makeDimConfigure('anthropic', true), open: openDimAcp,
   },
   'dsh-acp': {
-    args: ['--profile', 'acp'], configure: configureDsh,
-    open: child => openAcp(child, lane => [['model', json([lane.provider, lane.model])]]),
+    args: ['--profile', 'acp'], configure: makeDshConfigure('openai-completions'), open: openDshAcp,
+  },
+  'dsh-acp-responses': {
+    args: ['--profile', 'acp'], configure: makeDshConfigure('openai-responses'), open: openDshAcp,
+  },
+  'dsh-acp-anthropic': {
+    args: ['--profile', 'acp'], configure: makeDshConfigure('anthropic-messages', true), open: openDshAcp,
   },
   'kimi-acp': {
-    args: ['acp'], configure: configureKimi,
-    open: child => openAcp(child, lane => [['model', lane.provider], ['mode', 'yolo']]),
+    args: ['acp'], configure: makeKimiConfigure('openai'), open: openKimiAcp,
+  },
+  'kimi-acp-responses': {
+    args: ['acp'], configure: makeKimiConfigure('openai_responses'), open: openKimiAcp,
+  },
+  'kimi-acp-anthropic': {
+    args: ['acp'], configure: makeKimiConfigure('anthropic'), open: openKimiAcp,
   },
   'zcode-app-server': {
-    args: ['app-server'], configure: configureZCode, open: openZCode,
+    args: ['app-server'], configure: makeZCodeConfigure('openai-chat-completions'), open: openZCode,
+  },
+  'zcode-app-server-responses': {
+    args: ['app-server'], configure: makeZCodeConfigure('openai-responses'), open: openZCode,
+  },
+  'zcode-app-server-anthropic': {
+    args: ['app-server'], configure: makeZCodeConfigure('anthropic-messages'), open: openZCode,
   },
 };
 

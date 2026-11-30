@@ -119,11 +119,19 @@ test('preflight reports all adapters and runs the version probe in isolated HOME
   const { stdout } = await invoke(['preflight', '--json'], { env });
   const probes = JSON.parse(stdout);
   assert.deepEqual(probes.map(probe => probe.id), [
-    'ref-agent', 'maka-direct', 'maka-codemode', 'maka-codemode-python', 'claude', 'codex-ws', 'codex-http', 'codex-app-server-ws',
-    'opencode-cold', 'opencode-attach', 'pi', 'pi-durable', 'dim', 'dsh', 'zcode',
+    'ref-agent', 'maka-direct', 'maka-codemode', 'maka-codemode-python', 'claude', 'codex-ws', 'codex-http', 'codex-app-server-ws', 'codex-app-server-http',
+    'opencode-cold', 'opencode-attach', 'pi', 'pi-responses', 'pi-responses-ws', 'pi-anthropic', 'pi-durable', 'dim', 'dsh', 'zcode',
     'kimi-openai', 'kimi-responses', 'kimi-anthropic',
-    'maka-host-direct', 'maka-host-codemode', 'maka-host-codemode-python', 'maka-acp-direct', 'maka-acp-codemode', 'maka-acp-codemode-python', 'opencode-serve', 'pi-durable-shared',
-    'opencode-serve-api', 'dim-acp', 'dsh-acp', 'kimi-acp', 'zcode-app-server',
+    'maka-host-direct', 'maka-host-direct-responses-ws', 'maka-host-direct-anthropic',
+    'maka-host-codemode', 'maka-host-codemode-responses-ws', 'maka-host-codemode-anthropic',
+    'maka-host-codemode-python', 'maka-host-codemode-python-responses-ws', 'maka-host-codemode-python-anthropic',
+    'maka-acp-direct', 'maka-acp-codemode', 'maka-acp-codemode-python', 'opencode-serve',
+    'pi-durable-shared', 'pi-durable-shared-responses', 'pi-durable-shared-responses-ws', 'pi-durable-shared-anthropic',
+    'opencode-serve-api', 'opencode-serve-api-responses', 'opencode-serve-api-anthropic',
+    'dim-acp', 'dim-acp-responses', 'dim-acp-anthropic',
+    'dsh-acp', 'dsh-acp-responses', 'dsh-acp-anthropic',
+    'kimi-acp', 'kimi-acp-responses', 'kimi-acp-anthropic',
+    'zcode-app-server', 'zcode-app-server-responses', 'zcode-app-server-anthropic',
   ]);
   const sharedServers = ['opencode-serve-api', 'dim-acp', 'dsh-acp', 'kimi-acp', 'zcode-app-server'];
   assert.deepEqual(probes.filter(probe => sharedServers.includes(probe.id))

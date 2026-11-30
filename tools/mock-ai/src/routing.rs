@@ -184,6 +184,8 @@ pub fn parse_route<'a>(
             ("POST", false, Some("messages"), Some("count_tokens"), None) => AnthropicCountTokens,
             ("POST", false, Some("responses"), None, None) => ResponsesCreate,
             ("GET", true, Some("responses"), None, None) => ResponsesWs,
+            ("POST", false, Some("codex"), Some("responses"), None) => ResponsesCreate,
+            ("GET", true, Some("codex"), Some("responses"), None) => ResponsesWs,
             ("POST", false, Some("responses"), Some("compact"), None) => ResponsesCompact,
             (_, _, Some("responses"), Some("compact"), None) => Unknown,
             ("GET", false, Some("responses"), Some(id), None) if !id.is_empty() => {
@@ -1414,5 +1416,20 @@ mod tests {
             classify("claude-code", Protocol::AnthropicMessages, body),
             RequestUse::Compact(CompactKind::AnthropicNative)
         );
+    }
+
+    #[test]
+    fn codex_responses_routes_match_http_and_websocket() {
+        let extra = BTreeMap::new();
+        let http = parse_route(
+            "POST",
+            "/s/run/sess/v1/codex/responses",
+            None,
+            false,
+            &extra,
+        );
+        assert_eq!(http.endpoint, EndpointKind::ResponsesCreate);
+        let ws = parse_route("GET", "/s/run/sess/v1/codex/responses", None, true, &extra);
+        assert_eq!(ws.endpoint, EndpointKind::ResponsesWs);
     }
 }

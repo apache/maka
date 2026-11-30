@@ -382,19 +382,28 @@ export async function startProviderProxy(origin, { discoverMcp, retryAfterMs } =
 
 const makaIpcScript = resolve(dirname(script), 'maka-ipc.mjs');
 
-function makaAdapter(id, codeMode, aliasOf, { transport = 'ipc', codeLanguage = 'javascript' } = {}) {
+const makaProtocols = {
+  [chat]: { provider: 'openai-compatible', apiProtocol: 'openai-chat-completions' },
+  [websockets]: { provider: 'openai-responses-compatible', apiProtocol: 'openai-responses' },
+  [anthropic]: { provider: 'anthropic-compatible', apiProtocol: 'anthropic-messages' },
+};
+
+function makaAdapter(id, codeMode, aliasOf, { transport = 'ipc', codeLanguage = 'javascript', protocol = chat } = {}) {
   const tracks = codeMode ? native : both;
+  const spec = makaProtocols[protocol];
+  if (!spec) throw new Error('Unsupported Maka benchmark protocol: ' + protocol);
   return adapter({
-    id, harness: 'maka', supportedTracks: tracks, shared: tracks, aliasOf, persistenceMode: 'host-store',
+    id, harness: 'maka', protocol, supportedTracks: tracks, shared: tracks, aliasOf, persistenceMode: 'host-store',
     configuredContextWindow: millionTokenWindow,
     installHint: 'cargo build --release -p maka-cli',
     async start(ctx, lanes = [ctx]) {
       const root = join(ctx.isolatedDir, 'maka-root');
       const connections = lanes.map(lane => ({
-        slug: lane.logicalLane, name: lane.logicalLane, provider: 'openai-compatible',
-        configuration: { baseUrl: lane.v1 }, apiKey: lane.apiKey, enabledModelIds: [lane.model],
+        slug: lane.logicalLane, name: lane.logicalLane, provider: spec.provider,
+        configuration: { baseUrl: lane.v1 }, apiKey: lane.apiKey,
+        enabledModelIds: [lane.model],
         modelOverrides: {
-          [lane.model]: { codeMode, apiProtocol: chat, contextWindow: millionTokenWindow,
+          [lane.model]: { codeMode, apiProtocol: spec.apiProtocol, contextWindow: millionTokenWindow,
             ...(codeMode ? { codeModeLanguage: codeLanguage } : {}) },
         },
       }));
@@ -615,10 +624,12 @@ function codexAdapter(ws) {
   });
 }
 
-const codexAppServer = adapter({
-  ...codexOptions, id: 'codex-app-server-ws', protocol: websockets, shared: native,
-  async start(ctx, lanes) {
-    await configureCodex(ctx, lanes, true);
+function codexAppServerAdapter(ws) {
+  return adapter({
+    ...codexOptions, id: ws ? 'codex-app-server-ws' : 'codex-app-server-http',
+    protocol: ws ? websockets : responses, shared: native,
+    async start(ctx, lanes) {
+      await configureCodex(ctx, lanes, ws);
     const providers = new Map(lanes.map(({ logicalLane }, index) => [logicalLane, 'bench_' + index]));
     const state = spawnDaemon(ctx.command, ['app-server', '--stdio', '--strict-config'], ctx, 'pipe');
     const { child, exited } = state;
@@ -717,8 +728,9 @@ const codexAppServer = adapter({
         }
       },
     });
-  },
-});
+    },
+  });
+}
 
 async function configureOpencode(ctx, lanes) {
   const config = join(ctx.isolatedDir, 'opencode.json');
@@ -774,37 +786,52 @@ function opencodeAdapter(id, tracks) {
   });
 }
 
-const pi = adapter({
-  id: 'pi', configuredContextWindow: millionTokenWindow, installHint: 'Install pi (pi on PATH).',
-  async prepare(ctx) {
-    ctx.env.PI_CODING_AGENT_DIR = join(ctx.isolatedDir, 'pi');
-    ctx.env.OPENAI_API_KEY = ctx.apiKey;
-    const home = ctx.env.PI_CODING_AGENT_DIR;
-    await Promise.all([
-      jsonFile(join(home, 'models.json'), { providers: { mock: {
-        baseUrl: ctx.v1, api: 'openai-completions', apiKey: '$OPENAI_API_KEY',
-        models: [{ id: ctx.model, name: ctx.model, contextWindow: millionTokenWindow }],
-      } } }),
-      jsonFile(join(home, 'settings.json'), { defaultProvider: 'mock', defaultModel: ctx.model }),
-    ]);
-    return { args: ['-p', '--mode', 'json', '--no-session', '--', ctx.prompt] };
-  },
-});
+const piCodexDummyJwt = [
+  Buffer.from('{"alg":"none","typ":"JWT"}').toString('base64url'),
+  Buffer.from('{"https://api.openai.com/auth":{"chatgpt_account_id":"bench-account"}}').toString('base64url'),
+  'bench',
+].join('.');
+
+const piProtocols = {
+  [chat]: { api: 'openai-completions', module: '@earendil-works/pi-ai/api/openai-completions.lazy', factory: 'openAICompletionsApi', bareBase: false },
+  [responses]: { api: 'openai-responses', module: '@earendil-works/pi-ai/api/openai-responses.lazy', factory: 'openAIResponsesApi', bareBase: false },
+  [websockets]: { api: 'openai-codex-responses', module: '@earendil-works/pi-ai/api/openai-codex-responses.lazy', factory: 'openAICodexResponsesApi', bareBase: false, codexJwt: true },
+  [anthropic]: { api: 'anthropic-messages', module: '@earendil-works/pi-ai/api/anthropic-messages.lazy', factory: 'anthropicMessagesApi', bareBase: true },
+};
+
+function piAdapter(id, protocol = chat) {
+  const spec = piProtocols[protocol];
+  return adapter({
+    id, harness: 'pi', protocol, configuredContextWindow: millionTokenWindow, installHint: 'Install pi (pi on PATH).',
+    async prepare(ctx) {
+      ctx.env.PI_CODING_AGENT_DIR = join(ctx.isolatedDir, 'pi');
+      ctx.env.OPENAI_API_KEY = spec.codexJwt ? piCodexDummyJwt : ctx.apiKey;
+      const home = ctx.env.PI_CODING_AGENT_DIR;
+      await Promise.all([
+        jsonFile(join(home, 'models.json'), { providers: { mock: {
+          baseUrl: spec.bareBase ? ctx.base : ctx.v1, api: spec.api, apiKey: '$OPENAI_API_KEY',
+          models: [{ id: ctx.model, name: ctx.model, contextWindow: millionTokenWindow }],
+        } } }),
+        jsonFile(join(home, 'settings.json'), { defaultProvider: 'mock', defaultModel: ctx.model }),
+      ]);
+      return { args: ['-p', '--mode', 'json', '--no-session', '--', ctx.prompt] };
+    },
+  });
+}
 
 const durablePackages = ['@earendil-works/pi-durable', '@earendil-works/pi-ai', '@earendil-works/chord'];
-const durableImports = {
+const durableBaseImports = {
   Harness: '@earendil-works/pi-durable',
   sqlite: '@earendil-works/pi-durable/storage/sqlite/node',
   tools: '@earendil-works/pi-durable/tools',
   environment: '@earendil-works/pi-durable/env/node',
   ai: '@earendil-works/pi-ai',
-  completions: '@earendil-works/pi-ai/api/openai-completions.lazy',
   context: '@earendil-works/chord/context',
 };
 
-async function durableEntries(env, repoRoot, invocation) {
+async function durableEntries(env, repoRoot, invocation, protocol = chat) {
   const directory = resolve(env.HARNESS_BENCH_PI_DURABLE_DIR ?? repoRoot);
-  const imports = JSON.stringify(durableImports);
+  const imports = JSON.stringify({ ...durableBaseImports, apiModule: piProtocols[protocol].module });
   const expression = `console.log(JSON.stringify(Object.fromEntries(
     Object.entries(${imports}).map(([name, specifier]) => [name, import.meta.resolve(specifier)]))))`;
   const { stdout } = await exec(process.execPath, ['--input-type=module', '--eval', expression], {
@@ -813,14 +840,16 @@ async function durableEntries(env, repoRoot, invocation) {
   return JSON.parse(stdout);
 }
 
-async function prepareDurable(ctx, lanes) {
-  const entries = await durableEntries(ctx.source, ctx.repoRoot, { env: ctx.env, timeout: 8_000 });
+async function prepareDurable(ctx, lanes, protocol = chat) {
+  const spec = piProtocols[protocol];
+  const entries = await durableEntries(ctx.source, ctx.repoRoot, { env: ctx.env, timeout: 8_000 }, protocol);
   const path = join(ctx.isolatedDir, 'pi-durable-driver.mjs');
-  const configs = lanes.map(({ model, sessionId, workspace, logicalLane, v1, runId, scopedOrigin, apiKey }, index) => {
+  const configs = lanes.map(({ model, sessionId, workspace, logicalLane, base, v1, runId, scopedOrigin, apiKey }, index) => {
     const keyEnv = 'HARNESS_BENCH_PI_KEY_' + index;
-    ctx.env[keyEnv] = apiKey;
+    ctx.env[keyEnv] = spec.codexJwt ? piCodexDummyJwt : apiKey;
+    const laneBase = base ?? scopedUrl(scopedOrigin, runId, sessionId);
     return { model: model ?? ctx.model, sessionId, workspace, logicalLane, keyEnv,
-      baseUrl: v1 ?? scopedUrl(scopedOrigin, runId, sessionId) + '/v1' };
+      baseUrl: spec.bareBase ? laneBase : (v1 ?? laneBase + '/v1') };
   });
   await privateFile(path, `import { readFileSync } from 'node:fs';
 import { Harness, AssistantEntry, createRegistry } from ${toml(entries.Harness)};
@@ -828,7 +857,7 @@ import { openNodeSqliteStorage } from ${toml(entries.sqlite)};
 import { createCodingTools } from ${toml(entries.tools)};
 import { NodeExecutionEnv } from ${toml(entries.environment)};
 import { createModels, createProvider, envApiKeyAuth } from ${toml(entries.ai)};
-import { openAICompletionsApi } from ${toml(entries.completions)};
+import { ${spec.factory} as apiFactory } from ${toml(entries.apiModule)};
 import { BACKGROUND_CONTEXT as context } from ${toml(entries.context)};
 
 const lanes = ${toml(configs)};
@@ -837,9 +866,9 @@ for (const { logicalLane: id, model, baseUrl, keyEnv } of lanes) {
   models.setProvider(createProvider({
     id, name: id, baseUrl,
     auth: { apiKey: envApiKeyAuth(id, [keyEnv]) },
-    api: openAICompletionsApi(),
+    api: apiFactory(),
     models: [{
-      id: model, name: model, api: 'openai-completions', provider: id, baseUrl,
+      id: model, name: model, api: ${toml(spec.api)}, provider: id, baseUrl,
       reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: ${millionTokenWindow}, maxTokens: 32768,
     }],
@@ -882,17 +911,17 @@ try {
   return { args: [path], stdinText: ctx.prompt };
 }
 
-function piDurableAdapter(id, aliasOf) {
+function piDurableAdapter(id, aliasOf, protocol = chat) {
   return adapter({
-    id, harness: 'pi-durable', aliasOf, locate: () => process.execPath,
+    id, harness: 'pi-durable', protocol, aliasOf, locate: () => process.execPath,
     shared: native, launchMode: 'shared-sdk', persistenceMode: 'sqlite', configuredContextWindow: millionTokenWindow,
     installHint: `Install ${durablePackages.join(' ')} in a directory and set HARNESS_BENCH_PI_DURABLE_DIR to it.`,
     async version(env, repoRoot, invocation) {
-      const entries = await durableEntries(env, repoRoot, invocation);
+      const entries = await durableEntries(env, repoRoot, invocation, protocol);
       const path = join(dirname(fileURLToPath(entries.Harness)), '../package.json');
       return JSON.parse(await readFile(path, 'utf8')).version;
     },
-    batch: prepareDurable,
+    batch: (ctx, lanes) => prepareDurable(ctx, lanes, protocol),
   });
 }
 
@@ -1014,9 +1043,9 @@ const refAgent = adapter({
   },
 });
 
-function sharedServerAdapter(id, harness, installHint, configuredContextWindow = millionTokenWindow) {
+function sharedServerAdapter(id, harness, installHint, configuredContextWindow = millionTokenWindow, protocol = chat) {
   return adapter({
-    id, harness, installHint, shared: native, persistenceMode: 'host-store', configuredContextWindow,
+    id, harness, protocol, installHint, shared: native, persistenceMode: 'host-store', configuredContextWindow,
     batch: (ctx, lanes) => prepareSharedServerBatch(id, ctx, lanes),
   });
 }
@@ -1024,22 +1053,45 @@ function sharedServerAdapter(id, harness, installHint, configuredContextWindow =
 const adapters = [
   refAgent, makaAdapter('maka-direct', false), makaAdapter('maka-codemode', true),
   makaAdapter('maka-codemode-python', true, undefined, { codeLanguage: 'python' }), claude,
-  codexAdapter(true), codexAdapter(false), codexAppServer, opencodeAdapter('opencode-cold', both), opencodeAdapter('opencode-attach', both),
-  pi, piDurableAdapter('pi-durable'), dim, dsh, zcode,
+  codexAdapter(true), codexAdapter(false), codexAppServerAdapter(true), codexAppServerAdapter(false),
+  opencodeAdapter('opencode-cold', both), opencodeAdapter('opencode-attach', both),
+  piAdapter('pi', chat), piAdapter('pi-responses', responses), piAdapter('pi-responses-ws', websockets), piAdapter('pi-anthropic', anthropic),
+  piDurableAdapter('pi-durable'), dim, dsh, zcode,
   kimiAdapter('kimi-openai', chat, 'openai'),
   kimiAdapter('kimi-responses', responses, 'openai_responses'),
   kimiAdapter('kimi-anthropic', anthropic, 'anthropic'),
-  makaAdapter('maka-host-direct', false, 'maka-direct'), makaAdapter('maka-host-codemode', true, 'maka-codemode'),
+  makaAdapter('maka-host-direct', false, 'maka-direct'),
+  makaAdapter('maka-host-direct-responses-ws', false, undefined, { protocol: websockets }),
+  makaAdapter('maka-host-direct-anthropic', false, undefined, { protocol: anthropic }),
+  makaAdapter('maka-host-codemode', true, 'maka-codemode'),
+  makaAdapter('maka-host-codemode-responses-ws', true, undefined, { protocol: websockets }),
+  makaAdapter('maka-host-codemode-anthropic', true, undefined, { protocol: anthropic }),
   makaAdapter('maka-host-codemode-python', true, 'maka-codemode-python', { codeLanguage: 'python' }),
+  makaAdapter('maka-host-codemode-python-responses-ws', true, undefined, { codeLanguage: 'python', protocol: websockets }),
+  makaAdapter('maka-host-codemode-python-anthropic', true, undefined, { codeLanguage: 'python', protocol: anthropic }),
   makaAdapter('maka-acp-direct', false, undefined, { transport: 'acp' }),
   makaAdapter('maka-acp-codemode', true, undefined, { transport: 'acp' }),
   makaAdapter('maka-acp-codemode-python', true, undefined, { transport: 'acp', codeLanguage: 'python' }),
-  opencodeAdapter('opencode-serve', native), piDurableAdapter('pi-durable-shared', 'pi-durable'),
-  sharedServerAdapter('opencode-serve-api', 'opencode', 'Install OpenCode v2 (opencode on PATH).'),
-  sharedServerAdapter('dim-acp', 'dim', 'npm install -g dimcode', 'default'),
-  sharedServerAdapter('dsh-acp', 'dsh', 'npm install -g @deepseek-ai/dsh', 1_000_000),
-  sharedServerAdapter('kimi-acp', 'kimi', 'npm install -g @moonshot-ai/kimi-code'),
-  sharedServerAdapter('zcode-app-server', 'zcode', 'Install the ZCode CLI (zcode on PATH).'),
+  opencodeAdapter('opencode-serve', native),
+  piDurableAdapter('pi-durable-shared', 'pi-durable', chat),
+  piDurableAdapter('pi-durable-shared-responses', undefined, responses),
+  piDurableAdapter('pi-durable-shared-responses-ws', undefined, websockets),
+  piDurableAdapter('pi-durable-shared-anthropic', undefined, anthropic),
+  sharedServerAdapter('opencode-serve-api', 'opencode', 'Install OpenCode v2 (opencode on PATH).', millionTokenWindow, chat),
+  sharedServerAdapter('opencode-serve-api-responses', 'opencode', 'Install OpenCode v2 (opencode on PATH).', millionTokenWindow, responses),
+  sharedServerAdapter('opencode-serve-api-anthropic', 'opencode', 'Install OpenCode v2 (opencode on PATH).', millionTokenWindow, anthropic),
+  sharedServerAdapter('dim-acp', 'dim', 'npm install -g dimcode', 'default', chat),
+  sharedServerAdapter('dim-acp-responses', 'dim', 'npm install -g dimcode', 'default', responses),
+  sharedServerAdapter('dim-acp-anthropic', 'dim', 'npm install -g dimcode', 'default', anthropic),
+  sharedServerAdapter('dsh-acp', 'dsh', 'npm install -g @deepseek-ai/dsh', 1_000_000, chat),
+  sharedServerAdapter('dsh-acp-responses', 'dsh', 'npm install -g @deepseek-ai/dsh', 1_000_000, responses),
+  sharedServerAdapter('dsh-acp-anthropic', 'dsh', 'npm install -g @deepseek-ai/dsh', 1_000_000, anthropic),
+  sharedServerAdapter('kimi-acp', 'kimi', 'npm install -g @moonshot-ai/kimi-code', millionTokenWindow, chat),
+  sharedServerAdapter('kimi-acp-responses', 'kimi', 'npm install -g @moonshot-ai/kimi-code', millionTokenWindow, responses),
+  sharedServerAdapter('kimi-acp-anthropic', 'kimi', 'npm install -g @moonshot-ai/kimi-code', millionTokenWindow, anthropic),
+  sharedServerAdapter('zcode-app-server', 'zcode', 'Install the ZCode CLI (zcode on PATH).', millionTokenWindow, chat),
+  sharedServerAdapter('zcode-app-server-responses', 'zcode', 'Install the ZCode CLI (zcode on PATH).', millionTokenWindow, responses),
+  sharedServerAdapter('zcode-app-server-anthropic', 'zcode', 'Install the ZCode CLI (zcode on PATH).', millionTokenWindow, anthropic),
 ];
 
 export function getAdapter(id) {

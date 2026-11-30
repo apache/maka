@@ -122,6 +122,24 @@ impl ToolDeclaration {
             .is_some_and(|schema| schema_has(schema, schema, "required", name, 0))
     }
 
+    fn nullable_required_keys(&self) -> Vec<String> {
+        let Some(schema) = self.schema.as_deref() else {
+            return Vec::new();
+        };
+        let Some(required) = schema["required"].as_array() else {
+            return Vec::new();
+        };
+        let Some(properties) = schema["properties"].as_object() else {
+            return Vec::new();
+        };
+        required
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|name| properties.get(*name).is_some_and(schema_allows_null))
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn format_matches(&self, grammar: impl FnOnce(&str) -> bool) -> bool {
         match self
             .format
@@ -135,6 +153,18 @@ impl ToolDeclaration {
             Some(_) => false,
         }
     }
+}
+
+fn schema_allows_null(schema: &Value) -> bool {
+    schema["type"] == "null"
+        || schema["type"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|ty| ty == "null"))
+        || ["anyOf", "oneOf"].iter().any(|&kw| {
+            schema[kw]
+                .as_array()
+                .is_some_and(|branches| branches.iter().any(schema_allows_null))
+        })
 }
 
 fn schema_has(root: &Value, schema: &Value, keyword: &str, name: &str, depth: u8) -> bool {
@@ -321,6 +351,7 @@ impl ToolCatalog {
                         encoding,
                         slots: (0..actions.len()).collect(),
                         metadata: Metadata::default(),
+                        nullable_required: tool.nullable_required_keys(),
                     };
                     let payload = recipe.encode(workspace, actions)?;
                     match cache.validate(tool, &payload) {
@@ -363,6 +394,7 @@ impl ToolCatalog {
                                 description: tool.requires("description"),
                                 workdir: tool.requires("workdir"),
                             },
+                            nullable_required: tool.nullable_required_keys(),
                         };
                         match recipe.encode(workspace, actions).and_then(|payload| {
                             cache
@@ -670,6 +702,7 @@ pub struct Binding {
     pub slots: Vec<usize>,
     encoding: Encoding,
     metadata: Metadata,
+    nullable_required: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -785,6 +818,12 @@ impl Binding {
             }
             _ => unreachable!("binding selected for action"),
         };
+        let mut value = value;
+        if let Some(object) = value.as_object_mut() {
+            for key in &self.nullable_required {
+                object.entry(key.clone()).or_insert(Value::Null);
+            }
+        }
         Ok(CallPayload::Function(value))
     }
 
