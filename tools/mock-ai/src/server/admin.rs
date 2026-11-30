@@ -1041,6 +1041,201 @@ mod tests {
         server.shutdown().await;
     }
 
+    async fn ws_reply(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        request: Value,
+    ) -> Value {
+        ws.send(Message::text(request.to_string())).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut created = None;
+            loop {
+                let message = ws.next().await.unwrap().unwrap();
+                if let Message::Text(text) = message {
+                    let event: Value = serde_json::from_str(&text).unwrap();
+                    match event["type"].as_str() {
+                        Some("response.created") => {
+                            assert!(created.replace(event["response"]["id"].clone()).is_none());
+                        }
+                        Some("response.completed") => {
+                            assert_eq!(created, Some(event["response"]["id"].clone()));
+                            return event;
+                        }
+                        Some("error") => return event,
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn responses_continuations_bill_the_prefix_but_not_previous_request_options() {
+        use crate::scenario::FixtureDef;
+        let scenario = ScenarioSpec::new("fixture", 42, "fixture", BenchmarkTrack::Native)
+            .with_fixture(
+                "source",
+                FixtureDef::File {
+                    path: "source.txt".into(),
+                    content: "receipt".into(),
+                },
+            )
+            .with_step(
+                "read",
+                CanonicalAction::ReadFile {
+                    path: "source.txt".into(),
+                    expect_marker: "receipt".into(),
+                },
+            )
+            .with_step(
+                "compact",
+                CanonicalAction::TriggerCompaction {
+                    mode: CompactionMode::Native,
+                    proof_marker: "checkpoint".into(),
+                },
+            )
+            .with_step(
+                "finish",
+                CanonicalAction::FinalAnswer {
+                    text: "verified".into(),
+                    expect_markers: vec!["verified".into()],
+                },
+            );
+        let server = MockAiBuilder::new()
+            .scenario(scenario)
+            .start()
+            .await
+            .unwrap();
+        let origin = server.origin_url();
+        let client = Client::new();
+        let mut measurements = Vec::new();
+        for lane in ["full", "delta-http", "delta-ws"] {
+            register(&client, &origin, lane, "maka-host-direct").await;
+            let url = format!("{origin}/s/run/{lane}/v1/responses");
+            let prompt = json!({"role":"user","content":"p".repeat(64 * 1024)});
+            let tools = json!([{"type":"function","name":"Read","description":"d".repeat(4096),
+                "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]);
+            let mut request = json!({"input":[prompt], "tools":tools, "instructions":"i".repeat(4096), "store":true});
+            let first = body(post(&client, &url, request.clone()).await, StatusCode::OK).await;
+            let call = &first["output"][0];
+            let receipt = json!({"type":"function_call_output","call_id":call["call_id"],"output":format!("receipt{}", "r".repeat(8192))});
+            if lane == "full" {
+                request["input"] = json!([prompt, call, receipt]);
+            } else {
+                request["input"] = json!([receipt]);
+                request["previous_response_id"] = first["id"].clone();
+            }
+            let compacted = if lane == "delta-ws" {
+                let (mut ws, _) = connect_async(url.replacen("http:", "ws:", 1))
+                    .await
+                    .unwrap();
+                request["type"] = json!("response.create");
+                ws_reply(&mut ws, request).await["response"].clone()
+            } else {
+                body(post(&client, &url, request).await, StatusCode::OK).await
+            };
+            let checkpoint = &compacted["output"][0];
+            assert_eq!(checkpoint["encrypted_content"], "mock:checkpoint");
+            let resumed = body(
+                post(
+                    &client,
+                    &url,
+                    json!({
+                        "previous_response_id":compacted["id"], "input":[checkpoint]
+                    }),
+                )
+                .await,
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(resumed["output"][0]["content"][0]["text"], "verified");
+            let endpoint = format!("{origin}/admin/sessions/{lane}");
+            body(
+                post(
+                    &client,
+                    &format!("{endpoint}/finalize"),
+                    json!({
+                        "responseId":resumed["id"],"observedMarkers":["verified"]
+                    }),
+                )
+                .await,
+                StatusCode::OK,
+            )
+            .await;
+            let detail = body(client.get(endpoint).send().await.unwrap(), StatusCode::OK).await;
+            let spans: Vec<_> = detail["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|span| span["purpose"] == "main")
+                .collect();
+            assert_eq!(spans[1]["confirmedCallIds"], json!([call["call_id"]]));
+            assert_eq!(spans[2]["adoptedCheckpointId"], checkpoint["id"]);
+            let tokens = compacted["usage"]["input_tokens"].as_u64().unwrap();
+            let wire = spans[1]["requestWireBytes"].as_u64().unwrap();
+            assert_eq!(spans[1]["inputTokens"], tokens);
+            assert!(resumed["usage"]["input_tokens"].as_u64().unwrap() < 128);
+            assert!(spans[2]["requestWireBytes"].as_u64().unwrap() < wire / 4);
+            measurements.push((tokens, wire));
+        }
+        let (full_tokens, full_wire) = measurements[0];
+        assert!(full_tokens >= (65536 + 8192 + 8192) / 4);
+        for &(tokens, wire) in &measurements[1..] {
+            assert!(wire < full_wire / 3, "full {full_wire}, delta {wire}");
+            assert!(
+                tokens.abs_diff(full_tokens) < 32,
+                "full {full_tokens}, delta {tokens}"
+            );
+        }
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unscoped_saved_and_transient_responses_retain_history_not_fixture_usage() {
+        let server = MockAiBuilder::new()
+            .scripted([
+                TurnPlan::text("ok").with_usage(crate::plan::Usage::new(17, 1)),
+                TurnPlan::text("ok"),
+                TurnPlan::text("done"),
+            ])
+            .start()
+            .await
+            .unwrap();
+        let first = body(
+            post(
+                &Client::new(),
+                &format!("{}/responses", server.base_url()),
+                json!({"input":"a".repeat(8192),"store":true}),
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(first["usage"]["input_tokens"], 17);
+        let (mut ws, _) = connect_async(server.responses_ws_url()).await.unwrap();
+        let mut previous = first["id"].clone();
+        for input in ["b".repeat(4096), "next".into()] {
+            let response = ws_reply(
+                &mut ws,
+                json!({"type":"response.create","previous_response_id":previous,
+                "input":input,"store":false}),
+            )
+            .await;
+            let tokens = response["response"]["usage"]["input_tokens"]
+                .as_u64()
+                .unwrap();
+            assert!(
+                (3072..3080).contains(&tokens),
+                "usage lost its accepted prefix: {tokens}"
+            );
+            previous = response["response"]["id"].clone();
+        }
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn websocket_warmup_and_side_turn_leave_transient_main_baseline_intact() {
         let mut classifier = RequestClassifier::default();
@@ -1062,39 +1257,8 @@ mod tests {
         register(&client, &origin, "one", "codex").await;
         let url = format!("ws://{}/s/run/one/v1/responses", server.addr());
 
-        async fn reply(
-            ws: &mut tokio_tungstenite::WebSocketStream<
-                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-            >,
-            request: Value,
-        ) -> Value {
-            ws.send(Message::text(request.to_string())).await.unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                let mut created = None;
-                loop {
-                    let message = ws.next().await.unwrap().unwrap();
-                    if let Message::Text(text) = message {
-                        let event: Value = serde_json::from_str(&text).unwrap();
-                        match event["type"].as_str() {
-                            Some("response.created") => {
-                                assert!(created.replace(event["response"]["id"].clone()).is_none());
-                            }
-                            Some("response.completed") => {
-                                assert_eq!(created, Some(event["response"]["id"].clone()));
-                                return event;
-                            }
-                            Some("error") => return event,
-                            _ => {}
-                        }
-                    }
-                }
-            })
-            .await
-            .unwrap()
-        }
-
         let (mut ws, _) = connect_async(&url).await.unwrap();
-        let warmup = reply(
+        let warmup = ws_reply(
             &mut ws,
             json!({"type":"response.create", "model":"gpt-5", "generate":false}),
         )
@@ -1104,14 +1268,14 @@ mod tests {
         assert_eq!(warmup["response"]["usage"]["output_tokens"], 0);
         let warmup_id = warmup["response"]["id"].as_str().unwrap();
         assert_eq!(server.metrics().responses_ws_turns, 0);
-        let first = reply(
+        let first = ws_reply(
             &mut ws,
             json!({"type":"response.create", "model":"gpt-5", "input":"first","store":false,
                 "previous_response_id":warmup_id}),
         )
         .await;
         assert_eq!(first["response"]["id"], "r1");
-        let side = reply(
+        let side = ws_reply(
             &mut ws,
             json!({"type":"response.create", "model":"title","input":"title"}),
         )
@@ -1123,9 +1287,9 @@ mod tests {
 
         let (mut other, _) = connect_async(&url).await.unwrap();
         let continuation = json!({"type":"response.create", "model":"gpt-5", "previous_response_id":"r1", "input":"next"});
-        let rejected = reply(&mut other, continuation.clone()).await;
+        let rejected = ws_reply(&mut other, continuation.clone()).await;
         assert_eq!(rejected["error"]["code"], "previous_response_not_found");
-        let second = reply(&mut ws, continuation).await;
+        let second = ws_reply(&mut ws, continuation).await;
         assert_eq!(second["response"]["id"], "r2");
         let transient = client
             .get(format!("{origin}/s/run/one/v1/responses/r1"))

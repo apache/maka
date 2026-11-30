@@ -20,9 +20,8 @@
 use super::admin::handle_admin;
 use super::{
     ActiveStreamGuard, Attempt, BoxBody, DeliveredItem, PendingWsUpgrade, ServerState,
-    TurnCloseGuard, collect_headers, default_response_id, effective_history, endpoint_protocol,
-    error_http_response, event_usage, full_json, initial_usage, jitter_ms, json_with_headers,
-    spawn_tracked,
+    TurnCloseGuard, collect_headers, default_response_id, endpoint_protocol, error_http_response,
+    event_usage, full_json, initial_usage, jitter_ms, json_with_headers, spawn_tracked,
 };
 use crate::codec::{EncodedFrame, FrameKind, WireFrame};
 use crate::handler::{CloseSignalGuard, InteractiveCommand, TurnDecision};
@@ -704,6 +703,7 @@ async fn handle_provider_request(
     } else {
         RequestPurpose::from(&purpose)
     };
+    let input = state.resolve_input(&mut normalized, attempt, None);
     attempt.classified(&normalized, metric_purpose);
 
     let main = purpose == RequestUse::Main;
@@ -791,8 +791,8 @@ async fn handle_provider_request(
         return full_json(StatusCode::OK, &crate::control::render_count_tokens(tokens));
     }
 
-    let parent = match state.check_parent(&normalized, attempt, None) {
-        Ok(parent) => parent,
+    let (parent, history) = match input {
+        Ok(resolved) => resolved,
         Err(spec) => {
             if main {
                 attempt.record(|_| {
@@ -806,7 +806,6 @@ async fn handle_provider_request(
         }
     };
     attempt.admitted(parent.as_ref());
-    let history = effective_history(&normalized, parent.as_ref());
     let normalized = Arc::new(normalized);
 
     if purpose == RequestUse::Compact(CompactKind::ResponsesEndpoint) {
@@ -829,8 +828,7 @@ async fn handle_provider_request(
             .map(|value| value.to_string().len())
             .sum::<usize>();
         let usage = Usage::new(
-            normalized.estimated_input_tokens
-                + parent.as_ref().map_or(0, |p| p.effective_context_tokens),
+            normalized.estimated_input_tokens,
             (output.encrypted_content.len() as u64).div_ceil(4),
         );
         let compacted_bytes = retained_bytes + output.encrypted_content.len();

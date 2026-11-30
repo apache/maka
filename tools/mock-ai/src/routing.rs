@@ -721,7 +721,9 @@ impl RequestClassifier {
             .filter(|msg| msg.role == NormalizedRole::User)
             .map_or("", |msg| msg.text.as_str());
 
-        let maka_summary = family("maka") && last_user.starts_with("Summarize the captured conversation above into a checkpoint handoff for the assistant that continues the work.");
+        let maka_summary = family("maka")
+            && request.raw_body.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+            && last_user.starts_with("Summarize the captured conversation above into a checkpoint handoff for the assistant that continues the work. Do not call any tools or initiate actions; output plain text only.");
         let pi_summary = family("pi")
             && system.starts_with("You are a context summarization assistant.")
             && (last_user.starts_with("<conversation>") || (last_user.starts_with("# Conversation\n")
@@ -1452,16 +1454,30 @@ mod tests {
     }
 
     #[test]
+    fn maka_summary_requires_a_tool_free_request_with_the_final_checkpoint_instruction() {
+        let protocol = Protocol::OpenaiChatCompletions;
+        let summary = "Summarize the captured conversation above into a checkpoint handoff for the assistant that continues the work. Do not call any tools or initiate actions; output plain text only.";
+        let mut body = json!({"messages":[{"role":"user","content":summary}]});
+        assert_eq!(
+            classify("maka", protocol, body.clone()),
+            RequestUse::Compact(CompactKind::ClientSummary)
+        );
+        assert_eq!(classify("other", protocol, body.clone()), RequestUse::Main);
+        body["tools"] = json!([{"type":"function","function":{"name":"exec"}}]);
+        assert_eq!(classify("maka", protocol, body.clone()), RequestUse::Main);
+        body["tools"] = json!([]);
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"Continue the task."}));
+        assert_eq!(classify("maka", protocol, body), RequestUse::Main);
+    }
+
+    #[test]
     fn client_compactors_are_scoped_to_the_harness_and_instruction_role() {
         let protocol = Protocol::OpenaiChatCompletions;
         let compact = RequestUse::Compact(CompactKind::ClientSummary);
         for (harness, system, user, expected) in [
-            (
-                "maka-host-codemode",
-                "",
-                "Summarize the captured conversation above into a checkpoint handoff for the assistant that continues the work.",
-                compact.clone(),
-            ),
             (
                 "pi-durable-shared",
                 "You are a context summarization assistant.",

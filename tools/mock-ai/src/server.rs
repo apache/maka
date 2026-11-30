@@ -403,44 +403,56 @@ impl ServerState {
         purpose
     }
 
-    fn check_parent(
+    fn resolve_input(
         &self,
-        req: &NormalizedRequest,
+        req: &mut NormalizedRequest,
         attempt: &Attempt,
-        legacy_baseline: Option<&str>,
-    ) -> Result<Option<ResponseLineage>, Box<HttpErrorSpec>> {
-        let Some(parent) = req
+        transient: Option<&(String, HistorySize)>,
+    ) -> Result<(Option<ResponseLineage>, HistorySize), Box<HttpErrorSpec>> {
+        let mut history = HistorySize::from_request(req);
+        let Some(id) = req
             .previous_response_id
             .as_ref()
             .filter(|_| req.protocol.is_responses())
         else {
-            return Ok(None);
+            return Ok((None, history));
         };
-        if let Some(owner) = attempt.owner() {
-            return self
+        let missing = || {
+            Box::new(crate::schema_synth::previous_response_not_found_error(
+                req.protocol,
+                id,
+            ))
+        };
+        let (parent, prefix) = if let Some(owner) = attempt.owner() {
+            let parent = self
                 .benchmark
                 .read()
                 .unwrap()
                 .lineage
-                .resolve_parent(&owner, &ResponseId(parent.clone()), attempt.connection_id())
+                .resolve_parent(&owner, &ResponseId(id.clone()), attempt.connection_id())
                 .cloned()
-                .map(Some)
-                .map_err(|_| {
-                    Box::new(crate::schema_synth::previous_response_not_found_error(
-                        req.protocol,
-                        parent,
-                    ))
-                });
-        }
-        if !self.tuning.strict_previous_response_id
-            || legacy_baseline == Some(parent)
-            || self.stored_responses.contains(parent)
-        {
-            return Ok(None);
-        }
-        Err(Box::new(
-            crate::schema_synth::previous_response_not_found_error(req.protocol, parent),
-        ))
+                .map_err(|_| missing())?;
+            let prefix = HistorySize {
+                bytes: parent.effective_context_bytes,
+                tokens: parent.effective_context_tokens,
+            };
+            (Some(parent), prefix)
+        } else {
+            let prefix = transient
+                .filter(|(last, _)| last == id)
+                .map(|(_, size)| *size)
+                .or_else(|| self.stored_responses.history(id));
+            match prefix {
+                Some(size) => (None, size),
+                None if !self.tuning.strict_previous_response_id => return Ok((None, history)),
+                None => return Err(missing()),
+            }
+        };
+        history.bytes = history.bytes.saturating_add(prefix.bytes);
+        history.tokens = history.tokens.saturating_add(prefix.tokens);
+        // Only conversation history survives a continuation, not last turn's instructions/tools.
+        req.estimated_input_tokens = req.estimated_input_tokens.saturating_add(prefix.tokens);
+        Ok((parent, history))
     }
 
     fn publish_response(
@@ -473,7 +485,7 @@ impl ServerState {
             if let Some(bytes) = size {
                 attempt.record(|_| {
                     self.stored_responses
-                        .insert_sized(None, id, response, bytes)
+                        .insert_sized(None, id, response, bytes, history)
                 });
             }
             return;
@@ -1173,17 +1185,6 @@ impl Drop for AttemptInner {
             activity.attempts.fetch_sub(1, Ordering::Release);
         }
     }
-}
-
-fn effective_history(req: &NormalizedRequest, parent: Option<&ResponseLineage>) -> HistorySize {
-    let mut history = HistorySize::from_request(req);
-    if let Some(parent) = parent {
-        history.bytes = history.bytes.saturating_add(parent.effective_context_bytes);
-        history.tokens = history
-            .tokens
-            .saturating_add(parent.effective_context_tokens);
-    }
-    history
 }
 
 fn turn_pacer(

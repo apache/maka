@@ -19,6 +19,7 @@
 
 use crate::plan::Usage;
 use crate::routing::{ResponseId, SessionId};
+use crate::watchdog::HistorySize;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -289,6 +290,7 @@ struct ResponseBucket {
 }
 
 struct StoredEntry {
+    history: HistorySize,
     response: Arc<Value>,
     byte_len: usize,
 }
@@ -370,7 +372,7 @@ impl StoredResponses {
         let Some(bytes) = self.admitted_size(&response) else {
             return false;
         };
-        self.insert_sized(Some(owner), id.0, response, bytes);
+        self.insert_sized(Some(owner), id.0, response, bytes, Default::default());
         true
     }
 
@@ -380,8 +382,10 @@ impl StoredResponses {
         id: String,
         response: Value,
         bytes: usize,
+        history: HistorySize,
     ) {
         let entry = Arc::new(StoredEntry {
+            history,
             response: Arc::new(response),
             byte_len: bytes,
         });
@@ -426,12 +430,22 @@ impl StoredResponses {
         let Some(bytes) = self.admitted_size(&response) else {
             return;
         };
-        self.insert_sized(None, id, response, bytes);
+        self.insert_sized(None, id, response, bytes, Default::default());
     }
 
     pub fn get(&self, id: &str) -> Option<Value> {
         let entry = self.inner.lock().unwrap().legacy.get(id)?;
         Some(entry.response.as_ref().clone())
+    }
+
+    pub(crate) fn history(&self, id: &str) -> Option<HistorySize> {
+        self.inner
+            .lock()
+            .unwrap()
+            .legacy
+            .map
+            .get(id)
+            .map(|e| e.history)
     }
 
     pub fn contains(&self, id: &str) -> bool {

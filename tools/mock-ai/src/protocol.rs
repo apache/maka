@@ -488,6 +488,12 @@ pub fn normalize_request(
     let previous_response_id = owned_str(&raw_body["previous_response_id"]);
     let session_key = derive_session_key(&headers, &raw_body, &messages, &transport);
 
+    let estimated_input_tokens = if protocol.is_responses() {
+        size_breakdown.estimated_history_tokens
+            + (size_breakdown.system_bytes as u64 + size_breakdown.tools_bytes as u64).div_ceil(4)
+    } else {
+        (prompt_bytes as u64).max(4) / 4
+    };
     NormalizedRequest {
         sequence,
         protocol,
@@ -507,7 +513,7 @@ pub fn normalize_request(
         previous_response_id,
         has_compaction_trigger,
         anthropic_compaction_enabled,
-        estimated_input_tokens: (prompt_bytes as u64).max(4) / 4,
+        estimated_input_tokens,
         raw_body,
         raw_wire_bytes,
     }

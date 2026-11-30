@@ -166,6 +166,7 @@ function adapter({ id, harness = id, binary = harness, protocol = chat, supporte
       throw new Error(makaIsolation);
     }
     const env = await isolatedEnv(isolatedDir, source, options.tempDirs);
+    if (harness === 'maka') env.MAKA_LOCALE = 'en';
     const mcp = track === 'sharedMcp' ? mcpServer({ ...options, workspace }) : undefined;
     return { ...options, model, base, v1: base + '/v1', isolatedDir, workspace, repoRoot, source, command, env, mcp };
   }

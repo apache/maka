@@ -22,7 +22,8 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { ClusterMonitor, runMonitoredProcess } from './proc-monitor.mjs';
 import { access, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
+import { getAdapter } from './adapters.mjs';
 import { delimiter, join, resolve } from 'node:path';
 import { before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -158,6 +159,29 @@ test('preflight reports all adapters and runs the version probe in isolated HOME
   assert.match(opencode.installHint, /Install OpenCode/);
   assert.deepEqual(await readdir(home), ['sentinel']);
   assert.equal(await readFile(join(home, 'sentinel'), 'utf8'), 'user config\n');
+});
+
+test('Maka shared Host setup and serving both use the benchmark locale', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const dir = await scratch(t);
+  const stub = join(dir, 'maka-stub.cjs');
+  await writeFile(stub, '#!' + process.execPath + '\n' + `
+    require('node:assert/strict').equal(process.env.MAKA_LOCALE, 'en');
+    if (process.argv[3] === 'init') process.stdin.resume();
+    else if (process.argv[3] === 'serve') {
+      console.log(JSON.stringify({ kind: 'ready', root: process.argv.at(-1) }));
+      setInterval(() => {}, 60_000);
+    } else process.exit(1);
+  `, { mode: 0o700 });
+  const adapter = getAdapter('maka-host-direct');
+  const ctx = {
+    env: { ...process.env, HARNESS_BENCH_MAKA_ACCOUNT_HOME: userInfo().homedir, MAKA_BENCH_BINARY: stub, MAKA_LOCALE: 'zh-CN' },
+    track: 'native', isolatedDir: dir, workspace: dir, runId: 'run', sessionId: 'one',
+    logicalLane: 'one', scopedOrigin: 'http://127.0.0.1', apiKey: 'mock',
+  };
+  const host = await adapter.startDaemon(ctx, [ctx, { ...ctx, sessionId: 'two', logicalLane: 'two' }]);
+  t.after(() => adapter.stopDaemon(host));
 });
 
 test('smoke-edit runs four concurrent lanes per repeat and exports proof before cleanup', async t => {

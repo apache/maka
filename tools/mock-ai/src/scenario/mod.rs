@@ -2934,7 +2934,7 @@ mod tests {
             .await
             .unwrap();
         assert!(calls(&done.plan).is_empty());
-        assert_eq!(done.confirmed_call_ids, [exec.id.clone()]);
+        assert_eq!(done.confirmed_call_ids, std::slice::from_ref(&exec.id));
     }
 
     #[tokio::test]

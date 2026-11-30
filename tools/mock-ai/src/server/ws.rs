@@ -19,8 +19,7 @@
 
 use super::{
     ActiveStreamGuard, Attempt, DeliveredItem, FlushStatus, ServerState, TurnCloseGuard,
-    default_response_id, effective_history, event_usage, format_ws_error_frame, initial_usage,
-    jitter_ms,
+    default_response_id, event_usage, format_ws_error_frame, initial_usage, jitter_ms,
 };
 use crate::codec::{EncodedFrame, FrameKind, WireFrame};
 use crate::handler::{CloseSignalGuard, InteractiveCommand, TurnDecision};
@@ -169,19 +168,19 @@ pub(super) async fn handle_responses_websocket<S>(
                     connection.bound = attempt.owner().is_some();
                 }
                 let purpose = state.classify(&route, &mut req, &attempt);
+                let input = state.resolve_input(&mut req, &attempt, legacy_baseline.as_ref());
                 if req.options.generate == Some(false) {
                     attempt.classified(&req, RequestPurpose::Warmup);
-                    let parent =
-                        match state.check_parent(&req, &attempt, legacy_baseline.as_deref()) {
-                            Ok(parent) => parent,
-                            Err(spec) => {
-                                attempt.outcome(AttemptOutcome::Rejected, Some(spec.status));
-                                if !send_error(&mut ws, &attempt, &spec).await {
-                                    break;
-                                }
-                                continue;
+                    let (parent, history) = match input {
+                        Ok(resolved) => resolved,
+                        Err(spec) => {
+                            attempt.outcome(AttemptOutcome::Rejected, Some(spec.status));
+                            if !send_error(&mut ws, &attempt, &spec).await {
+                                break;
                             }
-                        };
+                            continue;
+                        }
+                    };
                     attempt.admitted(parent.as_ref());
                     warmups += 1;
                     req.options.store = Some(false);
@@ -189,8 +188,7 @@ pub(super) async fn handle_responses_websocket<S>(
                         .with_response_id(format!("resp_warmup_{conn_id}_{warmups}"))
                         .with_usage(Usage::new(0, 0))
                         .finish(FinishReason::Stop);
-                    let history = effective_history(&req, parent.as_ref());
-                    let Some(id) = execute_ws_turn(
+                    let Some(baseline) = execute_ws_turn(
                         &mut ws,
                         &req,
                         TurnDecision::Plan(plan),
@@ -203,7 +201,7 @@ pub(super) async fn handle_responses_websocket<S>(
                     else {
                         break;
                     };
-                    legacy_baseline = Some(id);
+                    legacy_baseline = Some(baseline);
                     continue;
                 }
                 turn_on_connection += 1;
@@ -245,19 +243,18 @@ pub(super) async fn handle_responses_websocket<S>(
 
                 #[cfg(feature = "proxy")]
                 if let Some(replayer) = &state.cassette_replayer {
-                    let parent = if replayer.config().strict_replay || attempt.owner().is_some() {
-                        match state.check_parent(&req, &attempt, legacy_baseline.as_deref()) {
-                            Ok(parent) => parent,
-                            Err(spec) => {
-                                attempt.outcome(AttemptOutcome::Rejected, Some(spec.status));
-                                if !send_error(&mut ws, &attempt, &spec).await {
-                                    break;
-                                }
-                                continue;
-                            }
+                    let (parent, history) = match &input {
+                        Ok((parent, history)) => (parent.as_ref(), *history),
+                        Err(_) if !replayer.config().strict_replay && attempt.owner().is_none() => {
+                            (None, HistorySize::from_request(&req))
                         }
-                    } else {
-                        None
+                        Err(spec) => {
+                            attempt.outcome(AttemptOutcome::Rejected, Some(spec.status));
+                            if !send_error(&mut ws, &attempt, spec).await {
+                                break;
+                            }
+                            continue;
+                        }
                     };
                     let lane = attempt.replay_lane(&req.headers);
                     let fp = fingerprint_from_route(&req, "GET", &route, lane.as_ref());
@@ -270,7 +267,7 @@ pub(super) async fn handle_responses_websocket<S>(
                             attempt.record(|metrics| {
                                 metrics.replay_hits.fetch_add(1, Ordering::Relaxed);
                             });
-                            attempt.admitted(parent.as_ref());
+                            attempt.admitted(parent);
                             attempt.ready(None);
                             let mut complete = true;
                             for chunk in &exchange.chunks {
@@ -310,7 +307,7 @@ pub(super) async fn handle_responses_websocket<S>(
                                 if purpose == RequestUse::Main
                                     || matches!(purpose, RequestUse::Compact(_))
                                 {
-                                    legacy_baseline = Some(id.clone());
+                                    legacy_baseline = Some((id.clone(), history));
                                 }
                                 state.publish_response(
                                     &req,
@@ -318,7 +315,7 @@ pub(super) async fn handle_responses_websocket<S>(
                                     id,
                                     response,
                                     req.options.store.unwrap_or(false),
-                                    effective_history(&req, parent.as_ref()),
+                                    history,
                                 );
                             }
                             attempt.outcome(AttemptOutcome::Completed, Some(exchange.status));
@@ -338,8 +335,8 @@ pub(super) async fn handle_responses_websocket<S>(
                     }
                 }
 
-                let parent = match state.check_parent(&req, &attempt, legacy_baseline.as_deref()) {
-                    Ok(parent) => parent,
+                let (parent, history) = match input {
+                    Ok(resolved) => resolved,
                     Err(spec) => {
                         if main {
                             attempt.record(|_| {
@@ -357,7 +354,6 @@ pub(super) async fn handle_responses_websocket<S>(
                     }
                 };
                 attempt.admitted(parent.as_ref());
-                let history = effective_history(&req, parent.as_ref());
                 let req = Arc::new(req);
                 let decision = match state
                     .decide(&req, &purpose, &profile, &attempt, parent.as_ref())
@@ -375,7 +371,7 @@ pub(super) async fn handle_responses_websocket<S>(
                 attempt.audit(req.clone(), &purpose, history);
                 state.metrics.active_streams.fetch_add(1, Ordering::Relaxed);
                 let _stream = ActiveStreamGuard(state.metrics.clone());
-                let Some(response_id) = execute_ws_turn(
+                let Some(baseline) = execute_ws_turn(
                     &mut ws,
                     &req,
                     decision,
@@ -393,7 +389,7 @@ pub(super) async fn handle_responses_websocket<S>(
                     break;
                 };
                 if main || matches!(purpose, RequestUse::Compact(_)) {
-                    legacy_baseline = Some(response_id);
+                    legacy_baseline = Some(baseline);
                 }
             }
             WsMessage::Binary(_) | WsMessage::Frame(_) | WsMessage::Close(_) => break,
@@ -664,7 +660,7 @@ async fn execute_ws_turn<S>(
     mut lease: Option<RateLimitLease>,
     history: HistorySize,
     attempt: &Attempt,
-) -> Option<String>
+) -> Option<(String, HistorySize)>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
@@ -862,15 +858,16 @@ where
     attempt.outcome(AttemptOutcome::Completed, Some(200));
     attempt.deliver_summary(req);
     let id = completion.response_id;
+    let history = attempt.response_history(history, semantic_bytes);
     state.publish_response(
         req,
         attempt,
         id.clone(),
         completion.response_json,
         req.options.store.unwrap_or(false),
-        attempt.response_history(history, semantic_bytes),
+        history,
     );
-    completion.ws_reusable.then_some(id)
+    completion.ws_reusable.then_some((id, history))
 }
 
 fn resolve_ws_plan(
