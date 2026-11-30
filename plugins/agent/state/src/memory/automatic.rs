@@ -41,10 +41,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub(crate) mod revocation;
+
 const RECEIPTS_PER_PAGE: usize = 20;
 const FACTS_PER_CHUNK: i64 = 64;
 const MAX_ACTIVE_CLAIMS: usize = 4;
-const MAX_READY_SESSIONS: usize = 32;
 const MAX_ATTEMPTS: u32 = 2;
 const MAX_REASON_BYTES: usize = 512;
 
@@ -194,22 +195,12 @@ impl Statement for Set {
         });
         let mut changed = false;
         if current.is_some_and(|(enabled, _, _)| enabled && !unchanged) {
-            changed = c.prepare_cached(
-                "UPDATE agent_memory_automatic_sessions SET enabled=0 WHERE owner=? AND session=?",
-            )?.execute(params![owner,self.session])? != 0;
+            changed = revocation::disable(c, &owner, &self.session)?;
         }
         if let Some((project, basis)) = grant.filter(|_| !unchanged) {
             // Session history is indexed in the canonical append transaction, so this
             // seek fences every fact committed before the grant without scanning Runs.
-            let tail: i64 = c
-                .prepare_cached(
-                    "SELECT coalesce((
-                    SELECT h.sequence FROM agent_namespaces n
-                    JOIN agent_session_history h ON h.namespace_id=n.id
-                    WHERE n.owner=?1 AND n.session=?2 ORDER BY h.sequence DESC LIMIT 1
-                ),0)",
-                )?
-                .query_row(params![owner, self.session], |r| r.get(0))?;
+            let tail = revocation::history_tail(c, &owner, &self.session)?;
             let prior: i64 = c.prepare_cached(
                 "INSERT INTO agent_memory_automatic_sessions(owner,session,enabled,epoch,master_epoch,enabled_after,settled_through,project,permission_basis)
                  VALUES(?1,?2,1,1,?3,0,0,?4,?5)
@@ -302,10 +293,7 @@ impl Statement for Mark {
         }
         let owner = serde_json::to_string(&spec.owner)?;
         if project != self.project {
-            c.prepare_cached(
-                "UPDATE agent_memory_automatic_sessions SET enabled=0 WHERE owner=? AND session=?",
-            )?
-            .execute(params![owner, spec.session_id])?;
+            revocation::disable(c, &owner, &spec.session_id)?;
             let mut result = prepared(false, true);
             result.notification = result.notification.with_sessions([spec.session_id]);
             return Ok(result);
@@ -380,27 +368,6 @@ fn uuid(encoded: &str) -> Result<Uuid, StoreError> {
 
 pub struct Ready {
     pub owner: RunOwner,
-    pub limit: usize,
-}
-
-impl Query for Ready {
-    type Output = Vec<String>;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let mut query = c.prepare_cached(
-            "SELECT session FROM agent_memory_automatic_sessions
-             WHERE owner=? AND enabled=1 AND pending_through IS NOT NULL AND claimed=0
-             ORDER BY pending_through,session LIMIT ?",
-        )?;
-        Ok(query
-            .query_map(
-                params![
-                    serde_json::to_string(&self.owner)?,
-                    self.limit.min(MAX_READY_SESSIONS)
-                ],
-                |r| r.get(0),
-            )?
-            .collect::<Result<Vec<_>, _>>()?)
-    }
 }
 
 #[derive(Clone)]
@@ -496,9 +463,169 @@ fn active(c: &Connection, owner: &str, session: &str) -> Result<Option<Active>, 
     .transpose()
 }
 
+#[derive(Clone)]
 pub struct Claim {
-    pub owner: RunOwner,
+    owner: RunOwner,
     pub session: String,
+    after: u64,
+    pending: u64,
+    route: String,
+    retry: bool,
+    pub plan_project: String,
+    pub permission_basis: PermissionBasis,
+    pub master_epoch: u64,
+    epoch: u64,
+    pub run: RunId,
+    pub through: Option<u64>,
+    first_source: Option<u64>,
+}
+
+impl Query for Ready {
+    type Output = Option<Claim>;
+
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let mut ready = c.prepare_cached(
+            "SELECT session,settled_through,pending_through,coalesce(work_route,pending_route),work_through IS NOT NULL,epoch,master_epoch
+             FROM agent_memory_automatic_sessions WHERE owner=? AND enabled=1 AND pending_through IS NOT NULL AND claimed=0
+             ORDER BY pending_through,session LIMIT 1"
+        )?;
+        let mut rows = ready.query([&owner])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let session: String = row.get(0)?;
+        let after: u64 = row.get(1)?;
+        let pending: u64 = row.get(2)?;
+        let route: String = row.get(3)?;
+        let retry: bool = row.get(4)?;
+        let epoch: u64 = row.get(5)?;
+        let master_epoch: u64 = row.get(6)?;
+        let (through, first_source) = if retry {
+            (None, None)
+        } else {
+            c.prepare_cached(
+                "SELECT max(sequence), coalesce(min(sequence) FILTER (
+                     WHERE kind IN ('run_admitted','step_prepared','external_task_prepared')
+                 ), max(sequence)) FROM (
+                     SELECT h.sequence,h.kind FROM agent_namespaces n JOIN agent_session_history h ON h.namespace_id=n.id
+                     WHERE n.owner=?1 AND n.session=?2 AND h.sequence>?3 AND h.sequence<=?4
+                     ORDER BY h.sequence LIMIT ?5
+                 )"
+            )?.query_row(params![owner,session,after,pending,FACTS_PER_CHUNK], |r| Ok((r.get(0)?, r.get(1)?)))?
+        };
+        let bound = serde_json::from_str::<Route>(&route)?;
+        Ok(Some(Claim {
+            owner: self.owner,
+            session,
+            after,
+            pending,
+            run: bound.run,
+            plan_project: bound.project,
+            permission_basis: bound.permission_basis,
+            epoch,
+            master_epoch,
+            route,
+            retry,
+            through,
+            first_source,
+        }))
+    }
+}
+
+impl Claim {
+    pub fn limit_to_first_source(&mut self) {
+        self.through = self.first_source;
+    }
+
+    fn current(&self, c: &Connection) -> Result<bool, StoreError> {
+        Ok(c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agent_memory_automatic_sessions
+             WHERE owner=?1 AND session=?2 AND enabled=1 AND claimed=0 AND epoch=?7 AND settled_through=?3
+             AND pending_through=?4 AND coalesce(work_route,pending_route)=?5 AND (work_through IS NOT NULL)=?6)",
+        )?.query_row(params![serde_json::to_string(&self.owner)?,self.session,self.after,self.pending,self.route,self.retry,self.epoch], |r| r.get(0))?)
+    }
+
+    pub fn fit(&self, through: u64, source_bytes: usize, ordinary_steering: bool) -> FitClaim {
+        FitClaim {
+            plan: self.clone(),
+            through,
+            source_bytes,
+            ordinary_steering,
+        }
+    }
+}
+
+pub struct FitClaim {
+    plan: Claim,
+    through: u64,
+    source_bytes: usize,
+    ordinary_steering: bool,
+}
+
+impl Query for FitClaim {
+    type Output = u64;
+    fn execute(self, c: &Connection) -> Result<u64, StoreError> {
+        use super::extraction::{Guard, MAX_PAGES, Page};
+        let plan = self.plan;
+        if !plan.current(c)? {
+            return Ok(self.through);
+        }
+        check_binding(c, &plan.owner, &plan.session, plan.permission_basis)?;
+        let cut =
+            crate::session_history::capture_at(c, &plan.owner, &plan.session, Some(self.through))?;
+        let guard = Guard {
+            cut,
+            after: plan.after,
+            background_steering_basis: self.ordinary_steering.then_some(plan.permission_basis),
+            automatic: Some(AutomaticSource {
+                permission_basis: plan.permission_basis,
+                epoch: plan.epoch,
+            }),
+        };
+        let mut before = None;
+        let mut sizes = std::collections::BTreeMap::<u64, usize>::new();
+        for _ in 0..MAX_PAGES {
+            let page = Page {
+                guard: guard.clone(),
+                max_text_bytes: self.source_bytes,
+                before,
+            }
+            .execute(c)?;
+            for sequence in page.excluded_sequences {
+                sizes.insert(sequence, self.source_bytes.saturating_add(1));
+            }
+            for source in page.sources {
+                *sizes.entry(source.position().0).or_default() +=
+                    serde_json::to_string(&source.text)?.len() + 1;
+            }
+            before = page.next;
+            if before.is_none() {
+                break;
+            }
+        }
+        let mut used = 0usize;
+        let split = if let Some((sequence, _)) = before {
+            // Older pages have not been inspected. Choose an earlier prefix first.
+            Some(sequence)
+        } else {
+            sizes
+                .into_iter()
+                .enumerate()
+                .find_map(|(index, (sequence, size))| {
+                    used = used.saturating_add(size);
+                    (index > 0 && used > self.source_bytes).then_some(sequence)
+                })
+        };
+        match split {
+            Some(split) => {
+                let ns = crate::namespace::find_owner_id(c, &plan.owner, &plan.session)?;
+                Ok(c.prepare_cached("SELECT coalesce(max(sequence),?3) FROM agent_session_history WHERE namespace_id=?1 AND sequence>?2 AND sequence<?3")?
+                    .query_row(params![ns, plan.after, split], |r|r.get(0))?)
+            }
+            None => Ok(self.through),
+        }
+    }
 }
 
 impl Statement for Claim {
@@ -515,34 +642,18 @@ impl Statement for Claim {
         if claimed >= MAX_ACTIVE_CLAIMS {
             return Ok(prepared(None, false));
         }
-        let pending: Option<(i64,i64,String,bool)> = c.prepare_cached(
-            "SELECT settled_through,pending_through,pending_route,work_through IS NOT NULL
-             FROM agent_memory_automatic_sessions
-             WHERE owner=? AND session=? AND enabled=1 AND pending_through IS NOT NULL AND claimed=0",
-        )?.query_row(params![owner,self.session], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-        let Some((after, pending, route, retry)) = pending else {
+        let after = number(self.after)?;
+        let pending = number(self.pending)?;
+        let route = &self.route;
+        if !self.current(c)? {
             return Ok(prepared(None, false));
-        };
-        if retry {
+        }
+        if self.retry {
             c.prepare_cached(
                 "UPDATE agent_memory_automatic_sessions SET attempts=attempts+1,claimed=1 WHERE owner=? AND session=?",
             )?.execute(params![owner,self.session])?;
         } else {
-            let cut: Option<(i64, String)> = c
-                .prepare_cached(
-                    "SELECT sequence,prefix_digest FROM (
-                    SELECT h.sequence,h.prefix_digest FROM agent_namespaces n
-                    JOIN agent_session_history h ON h.namespace_id=n.id
-                    WHERE n.owner=?1 AND n.session=?2 AND h.sequence>?3 AND h.sequence<=?4
-                    ORDER BY h.sequence LIMIT ?5
-                 ) ORDER BY sequence DESC LIMIT 1",
-                )?
-                .query_row(
-                    params![owner, self.session, after, pending, FACTS_PER_CHUNK],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((through, digest)) = cut else {
+            let Some(through) = self.through else {
                 c.prepare_cached(
                     "INSERT INTO agent_memory_automatic_receipts
                         (owner,session,after_sequence,through_sequence,outcome,reason,attempts)
@@ -553,6 +664,10 @@ impl Statement for Claim {
                 result.notification = result.notification.with_sessions([self.session]);
                 return Ok(result);
             };
+            let namespace = crate::namespace::find_owner_id(c, &self.owner, &self.session)?;
+            let digest: String = c.prepare_cached(
+                "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
+            )?.query_row(params![namespace,through], |r| r.get(0))?;
             c.prepare_cached(
                 "UPDATE agent_memory_automatic_sessions
                  SET work_through=?3,work_digest=?4,work_operation=?5,work_route=?6,attempts=1,claimed=1
@@ -720,6 +835,7 @@ impl Statement for WorkCommit {
 pub enum FinishOutcome {
     Skipped(String),
     Failed(String),
+    OverBudget(String),
 }
 
 pub struct Finish {
@@ -743,6 +859,15 @@ impl Statement for Finish {
                 session,
                 &self.work,
                 "skipped",
+                Some(&reason),
+                None,
+            )?,
+            FinishOutcome::OverBudget(reason) => settle(
+                c,
+                &owner,
+                session,
+                &self.work,
+                "failed",
                 Some(&reason),
                 None,
             )?,

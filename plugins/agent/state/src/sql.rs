@@ -1784,6 +1784,15 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         &[(&recorded, sequence)],
     )?;
     persist_known(c, &view, sequence, &owner_json)?;
+    if !matches!(view.spec.backend, BackendSpec::Model { .. })
+        && crate::session_catalog::sets_message_backend(&view.spec)
+    {
+        crate::memory::automatic::revocation::implicit_backend(
+            c,
+            &owner_json,
+            &view.spec.session_id,
+        )?;
+    }
     crate::usage::index_fact(c, &view.spec, &recorded, sequence)?;
     // A compaction or handoff continues earlier work; what waits after a user
     // Stop waits for a Run that starts new work.

@@ -284,15 +284,7 @@
       },
       "plugins/agent/state/migrations/0072_automatic_memory.sql": {
         "version": 72,
-        "sha384": "76642f89d71b563d8f3ff4bcf161018460e1c30172b1f4e9b11858e6facdbc52dc10c7c5d77472496146b31d20d76b56"
-      },
-      "plugins/agent/state/migrations/0073_automatic_memory_permission_index.sql": {
-        "version": 73,
-        "sha384": "e27e1d5a3cb9a00bfd8fd8d069ecfc8f41de221fa63fdc90c8fe87069214f36d3ca8ac3116091d8a2199a1f342b2ac0f"
-      },
-      "plugins/agent/state/migrations/0074_automatic_memory_pending_usage.sql": {
-        "version": 74,
-        "sha384": "6c728c2a65421c4a4c4996a2d19ed0cbeb692b801c8a1d6b6f5ba2f9327a02dae5be316feae8b49eb90063a814f92a88"
+        "sha384": "521dcf0aed46bc22080cc502670b52872a7fb525f48efce507d7b85d149a86d0e6bf65f18c7bd16bc0d2175fac3a7829"
       }
     },
     "checkpoint-repository": {

@@ -76,29 +76,28 @@ impl Owner {
             let ready = writer
                 .query(Ready {
                     owner: owner.clone(),
-                    limit: 1,
                 })
                 .await;
             let result = match ready {
-                Ok(sessions) => {
-                    let Some(session) = sessions.into_iter().next() else {
-                        tokio::select! {
-                            _ = self.stop.cancelled() => return,
-                            change = completed.changed() => if change.is_err() { return; },
-                        }
-                        tokio::select! {
-                            _ = self.stop.cancelled() => return,
-                            _ = tokio::time::sleep(COALESCE) => continue,
-                        }
-                    };
+                Ok(None) => {
+                    tokio::select! {
+                        _ = self.stop.cancelled() => return,
+                        change = completed.changed() => if change.is_err() { return; },
+                    }
+                    tokio::select! {
+                        _ = self.stop.cancelled() => return,
+                        _ = tokio::time::sleep(COALESCE) => continue,
+                    }
+                }
+                Ok(Some(plan)) => {
                     let Some(producer) = self.producer().await else {
                         return;
                     };
                     let authority = self.clone();
                     let data = writer.clone();
-                    let task = self.workers.spawn(async move {
-                        authority.process_automatic_memory(data, session).await
-                    });
+                    let task = self
+                        .workers
+                        .spawn(async move { authority.process_automatic_memory(data, plan).await });
                     drop(producer);
                     task.await
                         .map_err(|error| error.to_string())
@@ -137,23 +136,24 @@ impl Owner {
     async fn process_automatic_memory(
         self: &Arc<Self>,
         writer: DataWriter,
-        session: String,
+        mut plan: Claim,
     ) -> Result<(), String> {
         if self.stop.is_cancelled() {
             return Ok(());
         }
-        let Some(work) = writer
-            .write(Claim {
-                owner: self.run_owner(),
-                session,
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        else {
+        let route = self.prepare_automatic_claim(&writer, &mut plan).await;
+        if matches!(route, Err(FinishOutcome::Failed(_))) {
+            plan.limit_to_first_source();
+        }
+        let Some(work) = writer.write(plan).await.map_err(|e| e.to_string())? else {
             return Ok(());
         };
         let work = Arc::new(work);
-        if let Err(outcome) = self.extract_automatic_memory(&writer, &work).await
+        let result = match route {
+            Ok(route) => self.extract_automatic_memory(&writer, &work, route).await,
+            Err(outcome) => Err(outcome),
+        };
+        if let Err(outcome) = result
             && !self.stop.is_cancelled()
         {
             writer
@@ -167,11 +167,89 @@ impl Owner {
         Ok(())
     }
 
+    async fn prepare_automatic_claim(
+        self: &Arc<Self>,
+        writer: &DataWriter,
+        plan: &mut Claim,
+    ) -> Result<(crate::model::AcceptedModel, ExecutionIdentity), FinishOutcome> {
+        let session = &plan.session;
+        let route = self.automatic_model(writer, session, plan.run).await?;
+        let Some(through) = plan.through else {
+            return Ok(route);
+        };
+        let model = &route.0;
+        let source = crate::model::Source::restore(
+            self.configuration.clone(),
+            self.credentials.clone(),
+            model.clone(),
+            session.clone(),
+            self.revision.clone(),
+        )
+        .map_err(infrastructure_failure)?;
+        let prepared = source
+            .capture_auxiliary()
+            .await
+            .map_err(infrastructure_failure)?;
+        let window = extraction::proposal_window(&prepared, model.input_limit);
+        let (source_bytes, _) = extraction::proposal_budget(
+            &MemoryExtractionIntent::Organize,
+            window,
+            Some(workflow::AUTOMATIC_INPUT_TOKENS),
+        );
+        maka_agent_state::recall::ensure_session_caught_up_through(
+            writer,
+            &self.run_owner(),
+            session,
+            Some(through),
+            Some(&self.stop),
+        )
+        .await
+        .map_err(infrastructure_failure)?;
+        let current = self
+            .session(session)
+            .await
+            .map_err(infrastructure_failure)?;
+        let (scope, _) = self
+            .observed_project_scope(session, &current.configuration)
+            .await
+            .map_err(|e| classify_extraction_failure(&e))?;
+        if scope.location != plan.plan_project
+            || current.configuration.permission_basis() != plan.permission_basis
+        {
+            return Err(workspace_changed());
+        }
+        let ordinary_steering = !self
+            .has_bot_history(session)
+            .await
+            .map_err(infrastructure_failure)?;
+        let authority = self
+            .configuration
+            .memory_authority()
+            .await
+            .map_err(infrastructure_failure)?;
+        if !authority.enabled || authority.epoch != plan.master_epoch {
+            return Err(policy_changed());
+        }
+        plan.through = Some(
+            writer
+                .query(plan.fit(through, source_bytes, ordinary_steering))
+                .await
+                .map_err(infrastructure_failure)?,
+        );
+        Ok(route)
+    }
+
     async fn extract_automatic_memory(
         self: &Arc<Self>,
         writer: &DataWriter,
         work: &Arc<Work>,
+        route: (crate::model::AcceptedModel, ExecutionIdentity),
     ) -> Result<(), FinishOutcome> {
+        // Subscribe before reading the grant so a revocation during setup is observable.
+        let mut changes = self
+            .store
+            .subscribe_session(&work.cut.session)
+            .map_err(infrastructure_failure)?;
         let (source, project) = self.automatic_project(writer, work).await?;
         let request = self
             .services
@@ -182,12 +260,37 @@ impl Owner {
                 writer,
                 work.clone(),
                 (source, project.clone()),
+                route,
                 request.scope(),
             );
+            let revoked = async {
+                // Filesystem changes such as an external git init do not emit a Host notification.
+                let mut filesystem =
+                    tokio::time::interval_at(tokio::time::Instant::now() + RECHECK, RECHECK);
+                filesystem.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        changed = changes.changed() => {
+                            if let Err(error) = changed {
+                                return infrastructure_failure(error);
+                            }
+                            changes.borrow_and_update();
+                            if let Err(outcome) = self.check_automatic_claim(writer, work).await {
+                                return outcome;
+                            }
+                        }
+                        _ = filesystem.tick() => {
+                            if let Err(error) = project.verify_location(&work.project).await {
+                                return classify_extraction_failure(&error);
+                            }
+                        }
+                    }
+                }
+            };
             tokio::pin!(extraction);
             let extraction = tokio::select! {
                 result = &mut extraction => result,
-                outcome = self.wait_automatic_revocation(writer, work, &project) => {
+                outcome = revoked => {
                     request.scope().cancellation.cancel();
                     let _ = extraction.await;
                     Err(outcome)
@@ -232,42 +335,49 @@ impl Owner {
         result
     }
 
+    async fn automatic_model(
+        &self,
+        writer: &DataWriter,
+        session: &str,
+        run: maka_agent_facts::durable::RunId,
+    ) -> Result<(crate::model::AcceptedModel, ExecutionIdentity), FinishOutcome> {
+        let history = self
+            .durable
+            .with_data_writer(writer.clone())
+            .map_err(infrastructure_failure)?
+            .session_history(self.run_owner(), session.to_owned());
+        let source = history
+            .run_source(run)
+            .await
+            .map_err(|_| failed("automatic memory source Run is unavailable"))?;
+        let BackendSpec::Model { descriptor, .. } = &source.spec.backend else {
+            return Err(FinishOutcome::Skipped(
+                "agent_memory_executor_unavailable".into(),
+            ));
+        };
+        let bytes = history
+            .content(run, descriptor)
+            .await
+            .map_err(|_| failed("automatic memory model descriptor is unavailable"))?;
+        let model = crate::model::AcceptedModel::from_backend(&source.spec.backend, &bytes)
+            .map_err(|_| failed("automatic memory model descriptor is invalid"))?;
+        Ok((model, source.execution()))
+    }
+
     async fn prepare_automatic_memory(
         self: &Arc<Self>,
         writer: &DataWriter,
         work: Arc<Work>,
         observed: (stored::Scope, Arc<MemoryProject>),
+        route: (crate::model::AcceptedModel, ExecutionIdentity),
         call: &Scope,
     ) -> Result<stored::resolution::ExtractionCommit, FinishOutcome> {
-        let history = self
-            .durable
-            .with_data_writer(writer.clone())
-            .map_err(infrastructure_failure)?
-            .session_history(work.cut.owner.clone(), work.cut.session.clone());
-        let source = history
-            .run_source(work.run)
-            .await
-            .map_err(|_| failed("automatic memory source Run is unavailable"))?;
-        let BackendSpec::Model {
-            descriptor,
-            binding,
-        } = &source.spec.backend
-        else {
-            return Err(FinishOutcome::Skipped(
-                "agent_memory_executor_unavailable".into(),
-            ));
-        };
-        if binding != &work.binding {
+        let (model, execution) = route;
+        if model.binding != work.binding {
             return Err(FinishOutcome::Skipped(
                 "agent_memory_extraction_model_route_changed".into(),
             ));
         }
-        let bytes = history
-            .content(work.run, descriptor)
-            .await
-            .map_err(|_| failed("automatic memory model descriptor is unavailable"))?;
-        let model = crate::model::AcceptedModel::from_backend(&source.spec.backend, &bytes)
-            .map_err(|_| failed("automatic memory model descriptor is invalid"))?;
         self.prepare_extraction(
             ExtractMemories {
                 session_id: work.cut.session.clone(),
@@ -285,27 +395,13 @@ impl Owner {
             workflow::ExtractionRequest::Automatic {
                 work,
                 model,
-                execution: source.execution(),
+                execution,
                 observed,
             },
             call,
         )
         .await
         .map_err(|error| classify_extraction_failure(&error))
-    }
-
-    async fn wait_automatic_revocation(
-        &self,
-        writer: &DataWriter,
-        work: &Work,
-        project: &Arc<MemoryProject>,
-    ) -> FinishOutcome {
-        loop {
-            tokio::time::sleep(RECHECK).await;
-            if let Err(outcome) = self.check_automatic_memory(writer, work, project).await {
-                return outcome;
-            }
-        }
     }
 
     async fn check_automatic_memory(
@@ -382,12 +478,16 @@ fn classify_extraction_failure(error: &str) -> FinishOutcome {
         }
         "agent_memory_workspace_changed" => workspace_changed(),
         "agent_memory_extraction_policy_changed" => policy_changed(),
-        "memory extraction range exceeds the selected model input window; select a smaller range"
+        extraction::RANGE_WINDOW_EXCEEDED
         | "tool failed: memory request exceeds the selected model input window; select a smaller range" => {
-            failed("automatic memory input window exceeded")
+            FinishOutcome::OverBudget("automatic memory model input window exceeded".into())
+        }
+        workflow::AUTOMATIC_INPUT_EXCEEDED
+        | "tool failed: automatic memory input budget exceeded" => {
+            FinishOutcome::OverBudget(workflow::AUTOMATIC_INPUT_EXCEEDED.into())
         }
         "memory extraction range exceeds the page budget; select a smaller range" => {
-            failed("automatic memory source page limit exceeded")
+            FinishOutcome::OverBudget("automatic memory source page limit exceeded".into())
         }
         "invalid memory extraction response schema after retry"
         | "invalid memory source lookup"
@@ -413,4 +513,26 @@ fn failed(reason: &'static str) -> FinishOutcome {
 
 fn infrastructure_failure<T>(_: T) -> FinishOutcome {
     failed("automatic memory infrastructure unavailable")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smaller_model_windows_and_automatic_cost_caps_have_distinct_terminal_reasons() {
+        let intent = MemoryExtractionIntent::Organize;
+        let budget = Some(workflow::AUTOMATIC_INPUT_TOKENS);
+        let (small, model) = extraction::proposal_budget(&intent, 4096, budget);
+        let (large, cost) = extraction::proposal_budget(&intent, 128000, budget);
+        assert!(small < large);
+        for (cause, expected) in [
+            (model, "automatic memory model input window exceeded"),
+            (cost, workflow::AUTOMATIC_INPUT_EXCEEDED),
+        ] {
+            assert!(
+                matches!(classify_extraction_failure(cause), FinishOutcome::OverBudget(reason) if reason == expected)
+            );
+        }
+    }
 }

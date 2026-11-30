@@ -205,7 +205,7 @@ impl Guard {
     ) -> Result<SourcePage, StoreError> {
         let mut page = SourcePage {
             sources: Vec::with_capacity(positions.len()),
-            excluded_by_window: false,
+            excluded_sequences: Vec::new(),
             next,
         };
         if positions.is_empty() {
@@ -279,7 +279,7 @@ impl Guard {
             let end = usize::try_from(row.get::<_, i64>(3)?)
                 .map_err(|_| invalid("invalid memory display span"))?;
             if end > max_text_bytes {
-                page.excluded_by_window = true;
+                page.excluded_sequences.push(unsigned(row.get(4)?)?);
                 continue;
             }
             let ordinal = unsigned(row.get(5)?)?;
@@ -384,6 +384,7 @@ impl Source {
     }
 }
 
+pub const MAX_PAGES: usize = 8;
 pub const PAGE_SIZE: usize = 16;
 pub struct Page {
     pub guard: Guard,
@@ -391,7 +392,7 @@ pub struct Page {
     pub before: Option<(u64, u64)>,
 }
 pub struct SourcePage {
-    pub excluded_by_window: bool,
+    pub excluded_sequences: Vec<u64>,
     pub sources: Vec<Source>,
     pub next: Option<(u64, u64)>,
 }
@@ -539,12 +540,20 @@ mod tests {
         assert!(guard.check(&db).is_err());
         admit(3, model.clone(), message("second"));
         assert!(guard.check(&db).is_ok());
+        let grant_owner = serde_json::to_string(&owner).unwrap();
+        db.execute("INSERT INTO agent_memory_automatic_sessions(owner,session,enabled,epoch,master_epoch,permission_basis,project,enabled_after,settled_through)
+                    VALUES(?,'chat',1,1,0,'{}','project',0,0)", [&grant_owner]).unwrap();
         admit(4, executor, message("third"));
         assert!(guard.check(&db).is_err());
         admit(5, model.clone(), schedule);
         assert!(guard.check(&db).is_err());
         admit(6, model, message("fourth"));
         assert!(guard.check(&db).is_ok());
+        let enabled: bool = db.query_row("SELECT enabled FROM agent_memory_automatic_sessions WHERE owner=? AND session='chat'", [grant_owner], |r| r.get(0)).unwrap();
+        assert!(
+            !enabled,
+            "returning to a model must not regain the old grant"
+        );
     }
 
     #[test]

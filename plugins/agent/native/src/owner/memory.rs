@@ -875,14 +875,18 @@ impl Owner {
                             Message::user(prompt),
                         ];
                         let context = prepared.context.as_ref();
+                        let estimate = maka_agent_facts::context::measure::estimate(&messages);
                         let visible = visible_reply_limit(
-                            maka_agent_facts::context::measure::estimate(&messages),
-                            authority.as_ref().map(|authority| authority.input_limit(context, source.accepted.input_limit)).or_else(|| context.and_then(|c| c.context_window)),
+                            estimate,
+                            authority.as_ref().map(|_| memory_input_limit(context, source.accepted.input_limit)).or_else(|| context.and_then(|c| c.context_window)),
                             context.and_then(|c| c.model_context_window),
                             maka_providers::api::fixed_thinking_tokens(&prepared.options),
                             prepared.main_output_limit,
                         )
                         .map_err(failed)?;
+                        if authority.as_ref().and_then(|a| a.automatic_budget()).is_some_and(|budget| estimate > budget) {
+                            return Err(failed(workflow::AUTOMATIC_INPUT_EXCEEDED).into());
+                        }
                         let quote = source.quote(&prepared).await.map_err(persistence)?;
                         owner.check_memory_resolution(&scope, &session).await?;
                         let execution = auxiliary::Execution::Prepared(auxiliary::IdleLease(Some(

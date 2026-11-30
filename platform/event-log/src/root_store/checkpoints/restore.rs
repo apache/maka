@@ -192,10 +192,10 @@ impl HistoryCheckpoints {
                 &fence,
             )?;
             let record = log
-                .get_session::<T>(&request.session)
+                .get_session::<Value>(&request.session)
                 .await?
                 .ok_or(StoreError::SessionNotFound)?;
-            let mut normalized = serde_json::to_value(&record.configuration)?;
+            let mut normalized = record.configuration.clone();
             crate::workspace_bindings::normalize(
                 &mut normalized,
                 record.workspace_binding.as_ref(),
@@ -228,6 +228,7 @@ impl HistoryCheckpoints {
                     directory_identity,
                 },
                 expected: record.revision,
+                previous: record.configuration,
                 configuration,
             };
             let change = writer.prepare(WorkspaceRestore {
@@ -460,6 +461,7 @@ enum RestoreMetadata {
     Prepared {
         commit: Commit,
         expected: u64,
+        previous: Value,
         configuration: Value,
     },
     Committed {
@@ -493,6 +495,7 @@ impl RestoreMetadata {
             Self::Prepared {
                 commit,
                 expected,
+                previous,
                 configuration,
             } => {
                 let session = commit.request.session.clone();
@@ -505,18 +508,13 @@ impl RestoreMetadata {
                 }
                 crate::workspace_bindings::require_current_reference(db, configuration)?;
                 let revision = next_revision(*expected)?;
-                if db.execute(
-                    "UPDATE session_control SET configuration=?,revision=? WHERE id=?",
-                    rusqlite::params![
-                        serde_json::to_string(configuration)?,
-                        revision as i64,
-                        &session
-                    ],
-                )? != 1
-                {
-                    return Err(StoreError::SessionNotFound);
-                }
-                crate::sessions::advance_catalog(db)?;
+                crate::sessions::metadata::replace_configuration(
+                    db,
+                    &session,
+                    revision,
+                    previous,
+                    configuration,
+                )?;
                 commit.record(db, revision)?;
                 Ok((session, true))
             }

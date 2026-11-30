@@ -290,7 +290,7 @@ async fn project_identity_change_requires_a_new_automatic_memory_grant() -> Test
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn automatic_memory_caps_source_input_and_settles_exhausted_range() -> TestResult<()> {
+async fn automatic_memory_settles_an_oversized_source_once_and_continues() -> TestResult<()> {
     let mut rig = Rig::new()?;
     let mut provider = Provider::start().await?;
     let (_, session) = fixture(&mut rig, &provider).await?;
@@ -302,12 +302,12 @@ async fn automatic_memory_caps_source_input_and_settles_exhausted_range() -> Tes
         _ = provider.next() => return Err("oversized automatic memory prompt reached the provider".into()),
     };
     assert_eq!(failed["outcome"]["kind"], "failed", "{failed}");
-    assert_eq!(failed["attempts"], 2, "{failed}");
+    assert_eq!(failed["attempts"], 1, "{failed}");
     assert!(
         failed["outcome"]["reason"]
             .as_str()
             .unwrap()
-            .contains("input window"),
+            .contains("automatic memory input budget exceeded"),
         "{failed}"
     );
     let through = failed["throughSequence"].as_u64().unwrap();
@@ -329,6 +329,59 @@ async fn automatic_memory_caps_source_input_and_settles_exhausted_range() -> Tes
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_memory_splits_large_messages_into_contiguous_claims() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let mut provider = Provider::start().await?;
+    let (_, session) = fixture(&mut rig, &provider).await?;
+    let client = rig.client.as_ref().unwrap();
+    let first = "First discussion. ".repeat(310);
+    let second = "Second discussion. ".repeat(310);
+    let last = "Final discussion. ".repeat(800);
+    for source in [&first, &second] {
+        let sent = call(
+            client,
+            "agent",
+            "send",
+            json!({"sessionId":session,"message":source}),
+        )
+        .await?;
+        provider.next().await?.1.reply_text("Done.");
+        quiescent_message(client, &session, &sent["messageId"]).await?;
+    }
+    mark(client, &mut provider, &session, &last).await?;
+    let mut cursor = 0;
+    let mut operations = Vec::new();
+    for expected in [json!([second, first]), json!([last])] {
+        let (request, reply) = provider.next().await?;
+        let prompt: Value = serde_json::from_str(
+            request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert_eq!(prompt["sources"], expected);
+        reply.reply_text(r#"{"candidates":[]}"#);
+        let settled = receipt(client, &session, cursor).await?;
+        assert_eq!(settled["afterSequence"], cursor);
+        assert_eq!(settled["attempts"], 1);
+        assert_eq!(settled["outcome"]["kind"], "empty");
+        operations.push(settled["operationId"].clone());
+        cursor = settled["throughSequence"].as_u64().unwrap();
+    }
+    assert_ne!(operations[0], operations[1]);
+    let status = call(
+        client,
+        "agent",
+        "automaticMemory",
+        json!({"sessionId":session}),
+    )
+    .await?;
+    assert_eq!(status["settledThrough"], cursor);
+    assert!(status["pendingThrough"].is_null(), "{status}");
+    assert!(rig.finish().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn master_memory_regrant_does_not_authorize_an_inflight_auto_attempt() -> TestResult<()> {
     let mut rig = Rig::new()?;
     let mut provider = Provider::start().await?;
@@ -336,22 +389,11 @@ async fn master_memory_regrant_does_not_authorize_an_inflight_auto_attempt() -> 
     let client = rig.client.as_ref().unwrap();
     let fact = "I prefer UI designs with generous whitespace.";
     mark(client, &mut provider, &session, fact).await?;
-    let (proposal, answer) = provider.next().await?;
-    let input: Value = serde_json::from_str(
-        proposal["messages"].as_array().unwrap().last().unwrap()["content"]
-            .as_str()
-            .unwrap(),
-    )?;
-    let index = input["sources"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .position(|item| item == fact)
-        .ok_or("missing original user evidence")?;
+    let (_, answer) = provider.next().await?;
+    answer.stall().await;
     master_policy(client, false).await?;
     master_policy(client, true).await?;
-    answer
-        .reply_text(json!({"candidates":[{"body":fact,"quote":fact,"source":index}]}).to_string());
+    tokio::time::timeout(Duration::from_secs(20), answer.wait_closed()).await?;
     let skipped = tokio::select! {
         result = receipt(client, &session, 0) => result?,
         _ = provider.next() => return Err("revoked automatic memory evidence reached a second model request".into()),

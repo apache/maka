@@ -20,6 +20,7 @@
 //! Durable, domain-independent session control metadata.
 
 mod admission;
+pub mod authority;
 mod catalog;
 pub(crate) use admission::retain;
 pub(crate) use catalog::{CatalogKey, CatalogPosition, Selection as CatalogQuery};

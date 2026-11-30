@@ -797,6 +797,16 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     assert_eq!(manifest.publication.to_string(), id);
                 }
             }
+            if has_runs > 0 && versions.contains(&72) {
+                let remaining: u32 = conn.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB 'agent_memory_automatic_*'",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(
+                    remaining, 0,
+                    "unexpected automatic memory triggers in {rel}"
+                );
+            }
             if has_runs > 0 && versions.contains(&70) {
                 let mismatches: i64 = conn.query_row(
                     "SELECT count(*) FROM agent_catalog_runs k JOIN agent_run_specs s ON s.run=k.run

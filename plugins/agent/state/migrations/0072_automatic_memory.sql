@@ -45,6 +45,10 @@ CREATE INDEX agent_memory_automatic_ready ON agent_memory_automatic_sessions(own
     WHERE enabled=1 AND pending_through IS NOT NULL AND claimed=0;
 CREATE INDEX agent_memory_automatic_claimed ON agent_memory_automatic_sessions(owner,session) WHERE claimed=1;
 
+CREATE INDEX agent_memory_automatic_enabled_binding
+    ON agent_memory_automatic_sessions(json_extract(permission_basis,'$.binding.id'))
+    WHERE enabled=1;
+
 CREATE TABLE agent_memory_automatic_marks (
     run TEXT PRIMARY KEY REFERENCES agent_run_specs(run) ON DELETE CASCADE,
     owner TEXT NOT NULL,
@@ -73,78 +77,7 @@ CREATE TABLE agent_memory_automatic_receipts (
 CREATE UNIQUE INDEX agent_memory_automatic_receipt_operation ON agent_memory_automatic_receipts(operation)
     WHERE operation IS NOT NULL;
 
--- Revocation preserves the receipt of an already attempted chunk and settles
--- its unclaimed suffix. The next enable closes the remaining disabled interval.
-CREATE TRIGGER agent_memory_automatic_disable AFTER UPDATE OF enabled ON agent_memory_automatic_sessions
-WHEN OLD.enabled=1 AND NEW.enabled=0 BEGIN
-    INSERT INTO agent_memory_automatic_receipts
-        (owner,session,after_sequence,through_sequence,outcome,reason,operation,attempts)
-    SELECT OLD.owner,OLD.session,OLD.settled_through,OLD.work_through,'skipped',
-        'automatic memory disabled',OLD.work_operation,OLD.attempts
-    WHERE OLD.work_through IS NOT NULL;
-
-    INSERT INTO agent_memory_automatic_receipts
-        (owner,session,after_sequence,through_sequence,outcome,reason,attempts)
-    SELECT OLD.owner,OLD.session,coalesce(OLD.work_through,OLD.settled_through),tail,
-        'skipped','automatic memory disabled',0
-    FROM (
-        SELECT h.sequence AS tail FROM agent_namespaces n
-        JOIN agent_session_history h ON h.namespace_id=n.id
-        WHERE n.owner=OLD.owner AND n.session=OLD.session ORDER BY h.sequence DESC LIMIT 1
-    )
-    WHERE tail > coalesce(OLD.work_through,OLD.settled_through);
-
-    UPDATE agent_memory_automatic_sessions
-    SET epoch=OLD.epoch+1,
-        settled_through=max(OLD.settled_through,coalesce((
-            SELECT max(r.through_sequence) FROM agent_memory_automatic_receipts r
-            WHERE r.owner=OLD.owner AND r.session=OLD.session
-        ),0)),
-        pending_through=NULL,pending_route=NULL,
-        work_through=NULL,work_digest=NULL,work_operation=NULL,work_route=NULL,attempts=0,claimed=0
-    WHERE owner=OLD.owner AND session=OLD.session;
-    DELETE FROM agent_memory_automatic_marks WHERE owner=OLD.owner AND session=OLD.session;
-END;
-
-CREATE TRIGGER agent_memory_automatic_private AFTER UPDATE OF archived,configuration ON session_control
-WHEN NEW.archived=1 OR coalesce(NEW.configuration->>'incognito',0)=1
-    OR NEW.configuration->>'parentSessionId' IS NOT NULL OR NEW.configuration->>'tools' IS NOT NULL
-    OR NEW.configuration->>'$.backend.kind' <> 'model'
-BEGIN
-    UPDATE agent_memory_automatic_sessions SET enabled=0 WHERE session=NEW.id AND enabled=1;
-END;
-
-CREATE TRIGGER agent_memory_automatic_workspace AFTER UPDATE OF configuration ON session_control
-WHEN OLD.configuration->>'$.workspace.id' IS NOT NEW.configuration->>'$.workspace.id'
-    OR OLD.configuration->>'boundary_revision' IS NOT NEW.configuration->>'boundary_revision'
-    OR OLD.configuration->>'$.workspace.permissionEpochAtAttach' IS NOT NEW.configuration->>'$.workspace.permissionEpochAtAttach'
-BEGIN
-    UPDATE agent_memory_automatic_sessions SET enabled=0 WHERE session=NEW.id AND enabled=1;
-END;
-
-CREATE TRIGGER agent_memory_automatic_permission AFTER UPDATE OF permission_epoch ON workspace_bindings
-WHEN OLD.permission_epoch<>NEW.permission_epoch BEGIN
-    UPDATE agent_memory_automatic_sessions SET enabled=0 WHERE enabled=1 AND session IN (
-        SELECT id FROM session_control WHERE json_extract(configuration,'$.workspace.id')=NEW.id
-    );
-END;
-
-CREATE TRIGGER agent_memory_automatic_hidden AFTER UPDATE OF visible ON session_creations
-WHEN OLD.visible=1 AND NEW.visible=0 BEGIN
-    UPDATE agent_memory_automatic_sessions SET enabled=0 WHERE session=NEW.session_id AND enabled=1;
-END;
-
-CREATE TRIGGER agent_memory_automatic_retire AFTER INSERT ON session_retirements
-WHEN NEW.remove_session=1 BEGIN
-    UPDATE agent_memory_automatic_sessions SET enabled=0 WHERE session=NEW.session_id AND enabled=1;
-END;
-
-CREATE TRIGGER agent_memory_automatic_remove AFTER UPDATE OF remove_session ON session_retirements
-WHEN OLD.remove_session=0 AND NEW.remove_session=1 BEGIN
-    UPDATE agent_memory_automatic_sessions SET enabled=0 WHERE session=NEW.session_id AND enabled=1;
-END;
-
-CREATE TRIGGER agent_memory_automatic_room AFTER INSERT ON agent_rooms BEGIN
-    UPDATE agent_memory_automatic_sessions SET enabled=0
-    WHERE owner=NEW.owner AND session=NEW.session AND enabled=1;
-END;
+ALTER TABLE agent_usage_aux_specs ADD COLUMN automatic_pending INTEGER NOT NULL DEFAULT 0
+    CHECK(automatic_pending IN (0,1));
+CREATE INDEX agent_memory_automatic_pending_usage ON agent_usage_aux_specs(owner,request)
+    WHERE automatic_pending=1;

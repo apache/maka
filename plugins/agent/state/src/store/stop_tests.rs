@@ -2384,33 +2384,10 @@ async fn admission_records_the_original_receiver_without_changing_the_frozen_spe
 #[tokio::test]
 async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finite_claim() {
     use crate::memory::automatic::{
-        Check, Claim, Finish, FinishOutcome, InterruptedClaims, Mark, Ready, Set, Status,
+        Check, Finish, FinishOutcome, InterruptedClaims, Mark, Ready, Set, Status,
     };
     use maka_agent_facts::accounting::{Activity, AuxiliarySource, ModelEvidence, Outcome};
     use maka_agent_facts::memory::{AutomaticMemoryOutcome, MemoryAdmission};
-
-    struct BindWorkspace(BindingStamp);
-    impl Statement for BindWorkspace {
-        type Value = ();
-        type Output = ();
-        fn execute(self, c: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
-            c.execute(
-                "INSERT INTO workspace_bindings(id,owner_scope,selection_digest,workspace_json,permission_epoch,metadata_epoch)
-                 VALUES(?1,'automatic-test','digest','{}',?2,0)
-                 ON CONFLICT(id) DO UPDATE SET permission_epoch=excluded.permission_epoch",
-                rusqlite::params![self.0.id.to_string(), self.0.permission_epoch],
-            )?;
-            Ok(Prepared {
-                value: (),
-                changed: true,
-                notification: Notification::NONE,
-            })
-        }
-        fn committed(_: ()) {}
-        fn isolated_rejection(_: &StoreError) -> bool {
-            false
-        }
-    }
 
     async fn terminate(store: &Store, run: RunId, terminal: Terminal) {
         let claim = store.claim(run).await.unwrap();
@@ -2433,23 +2410,28 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
     }
 
     let directory = tempfile::tempdir().unwrap();
-    let (root, store) = open(directory.path(), true).await;
+    let (root, store) = open_through(directory.path(), true, 70).await;
     let (mut spec, contents) = spec();
     spec.memory_admission = MemoryAdmission::Disabled;
     let owner = spec.owner.clone();
     let session = spec.session_id.clone();
-    let data = root.data_writer().unwrap();
-    data.write(BindWorkspace(spec.permission_basis.binding))
+    let binding = root
+        .attach_workspace("automatic-test", &serde_json::json!({}))
         .await
         .unwrap();
+    spec.permission_basis.binding.id = binding.id;
     root.create_session(
-        &session, &session, &serde_json::json!({
-            "workspace": { "id": spec.permission_basis.binding.id, "permissionEpochAtAttach": 0, "metadataEpochAtAttach": 0 },
+        &session,
+        &session,
+        &serde_json::json!({
+            "workspace": binding,
             "boundary_revision": 0,
             "backend": {"kind":"model"},
         }),
         1,
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
 
     let status = || Status {
         owner: owner.clone(),
@@ -2466,11 +2448,6 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
     };
     let ready = || Ready {
         owner: owner.clone(),
-        limit: 16,
-    };
-    let claim = || Claim {
-        owner: owner.clone(),
-        session: session.clone(),
     };
     let mark = |run| Mark {
         run,
@@ -2482,14 +2459,19 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
     let admission = Admission::new(spec.clone(), UnixMillis(10), contents.clone());
     let old = admission.run();
     store.admit(admission).await.unwrap();
+    drop(store);
+    root.close().await.unwrap();
+    let (root, store) = open(directory.path(), false).await;
+    let data = root.data_writer().unwrap();
     assert!(!data.query(status()).await.unwrap().0.enabled);
     let enabled = data.write(set(spec.permission_basis)).await.unwrap();
     assert!(enabled.settled_through > 0);
     assert!(!data.write(mark(old)).await.unwrap());
     terminate(&store, old, Terminal::Completed).await;
-    assert!(data.query(ready()).await.unwrap().is_empty());
+    assert!(data.query(ready()).await.unwrap().is_none());
 
     spec.automatic_memory_epoch = Some(enabled.epoch);
+    let mut first_source = None;
     for (index, terminal) in [
         Terminal::Cancelled,
         Terminal::Completed,
@@ -2506,18 +2488,58 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
         let admission = Admission::new(spec, UnixMillis(21 + index as i64), contents.clone());
         let run = admission.run();
         store.admit(admission).await.unwrap();
+        if index == 0 {
+            first_source = Some(
+                store
+                    .session_history(owner.clone(), session.clone())
+                    .run_source(run)
+                    .await
+                    .unwrap()
+                    .admission_sequence,
+            );
+        }
         assert!(data.write(mark(run)).await.unwrap());
         assert!(data.write(mark(run)).await.unwrap());
         if index < 2 {
-            assert!(data.query(ready()).await.unwrap().is_empty());
+            assert!(data.query(ready()).await.unwrap().is_none());
         }
         terminate(&store, run, terminal).await;
     }
-    assert_eq!(data.query(ready()).await.unwrap(), vec![session.clone()]);
-    let first = data.write(claim()).await.unwrap().unwrap();
+    let mut plan = data.query(ready()).await.unwrap().unwrap();
+    let pending_tail = plan.through.unwrap();
+    plan.limit_to_first_source();
+    let prefix = data.write(plan).await.unwrap().unwrap();
+    assert_eq!(Some(prefix.cut.through_sequence), first_source);
+    assert!(prefix.cut.through_sequence < pending_tail);
+    assert_eq!(prefix.after, enabled.settled_through);
+    data.write(Finish {
+        work: prefix.clone(),
+        outcome: FinishOutcome::Failed("model configuration unavailable".into()),
+    })
+    .await
+    .unwrap();
+    let retry = data
+        .write(data.query(ready()).await.unwrap().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.cut, prefix.cut);
+    assert_eq!(retry.operation, prefix.operation);
+    data.write(Finish {
+        work: retry,
+        outcome: FinishOutcome::Failed("model configuration unavailable".into()),
+    })
+    .await
+    .unwrap();
+    let first = data
+        .write(data.query(ready()).await.unwrap().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     let pending = data.query(status()).await.unwrap().0;
     assert_eq!(pending.pending_through, Some(first.cut.through_sequence));
-    assert_eq!(first.after, enabled.settled_through);
+    assert_eq!(first.after, prefix.cut.through_sequence);
+    assert_eq!(first.cut.through_sequence, pending_tail);
 
     drop((data, store));
     root.close().await.unwrap();
@@ -2538,7 +2560,11 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
     })
     .await
     .unwrap();
-    let retry = data.write(claim()).await.unwrap().unwrap();
+    let retry = data
+        .write(data.query(ready()).await.unwrap().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(first.operation, retry.operation);
     assert_eq!(first.cut, retry.cut);
     assert_eq!(retry.attempt, first.attempt + 1);
@@ -2577,7 +2603,11 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
     store.admit(admission).await.unwrap();
     assert!(data.write(mark(run)).await.unwrap());
     terminate(&store, run, Terminal::Completed).await;
-    let next = data.write(claim()).await.unwrap().unwrap();
+    let next = data
+        .write(data.query(ready()).await.unwrap().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(next.after, settled.settled_through);
     data.query(Check { work: next.clone() }).await.unwrap();
 
@@ -2620,12 +2650,33 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
         .await
         .unwrap();
 
-    data.write(BindWorkspace(BindingStamp {
-        permission_epoch: 1,
-        ..spec.permission_basis.binding
-    }))
-    .await
-    .unwrap();
+    let revision = root
+        .get_session::<serde_json::Value>(&session)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let change_boundary = |configuration: &mut serde_json::Value| {
+        configuration["boundary_revision"] = 1.into();
+        Ok(())
+    };
+    // The paired grant still names the old boundary. Its rejection must roll back
+    // both the Host edit and the skipped receipt for the in-flight claim.
+    assert!(
+        root.write_session_metadata_with(
+            &session,
+            revision,
+            change_boundary,
+            &data,
+            set(spec.permission_basis)
+        )
+        .await
+        .is_err()
+    );
+    data.query(Check { work: next.clone() }).await.unwrap();
+    root.update_session_metadata(&session, revision, change_boundary)
+        .await
+        .unwrap();
     assert!(data.query(Check { work: next.clone() }).await.is_err());
     let revoked = data.query(status()).await.unwrap().0;
     assert!(!revoked.enabled);
@@ -2635,7 +2686,7 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
         &revoked.receipts[0].outcome,
         AutomaticMemoryOutcome::Skipped { .. }
     ));
-    assert!(data.query(ready()).await.unwrap().is_empty());
+    assert!(data.query(ready()).await.unwrap().is_none());
     drop((journal, usage));
     drop((data, store));
     root.close().await.unwrap();

@@ -237,5 +237,9 @@ pub(super) fn fence(
             params![session],
         )?;
     }
+    crate::sessions::authority::revoke(
+        connection,
+        crate::sessions::authority::AuthorityChange::SessionUnavailable(session),
+    )?;
     super::super::advance_revision(connection, session)
 }

@@ -25,7 +25,8 @@ use maka_event_log::{
 use stored::automatic;
 use stored::resolution::{self, ExtractionCommit, ExtractionGuard};
 
-const AUTOMATIC_INPUT_TOKENS: u64 = 8192;
+pub(super) const AUTOMATIC_INPUT_EXCEEDED: &str = "automatic memory input budget exceeded";
+pub(super) const AUTOMATIC_INPUT_TOKENS: u64 = 8192;
 
 /// Each stage has one accounting identity within the extraction attempt.
 #[derive(Clone, Copy)]
@@ -50,17 +51,8 @@ pub(super) struct ExtractionAuthority {
 }
 
 impl ExtractionAuthority {
-    pub(super) fn input_limit(
-        &self,
-        context: Option<&maka_agent_facts::context::ModelRequestContext>,
-        admitted: Option<u64>,
-    ) -> u64 {
-        let limit = memory_input_limit(context, admitted);
-        if self.automatic.is_some() {
-            limit.min(AUTOMATIC_INPUT_TOKENS)
-        } else {
-            limit
-        }
+    pub(super) fn automatic_budget(&self) -> Option<u64> {
+        self.automatic.as_ref().map(|_| AUTOMATIC_INPUT_TOKENS)
     }
 
     pub(super) fn automatic_model(&self) -> Option<&crate::model::AcceptedModel> {

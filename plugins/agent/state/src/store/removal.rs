@@ -1044,7 +1044,7 @@ mod tests {
 
     #[tokio::test]
     async fn retirement_releases_automatic_memory_and_keeps_other_sessions_claims() {
-        use crate::memory::automatic::{Check, Claim, Finish, FinishOutcome, Mark, Set, Status};
+        use crate::memory::automatic::{Check, Finish, FinishOutcome, Mark, Ready, Set, Status};
         use maka_agent_facts::memory::{AutomaticMemoryOutcome, MemoryAdmission};
         use maka_event_log::sessions::{RemoveFamilyResult, SessionRetirement};
 
@@ -1126,10 +1126,14 @@ mod tests {
                     .unwrap();
             }
             work.push(
-                data.write(Claim {
-                    owner: basis.owner.clone(),
-                    session: session.into(),
-                })
+                data.write(
+                    data.query(Ready {
+                        owner: basis.owner.clone(),
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                )
                 .await
                 .unwrap()
                 .unwrap(),
