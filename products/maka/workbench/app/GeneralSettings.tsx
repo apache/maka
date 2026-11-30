@@ -45,6 +45,7 @@ import {
   maxTextSize,
   minTextSize,
   trayIcons,
+  type ChatLineSpacing,
   type TrayIcon,
 } from './appearance';
 import { trayIconArtwork } from './trayIcon';
@@ -758,6 +759,17 @@ function AppearanceRows(props: { openTheme(): void }) {
               />
             </View>
           }
+        />
+      </SettingsAnchor>
+      <SettingsAnchor id="chat-line-spacing">
+        <SettingsSelect
+          label={tr('Chat body line spacing')}
+          value={appearance.chatLineSpacing()}
+          choices={[
+            { value: 'standard', title: tr('Standard') },
+            { value: 'compact', title: tr('Compact') },
+          ]}
+          change={(value) => appearance.chooseChatLineSpacing(value as ChatLineSpacing)}
         />
       </SettingsAnchor>
       <SettingsSelect
