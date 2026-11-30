@@ -49,6 +49,7 @@ import {
   quietFocusStyle,
   radius,
   raisedShadow,
+  textTooltip,
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
@@ -187,6 +188,7 @@ export function SettingsLede(props: { children: string }) {
 export function SettingsSection(props: {
   title?: string;
   titleTag?: string;
+  subtitle?: string;
   description?: JSX.Element;
   trailing?: JSX.Element;
   note?: string;
@@ -196,43 +198,74 @@ export function SettingsSection(props: {
 }) {
   return (
     <View style={{ gap: terminal ? 0 : 8 }}>
-      <If when={props.title || props.trailing}>
+      <If when={props.title || props.titleTag || props.subtitle || props.trailing}>
         <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
+            flexWrap: 'wrap',
             gap: 8,
             minHeight: terminal ? 16 : 28,
             paddingLeft: inset,
           }}
         >
           <View
-            style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+            style={{
+              flex: 1,
+              minWidth: props.subtitle ? 120 : 0,
+              gap: terminal ? 0 : 2,
+            }}
           >
-            <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.secondary }}>
-              {props.title ?? ''}
-            </Text>
-            <If when={props.titleTag}>
-              <View
-                style={{
-                  backgroundColor: C.raised,
-                  borderRadius: 4,
-                  paddingHorizontal: 6,
-                  flexShrink: 1,
-                }}
-              >
+            <If when={props.title || props.titleTag}>
+              <View style={{ minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Text
-                  style={[
-                    { ...captionTextStyle, color: C.secondary },
-                    { numberOfLines: 1, textOverflow: 'ellipsis' },
-                  ]}
+                  style={{
+                    ...captionTextStyle,
+                    lineHeight: terminal ? 16 : 20,
+                    fontWeight: '600',
+                    color: C.secondary,
+                  }}
                 >
-                  {props.titleTag}
+                  {props.title ?? ''}
                 </Text>
+                <If when={props.titleTag}>
+                  <View
+                    style={{
+                      backgroundColor: C.raised,
+                      borderRadius: 4,
+                      paddingHorizontal: 6,
+                      flexShrink: 1,
+                    }}
+                  >
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.secondary },
+                        { numberOfLines: 1, textOverflow: 'ellipsis' },
+                      ]}
+                    >
+                      {props.titleTag}
+                    </Text>
+                  </View>
+                </If>
               </View>
             </If>
+            <If when={props.subtitle}>
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  lineHeight: terminal ? 16 : 18,
+                  color: C.muted,
+                }}
+              >
+                {props.subtitle}
+              </Text>
+            </If>
           </View>
-          {props.trailing}
+          <If when={props.trailing}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              {props.trailing}
+            </View>
+          </If>
         </View>
       </If>
       {props.description}
@@ -748,6 +781,7 @@ export function SettingsSearch(props: {
   composing?(value: boolean): void;
   ref?: (node: InputRef) => void;
   onSubmit?(): void;
+  contained?: boolean;
 }) {
   return (
     <Input
@@ -764,9 +798,10 @@ export function SettingsSearch(props: {
       autoCorrect={false}
       style={{
         ...fieldStyle(),
-        backgroundColor: C.background,
-        height: terminal ? 16 : 32,
+        backgroundColor: props.contained ? C.panel : C.background,
+        height: terminal ? 16 : props.contained ? 28 : 32,
         paddingHorizontal: inset,
+        ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
       }}
       focusStyle={{ borderColor: C.accent }}
     />
@@ -1001,6 +1036,9 @@ export function SettingsButton(props: {
         if (props.autoFocus) node.focus();
       }}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
+      tooltip={
+        props.iconOnly ? textTooltip(() => props.accessibilityLabel ?? props.label) : undefined
+      }
       disabled={props.disabled}
       selected={props.selected}
       onPress={props.onPress}
