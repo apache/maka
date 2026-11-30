@@ -473,15 +473,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     if (includeProjectsSection && !projectsSectionInserted) {
       items.push('section:projects');
-      if (
-        !browser.loading() &&
-        !browser.hasMore() &&
-        !browser.error() &&
-        !browser.projectError() &&
-        !groups().some((group) => !group.pinned)
-      ) {
+      if (!browser.loading() && !browser.hasMore() && !browser.error() && !browser.projectError())
         items.push('empty:projects');
-      }
     }
     return items;
   });
@@ -1198,13 +1191,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </Button>
       </If>
       <If when={platform.idiom !== 'terminal'}>
-        <View
-          style={{
-            height: 1,
-            backgroundColor: C.line,
-            marginHorizontal: -12,
-          }}
-        />
+        <View style={{ height: 1, backgroundColor: C.line, marginHorizontal: -12 }} />
       </If>
       <If
         when={
@@ -1287,13 +1274,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               if (choosingWorkspace()) {
                 if (key() === 'action:add-project') {
                   return (
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        height: 32,
-                        paddingVertical: 0,
-                      }}
-                    >
+                    <View style={{ flexDirection: 'row', height: 32 }}>
                       <Button
                         accessibilityLabel={tr('Add project')}
                         disabled={!props.addProject || addingProject() || props.connectionLost()}
@@ -1419,13 +1400,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               }
               if (key() === 'empty:projects') {
                 return (
-                  <View
-                    style={{
-                      height: 28,
-                      justifyContent: 'center',
-                      paddingHorizontal: 8,
-                    }}
-                  >
+                  <View style={{ height: 28, justifyContent: 'center', paddingHorizontal: 8 }}>
                     <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
                       {tr('No projects yet.')}
                     </Text>
@@ -1499,11 +1474,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const open = () => !collapsed().has(group().key);
                 const pinned = initialGroup.pinned;
                 const workspace = () => (pinned ? null : groupWorkspace(group()));
-                const afterProjectsSection = () => {
-                  const rows = rowIds();
-                  const index = rows.indexOf(key());
-                  return !pinned && index > 0 && rows[index - 1] === 'section:projects';
-                };
+                const afterProjectsSection = () =>
+                  !pinned && rowIds()[rowIds().indexOf(key()) - 1] === 'section:projects';
                 const projectRow = () => !pinned && showProjectsSection();
                 const groupHeight = pinned ? 28 : 32;
                 return (

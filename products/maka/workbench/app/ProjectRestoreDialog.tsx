@@ -33,8 +33,10 @@ import { C } from './ui';
 export function ProjectRestoreDialog(props: {
   project: AgentProject;
   location: AgentProjectLocation;
+  blocked?(): boolean;
   close(): void;
   restored(project: AgentProject): Promise<void> | void;
+  onSettled?(): void;
 }) {
   const host = useHost();
   const restoring = signal(false);
@@ -43,13 +45,12 @@ export function ProjectRestoreDialog(props: {
   cleanup(() => {
     alive = false;
   });
-
   const cancel = () => {
     if (!restoring()) props.close();
   };
 
   const confirm = async () => {
-    if (!alive || restoring()) return;
+    if (!alive || restoring() || props.blocked?.()) return;
     restoring.set(true);
     error.set('');
     try {
@@ -61,6 +62,7 @@ export function ProjectRestoreDialog(props: {
       if (alive) error.set(errorText(reason, 'Could not restore the project.'));
     } finally {
       if (alive) restoring.set(false);
+      props.onSettled?.();
     }
   };
 
@@ -89,7 +91,7 @@ export function ProjectRestoreDialog(props: {
         <SettingsButton
           label={tr('Restore')}
           tone="primary"
-          disabled={restoring()}
+          disabled={restoring() || Boolean(props.blocked?.())}
           onPress={() => void confirm()}
         />
       </DialogFooter>

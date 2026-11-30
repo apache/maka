@@ -2098,8 +2098,9 @@ export function createConversationUi(
       open: (sessionId) => void selectBrowsed(sessionId, selected()),
     });
   }
+  let projectActionBusy = () => false;
   const recoverControls = async () => {
-    if (recovering()) return;
+    if (recovering() || projectActionBusy()) return;
     recovering.set(true);
     let responseConfirmed = false;
     let failed = false;
@@ -2408,7 +2409,7 @@ export function createConversationUi(
     host,
     useNativeFolderPicker: () => ownTitleBar,
     alive: () => alive,
-    blocked: connectionLost,
+    blocked: () => connectionLost() || recovering() || busy(),
     refresh: () => browsing.refresh(),
     expandProject: expandProjectGroup,
     openPicker: () => open({ kind: 'workspaces', sessionId: selected(), purpose: 'project' }),
@@ -2416,7 +2417,9 @@ export function createConversationUi(
       open({ kind: 'restore_project', sessionId: selected(), project, location }),
     notifyError: (message) =>
       toast.show({ id: 'workbench.add-project-error', tone: 'danger', message }),
+    onSettled: () => void refreshControls().catch(() => {}),
   });
+  projectActionBusy = () => projectRegistration.adding() || overlay()?.kind === 'restore_project';
   const browserProps: WorkspaceBrowserProps = {
     connectionLost,
     docked: navigationDocked,
@@ -2493,7 +2496,7 @@ export function createConversationUi(
   });
   createPendingRecovery({
     pending: () => !controlsKnown() || controls().length > 0,
-    blocked: () => recovering() || busy(),
+    blocked: () => recovering() || busy() || projectActionBusy(),
     recover: recoverControls,
   });
   // Whether the Host has no model connection or enabled external agent, read
@@ -3590,11 +3593,13 @@ export function createConversationUi(
                     <ProjectRestoreDialog
                       project={current.project}
                       location={current.location}
+                      blocked={() => connectionLost() || recovering() || busy()}
                       close={() => closeOverlay(current.instance)}
                       restored={async (project) => {
                         await browsing.refresh();
                         if (alive) expandProjectGroup(project.reference.id);
                       }}
+                      onSettled={() => void refreshControls().catch(() => {})}
                     />
                   );
                 if (current.kind === 'workspaces' || current.kind === 'change-workspace')

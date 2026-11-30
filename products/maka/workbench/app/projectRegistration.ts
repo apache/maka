@@ -30,7 +30,7 @@ import type {
 import type { Host } from './host';
 import { tr } from './locale';
 import { settingsValue } from './settingsOperations';
-import { errorText, message as uiMessage, renderText, UiError } from './text';
+import { errorMessage, errorText, message as uiMessage, renderText, UiError } from './text';
 
 export type WorkspaceAdmissionHost = Pick<
   Host,
@@ -38,10 +38,9 @@ export type WorkspaceAdmissionHost = Pick<
 >;
 export type ProjectControlHost = Pick<
   Host,
-  'control' | 'pendingControls' | 'recoverControl' | 'dismissControl' | 'abandonControl'
+  'control' | 'pendingControls' | 'recoverControl' | 'dismissControl'
 >;
 export type ProjectRegistrationHost = WorkspaceAdmissionHost & ProjectControlHost;
-
 export type WorkspaceAdmissionOptions = {
   pause?: (ms: number) => Promise<void>;
   maxAttempts?: number;
@@ -64,7 +63,9 @@ export function pathNames(path: string, os: string = platform.os): string[] {
 /** The names from `root` down to `path`, or null when `path` is not in it. */
 export function below(root: string, path: string, os: string = platform.os): string[] | null {
   const [base, names] = [pathNames(root, os), pathNames(path, os)];
-  return base.length <= names.length && base.every((name, i) => name === names[i])
+  const same = (a: string, b: string) =>
+    os === 'windows' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  return base.length <= names.length && base.every((name, i) => same(name, names[i]!))
     ? names.slice(base.length)
     : null;
 }
@@ -93,19 +94,31 @@ export async function admitWorkspaceLocation(
   const maxAttempts = options?.maxAttempts ?? 20;
   const os = options?.os ?? platform.os;
 
-  const readRoots = async (): Promise<AgentDirectory[]> => {
+  const probeAdmitted = async (): Promise<string | null> => {
     await host.refresh();
     const page: AgentDirectoryPage = await host.query('agent', 'directories', { kind: 'roots' });
     if (page.kind !== 'roots')
       throw new UiError('The Host returned a different directory view. Reopen the folder.');
-    return page.roots;
+    if (locateWorkspaceDirectory(page.roots, path, os)) return path;
+    try {
+      const probe: AgentDirectoryPage = await host.query('agent', 'directories', {
+        kind: 'children',
+        path,
+        after: null,
+      });
+      if (probe.kind === 'children' && probe.directory.path) return probe.directory.path;
+    } catch (reason) {
+      if (!errorMessage(reason).includes('agent_directory_unavailable')) throw reason;
+    }
+    return null;
   };
 
-  if (locateWorkspaceDirectory(await readRoots(), path, os)) return path;
+  const existing = await probeAdmitted();
+  if (existing) return existing;
 
   const current = await host.query('settings', 'workspaceLocations', {});
   if (!current) throw new UiError('This Host does not manage workspace locations.');
-  if (!current.roots.some((root: DirectoryRootSpec) => root.path === path)) {
+  if (!current.roots.some((root: DirectoryRootSpec) => below(root.path, path, os) !== null)) {
     if ((await host.pendingSettings()).length)
       throw new UiError('Recover the unfinished settings action in Manage locations first.');
     const name =
@@ -129,13 +142,15 @@ export async function admitWorkspaceLocation(
   }
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (locateWorkspaceDirectory(await readRoots(), path, os)) return path;
+    const resolved = await probeAdmitted();
+    if (resolved) return resolved;
     if (attempt + 1 < maxAttempts) await wait(500);
   }
   throw new UiError('Locations saved. Waiting for the Host to apply them…');
 }
 
 const UNCONFIRMED = 'The original result is unconfirmed. Check its receipt.' as const;
+const ENDED_BEFORE_DISPATCH = 'client operation ended before dispatch';
 const PROJECT_ERRORS = {
   changed: 'Projects changed. Refresh and review before trying again.',
   busy: 'Projects are busy. Try again in a moment.',
@@ -143,33 +158,28 @@ const PROJECT_ERRORS = {
   unavailable: 'This folder is unavailable or cannot be opened. Choose another location or retry.',
 } as const;
 
-function projectReplyValue(reply: unknown): AgentProjectResult {
+function recordedOutcome(reply: unknown): Record<string, unknown> {
   const receipt = record(reply) && record(reply.receipt) ? reply.receipt : null;
   if (receipt?.kind === 'unavailable' && typeof receipt.diagnostic === 'string')
     throw new Error(receipt.diagnostic);
-  const outcome = receipt?.kind === 'recorded' && record(receipt.outcome) ? receipt.outcome : null;
-  if (outcome?.kind === 'not_executed')
-    throw new UiError('{action} did not run. Try again.', { action: uiMessage('Update project') });
-  if (outcome?.kind !== 'returned' || !record(outcome.result)) throw new UiError(UNCONFIRMED);
-  const { result } = outcome;
-  if (result.kind === 'failure' && typeof result.diagnostic === 'string')
-    throw new Error(result.diagnostic);
-  if (result.kind !== 'success' || !record(result.value)) throw new UiError(UNCONFIRMED);
-  return result.value as AgentProjectResult;
+  if (receipt?.kind !== 'recorded' || !record(receipt.outcome)) throw new UiError(UNCONFIRMED);
+  return receipt.outcome;
 }
 
 /** Reconciles unsettled `'project'` controls before dispatching a new project mutation. */
 export async function reconcilePendingProjectControls(host: ProjectControlHost): Promise<void> {
   const originals = (await host.pendingControls()).filter((op) => op.method === 'project');
   for (const original of originals) {
-    if (!original.reference) {
-      await host.abandonControl(original.id);
-      continue;
+    let reply: unknown;
+    try {
+      reply = await host.recoverControl(original.id);
+    } catch (reason) {
+      if (errorMessage(reason) === ENDED_BEFORE_DISPATCH) continue;
+      throw reason;
     }
-    const reply = await host.recoverControl(original.id);
-    const outcome = reply?.receipt?.kind === 'recorded' ? reply.receipt.outcome : null;
-    if (outcome?.kind === 'unresolved') throw new UiError(UNCONFIRMED);
-    if (outcome?.kind === 'unknown') await host.dismissControl(original.id);
+    const outcome = recordedOutcome(reply);
+    if (outcome.kind === 'unresolved') throw new UiError(UNCONFIRMED);
+    if (outcome.kind === 'unknown') await host.dismissControl(original.id);
   }
 }
 
@@ -178,11 +188,19 @@ async function mutateProject(
   change: AgentProjectChange,
 ): Promise<AgentProjectResult> {
   await reconcilePendingProjectControls(host);
-  return projectReplyValue((await host.control('project', change)).reply);
+  const { operationId, reply } = await host.control('project', change);
+  const outcome = recordedOutcome(reply);
+  if (outcome.kind === 'unknown' && typeof operationId === 'string')
+    await host.dismissControl(operationId).catch(() => {});
+  if (outcome.kind === 'not_executed')
+    throw new UiError('{action} did not run. Try again.', { action: uiMessage('Update project') });
+  if (outcome.kind !== 'returned' || !record(outcome.result)) throw new UiError(UNCONFIRMED);
+  const { result } = outcome;
+  if (result.kind === 'failure' && typeof result.diagnostic === 'string')
+    throw new Error(result.diagnostic);
+  if (result.kind !== 'success' || !record(result.value)) throw new UiError(UNCONFIRMED);
+  return result.value as AgentProjectResult;
 }
-
-const projectMutationError = (result: Exclude<AgentProjectResult, { kind: 'committed' }>) =>
-  new UiError(PROJECT_ERRORS[result.kind]);
 
 /** Admits `path` if needed, inspects its project identity, and registers active/new directories. */
 export async function registerProjectDirectory(
@@ -216,7 +234,7 @@ export async function registerProjectDirectory(
     if (result.kind === 'committed')
       return { kind: existing ? 'already_active' : 'registered', project: result.project };
     if (result.kind === 'changed' && attempt === 0) continue;
-    throw projectMutationError(result);
+    throw new UiError(PROJECT_ERRORS[result.kind]);
   }
   throw new UiError(PROJECT_ERRORS.changed);
 }
@@ -257,13 +275,16 @@ async function retryProjectStep(
     if (result.kind === 'committed') return result.project;
     if (result.kind === 'changed' && attempt === 0) {
       const refreshed = await host.query('agent', 'projects', { kind: 'directory', path });
-      if (refreshed.kind === 'directory' && refreshed.location.project) {
+      if (
+        refreshed.kind === 'directory' &&
+        refreshed.location.project?.reference.id === initial.reference.id
+      ) {
         if (satisfied(refreshed.location.project)) return refreshed.location.project;
         target = refreshed.location.project;
         continue;
       }
     }
-    throw projectMutationError(result);
+    throw new UiError(PROJECT_ERRORS[result.kind]);
   }
   throw new UiError(PROJECT_ERRORS.changed);
 }
@@ -279,6 +300,7 @@ export function createProjectRegistrationController(input: {
   openPicker(): void;
   openRestore(target: { project: AgentProject; location: AgentProjectLocation }): void;
   notifyError(message: string): void;
+  onSettled?(): void;
 }) {
   const adding = signal(false);
 
@@ -300,7 +322,10 @@ export function createProjectRegistrationController(input: {
       if (input.alive())
         input.notifyError(renderText(errorText(reason, 'Could not add the project.')));
     } finally {
-      if (input.alive()) adding.set(false);
+      if (input.alive()) {
+        adding.set(false);
+        input.onSettled?.();
+      }
     }
   };
 

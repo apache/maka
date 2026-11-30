@@ -2704,8 +2704,10 @@ mod tests {
             let screen = app.screen();
             let nodes = screen.layout_nodes();
             let node = |sel: &str| {
-                let id = screen.id(sel).unwrap();
-                nodes.iter().find(|n| n.id == id).unwrap()
+                nodes
+                    .iter()
+                    .find(|n| n.id == screen.id(sel).unwrap())
+                    .unwrap()
             };
             let nx = |sel: &str| node(sel).bounds.origin.x.0;
             let (conv_text, proj_x, alpha_btn) = (
@@ -2755,7 +2757,7 @@ mod tests {
                 (
                     nx("label:Open conversation Fix parser"),
                     alpha_btn.bounds.origin.x.0,
-                    "Flush x",
+                    "Flush",
                 ),
                 (
                     nx("role:button[Add project]"),
@@ -2788,9 +2790,10 @@ mod tests {
             assert!(!app.screen().matches(s).unwrap());
         }
         let s = app.screen();
+        let nodes = s.layout_nodes();
         let x_of = |sel| {
-            s.layout_nodes()
-                .into_iter()
+            nodes
+                .iter()
                 .find(|n| n.id == s.id(sel).unwrap())
                 .unwrap()
                 .bounds

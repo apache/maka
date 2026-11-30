@@ -47,9 +47,9 @@ const reply = (value: unknown) => ({
     },
   },
 });
-const makeProject = (id: string, name: string, path: string, archived = false) =>
+const makeProject = (id: string, name: string, path: string, archived = false, rev = 'a') =>
   ({
-    reference: { id, revision: 'a'.repeat(64) },
+    reference: { id, revision: rev.repeat(64) },
     name,
     archived,
     available: true,
@@ -63,28 +63,13 @@ const makeSession = (
   activity: 'idle' | 'working' | 'waiting' = 'idle',
 ) =>
   ({
-    kind: 'agent',
     id,
     title,
     pinned,
     parentSessionId,
-    updatedAt: 1_700_000_000_000,
-    labels: [],
-    archived: false,
-    hasUnread: false,
     activity,
-    branch: null,
     workspace: { path: '/work/alpha', projectId: 'p-alpha' },
   }) as unknown as AgentSession;
-
-type Overlay =
-  | { kind: 'workspaces'; instance: number }
-  | {
-      kind: 'restore_project';
-      instance: number;
-      project: AgentProject;
-      location: AgentProjectLocation;
-    };
 
 const LOCALES = ['en', 'zh-CN', 'zh-TW'] as const;
 
@@ -98,7 +83,12 @@ function Fixture() {
   const collapsed = signal<ReadonlySet<string>>(new Set());
   const sidebarWidth = signal(280);
   const localeIndex = signal(0);
-  const overlay = signal<Overlay | null>(null);
+  const overlay = signal<{
+    kind: 'workspaces' | 'restore_project';
+    instance: number;
+    project?: AgentProject;
+    location?: AgentProjectLocation;
+  } | null>(null);
   let [langRevision, nextOverlay] = [1, 0];
   const counts = signal({ create: 0, select: 0, close: 0, register: 0, restore: 0 });
   const bump = (key: keyof ReturnType<typeof counts>) =>
@@ -126,27 +116,22 @@ function Fixture() {
     refresh: asyncNoop,
     pendingSettings: empty,
     pendingControls: empty,
-    query: async (ep: string, m: string, input: any) => {
+    query: async (_ep: string, m: string, input: any) => {
       const path = String(input.path ?? '');
-      if (ep === 'agent' && m === 'directories') {
-        if (input.kind === 'roots')
-          return { kind: 'roots', roots: [{ name: 'work', path: '/work' }] };
-        const children =
-          path === '/work'
-            ? ['alpha', 'legacy'].map((name) => ({ name, path: `/work/${name}` }))
-            : [];
-        return {
-          kind: 'children',
-          directory: { name: baseName(path), path },
-          children,
-          after: null,
-        };
-      }
-      if (ep === 'agent' && m === 'projects') {
-        const project = serverProjects.find((p) => p.path === path) ?? null;
-        return { kind: 'directory', location: { path, name: baseName(path), project } };
-      }
-      throw new Error(`Unexpected query ${ep}.${m}`);
+      if (m === 'directories')
+        return input.kind === 'roots'
+          ? { kind: 'roots', roots: [{ name: 'work', path: '/work' }] }
+          : {
+              kind: 'children',
+              directory: { name: baseName(path), path },
+              children:
+                path === '/work'
+                  ? ['alpha', 'legacy'].map((name) => ({ name, path: `/work/${name}` }))
+                  : [],
+              after: null,
+            };
+      const project = serverProjects.find((p) => p.path === path) ?? null;
+      return { kind: 'directory', location: { path, name: baseName(path), project } };
     },
     control: async (_method: string, input: any) => {
       if (input.kind === 'register') {
@@ -158,11 +143,13 @@ function Fixture() {
       bump('restore');
       const target = serverProjects.find((p) => p.reference.id === input.project.id);
       if (!target) return reply({ kind: 'unavailable' });
-      const restored = {
-        ...target,
-        archived: false,
-        reference: { id: target.reference.id, revision: 'b'.repeat(64) },
-      };
+      const restored = makeProject(
+        target.reference.id,
+        target.name,
+        target.path ?? '/work/legacy',
+        false,
+        'b',
+      );
       serverProjects = serverProjects.map((p) =>
         p.reference.id === restored.reference.id ? restored : p,
       );
@@ -187,6 +174,7 @@ function Fixture() {
   });
   const closeOverlay = (instance: number) =>
     overlay()?.instance === instance ? (overlay.set(null), true) : false;
+  const toggleWidth = () => sidebarWidth.set(sidebarWidth() === 280 ? 192 : 280);
   const seedSessions = () => {
     sessions.set([
       makeSession('s-pin', 'Pinned task', true),
@@ -234,10 +222,7 @@ function Fixture() {
           <Text>
             {`selected:${selected()} creates:${counts().create} selects:${counts().select} closes:${counts().close} registers:${counts().register} restores:${counts().restore} width:${sidebarWidth()}`}
           </Text>
-          <Button
-            accessibilityLabel="Narrow sidebar"
-            onPress={() => sidebarWidth.set(sidebarWidth() === 280 ? 192 : 280)}
-          >
+          <Button accessibilityLabel="Narrow sidebar" onPress={toggleWidth}>
             <Text>Toggle width</Text>
           </Button>
           <Button accessibilityLabel="Seed sessions" onPress={seedSessions}>
@@ -247,13 +232,13 @@ function Fixture() {
             <Text>{`locale:${LOCALES[localeIndex()]}`}</Text>
           </Button>
         </View>
-        <Each of={overlay() ? [overlay()!] : []} key={(item: Overlay) => item.instance}>
+        <Each of={overlay() ? [overlay()!] : []} key={(item) => item.instance}>
           {(item) => {
             const current = item();
             return current.kind === 'restore_project' ? (
               <ProjectRestoreDialog
-                project={current.project}
-                location={current.location}
+                project={current.project!}
+                location={current.location!}
                 close={() => closeOverlay(current.instance)}
                 restored={async (p) => (await browsing.refresh(), expandProject(p.reference.id))}
               />
