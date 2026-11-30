@@ -56,6 +56,47 @@ fn parse_staged_owner(owner: &str) -> Option<u32> {
     }
 }
 
+#[cfg(unix)]
+fn is_process_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: kill(pid, 0) sends no signal and only probes whether `pid` exists.
+    let rc = unsafe { kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    // SAFETY: OpenProcess/GetExitCodeProcess/CloseHandle check for a null handle
+    // and close any opened handle before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
 /// The app on disk.
 #[derive(Debug, Clone)]
 pub struct Installation {
@@ -133,10 +174,9 @@ impl Installation {
     /// before it quit).
     pub fn remove_leftovers(&self) {
         let my_pid = std::process::id();
-        if let (Some(name), Ok(entries)) = (
-            self.root.file_name(),
-            fs::read_dir(self.scratch_parent()),
-        ) {
+        if let (Some(name), Ok(entries)) =
+            (self.root.file_name(), fs::read_dir(self.scratch_parent()))
+        {
             let app_name = name.to_string_lossy();
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -144,7 +184,8 @@ impl Installation {
                 let file_name = file_name.to_string_lossy();
                 let theirs = file_name.strip_prefix(STAGED).is_some_and(|rest| {
                     rest.split_once('-').is_some_and(|(owner, app)| {
-                        parse_staged_owner(owner).is_some_and(|pid| pid != my_pid)
+                        parse_staged_owner(owner)
+                            .is_some_and(|pid| pid != my_pid && !is_process_alive(pid))
                             && app == app_name
                     })
                 });
@@ -890,7 +931,9 @@ mod tests {
 
         let installation = Installation::of(&exe, "com.example.pal", CONFIG).unwrap();
         // A stage an earlier run of Pal left when it crashed.
-        let crashed = dir.path().join(format!("{STAGED}1-{old_name}"));
+        let crashed = dir
+            .path()
+            .join(format!("{STAGED}{}-{old_name}", exited_pid()));
         fs::create_dir_all(&crashed).unwrap();
         let installed = installation.install(&archive).unwrap();
 
@@ -1064,6 +1107,19 @@ mod tests {
         assert_eq!(left_beside(dir.path()), Vec::<String>::new());
     }
 
+    fn exited_pid() -> u32 {
+        #[cfg(unix)]
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut child = Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
     #[test]
     fn leftovers_are_stages_of_this_app_by_other_processes() {
         let dir = TempDir::new();
@@ -1072,25 +1128,45 @@ mod tests {
         let own = installation.staged_dir().unwrap();
         let own_second = installation.staged_dir().unwrap();
         assert_ne!(own, own_second);
-        let crashed = dir.path().join(format!("{STAGED}1-{}", name()));
-        let crashed_seq = dir.path().join(format!("{STAGED}1.7-{}", name()));
-        let other_app = dir.path().join(format!("{STAGED}1-Other{}", name()));
-        let other_app_dashed = dir.path().join(format!("{STAGED}1-x-{}", name()));
+
+        let dead = exited_pid();
+        #[cfg(unix)]
+        let mut live_child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        #[cfg(windows)]
+        let mut live_child = Command::new("cmd")
+            .args(["/C", "timeout /T 10 /NOBREAK > NUL"])
+            .spawn()
+            .unwrap();
+        let live = live_child.id();
+
+        let crashed = dir.path().join(format!("{STAGED}{dead}-{}", name()));
+        let crashed_seq = dir.path().join(format!("{STAGED}{dead}.7-{}", name()));
+        let live_legacy = dir.path().join(format!("{STAGED}{live}-{}", name()));
+        let live_seq = dir.path().join(format!("{STAGED}{live}.2-{}", name()));
+        let other_app = dir.path().join(format!("{STAGED}{dead}-Other{}", name()));
+        let other_app_dashed = dir.path().join(format!("{STAGED}{dead}-x-{}", name()));
         for path in [
             &own,
             &own_second,
             &crashed,
             &crashed_seq,
+            &live_legacy,
+            &live_seq,
             &other_app,
             &other_app_dashed,
         ] {
             fs::create_dir_all(path).unwrap();
         }
         installation.remove_leftovers();
+        let _ = live_child.kill();
+        let _ = live_child.wait();
+
         assert!(own.exists());
         assert!(own_second.exists());
         assert!(!crashed.exists());
         assert!(!crashed_seq.exists());
+        assert!(live_legacy.exists());
+        assert!(live_seq.exists());
         assert!(other_app.exists());
         assert!(other_app_dashed.exists());
     }

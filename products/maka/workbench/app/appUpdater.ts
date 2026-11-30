@@ -127,6 +127,12 @@ export function createAppUpdater(
     }
   };
 
+  /** Quietly asks the desktop controller to recheck while Ready without letting RPC failures hide the ready action. */
+  const refreshReady = () => {
+    if (!supported || snapshot()?.status !== 'ready') return;
+    void bridge.call('updater.check').catch(() => undefined);
+  };
+
   const download = async () => {
     if (!supported) return;
     try {
@@ -184,6 +190,7 @@ export function createAppUpdater(
     snapshot,
     init,
     check,
+    refreshReady,
     download,
     installAndRestart,
     openDownload,

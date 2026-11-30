@@ -91,9 +91,7 @@ export function SidebarUpdateButton(props: {
         open={open()}
         onOpenChange={({ open: next }) => {
           setOpen(next);
-          if (next && appUpdater.snapshot()?.status === 'ready') {
-            void appUpdater.check();
-          }
+          if (next) appUpdater.refreshReady();
         }}
         closeOnEscape
         closeOnPressOutside
