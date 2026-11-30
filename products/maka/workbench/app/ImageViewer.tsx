@@ -95,25 +95,16 @@ export function ImageViewerButton(props: { image: ViewerImage; open: OpenImageVi
   );
 }
 
-/**
- * A list given as a function may be replaced while it is shown; the viewer
- * stays on the image it shows, by URI.
- */
-export function ImageViewer(props: {
-  images: readonly GalleryImage[] | (() => readonly GalleryImage[]);
-  /** The URI shown first; the first image when absent. */
-  start?: string;
-  close(): void;
-}) {
-  const given = props.images;
-  const images = typeof given === 'function' ? given : () => given;
-  const current = signal(props.start ?? images()[0]!.uri);
-  const index = () =>
-    Math.max(
-      0,
-      images().findIndex((item) => item.uri === current()),
-    );
-  const image = () => images()[index()]!;
+type ImageSize = { width: number; height: number };
+
+function createImageCanvas(
+  image: () => GalleryImage,
+  options: {
+    inline?: boolean;
+    loaded?(size: ImageSize): void;
+    failed(message: string): void;
+  },
+) {
   // A replaced list may drop a size the first list carried; the loaded one is kept.
   const measured = signal<{ uri: string; width: number; height: number } | null>(null);
   const size = () => {
@@ -123,14 +114,15 @@ export function ImageViewer(props: {
     return known?.uri === uri ? { width: known.width, height: known.height } : null;
   };
   const viewport = signal({ width: 0, height: 0 });
-  const error = createText();
   const scale = createAnimatedValue(1);
   const x = createAnimatedValue(0);
   const y = createAnimatedValue(0);
   const zoomPercent = signal(100);
   let currentScale = 1;
   let alive = true;
-  let closeButton: ViewRef | undefined;
+  cleanup(() => {
+    alive = false;
+  });
   const fit = () => {
     const area = viewport();
     const shown = size();
@@ -177,13 +169,7 @@ export function ImageViewer(props: {
       zoomBy(target.kind === 'in' ? ZOOM_STEP : 1 / ZOOM_STEP);
     }
   };
-  const go = (step: -1 | 1) => {
-    const next = images()[index() + step];
-    if (!alive || !next) return;
-    error.set('');
-    current.set(next.uri);
-    if (size()) reset(Math.min(1, fit()));
-  };
+  const initialScale = () => (options.inline ? fit() : Math.min(1, fit()));
   const move = (dx: number, dy: number) => {
     if (!alive) return;
     x.adjust(1, dx);
@@ -192,7 +178,10 @@ export function ImageViewer(props: {
   const handleWheel = (event: WheelEvent) => {
     if (!alive) return;
     const zoomWheel =
-      event.deltaMode === 'lines' || event.modifiers.control || event.modifiers.platform;
+      options.inline ||
+      event.deltaMode === 'lines' ||
+      event.modifiers.control ||
+      event.modifiers.platform;
     if (zoomWheel) {
       if (event.delta.y === 0) return;
       const step = event.deltaMode === 'lines' ? 0.075 : 0.008;
@@ -221,13 +210,134 @@ export function ImageViewer(props: {
   };
   const handleViewportPress = (event?: PressEvent) => {
     if (!alive || event?.clickCount !== 2) return;
-    const initial = Math.min(1, fit());
+    const initial = initialScale();
     if (currentScale > initial * 1.05) {
       reset(initial);
     } else {
       const target = initial < 0.98 ? 1 : 2;
       zoomBy(target / currentScale, event.position);
     }
+  };
+  const Canvas = () => (
+    <View
+      accessibilityLabel={tr('Image viewport')}
+      focusable={false}
+      pan={{ x, y }}
+      pinch={{ scale }}
+      onWheel={handleWheel}
+      onPinchEnd={handlePinchEnd}
+      onPress={handleViewportPress}
+      onLayout={({ bounds: event }) => {
+        const previous = viewport();
+        if (previous.width === event.size.width && previous.height === event.size.height) return;
+        viewport.set(event.size);
+        reset(initialScale());
+      }}
+      style={{
+        flex: 1,
+        minWidth: 0,
+        minHeight: 0,
+        overflow: 'hidden',
+        alignItems: 'center',
+        justifyContent: 'center',
+        cursor: 'grab',
+      }}
+    >
+      {/* Trackpad pinches belong to onPinch alone; touchscreen pinches still reach the outer native binding. */}
+      <View
+        onPinch={handlePinch}
+        style={{
+          flex: 1,
+          alignSelf: 'stretch',
+          minWidth: 0,
+          minHeight: 0,
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        <If when={viewport().width > 0 && viewport().height > 0}>
+          <Each of={[image()]} key={(item) => item.uri}>
+            {(item) => (
+              <Image
+                src={item().uri}
+                role="image"
+                accessibilityLabel={item().title}
+                onLoad={({ size: dimensions }) => {
+                  if (!alive || image().uri !== item().uri) return;
+                  const unknown = !size();
+                  measured.set({ uri: item().uri, ...dimensions });
+                  if (unknown) reset(initialScale());
+                  options.loaded?.(dimensions);
+                }}
+                onError={(reason) => {
+                  if (alive && image().uri === item().uri) options.failed(reason.message);
+                }}
+                style={[
+                  {
+                    // An unmeasured image loads unseen at one point, then takes its own size.
+                    width: size()?.width ?? 1,
+                    height: size()?.height ?? 1,
+                    opacity: size() ? 1 : 0,
+                    flexShrink: 0,
+                    transform: [{ translateX: x }, { translateY: y }, { scale }],
+                  },
+                  { pointerEvents: 'none', objectFit: 'contain' },
+                ]}
+              />
+            )}
+          </Each>
+        </If>
+      </View>
+    </View>
+  );
+  return { Canvas, control, move, size, zoomPercent, resetFit: () => reset(initialScale()) };
+}
+
+export function PreviewImageCanvas(props: {
+  uri: string;
+  title: string;
+  onLoad(size: ImageSize): void;
+  onError(message: string): void;
+}) {
+  const { Canvas } = createImageCanvas(() => ({ uri: props.uri, title: props.title }), {
+    inline: true,
+    loaded: props.onLoad,
+    failed: props.onError,
+  });
+  return <Canvas />;
+}
+
+/**
+ * A list given as a function may be replaced while it is shown; the viewer
+ * stays on the image it shows, by URI.
+ */
+export function ImageViewer(props: {
+  images: readonly GalleryImage[] | (() => readonly GalleryImage[]);
+  /** The URI shown first; the first image when absent. */
+  start?: string;
+  close(): void;
+}) {
+  const given = props.images;
+  const images = typeof given === 'function' ? given : () => given;
+  const current = signal(props.start ?? images()[0]!.uri);
+  const index = () =>
+    Math.max(
+      0,
+      images().findIndex((item) => item.uri === current()),
+    );
+  const image = () => images()[index()]!;
+  const error = createText();
+  let alive = true;
+  let closeButton: ViewRef | undefined;
+  const { Canvas, control, move, size, zoomPercent, resetFit } = createImageCanvas(image, {
+    failed: error.set,
+  });
+  const go = (step: -1 | 1) => {
+    const next = images()[index() + step];
+    if (!alive || !next) return;
+    error.set('');
+    current.set(next.uri);
+    if (size()) resetFit();
   };
   // Own the window's zoom/pan/dismiss keys while the full-screen modal is open, even after dragging the canvas.
   // Bind both modified and plain zoom keys because desktop menu bars may claim mod+plus/minus/0.
@@ -288,76 +398,7 @@ export function ImageViewer(props: {
         accessibilityLabel={tr('Full screen image viewer')}
         style={{ flex: 1, minWidth: 0, minHeight: 0, backgroundColor: DARK.background }}
       >
-        <View
-          accessibilityLabel={tr('Image viewport')}
-          focusable={false}
-          pan={{ x, y }}
-          pinch={{ scale }}
-          onWheel={handleWheel}
-          onPinchEnd={handlePinchEnd}
-          onPress={handleViewportPress}
-          onLayout={({ bounds: event }) => {
-            const previous = viewport();
-            if (previous.width === event.size.width && previous.height === event.size.height)
-              return;
-            viewport.set(event.size);
-            reset(Math.min(1, fit()));
-          }}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            minHeight: 0,
-            overflow: 'hidden',
-            alignItems: 'center',
-            justifyContent: 'center',
-            cursor: 'grab',
-          }}
-        >
-          {/* Trackpad pinches belong to onPinch alone; touchscreen pinches still reach the outer native binding. */}
-          <View
-            onPinch={handlePinch}
-            style={{
-              flex: 1,
-              alignSelf: 'stretch',
-              minWidth: 0,
-              minHeight: 0,
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <If when={viewport().width > 0 && viewport().height > 0}>
-              <Each of={[image()]} key={(item) => item.uri}>
-                {(item) => (
-                  <Image
-                    src={item().uri}
-                    role="image"
-                    accessibilityLabel={item().title}
-                    onLoad={({ size: dimensions }) => {
-                      if (!alive || image().uri !== item().uri) return;
-                      const unknown = !size();
-                      measured.set({ uri: item().uri, ...dimensions });
-                      if (unknown) reset(Math.min(1, fit()));
-                    }}
-                    onError={(reason) => {
-                      if (alive && image().uri === item().uri) error.set(reason.message);
-                    }}
-                    style={[
-                      {
-                        // An unmeasured image loads unseen at one point, then takes its own size.
-                        width: size()?.width ?? 1,
-                        height: size()?.height ?? 1,
-                        opacity: size() ? 1 : 0,
-                        flexShrink: 0,
-                        transform: [{ translateX: x }, { translateY: y }, { scale }],
-                      },
-                      { pointerEvents: 'none', objectFit: 'contain' },
-                    ]}
-                  />
-                )}
-              </Each>
-            </If>
-          </View>
-        </View>
+        <Canvas />
         {/* Light mode on Windows/Linux draws dark window caption glyphs in the top-right corner; back them with chrome fill so they remain visible over the dark viewer. */}
         <If when={ownTitleBar && !isDark() && controlsRight(true) > 0}>
           <View
