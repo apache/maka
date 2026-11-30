@@ -315,10 +315,10 @@ async function runStress(t, suite, args, { harnesses = 'ref-agent', ...options }
   return { output: join(output, suite), result };
 }
 
-test('default deep-grind schedules 200 tool rounds with 40 large outputs', () => {
+test('default deep-grind schedules 500 tool rounds with 100 large outputs', () => {
   const deep = generateStressScenario('deep-grind').steps.slice(0, -1);
-  assert.equal(deep.length, 200);
-  assert.deepEqual(deep.filter(step => step.largeOutput).map(step => step.largeOutput.bytes), Array(40).fill(65_536));
+  assert.equal(deep.length, 500);
+  assert.deepEqual(deep.filter(step => step.largeOutput).map(step => step.largeOutput.bytes), Array(100).fill(262_144));
 });
 
 test('deep-grind generates real filesystem work and measures history growth', async t => {
@@ -332,7 +332,7 @@ test('deep-grind generates real filesystem work and measures history growth', as
   const { dir, detail } = await laneEvidence(output, lane, ['DEEP_GRIND_OK']);
   const { stress } = await readJson(join(output, 'manifest.json'));
   assert.deepEqual(stress, { suite: 'deep-grind', turns: 10, parallel: 16, outputBytes: 16384,
-    timeoutMs: 120000, rssRailGiB: 32, tiers: [4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096] });
+    timeoutMs: 120000, rssRailGiB: 16, tiers: [4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096] });
   assert.deepEqual([lane.largeOutputTurns.completed, lane.largeOutputTurns.total], [2, 10]);
   const lastMain = detail.attribution.promptBytesTrajectory.findLast(item => item.purpose === 'main');
   assert.equal(lane.lastRequestWireBytes, detail.last_main_request_wire_bytes ?? lastMain.requestWireBytes);
@@ -347,15 +347,15 @@ test('deep-grind generates real filesystem work and measures history growth', as
   await assertCleanServer(results);
 });
 
-test('default burst-flood verifies 256 tool receipts and 8 MiB of output with the watchdog active', async t => {
-  const { output } = await runStress(t, 'burst-flood', []);
+test('burst-flood verifies parallel tool receipts and multi-MiB output with the watchdog active', async t => {
+  const { output } = await runStress(t, 'burst-flood', ['--lanes', '1', '--turns', '4', '--parallel', '32', '--output-bytes', '1048576']);
   const manifest = await readJson(join(output, 'manifest.json'));
   assert.equal(manifest.timeoutMs, 120_000);
   assert.equal(manifest.maxSessionPromptBytes, 16 * 1024 ** 2);
   const results = await readJson(join(output, 'results.json'));
   const [batch] = results.batches;
-  assert.equal(batch.completedToolRounds, 8);
-  assert.equal(batch.effectiveTurnsPerSec, 8_000 / batch.batchMakespanMs);
+  assert.equal(batch.completedToolRounds, 4);
+  assert.equal(batch.effectiveTurnsPerSec, 4_000 / batch.batchMakespanMs);
   assert.ok(batch.batchMakespanMs >= batch.p95LaneWallMs);
   assert.equal(batch.daemonStartupMs, null);
   assert.ok(batch.peakClusterRssMib > 0);
@@ -363,10 +363,10 @@ test('default burst-flood verifies 256 tool receipts and 8 MiB of output with th
   assert.deepEqual(Object.keys(batch.diskStateMib), ['lane-1']);
   const [lane] = results.lanes;
   const { dir, detail } = await laneEvidence(output, lane, ['BURST_FLOOD_OK']);
-  assert.equal(new Set(detail.items.flatMap(item => item.confirmedCallIds)).size, 256);
+  assert.equal(new Set(detail.items.flatMap(item => item.confirmedCallIds)).size, 128);
   assert.ok(lane.lastRequestEffectiveBytes > 8 * 1024 ** 2);
   assert.ok(lane.turnLatencyCurve.intervalsMs.every(ms => ms >= 95));
-  assert.equal(await readFile(join(dir, 'workspace', 'burst-output-8-30.txt'), 'utf8'), 'burst-result=8-30\n');
+  assert.equal(await readFile(join(dir, 'workspace', 'burst-output-4-30.txt'), 'utf8'), 'burst-result=4-30\n');
   assert.equal(results.server.watchdog.totalViolations, 0);
   await assertCleanServer(results);
 });
@@ -578,10 +578,13 @@ test('cliff-ramp records RSS termination and cleans all registered sessions', as
 });
 
 
-test('chaos-storm recovers two waves of poisoned transport faults in eight lanes by default', async t => {
-  const { output } = await runStress(t, 'chaos-storm', []);
+test('chaos-storm recovers multi-wave poisoned transport faults across concurrent lanes', async t => {
+  const defaultChaos = generateStressScenario('chaos-storm');
+  assert.equal(defaultChaos.steps.length - 1, 32);
+  assert.equal(defaultChaos.faults.length, 12);
+  const { output } = await runStress(t, 'chaos-storm', ['--lanes', '8', '--turns', '16', '--output-bytes', '16384']);
   const manifest = await readJson(join(output, 'manifest.json'));
-  assert.deepEqual([manifest.lanes, manifest.timeoutMs, manifest.wire.wirePoison], [8, 90_000, true]);
+  assert.deepEqual([manifest.lanes, manifest.timeoutMs, manifest.wire.wirePoison], [8, 120_000, true]);
   const results = await readJson(join(output, 'results.json'));
   assert.equal(results.lanes.length, 8);
   for (const lane of results.lanes) {

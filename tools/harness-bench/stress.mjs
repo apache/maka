@@ -20,9 +20,9 @@
 export const stressSuites = ['deep-grind', 'burst-flood', 'cliff-ramp', 'chaos-storm', 'firehose'];
 
 export function stressParameters(suite, {
-  turns = { 'deep-grind': 200, 'burst-flood': 8, 'cliff-ramp': 12, 'chaos-storm': 16, firehose: 25 }[suite],
-  parallel = suite === 'burst-flood' ? 32 : 16,
-  outputBytes = { 'deep-grind': 65_536, 'burst-flood': 1_048_576 }[suite] ?? 16_384,
+  turns = { 'deep-grind': 500, 'burst-flood': 12, 'cliff-ramp': 12, 'chaos-storm': 32, firehose: 40 }[suite],
+  parallel = suite === 'burst-flood' ? 64 : 16,
+  outputBytes = { 'deep-grind': 262_144, 'burst-flood': 1_048_576, 'chaos-storm': 262_144 }[suite] ?? 16_384,
 } = {}) {
   return { turns, parallel, outputBytes };
 }
@@ -36,7 +36,7 @@ export function generateStressScenario(suite, options) {
   const marker = suite.toUpperCase().replaceAll('-', '_') + '_OK';
   if (suite === 'chaos-storm') {
     const starts = [1];
-    if (turns >= 8) starts.push(Math.max(6, Math.floor(turns / 2) + 1));
+    for (let start = 9; start + 2 <= turns; start += 8) starts.push(start);
     spec.faults = starts.flatMap(turn => [
       { step: 'turn-' + turn, attempt: 1, emit: 'http429' },
       { step: 'turn-' + (turn + 1), attempt: 1, emit: 'http503' },
@@ -66,9 +66,10 @@ export function generateStressScenario(suite, options) {
   const edit = (path, old, replacement) => ({ editFile: { path, old, new: replacement } });
 
   if (suite === 'burst-flood') {
+    const largePerTurn = parallel >= 16 ? 2 : 1;
     for (let turn = 1; turn <= turns; turn++) {
-      const actions = [large()];
-      for (let i = 1; i < parallel; i++) {
+      const actions = Array.from({ length: largePerTurn }, () => large());
+      for (let i = largePerTurn; i < parallel; i++) {
         const id = turn + '-' + i;
         if (i % 4 === 1) actions.push(file('burst-input-' + id + '.txt', 'burst-source=' + id + '\n'));
         else if (i % 4 === 2) actions.push(write('burst-output-' + id + '.txt', 'burst-result=' + id + '\n'));
@@ -77,7 +78,7 @@ export function generateStressScenario(suite, options) {
       step({ parallelBatch: actions });
     }
   } else if (suite === 'firehose') {
-    const payload = '東京🦀 café \\"quoted\\" \\n '.repeat(32);
+    const payload = '東京🦀 café \\"quoted\\" \\n '.repeat(64);
     for (let turn = 1; turn <= turns; turn++) {
       step(write('firehose-' + turn + '.txt', turn + ' ' + payload + '\n'));
     }
@@ -85,10 +86,12 @@ export function generateStressScenario(suite, options) {
     let path;
     let current;
     for (let turn = 1; turn <= turns; turn++) {
-      if (suite === 'chaos-storm' && turn === 4) {
+      if (suite === 'chaos-storm' && (turn === 4 || (turns >= 21 && turn === 20))) {
         step({ badToolCall: { mode: 'wrongType', expectHandling: 'toolError' } });
-      } else if (suite === 'chaos-storm' && turn === 5) {
+      } else if (suite === 'chaos-storm' && (turn === 5 || (turns >= 21 && turn === 21))) {
         step({ unknownTool: { name: 'bench_unknown_chaos_tool', expectHandling: 'toolError' } });
+      } else if (suite === 'chaos-storm' && turns >= 16 && turn % 8 === 0) {
+        step(large());
       } else if (suite === 'deep-grind' && turn % 5 === 0) {
         step(large());
       } else if (turn === 1 || turn % (suite === 'deep-grind' ? 5 : 4) === 1) {

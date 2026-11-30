@@ -678,14 +678,14 @@ function stressConfig(values) {
   const latency = values['latency-profile'] ?? 'instant';
   if (!['instant', 'frontier'].includes(latency)) throw new Error('Invalid stress --latency-profile');
   const turns = integer(values.turns, 'turns');
-  if (turns > 1023) throw new Error('--turns must be at most 1023');
+  if (turns > 2048) throw new Error('--turns must be at most 2048');
   if (suites.includes('chaos-storm') && turns < 5) throw new Error('chaos-storm needs at least 5 turns');
   const parallel = integer(values.parallel, 'parallel', undefined, 4);
-  if (parallel > 32) throw new Error('--parallel must be at most 32');
+  if (parallel > 128) throw new Error('--parallel must be at most 128');
   const outputBytes = integer(values['output-bytes'], 'output-bytes');
-  if (outputBytes > 1024 ** 2) throw new Error('--output-bytes must be at most 1 MiB (1048576)');
+  if (outputBytes > 4 * 1024 ** 2) throw new Error('--output-bytes must be at most 4 MiB (4194304)');
   return { suites, steps, turns, parallel, outputBytes, latency,
-    chunkChars: integer(values['chunk-chars'], 'chunk-chars', 16), wirePoison: values['wire-poison'] ?? false };
+    chunkChars: integer(values['chunk-chars'], 'chunk-chars', 4), wirePoison: values['wire-poison'] ?? false };
 }
 
 async function stress({ config, adapters, provenance, output, options, signal }) {
@@ -701,14 +701,15 @@ async function stress({ config, adapters, provenance, output, options, signal })
       chunkChars: suite === 'firehose' ? config.chunkChars : undefined,
       retryAfterMs: suite === 'chaos-storm' ? 80 : undefined, wirePoison: config.wirePoison || suite === 'chaos-storm',
     } : undefined;
-    const timeoutMs = options.timeoutMs ?? (suite === 'chaos-storm' ? 90_000 : defaultTimeoutMs);
-    const maxClusterRssGib = options.maxClusterRssGib ?? (suite === 'cliff-ramp' ? 16 : defaultClusterRssGib);
+    const timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
+    const maxClusterRssGib = options.maxClusterRssGib ?? (['cliff-ramp', 'deep-grind', 'burst-flood', 'chaos-storm', 'firehose'].includes(suite) ? 16 : defaultClusterRssGib);
+    const defaultLanes = { 'burst-flood': 8, 'chaos-storm': 32, firehose: 32 }[suite] ?? 1;
     const settings = { ...options, timeoutMs, maxClusterRssGib, wire, stress: {
       suite, ...workload,
       timeoutMs, rssRailGiB: maxClusterRssGib, tiers: config.steps,
     },
       latencyProfile: suite === 'firehose' ? 'instant' : config.latency,
-      lanes: options.lanes ?? (['chaos-storm', 'firehose'].includes(suite) ? 8 : 1),
+      lanes: options.lanes ?? defaultLanes,
     };
     if (suite === 'cliff-ramp') {
       const leaderboard = await climbCliff({

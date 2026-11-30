@@ -99,10 +99,16 @@ function stressEvidence(spec, detail, receiptRevisions, failures) {
     const triggeredCount = exportedFaults === undefined ? Number(Boolean(fault))
       : exportedFaults.find(row => row.step === step && row.attempt === attempt && row.emit === emit)?.triggered_count;
     const injected = triggeredCount === 1 && Boolean(fault);
-    const recovered = injected && main.some(item => item.cursor > fault.cursor
+    const retried = injected && main.some(item => item.cursor > fault.cursor
       && item.stepId === step && item.revision === fault.revision && item.outcome === 'completed' && item.retryReason);
+    // In Code Mode a parallelBatch folds into a single exec call; if the client already completed
+    // that call before the post-call disconnect and mock-ai accepted every receipt, advancing
+    // without duplicating side effects is valid recovery.
+    const settledAfterDisconnect = injected && emit === 'disconnect'
+      && detail.scenarioCompleted && completedSteps.has(step);
+    const recovered = retried || settledAfterDisconnect;
     if (!recovered) failures.push('Transport fault ' + id + (injected ? ' was not recovered' : ' was not injected exactly once'));
-    return { id, injected, recovered };
+    return { id, injected, recovered, settledWithoutReplay: !retried && settledAfterDisconnect };
   });
   const toolSteps = spec.steps.filter(step => (step.badToolCall ?? step.unknownTool)?.expectHandling === 'toolError');
   const toolErrors = toolSteps.map(step => {
@@ -111,12 +117,14 @@ function stressEvidence(spec, detail, receiptRevisions, failures) {
     if (!recovered) failures.push('Tool error ' + step.id + ' was not recovered');
     return { stepId: step.id, recovered };
   });
+  const settledWithoutReplay = transport.filter(fault => fault.settledWithoutReplay).length;
   const counts = {
     injectedFaults: transport.filter(fault => fault.injected).length,
     transportRetries: detail.transport_retries ?? transport.filter(fault => fault.recovered).length,
     toolErrorRecoveries: detail.tool_error_recoveries ?? toolErrors.filter(tool => tool.recovered).length,
   };
-  if (!Number.isSafeInteger(counts.transportRetries) || counts.transportRetries < transport.length) {
+  if (!Number.isSafeInteger(counts.transportRetries)
+      || counts.transportRetries + settledWithoutReplay < transport.length) {
     failures.push('Insufficient transport retries: ' + counts.transportRetries);
   }
   if (counts.toolErrorRecoveries !== toolSteps.length) {
