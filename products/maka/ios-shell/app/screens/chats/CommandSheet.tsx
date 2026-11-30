@@ -33,7 +33,7 @@ export function CommandSheet(props: {
   sessionId: string;
   initialQuery: string;
   backend: AgentBackendPreference | null;
-  skillsAvailable: boolean;
+  skillsForQueue: boolean;
   commands: { trigger: string; title: string; run(): void }[];
   chooseSkill: (invocation: string) => void;
   close: () => void;
@@ -50,13 +50,11 @@ export function CommandSheet(props: {
   effect(() => {
     const current = ++request;
     const backend = props.backend;
-    const available = props.skillsAvailable;
     const search = query()
       .trim()
       .replace(/^\/(?:skill:)?/, '');
     result.set(null);
     clearTimeout(timer);
-    if (!available) return;
     timer = setTimeout(async () => {
       try {
         let selected = backend;
@@ -141,7 +139,9 @@ export function CommandSheet(props: {
             </Each>
           </InsetGroup>
         </If>
-        <InsetGroup header={tr('Skills')}>
+        <InsetGroup
+          header={props.skillsForQueue ? tr('Skills for queued follow-ups') : tr('Skills')}
+        >
           <Each of={skills()} key={(skill) => skill.reference}>
             {(skill) => (
               <GroupRow
@@ -154,13 +154,11 @@ export function CommandSheet(props: {
           <If when={!skills().length}>
             <GroupRow
               title={
-                !props.skillsAvailable
-                  ? tr('Choose skills after this turn finishes')
-                  : result() === null
-                    ? tr('Loading…')
-                    : typeof result() === 'string'
-                      ? String(result())
-                      : tr('No skills')
+                result() === null
+                  ? tr('Loading…')
+                  : typeof result() === 'string'
+                    ? String(result())
+                    : tr('No skills')
               }
             />
           </If>

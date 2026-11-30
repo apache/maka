@@ -4985,29 +4985,32 @@ async fn chat_commands_preserve_the_draft_and_send_the_selected_skill_with_argum
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chat_commands_do_not_offer_next_model_skills_to_a_running_turn() {
+async fn chat_commands_offer_next_model_skills_for_queued_followups() {
     let mut next_backend = dock_model();
     next_backend["modelId"] = json!("alternate");
-    let mut fx = ComposerDockFixture::start(dock_run(), next_backend, empty_queue()).await;
+    let mut fx = ComposerDockFixture::start(dock_run(), next_backend.clone(), empty_queue()).await;
+    let mut choose_menu_item = watch_native_menu_items(&mut fx.app, |_| {});
     fx.app.press("label:Commands").unwrap();
-    fx.app
-        .wait_for("text:Choose skills after this turn finishes")
-        .unwrap();
     fx.app
         .type_text("label:Search commands and skills", "review")
         .unwrap();
-    assert!(fx.app.settle());
-    assert!(!fx.app.shows("label:/skill:review"));
-    fx.app.press("label:Done").unwrap();
     fx.app
-        .type_text("label:Message composer", "Keep steering this turn")
+        .wait_for("text:Skills for queued follow-ups")
         .unwrap();
-    fx.app.press("label:Send message").unwrap();
+    fx.app.wait_for("label:/skill:review").unwrap();
+    fx.app.press("label:/skill:review").unwrap();
+    assert!(
+        fx.calls.try_recv().is_err(),
+        "selecting a skill only edits the draft"
+    );
+    fx.app.long_press("label:Send message").unwrap();
+    choose_menu_item(&mut fx.app, "Add to queue");
     let (input, reply) = fx.call("send").await;
-    assert_eq!(input["delivery"], "steer");
+    assert_eq!(input["message"], "/skill:review");
+    assert_eq!(input["delivery"], "queue");
     assert_eq!(input["expectedRunId"], DOCK_RUN_ID);
-    assert!(input["backend"].is_null());
-    reply.resolve(queued_result("steered", 1));
+    assert_eq!(input["backend"], next_backend);
+    reply.resolve(queued_result("review", 1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

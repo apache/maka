@@ -338,7 +338,7 @@
   "No matching chats": "No hay chats que coincidan",
   "No project MCP consent is pending.": "No hay autorizaciones MCP del proyecto pendientes.",
   "No side questions yet": "Todavía no hay preguntas aparte",
-  "Choose skills after this turn finishes": "Elige habilidades cuando termine este turno",
+  "Skills for queued follow-ups": "Habilidades para mensajes en cola",
   "No skills": "No hay habilidades",
   "No subagents": "Sin subagentes",
   "No turn is running. This message remains queued.": "No hay ningún turno en ejecución. Este mensaje permanece en cola.",

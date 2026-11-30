@@ -338,7 +338,7 @@
   "No matching chats": "没有匹配的对话",
   "No project MCP consent is pending.": "没有待确认的项目 MCP 授权。",
   "No side questions yet": "还没有旁问",
-  "Choose skills after this turn finishes": "本轮结束后可选择技能",
+  "Skills for queued follow-ups": "排队消息可用的技能",
   "No skills": "没有技能",
   "No subagents": "暂无子智能体",
   "No turn is running. This message remains queued.": "当前没有正在运行的轮次，消息仍在队列中。",
