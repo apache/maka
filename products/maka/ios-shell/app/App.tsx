@@ -84,7 +84,12 @@ import {
 } from './state/hostPool';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
-import { findScopedSession, startSessionsStore, type ScopedSession } from './state/sessions';
+import {
+  catalogHeadDeferred,
+  findScopedSession,
+  startSessionsStore,
+  type ScopedSession,
+} from './state/sessions';
 import { type } from './theme/tokens';
 import { BannerNotice } from './ui';
 
@@ -240,18 +245,23 @@ function MainTabShell() {
         .session,
     );
 
+  let openRequest = 0;
   const openConversation = (
     rootId: string,
     sessionId: string,
     hostName: string,
     known: ScopedSession | undefined,
     pending?: InboxRoute,
+    stillSelected?: () => boolean,
   ) => {
+    const request = ++openRequest;
     const routes = chatsNav.routes();
     const inboxRoutes = pending ? inboxNav.routes() : undefined;
     const tab = tabEpoch;
     const generation = activeHostInfo(rootId)?.generation;
     const current = () =>
+      request === openRequest &&
+      (!stillSelected || stillSelected()) &&
       tab === tabEpoch &&
       chatsNav.routes() === routes &&
       (!inboxRoutes ||
@@ -261,7 +271,10 @@ function MainTabShell() {
       activeHostInfo(rootId)?.generation === generation;
     if (!current()) return;
     void (async () => {
-      const item = known ?? (await observeSession(rootId, sessionId, hostName));
+      const item =
+        known && (generation == null || !catalogHeadDeferred(rootId))
+          ? known
+          : await observeSession(rootId, sessionId, hostName);
       if (!current()) return;
       let main: ScopedSession | undefined;
       const branch = item.session.branch;
@@ -373,8 +386,15 @@ function MainTabShell() {
             }
             return (
               <ChatListScreen
-                onOpenSession={(item) =>
-                  openConversation(item.rootId, item.session.id, item.hostName, item)
+                onOpenSession={(item, stillSelected) =>
+                  openConversation(
+                    item.rootId,
+                    item.session.id,
+                    item.hostName,
+                    item,
+                    undefined,
+                    stillSelected,
+                  )
                 }
               />
             );
