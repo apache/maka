@@ -54,6 +54,11 @@ export type BotTranscriptMessage = {
   turnId?: string;
 };
 
+/** The latest SendUser in transcript order supplies this turn's preview. */
+export function botTurnReply(messages: readonly BotTranscriptMessage[]): string | undefined {
+  return messages.at(-1)?.text;
+}
+
 export function quoteBotMessage(
   message: BotTranscriptMessage,
   sessionId: string,

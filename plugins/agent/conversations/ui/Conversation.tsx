@@ -220,6 +220,7 @@ import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
 import { sameValue } from '../../../shared/value';
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import {
+  botTurnReply,
   quoteBotMessage,
   reportedImageSession,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
@@ -5154,6 +5155,13 @@ export function Conversation(props: ConversationProps) {
       active={visibleTurn}
       visible={visibleTurns}
       busy={navigatingTurn}
+      reply={(item) => {
+        if (botView() === 'bot') return botTurnReply(bot.forTurn(item.turnKey));
+        if (botView() !== 'ordinary') return undefined;
+        const turn = projectedTurn(item.turnKey);
+        const id = turn?.finalOutputIds.at(-1) ?? turn?.answerOutputIds.at(-1);
+        return id ? currentRow(id)?.text : undefined;
+      }}
       preview={async (item) => {
         const position = item.anchor.position;
         const row = historyRows().userRows.get(historyRowKey(position));

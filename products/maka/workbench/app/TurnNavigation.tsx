@@ -196,10 +196,14 @@ function NavigationMark(props: {
   interacting: boolean;
   select(item: TurnNavigationItem): void;
   hover(key: string | null): void;
+  reply?(item: TurnNavigationItem): string | undefined;
   preview?(item: TurnNavigationItem): Promise<string>;
 }) {
   const opened = signal(false);
   const previewText = signal('');
+  const reply = computed(() =>
+    opened() ? props.reply?.(props.item())?.replace(/\s+/g, ' ').trim().slice(0, 140) : undefined,
+  );
   const cardWidth = () => Math.min(300, Math.max(0, windowSize().width - 32));
   effect(() => {
     const item = props.item();
@@ -237,13 +241,18 @@ function NavigationMark(props: {
               ...richTooltipStyle(),
               width: cardWidth(),
               maxWidth: cardWidth(),
-              maxHeight: 100,
+              maxHeight: 140,
               pointerEvents: 'none',
             }}
           >
             <Text style={[{ ...tooltipTextStyle(), fontWeight: '500' }, { numberOfLines: 3 }]}>
               {previewText() || props.item().label || tr('Recorded turn')}
             </Text>
+            <If when={reply()}>
+              <Text style={[{ ...tooltipTextStyle(), color: C.muted }, { numberOfLines: 2 }]}>
+                {reply()}
+              </Text>
+            </If>
             <If when={props.busy}>
               <Text style={{ ...tooltipTextStyle(), color: C.muted }}>{tr('Navigating…')}</Text>
             </If>
@@ -277,6 +286,7 @@ export function TurnNavigation(props: {
   active(): string | null;
   visible?(): ReadonlySet<string>;
   busy(): string | null;
+  reply?(item: TurnNavigationItem): string | undefined;
   preview?(item: TurnNavigationItem): Promise<string>;
   navigate(item: TurnNavigationItem, mode: 'select' | 'scrub'): void;
   cancel(): void;
@@ -393,6 +403,7 @@ export function TurnNavigation(props: {
               item={item}
               active={(props.visible?.().has(item().turnKey) ?? false) || activeIndex() === index()}
               busy={props.busy() === item().turnKey}
+              reply={props.reply}
               preview={props.preview}
               distance={hoveredIndex() < 0 ? Infinity : Math.abs(hoveredIndex() - index())}
               interacting={hoveredIndex() >= 0}
