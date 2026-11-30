@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, computed, signal, Text, View } from 'nsh';
+import { cleanup, Clipboard, computed, platform, signal, Text, View } from 'nsh';
 import { Button, ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
@@ -311,7 +311,11 @@ export function BotWaiting(props: {
               }}
               onPress={() => props.open?.(worker().id)}
             >
-              <Icon name={marker().name} size={14} color={marker().color} />
+              <View
+                style={{ top: platform.os === 'macos' && platform.idiom === 'desktop' ? 1 : 0 }}
+              >
+                <Icon name={marker().name} size={14} color={marker().color} />
+              </View>
               <If when={hasTitle()}>
                 <Text
                   style={[
