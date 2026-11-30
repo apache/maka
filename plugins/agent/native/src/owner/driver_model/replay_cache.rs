@@ -32,7 +32,6 @@ use std::{
 };
 
 const PAGE: u32 = 256;
-const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 pub(super) struct StepPromptPrefix {
     pub run: RunId,
@@ -116,37 +115,81 @@ pub(in crate::owner) struct ReplayCache {
     pub(super) pending_chunks: Mutex<Option<(StepId, Vec<ChunkKey>)>>,
     pub(super) committed_chunks: Mutex<std::collections::HashSet<ChunkKey>>,
     pub(super) launch: Mutex<Option<Box<super::PreparedStepLaunch>>>,
+    pub(super) responses_confirm: Mutex<Option<(StepId, String, Vec<String>)>>,
+}
+
+fn merge_permit(
+    slot: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    match slot {
+        Some(existing) => existing.merge(permit),
+        None => *slot = Some(permit),
+    }
 }
 
 #[derive(Default)]
 struct HistoryPrefix {
     facts: Vec<Arc<RecordedFact>>,
     steps: BTreeMap<StepId, ModelPurpose>,
-    bytes: usize,
-    full: bool,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl HistoryPrefix {
     fn can_extend(&self, after: u64) -> bool {
-        !self.full && after == self.facts.len() as u64
+        after == self.facts.len() as u64
     }
 
-    fn extend(&mut self, facts: &[Arc<RecordedFact>], charges: Vec<usize>) {
-        let mut cached = 0;
-        for (fact, bytes) in facts.iter().zip(charges) {
-            if bytes > MAX_BYTES - self.bytes {
-                break;
-            }
-            self.facts.push(fact.clone());
-            self.bytes += bytes;
-            cached += 1;
+    fn extend(
+        &mut self,
+        facts: &[Arc<RecordedFact>],
+        resources: &maka_model::ModelPreparationResources,
+    ) {
+        let charges: Vec<usize> = facts.iter().map(|fact| fact_cache_bytes(fact)).collect();
+        let total = charges
+            .iter()
+            .try_fold(0usize, |acc, &bytes| acc.checked_add(bytes));
+        if let Some(total) = total
+            && let Some(permit) = resources.try_retain_resident(total)
+        {
+            self.facts.extend(facts.iter().cloned());
+            merge_permit(&mut self.permit, permit);
+            return;
         }
-        // The revision indexes directly into this contiguous prefix.
-        self.full = cached < facts.len();
+        for (fact, bytes) in facts.iter().zip(charges) {
+            let Some(permit) = resources.try_retain_resident(bytes) else {
+                break;
+            };
+            self.facts.push(fact.clone());
+            merge_permit(&mut self.permit, permit);
+        }
     }
 }
 
-fn fact_cache_bytes(fact: &RecordedFact) -> Option<usize> {
+fn serialized_json_bytes<T: serde::Serialize>(value: &T) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0.max(64)
+}
+
+fn fact_cache_bytes(fact: &RecordedFact) -> usize {
+    fact_cache_bytes_fast(fact).unwrap_or_else(|| {
+        const INLINE: usize = size_of::<RecordedFact>() + 6 * size_of::<usize>();
+        INLINE.saturating_add(serialized_json_bytes(fact))
+    })
+}
+
+fn fact_cache_bytes_fast(fact: &RecordedFact) -> Option<usize> {
     use maka_agent_facts::{
         durable::{Fact, ResourceRecovery, ToolDecision},
         model::{ModelPart, ToolInput},
@@ -286,7 +329,7 @@ const fn tree_entry_bytes<K, V>() -> usize {
 #[derive(Default)]
 struct ToolOutputs {
     entries: BTreeMap<(FactId, bool), Arc<ReplayedTool>>,
-    bytes: usize,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 pub(super) struct ReplayStep {
@@ -426,6 +469,7 @@ fn operation_reply_bytes(
 impl ReplayCache {
     pub(super) async fn tool_result(
         &self,
+        resources: &maka_model::ModelPreparationResources,
         key: Option<(FactId, bool)>,
         project: impl Future<Output = Result<Option<ReplayedTool>, RunError>>,
     ) -> Result<Option<Arc<ReplayedTool>>, RunError> {
@@ -440,13 +484,12 @@ impl ReplayCache {
         let output = Arc::new(projected);
         if let Some(key) = key
             && let Some(bytes) = output.cache_bytes()
+            && let Some(permit) = resources.try_retain_resident(bytes)
         {
             let mut cache = self.outputs.lock().unwrap();
-            if bytes <= MAX_BYTES - cache.bytes
-                && let std::collections::btree_map::Entry::Vacant(entry) = cache.entries.entry(key)
-            {
+            if let std::collections::btree_map::Entry::Vacant(entry) = cache.entries.entry(key) {
                 entry.insert(output.clone());
-                cache.bytes += bytes;
+                merge_permit(&mut cache.permit, permit);
             }
         }
         Ok(Some(output))
@@ -485,16 +528,16 @@ impl DriverModel {
         }
         let limit = remaining.min(u64::from(PAGE)) as u32;
         let live = self.live_replay(reader, view.run);
-        let headroom = if live {
+        let can_extend = if live {
             let prefix = self.replay_cache.history.lock().unwrap();
             if after < prefix.facts.len() as u64 {
                 let start = after as usize;
                 let end = (start + limit as usize).min(prefix.facts.len());
                 return Ok(prefix.facts[start..end].to_vec());
             }
-            prefix.can_extend(after).then_some(MAX_BYTES - prefix.bytes)
+            prefix.can_extend(after)
         } else {
-            None
+            false
         };
 
         let facts: Vec<_> = reader
@@ -504,18 +547,10 @@ impl DriverModel {
             .take_while(|fact| fact.revision <= view.revision)
             .map(Arc::new)
             .collect();
-        if let Some(mut headroom) = headroom {
-            let charges = facts
-                .iter()
-                .map_while(|fact| {
-                    let bytes = fact_cache_bytes(fact)?;
-                    headroom = headroom.checked_sub(bytes)?;
-                    Some(bytes)
-                })
-                .collect();
+        if can_extend && !facts.is_empty() {
             let mut prefix = self.replay_cache.history.lock().unwrap();
             if prefix.can_extend(after) {
-                prefix.extend(&facts, charges);
+                prefix.extend(&facts, &self.resources);
             }
         }
         Ok(facts)
@@ -530,6 +565,96 @@ impl DriverModel {
     ) -> Result<Vec<Arc<RecordedFact>>, RunError> {
         self.replay_history(&HistorySource::live(&self.state, cut), view, after)
             .await
+    }
+
+    /// Collect settled local tool call IDs for `attempt` in canonical revision order.
+    /// Fast path scans backward from the tail of the live in-memory history prefix (O(1)
+    /// per turn); returns `None` if any local tool is unsettled or has unknown outcome.
+    pub(super) async fn settled_local_tools_for_attempt(
+        &self,
+        reader: &HistorySource<'_>,
+        view: &RunView,
+        attempt: maka_agent_facts::durable::ModelAttemptId,
+    ) -> Result<Option<Vec<String>>, RunError> {
+        use maka_agent_facts::{
+            durable::{AcceptedResult, Fact},
+            model::ModelPart,
+        };
+        if self.live_replay(reader, view.run) {
+            let prefix = self.replay_cache.history.lock().unwrap();
+            if prefix.facts.len() as u64 >= view.revision {
+                let mut expected_calls = 0usize;
+                let mut settled = Vec::new();
+                for fact in prefix.facts[..view.revision as usize].iter().rev() {
+                    match &fact.fact {
+                        Fact::ModelObserved {
+                            attempt: observed,
+                            part: ModelPart::ToolCall { call },
+                            ..
+                        } if *observed == attempt && !call.provider_executed => {
+                            expected_calls += 1;
+                        }
+                        Fact::ToolResultAccepted { tool, outcome, .. }
+                            if tool.attempt == attempt =>
+                        {
+                            if matches!(
+                                outcome,
+                                AcceptedResult::OutcomeUnknown
+                                    | AcceptedResult::ProviderOutcomeUnknown
+                            ) {
+                                return Ok(None);
+                            }
+                            settled.push(tool.call.clone());
+                        }
+                        Fact::ModelAttemptPrepared {
+                            attempt: prepared, ..
+                        } if *prepared == attempt => break,
+                        _ => {}
+                    }
+                }
+                if expected_calls == 0 || settled.len() != expected_calls {
+                    return Ok(None);
+                }
+                settled.reverse();
+                return Ok(Some(settled));
+            }
+        }
+        let mut expected_calls = 0usize;
+        let mut settled = Vec::new();
+        let mut after = 0;
+        while after < view.revision {
+            let page = self.replay_history(reader, view, after).await?;
+            if page.is_empty() {
+                break;
+            }
+            for fact in &page {
+                after = fact.revision;
+                match &fact.fact {
+                    Fact::ModelObserved {
+                        attempt: observed,
+                        part: ModelPart::ToolCall { call },
+                        ..
+                    } if *observed == attempt && !call.provider_executed => {
+                        expected_calls += 1;
+                    }
+                    Fact::ToolResultAccepted { tool, outcome, .. } if tool.attempt == attempt => {
+                        if matches!(
+                            outcome,
+                            AcceptedResult::OutcomeUnknown
+                                | AcceptedResult::ProviderOutcomeUnknown
+                        ) {
+                            return Ok(None);
+                        }
+                        settled.push(tool.call.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if expected_calls == 0 || settled.len() != expected_calls {
+            return Ok(None);
+        }
+        Ok(Some(settled))
     }
 
     pub(super) async fn replay_step(
@@ -565,13 +690,13 @@ impl DriverModel {
             && replay.notifications.is_empty()
             && replay.recovered_cells.is_empty()
         {
-            let mut cache = self.replay_cache.history.lock().unwrap();
             const STEP_BYTES: usize = tree_entry_bytes::<StepId, ModelPurpose>();
-            if STEP_BYTES <= MAX_BYTES - cache.bytes
-                && let std::collections::btree_map::Entry::Vacant(entry) = cache.steps.entry(step)
-            {
-                entry.insert(replay.purpose);
-                cache.bytes += STEP_BYTES;
+            if let Some(permit) = self.resources.try_retain_resident(STEP_BYTES) {
+                let mut cache = self.replay_cache.history.lock().unwrap();
+                if let std::collections::btree_map::Entry::Vacant(entry) = cache.steps.entry(step) {
+                    entry.insert(replay.purpose);
+                    merge_permit(&mut cache.permit, permit);
+                }
             }
         }
         Ok(replay)
@@ -671,13 +796,14 @@ mod tests {
                 at: UnixMillis(1),
                 fact,
             };
-            let bytes = fact_cache_bytes(&record).unwrap_or_else(|| {
+            let bytes = fact_cache_bytes_fast(&record).unwrap_or_else(|| {
                 panic!(
                     "fact variant must be accounted in live replay cache: {:?}",
                     record.fact.kind()
                 )
             });
             assert!(bytes > 0);
+            assert_eq!(fact_cache_bytes(&record), bytes);
         }
     }
 }

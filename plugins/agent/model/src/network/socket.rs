@@ -22,6 +22,7 @@ use super::websocket_failure;
 use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use maka_agent_facts::model::error::{ProviderFailure, ProviderFailureReason};
 use maka_agent_ports::model::{Error, Frame, Socket, TextStream};
+use bytes::BytesMut;
 use maka_capabilities::http::Bytes;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_tungstenite::tungstenite::{
@@ -250,23 +251,109 @@ impl Socket for Connection {
             };
             let mut chunks = chunks;
             let mut first = true;
-            while let Some(bytes) = self.next_text(&mut chunks).await? {
-                let mut offset = 0;
-                while offset < bytes.len() {
-                    let end = (offset + FRAGMENT).min(bytes.len());
+            let mut pending = BytesMut::new();
+            let mut eof = false;
+            loop {
+                if pending.is_empty() {
+                    let Some(bytes) = self.next_text(&mut chunks).await? else {
+                        break;
+                    };
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    if bytes.len() >= FRAGMENT {
+                        let mut offset = 0;
+                        while bytes.len() - offset >= FRAGMENT {
+                            let end = offset + FRAGMENT;
+                            let kind = if first { Data::Text } else { Data::Continue };
+                            self.write(Wire::Frame(Fragment::message(
+                                bytes.slice(offset..end),
+                                OpCode::Data(kind),
+                                false,
+                            )))
+                            .await?;
+                            first = false;
+                            offset = end;
+                        }
+                        if offset < bytes.len() {
+                            pending.extend_from_slice(&bytes[offset..]);
+                        }
+                    } else {
+                        pending.extend_from_slice(&bytes);
+                    }
+                }
+                // Coalesce immediately-ready small chunks (e.g. JSON delimiters) up to
+                // FRAGMENT without waiting on a slow producer.
+                let mut overflow: Option<Bytes> = None;
+                while !pending.is_empty() && pending.len() < FRAGMENT {
+                    if self.cancelled.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let ready = futures_util::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(chunks.as_mut().poll_next(cx))
+                    })
+                    .await;
+                    match ready {
+                        std::task::Poll::Pending => break,
+                        std::task::Poll::Ready(None) => {
+                            eof = true;
+                            break;
+                        }
+                        std::task::Poll::Ready(Some(Err(cause))) => return Err(cause),
+                        std::task::Poll::Ready(Some(Ok(next))) => {
+                            if next.is_empty() {
+                                continue;
+                            }
+                            let space = FRAGMENT - pending.len();
+                            if next.len() <= space {
+                                pending.extend_from_slice(&next);
+                            } else {
+                                pending.extend_from_slice(&next[..space]);
+                                overflow = Some(next.slice(space..));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !pending.is_empty() {
                     let kind = if first { Data::Text } else { Data::Continue };
+                    let fin = eof && overflow.is_none();
+                    let frame = pending.split().freeze();
                     self.write(Wire::Frame(Fragment::message(
-                        bytes.slice(offset..end),
+                        frame,
                         OpCode::Data(kind),
-                        false,
+                        fin,
                     )))
                     .await?;
                     first = false;
-                    offset = end;
+                    if fin {
+                        lease.complete = true;
+                        return Ok(());
+                    }
+                }
+                if let Some(rest) = overflow {
+                    let mut offset = 0;
+                    while rest.len() - offset >= FRAGMENT {
+                        let end = offset + FRAGMENT;
+                        let kind = if first { Data::Text } else { Data::Continue };
+                        self.write(Wire::Frame(Fragment::message(
+                            rest.slice(offset..end),
+                            OpCode::Data(kind),
+                            false,
+                        )))
+                        .await?;
+                        first = false;
+                        offset = end;
+                    }
+                    if offset < rest.len() {
+                        pending.extend_from_slice(&rest[offset..]);
+                    }
+                }
+                if eof {
+                    break;
                 }
             }
-            // An empty final continuation avoids lookahead or retaining the
-            // preceding chunk while waiting for a slow source's next item.
+            // Empty stream or trailing full-size frame: terminate with an empty FIN frame.
             let kind = if first { Data::Text } else { Data::Continue };
             self.write(Wire::Frame(Fragment::message(
                 Bytes::new(),

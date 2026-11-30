@@ -602,6 +602,27 @@ impl Owner {
             );
         }
         let writer = self.memory_data(call)?;
+        if let Ok(expected_owner) =
+            serde_json::from_str::<maka_agent_facts::durable::RunOwner>(&scope.namespace)
+        {
+            for write in &input.writes {
+                let reference = write.evidence.as_ref().or(match &write.edit {
+                    MemoryEdit::AddEvidence { reference, .. } => Some(reference),
+                    _ => None,
+                });
+                if let Some(reference) = reference {
+                    maka_agent_state::recall::ensure_session_caught_up_through(
+                        &writer,
+                        &expected_owner,
+                        &reference.session_id,
+                        Some(reference.sequence),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
         for attempt in 0..2 {
             let snapshot = writer
                 .query(stored::resolution::Inspect {

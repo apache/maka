@@ -3838,21 +3838,24 @@ fn catch_up_session_inner(
     session: &str,
     through: Option<u64>,
     batch_limit: Option<usize>,
-) -> Result<CatchUpStep, StoreError> {
+) -> Result<(CatchUpStep, Vec<PendingFtsOp>), StoreError> {
+    let empty = || {
+        (
+            CatchUpStep {
+                changed: false,
+                has_more: false,
+            },
+            Vec::new(),
+        )
+    };
     let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
-        return Ok(CatchUpStep {
-            changed: false,
-            has_more: false,
-        });
+        return Ok(empty());
     };
     let latest: Option<i64> = c
         .prepare_cached("SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=?")?
         .query_row([ns_id], |r| r.get(0))?;
     let Some(latest) = latest else {
-        return Ok(CatchUpStep {
-            changed: false,
-            has_more: false,
-        });
+        return Ok(empty());
     };
     let stop_at = match through {
         Some(t) => number(t)?.min(latest),
@@ -3881,10 +3884,7 @@ fn catch_up_session_inner(
                 return Err(invalid("Recall head digest mismatch; rebuild required"));
             }
             if seq >= stop_at {
-                return Ok(CatchUpStep {
-                    changed: false,
-                    has_more: false,
-                });
+                return Ok(empty());
             }
             seq
         }
@@ -3900,10 +3900,7 @@ fn catch_up_session_inner(
                 ));
             }
             if stop_at == 0 {
-                return Ok(CatchUpStep {
-                    changed: false,
-                    has_more: false,
-                });
+                return Ok(empty());
             }
             0
         }
@@ -3978,11 +3975,13 @@ fn catch_up_session_inner(
             break;
         }
     }
-    flush_pending_fts(c, &mut pending_fts)?;
-    Ok(CatchUpStep {
-        changed: any,
-        has_more: !exhausted && after < stop_at,
-    })
+    Ok((
+        CatchUpStep {
+            changed: any,
+            has_more: !exhausted && after < stop_at,
+        },
+        pending_fts,
+    ))
 }
 
 /// Incrementally project all remaining authoritative facts past `agent_recall_heads`
@@ -3993,18 +3992,21 @@ pub(crate) fn catch_up_session(
     owner: &str,
     session: &str,
 ) -> Result<bool, StoreError> {
-    Ok(catch_up_session_inner(c, expected_owner, owner, session, None, None)?.changed)
+    let (step, mut pending_fts) =
+        catch_up_session_inner(c, expected_owner, owner, session, None, None)?;
+    flush_pending_fts(c, &mut pending_fts)?;
+    Ok(step.changed)
 }
 
-/// Project at most one bounded batch of lagging facts for one session, optionally
-/// bounded by `through`.
-pub(crate) fn catch_up_session_step(
+/// Project at most one bounded batch of lagging facts for one session, returning
+/// deferred FTS5 mutations to flush once per outer commit batch outside savepoints.
+pub(crate) fn catch_up_session_step_deferred(
     c: &Connection,
     expected_owner: &RunOwner,
     owner: &str,
     session: &str,
     through: Option<u64>,
-) -> Result<CatchUpStep, StoreError> {
+) -> Result<(CatchUpStep, Vec<PendingFtsOp>), StoreError> {
     catch_up_session_inner(
         c,
         expected_owner,
@@ -4015,11 +4017,28 @@ pub(crate) fn catch_up_session_step(
     )
 }
 
-/// Project at most one bounded batch for the first lagging session under `expected_owner`.
-pub(crate) fn catch_up_owner_step(
+/// Project at most one bounded batch of lagging facts for one session, optionally
+/// bounded by `through`.
+#[cfg(test)]
+pub(crate) fn catch_up_session_step(
     c: &Connection,
     expected_owner: &RunOwner,
+    owner: &str,
+    session: &str,
+    through: Option<u64>,
 ) -> Result<CatchUpStep, StoreError> {
+    let (step, mut pending_fts) =
+        catch_up_session_step_deferred(c, expected_owner, owner, session, through)?;
+    flush_pending_fts(c, &mut pending_fts)?;
+    Ok(step)
+}
+
+/// Project at most one bounded batch for the first lagging session under `expected_owner`,
+/// returning deferred FTS5 mutations to flush in `Statement::finalize_batch`.
+pub(crate) fn catch_up_owner_step_deferred(
+    c: &Connection,
+    expected_owner: &RunOwner,
+) -> Result<(CatchUpStep, Vec<PendingFtsOp>), StoreError> {
     let owner = serde_json::to_string(expected_owner)?;
     let sessions: Vec<String> = c
         .prepare_cached(
@@ -4038,14 +4057,21 @@ pub(crate) fn catch_up_owner_step(
         .query_map([&owner], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let Some(first) = sessions.first() else {
-        return Ok(CatchUpStep {
-            changed: false,
-            has_more: false,
-        });
+        return Ok((
+            CatchUpStep {
+                changed: false,
+                has_more: false,
+            },
+            Vec::new(),
+        ));
     };
-    let step = catch_up_session_step(c, expected_owner, &owner, first, None)?;
-    Ok(CatchUpStep {
-        changed: step.changed,
-        has_more: step.has_more || sessions.len() > 1,
-    })
+    let (step, pending_fts) =
+        catch_up_session_step_deferred(c, expected_owner, &owner, first, None)?;
+    Ok((
+        CatchUpStep {
+            changed: step.changed,
+            has_more: step.has_more || sessions.len() > 1,
+        },
+        pending_fts,
+    ))
 }

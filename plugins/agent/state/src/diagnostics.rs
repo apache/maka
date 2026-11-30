@@ -35,7 +35,6 @@ mod index;
 mod read;
 pub(crate) use bootstrap::ensure_owner;
 pub(crate) use index::index_fact;
-const MAX_BYTES: usize = 48 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -90,7 +89,7 @@ impl DiagnosticsStore {
         limit: u32,
         max_bytes: usize,
     ) -> Result<DiagnosticPage, StoreError> {
-        if !(1..=128).contains(&limit) || !(1..=MAX_BYTES).contains(&max_bytes) {
+        if !(1..=128).contains(&limit) || max_bytes == 0 {
             return Err(invalid("invalid diagnostic page limit or JSON budget"));
         }
         let query = ReadPage {

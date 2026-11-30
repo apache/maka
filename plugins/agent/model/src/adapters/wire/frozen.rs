@@ -1111,57 +1111,30 @@ mod tests {
     #[tokio::test]
     async fn chat_wire_prefix_opens_only_new_recipes_and_matches_full_wire() {
         use crate::prompt::{AssistantPart, ToolOutput};
-        let provider = crate::ProviderConfig {
-            adapter: None,
-            capabilities: Default::default(),
-            image_input: None,
-            network: Default::default(),
-            kind: crate::ProviderKind::OpenaiChatCompletions,
-            model: "fixture".into(),
-            base_url: "https://example.invalid".into(),
-            auth: crate::ProviderAuth::ApiKey("fixture".into()),
-            headers: Default::default(),
-            body_overlay: None,
-        };
-        let encoding = WireEncoding::new(
-            maka_agent_facts::language::Language::EN,
-            &provider,
-            &serde_json::Value::Null,
-            &[],
-        )
-        .unwrap();
-        let resources = ModelPreparationResources::new(Default::default()).unwrap();
-        let original = vec![
-            Message::System {
-                content: "Use tools only when needed.".into(),
-                provider_options: None,
-            },
-            Message::user("snow 雪"),
-        ];
-        let (prefix, first) = ChatWirePrefix::prepare(
-            &encoding,
-            Arc::new(GeneratedMessages::new(&original)),
-            resources.clone(),
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let mut messages = original;
-        messages.extend([
-            Message::Assistant {
-                content: vec![AssistantPart::ToolCall {
-                    tool_call_id: "call-1".into(),
-                    tool_name: "lookup".into(),
-                    input: serde_json::json!({"key":"\"雪\""}).into(),
-                    provider_executed: None,
-                    provider_options: None,
-                }],
-                provider_options: None,
-            },
-            Message::tool("call-1", "lookup", ToolOutput::Text("line\n".repeat(85000))),
-            Message::notification("call-1", "ready"),
-        ]);
+        async fn items(mut cursor: Box<dyn wire::WireCursor>) -> Vec<(usize, Vec<u8>)> {
+            let mut items = Vec::<(usize, Vec<u8>)>::new();
+            while let Some(chunk) = cursor.next().await.unwrap() {
+                if chunk.item_start {
+                    items.push((chunk.message_index, Vec::new()));
+                }
+                items.last_mut().unwrap().1.extend_from_slice(&chunk.bytes);
+            }
+            items
+        }
+        async fn metadata_positions(
+            source: &dyn wire::WireSource,
+        ) -> Vec<(usize, usize, usize)> {
+            let mut cursor = source.open_metadata(0).expect("metadata cursor");
+            let mut out = Vec::new();
+            while let Some(row) = cursor.next().await.unwrap() {
+                out.push((
+                    row.message_index,
+                    row.position.message_index,
+                    row.position.piece_index,
+                ));
+            }
+            out
+        }
         struct SuffixOnly(GeneratedMessages);
         impl RecipeSource<MessageRecipe> for SuffixOnly {
             fn len(&self) -> usize {
@@ -1177,76 +1150,133 @@ mod tests {
                 self.0.open_metadata(start)
             }
         }
-        let (extended, appended) = ChatWirePrefix::prepare(
-            &encoding,
-            Arc::new(SuffixOnly(GeneratedMessages::new(&messages))),
-            resources.clone(),
-            Some(prefix),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let full = encoding
-            .prepare_source(
+        for kind in [
+            crate::ProviderKind::OpenaiChatCompletions,
+            crate::ProviderKind::OpenaiResponses,
+            crate::ProviderKind::Anthropic,
+        ] {
+            let provider = crate::ProviderConfig {
+                adapter: None,
+                capabilities: Default::default(),
+                image_input: None,
+                network: Default::default(),
+                kind: kind.clone(),
+                model: "fixture".into(),
+                base_url: "https://example.invalid".into(),
+                auth: crate::ProviderAuth::ApiKey("fixture".into()),
+                headers: Default::default(),
+                body_overlay: None,
+            };
+            let encoding = WireEncoding::new(
+                maka_agent_facts::language::Language::EN,
+                &provider,
+                &serde_json::Value::Null,
+                &[],
+            )
+            .unwrap();
+            let resources = ModelPreparationResources::new(Default::default()).unwrap();
+            let original = vec![
+                Message::System {
+                    content: "Use tools only when needed.".into(),
+                    provider_options: None,
+                },
+                Message::user("snow 雪"),
+            ];
+            let (prefix, first) = ChatWirePrefix::prepare(
+                &encoding,
+                Arc::new(GeneratedMessages::new(&original)),
+                resources.clone(),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("wire prefix must succeed for {kind:?}"));
+            let mut messages = original;
+            messages.extend([
+                Message::Assistant {
+                    content: vec![AssistantPart::ToolCall {
+                        tool_call_id: "call-1".into(),
+                        tool_name: "lookup".into(),
+                        input: serde_json::json!({"key":"\"雪\""}).into(),
+                        provider_executed: None,
+                        provider_options: None,
+                    }],
+                    provider_options: None,
+                },
+                Message::tool("call-1", "lookup", ToolOutput::Text("line\n".repeat(85000))),
+                Message::notification("call-1", "ready"),
+            ]);
+            let (extended, appended) = ChatWirePrefix::prepare(
+                &encoding,
+                Arc::new(SuffixOnly(GeneratedMessages::new(&messages))),
+                resources.clone(),
+                Some(prefix),
+            )
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("incremental wire prefix must succeed for {kind:?}"));
+            let full = encoding
+                .prepare_source(
+                    Arc::new(GeneratedMessages::new(&messages)),
+                    resources.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(appended.identity, full.identity, "identity mismatch for {kind:?}");
+            for i in 0..=messages.len() {
+                assert_eq!(
+                    appended.source.prefix_identity(i).await.unwrap(),
+                    full.source.prefix_identity(i).await.unwrap(),
+                    "prefix_identity({i}) mismatch for {kind:?}"
+                );
+            }
+            let baseline = items(full.source.open(0)).await;
+            let first_items = items(first.source.open(0)).await;
+            assert_eq!(items(appended.source.open(0)).await, baseline);
+            assert_eq!(first_items, baseline[..first_items.len()]);
+            assert_eq!(
+                metadata_positions(appended.source.as_ref()).await,
+                metadata_positions(full.source.as_ref()).await,
+                "metadata positions mismatch for {kind:?}"
+            );
+            if matches!(kind, crate::ProviderKind::Anthropic) {
+                assert!(appended.source.source_identities().is_some());
+            }
+            assert_eq!(
+                items(
+                    appended
+                        .source
+                        .open_at(wire::WirePosition {
+                            message_index: 3,
+                            piece_index: 0
+                        })
+                        .unwrap()
+                )
+                .await,
+                items(full.source.open(3)).await,
+            );
+
+            messages.push(Message::user("x".repeat(2 * 1024 * 1024)));
+            let (_, longer) = ChatWirePrefix::prepare(
+                &encoding,
                 Arc::new(GeneratedMessages::new(&messages)),
                 resources.clone(),
+                Some(extended),
             )
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(appended.identity, full.identity);
-        for i in 0..=messages.len() {
+            let full = encoding
+                .prepare_source(Arc::new(GeneratedMessages::new(&messages)), resources)
+                .await
+                .unwrap();
+            assert_eq!(longer.identity, full.identity);
             assert_eq!(
-                appended.source.prefix_identity(i).await.unwrap(),
-                full.source.prefix_identity(i).await.unwrap(),
+                items(longer.source.open(0)).await,
+                items(full.source.open(0)).await
             );
+            assert_eq!(items(appended.source.open(0)).await, baseline);
         }
-        async fn items(mut cursor: Box<dyn wire::WireCursor>) -> Vec<(usize, Vec<u8>)> {
-            let mut items = Vec::<(usize, Vec<u8>)>::new();
-            while let Some(chunk) = cursor.next().await.unwrap() {
-                if chunk.item_start {
-                    items.push((chunk.message_index, Vec::new()));
-                }
-                items.last_mut().unwrap().1.extend_from_slice(&chunk.bytes);
-            }
-            items
-        }
-        let baseline = items(full.source.open(0)).await;
-        assert_eq!(items(appended.source.open(0)).await, baseline);
-        assert_eq!(items(first.source.open(0)).await, baseline[..2]);
-        assert_eq!(
-            items(
-                appended
-                    .source
-                    .open_at(wire::WirePosition {
-                        message_index: 3,
-                        piece_index: 0
-                    })
-                    .unwrap()
-            )
-            .await,
-            items(full.source.open(3)).await,
-        );
-
-        messages.push(Message::user("x".repeat(2 * 1024 * 1024)));
-        let (_, longer) = ChatWirePrefix::prepare(
-            &encoding,
-            Arc::new(GeneratedMessages::new(&messages)),
-            resources.clone(),
-            Some(extended),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let full = encoding
-            .prepare_source(Arc::new(GeneratedMessages::new(&messages)), resources)
-            .await
-            .unwrap();
-        assert_eq!(longer.identity, full.identity);
-        assert_eq!(
-            items(longer.source.open(0)).await,
-            items(full.source.open(0)).await
-        );
-        assert_eq!(items(appended.source.open(0)).await, baseline);
     }
 
     #[tokio::test]

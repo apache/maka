@@ -33,9 +33,9 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub(crate) struct CaptureArena(Arc<Inner>);
-// The optional prefix follows the request's own staging and active envelopes.
+// Initial resident prefix target; larger prefixes scale against the request's
+// own staging and resident budgets rather than a separate hard byte wall.
 const RESIDENT_PREFIX_BYTES: usize = 1024 * 1024;
-const EXTENDED_RESIDENT_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 const INLINE_COPY_BYTES: usize = 32 * 1024;
 
 pub(crate) struct ArenaAppend {
@@ -108,10 +108,8 @@ impl CaptureArena {
         if min_bytes <= RESIDENT_PREFIX_BYTES {
             Self::reserve_prefix(preparation, resources)
         } else {
-            let target = min_bytes
-                .next_power_of_two()
-                .min(EXTENDED_RESIDENT_PREFIX_BYTES);
-            Self::reserve_prefix_for(preparation, resources, target, 8)
+            let target = min_bytes.checked_next_power_of_two().unwrap_or(min_bytes);
+            Self::reserve_prefix_for(preparation, resources, target, 4)
         }
     }
 
@@ -124,7 +122,7 @@ impl CaptureArena {
         let policy = resources.policy();
         let capacity = target
             .min(policy.staging_bytes / staging_divisor)
-            .min(policy.resident_bytes / 32);
+            .min(policy.resident_bytes / 4);
         if capacity == 0 {
             return Ok(None);
         }
@@ -141,9 +139,6 @@ impl CaptureArena {
         let Some(slice) = builder.resident_slice() else {
             return Ok(None);
         };
-        if slice.len() > EXTENDED_RESIDENT_PREFIX_BYTES {
-            return Ok(None);
-        }
         Ok(Some(Arc::new(slice.to_vec())))
     }
 

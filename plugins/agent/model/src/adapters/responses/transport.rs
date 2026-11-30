@@ -24,7 +24,6 @@ use maka_agent_ports::model::{RetryTransportPhase, Socket};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
-    time::Instant,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -48,7 +47,6 @@ enum Lane {
     #[default]
     Fresh,
     Primary {
-        route: u64,
         idle: Option<Idle>,
     },
     Busy,
@@ -94,12 +92,11 @@ impl ResponsesLane {
         }
     }
 
-    pub fn try_switch_fallback_transport(&self, transport: &Shared) -> bool {
+    pub fn try_switch_fallback_transport(&self, _transport: &Shared) -> bool {
         let mut lane = self.0.lock().unwrap();
-        let Lane::Primary { route, .. } = &*lane else {
+        let Lane::Primary { .. } = &*lane else {
             return false;
         };
-        transport.defer(*route, Instant::now());
         *lane = Lane::Fallback;
         true
     }
@@ -113,11 +110,11 @@ impl ResponsesLane {
         }
     }
 
-    fn acquire(&self, route: u64) -> Result<Option<(PrimaryLease, Option<Idle>)>> {
+    fn acquire(&self) -> Result<Option<(PrimaryLease, Option<Idle>)>> {
         let mut lane = self.0.lock().unwrap();
         let idle = match &mut *lane {
             Lane::Fresh => None,
-            Lane::Primary { idle, .. } => idle.take(),
+            Lane::Primary { idle } => idle.take(),
             Lane::Busy => return Err(error("Responses primary transport is already active")),
             Lane::Fallback => return Ok(None),
         };
@@ -125,7 +122,6 @@ impl ResponsesLane {
         Ok(Some((
             PrimaryLease {
                 lane: Some(self.clone()),
-                route,
             },
             idle,
         )))
@@ -134,24 +130,17 @@ impl ResponsesLane {
 
 struct PrimaryLease {
     lane: Option<ResponsesLane>,
-    route: u64,
 }
 impl PrimaryLease {
     fn complete(mut self, idle: Option<Idle>) {
         let lane = self.lane.take().expect("active Responses lane lease");
-        *lane.0.lock().unwrap() = Lane::Primary {
-            route: self.route,
-            idle,
-        };
+        *lane.0.lock().unwrap() = Lane::Primary { idle };
     }
 }
 impl Drop for PrimaryLease {
     fn drop(&mut self) {
         if let Some(lane) = self.lane.take() {
-            *lane.0.lock().unwrap() = Lane::Primary {
-                route: self.route,
-                idle: None,
-            };
+            *lane.0.lock().unwrap() = Lane::Primary { idle: None };
         }
     }
 }
@@ -166,7 +155,7 @@ pub struct Exchange {
     active: AsyncMutex<Option<Active>>,
     cancellation: CancellationToken,
     network: Arc<dyn Transport>,
-    transport: Arc<Shared>,
+    _transport: Arc<Shared>,
 }
 
 impl Exchange {
@@ -181,7 +170,7 @@ impl Exchange {
             active: AsyncMutex::new(None),
             cancellation: cancellation.child_token(),
             network,
-            transport,
+            _transport: transport,
         }
     }
 
@@ -205,14 +194,11 @@ impl Exchange {
         headers: BTreeMap<String, String>,
         body: RequestBody,
     ) -> Result<Option<RequestBody>> {
-        let route = self
-            .transport
-            .route(&url, &headers, self.network.identity());
         let mut active = self.active.lock().await;
         if active.is_some() {
             return Err(error("Responses WebSocket request already active"));
         }
-        let Some((lease, mut idle)) = self.lane.acquire(route)? else {
+        let Some((lease, mut idle)) = self.lane.acquire()? else {
             return Ok(Some(Prepared::new(body, None)?.full));
         };
         // Reconstruct before rejecting an old socket: store:false state cannot
@@ -229,27 +215,10 @@ impl Exchange {
             idle = None;
         }
         let reuse = idle.is_some();
-        if !reuse && self.transport.deferred(route, Instant::now()) {
-            lease.complete(None);
-            return Err(super::Error::Interrupted("Responses WebSocket route is deferred before dispatch; fallback requires explicit selection".into()));
-        }
         let mut connection = match idle {
             Some(idle) => idle,
             None => {
-                let socket = connect::open(self.network.as_ref(), &url, &headers)
-                    .await
-                    .map_err(|cause| {
-                        if !matches!(
-                            cause,
-                            super::Error::Cancelled
-                                | super::Error::CleanupUnconfirmed
-                                | super::Error::LocalAuthorization(_)
-                        ) && !self.cancellation.is_cancelled()
-                        {
-                            self.transport.defer(route, Instant::now());
-                        }
-                        cause
-                    })?;
+                let socket = connect::open(self.network.as_ref(), &url, &headers).await?;
                 Idle {
                     socket,
                     url,
@@ -268,40 +237,27 @@ impl Exchange {
         self.network
             .send_text(connection.socket.clone(), text)
             .await
-            .map_err(|cause| {
-                if !matches!(
-                    &cause,
-                    maka_agent_ports::model::Error::Cancelled
-                        | maka_agent_ports::model::Error::CleanupUnconfirmed
-                        | maka_agent_ports::model::Error::LocalAuthorization(_)
-                ) && !self.cancellation.is_cancelled()
-                {
-                    self.transport.defer(route, Instant::now());
+            .map_err(|cause| match cause {
+                maka_agent_facts::model::error::ModelError::LocalAuthorization(cause) => {
+                    super::Error::LocalAuthorization(cause)
                 }
-                match cause {
-                    maka_agent_facts::model::error::ModelError::LocalAuthorization(cause) => {
-                        super::Error::LocalAuthorization(cause)
-                    }
-                    maka_agent_facts::model::error::ModelError::Cancelled => {
-                        super::Error::Cancelled
-                    }
-                    maka_agent_facts::model::error::ModelError::CleanupUnconfirmed => {
-                        super::Error::CleanupUnconfirmed
-                    }
-                    maka_agent_facts::model::error::ModelError::Provider(failure)
-                        if failure.reason()
-                            == maka_agent_facts::model::error::ProviderFailureReason::Network =>
-                    {
-                        // The engine owns recovery from canonical history. This
-                        // transport never resends an uncertain response.create.
-                        super::Error::Interrupted(failure.message().into())
-                    }
-                    cause => {
-                        super::Error::Transport(format!("Responses WebSocket send failed: {cause}"))
-                    }
+                maka_agent_facts::model::error::ModelError::Cancelled => super::Error::Cancelled,
+                maka_agent_facts::model::error::ModelError::CleanupUnconfirmed => {
+                    super::Error::CleanupUnconfirmed
+                }
+                maka_agent_facts::model::error::ModelError::Provider(failure)
+                    if failure.reason()
+                        == maka_agent_facts::model::error::ProviderFailureReason::Network =>
+                {
+                    // The engine owns recovery from canonical history. This
+                    // transport never resends an uncertain response.create.
+                    super::Error::Interrupted(failure.message().into())
+                }
+                cause => {
+                    super::Error::Transport(format!("Responses WebSocket send failed: {cause}"))
                 }
             })?;
-        connection.baseline = prepared.cache(&self.transport.cache);
+        connection.baseline = Some(prepared.cache());
         *active = Some(Active { connection, lease });
         Ok(None)
     }
@@ -332,14 +288,7 @@ impl Exchange {
                 Ok(Some(text))
             }
             Err(error) => {
-                let reconnect = matches!(error, ReadError::Interrupted(_));
                 let Active { lease, .. } = active.take().expect("active Responses exchange");
-                if !reconnect
-                    && !matches!(error, ReadError::Cancelled)
-                    && !self.cancellation.is_cancelled()
-                {
-                    self.transport.defer(lease.route, Instant::now());
-                }
                 // A retry gets a fresh socket and full request. Only the caller
                 // can select fallback after exhausting its stream retry budget.
                 lease.complete(None);

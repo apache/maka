@@ -546,7 +546,7 @@ async fn catch_up_session_batches(
     Ok(())
 }
 
-async fn ensure_session_caught_up_through(
+pub async fn ensure_session_caught_up_through(
     data: &DataWriter,
     owner: &RunOwner,
     session: &str,
@@ -668,18 +668,22 @@ impl Query for NeedsCatchUpOwnerIfHiddenSpans {
 
 struct CatchUpSession(RunOwner, String, Option<u64>);
 impl Statement for CatchUpSession {
-    type Value = bool;
+    type Value = (bool, Vec<index::PendingFtsOp>);
     type Output = bool;
-    fn execute(self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let owner = serde_json::to_string(&self.0)?;
-        let step = index::catch_up_session_step(c, &self.0, &owner, &self.1, self.2)?;
+        let (step, pending_fts) =
+            index::catch_up_session_step_deferred(c, &self.0, &owner, &self.1, self.2)?;
         Ok(Prepared {
-            value: step.has_more,
+            value: (step.has_more, pending_fts),
             changed: step.changed,
             notification: Notification::NONE,
         })
     }
-    fn committed(has_more: bool) -> bool {
+    fn finalize_batch(value: &mut Self::Value, c: &Connection) -> Result<(), StoreError> {
+        index::flush_pending_fts(c, &mut value.1)
+    }
+    fn committed((has_more, _): Self::Value) -> bool {
         has_more
     }
     fn isolated_rejection(e: &StoreError) -> bool {
@@ -692,17 +696,20 @@ impl Statement for CatchUpSession {
 
 struct CatchUpOwner(RunOwner);
 impl Statement for CatchUpOwner {
-    type Value = bool;
+    type Value = (bool, Vec<index::PendingFtsOp>);
     type Output = bool;
-    fn execute(self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
-        let step = index::catch_up_owner_step(c, &self.0)?;
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let (step, pending_fts) = index::catch_up_owner_step_deferred(c, &self.0)?;
         Ok(Prepared {
-            value: step.has_more,
+            value: (step.has_more, pending_fts),
             changed: step.changed,
             notification: Notification::NONE,
         })
     }
-    fn committed(has_more: bool) -> bool {
+    fn finalize_batch(value: &mut Self::Value, c: &Connection) -> Result<(), StoreError> {
+        index::flush_pending_fts(c, &mut value.1)
+    }
+    fn committed((has_more, _): Self::Value) -> bool {
         has_more
     }
     fn isolated_rejection(e: &StoreError) -> bool {
