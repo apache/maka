@@ -37,6 +37,7 @@ pub mod onboarding;
 pub mod plugin_authorization;
 mod plugin_credentials;
 mod policy;
+pub use policy::MemoryAuthority;
 pub mod pricing;
 pub mod projection;
 pub mod public_catalog;

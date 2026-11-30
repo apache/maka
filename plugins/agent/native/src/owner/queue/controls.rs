@@ -347,19 +347,23 @@ impl Owner {
                     .into_iter()
                     .map(|definition| definition.name)
                     .collect();
-                let workspace = self
-                    .session(&input.session_id)
-                    .await?
-                    .configuration
-                    .workspace;
-                if workspace.path != entry.request.spec.workspace {
+                let configuration = self.session(&input.session_id).await?.configuration;
+                if configuration.workspace.path != entry.request.spec.workspace {
                     return rejected(QueueRejection::ExecutionChanged);
                 }
+                let mut request = entry.request.clone();
+                request.spec.automatic_memory_epoch = self
+                    .capture_automatic_memory_epoch(
+                        &input.session_id,
+                        &configuration,
+                        Some(request.id.clone()),
+                    )
+                    .await;
                 let (message, required_tools) = match self
                     .prepare_skills(
                         source.unprepared_content.clone(),
                         entry.request.spec.language,
-                        Some(workspace),
+                        Some(configuration.workspace),
                         parent,
                         tools,
                     )
@@ -397,7 +401,6 @@ impl Owner {
                 *source_messages = vec![source.clone()];
                 let input_blob =
                     ContentBlob::json(&run_input).map_err(|error| error.to_string())?;
-                let mut request = entry.request.clone();
                 request.source = source_blob.reference().clone();
                 request.spec.input = input_blob.reference().clone();
                 request.required_tools = required_tools;

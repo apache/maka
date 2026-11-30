@@ -281,6 +281,18 @@
       "plugins/agent/state/migrations/0071_remove_memory_read_walls.sql": {
         "version": 71,
         "sha384": "c2f30044555046b9d52034b643657dbe3a6b84af6615b7681af84fb9e02b090ac8f575312311ee0bb77328cf6e84683e"
+      },
+      "plugins/agent/state/migrations/0072_automatic_memory.sql": {
+        "version": 72,
+        "sha384": "76642f89d71b563d8f3ff4bcf161018460e1c30172b1f4e9b11858e6facdbc52dc10c7c5d77472496146b31d20d76b56"
+      },
+      "plugins/agent/state/migrations/0073_automatic_memory_permission_index.sql": {
+        "version": 73,
+        "sha384": "e27e1d5a3cb9a00bfd8fd8d069ecfc8f41de221fa63fdc90c8fe87069214f36d3ca8ac3116091d8a2199a1f342b2ac0f"
+      },
+      "plugins/agent/state/migrations/0074_automatic_memory_pending_usage.sql": {
+        "version": 74,
+        "sha384": "6c728c2a65421c4a4c4996a2d19ed0cbeb692b801c8a1d6b6f5ba2f9327a02dae5be316feae8b49eb90063a814f92a88"
       }
     },
     "checkpoint-repository": {
@@ -321,6 +333,10 @@
       "plugins/settings/store/migrations/0006_host_remote_transport.sql": {
         "version": 6,
         "sha384": "6fdcab10a6ca4165160470ce05f92ade2703fdb6df2cf13fd254bd1caf7ae24db1b7cbee215ed0f6b7a7b8b20933bf49"
+      },
+      "plugins/settings/store/migrations/0007_memory_epoch.sql": {
+        "version": 7,
+        "sha384": "66695fd5cbd33d3fce97f767b28e3ef6edf82c04f225a9ec729f3407b8cc508c158997f9080a686500b7a927d3018941"
       }
     },
     "deployment": {

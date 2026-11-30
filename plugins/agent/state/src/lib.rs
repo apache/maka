@@ -497,6 +497,27 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    maka_event_log::migration::Migration {
+        version: 72,
+        description: "durable automatic memory coverage and requests",
+        sql: include_str!("../migrations/0072_automatic_memory.sql"),
+        configure: None,
+        data: None,
+    },
+    maka_event_log::migration::Migration {
+        version: 73,
+        description: "index enabled automatic memory grants by workspace binding",
+        sql: include_str!("../migrations/0073_automatic_memory_permission_index.sql"),
+        configure: None,
+        data: None,
+    },
+    maka_event_log::migration::Migration {
+        version: 74,
+        description: "track interrupted automatic memory model requests",
+        sql: include_str!("../migrations/0074_automatic_memory_pending_usage.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {
@@ -587,13 +608,61 @@ fn retire_session_recap(c: &rusqlite::Connection) -> Result<(), maka_event_log::
 #[cfg(test)]
 mod migration_tests {
     #[test]
+    fn workspace_permission_revocation_visits_only_matching_memory_grants() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(super::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&db, &migrations).unwrap();
+        let target = "00000000-0000-4000-8000-000000000001";
+        let other = "00000000-0000-4000-8000-000000000002";
+        for binding in [target, other] {
+            db.execute(
+                "INSERT INTO workspace_bindings VALUES (?1,'owner',?1,'{}',0,0)",
+                [binding],
+            )
+            .unwrap();
+        }
+        let mut update = db.prepare(
+            "UPDATE workspace_bindings SET permission_epoch = permission_epoch + 1 WHERE id = ?",
+        ).unwrap();
+        let mut revoke = || {
+            assert_eq!(update.execute([target]).unwrap(), 1);
+            update.reset_status(rusqlite::StatementStatus::VmStep)
+        };
+        let initial = revoke();
+        db.execute(
+            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<4096)
+             INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration)
+             SELECT 's-'||n,'fixture',1,0,0,0,json_object('workspace',json_object('id',
+                    CASE WHEN n%2=0 THEN ?1 ELSE ?2 END)) FROM numbers",
+            [target, other],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO agent_memory_automatic_sessions
+                    (owner,session,enabled,epoch,master_epoch,permission_basis,project,enabled_after,settled_through)
+             SELECT 'owner',id,1,1,0,json_object('boundaryRevision',0,'binding',
+                    json_object('id',?1,'permissionEpoch',0)), 'other-project',0,0
+             FROM session_control WHERE configuration->>'$.workspace.id'=?1",
+            [other],
+        ).unwrap();
+        let populated = revoke();
+        assert!(
+            populated <= initial * 2,
+            "revocation grew from {initial} to {populated} VM steps"
+        );
+    }
+
+    #[test]
     fn composed_product_migrations_initialize_upgrade_and_reopen() {
         let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
             .iter()
             .chain(super::MIGRATIONS)
             .copied()
             .collect();
-        for through in [0, 41].into_iter().chain(46..=69) {
+        for through in [0, 41].into_iter().chain(46..=71) {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("root.sqlite");
             let db = rusqlite::Connection::open(&path).unwrap();

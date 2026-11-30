@@ -228,6 +228,11 @@ export function installation(
       'Delete an explicitly requested shared preset by stable ID and expectedRevision. Existing sessions keep their applied role; on revision conflict, re-read before retrying.',
     ],
     [
+      'requestMemoryExtraction',
+      'RequestMemoryExtraction',
+      'When this ordinary conversation contains durable project information worth remembering, request a background review after the run completes. Call with {}. True means the request was recorded. False means this run is ineligible. The user controls automatic extraction for this conversation.',
+    ],
+    [
       'rememberConversation',
       'RememberConversation',
       'Save a grounded memory when the user asks to remember something. Use scope="personal" for a personal preference across projects. The default scope is the current project. Use mode="organize" when asked to organize the discussion. The Host reads the original user request. Report the actual outcome returned by the tool.',

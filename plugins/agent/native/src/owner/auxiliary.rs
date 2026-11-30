@@ -111,6 +111,8 @@ impl Execution {
 pub(super) enum Admission {
     Source {
         source: AuxiliarySource,
+        authorize_send: Option<maka_model::SendAuthorization>,
+        final_answer_only: bool,
         binding: ModelBinding,
         purpose: ModelPurpose,
         execution: Execution,
@@ -204,12 +206,15 @@ impl Auxiliary {
             }
             Admission::Source {
                 source,
+                authorize_send,
+                final_answer_only,
                 binding,
                 purpose,
                 execution,
             } => {
                 let session = match &source {
                     AuxiliarySource::SessionTitle { execution }
+                    | AuxiliarySource::MemoryExtraction { execution, .. }
                     | AuxiliarySource::Agent { execution, .. } => execution.session_id.clone(),
                     _ => {
                         return Err(Error::Admission(failed(
@@ -218,7 +223,14 @@ impl Auxiliary {
                     }
                 };
                 (
-                    source, binding, purpose, execution, session, None, None, false,
+                    source,
+                    binding,
+                    purpose,
+                    execution,
+                    session,
+                    None,
+                    authorize_send,
+                    final_answer_only,
                 )
             }
         };

@@ -299,7 +299,13 @@ test('the default installation exposes grounded memory through its conversation 
   assert.equal(conversation.length, 1);
   assert.deepEqual(conversation[0].target, { kind: 'export', name: 'agent' });
   assert.equal(conversation[0].method, 'rememberConversation');
-  assert.ok(tools.every((tool) => tool.method !== 'extractMemories'));
-  assert.ok(source.endpoints.agent.grant.methods.includes('extractMemories'));
+  const marker = tools.filter((tool) => tool.name === 'RequestMemoryExtraction');
+  assert.equal(marker.length, 1);
+  assert.deepEqual(marker[0].target, { kind: 'export', name: 'agent' });
+  assert.equal(marker[0].method, 'requestMemoryExtraction');
+  for (const method of ['automaticMemory', 'setAutomaticMemory', 'extractMemories']) {
+    assert.ok(tools.every((tool) => tool.method !== method));
+    assert.ok(source.endpoints.agent.grant.methods.includes(method));
+  }
   assert.equal(source.endpoints.agent.grant.recovery, true);
 });

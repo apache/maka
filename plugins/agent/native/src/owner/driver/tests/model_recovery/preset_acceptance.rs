@@ -18,6 +18,8 @@
  */
 
 use super::*;
+mod automatic_memory;
+mod automatic_memory_failures;
 mod ax_session_tools;
 mod code_mode_budget;
 mod extract_management;

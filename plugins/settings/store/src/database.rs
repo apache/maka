@@ -72,6 +72,13 @@ static MIGRATIONS: &[Migration] = &[
         configure: None,
         data: None,
     },
+    Migration {
+        version: 7,
+        description: "memory epoch",
+        sql: include_str!("../migrations/0007_memory_epoch.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {

@@ -177,6 +177,8 @@ const SESSION_RELEASES: &[Step] = &[
         "DELETE FROM agent_interaction_heads WHERE session=?1
          AND NOT EXISTS(SELECT 1 FROM agent_interaction_requests r WHERE r.session=?1)",
     ),
+    // Retirement retains session_control; automatic memory follows this owner-specific release.
+    Step::OwnerSession("DELETE FROM agent_memory_automatic_sessions WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_recall_heads WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_recall_gaps WHERE owner=?1 AND session=?2"),
     Step::OwnerSession(
@@ -360,16 +362,33 @@ mod tests {
                 .collect::<Result<_, _>>()?)
         }
     }
+    struct SeedBinding(maka_sandbox::workspace::BindingStamp);
+    impl Statement for SeedBinding {
+        type Value = ();
+        type Output = ();
+        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+            let changed = c.execute(
+                "INSERT OR IGNORE INTO workspace_bindings(id,owner_scope,selection_digest,workspace_json,permission_epoch,metadata_epoch) VALUES(?,'scope','digest','{}',?,0)",
+                params![self.0.id.to_string(), self.0.permission_epoch as i64],
+            )? != 0;
+            Ok(Prepared {
+                value: (),
+                changed,
+                notification: Notification::NONE,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &StoreError) -> bool {
+            false
+        }
+    }
     struct SeedSession(String, maka_sandbox::workspace::PermissionBasis);
     impl Statement for SeedSession {
         type Value = ();
         type Output = ();
         fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             let binding = self.1.binding;
-            c.execute(
-                "INSERT OR IGNORE INTO workspace_bindings(id,owner_scope,selection_digest,workspace_json,permission_epoch,metadata_epoch) VALUES(?,'scope','digest','{}',?,0)",
-                params![binding.id.to_string(), binding.permission_epoch as i64],
-            )?;
+            SeedBinding(binding).execute(c)?;
             let config = serde_json::json!({
                 "workspace": maka_sandbox::workspace::BindingRef {
                     id: binding.id,
@@ -1024,6 +1043,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retirement_releases_automatic_memory_and_keeps_other_sessions_claims() {
+        use crate::memory::automatic::{Check, Claim, Finish, FinishOutcome, Mark, Set, Status};
+        use maka_agent_facts::memory::{AutomaticMemoryOutcome, MemoryAdmission};
+        use maka_event_log::sessions::{RemoveFamilyResult, SessionRetirement};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (root, store) = open(directory.path(), true).await;
+        let (basis, contents) = spec();
+        let data = root.data_writer().unwrap();
+        data.write(SeedBinding(basis.permission_basis.binding))
+            .await
+            .unwrap();
+        let status = |session: &str| Status {
+            owner: basis.owner.clone(),
+            session: session.into(),
+            master_epoch: 0,
+            before_sequence: None,
+        };
+        let mut work = Vec::new();
+        for session in ["removed", "kept"] {
+            root.create_session(
+                session,
+                session,
+                &serde_json::json!({
+                    "workspace": maka_sandbox::workspace::BindingRef {
+                        id: basis.permission_basis.binding.id,
+                        permission_epoch_at_attach: basis.permission_basis.binding.permission_epoch,
+                        metadata_epoch_at_attach: 0,
+                    },
+                    "boundary_revision": basis.permission_basis.boundary_revision,
+                    "backend": {"kind":"model"},
+                }),
+                1,
+            )
+            .await
+            .unwrap();
+            let grant = data
+                .write(Set {
+                    owner: basis.owner.clone(),
+                    session: session.into(),
+                    master_epoch: 0,
+                    grant: Some(("test-project".into(), basis.permission_basis)),
+                    authority: Arc::new(()),
+                })
+                .await
+                .unwrap();
+            let mut spec = basis.clone();
+            spec.session_id = session.into();
+            spec.memory_admission = MemoryAdmission::Disabled;
+            spec.automatic_memory_epoch = Some(grant.epoch);
+            let admission = Admission::new(spec, UnixMillis(2), contents.clone());
+            let run = admission.run();
+            store.admit(admission).await.unwrap();
+            assert!(
+                data.write(Mark {
+                    run,
+                    project: "test-project".into(),
+                    master_epoch: 0,
+                    authority: Arc::new(()),
+                })
+                .await
+                .unwrap()
+            );
+            {
+                let driver = store.claim(run).await.unwrap();
+                let view = store.frontier(run).await.unwrap();
+                store
+                    .append(
+                        &driver,
+                        Head::from(&view),
+                        vec![Change::new(
+                            Fact::RunTerminated {
+                                terminal: Terminal::Completed,
+                                diagnostic: None,
+                            },
+                            UnixMillis(3),
+                        )],
+                        vec![],
+                    )
+                    .await
+                    .unwrap();
+            }
+            work.push(
+                data.write(Claim {
+                    owner: basis.owner.clone(),
+                    session: session.into(),
+                })
+                .await
+                .unwrap()
+                .unwrap(),
+            );
+        }
+        let [removed, kept] =
+            <[_; 2]>::try_from(work).unwrap_or_else(|_| panic!("expected two claims"));
+
+        let revision = root
+            .get_session::<serde_json::Value>("removed")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        assert!(matches!(
+            root.remove_session_family("removed", revision).await.unwrap(),
+            RemoveFamilyResult::Accepted(plan) if plan.remove == ["removed"]
+        ));
+        let revoked = data.query(status("removed")).await.unwrap().0;
+        assert!(!revoked.enabled);
+        assert_eq!(revoked.pending_through, None);
+        assert_eq!(revoked.receipts[0].operation_id, Some(removed.operation));
+        assert!(matches!(
+            &revoked.receipts[0].outcome,
+            AutomaticMemoryOutcome::Skipped { .. }
+        ));
+
+        for _ in 0..2 {
+            store
+                .release_removed_session(basis.owner.clone(), "removed".into())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            root.finish_session_retirement("removed").await.unwrap(),
+            SessionRetirement::Removed
+        );
+        assert_eq!(
+            rows(
+                &store,
+                "SELECT count(*) FROM session_control WHERE id=?1",
+                "removed"
+            )
+            .await,
+            vec![1]
+        );
+        for sql in [
+            "SELECT count(*) FROM agent_memory_automatic_sessions WHERE session=?1",
+            "SELECT count(*) FROM agent_memory_automatic_marks WHERE session=?1",
+            "SELECT count(*) FROM agent_memory_automatic_receipts WHERE session=?1",
+        ] {
+            assert_eq!(rows(&store, sql, "removed").await, vec![0], "{sql}");
+        }
+        assert!(
+            !data
+                .write(Finish {
+                    work: removed,
+                    outcome: FinishOutcome::Skipped("stale claim".into())
+                })
+                .await
+                .unwrap()
+        );
+        data.query(Check { work: kept.clone() }).await.unwrap();
+        assert!(
+            data.write(Finish {
+                work: kept.clone(),
+                outcome: FinishOutcome::Skipped("test settled".into())
+            })
+            .await
+            .unwrap()
+        );
+        let surviving = data.query(status("kept")).await.unwrap().0;
+        assert!(surviving.enabled);
+        assert_eq!(surviving.receipts[0].operation_id, Some(kept.operation));
+        drop((data, store));
+        root.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn removal_queries_have_no_table_scans_and_account_for_all_agent_tables() {
         let directory = tempfile::tempdir().unwrap();
         let (root, store) = open(directory.path(), true).await;
@@ -1045,6 +1230,7 @@ mod tests {
                     "DELETE FROM agent_cells WHERE run=?1",
                     "DELETE FROM agent_catalog_sessions WHERE owner=?1 AND session=?2",
                     "DELETE FROM agent_catalog_controls WHERE owner=?1 AND session=?2",
+                    "DELETE FROM agent_memory_automatic_sessions WHERE owner=?1 AND session=?2",
                     "DELETE FROM agent_namespaces WHERE owner=?1 AND session=?2 AND NOT EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=agent_namespaces.id) AND NOT EXISTS(SELECT 1 FROM agent_recall_messages m WHERE m.namespace_id=agent_namespaces.id) AND NOT EXISTS(SELECT 1 FROM agent_recall_external_segments s WHERE s.namespace_id=agent_namespaces.id) AND NOT EXISTS(SELECT 1 FROM agent_usage_calls u WHERE u.namespace_id=agent_namespaces.id AND u.namespace_id IS NOT NULL)",
                     "DELETE FROM agent_continuation_successors WHERE run=?1 OR source_run=?1",
                 ] {
@@ -1118,6 +1304,10 @@ mod tests {
             "agent_interaction_outcomes",
             "agent_interaction_pending",
             "agent_interaction_requests",
+            // Session release deletes the parent and cascades to marks and coverage receipts.
+            "agent_memory_automatic_marks",
+            "agent_memory_automatic_receipts",
+            "agent_memory_automatic_sessions",
             "agent_message_submissions",
             "agent_model_items",
             "agent_namespaces",

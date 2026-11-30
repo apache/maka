@@ -20,6 +20,78 @@
 // Generated from Rust runtime schemas. Run npm run schema:generate -w @maka-agent/plugin-sdk.
 import type * as Runtime from './runtime.js';
 
+export type AgentAutomaticMemoryOutput_AutomaticMemoryOutcome =
+  | {
+      kind: 'saved';
+    }
+  | {
+      kind: 'empty';
+    }
+  | {
+      kind: 'skipped';
+      reason: string;
+    }
+  | {
+      kind: 'failed';
+      reason: string;
+    };
+export type AgentAutomaticMemoryOutput_MemoryBatchResult =
+  | {
+      kind: 'committed';
+      results: AgentAutomaticMemoryOutput_MemoryResult[];
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    };
+export type AgentAutomaticMemoryOutput_MemoryResult =
+  | {
+      kind: 'created';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'revised';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'unresolved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    }
+  | {
+      kind: 'evidence_added';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'suppressed';
+    }
+  | {
+      kind: 'saved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'deleted';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'conflict';
+      actual: number;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'invalid_state';
+    };
 export type AgentChangeMemoryInput_MemoryScope =
   | {
       kind: 'personal';
@@ -2664,6 +2736,78 @@ export type AgentSessionSendInput_ThinkingLevel =
  */
 export type AgentSessionSendInput_ExecutorEffort = string;
 export type AgentSessionSendInput_RunId = string;
+export type AgentSetAutomaticMemoryOutput_AutomaticMemoryOutcome =
+  | {
+      kind: 'saved';
+    }
+  | {
+      kind: 'empty';
+    }
+  | {
+      kind: 'skipped';
+      reason: string;
+    }
+  | {
+      kind: 'failed';
+      reason: string;
+    };
+export type AgentSetAutomaticMemoryOutput_MemoryBatchResult =
+  | {
+      kind: 'committed';
+      results: AgentSetAutomaticMemoryOutput_MemoryResult[];
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    };
+export type AgentSetAutomaticMemoryOutput_MemoryResult =
+  | {
+      kind: 'created';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'revised';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'unresolved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    }
+  | {
+      kind: 'evidence_added';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'suppressed';
+    }
+  | {
+      kind: 'saved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'deleted';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'conflict';
+      actual: number;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'invalid_state';
+    };
 export type AgentSetProjectMcpDecisionInput_AgentProjectMcpDecisionInput = 'trusted' | 'declined';
 export type AgentSystemPermissionStatusOutput_AgentSystemPermissionOutcome =
   | {
@@ -2852,6 +2996,14 @@ export type SettingsUsageOutput_UsageAuxiliarySource =
   | {
       kind: 'session_title';
       execution: SettingsUsageOutput_ExecutionIdentity;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'memory_extraction';
+      execution: SettingsUsageOutput_ExecutionIdentity;
+      operation: string;
+      claim_attempt: number;
+      attempt: number;
       [k: string]: unknown | undefined;
     }
   | {
@@ -3060,6 +3212,21 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentAttachmentIsImageRead;
       output: boolean;
+    };
+    automaticMemory: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        beforeSequence?: number | null;
+      };
+      output: {
+        enabled: boolean;
+        epoch: number;
+        settledThrough: number;
+        pendingThrough?: number | null;
+        receipts: AgentAutomaticMemoryOutput_AutomaticMemoryReceipt[];
+        nextBeforeSequence?: number | null;
+      };
     };
     botOutbox: {
       mode: 'query';
@@ -4375,6 +4542,11 @@ export interface ServiceMethods {
             reason: string;
           };
     };
+    requestMemoryExtraction: {
+      mode: 'mutation';
+      input: {};
+      output: boolean;
+    };
     requestSystemPermission: {
       mode: 'mutation';
       input: {
@@ -4768,6 +4940,21 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentSessionRead;
       output: boolean;
+    };
+    setAutomaticMemory: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        enabled: boolean;
+      };
+      output: {
+        enabled: boolean;
+        epoch: number;
+        settledThrough: number;
+        pendingThrough?: number | null;
+        receipts: AgentSetAutomaticMemoryOutput_AutomaticMemoryReceipt[];
+        nextBeforeSequence?: number | null;
+      };
     };
     setCompactionPrompt: {
       mode: 'mutation';
@@ -5909,6 +6096,14 @@ export interface ServiceMethods {
       output: Runtime.WebSnapshot;
     };
   };
+}
+export interface AgentAutomaticMemoryOutput_AutomaticMemoryReceipt {
+  afterSequence: number;
+  throughSequence: number;
+  outcome: AgentAutomaticMemoryOutput_AutomaticMemoryOutcome;
+  result?: AgentAutomaticMemoryOutput_MemoryBatchResult | null;
+  operationId?: string | null;
+  attempts: number;
 }
 /**
  * Most recent discovery association added after a Bot message was published.
@@ -7581,6 +7776,14 @@ export interface AgentSessionSendInput_ExecutorSettings {
   model?: string | null;
   thinkingLevel?: AgentSessionSendInput_ExecutorEffort | null;
   runtime?: string | null;
+}
+export interface AgentSetAutomaticMemoryOutput_AutomaticMemoryReceipt {
+  afterSequence: number;
+  throughSequence: number;
+  outcome: AgentSetAutomaticMemoryOutput_AutomaticMemoryOutcome;
+  result?: AgentSetAutomaticMemoryOutput_MemoryBatchResult | null;
+  operationId?: string | null;
+  attempts: number;
 }
 export interface AgentSetProjectMcpDecisionInput_AgentWorkspace {
   /**

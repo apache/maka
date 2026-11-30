@@ -299,10 +299,12 @@ impl super::driver::NativeDriver {
             view.spec.allowed_tools.as_deref(),
             source.accepted.editing_tools,
         );
-        // Switch only the editing tools. Other bindings retain their original declarations.
+        // The handoff uses the target's editing tools and has no original user message to mark.
         let edit = |name: &str| owner.editing_tools.iter().any(|(tool, _)| tool == name);
-        selection.definitions.retain(|tool| !edit(&tool.name));
-        selection.direct_only.retain(|name| !edit(name));
+        let markers: Vec<_> = owner.memory_extraction_tool_names().collect();
+        let keep = |name: &str| !edit(name) && !markers.contains(&name);
+        selection.definitions.retain(|tool| keep(&tool.name));
+        selection.direct_only.retain(|name| keep(name));
         selection.definitions.extend(
             target_tools
                 .definitions()
@@ -351,6 +353,7 @@ impl super::driver::NativeDriver {
         }
         let memory = memory.as_deref().map(ContentBlob::json).transpose()?;
         let mut spec = view.spec.clone();
+        spec.automatic_memory_epoch = None;
         spec.memory_admission = admission_kind;
         spec.memory_projection = memory.as_ref().map(|blob| blob.reference().clone());
         spec.tool_selection = tools.reference().clone();

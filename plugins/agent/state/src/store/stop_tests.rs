@@ -223,6 +223,7 @@ pub(crate) fn spec() -> (RunSpec, Vec<ContentBlob>) {
         allowed_tools: None,
         mcp_revision: None,
         compaction_prompt: None,
+        automatic_memory_epoch: None,
         memory_admission: Default::default(),
         memory_projection: None,
         system_prompt: reference.clone(),
@@ -2377,5 +2378,301 @@ async fn admission_records_the_original_receiver_without_changing_the_frozen_spe
         );
     }
     drop(store);
+    root.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finite_claim() {
+    use crate::memory::automatic::{
+        Check, Claim, Finish, FinishOutcome, InterruptedClaims, Mark, Ready, Set, Status,
+    };
+    use maka_agent_facts::accounting::{Activity, AuxiliarySource, ModelEvidence, Outcome};
+    use maka_agent_facts::memory::{AutomaticMemoryOutcome, MemoryAdmission};
+
+    struct BindWorkspace(BindingStamp);
+    impl Statement for BindWorkspace {
+        type Value = ();
+        type Output = ();
+        fn execute(self, c: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+            c.execute(
+                "INSERT INTO workspace_bindings(id,owner_scope,selection_digest,workspace_json,permission_epoch,metadata_epoch)
+                 VALUES(?1,'automatic-test','digest','{}',?2,0)
+                 ON CONFLICT(id) DO UPDATE SET permission_epoch=excluded.permission_epoch",
+                rusqlite::params![self.0.id.to_string(), self.0.permission_epoch],
+            )?;
+            Ok(Prepared {
+                value: (),
+                changed: true,
+                notification: Notification::NONE,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &StoreError) -> bool {
+            false
+        }
+    }
+
+    async fn terminate(store: &Store, run: RunId, terminal: Terminal) {
+        let claim = store.claim(run).await.unwrap();
+        let view = store.frontier(run).await.unwrap();
+        store
+            .append(
+                &claim,
+                Head::from(&view),
+                vec![Change::new(
+                    Fact::RunTerminated {
+                        terminal,
+                        diagnostic: None,
+                    },
+                    UnixMillis(20),
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let (root, store) = open(directory.path(), true).await;
+    let (mut spec, contents) = spec();
+    spec.memory_admission = MemoryAdmission::Disabled;
+    let owner = spec.owner.clone();
+    let session = spec.session_id.clone();
+    let data = root.data_writer().unwrap();
+    data.write(BindWorkspace(spec.permission_basis.binding))
+        .await
+        .unwrap();
+    root.create_session(
+        &session, &session, &serde_json::json!({
+            "workspace": { "id": spec.permission_basis.binding.id, "permissionEpochAtAttach": 0, "metadataEpochAtAttach": 0 },
+            "boundary_revision": 0,
+            "backend": {"kind":"model"},
+        }),
+        1,
+    ).await.unwrap();
+
+    let status = || Status {
+        owner: owner.clone(),
+        session: session.clone(),
+        master_epoch: 0,
+        before_sequence: None,
+    };
+    let set = |basis| Set {
+        owner: owner.clone(),
+        session: session.clone(),
+        master_epoch: 0,
+        authority: Arc::new(()),
+        grant: Some(("fixture-project".into(), basis)),
+    };
+    let ready = || Ready {
+        owner: owner.clone(),
+        limit: 16,
+    };
+    let claim = || Claim {
+        owner: owner.clone(),
+        session: session.clone(),
+    };
+    let mark = |run| Mark {
+        run,
+        project: "fixture-project".into(),
+        master_epoch: 0,
+        authority: Arc::new(()),
+    };
+
+    let admission = Admission::new(spec.clone(), UnixMillis(10), contents.clone());
+    let old = admission.run();
+    store.admit(admission).await.unwrap();
+    assert!(!data.query(status()).await.unwrap().0.enabled);
+    let enabled = data.write(set(spec.permission_basis)).await.unwrap();
+    assert!(enabled.settled_through > 0);
+    assert!(!data.write(mark(old)).await.unwrap());
+    terminate(&store, old, Terminal::Completed).await;
+    assert!(data.query(ready()).await.unwrap().is_empty());
+
+    spec.automatic_memory_epoch = Some(enabled.epoch);
+    for (index, terminal) in [
+        Terminal::Cancelled,
+        Terminal::Completed,
+        Terminal::Completed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut spec = spec.clone();
+        spec.turn_id = format!("automatic-turn-{index}");
+        spec.trigger = Trigger::Message {
+            message_id: format!("automatic-message-{index}"),
+        };
+        let admission = Admission::new(spec, UnixMillis(21 + index as i64), contents.clone());
+        let run = admission.run();
+        store.admit(admission).await.unwrap();
+        assert!(data.write(mark(run)).await.unwrap());
+        assert!(data.write(mark(run)).await.unwrap());
+        if index < 2 {
+            assert!(data.query(ready()).await.unwrap().is_empty());
+        }
+        terminate(&store, run, terminal).await;
+    }
+    assert_eq!(data.query(ready()).await.unwrap(), vec![session.clone()]);
+    let first = data.write(claim()).await.unwrap().unwrap();
+    let pending = data.query(status()).await.unwrap().0;
+    assert_eq!(pending.pending_through, Some(first.cut.through_sequence));
+    assert_eq!(first.after, enabled.settled_through);
+
+    drop((data, store));
+    root.close().await.unwrap();
+    let (root, store) = open(directory.path(), false).await;
+    let data = root.data_writer().unwrap();
+    let mut interrupted = data
+        .query(InterruptedClaims {
+            owner: owner.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(interrupted.len(), 1);
+    let claim_before_restart = interrupted.pop().unwrap();
+    assert_eq!(claim_before_restart.operation, first.operation);
+    data.write(Finish {
+        work: claim_before_restart,
+        outcome: FinishOutcome::Failed("interrupted".into()),
+    })
+    .await
+    .unwrap();
+    let retry = data.write(claim()).await.unwrap().unwrap();
+    assert_eq!(first.operation, retry.operation);
+    assert_eq!(first.cut, retry.cut);
+    assert_eq!(retry.attempt, first.attempt + 1);
+    assert!(
+        !data
+            .write(Finish {
+                work: first,
+                outcome: FinishOutcome::Failed("stale attempt".into())
+            })
+            .await
+            .unwrap()
+    );
+    assert!(
+        data.write(Finish {
+            work: retry.clone(),
+            outcome: FinishOutcome::Failed("extraction budget exhausted".into())
+        })
+        .await
+        .unwrap()
+    );
+    let settled = data.query(status()).await.unwrap().0;
+    assert_eq!(settled.settled_through, retry.cut.through_sequence);
+    assert_eq!(settled.pending_through, None);
+    assert_eq!(settled.receipts[0].operation_id, Some(retry.operation));
+    assert!(
+        matches!(&settled.receipts[0].outcome, AutomaticMemoryOutcome::Failed { reason } if reason == "extraction budget exhausted")
+    );
+
+    let mut next = spec.clone();
+    next.turn_id = "next-automatic-turn".into();
+    next.trigger = Trigger::Message {
+        message_id: "next-automatic-message".into(),
+    };
+    let admission = Admission::new(next, UnixMillis(30), contents);
+    let run = admission.run();
+    store.admit(admission).await.unwrap();
+    assert!(data.write(mark(run)).await.unwrap());
+    terminate(&store, run, Terminal::Completed).await;
+    let next = data.write(claim()).await.unwrap().unwrap();
+    assert_eq!(next.after, settled.settled_through);
+    data.query(Check { work: next.clone() }).await.unwrap();
+
+    let usage = store.usage();
+    let source = store
+        .session_history(owner.clone(), session.clone())
+        .run_source(next.run)
+        .await
+        .unwrap();
+    let (journal, started) = usage
+        .auxiliary(
+            crate::usage::AuxiliarySpec {
+                schema_version: crate::usage::SCHEMA_VERSION,
+                owner: owner.clone(),
+                session: session.clone(),
+                source: AuxiliarySource::MemoryExtraction {
+                    execution: source.execution(),
+                    operation: next.operation,
+                    claim_attempt: next.attempt,
+                    attempt: 3,
+                },
+                accounting: ModelEvidence {
+                    model_id: next.binding.model.clone(),
+                    binding: next.binding.clone(),
+                    purpose: maka_agent_facts::context::ModelPurpose::Summary,
+                    quote: None,
+                },
+                language: spec.language,
+            },
+            UnixMillis(32),
+        )
+        .unwrap();
+    journal.append(started).await.unwrap();
+    let observed = maka_agent_facts::model::ModelUsage {
+        input_tokens: Some(27),
+        ..Default::default()
+    };
+    journal
+        .append(journal.usage(observed.clone(), UnixMillis(33)))
+        .await
+        .unwrap();
+
+    data.write(BindWorkspace(BindingStamp {
+        permission_epoch: 1,
+        ..spec.permission_basis.binding
+    }))
+    .await
+    .unwrap();
+    assert!(data.query(Check { work: next.clone() }).await.is_err());
+    let revoked = data.query(status()).await.unwrap().0;
+    assert!(!revoked.enabled);
+    assert_eq!(revoked.settled_through, next.cut.through_sequence);
+    assert_eq!(revoked.receipts[0].operation_id, Some(next.operation));
+    assert!(matches!(
+        &revoked.receipts[0].outcome,
+        AutomaticMemoryOutcome::Skipped { .. }
+    ));
+    assert!(data.query(ready()).await.unwrap().is_empty());
+    drop((journal, usage));
+    drop((data, store));
+    root.close().await.unwrap();
+    let (root, store) = open(directory.path(), false).await;
+    let usage = store.usage();
+    usage
+        .recover_automatic_memory_usage(&owner, UnixMillis(40))
+        .await
+        .unwrap();
+    usage
+        .recover_automatic_memory_usage(&owner, UnixMillis(42))
+        .await
+        .unwrap();
+    let attempts = usage
+        .activity(
+            crate::usage::UsageQuery {
+                from: 0.0,
+                to: 100.0,
+                owner: Some(owner),
+                session_id: Some(session),
+                through: None,
+            },
+            Default::default(),
+            None,
+        )
+        .await
+        .unwrap()
+        .attempts;
+    let [Activity::Model(attempt)] = attempts.as_slice() else {
+        panic!("unexpected attempts: {attempts:?}")
+    };
+    assert_eq!(attempt.outcome, Outcome::Unknown);
+    assert_eq!(attempt.completed_at, 40.0);
+    assert_eq!(attempt.usage, observed);
+    assert!(
+        matches!(&attempt.origin, maka_agent_facts::accounting::Origin::Auxiliary { source: AuxiliarySource::MemoryExtraction { operation, .. } } if *operation == next.operation)
+    );
+    drop((usage, store));
     root.close().await.unwrap();
 }

@@ -1,0 +1,847 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::{
+    extraction::{AutomaticSource, eligible_session},
+    invalid,
+    resolution::{ExtractionCommit, ExtractionGrant},
+};
+use crate::{interactions::sql::current_basis, recall::number, session_history::HistoryCut};
+use maka_agent_facts::{
+    durable::{BackendSpec, RunId, RunOwner, Terminal, Trigger},
+    execution::ModelBinding,
+    memory::{
+        AutomaticMemoryOutcome, AutomaticMemoryReceipt, AutomaticMemoryStatus, MemoryBatchResult,
+        MemoryResult,
+    },
+};
+use maka_event_log::{
+    StoreError,
+    connection::Query,
+    writeback::{Notification, Prepared, Statement},
+};
+use maka_sandbox::workspace::PermissionBasis;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const RECEIPTS_PER_PAGE: usize = 20;
+const FACTS_PER_CHUNK: i64 = 64;
+const MAX_ACTIVE_CLAIMS: usize = 4;
+const MAX_READY_SESSIONS: usize = 32;
+const MAX_ATTEMPTS: u32 = 2;
+const MAX_REASON_BYTES: usize = 512;
+
+pub struct Status {
+    pub owner: RunOwner,
+    pub session: String,
+    pub master_epoch: u64,
+    pub before_sequence: Option<u64>,
+}
+
+pub struct Enabled {
+    pub owner: RunOwner,
+    pub session: String,
+    pub edited_request: Option<crate::queue::RequestId>,
+}
+
+impl Query for Enabled {
+    type Output = Option<(u64, u64, String)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        Ok(c.prepare_cached(
+            "SELECT epoch,master_epoch,project FROM agent_memory_automatic_sessions
+             WHERE owner=?1 AND session=?2 AND enabled=1 AND (?3 IS NULL OR json_array('enqueue',epoch)=(
+                SELECT json_extract(maka_content_text(b.payload,b.encoding),'$.edit.kind','$.edit.request.spec.automaticMemoryEpoch')
+                FROM agent_history_queue_requests q
+                JOIN agent_queue_events e ON e.session=q.session AND e.revision=q.revision AND e.id=q.event_id
+                JOIN contents b ON b.id=e.body_content_id
+                WHERE q.session=?2 AND q.request=?3 ORDER BY q.revision LIMIT 1
+             ))",
+        )?
+        .query_row(
+            params![serde_json::to_string(&self.owner)?, self.session, self.edited_request.map(|id| id.0)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+    }
+}
+
+impl Query for Status {
+    type Output = (AutomaticMemoryStatus, Option<String>);
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let master_epoch = number(self.master_epoch)?;
+        let (granted, epoch, settled_through, pending_through, project) = c
+            .prepare_cached(
+                "SELECT enabled=1 AND master_epoch=?3,epoch,settled_through,pending_through,project
+                 FROM agent_memory_automatic_sessions WHERE owner=?1 AND session=?2",
+            )?
+            .query_row(params![owner, self.session, master_epoch], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?
+            .unwrap_or((false, 0, 0, None, None));
+        let enabled = granted && eligible_session(c, &self.owner, &self.session)?;
+        let mut status = AutomaticMemoryStatus {
+            enabled,
+            epoch,
+            settled_through,
+            pending_through: if enabled { pending_through } else { None },
+            receipts: Vec::new(),
+            next_before_sequence: None,
+        };
+        let mut query = c.prepare_cached(
+            "SELECT after_sequence,through_sequence,outcome,reason,operation,attempts,result
+             FROM agent_memory_automatic_receipts
+             WHERE owner=?1 AND session=?2 AND through_sequence<=?3
+             ORDER BY through_sequence DESC LIMIT ?4",
+        )?;
+        let mut rows = query.query(params![
+            owner,
+            self.session,
+            self.before_sequence
+                .map(|before| number(before.saturating_sub(1)))
+                .transpose()?
+                .unwrap_or(i64::MAX),
+            RECEIPTS_PER_PAGE + 1,
+        ])?;
+        while let Some(row) = rows.next()? {
+            if status.receipts.len() == RECEIPTS_PER_PAGE {
+                status.next_before_sequence = status.receipts.last().map(|r| r.through_sequence);
+                break;
+            }
+            status.receipts.push(AutomaticMemoryReceipt {
+                after_sequence: row.get(0)?,
+                through_sequence: row.get(1)?,
+                outcome: match row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)? {
+                    "saved" => AutomaticMemoryOutcome::Saved,
+                    "empty" => AutomaticMemoryOutcome::Empty,
+                    "skipped" => AutomaticMemoryOutcome::Skipped {
+                        reason: row.get(3)?,
+                    },
+                    "failed" => AutomaticMemoryOutcome::Failed {
+                        reason: row.get(3)?,
+                    },
+                    _ => return Err(invalid("invalid automatic memory receipt outcome")),
+                },
+                operation_id: row
+                    .get::<_, Option<String>>(4)?
+                    .map(|op| uuid(&op))
+                    .transpose()?,
+                attempts: row.get(5)?,
+                result: row
+                    .get_ref(6)?
+                    .as_str_or_null()
+                    .map_err(rusqlite::Error::from)?
+                    .map(serde_json::from_str)
+                    .transpose()?,
+            });
+        }
+        Ok((status, project))
+    }
+}
+
+pub struct Set {
+    pub owner: RunOwner,
+    pub session: String,
+    pub master_epoch: u64,
+    pub grant: Option<(String, PermissionBasis)>,
+    pub authority: std::sync::Arc<dyn Send + Sync>,
+}
+
+impl Statement for Set {
+    type Value = AutomaticMemoryStatus;
+    type Output = AutomaticMemoryStatus;
+    fn retain(&self) -> Vec<std::sync::Arc<dyn Send + Sync>> {
+        vec![self.authority.clone()]
+    }
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let grant = if let Some((project, basis)) = self.grant {
+            check_binding(c, &self.owner, &self.session, basis)?;
+            Some((project, serde_json::to_string(&basis)?))
+        } else {
+            None
+        };
+        let owner = serde_json::to_string(&self.owner)?;
+        let master_epoch = number(self.master_epoch)?;
+        let current: Option<(bool, i64, (String, String))> = c.prepare_cached(
+            "SELECT enabled,master_epoch,project,permission_basis FROM agent_memory_automatic_sessions WHERE owner=? AND session=?",
+        )?.query_row(params![owner,self.session], |r| Ok((r.get(0)?,r.get(1)?,(r.get(2)?,r.get(3)?)))).optional()?;
+        if current
+            .as_ref()
+            .is_some_and(|(_, previous, _)| *previous > master_epoch)
+        {
+            return Err(invalid("automatic memory master permission changed"));
+        }
+        let unchanged = current.as_ref().is_some_and(|(enabled, previous, pair)| {
+            *enabled && *previous == master_epoch && Some(pair) == grant.as_ref()
+        });
+        let mut changed = false;
+        if current.is_some_and(|(enabled, _, _)| enabled && !unchanged) {
+            changed = c.prepare_cached(
+                "UPDATE agent_memory_automatic_sessions SET enabled=0 WHERE owner=? AND session=?",
+            )?.execute(params![owner,self.session])? != 0;
+        }
+        if let Some((project, basis)) = grant.filter(|_| !unchanged) {
+            // Session history is indexed in the canonical append transaction, so this
+            // seek fences every fact committed before the grant without scanning Runs.
+            let tail: i64 = c
+                .prepare_cached(
+                    "SELECT coalesce((
+                    SELECT h.sequence FROM agent_namespaces n
+                    JOIN agent_session_history h ON h.namespace_id=n.id
+                    WHERE n.owner=?1 AND n.session=?2 ORDER BY h.sequence DESC LIMIT 1
+                ),0)",
+                )?
+                .query_row(params![owner, self.session], |r| r.get(0))?;
+            let prior: i64 = c.prepare_cached(
+                "INSERT INTO agent_memory_automatic_sessions(owner,session,enabled,epoch,master_epoch,enabled_after,settled_through,project,permission_basis)
+                 VALUES(?1,?2,1,1,?3,0,0,?4,?5)
+                 ON CONFLICT(owner,session) DO UPDATE SET enabled=1, epoch=epoch+1, master_epoch=excluded.master_epoch,
+                    project=excluded.project,permission_basis=excluded.permission_basis
+                 RETURNING settled_through",
+            )?.query_row(params![owner,self.session,master_epoch,project,basis], |r| r.get(0))?;
+            let boundary = prior.max(tail);
+            c.prepare_cached(
+                "UPDATE agent_memory_automatic_sessions SET enabled_after=?3,settled_through=?3
+                 WHERE owner=?1 AND session=?2",
+            )?
+            .execute(params![owner, self.session, boundary])?;
+            if boundary > prior {
+                c.prepare_cached(
+                    "INSERT INTO agent_memory_automatic_receipts
+                        (owner,session,after_sequence,through_sequence,outcome,reason,attempts)
+                     VALUES(?1,?2,?3,?4,'skipped','automatic memory was disabled',0)",
+                )?
+                .execute(params![owner, self.session, prior, boundary])?;
+            }
+            changed = true;
+        }
+        let status = Status {
+            owner: self.owner,
+            session: self.session,
+            master_epoch: self.master_epoch,
+            before_sequence: None,
+        };
+        let notification = if changed {
+            Notification::NONE.with_sessions([status.session.clone()])
+        } else {
+            Notification::NONE
+        };
+        Ok(Prepared {
+            value: status.execute(c)?.0,
+            changed,
+            notification,
+        })
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        matches!(error, StoreError::InvalidTransition(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Route {
+    run: RunId,
+    binding: ModelBinding,
+    permission_basis: PermissionBasis,
+    project: String,
+}
+
+pub struct Mark {
+    pub run: RunId,
+    pub project: String,
+    pub master_epoch: u64,
+    pub authority: std::sync::Arc<dyn Send + Sync>,
+}
+
+impl Statement for Mark {
+    type Value = bool;
+    type Output = bool;
+    fn retain(&self) -> Vec<std::sync::Arc<dyn Send + Sync>> {
+        vec![self.authority.clone()]
+    }
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let run = self.run.to_string();
+        let selection: Option<(u64, String, String)> = c.prepare_cached(
+            "SELECT p.epoch,p.project,p.permission_basis FROM agent_run_specs s
+             JOIN agent_runs r ON r.run=s.run
+             JOIN agent_memory_automatic_sessions p ON p.owner=s.owner AND p.session=s.session
+             WHERE s.run=?1 AND s.original_user_run=1 AND r.local=1 AND r.terminal IS NULL AND r.stopped=0
+               AND p.enabled=1 AND p.master_epoch=?2 AND r.admission_sequence>p.enabled_after",
+        )?.query_row(params![run,number(self.master_epoch)?], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((epoch, project, basis)) = selection else {
+            return Ok(prepared(false, false));
+        };
+        let (spec, _) = crate::sql::spec(c, self.run)?;
+        if spec.automatic_memory_epoch != Some(epoch)
+            || !matches!(spec.trigger, Trigger::Message { .. })
+            || spec.allowed_tools.is_some()
+            || serde_json::to_string(&spec.permission_basis)? != basis
+        {
+            return Ok(prepared(false, false));
+        }
+        let owner = serde_json::to_string(&spec.owner)?;
+        if project != self.project {
+            c.prepare_cached(
+                "UPDATE agent_memory_automatic_sessions SET enabled=0 WHERE owner=? AND session=?",
+            )?
+            .execute(params![owner, spec.session_id])?;
+            let mut result = prepared(false, true);
+            result.notification = result.notification.with_sessions([spec.session_id]);
+            return Ok(result);
+        }
+        let BackendSpec::Model { binding, .. } = spec.backend else {
+            return Ok(prepared(false, false));
+        };
+        if !eligible_session(c, &spec.owner, &spec.session_id)?
+            || current_basis(c, &spec.session_id)? != Some(spec.permission_basis)
+        {
+            return Ok(prepared(false, false));
+        }
+        let route = Route {
+            run: self.run,
+            binding,
+            permission_basis: spec.permission_basis,
+            project: self.project,
+        };
+        let changed =
+            c.prepare_cached(
+                "INSERT INTO agent_memory_automatic_marks(run,owner,session,epoch,route)
+             VALUES(?1,?2,?3,?4,?5) ON CONFLICT(run) DO NOTHING",
+            )?
+            .execute(params![
+                run,
+                owner,
+                spec.session_id,
+                epoch,
+                serde_json::to_string(&route)?
+            ])? != 0;
+        Ok(prepared(true, changed))
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+
+pub(crate) fn terminate(
+    c: &Connection,
+    run: RunId,
+    terminal: &Terminal,
+    sequence: u64,
+) -> Result<(), StoreError> {
+    let mark: Option<(String,String,i64,String)> = c.prepare_cached(
+        "DELETE FROM agent_memory_automatic_marks WHERE run=? RETURNING owner,session,epoch,route",
+    )?.query_row([run.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    if let (Terminal::Completed, Some((owner, session, epoch, route))) = (terminal, mark) {
+        c.prepare_cached(
+            "UPDATE agent_memory_automatic_sessions SET pending_through=?4,pending_route=?5
+             WHERE owner=?1 AND session=?2 AND epoch=?3 AND enabled=1
+               AND ?4>coalesce(pending_through,settled_through)",
+        )?
+        .execute(params![owner, session, epoch, number(sequence)?, route])?;
+    }
+    Ok(())
+}
+
+fn prepared<T>(value: T, changed: bool) -> Prepared<T> {
+    Prepared {
+        value,
+        changed,
+        notification: Notification::NONE,
+    }
+}
+
+fn uuid(encoded: &str) -> Result<Uuid, StoreError> {
+    Uuid::parse_str(encoded).map_err(|error| invalid(error.to_string()))
+}
+
+pub struct Ready {
+    pub owner: RunOwner,
+    pub limit: usize,
+}
+
+impl Query for Ready {
+    type Output = Vec<String>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let mut query = c.prepare_cached(
+            "SELECT session FROM agent_memory_automatic_sessions
+             WHERE owner=? AND enabled=1 AND pending_through IS NOT NULL AND claimed=0
+             ORDER BY pending_through,session LIMIT ?",
+        )?;
+        Ok(query
+            .query_map(
+                params![
+                    serde_json::to_string(&self.owner)?,
+                    self.limit.min(MAX_READY_SESSIONS)
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+}
+
+#[derive(Clone)]
+pub struct Work {
+    pub run: RunId,
+    pub binding: ModelBinding,
+    pub permission_basis: PermissionBasis,
+    pub project: String,
+    pub master_epoch: u64,
+    pub epoch: u64,
+    pub after: u64,
+    pub cut: HistoryCut,
+    pub operation: Uuid,
+    pub attempt: u32,
+}
+
+impl Work {
+    pub fn source(&self) -> AutomaticSource {
+        AutomaticSource {
+            permission_basis: self.permission_basis,
+            epoch: self.epoch,
+        }
+    }
+}
+
+struct Active {
+    epoch: u64,
+    master_epoch: u64,
+    after: u64,
+    through: u64,
+    digest: String,
+    operation: Uuid,
+    route: Route,
+    attempt: u32,
+}
+
+impl Active {
+    fn matches(&self, work: &Work) -> bool {
+        self.epoch == work.epoch
+            && self.master_epoch == work.master_epoch
+            && self.after == work.after
+            && self.through == work.cut.through_sequence
+            && self.digest == work.cut.digest
+            && self.operation == work.operation
+            && self.attempt == work.attempt
+            && self.route.run == work.run
+            && self.route.binding == work.binding
+            && self.route.permission_basis == work.permission_basis
+            && self.route.project == work.project
+    }
+
+    fn into_work(self, owner: RunOwner, session: String) -> Work {
+        Work {
+            run: self.route.run,
+            binding: self.route.binding,
+            permission_basis: self.route.permission_basis,
+            project: self.route.project,
+            master_epoch: self.master_epoch,
+            epoch: self.epoch,
+            after: self.after,
+            cut: HistoryCut {
+                owner,
+                session,
+                through_sequence: self.through,
+                digest: self.digest,
+            },
+            operation: self.operation,
+            attempt: self.attempt,
+        }
+    }
+}
+
+fn active(c: &Connection, owner: &str, session: &str) -> Result<Option<Active>, StoreError> {
+    type Row = (u64, u64, u64, u64, String, String, String, u32);
+    let row: Option<Row> = c.prepare_cached(
+        "SELECT epoch,master_epoch,settled_through,work_through,work_digest,work_operation,work_route,attempts
+         FROM agent_memory_automatic_sessions WHERE owner=?1 AND session=?2 AND enabled=1 AND claimed=1",
+    )?.query_row(params![owner,session], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional()?;
+    row.map(
+        |(epoch, master_epoch, after, through, digest, operation, route, attempt)| {
+            Ok(Active {
+                epoch,
+                master_epoch,
+                after,
+                through,
+                digest,
+                operation: uuid(&operation)?,
+                route: serde_json::from_str(&route)?,
+                attempt,
+            })
+        },
+    )
+    .transpose()
+}
+
+pub struct Claim {
+    pub owner: RunOwner,
+    pub session: String,
+}
+
+impl Statement for Claim {
+    type Value = Option<Work>;
+    type Output = Option<Work>;
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let claimed: usize = c
+            .prepare_cached(
+            "SELECT count(*) FROM agent_memory_automatic_sessions INDEXED BY agent_memory_automatic_claimed
+             WHERE owner=? AND claimed=1",
+            )?
+            .query_row([&owner], |r| r.get(0))?;
+        if claimed >= MAX_ACTIVE_CLAIMS {
+            return Ok(prepared(None, false));
+        }
+        let pending: Option<(i64,i64,String,bool)> = c.prepare_cached(
+            "SELECT settled_through,pending_through,pending_route,work_through IS NOT NULL
+             FROM agent_memory_automatic_sessions
+             WHERE owner=? AND session=? AND enabled=1 AND pending_through IS NOT NULL AND claimed=0",
+        )?.query_row(params![owner,self.session], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        let Some((after, pending, route, retry)) = pending else {
+            return Ok(prepared(None, false));
+        };
+        if retry {
+            c.prepare_cached(
+                "UPDATE agent_memory_automatic_sessions SET attempts=attempts+1,claimed=1 WHERE owner=? AND session=?",
+            )?.execute(params![owner,self.session])?;
+        } else {
+            let cut: Option<(i64, String)> = c
+                .prepare_cached(
+                    "SELECT sequence,prefix_digest FROM (
+                    SELECT h.sequence,h.prefix_digest FROM agent_namespaces n
+                    JOIN agent_session_history h ON h.namespace_id=n.id
+                    WHERE n.owner=?1 AND n.session=?2 AND h.sequence>?3 AND h.sequence<=?4
+                    ORDER BY h.sequence LIMIT ?5
+                 ) ORDER BY sequence DESC LIMIT 1",
+                )?
+                .query_row(
+                    params![owner, self.session, after, pending, FACTS_PER_CHUNK],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((through, digest)) = cut else {
+                c.prepare_cached(
+                    "INSERT INTO agent_memory_automatic_receipts
+                        (owner,session,after_sequence,through_sequence,outcome,reason,attempts)
+                     VALUES(?1,?2,?3,?4,'failed','automatic memory source boundary is unavailable',0)",
+                )?.execute(params![owner,self.session,after,pending])?;
+                advance(c, &owner, &self.session, pending)?;
+                let mut result = prepared(None, true);
+                result.notification = result.notification.with_sessions([self.session]);
+                return Ok(result);
+            };
+            c.prepare_cached(
+                "UPDATE agent_memory_automatic_sessions
+                 SET work_through=?3,work_digest=?4,work_operation=?5,work_route=?6,attempts=1,claimed=1
+                 WHERE owner=?1 AND session=?2",
+            )?.execute(params![owner,self.session,through,digest,Uuid::new_v4().to_string(),route])?;
+        }
+        let work = active(c, &owner, &self.session)?
+            .ok_or_else(|| invalid("automatic memory claim is missing"))?;
+        Ok(prepared(
+            Some(work.into_work(self.owner, self.session)),
+            true,
+        ))
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+
+pub struct Check {
+    pub work: Work,
+}
+
+impl Query for Check {
+    type Output = ();
+    fn execute(self, c: &Connection) -> Result<(), StoreError> {
+        check(c, &self.work)
+    }
+}
+
+fn check(c: &Connection, work: &Work) -> Result<(), StoreError> {
+    let owner = serde_json::to_string(&work.cut.owner)?;
+    if !active(c, &owner, &work.cut.session)?.is_some_and(|active| active.matches(work)) {
+        return Err(invalid("automatic memory claim is no longer current"));
+    }
+    check_binding(c, &work.cut.owner, &work.cut.session, work.permission_basis)
+}
+
+fn check_binding(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+    basis: PermissionBasis,
+) -> Result<(), StoreError> {
+    if !eligible_session(c, owner, session)? || current_basis(c, session)? != Some(basis) {
+        return Err(invalid("automatic memory session permission changed"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_usage(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+    run: RunId,
+    operation: Uuid,
+    claim_attempt: u32,
+) -> Result<(), StoreError> {
+    let active = active(c, &serde_json::to_string(owner)?, session)?;
+    match active {
+        Some(work)
+            if work.route.run == run
+                && work.operation == operation
+                && work.attempt == claim_attempt =>
+        {
+            check_binding(c, owner, session, work.route.permission_basis)
+        }
+        _ => Err(invalid("automatic memory usage has no active claim")),
+    }
+}
+
+pub struct WorkCommit {
+    pub work: Work,
+    pub extraction: ExtractionCommit,
+    pub authority: std::sync::Arc<dyn Send + Sync>,
+}
+
+impl Statement for WorkCommit {
+    type Value = MemoryBatchResult;
+    type Output = MemoryBatchResult;
+    const PREPARE_OFF_THREAD: bool = true;
+    fn retain(&self) -> Vec<std::sync::Arc<dyn Send + Sync>> {
+        let mut retained = self.extraction.retain();
+        retained.push(self.authority.clone());
+        retained
+    }
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        self.extraction = self.extraction.prepare()?;
+        Ok(self)
+    }
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let owner = serde_json::to_string(&self.work.cut.owner)?;
+        let session = &self.work.cut.session;
+        let original: Option<Option<String>> = c.prepare_cached(
+            "SELECT result FROM agent_memory_automatic_receipts
+             WHERE operation=?1 AND owner=?2 AND session=?3 AND after_sequence=?4 AND through_sequence=?5",
+        )?.query_row(params![self.work.operation.to_string(),owner,session,number(self.work.after)?,number(self.work.cut.through_sequence)?], |r| r.get(0)).optional()?;
+        if let Some(Some(result)) = original {
+            return Ok(prepared(serde_json::from_str(&result)?, false));
+        }
+        check(c, &self.work)?;
+        let guard = &self.extraction.guard;
+        if guard.history.cut != self.work.cut
+            || guard.history.after != self.work.after
+            || guard.history.automatic.as_ref() != Some(&self.work.source())
+            || guard
+                .history
+                .background_steering_basis
+                .is_some_and(|basis| basis != self.work.permission_basis)
+            || !guard.source.binding.as_ref().is_some_and(|(bound, basis)| {
+                bound == session && *basis == self.work.permission_basis
+            })
+            || guard.source.location != self.work.project
+            || guard.destination.location != self.work.project
+            || self
+                .extraction
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.operation != self.work.operation)
+            || self
+                .extraction
+                .grants
+                .iter()
+                .any(|grant| *grant != ExtractionGrant::Incidental)
+        {
+            return Err(invalid(
+                "automatic memory extraction differs from its claim",
+            ));
+        }
+        let mut result = self.extraction.execute(c)?;
+        if let MemoryBatchResult::Committed { results } = &result.value {
+            let saved = results.iter().any(|result| {
+                matches!(
+                    result,
+                    MemoryResult::Created { .. }
+                        | MemoryResult::Revised { .. }
+                        | MemoryResult::EvidenceAdded { .. }
+                        | MemoryResult::Unresolved { .. }
+                )
+            });
+            settle(
+                c,
+                &owner,
+                session,
+                &self.work,
+                if saved { "saved" } else { "empty" },
+                None,
+                Some(&serde_json::to_string(&result.value)?),
+            )?;
+            result.changed = true;
+            result.notification = result.notification.with_sessions([session.clone()]);
+        }
+        Ok(result)
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        matches!(error, StoreError::InvalidTransition(_))
+    }
+}
+
+pub enum FinishOutcome {
+    Skipped(String),
+    Failed(String),
+}
+
+pub struct Finish {
+    pub work: Work,
+    pub outcome: FinishOutcome,
+}
+
+impl Statement for Finish {
+    type Value = bool;
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let owner = serde_json::to_string(&self.work.cut.owner)?;
+        let session = &self.work.cut.session;
+        if !active(c, &owner, session)?.is_some_and(|active| active.matches(&self.work)) {
+            return Ok(prepared(false, false));
+        }
+        match self.outcome {
+            FinishOutcome::Skipped(reason) => settle(
+                c,
+                &owner,
+                session,
+                &self.work,
+                "skipped",
+                Some(&reason),
+                None,
+            )?,
+            FinishOutcome::Failed(reason) => fail(c, &owner, session, &self.work, &reason)?,
+        }
+        let mut result = prepared(true, true);
+        result.notification = result.notification.with_sessions([session.clone()]);
+        Ok(result)
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+
+pub struct InterruptedClaims {
+    pub owner: RunOwner,
+}
+
+impl Query for InterruptedClaims {
+    type Output = Vec<Work>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let sessions: Vec<String> = c
+            .prepare_cached(
+                "SELECT session FROM agent_memory_automatic_sessions INDEXED BY agent_memory_automatic_claimed
+                 WHERE owner=? AND claimed=1 LIMIT ?",
+            )?
+            .query_map(params![owner, MAX_ACTIVE_CLAIMS], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        sessions
+            .into_iter()
+            .map(|session| {
+                let claim = active(c, &owner, &session)?
+                    .ok_or_else(|| invalid("automatic memory recovery claim is missing"))?;
+                Ok(claim.into_work(self.owner.clone(), session))
+            })
+            .collect()
+    }
+}
+
+fn fail(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+    work: &Work,
+    reason: &str,
+) -> Result<(), StoreError> {
+    if work.attempt < MAX_ATTEMPTS {
+        c.prepare_cached(
+            "UPDATE agent_memory_automatic_sessions SET claimed=0 WHERE owner=? AND session=?",
+        )?
+        .execute(params![owner, session])?;
+    } else {
+        settle(c, owner, session, work, "failed", Some(reason), None)?;
+    }
+    Ok(())
+}
+
+fn settle(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+    work: &Work,
+    outcome: &str,
+    reason: Option<&str>,
+    result: Option<&str>,
+) -> Result<(), StoreError> {
+    let through = number(work.cut.through_sequence)?;
+    let reason = reason.map(|reason| &reason[..reason.floor_char_boundary(MAX_REASON_BYTES)]);
+    c.prepare_cached(
+        "INSERT INTO agent_memory_automatic_receipts
+            (owner,session,after_sequence,through_sequence,outcome,reason,operation,attempts,result)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+    )?
+    .execute(params![
+        owner,
+        session,
+        number(work.after)?,
+        through,
+        outcome,
+        reason,
+        work.operation.to_string(),
+        work.attempt,
+        result
+    ])?;
+    advance(c, owner, session, through)
+}
+
+fn advance(c: &Connection, owner: &str, session: &str, through: i64) -> Result<(), StoreError> {
+    c.prepare_cached(
+        "UPDATE agent_memory_automatic_sessions
+         SET settled_through=?3,
+             pending_through=CASE WHEN pending_through>?3 THEN pending_through END,
+             pending_route=CASE WHEN pending_through>?3 THEN pending_route END,
+             work_through=NULL,work_digest=NULL,work_operation=NULL,work_route=NULL,attempts=0,claimed=0
+         WHERE owner=?1 AND session=?2",
+    )?.execute(params![owner,session,through])?;
+    Ok(())
+}

@@ -72,6 +72,7 @@ pub(crate) fn policy_view(tokens: Option<u64>) -> RunView {
             allowed_tools: None,
             mcp_revision: None,
             compaction_prompt: None,
+            automatic_memory_epoch: None,
             memory_admission: Default::default(),
             memory_projection: None,
             system_prompt: source.clone(),

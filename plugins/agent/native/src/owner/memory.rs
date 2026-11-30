@@ -17,6 +17,8 @@
  * under the License.
  */
 
+mod automatic;
+mod automatic_controls;
 mod conversation;
 mod extraction;
 mod workflow;
@@ -60,16 +62,55 @@ impl MemoryProject {
         }
         Ok(())
     }
+
+    async fn verify_location(self: &Arc<Self>, expected: &str) -> Result<(), String> {
+        let project = self.clone();
+        let expected = expected.to_owned();
+        tokio::task::spawn_blocking(move || project.verify(&expected))
+            .await
+            .map_err(|e| e.to_string())?
+    }
 }
 
 struct MemoryGeneration {
     resolution: MemoryResolution,
-    reference: RecoveryRef,
-    dispatch: maka_event_log::applications::operations::OperationDispatchScope,
+    origin: MemoryGenerationOrigin,
     system: String,
     prompt: String,
     attempt: u32,
     authority: Option<Arc<ExtractionAuthority>>,
+}
+
+#[derive(Clone)]
+enum MemoryGenerationOrigin {
+    Application {
+        reference: Box<RecoveryRef>,
+        dispatch: Box<maka_event_log::applications::operations::OperationDispatchScope>,
+    },
+    Automatic {
+        execution: ExecutionIdentity,
+        operation: Uuid,
+        claim_attempt: u32,
+    },
+}
+
+impl MemoryGenerationOrigin {
+    fn application(
+        reference: RecoveryRef,
+        dispatch: maka_event_log::applications::operations::OperationDispatchScope,
+    ) -> Self {
+        Self::Application {
+            reference: Box::new(reference),
+            dispatch: Box::new(dispatch),
+        }
+    }
+
+    fn operation(&self) -> Uuid {
+        match self {
+            Self::Application { reference, .. } => reference.operation,
+            Self::Automatic { operation, .. } => *operation,
+        }
+    }
 }
 
 const MEMORY_REPLY_TOKENS: u64 = 8192;
@@ -689,8 +730,10 @@ impl Owner {
                             call,
                             MemoryGeneration {
                                 resolution,
-                                reference: operation.clone(),
-                                dispatch: dispatch.clone(),
+                                origin: MemoryGenerationOrigin::application(
+                                    operation.clone(),
+                                    dispatch.clone(),
+                                ),
                                 system: include_str!("memory/resolution-prompt.md").into(),
                                 prompt,
                                 attempt,
@@ -734,8 +777,19 @@ impl Owner {
         &self,
         model: ModelSelection,
         session: String,
+        authority: Option<&ExtractionAuthority>,
     ) -> Result<crate::model::Source, maka_agent_facts::tools::ToolError> {
-        crate::model::Source::select(
+        if let Some(accepted) = authority.and_then(ExtractionAuthority::automatic_model) {
+            return crate::model::Source::restore(
+                self.configuration.clone(),
+                self.credentials.clone(),
+                accepted.clone(),
+                session,
+                self.revision.clone(),
+            )
+            .map_err(auxiliary::failed);
+        }
+        let source = crate::model::Source::select(
             self.configuration.clone(),
             self.catalog.clone(),
             self.credentials.clone(),
@@ -745,7 +799,13 @@ impl Owner {
             self.revision.clone(),
         )
         .await
-        .map_err(auxiliary::failed)
+        .map_err(auxiliary::failed)?;
+        if let Some(authority) = authority {
+            authority
+                .authorize_route(&source.accepted)
+                .map_err(auxiliary::failed)?;
+        }
+        Ok(source)
     }
 
     async fn generate_memory(
@@ -755,8 +815,7 @@ impl Owner {
     ) -> Result<String, String> {
         let MemoryGeneration {
             resolution,
-            reference,
-            dispatch,
+            origin,
             system,
             prompt,
             attempt,
@@ -802,12 +861,7 @@ impl Owner {
                     let cancellation = scope.cancellation.child_token();
                     let _cancel = cancellation.clone().drop_guard();
                     let operation = async {
-                        let source = owner.memory_model_source(model, session.clone()).await?;
-                        if let Some(authority) = &authority {
-                            authority
-                                .authorize_route(&source.accepted)
-                                .map_err(failed)?;
-                        }
+                        let source = owner.memory_model_source(model, session.clone(), authority.as_deref()).await?;
                         let source = match &owner.pricing {
                             Some(pricing) => source.with_pricing(Arc::clone(pricing)),
                             None => source,
@@ -823,11 +877,7 @@ impl Owner {
                         let context = prepared.context.as_ref();
                         let visible = visible_reply_limit(
                             maka_agent_facts::context::measure::estimate(&messages),
-                            if authority.is_some() {
-                                Some(memory_input_limit(context, source.accepted.input_limit))
-                            } else {
-                                context.and_then(|c| c.context_window)
-                            },
+                            authority.as_ref().map(|authority| authority.input_limit(context, source.accepted.input_limit)).or_else(|| context.and_then(|c| c.context_window)),
                             context.and_then(|c| c.model_context_window),
                             maka_providers::api::fixed_thinking_tokens(&prepared.options),
                             prepared.main_output_limit,
@@ -835,12 +885,43 @@ impl Owner {
                         .map_err(failed)?;
                         let quote = source.quote(&prepared).await.map_err(persistence)?;
                         owner.check_memory_resolution(&scope, &session).await?;
-                        let admission = auxiliary::IdleLease(Some(
+                        let execution = auxiliary::Execution::Prepared(auxiliary::IdleLease(Some(
                             owner
                                 .auxiliary_lease(&scope, &session)
                                 .await
                                 .map_err(ToolError::from)?,
-                        ));
+                        )));
+                        let authorize_send = authority.map(|authority| {
+                            Arc::new(move || {
+                                let authority = Arc::clone(&authority);
+                                Box::pin(async move {
+                                    authority.check().await.map_err(maka_model::ModelError::LocalAuthorization)
+                                }) as BoxFuture<'static, _>
+                            }) as maka_model::SendAuthorization
+                        });
+                        let binding = source.accepted.binding.clone();
+                        let purpose = maka_agent_facts::context::ModelPurpose::Main;
+                        let admission = match origin {
+                            MemoryGenerationOrigin::Application { reference, dispatch } => auxiliary::Admission::Operation {
+                                authorize_send,
+                                final_answer_only: true,
+                                reference,
+                                attempt: std::num::NonZeroU32::new(attempt),
+                                scope: dispatch,
+                                execution,
+                                binding,
+                                purpose,
+                                session_id: session,
+                            },
+                            MemoryGenerationOrigin::Automatic { execution: source, operation, claim_attempt } => auxiliary::Admission::Source {
+                                source: maka_agent_facts::accounting::AuxiliarySource::MemoryExtraction { execution: source, operation, claim_attempt, attempt },
+                                authorize_send,
+                                final_answer_only: true,
+                                execution,
+                                binding,
+                                purpose,
+                            },
+                        };
                         owner
                             .auxiliary
                             .generate(
@@ -856,28 +937,7 @@ impl Owner {
                                 },
                                 cancellation.clone(),
                                 &owner.store,
-                                auxiliary::Admission::Operation {
-                                    authorize_send: authority.map(|authority| {
-                                        Arc::new(move || {
-                                            let authority = Arc::clone(&authority);
-                                            Box::pin(async move {
-                                                authority.check().await.map_err(
-                                                    maka_model::ModelError::LocalAuthorization,
-                                                )
-                                            })
-                                                as BoxFuture<'static, _>
-                                        })
-                                            as maka_model::SendAuthorization
-                                    }),
-                                    final_answer_only: true,
-                                    reference: Box::new(reference),
-                                    attempt: std::num::NonZeroU32::new(attempt),
-                                    scope: Box::new(dispatch),
-                                    execution: auxiliary::Execution::Prepared(admission),
-                                    binding: source.accepted.binding.clone(),
-                                    purpose: maka_agent_facts::context::ModelPurpose::Main,
-                                    session_id: session,
-                                },
+                                admission,
                                 quote,
                             )
                             .await

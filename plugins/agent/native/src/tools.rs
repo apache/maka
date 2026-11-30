@@ -62,6 +62,7 @@ use uuid::Uuid;
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectedTool {
+    pub(crate) requests_memory_extraction: bool,
     selection: ServiceTool,
     binding: String,
     pub(crate) discovery_group: crate::contract::DiscoveryToolGroup,
@@ -595,6 +596,7 @@ pub(crate) fn catalog(
                 (Projection::Direct, input_schema)
             };
             let selected = SelectedTool {
+                requests_memory_extraction: contract == &agent_contract && selection.method == "requestMemoryExtraction",
                 discovery_group,
                 selection: selection.clone(),
                 binding: binding.execution_basis().into(),
@@ -1219,6 +1221,7 @@ mod tests {
         }))
         .unwrap();
         let mut live = SelectedTool {
+            requests_memory_extraction: false,
             selection: serde_json::from_value(selection).unwrap(),
             discovery_group: crate::contract::DiscoveryToolGroup::Other,
             binding: "sha256:20379da95853ba9498588b280113bf12e6e59301840666f025af97879bb548ee"

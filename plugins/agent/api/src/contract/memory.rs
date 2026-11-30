@@ -151,3 +151,21 @@ pub enum ConversationMemoryMode {
     Remember,
     Organize,
 }
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetAutomaticMemory {
+    pub session_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomaticMemoryRead {
+    pub session_id: String,
+    pub before_sequence: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestMemoryExtraction {}

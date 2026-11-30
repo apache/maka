@@ -74,6 +74,7 @@ type MountedIdentity = (u64, u64);
 
 /// Owns the durable root lease. It cannot be cloned or fabricated.
 pub struct RootOwner {
+    configuration_policy_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
     capability_changes: tokio::sync::watch::Sender<()>,
     control_changes: tokio::sync::watch::Sender<()>,
     pub(crate) operation_live: std::sync::Arc<crate::applications::operations::LiveOperations>,
@@ -159,6 +160,11 @@ pub fn prepare_directory(path: &Path) -> io::Result<PathBuf> {
 }
 
 impl RootOwner {
+    /// Orders a settings change with a dependent commit in the Root event database.
+    pub fn configuration_policy_gate(&self) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+        self.configuration_policy_gate.clone()
+    }
+
     /// Invalidates capability reads in this live Root; never a grant or a physical proof.
     pub fn capability_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.capability_changes.subscribe()
@@ -244,6 +250,7 @@ impl RootOwner {
         let (marker_file, marker_identity, marker_bytes) =
             open_verified_marker(&marker_path, &marker)?;
         Ok(Self {
+            configuration_policy_gate: Default::default(),
             capability_changes: tokio::sync::watch::channel(()).0,
             control_changes: tokio::sync::watch::channel(()).0,
             operation_live: std::sync::Arc::new(

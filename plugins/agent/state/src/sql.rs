@@ -2425,8 +2425,13 @@ fn commit_changes(
                     crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
                 }
             }
-            Fact::RunTerminated { .. } if matches!(view.spec.origin, RunOrigin::Local) => {
+            Fact::RunTerminated { terminal, .. }
+                if matches!(view.spec.origin, RunOrigin::Local) =>
+            {
                 crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
+                if view.spec.automatic_memory_epoch.is_some() {
+                    crate::memory::automatic::terminate(c, run, terminal, sequence)?;
+                }
             }
             _ => {}
         }

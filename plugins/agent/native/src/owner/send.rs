@@ -221,6 +221,7 @@ pub(super) enum PinCapture {
     Excluded,
     Queued,
     NewRun,
+    Continuation,
 }
 
 impl Owner {
@@ -358,7 +359,7 @@ impl Owner {
             );
         let memory_admission =
             self.memory_admission(id, &session.configuration, user_run, &snapshot);
-        let memory = if matches!(pins, PinCapture::NewRun)
+        let memory = if matches!(pins, PinCapture::NewRun | PinCapture::Continuation)
             && memory_admission == maka_agent_facts::memory::MemoryAdmission::Enabled
         {
             self.capture_pinned(id, &session.configuration, snapshot.revision)
@@ -366,7 +367,20 @@ impl Owner {
         } else {
             None
         };
+        let automatic_memory_epoch = if matches!(pins, PinCapture::NewRun | PinCapture::Queued)
+            && snapshot.policy.memory.enabled
+            && matches!(
+                memory_admission,
+                maka_agent_facts::memory::MemoryAdmission::Enabled
+                    | maka_agent_facts::memory::MemoryAdmission::Disabled
+            ) {
+            self.capture_automatic_memory_epoch(id, &session.configuration, None)
+                .await
+        } else {
+            None
+        };
         let basis = CapturedRun {
+            automatic_memory_epoch,
             memory_admission,
             memory,
             mcp_revision: selected_catalog.revision.clone(),

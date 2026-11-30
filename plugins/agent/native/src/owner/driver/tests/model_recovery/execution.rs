@@ -52,7 +52,8 @@ async fn exercise(rig: &mut Rig, expire: bool, recovery: bool) -> TestResult<()>
         config["tools"] = json!([
             {"name":"Write","description":"Write a file","target":{"kind":"import","name":"files"},"method":"write","nestable":true,"result":"json","confirmation":"preapproved"},
             {"name":"Shell","description":"Run a command","target":{"kind":"import","name":"processes"},"method":"execute","input":"shell","nestable":true,"result":"json","confirmation":"preapproved"},
-            {"name":"WebFetch","description":"Fetch a page","target":{"kind":"import","name":"web"},"method":"fetch","input":"web","nestable":true,"result":"json","confirmation":"preapproved"}
+            {"name":"WebFetch","description":"Fetch a page","target":{"kind":"import","name":"web"},"method":"fetch","input":"web","nestable":true,"result":"json","confirmation":"preapproved"},
+            {"name":"MarkMemory","description":"Request extraction","target":{"kind":"export","name":"agent"},"method":"requestMemoryExtraction","input":"json","result":"json","confirmation":"preapproved"}
         ]);
     }).await?;
     attach(rig, &boot).await?;
@@ -86,6 +87,14 @@ async fn exercise(rig: &mut Rig, expire: bool, recovery: bool) -> TestResult<()>
                 .to_owned(),
         );
     }
+    let grant = call(
+        client,
+        "agent",
+        "setAutomaticMemory",
+        json!({"sessionId":sessions[0],"enabled":true}),
+    )
+    .await?;
+    assert_eq!(grant["enabled"], true, "{grant}");
     let mut retained = Vec::new();
     let mut queued = Vec::new();
     if recovery {
@@ -236,6 +245,7 @@ async fn exercise(rig: &mut Rig, expire: bool, recovery: bool) -> TestResult<()>
                 "WebFetch".into(),
                 "CreateGoal".into(),
                 "ScheduledTask".into(),
+                "MarkMemory".into(),
             ]),
         },
         lease_millis: if expire { 15_000 } else { 120_000 },
@@ -328,7 +338,13 @@ async fn exercise(rig: &mut Rig, expire: bool, recovery: bool) -> TestResult<()>
         .await?;
         assert_eq!(sent["kind"], "queued", "{sent}");
         let reply = observed.recv().await.ok_or("model request missing")?;
-        for forbidden in ["todo_write", "CreateGoal", "GoalStatus", "ScheduledTask"] {
+        for forbidden in [
+            "todo_write",
+            "CreateGoal",
+            "GoalStatus",
+            "ScheduledTask",
+            "MarkMemory",
+        ] {
             assert!(
                 !super::bot_tools::has_tool(reply.body(), forbidden),
                 "{forbidden}"
@@ -337,6 +353,14 @@ async fn exercise(rig: &mut Rig, expire: bool, recovery: bool) -> TestResult<()>
         for name in ["Write", "Shell", "WebFetch"] {
             assert!(super::bot_tools::has_tool(reply.body(), name), "{name}");
         }
+        let status = call(
+            client,
+            "agent",
+            "automaticMemory",
+            json!({"sessionId":sessions[0]}),
+        )
+        .await?;
+        assert_eq!(status["enabled"], false, "{status}");
         reply.send_plan(super::bot_tools::tool_response("todo_read", json!({})));
         let mut reply = observed.recv().await.ok_or("tool result missing")?;
         assert!(

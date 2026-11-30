@@ -29,14 +29,54 @@ use maka_agent_facts::configuration::validation::MAX_SAFE_INTEGER;
 use maka_agent_facts::configuration::validation::revision;
 use rusqlite::{Connection, OptionalExtension};
 
+pub struct MemoryAuthority {
+    pub enabled: bool,
+    pub epoch: u64,
+    _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
 impl ConfigurationStore {
+    fn policy_root(&self) -> Result<std::sync::Arc<maka_event_log::root::RootOwner>> {
+        self.owner
+            .upgrade()
+            .ok_or_else(|| ConfigError::Invalid("configuration root closed".into()))
+    }
+
+    pub async fn memory_authority(&self) -> Result<MemoryAuthority> {
+        let guard = self
+            .policy_root()?
+            .configuration_policy_gate()
+            .read_owned()
+            .await;
+        self.transaction(TransactionMode::Deferred, move |connection| {
+            let (enabled, epoch) = connection
+                .prepare_cached("SELECT document->>'$.policy.memory.enabled', memory_epoch FROM runtime_policy WHERE singleton=1")?
+                .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?
+                .unwrap_or_else(|| (RuntimePolicy::default().memory.enabled, 0));
+            Ok(MemoryAuthority { enabled, epoch: crate::database::unsigned(epoch)?, _guard: guard })
+        }).await
+    }
+
     pub async fn set_memory(
         &self,
         expected_revision: u64,
         value: maka_agent_facts::configuration::policy::MemoryPolicy,
     ) -> Result<RuntimePolicyMutationResult> {
-        self.update_policy(expected_revision, move |policy| policy.memory = value)
-            .await
+        let guard = self
+            .policy_root()?
+            .configuration_policy_gate()
+            .write_owned()
+            .await;
+        self.transaction(TransactionMode::Immediate, move |connection| {
+            let result = update(connection, expected_revision, |policy| {
+                policy.memory = value
+            })?;
+            // The accepted job keeps the guard across COMMIT even if its caller disconnects.
+            Ok((result, guard))
+        })
+        .await
+        .map(|(result, _guard)| result)
     }
 
     pub async fn set_message_predictions(
@@ -144,44 +184,60 @@ impl ConfigurationStore {
     async fn update_policy(
         &self,
         expected_revision: u64,
-        update: impl FnOnce(&mut RuntimePolicy) + Send + 'static,
+        change: impl FnOnce(&mut RuntimePolicy) + Send + 'static,
     ) -> Result<RuntimePolicyMutationResult> {
-        revision(expected_revision, false).map_err(ConfigError::Invalid)?;
         self.transaction(TransactionMode::Immediate, move |connection| {
-            let mut snapshot = read(connection)?;
-            if snapshot.revision != expected_revision {
-                return Ok(RuntimePolicyMutationResult::RevisionConflict {
-                    expected_revision,
-                    actual_revision: snapshot.revision,
-                });
-            }
-            if snapshot.revision == MAX_SAFE_INTEGER {
-                return Err(ConfigError::Invalid(
-                    "runtime policy revision exhausted".into(),
-                ));
-            }
-            snapshot.revision += 1;
-            let previous_proxy = snapshot.policy.network_proxy.clone();
-            update(&mut snapshot.policy);
-            if !maka_agent_facts::configuration::policy::network_update::same_route(
-                &previous_proxy,
-                &snapshot.policy.network_proxy,
-            ) {
-                crate::network::invalidate_tests(connection)?;
-            }
-            write(connection, &snapshot)?;
-            Ok(RuntimePolicyMutationResult::Committed {
-                revision: snapshot.revision,
-            })
+            update(connection, expected_revision, change)
         })
         .await
     }
 }
 
+fn update(
+    connection: &Connection,
+    expected_revision: u64,
+    change: impl FnOnce(&mut RuntimePolicy),
+) -> Result<RuntimePolicyMutationResult> {
+    revision(expected_revision, false).map_err(ConfigError::Invalid)?;
+    let mut snapshot = read(connection)?;
+    if snapshot.revision != expected_revision {
+        return Ok(RuntimePolicyMutationResult::RevisionConflict {
+            expected_revision,
+            actual_revision: snapshot.revision,
+        });
+    }
+    if snapshot.revision == MAX_SAFE_INTEGER {
+        return Err(ConfigError::Invalid(
+            "runtime policy revision exhausted".into(),
+        ));
+    }
+    snapshot.revision += 1;
+    let previous_proxy = snapshot.policy.network_proxy.clone();
+    change(&mut snapshot.policy);
+    if !maka_agent_facts::configuration::policy::network_update::same_route(
+        &previous_proxy,
+        &snapshot.policy.network_proxy,
+    ) {
+        crate::network::invalidate_tests(connection)?;
+    }
+    write(connection, &snapshot)?;
+    Ok(RuntimePolicyMutationResult::Committed {
+        revision: snapshot.revision,
+    })
+}
+
 pub(crate) fn write(connection: &Connection, snapshot: &RuntimePolicySnapshot) -> Result<()> {
     snapshot.validate().map_err(ConfigError::Invalid)?;
     let document = serde_json::to_string(snapshot)?;
-    connection.execute("INSERT INTO runtime_policy(singleton, document) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET document = excluded.document", rusqlite::params![document])?;
+    // Snapshot validation above limits revisions to JavaScript-safe integers.
+    let revision = snapshot.revision as i64;
+    connection.execute(
+        "INSERT INTO runtime_policy(singleton, document, memory_epoch) VALUES (1, ?1, ?2)
+         ON CONFLICT(singleton) DO UPDATE SET document=excluded.document, memory_epoch=CASE
+           WHEN runtime_policy.document->>'$.policy.memory.enabled' <> excluded.document->>'$.policy.memory.enabled'
+           THEN ?3 ELSE runtime_policy.memory_epoch END",
+        rusqlite::params![document, if snapshot.policy.memory.enabled { 0 } else { revision }, revision],
+    )?;
     Ok(())
 }
 

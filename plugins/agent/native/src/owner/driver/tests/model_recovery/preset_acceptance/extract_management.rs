@@ -87,7 +87,7 @@ fn proposal(quote: &str) -> String {
     json!({"candidates":[{"body":FACT,"quote":quote,"source":0}]}).to_string()
 }
 
-async fn extraction_attempts(
+pub(super) async fn extraction_attempts(
     client: &HostClient,
     session: &Value,
     operation: Uuid,

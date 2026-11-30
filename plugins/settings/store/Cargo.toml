@@ -38,6 +38,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+tokio.workspace = true
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -48,7 +49,6 @@ zstd.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true
 
 [[test]]
 name = "integration"

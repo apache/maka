@@ -108,28 +108,63 @@ pub struct Guard {
     pub cut: HistoryCut,
     pub after: u64,
     pub background_steering_basis: Option<maka_sandbox::workspace::PermissionBasis>,
+    pub automatic: Option<AutomaticSource>,
 }
 
-impl Guard {
-    pub fn check(&self, c: &Connection) -> Result<(), StoreError> {
-        crate::recall::checked_source_range(c, &self.cut.owner, &self.cut, self.after)?;
-        let backend: Option<Option<String>> = c.query_row(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomaticSource {
+    pub(super) permission_basis: PermissionBasis,
+    pub(super) epoch: u64,
+}
+
+impl AutomaticSource {
+    fn permits(&self, admitted: &RunSpec, queued: Option<&QueueEntry>, kind: &str) -> bool {
+        use maka_agent_facts::memory::MemoryAdmission::{Disabled, Enabled};
+        let Some(queued) = queued.map(|entry| &entry.request.spec) else {
+            return false;
+        };
+        // A steering message freezes its own grant, even when its ordinary host Run predates it.
+        let ordinary = matches!(admitted.memory_admission, Enabled | Disabled);
+        ordinary
+            && (kind == "step_prepared" || admitted.automatic_memory_epoch == Some(self.epoch))
+            && queued.automatic_memory_epoch == Some(self.epoch)
+            && admitted.permission_basis == self.permission_basis
+            && queued.permission_basis == self.permission_basis
+            && admitted.allowed_tools.is_none()
+            && queued.allowed_tools.is_none()
+            && admitted.workspace == queued.workspace
+    }
+}
+
+pub(super) fn eligible_session(
+    c: &Connection,
+    owner: &maka_agent_facts::durable::RunOwner,
+    session: &str,
+) -> Result<bool, StoreError> {
+    let backend: Option<Option<String>> = c.query_row(
             "SELECT s.configuration->>'$.backend.kind' FROM session_control s JOIN session_creations r ON r.session_id=s.id
              WHERE s.id=?1 AND r.ready=1 AND r.visible=1 AND s.archived=0
              AND coalesce(s.configuration->>'incognito',0)=0
              AND s.configuration->>'parentSessionId' IS NULL AND s.configuration->>'tools' IS NULL
              AND NOT EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=?2 AND r.session=s.id)
              AND NOT EXISTS(SELECT 1 FROM session_retirements WHERE session_id=s.id AND remove_session=1)",
-            params![self.cut.session, serde_json::to_string(&self.cut.owner)?], |r| r.get(0)).optional()?;
-        let model = match backend {
-            None => false,
-            Some(Some(kind)) => kind == "model",
-            Some(None) => matches!(
-                crate::store::latest_message_backend(c, &self.cut.owner, &self.cut.session)?,
-                None | Some((_, maka_agent_facts::durable::BackendSpec::Model { .. }))
-            ),
-        };
-        if !model || self.after > self.cut.through_sequence {
+            params![session, serde_json::to_string(owner)?], |r| r.get(0)).optional()?;
+    Ok(match backend {
+        None => false,
+        Some(Some(kind)) => kind == "model",
+        Some(None) => matches!(
+            crate::store::latest_message_backend(c, owner, session)?,
+            None | Some((_, BackendSpec::Model { .. }))
+        ),
+    })
+}
+
+impl Guard {
+    pub fn check(&self, c: &Connection) -> Result<(), StoreError> {
+        crate::recall::checked_source_range(c, &self.cut.owner, &self.cut, self.after)?;
+        if !eligible_session(c, &self.cut.owner, &self.cut.session)?
+            || self.after > self.cut.through_sequence
+        {
             return Err(invalid("memory extraction source changed"));
         }
         Ok(())
@@ -212,6 +247,13 @@ impl Guard {
                 .map_err(rusqlite::Error::from)?
                 .map(serde_json::from_str)
                 .transpose()?;
+            if self
+                .automatic
+                .as_ref()
+                .is_some_and(|authorization| !authorization.permits(&spec, queue.as_ref(), &kind))
+            {
+                continue;
+            }
             let indexed_digest = row
                 .get_ref(15)?
                 .as_str_or_null()
@@ -403,6 +445,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn automatic_evidence_requires_the_original_queue_epoch_and_permission() {
+        use crate::queue::{Placement, PreparedRequest, RequestId};
+        let (mut admitted, _) = crate::store::stop_tests::spec();
+        admitted.memory_admission = maka_agent_facts::memory::MemoryAdmission::Disabled;
+        admitted.automatic_memory_epoch = Some(2);
+        let authorization = AutomaticSource {
+            permission_basis: admitted.permission_basis,
+            epoch: 2,
+        };
+        let mut entry = QueueEntry {
+            request: PreparedRequest {
+                id: RequestId("request".into()),
+                message_id: "message".into(),
+                spec: admitted.clone(),
+                source: admitted.input.clone(),
+                resources: admitted.input.clone(),
+                required_tools: Default::default(),
+            },
+            placement: Placement::Followup,
+        };
+        assert!(!authorization.permits(&admitted, None, "run_admitted"));
+        assert!(authorization.permits(&admitted, Some(&entry), "run_admitted"));
+        admitted.automatic_memory_epoch = None;
+        assert!(authorization.permits(&admitted, Some(&entry), "step_prepared"));
+        assert!(!authorization.permits(&admitted, Some(&entry), "run_admitted"));
+        admitted.memory_admission = maka_agent_facts::memory::MemoryAdmission::Excluded;
+        assert!(!authorization.permits(&admitted, Some(&entry), "step_prepared"));
+        admitted.memory_admission = maka_agent_facts::memory::MemoryAdmission::Disabled;
+        admitted.automatic_memory_epoch = Some(2);
+        entry.request.spec.automatic_memory_epoch = Some(1);
+        assert!(!authorization.permits(&admitted, Some(&entry), "step_prepared"));
+        assert!(!authorization.permits(&admitted, Some(&entry), "run_admitted"));
+        entry.request.spec.automatic_memory_epoch = Some(2);
+        entry.request.spec.permission_basis.binding.permission_epoch += 1;
+        assert!(!authorization.permits(&admitted, Some(&entry), "run_admitted"));
+    }
+
+    #[test]
     fn frozen_range_rechecks_the_effective_message_backend() {
         use maka_agent_facts::durable::{BackendSpec, RunId, Trigger};
         let db = Connection::open_in_memory().unwrap();
@@ -454,6 +534,7 @@ mod tests {
             cut: crate::session_history::capture_at(&db, &owner, "chat", Some(0)).unwrap(),
             after: 0,
             background_steering_basis: None,
+            automatic: None,
         };
         assert!(guard.check(&db).is_err());
         admit(3, model.clone(), message("second"));
@@ -521,6 +602,7 @@ mod tests {
             cut: crate::session_history::capture_at(&db, &owner, "chat", None).unwrap(),
             after: 0,
             background_steering_basis: None,
+            automatic: None,
         };
         let page = Page {
             max_text_bytes: 1024,

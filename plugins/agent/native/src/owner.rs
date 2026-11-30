@@ -141,6 +141,7 @@ struct CapturedRun {
     background: Option<ScheduledTarget>,
     background_sandbox_ceiling: Option<maka_sandbox::Sandbox>,
     internal_bindings: Arc<BTreeMap<String, Option<String>>>,
+    automatic_memory_epoch: Option<u64>,
     memory_admission: maka_agent_facts::memory::MemoryAdmission,
     memory: Option<Arc<MemoryProjection>>,
     behavior: Option<SystemPrompt>,
@@ -454,6 +455,14 @@ impl Owner {
             settings.goals = false;
             settings.scheduled_tasks = false;
             settings.bot = false;
+            let agent = maka_agent_api::contract::contract();
+            let services = context.services();
+            settings.tools.retain(|tool| {
+                tool.method != "requestMemoryExtraction"
+                    || !services
+                        .binding(&tool.target)
+                        .is_ok_and(|binding| binding.contract() == &agent)
+            });
         }
         let prefix = maka_agent_authority::session_namespace(
             &persistence.source().state_domain,
@@ -1398,11 +1407,24 @@ impl Owner {
             basis.allowed_tools.as_deref(),
             editing,
         );
-        Ok(if basis.model.is_some() {
+        let mut excluded = Vec::new();
+        if basis.model.is_none() {
+            excluded.push(compaction::TOOL);
+        }
+        if basis.automatic_memory_epoch.is_none() {
+            excluded.extend(self.memory_extraction_tool_names());
+        }
+        Ok(if excluded.is_empty() {
             selected
         } else {
-            selected.excluding(&[compaction::TOOL])
+            selected.excluding(&excluded)
         })
+    }
+    fn memory_extraction_tool_names(&self) -> impl Iterator<Item = &str> {
+        self.tool_basis
+            .iter()
+            .filter(|tool| tool.requests_memory_extraction)
+            .map(crate::tools::SelectedTool::name)
     }
     fn select_catalog_tools(
         &self,
