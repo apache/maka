@@ -23,7 +23,7 @@
 use futures_util::StreamExt as _;
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::host::Client as HostClient;
-use nsh_updater::install::{Installation, Staged};
+use nsh_updater::install::Staged;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::ffi::OsString;
@@ -36,7 +36,7 @@ use std::{
 use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 
-pub use nsh_updater::install::Staged as StagedUpdate;
+pub use nsh_updater::install::{Installation, Staged as StagedUpdate};
 
 /// Application identifier shared across desktop bundles and `latest.json`.
 pub const APP_ID: &str = "org.apache.maka.desktop";
@@ -204,6 +204,18 @@ pub fn accepts_version(channel: Channel, version: &str) -> bool {
         Channel::Release => parsed.pre.is_empty(),
         Channel::Nightly => parsed.pre.as_str().starts_with("nightly."),
     }
+}
+
+/// Returns `true` when both strings parse as SemVer versions and `candidate`
+/// is strictly newer than `current`.
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    let (Ok(candidate), Ok(current)) = (
+        semver::Version::parse(candidate),
+        semver::Version::parse(current),
+    ) else {
+        return false;
+    };
+    candidate > current
 }
 
 /// Resolves the self-updatable installation directory for `exe`.
@@ -536,6 +548,26 @@ pub async fn stage(installation: Installation, archive: PathBuf) -> Result<Stage
         .map_err(Error::from)
 }
 
+/// Drops `old_staged` before unpacking and verifying `archive` beside
+/// `installation` on a blocking thread.
+///
+/// `nsh-updater` stages one update per process under `.nsh-updater-staged-<pid>-<name>`,
+/// so dropping the previous `Staged` after `stage()` would delete the newly staged
+/// directory.
+pub async fn replace_stage(
+    old_staged: Staged,
+    installation: Installation,
+    archive: PathBuf,
+) -> Result<Staged, Error> {
+    tokio::task::spawn_blocking(move || {
+        drop(old_staged);
+        installation.stage(&archive)
+    })
+    .await
+    .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+    .map_err(Error::from)
+}
+
 /// Swaps a verified staged update into place off the async executor.
 pub async fn finish(staged: Staged) -> Result<PathBuf, Error> {
     finish_with_guard(staged, ()).await
@@ -834,6 +866,29 @@ mod tests {
     }
 
     #[test]
+    fn newer_version_uses_semver_ordering() {
+        assert!(is_newer_version(
+            "0.2.0-nightly.20261121.10",
+            "0.2.0-nightly.20261121.9"
+        ));
+        assert!(is_newer_version(
+            "0.2.0-nightly.20261122.1",
+            "0.2.0-nightly.20261121.99"
+        ));
+        assert!(is_newer_version("0.2.1", "0.2.0"));
+        assert!(!is_newer_version(
+            "0.2.0-nightly.20261121.1",
+            "0.2.0-nightly.20261121.1"
+        ));
+        assert!(!is_newer_version(
+            "0.2.0-nightly.20261121.1",
+            "0.2.0-nightly.20261121.2"
+        ));
+        assert!(!is_newer_version("not-a-version", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "not-a-version"));
+    }
+
+    #[test]
     fn nightly_config_requires_public_key_and_targets_nightly_tag() {
         let missing = BuildInfo {
             channel: Channel::Nightly,
@@ -1074,6 +1129,67 @@ mod tests {
         assert_eq!(
             std::fs::read(installed.join("maka")).unwrap(),
             b"#!/bin/sh\necho new-cli\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replace_stage_drops_previous_before_staging_newer_archive() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fn make_archive(path: &Path, shell_body: &[u8], cli_body: &[u8]) {
+            let file = std::fs::File::create(path).unwrap();
+            let encoder = GzEncoder::new(file, Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            for (name, bytes) in [
+                ("maka/maka-desktop-shell", shell_body),
+                ("maka/maka", cli_body),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder.append_data(&mut header, name, bytes).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("maka");
+        std::fs::create_dir_all(&installed).unwrap();
+        let exe = installed.join("maka-desktop-shell");
+        std::fs::write(&exe, b"#!/bin/sh\necho v0\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(installed.join("maka"), b"#!/bin/sh\necho v0-cli\n").unwrap();
+        std::fs::set_permissions(
+            installed.join("maka"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let archive_v1 = temp.path().join("maka-v1.tar.gz");
+        make_archive(
+            &archive_v1,
+            b"#!/bin/sh\necho v1\n",
+            b"#!/bin/sh\necho v1-cli\n",
+        );
+        let archive_v3 = temp.path().join("maka-v3.tar.gz");
+        make_archive(
+            &archive_v3,
+            b"#!/bin/sh\necho v3\n",
+            b"#!/bin/sh\necho v3-cli\n",
+        );
+
+        let install = Installation::directory(&installed, &exe).unwrap();
+        let staged_v1 = stage(install.clone(), archive_v1).await.unwrap();
+        let staged_v3 = replace_stage(staged_v1, install, archive_v3).await.unwrap();
+        let replaced_exe = finish(staged_v3).await.unwrap();
+        assert_eq!(replaced_exe, exe);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho v3\n");
+        assert_eq!(
+            std::fs::read(installed.join("maka")).unwrap(),
+            b"#!/bin/sh\necho v3-cli\n"
         );
     }
 
