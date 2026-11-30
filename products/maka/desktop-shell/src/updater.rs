@@ -35,7 +35,8 @@ use tokio::{
 use uuid::Uuid;
 
 const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(8);
-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const NIGHTLY_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const RELEASE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -66,8 +67,23 @@ pub(crate) struct Snapshot {
 struct State {
     #[cfg(target_os = "macos")]
     desktop_restarting: bool,
+    refresh_in_flight: bool,
     snapshot: Snapshot,
     staged: Option<StagedUpdate>,
+}
+
+impl State {
+    fn is_ready_older_than(&self, candidate_version: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.desktop_restarting {
+            return false;
+        }
+        self.snapshot.status == Status::Ready
+            && self.staged.is_some()
+            && self.snapshot.available.as_ref().is_some_and(|staged| {
+                maka_updater::is_newer_version(candidate_version, &staged.version)
+            })
+    }
 }
 
 struct SwapState {
@@ -144,6 +160,18 @@ impl Drop for TempFileGuard {
     }
 }
 
+struct RefreshGuard(Arc<Controller>);
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refresh_in_flight = false;
+    }
+}
+
 pub(crate) struct Controller {
     info: BuildInfo,
     root: PathBuf,
@@ -154,6 +182,7 @@ pub(crate) struct Controller {
     runtime: Handle,
     swap: Arc<SwapFence>,
     shutdown: watch::Sender<bool>,
+    refresh_cancel: watch::Sender<u64>,
     downloads: Mutex<DownloadSlot>,
     state: Mutex<State>,
 }
@@ -180,6 +209,7 @@ impl Controller {
             error: None,
         };
         let (shutdown, _) = watch::channel(false);
+        let (refresh_cancel, _) = watch::channel(0u64);
         let controller = Arc::new(Self {
             info,
             root,
@@ -190,6 +220,7 @@ impl Controller {
             runtime: runtime.clone(),
             swap: SwapFence::new(),
             shutdown,
+            refresh_cancel,
             downloads: Mutex::new(DownloadSlot {
                 closing: false,
                 active: None,
@@ -197,6 +228,7 @@ impl Controller {
             state: Mutex::new(State {
                 #[cfg(target_os = "macos")]
                 desktop_restarting: false,
+                refresh_in_flight: false,
                 snapshot,
                 staged: None,
             }),
@@ -211,7 +243,11 @@ impl Controller {
                     _ = tokio::time::sleep(INITIAL_CHECK_DELAY) => {}
                 }
                 background.check(false).await;
-                let mut interval = tokio::time::interval(CHECK_INTERVAL);
+                let check_every = match background.info.channel {
+                    Channel::Nightly => NIGHTLY_CHECK_INTERVAL,
+                    Channel::Dev | Channel::Release => RELEASE_CHECK_INTERVAL,
+                };
+                let mut interval = tokio::time::interval(check_every);
                 interval.tick().await;
                 loop {
                     tokio::select! {
@@ -220,8 +256,11 @@ impl Controller {
                         _ = interval.tick() => {}
                     }
                     let snapshot = background.snapshot();
-                    let can_recheck = matches!(snapshot.status, Status::Idle | Status::UpToDate)
-                        || (snapshot.status == Status::Available && !snapshot.can_install);
+                    let can_recheck = matches!(
+                        snapshot.status,
+                        Status::Idle | Status::UpToDate | Status::Ready
+                    ) || (snapshot.status == Status::Available
+                        && !snapshot.can_install);
                     if can_recheck {
                         background.check(false).await;
                     }
@@ -269,31 +308,81 @@ impl Controller {
         if self.info.channel == Channel::Dev {
             return self.snapshot();
         }
-        {
+        let refresh = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(
-                guard.snapshot.status,
-                Status::Checking | Status::Downloading | Status::Ready | Status::Installing
-            ) {
-                return guard.snapshot.clone();
+            if guard.snapshot.status == Status::Ready {
+                if guard.refresh_in_flight {
+                    return guard.snapshot.clone();
+                }
+                let Some(staged_version) = guard
+                    .snapshot
+                    .available
+                    .as_ref()
+                    .map(|available| available.version.clone())
+                else {
+                    return guard.snapshot.clone();
+                };
+                guard.refresh_in_flight = true;
+                Some((
+                    staged_version,
+                    RefreshGuard(Arc::clone(self)),
+                    self.refresh_cancel.subscribe(),
+                ))
+            } else {
+                if matches!(
+                    guard.snapshot.status,
+                    Status::Checking | Status::Downloading | Status::Installing
+                ) {
+                    return guard.snapshot.clone();
+                }
+                guard.snapshot.status = Status::Checking;
+                guard.snapshot.error = None;
+                let snapshot = guard.snapshot.clone();
+                drop(guard);
+                self.emit(&snapshot);
+                None
             }
-            guard.snapshot.status = Status::Checking;
-            guard.snapshot.error = None;
-            let snapshot = guard.snapshot.clone();
-            drop(guard);
-            self.emit(&snapshot);
-        }
+        };
 
         let result = maka_updater::check(&self.info)
             .await
             .map_err(|error| error.to_string());
         let can_install = matches!(&result, Ok(Some(_))) && maka_updater::can_install();
+        if let Some((staged_version, refresh_guard, cancel)) = refresh {
+            if !cancel.has_changed().unwrap_or(true)
+                && let Some(newer) = self.plan_ready_refresh(&staged_version, result, can_install)
+            {
+                let _ = self.spawn_refresh_download(newer, refresh_guard, cancel);
+            }
+            return self.snapshot();
+        }
         let (snapshot, auto_download) =
             self.apply_check_result(result, can_install, user_initiated);
         if let Some(available) = auto_download {
             let _ = self.spawn_download(available, user_initiated);
         }
         snapshot
+    }
+
+    fn plan_ready_refresh(
+        &self,
+        staged_version: &str,
+        result: Result<Option<AvailableUpdate>, String>,
+        can_install: bool,
+    ) -> Option<AvailableUpdate> {
+        let Ok(Some(available)) = result else {
+            return None;
+        };
+        if !can_install || !maka_updater::is_newer_version(&available.version, staged_version) {
+            return None;
+        }
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let still_stale = guard.snapshot.status == Status::Ready
+            && guard.staged.is_some()
+            && guard.snapshot.available.as_ref().is_some_and(|staged| {
+                maka_updater::is_newer_version(&available.version, &staged.version)
+            });
+        still_stale.then_some(available)
     }
 
     fn apply_check_result(
@@ -404,6 +493,19 @@ impl Controller {
         let downloader = Arc::clone(self);
         self.spawn_download_task(async move {
             downloader.perform_download(available, user_initiated).await
+        })
+    }
+
+    fn spawn_refresh_download(
+        self: &Arc<Self>,
+        available: AvailableUpdate,
+        refresh_guard: RefreshGuard,
+        cancel: watch::Receiver<u64>,
+    ) -> Option<oneshot::Receiver<Result<Snapshot, String>>> {
+        let downloader = Arc::clone(self);
+        self.spawn_download_task(async move {
+            let _refresh_guard = refresh_guard;
+            downloader.perform_refresh_download(available, cancel).await
         })
     }
 
@@ -545,6 +647,116 @@ impl Controller {
         }))
     }
 
+    async fn perform_refresh_download(
+        self: &Arc<Self>,
+        available: AvailableUpdate,
+        cancel: watch::Receiver<u64>,
+    ) -> Result<Snapshot, String> {
+        let Ok(installation) = maka_updater::current_installation() else {
+            return Ok(self.snapshot());
+        };
+        if !installation.can_install() {
+            return Ok(self.snapshot());
+        }
+
+        let download_dir = std::env::temp_dir().join("maka-updates");
+        self.perform_refresh_download_with(
+            available,
+            download_dir,
+            cancel,
+            move |archive| async move {
+                maka_updater::stage(installation, archive)
+                    .await
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .await
+    }
+
+    async fn perform_refresh_download_with<S, Fut>(
+        self: &Arc<Self>,
+        available: AvailableUpdate,
+        download_dir: PathBuf,
+        mut cancel: watch::Receiver<u64>,
+        stage: S,
+    ) -> Result<Snapshot, String>
+    where
+        S: FnOnce(PathBuf) -> Fut,
+        Fut: Future<Output = Result<StagedUpdate, String>>,
+    {
+        let mut shutdown = self.shutdown.subscribe();
+        if *shutdown.borrow() || cancel.has_changed().unwrap_or(true) {
+            return Ok(self.snapshot());
+        }
+
+        // Keep the existing Ready update intact across both download and staging;
+        // each stage() unpacks into its own scratch directory so any failure leaves
+        // the previously staged build installable.
+        let download_result = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|&closed| closed) => {
+                return Ok(self.snapshot());
+            }
+            _ = cancel.changed() => {
+                return Ok(self.snapshot());
+            }
+            result = maka_updater::download(&available, &download_dir, |_| {}) => result,
+        };
+        let archive = match download_result {
+            Ok(path) => path,
+            Err(_) => return Ok(self.snapshot()),
+        };
+        let mut archive_guard = TempFileGuard::new(archive.clone());
+        let still_needed = !*shutdown.borrow()
+            && !cancel.has_changed().unwrap_or(true)
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_ready_older_than(&available.version);
+        if !still_needed {
+            let _ = tokio::fs::remove_file(&archive).await;
+            archive_guard.disarm();
+            return Ok(self.snapshot());
+        }
+
+        let staged_result = stage(archive.clone()).await;
+        let _ = tokio::fs::remove_file(&archive).await;
+        archive_guard.disarm();
+        let new_staged = match staged_result {
+            Ok(staged) => staged,
+            Err(_) => return Ok(self.snapshot()),
+        };
+
+        if *shutdown.borrow() || cancel.has_changed().unwrap_or(true) {
+            let _ = tokio::task::spawn_blocking(move || drop(new_staged)).await;
+            return Ok(self.snapshot());
+        }
+
+        let (snapshot, replaced, unused) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_ready_older_than(&available.version) {
+                let old_staged = guard.staged.replace(new_staged);
+                guard.snapshot.available = Some(available);
+                guard.snapshot.progress = None;
+                guard.snapshot.error = None;
+                (guard.snapshot.clone(), old_staged, None)
+            } else {
+                (guard.snapshot.clone(), None, Some(new_staged))
+            }
+        };
+
+        if let Some(unused) = unused {
+            let _ = tokio::task::spawn_blocking(move || drop(unused)).await;
+            return Ok(snapshot);
+        }
+        self.emit(&snapshot);
+        if let Some(old_staged) = replaced {
+            let _ = tokio::task::spawn_blocking(move || drop(old_staged)).await;
+        }
+        Ok(snapshot)
+    }
+
     fn fail_download(&self, user_initiated: bool, message: &str, read_only: bool) {
         if read_only {
             self.update_snapshot(|state| {
@@ -615,12 +827,12 @@ impl Controller {
             self.emit(&snapshot);
             staged
         };
+        self.refresh_cancel
+            .send_modify(|generation| *generation += 1);
 
         // Confirm the staged directory is still intact on disk before stopping the Host.
-        if let Ok(staged_dir) = maka_updater::current_staged_dir()
-            && !staged_dir.is_dir()
-        {
-            drop(staged);
+        if !staged.scratch_dir().is_dir() {
+            let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
             let message =
                 "Staged update files are no longer on disk; please download the update again."
                     .to_owned();
@@ -727,7 +939,7 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use super::{Controller, DownloadSlot, Snapshot, State, Status, SwapFence};
+    use super::{Controller, DownloadSlot, RefreshGuard, Snapshot, State, Status, SwapFence};
     use maka_updater::{AvailableUpdate, BuildInfo, Channel};
     use std::{
         path::PathBuf,
@@ -754,6 +966,7 @@ mod tests {
         let (updating_tx, _updating_rx) = watch::channel(false);
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
         let (shutdown, _) = watch::channel(false);
+        let (refresh_cancel, _) = watch::channel(0u64);
         let controller = Arc::new(Controller {
             info: BuildInfo {
                 channel,
@@ -769,6 +982,7 @@ mod tests {
             runtime: rt.handle().clone(),
             swap: SwapFence::new(),
             shutdown,
+            refresh_cancel,
             downloads: Mutex::new(DownloadSlot {
                 closing: false,
                 active: None,
@@ -776,6 +990,7 @@ mod tests {
             state: Mutex::new(State {
                 #[cfg(target_os = "macos")]
                 desktop_restarting: false,
+                refresh_in_flight: false,
                 snapshot: Snapshot {
                     channel,
                     current_version: "0.2.0-nightly.1".into(),
@@ -1051,5 +1266,245 @@ Connection: close
         // Once shutdown has closed admission, no late task may begin a new swap.
         assert!(fence.try_begin().is_none());
         fence.close_and_wait();
+    }
+
+    fn make_plain_tar(entry_name: &str, body: &[u8], mode: &[u8; 8]) -> Vec<u8> {
+        let mut header = [0u8; 512];
+        header[..entry_name.len()].copy_from_slice(entry_name.as_bytes());
+        header[100..108].copy_from_slice(mode);
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_field = format!("{:011o}\0", body.len());
+        header[124..136].copy_from_slice(size_field.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let cksum_field = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(cksum_field.as_bytes());
+
+        let mut tar = Vec::with_capacity(512 + body.len() + 1536);
+        tar.extend_from_slice(&header);
+        tar.extend_from_slice(body);
+        let pad = (512 - (body.len() % 512)) % 512;
+        tar.resize(tar.len() + pad + 1024, 0);
+        tar
+    }
+
+    fn setup_ready_controller(
+        version: &str,
+        initial_body: &[u8],
+        staged_body: &[u8],
+    ) -> (
+        tokio::runtime::Runtime,
+        Arc<Controller>,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        maka_updater::Installation,
+    ) {
+        let (rt, controller) = test_controller(Channel::Nightly);
+        let root_tmp =
+            std::env::temp_dir().join(format!("maka-updater-refresh-{}", Uuid::new_v4()));
+        let installed = root_tmp.join("maka");
+        let download_dir = root_tmp.join("downloads");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::create_dir_all(&download_dir).unwrap();
+        let exe = installed.join("maka.exe");
+        std::fs::write(&exe, initial_body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let v1_archive = root_tmp.join("maka-v1.tar");
+        std::fs::write(
+            &v1_archive,
+            make_plain_tar("maka/maka.exe", staged_body, b"0000755\0"),
+        )
+        .unwrap();
+        let installation = maka_updater::Installation::directory(&installed, &exe).unwrap();
+        let staged = rt
+            .block_on(maka_updater::stage(installation.clone(), v1_archive))
+            .unwrap();
+        {
+            let mut guard = controller.state.lock().unwrap();
+            guard.staged = Some(staged);
+            guard.refresh_in_flight = true;
+            guard.snapshot.status = Status::Ready;
+            guard.snapshot.available = Some(AvailableUpdate {
+                version: version.into(),
+                notes: None,
+                url: format!("https://example.invalid/maka-{version}.tar.gz"),
+                sha256: None,
+                size: Some(2048),
+            });
+        }
+        (rt, controller, root_tmp, download_dir, exe, installation)
+    }
+
+    fn serve_payload_once(rt: &tokio::runtime::Runtime, payload: Vec<u8>) -> std::net::SocketAddr {
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut req = [0u8; 1024];
+                    let _ = stream.read(&mut req).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&payload).await;
+                    let _ = stream.flush().await;
+                }
+            });
+            addr
+        })
+    }
+
+    #[test]
+    fn ready_refresh_replaces_staged_update_with_latest_and_finishes_cleanly() {
+        let (rt, controller, root_tmp, download_dir, exe, installation) = setup_ready_controller(
+            "0.2.0-nightly.20261121.1",
+            b"#!/bin/sh\necho v0\n",
+            b"#!/bin/sh\necho v1\n",
+        );
+        let v1_scratch = controller
+            .state
+            .lock()
+            .unwrap()
+            .staged
+            .as_ref()
+            .unwrap()
+            .scratch_dir()
+            .to_path_buf();
+
+        let payload = make_plain_tar("maka/maka.exe", b"#!/bin/sh\necho v3\n", b"0000755\0");
+        let addr = serve_payload_once(&rt, payload.clone());
+        let v3 = AvailableUpdate {
+            version: "0.2.0-nightly.20261121.3".into(),
+            notes: None,
+            url: format!("http://{addr}/maka-0.2.0-nightly.20261121.3.tar.gz"),
+            sha256: Some("28f8116e34139ba162fa331156a8e9f86071fff8c375bc7cb5bbae0b2df7bae9".into()),
+            size: Some(payload.len() as u64),
+        };
+
+        let cancel = controller.refresh_cancel.subscribe();
+        let guard = RefreshGuard(Arc::clone(&controller));
+        let refreshed = rt
+            .block_on(async {
+                let _guard = guard;
+                controller
+                    .perform_refresh_download_with(
+                        v3,
+                        download_dir.clone(),
+                        cancel,
+                        move |archive| async move {
+                            maka_updater::stage(installation, archive)
+                                .await
+                                .map_err(|error| error.to_string())
+                        },
+                    )
+                    .await
+            })
+            .expect("refresh download and stage should succeed");
+
+        assert_eq!(refreshed.status, Status::Ready);
+        assert_eq!(
+            refreshed.available.as_ref().map(|u| u.version.as_str()),
+            Some("0.2.0-nightly.20261121.3")
+        );
+        assert!(
+            !v1_scratch.exists(),
+            "superseded v1 scratch should be dropped"
+        );
+        assert!(!controller.state.lock().unwrap().refresh_in_flight);
+        assert!(
+            std::fs::read_dir(&download_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .next()
+                .is_none(),
+            "downloaded archive should be removed after staging"
+        );
+
+        let staged_v3 = controller
+            .state
+            .lock()
+            .unwrap()
+            .staged
+            .take()
+            .expect("v3 should be staged");
+        let replaced = rt.block_on(maka_updater::finish(staged_v3)).unwrap();
+        assert_eq!(replaced, exe);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho v3\n");
+        let _ = std::fs::remove_dir_all(&root_tmp);
+    }
+
+    #[test]
+    fn ready_refresh_stage_failure_keeps_earlier_staged_update_installable() {
+        let (rt, controller, root_tmp, download_dir, exe, installation) = setup_ready_controller(
+            "0.2.0-nightly.20261121.1",
+            b"#!/bin/sh\necho v0\n",
+            b"#!/bin/sh\necho v1\n",
+        );
+
+        // Valid tar with matching SHA-256, but no runnable executable inside, so
+        // staging fails after download verification on every platform.
+        let bad_payload = make_plain_tar("maka/README.txt", b"not runnable\n", b"0000644\0");
+        let addr = serve_payload_once(&rt, bad_payload.clone());
+        let bad_v3 = AvailableUpdate {
+            version: "0.2.0-nightly.20261121.3".into(),
+            notes: None,
+            url: format!("http://{addr}/maka-0.2.0-nightly.20261121.3.tar.gz"),
+            sha256: Some("4e1cc50126ebb0c02db1447d7fd23216a99bb9dfb7ff0575ca436bafd927baad".into()),
+            size: Some(bad_payload.len() as u64),
+        };
+
+        let cancel = controller.refresh_cancel.subscribe();
+        let guard = RefreshGuard(Arc::clone(&controller));
+        let snapshot = rt
+            .block_on(async {
+                let _guard = guard;
+                controller
+                    .perform_refresh_download_with(
+                        bad_v3,
+                        download_dir.clone(),
+                        cancel,
+                        move |archive| async move {
+                            maka_updater::stage(installation, archive)
+                                .await
+                                .map_err(|error| error.to_string())
+                        },
+                    )
+                    .await
+            })
+            .expect("failed stage during refresh should stay quiet");
+
+        assert_eq!(snapshot.status, Status::Ready);
+        assert_eq!(
+            snapshot.available.as_ref().map(|u| u.version.as_str()),
+            Some("0.2.0-nightly.20261121.1")
+        );
+        assert!(snapshot.error.is_none());
+        assert!(!controller.state.lock().unwrap().refresh_in_flight);
+
+        // The previously staged v1 update must still be intact on disk and installable.
+        let staged_v1 = controller
+            .state
+            .lock()
+            .unwrap()
+            .staged
+            .take()
+            .expect("v1 staged update must remain available");
+        assert!(staged_v1.scratch_dir().is_dir());
+        let replaced = rt.block_on(maka_updater::finish(staged_v1)).unwrap();
+        assert_eq!(replaced, exe);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho v1\n");
+        let _ = std::fs::remove_dir_all(&root_tmp);
     }
 }
