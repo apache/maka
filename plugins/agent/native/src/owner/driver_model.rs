@@ -150,7 +150,7 @@ fn dynamic_context_section(view: &RunView) -> String {
     )
 }
 
-pub(super) fn render_system_text(system: Option<&str>, view: &RunView) -> String {
+fn render_system_text(system: Option<&str>, view: &RunView) -> String {
     let mut rendered = system.unwrap_or_default().to_owned();
     if !rendered.is_empty() {
         rendered.push_str("\n\n");

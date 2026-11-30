@@ -381,9 +381,7 @@ impl DriverModel {
                 .ok_or_else(|| unsupported("frozen-main-options"))?;
             let settings=PromptSettings{operation:frozen.operation,codex:context.as_ref().and_then(|context|context.codex.as_ref()),language:frozen.language,provider:&model.provider,options:&provider_options,context_window:context.as_ref().and_then(|context|context.model_context_window),tool_choice:frozen.tool_choice};
             let definitions:Vec<_>=bound.definitions.into_iter().map(Arc::new).collect();
-            let no_notifications = provenance
-                .get("notifications")
-                .is_none_or(|v| v.is_null() || v.as_array().is_none_or(Vec::is_empty));
+            let no_notifications = frozen.notifications.is_empty();
             let no_compaction_request = provenance
                 .get("compactionRequest")
                 .is_none_or(Value::is_null);
@@ -433,26 +431,24 @@ impl DriverModel {
                 }
             };
             let no_observed_on_current = current_purpose != ModelPurpose::Main
-                || view
-                    .current_attempt
-                    .is_none_or(|id| view.attempts.get(&id).is_none_or(|a| a.observed == 0));
-            let pending_prompt_prefix = if use_dispatch
-                && !cut_off
+                || !view
+                    .attempts
+                    .values()
+                    .any(|a| a.step == current && a.observed > 0);
+            let pending_prompt_prefix = if !cut_off
                 && producer == view.run
                 && view.run == self.execution.run_id
                 && view.terminal.is_none()
                 && view.cells.is_empty()
                 && view.external.is_none()
                 && view.replans.is_empty()
-                && request.steering.is_empty()
-                && no_notifications
-                && no_compaction_request
                 && no_observed_on_current
+                && frozen.operation == ModelOperation::Inference
+                && summary_capture.current_revision > 0
                 && capture.current_revision >= summary_capture.current_revision
-                && !builder.has_media()
             {
                 let seeded = self
-                    .snapshot_compacted_prompt_prefix(
+                    .build_compacted_prompt_prefix(
                         &reader,
                         view,
                         &model,
@@ -460,10 +456,9 @@ impl DriverModel {
                         frozen.operation,
                         baseline,
                         &checkpoint,
+                        compacted,
                         &capture,
                         summary_capture.current_revision,
-                        rendered_dispatch.as_ref().expect("checked").as_str(),
-                        &builder,
                     )
                     .await;
                 match seeded {
@@ -764,9 +759,9 @@ impl DriverModel {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Compacted adoption prefix snapshot captures the exact adopted baseline, covered cut, and replay state"
+        reason = "Compacted adoption prefix builds directly from checkpoint material and semantic replay to capture"
     )]
-    async fn snapshot_compacted_prompt_prefix(
+    async fn build_compacted_prompt_prefix(
         &self,
         reader: &HistorySource<'_>,
         view: &RunView,
@@ -775,10 +770,9 @@ impl DriverModel {
         operation: ModelOperation,
         baseline: &ContentRef,
         checkpoint: &str,
+        compacted: &CompactedContext,
         capture: &RequestSource,
         covered_through: u64,
-        rendered_system: &str,
-        builder: &preparation::PromptBuilder,
     ) -> Result<
         Option<maka_capabilities::model_preparation::ResidentCache<replay_cache::StepPromptPrefix>>,
         RunError,
@@ -789,25 +783,7 @@ impl DriverModel {
         }
         let mut system = self.cached_spec_system(view).await?;
         resolve_input_skills(&self.state, view, &input, &mut system).await?;
-        if render_system_text(system.as_ref().map(|v| v.text.as_str()), view) != rendered_system {
-            return Ok(None);
-        }
-        let cached_recorded = self
-            .replay_cache
-            .prompt_prefix
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|cached| {
-                cached.read(|prev| {
-                    (prev.run == view.run
-                        && prev.source.current_revision <= capture.current_revision)
-                        .then(|| (prev.recorded.clone(), prev.source.current_revision))
-                })
-            })
-            .flatten();
-        let (base_recorded, scan_from) =
-            cached_recorded.unwrap_or_else(|| (recovered::RecordedInputs::default(), 0));
+        let (base_recorded, scan_from) = (recovered::RecordedInputs::default(), 0);
         let capture_view = if capture.current_revision == view.revision {
             std::borrow::Cow::Borrowed(view)
         } else {
@@ -815,135 +791,120 @@ impl DriverModel {
             capped.revision = capture.current_revision;
             std::borrow::Cow::Owned(capped)
         };
-        let recorded = if scan_from < capture.current_revision {
-            self.recorded_inputs_from(
+        let mut seed_builder = preparation::PromptBuilder::new(
+            self.preparation_io()?,
+            self.resources.clone(),
+            &self.cancellation,
+        )
+        .await?;
+        let result = async {
+            self.append_pinned(&mut seed_builder).await?;
+            self.append_compacted_material(
                 reader,
-                &capture_view,
-                covered_through,
-                scan_from,
-                base_recorded,
-                &Default::default(),
-                None,
+                view.run,
+                compacted,
+                target,
+                view.spec.language,
+                &mut seed_builder,
             )
-            .await?
-        } else {
-            base_recorded
-        };
-        if !recorded.cells.is_empty() || !recorded.unfinished_provider_calls.is_empty() {
-            return Ok(None);
-        }
-        let mut allowed_attempts = std::collections::BTreeSet::new();
-        let mut last_emitted_attempt = None;
-        let mut reasoning_seen = std::collections::BTreeSet::new();
-        if covered_through < capture.current_revision {
-            let mut after = covered_through;
-            while after < capture.current_revision {
-                let page = self.replay_history(reader, &capture_view, after).await?;
-                if page.is_empty() {
-                    break;
-                }
-                for fact in &page {
-                    after = fact.revision;
-                    match &fact.fact {
-                        Fact::ModelAttemptPrepared { attempt, step } => {
-                            if recorded.step_purposes.get(step) == Some(&ModelPurpose::Main) {
-                                allowed_attempts.insert(*attempt);
-                            }
-                        }
-                        Fact::ModelObserved { attempt, part, .. }
-                            if allowed_attempts.contains(attempt) =>
-                        {
-                            if matches!(
-                                part,
-                                ModelPart::Text {
-                                    text_kind: maka_agent_facts::model::TextKind::Thinking,
-                                    ..
-                                }
-                            ) {
-                                reasoning_seen.insert(*attempt);
-                            } else {
-                                last_emitted_attempt = Some(*attempt);
-                            }
-                        }
-                        Fact::ModelClosed {
-                            attempt,
-                            outcome,
-                            protocol,
-                            ..
-                        } if reasoning_seen.contains(attempt)
-                            && *outcome == maka_agent_facts::accounting::Outcome::Success
-                            && protocol.get("finishReason")
-                                != Some(&json!(
-                                    maka_agent_facts::model::ModelFinishReason::Length
-                                )) =>
-                        {
-                            last_emitted_attempt = Some(*attempt);
-                        }
-                        _ => {}
-                    }
-                }
+            .await?;
+            let mut ignored_system = None;
+            let (replayed_tail, recorded, allowed_attempts) = self
+                .semantic_tail_from(
+                    target,
+                    reader,
+                    &capture_view,
+                    None,
+                    model.supports_vision,
+                    &mut ignored_system,
+                    &mut seed_builder,
+                    covered_through,
+                    scan_from,
+                    covered_through,
+                    base_recorded,
+                    None,
+                    std::collections::BTreeSet::new(),
+                    replay::FailureNote::Include,
+                    None,
+                )
+                .await?;
+            if !replayed_tail.cells.is_empty()
+                || replayed_tail.compaction_request.is_some()
+                || !recorded.cells.is_empty()
+                || !recorded.unfinished_provider_calls.is_empty()
+                || view.attempts.iter().any(|(id, a)| {
+                    allowed_attempts.contains(id)
+                        && a.closed.is_none()
+                        && !(a.interrupted.is_some()
+                            && a.cleanup
+                                == maka_plugin_core::operation::OperationCleanup::Confirmed)
+                })
+                || !view.tools.values().all(|t| {
+                    t.accepted.is_some()
+                        || t.prohibited_before_host.is_some()
+                        || matches!(t.decision, Some(ToolDecision::Rejected { .. }))
+                })
+                || seed_builder.has_media()
+            {
+                return Ok(None);
             }
+            let Some(prompt_bytes) = seed_builder.prefix_snapshot_bytes().await else {
+                return Ok(None);
+            };
+            let target_digest = maka_agent_engine::digest(&(
+                target.model,
+                target.codex,
+                &model.provider.kind,
+                operation,
+                false,
+            ))?;
+            let estimated_bytes = replay_cache::StepPromptPrefix::estimated_heap_bytes(
+                prompt_bytes,
+                capture,
+                &view.spec.input,
+                Some(baseline),
+                &target_digest,
+                system.as_ref(),
+                Some(checkpoint),
+                &recorded,
+                &allowed_attempts,
+            );
+            let Some(reservation) = self
+                .resources
+                .try_reserve_idle::<replay_cache::StepPromptPrefix>(estimated_bytes)
+            else {
+                return Ok(None);
+            };
+            let Some(prompt_state) = seed_builder.snapshot_prefix().await? else {
+                return Ok(None);
+            };
+            let next_prefix = replay_cache::StepPromptPrefix {
+                run: view.run,
+                control_version: view.control_version,
+                source: capture.clone(),
+                input_ref: view.spec.input.clone(),
+                baseline: Some(baseline.clone()),
+                covered_through,
+                target_digest,
+                supports_vision: model.supports_vision,
+                language: view.spec.language,
+                system,
+                previous_checkpoint_id: Some(checkpoint.to_owned()),
+                recorded,
+                allowed_attempts,
+                last_emitted_attempt: replayed_tail.last_emitted_attempt,
+                prompt: prompt_state,
+            };
+            Ok(reservation.commit(next_prefix))
         }
-        if view.attempts.iter().any(|(id, a)| {
-            allowed_attempts.contains(id)
-                && a.closed.is_none()
-                && !(a.interrupted.is_some()
-                    && a.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed)
-        }) || !view.tools.values().all(|t| {
-            t.accepted.is_some()
-                || t.prohibited_before_host.is_some()
-                || matches!(t.decision, Some(ToolDecision::Rejected { .. }))
-        }) {
-            return Ok(None);
+        .await;
+        match seed_builder.close().await {
+            Ok(()) => result,
+            Err(close) => Err(match result {
+                Ok(_) => self.cleanup.preparation_failed(close),
+                Err(error) => preparation::preparation_cleanup_error(error, close),
+            }),
         }
-        let Some(prompt_bytes) = builder.prefix_snapshot_bytes().await else {
-            return Ok(None);
-        };
-        let target_digest = maka_agent_engine::digest(&(
-            target.model,
-            target.codex,
-            &model.provider.kind,
-            operation,
-            false,
-        ))?;
-        let estimated_bytes = replay_cache::StepPromptPrefix::estimated_heap_bytes(
-            prompt_bytes,
-            capture,
-            &view.spec.input,
-            Some(baseline),
-            &target_digest,
-            system.as_ref(),
-            Some(checkpoint),
-            &recorded,
-            &allowed_attempts,
-        );
-        let Some(reservation) = self
-            .resources
-            .try_reserve_idle::<replay_cache::StepPromptPrefix>(estimated_bytes)
-        else {
-            return Ok(None);
-        };
-        let Some(prompt_state) = builder.snapshot_prefix().await? else {
-            return Ok(None);
-        };
-        let next_prefix = replay_cache::StepPromptPrefix {
-            run: view.run,
-            control_version: view.control_version,
-            source: capture.clone(),
-            input_ref: view.spec.input.clone(),
-            baseline: Some(baseline.clone()),
-            covered_through,
-            target_digest,
-            supports_vision: model.supports_vision,
-            language: view.spec.language,
-            system,
-            previous_checkpoint_id: Some(checkpoint.to_owned()),
-            recorded,
-            allowed_attempts,
-            last_emitted_attempt,
-            prompt: prompt_state,
-        };
-        Ok(reservation.commit(next_prefix))
     }
 }
 
