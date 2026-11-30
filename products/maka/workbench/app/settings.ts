@@ -1168,6 +1168,7 @@ export function createModelSettings(
   };
   const modelOverride = (
     current: ModelEditor,
+    options?: { omitInvalidLimits?: boolean },
   ):
     | { kind: 'valid'; value: ModelOverride }
     | { kind: 'invalid'; field: (typeof modelLimitFields)[number]['label'] } => {
@@ -1193,8 +1194,10 @@ export function createModelSettings(
     for (const { key, label } of modelLimitFields) {
       const state = states[key];
       if (state.kind === 'empty') delete value[key];
-      else if (state.kind === 'invalid') return { kind: 'invalid', field: label };
-      else value[key] = state.value;
+      else if (state.kind === 'invalid') {
+        if (options?.omitInvalidLimits) delete value[key];
+        else return { kind: 'invalid', field: label };
+      } else value[key] = state.value;
     }
     return { kind: 'valid', value };
   };
@@ -1248,7 +1251,7 @@ export function createModelSettings(
     const connectionId = editor()!.baseline!.target.connectionId;
     const generation = ++modelRead;
     const current = model()!;
-    const parsed = modelOverride(current);
+    const parsed = modelOverride(current, { omitInvalidLimits: true });
     modelLoading.set(false);
     const trimmedId = request.modelId.trim();
     if (
@@ -1291,15 +1294,27 @@ export function createModelSettings(
     if (current && !busy()) {
       const identityChanged =
         (change.id !== undefined && change.id !== current.id) || change.catalogModel !== undefined;
+      const capacityChanged =
+        change.limits !== undefined &&
+        (change.limits.contextWindow !== current.limits.contextWindow ||
+          change.limits.inputLimit !== current.limits.inputLimit);
       const refresh =
         identityChanged ||
         change.thinkingLevels !== undefined ||
         change.defaultThinkingLevel !== undefined ||
         change.limits !== undefined;
+      // Clear override-derived defaults (inputLimit, compactionThreshold) while keeping
+      // catalog-inherited defaults (contextWindow, label, thinkingLevels) to avoid flicker
+      // and prevent stale capacity clamping while resolveModel refreshes.
+      const defaults = identityChanged
+        ? null
+        : capacityChanged && current.defaults
+          ? { ...current.defaults, inputLimit: null, compactionThreshold: null }
+          : current.defaults;
       model.set({
         ...current,
         ...change,
-        defaults: identityChanged ? null : current.defaults,
+        defaults,
         effective: change.id !== undefined && change.id !== current.id ? null : current.effective,
       });
       if (refresh) void loadModelMetadata(modelAction());

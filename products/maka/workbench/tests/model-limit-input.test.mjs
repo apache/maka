@@ -209,13 +209,38 @@ test('limit conflict detection and 90% compaction suggestion combine typed overr
     { compactionThreshold: 'exceeds_capacity' },
   );
 
-  // Invalid contextWindow does not spuriously compare inputLimit against stale default contextWindow
+  // Invalid contextWindow does not spuriously compare inputLimit or compactionThreshold against stale defaults
   assert.deepEqual(
     findModelLimitConflicts(
       parseModelLimitStates({ ...emptyLimits, contextWindow: 'abc', inputLimit: '200k' }),
       { contextWindow: 128000, inputLimit: 128000 },
     ),
     {},
+  );
+  assert.equal(
+    effectiveInputCapacity(parseModelLimitStates({ ...emptyLimits, contextWindow: '1.' }), {
+      contextWindow: 128000,
+      inputLimit: 128000,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    findModelLimitConflicts(
+      parseModelLimitStates({
+        ...emptyLimits,
+        contextWindow: '1.',
+        compactionThreshold: '150k',
+      }),
+      { contextWindow: 128000, inputLimit: 128000 },
+    ),
+    {},
+  );
+  assert.equal(
+    suggestedCompactionThreshold(parseModelLimitStates({ ...emptyLimits, contextWindow: '1.' }), {
+      contextWindow: 128000,
+      inputLimit: 128000,
+    }),
+    null,
   );
 
   // Suggested 90% threshold
@@ -484,4 +509,94 @@ test('createModelSettings validates duplicate IDs, limit conflicts, and saves sh
     },
   });
   assert.equal(owner.modelProblems().inputLimit?.key, 'Input limit cannot exceed context window.');
+
+  // Typing an intermediate invalid contextWindow (e.g. "1." on the way to "1.5M") must not fall back
+  // to defaults.inputLimit and spuriously flag compactionThreshold.
+  owner.changeModel({
+    limits: {
+      contextWindow: '1.',
+      inputLimit: '',
+      maxOutputTokens: '',
+      compactionThreshold: '150k',
+    },
+  });
+  assert.ok(owner.modelProblems().contextWindow);
+  assert.equal(owner.modelProblems().compactionThreshold, undefined);
+  await settled();
+  assert.ok(owner.modelProblems().contextWindow);
+  assert.equal(owner.modelProblems().compactionThreshold, undefined);
+
+  // Raising contextWindow on a custom model clears override-derived defaults immediately and still
+  // refreshes resolveModel even when an unrelated limit field (maxOutputTokens) is temporarily invalid.
+  owner.editModel({ ...owner.action(), id: null });
+  owner.changeModel({ id: 'custom-v2' });
+  await settled();
+  owner.changeModel({
+    limits: {
+      contextWindow: '64k',
+      inputLimit: '',
+      maxOutputTokens: '',
+      compactionThreshold: '',
+    },
+  });
+  await settled();
+  assert.equal(owner.model().defaults?.inputLimit, 64000);
+  owner.changeModel({
+    limits: {
+      contextWindow: '200k',
+      inputLimit: '',
+      maxOutputTokens: '16kb',
+      compactionThreshold: '180k',
+    },
+  });
+  assert.equal(owner.model().defaults?.inputLimit, null);
+  assert.equal(owner.model().defaults?.compactionThreshold, null);
+  assert.ok(owner.modelProblems().maxOutputTokens);
+  assert.equal(owner.modelProblems().compactionThreshold, undefined);
+  await settled();
+  assert.equal(owner.model().defaults?.inputLimit, 200000);
+  assert.equal(owner.modelProblems().compactionThreshold, undefined);
+  owner.changeModel({
+    limits: {
+      contextWindow: '',
+      inputLimit: '',
+      maxOutputTokens: '16kb',
+      compactionThreshold: '',
+    },
+  });
+  assert.equal(owner.model().defaults?.inputLimit, null);
+  await settled();
+  assert.equal(owner.model().defaults?.inputLimit, null);
+
+  // Raising contextWindow on a catalog model saved with a lowered contextWindow (64k on 128k gpt-4.1)
+  // keeps defaults.contextWindow intact while clearing stale defaults.inputLimit immediately.
+  owner.editModel({ ...owner.action(), id: 'gpt-4.1' });
+  await settled();
+  owner.changeModel({
+    limits: {
+      contextWindow: '64k',
+      inputLimit: '',
+      maxOutputTokens: '',
+      compactionThreshold: '',
+    },
+  });
+  await owner.saveModel(owner.modelAction());
+  owner.editModel({ ...owner.action(), id: 'gpt-4.1' });
+  await settled();
+  assert.equal(owner.model().defaults?.contextWindow, 128000);
+  assert.equal(owner.model().defaults?.inputLimit, 64000);
+  owner.changeModel({
+    limits: {
+      contextWindow: '200k',
+      inputLimit: '',
+      maxOutputTokens: '',
+      compactionThreshold: '180k',
+    },
+  });
+  assert.equal(owner.model().defaults?.contextWindow, 128000);
+  assert.equal(owner.model().defaults?.inputLimit, null);
+  assert.equal(owner.modelProblems().compactionThreshold, undefined);
+  await settled();
+  assert.equal(owner.model().defaults?.inputLimit, 200000);
+  assert.equal(owner.modelProblems().compactionThreshold, undefined);
 });

@@ -85,7 +85,6 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
   const suggestedCompaction = () => {
     const current = model();
     if (current.limits.compactionThreshold.trim() !== '') return null;
-    if (current.originalId !== null && current.defaults?.compactionThreshold != null) return null;
     const problems = owner.modelProblems();
     if (problems.contextWindow || problems.inputLimit) return null;
     const suggested = suggestedCompactionThreshold(limitStates(), current.defaults);

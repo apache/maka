@@ -2595,6 +2595,29 @@ mod tests {
         assert!(app.screen().enabled("label:Save model").unwrap());
         app.press("label:Save model").unwrap();
         app.wait_for("label:Edit model custom-v1").unwrap();
+
+        // Editing an existing model with blank compaction threshold stably shows Use 90%
+        // after resolveModel completes (no flash-then-disappear) and raising contextWindow
+        // immediately recalculates the 90% suggestion without stale inputLimit clamping.
+        app.press("label:Edit model gpt-4.1").unwrap();
+        app.wait_for("text:Use 90% (115,200)").unwrap();
+        app.settle();
+        assert!(app.screen().matches("text:Use 90% (115,200)").unwrap());
+        app.type_text("label:Context window (tokens)", "64k")
+            .unwrap();
+        app.wait_for("text:Use 90% (57,600)").unwrap();
+        app.clear("label:Context window (tokens)").unwrap();
+        app.type_text("label:Context window (tokens)", "200k")
+            .unwrap();
+        app.wait_for("text:Use 90% (180,000)").unwrap();
+        app.press("label:Use 90% compaction threshold (180,000 tokens)")
+            .unwrap();
+        assert_eq!(
+            app.screen()
+                .input_text("label:Compaction threshold (tokens)")
+                .unwrap(),
+            Some("180000")
+        );
     }
 
     #[test]

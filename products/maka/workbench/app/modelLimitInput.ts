@@ -100,16 +100,18 @@ export function effectiveInputCapacity(
       : states.contextWindow.kind === 'empty'
         ? defaultContext
         : null;
-  // Treat an inherited default inputLimit as a separate ceiling when contextWindow is not
-  // overridden, or when the model explicitly defines a tighter input ceiling than its
-  // default context window.
+  // Treat an inherited default inputLimit as a separate ceiling when contextWindow is empty,
+  // or when the model explicitly defines a tighter input ceiling than its default context window.
+  // Invalid non-empty inputs never fall back to stale defaults.
   const inputLimit =
     states.inputLimit.kind === 'valid'
       ? states.inputLimit.value
       : states.inputLimit.kind === 'empty'
-        ? states.contextWindow.kind !== 'valid'
+        ? states.contextWindow.kind === 'empty'
           ? defaultInput
-          : defaultInput !== null && (defaultContext === null || defaultInput < defaultContext)
+          : states.contextWindow.kind === 'valid' &&
+              defaultInput !== null &&
+              (defaultContext === null || defaultInput < defaultContext)
             ? defaultInput
             : null
         : null;
