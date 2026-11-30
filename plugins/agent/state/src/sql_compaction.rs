@@ -152,17 +152,16 @@ impl Query for CountMatchingFailedProactiveSummaries {
         let main_request = request(c, self.run, self.main_step)?;
         let main_provenance: RequestContextEvidence =
             original(c, self.run, &main_request.provenance)?;
-        let namespace_id: Option<i64> = c
+        let (namespace_id, admission_sequence): (i64, i64) = c
             .prepare_cached(
-                "SELECT n.id FROM agent_run_specs s
-                 JOIN agent_namespaces n ON n.owner=s.owner AND n.session=s.session
-                 WHERE s.run=?1",
+                "SELECT n.id, r.admission_sequence
+                 FROM agent_runs r
+                 JOIN agent_namespaces n ON n.owner=r.owner AND n.session=r.session
+                 WHERE r.run=?1",
             )?
-            .query_row([self.run.to_string()], |row| row.get(0))
-            .optional()?;
-        let Some(namespace_id) = namespace_id else {
-            return Ok(0);
-        };
+            .query_row([self.run.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+            .ok_or_else(|| invalid("proactive summary history namespace missing"))?;
         let mut statement = c.prepare_cached(
             "SELECT a.body
              FROM agent_session_history h INDEXED BY agent_session_history_kind
@@ -170,11 +169,16 @@ impl Query for CountMatchingFailedProactiveSummaries {
              WHERE h.namespace_id=?1
                AND h.kind='proactive_summary_prepared'
                AND h.run=?2
+               AND h.sequence>=?3
                AND (json_extract(a.body,'$.sourceFailure') IS NOT NULL
                     OR json_extract(a.body,'$.closed.outcome')='error')
              ORDER BY h.sequence DESC",
         )?;
-        let mut rows = statement.query(params![namespace_id, self.run.to_string()])?;
+        let mut rows = statement.query(params![
+            namespace_id,
+            self.run.to_string(),
+            admission_sequence
+        ])?;
         let mut count = 0u64;
         while let Some(row) = rows.next()? {
             let body: String = row.get(0)?;
