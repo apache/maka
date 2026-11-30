@@ -9401,6 +9401,205 @@ async fn failed_background_summary_is_prepared_again_on_the_next_step() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deterministic_422_background_summary_defers_in_soft_window_and_runs_foreground_at_hard_window()
+ {
+    use axum::{body::Body, http::StatusCode, response::IntoResponse};
+    use maka_agent_engine::{DriverExit, Engine, ports::Preparation};
+    use maka_agent_facts::accounting::Outcome;
+    use std::sync::atomic::AtomicUsize;
+
+    let mut rig = Rig::new().unwrap();
+    rig.model_overrides = json!({"llama3.2":{"compactionThreshold":1_900}});
+    let stop = CancellationToken::new();
+    let main_ready = Arc::new(tokio::sync::Notify::new());
+    let summaries = Arc::new(AtomicUsize::new(0));
+    let mains = Arc::new(AtomicUsize::new(0));
+    let listener =
+        tokio::net::TcpListener::from_std(rig.model_listener.try_clone().unwrap()).unwrap();
+    let (release, summary_posts, main_posts) =
+        (main_ready.clone(), summaries.clone(), mains.clone());
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |request: axum::extract::Request| {
+            let (release, summaries, mains) =
+                (release.clone(), summary_posts.clone(), main_posts.clone());
+            async move {
+                let bytes = axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                let request: Value = serde_json::from_slice(&bytes).unwrap();
+                let reply = |content: &str, finish: &str| {
+                    let chunk = |delta: Value, finish: Value| {
+                        format!(
+                            "data: {}
+
+",
+                            json!({
+                                "id":"bg-422","object":"chat.completion.chunk","created":1,"model":"llama3.2",
+                                "choices":[{"index":0,"delta":delta,"finish_reason":finish}]
+                            })
+                        )
+                    };
+                    let body = chunk(json!({"role":"assistant","content":content}), Value::Null)
+                        + chunk(json!({}), json!(finish)).as_str()
+                        + "data: [DONE]
+
+";
+                    ([("content-type", "text/event-stream")], Body::from(body)).into_response()
+                };
+                if request["tools"].as_array().is_none_or(Vec::is_empty) {
+                    summaries.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        json!({"error":{"message":"summary payload rejected"}}).to_string(),
+                    )
+                        .into_response();
+                }
+                match mains.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        // Hold first main until background 422 settles.
+                        release.notified().await;
+                        reply("Soft step 1.", "length")
+                    }
+                    1 => reply("Soft step 2.", "length"),
+                    _ => {
+                        // Push past declared window (1_900) to force foreground compaction.
+                        reply(&"Overflowing content. ".repeat(600), "length")
+                    }
+                }
+            }
+        }),
+    );
+    let shutdown = stop.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+    });
+    let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(30), async {
+        let session = rig.start().await?;
+        rig.assemble_model(
+            &session,
+            Budget {
+                tokens: None,
+                retries: 0,
+                deadline: None,
+            },
+            false,
+        )
+        .await?;
+        let driver = rig.driver.as_ref().unwrap();
+        let run = driver.access.execution().run_id;
+        rig.record_model_reply(Preparation::Initial, None).await?;
+        let view = driver.state.frontier(run).await?;
+        let mut main = driver
+            .model()?
+            .prepare_step(
+                &view,
+                Preparation::Initial,
+                driver,
+                PrepareStepFor::Publication,
+            )
+            .await?;
+        let body = ContentBlob::json(&main.request)?;
+        main.contents.push(body.clone());
+        rig.append(
+            vec![Fact::StepPrepared {
+                step: main.request.step,
+                request: body.reference().clone(),
+                adjudications: vec![],
+            }],
+            main.contents,
+        )
+        .await?;
+
+        let release_main = async {
+            let mut changes = driver.state.subscribe()?;
+            loop {
+                changes.borrow_and_update();
+                let view = driver.state.frontier(run).await?;
+                if let Some(background) = view.proactive_summary {
+                    let attempt = &view.attempts[&background];
+                    if attempt.cleanup == OperationCleanup::Confirmed
+                        && let Some(closed) = &attempt.closed
+                    {
+                        assert_eq!(closed.outcome, Outcome::Error);
+                        main_ready.notify_one();
+                        return Ok::<_, Box<dyn Error + Send + Sync>>(());
+                    }
+                }
+                changes.changed().await?;
+            }
+        };
+        let engine = Engine::new(driver.state.clone());
+        let drive = async {
+            let mut changes = driver.state.subscribe()?;
+            loop {
+                changes.borrow_and_update();
+                let exit = engine
+                    .drive(
+                        driver.access.claim().clone(),
+                        driver.clone(),
+                        CancellationToken::new(),
+                    )
+                    .await?;
+                if !matches!(exit, DriverExit::Waiting { .. }) {
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(exit);
+                }
+                changes.changed().await?;
+            }
+        };
+        let ((), exit) = tokio::try_join!(release_main, Box::pin(drive))?;
+        assert!(
+            matches!(
+                exit,
+                DriverExit::Terminal {
+                    terminal: Terminal::Failed,
+                    ..
+                }
+            ),
+            "{exit:?}"
+        );
+        // 3 main steps ran across soft window; only 1 background summary + 1 foreground hard-window
+        // summary were sent (no repeated 422 on intermediate soft-window steps).
+        assert_eq!(mains.load(Ordering::SeqCst), 3);
+        assert_eq!(summaries.load(Ordering::SeqCst), 2);
+        // Original 422 failure cause is preserved on the terminal foreground summary attempt.
+        let history = driver.state.history(run, 0, 256).await?;
+        let fg_closed = history
+            .iter()
+            .rev()
+            .find_map(|fact| match &fact.fact {
+                Fact::ModelClosed {
+                    outcome: Outcome::Error,
+                    protocol,
+                    ..
+                } => Some(protocol),
+                _ => None,
+            })
+            .ok_or("missing terminal 422 ModelClosed")?;
+        let failure: maka_agent_facts::context::ModelFailureProtocol =
+            serde_json::from_value(fg_closed.clone())?;
+        assert!(matches!(
+            failure.failure,
+            maka_model::ModelError::Http { status: 422, .. }
+        ));
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    }))
+    .catch_unwind()
+    .await;
+    stop.cancel();
+    main_ready.notify_one();
+    server.await.unwrap().unwrap();
+    let cleanup = rig.finish().await;
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    match result {
+        Ok(result) => result.expect("422 deferral test timed out").unwrap(),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_proactive_summary_with_active_model_wait_falls_back_to_foreground_compaction()
 {
     use maka_agent_engine::{DriverExit, Engine, ports::Preparation};

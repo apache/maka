@@ -115,6 +115,8 @@ pub struct RequestContextEvidence {
     pub resume_model: Option<crate::configuration::ModelSelection>,
     pub compaction_request: Option<crate::durable::ToolKey>,
     pub codex_preflight: Option<super::CodexPreflight>,
+    #[serde(default)]
+    pub route_identity: Option<String>,
     pub estimated_input_tokens: u64,
     pub breakdown: PreparedContextBreakdown,
     pub model_context: Option<ModelRequestContext>,

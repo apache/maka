@@ -530,6 +530,14 @@ impl Store {
             None => Ok(Default::default()),
         }
     }
+    pub async fn failed_model_attempts(
+        &self,
+        run: RunId,
+    ) -> Result<Vec<crate::fold::Attempt>, StoreError> {
+        self.data
+            .query(sql::compaction::FailedModelAttempts(run))
+            .await
+    }
     pub async fn previous_proactive_summary(
         &self,
         view: &RunView,

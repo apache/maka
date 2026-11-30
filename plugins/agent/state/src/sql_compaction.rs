@@ -99,6 +99,27 @@ fn compaction_options(
     Ok(CompactionOptions::from_input(&call.input)?)
 }
 
+pub(crate) struct FailedModelAttempts(pub RunId);
+
+impl Query for FailedModelAttempts {
+    type Output = Vec<Attempt>;
+
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let mut statement = c.prepare_cached(
+            "SELECT body FROM agent_attempts
+             WHERE run=?1
+               AND (json_extract(body,'$.sourceFailure') IS NOT NULL
+                    OR json_extract(body,'$.closed.outcome')='error')",
+        )?;
+        let rows = statement.query_map([self.0.to_string()], |row| row.get::<_, String>(0))?;
+        let mut attempts = Vec::new();
+        for body in rows {
+            attempts.push(serde_json::from_str(&body?)?);
+        }
+        Ok(attempts)
+    }
+}
+
 pub(crate) struct PreviousProactiveSummary(pub RunId, pub StepId);
 
 impl Query for PreviousProactiveSummary {

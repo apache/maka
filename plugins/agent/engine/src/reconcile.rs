@@ -79,10 +79,22 @@ pub(crate) fn cleanup_next(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProactiveDeferral {
+    DeterministicFailure,
+    RetryBackoff { not_before: UnixMillis },
+    RetryExhausted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompactionLevel {
     None,
     Fresh {
         prepare: bool,
+        adopt: bool,
+    },
+    Deferred {
+        reason: ProactiveDeferral,
+        origin: SummaryOrigin,
         adopt: bool,
     },
     Pending {
@@ -1412,18 +1424,32 @@ fn next_action(
             return wait(view, WaitReason::Model { attempt }, None, now);
         }
         match model.map(|model| model.compaction) {
-            Some(CompactionLevel::Fresh { adopt: true, .. })
-                if live.work.contains(&WorkKey::PrepareProactiveSummary) =>
-            {
+            Some(
+                CompactionLevel::Fresh { adopt: true, .. }
+                | CompactionLevel::Deferred { adopt: true, .. },
+            ) if live.work.contains(&WorkKey::PrepareProactiveSummary) => {
                 return Action::Idle;
             }
-            Some(CompactionLevel::Fresh { adopt: true, .. }) => {
+            Some(
+                CompactionLevel::Fresh { adopt: true, .. }
+                | CompactionLevel::Deferred { adopt: true, .. },
+            ) => {
                 return Action::Prepare(Preparation::Summary);
             }
             Some(CompactionLevel::Fresh {
                 prepare: true,
                 adopt: false,
             }) if !live.proactive_preparation_failed
+                && !live.work.contains(&WorkKey::PrepareProactiveSummary) =>
+            {
+                return Action::PrepareProactiveSummary;
+            }
+            Some(CompactionLevel::Deferred {
+                reason: ProactiveDeferral::RetryBackoff { not_before },
+                adopt: false,
+                ..
+            }) if now >= not_before
+                && !live.proactive_preparation_failed
                 && !live.work.contains(&WorkKey::PrepareProactiveSummary) =>
             {
                 return Action::PrepareProactiveSummary;
@@ -1661,7 +1687,10 @@ fn next_action(
                 && model.is_some_and(|model| {
                     model.request.as_ref().is_some_and(|request| {
                         request.accounting.purpose == maka_agent_facts::context::ModelPurpose::Main
-                            && matches!(model.compaction, CompactionLevel::Fresh { .. })
+                            && matches!(
+                                model.compaction,
+                                CompactionLevel::Fresh { .. } | CompactionLevel::Deferred { .. }
+                            )
                     })
                 })
             {
