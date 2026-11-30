@@ -105,7 +105,7 @@ function stressEvidence(spec, detail, receiptRevisions, failures) {
     // that call before the post-call disconnect and mock-ai accepted every receipt, advancing
     // without duplicating side effects is valid recovery.
     const settledAfterDisconnect = injected && emit === 'disconnect'
-      && detail.scenarioCompleted && completedSteps.has(step);
+      && detail.scenarioCompleted && receiptRevisions.has(fault.revision);
     const recovered = retried || settledAfterDisconnect;
     if (!recovered) failures.push('Transport fault ' + id + (injected ? ' was not recovered' : ' was not injected exactly once'));
     return { id, injected, recovered, settledWithoutReplay: !retried && settledAfterDisconnect };
@@ -120,7 +120,7 @@ function stressEvidence(spec, detail, receiptRevisions, failures) {
   const settledWithoutReplay = transport.filter(fault => fault.settledWithoutReplay).length;
   const counts = {
     injectedFaults: transport.filter(fault => fault.injected).length,
-    transportRetries: detail.transport_retries ?? transport.filter(fault => fault.recovered).length,
+    transportRetries: detail.transport_retries ?? transport.filter(fault => fault.recovered && !fault.settledWithoutReplay).length,
     toolErrorRecoveries: detail.tool_error_recoveries ?? toolErrors.filter(tool => tool.recovered).length,
   };
   if (!Number.isSafeInteger(counts.transportRetries)

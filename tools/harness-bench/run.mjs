@@ -180,7 +180,7 @@ async function prepareLane({ output, adapter, spec, origin, admin, repeat, laneI
     await admin.registerSession({
       ...identity, workspace: workspaceDir,
       launchMode: launchModeFor(adapter, spec.track),
-      ...(adapter.id === 'codex-app-server-ws' ? { credentialBinding: { unique_test_credential: apiKey } } : {}),
+      ...((adapter.id === 'codex-app-server-ws' || adapter.id === 'codex-app-server-codemode-ws') ? { credentialBinding: { unique_test_credential: apiKey } } : {}),
     });
     lane.registered = true;
     lane.context = {

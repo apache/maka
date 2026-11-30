@@ -583,12 +583,13 @@ const claude = adapter({
   },
 });
 
-async function configureCodex(ctx, lanes, ws) {
+async function configureCodex(ctx, lanes, ws, codeMode = false) {
   ctx.env.CODEX_HOME = join(ctx.isolatedDir, 'codex');
   const lines = [
     `model = ${toml(lanes[0].model)}`, 'model_provider = "bench_0"', 'check_for_update_on_startup = false',
     `model_context_window = ${millionTokenWindow}`, '[features]', 'plugins = false',
   ];
+  if (codeMode) lines.push('code_mode = true');
   for (const [index, lane] of lanes.entries()) {
     const key = 'OPENAI_API_KEY_' + index;
     ctx.env[key] = lane.apiKey;
@@ -624,12 +625,12 @@ function codexAdapter(ws) {
   });
 }
 
-function codexAppServerAdapter(ws) {
+function codexAppServerAdapter(ws, codeMode = false) {
   return adapter({
-    ...codexOptions, id: ws ? 'codex-app-server-ws' : 'codex-app-server-http',
+    ...codexOptions, id: `codex-app-server-${codeMode ? 'codemode-' : ''}${ws ? 'ws' : 'http'}`,
     protocol: ws ? websockets : responses, shared: native,
     async start(ctx, lanes) {
-      await configureCodex(ctx, lanes, ws);
+      await configureCodex(ctx, lanes, ws, codeMode);
     const providers = new Map(lanes.map(({ logicalLane }, index) => [logicalLane, 'bench_' + index]));
     const state = spawnDaemon(ctx.command, ['app-server', '--stdio', '--strict-config'], ctx, 'pipe');
     const { child, exited } = state;
@@ -1054,6 +1055,7 @@ const adapters = [
   refAgent, makaAdapter('maka-direct', false), makaAdapter('maka-codemode', true),
   makaAdapter('maka-codemode-python', true, undefined, { codeLanguage: 'python' }), claude,
   codexAdapter(true), codexAdapter(false), codexAppServerAdapter(true), codexAppServerAdapter(false),
+  codexAppServerAdapter(true, true), codexAppServerAdapter(false, true),
   opencodeAdapter('opencode-cold', both), opencodeAdapter('opencode-attach', both),
   piAdapter('pi', chat), piAdapter('pi-responses', responses), piAdapter('pi-responses-ws', websockets), piAdapter('pi-anthropic', anthropic),
   piDurableAdapter('pi-durable'), dim, dsh, zcode,

@@ -120,6 +120,7 @@ test('preflight reports all adapters and runs the version probe in isolated HOME
   const probes = JSON.parse(stdout);
   assert.deepEqual(probes.map(probe => probe.id), [
     'ref-agent', 'maka-direct', 'maka-codemode', 'maka-codemode-python', 'claude', 'codex-ws', 'codex-http', 'codex-app-server-ws', 'codex-app-server-http',
+    'codex-app-server-codemode-ws', 'codex-app-server-codemode-http',
     'opencode-cold', 'opencode-attach', 'pi', 'pi-responses', 'pi-responses-ws', 'pi-anthropic', 'pi-durable', 'dim', 'dsh', 'zcode',
     'kimi-openai', 'kimi-responses', 'kimi-anthropic',
     'maka-host-direct', 'maka-host-direct-responses-ws', 'maka-host-direct-anthropic',
@@ -609,6 +610,20 @@ test('chaos-storm recovers multi-wave poisoned transport faults across concurren
   assert.match(changed.failures.join('\n'), /turn-11\/1:Disconnect was not injected/);
   assert.match(changed.failures.join('\n'), /Insufficient transport retries: 5/);
   assert.match(changed.failures.join('\n'), /Unexpected tool error recovery count: 0/);
+  // A single exec survived the disconnect. Its next turn confirmed the receipt without a retry.
+  const settled = structuredClone(detail);
+  const fault = settled.items.find(item => item.faultId === 'turn-11/1:Disconnect');
+  settled.items = settled.items.filter(item => !(item.revision === fault.revision && item.retryReason));
+  settled.summary.attempts = settled.items.length;
+  settled.transport_retries = 5;
+  const reconcile = () => reconcileLaneResult({ laneConfig: lane, spec, sessionDetail: settled,
+    workspaceProof: { passed: true }, procResult: { code: 0, signal: null, termination: null } });
+  assert.equal(reconcile().success, true);
+  assert.equal(reconcile().chaos.transport.at(-1).settledWithoutReplay, true);
+  for (const item of settled.items) {
+    item.confirmedCallIds = item.confirmedCallIds.filter(id => Number(id.split('_').at(-2)) !== fault.revision);
+  }
+  assert.match(reconcile().failures.join('\n'), /turn-11\/1:Disconnect was not recovered/);
   await assertCleanServer(results);
 });
 

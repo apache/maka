@@ -245,6 +245,8 @@ pub struct NormalizedRequest {
     pub stream: bool,
     /// Stable key grouping turns belonging to the same logical conversation/session.
     pub session_key: String,
+    #[serde(skip)]
+    pub(crate) registered_harness: Option<String>,
     /// Byte length of the serialized request body (O(1) context-size signal).
     pub prompt_bytes: usize,
     #[serde(default)]
@@ -270,7 +272,41 @@ pub struct NormalizedRequest {
     pub raw_wire_bytes: Bytes,
 }
 
+// Dsh's default tool-result pruner replaces only the middle of the formatted result.
+pub(crate) fn dsh_pruned_result(value: &Value) -> Option<Value> {
+    fn prune(s: &str) -> Option<String> {
+        if s.len() <= 8192 || s.chars().nth(8192).is_none() {
+            return None;
+        }
+        let head = s.char_indices().nth(4096)?.0;
+        let tail = s.char_indices().rev().nth(1023)?.0;
+        Some(format!(
+            "{}\n\n[... tool result middle pruned ...]\n\n{}",
+            &s[..head],
+            &s[tail..]
+        ))
+    }
+    if let Some(s) = value.as_str() {
+        return prune(s).map(Value::String);
+    }
+    let [block] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    let text = prune(block["text"].as_str()?)?;
+    let mut block = block.clone();
+    block["text"] = Value::String(text);
+    Some(Value::Array(vec![block]))
+}
+
 impl NormalizedRequest {
+    pub(crate) fn harness_is(&self, family: &str) -> bool {
+        self.registered_harness.as_deref().is_some_and(|h| {
+            h == family
+                || h.strip_prefix(family)
+                    .is_some_and(|suffix| suffix.starts_with('-'))
+        })
+    }
+
     /// Extract a stable caller API key / bearer token identifier for per-key rate limiting.
     pub fn api_key(&self) -> &str {
         if let Some(k) = self.headers.get("x-api-key")
@@ -461,6 +497,7 @@ pub fn normalize_request(
         model,
         stream,
         session_key,
+        registered_harness: None,
         prompt_bytes,
         size_breakdown,
         options,

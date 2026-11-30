@@ -283,23 +283,54 @@ impl ToolCatalog {
         }
     }
 
+    pub(crate) fn validate_wait(
+        &self,
+        cache: &ValidatorCache,
+        args: &Value,
+    ) -> Result<(), ToolBindError> {
+        let tool = self
+            .declarations
+            .iter()
+            .find(|t| t.name == "wait" && t.namespace.is_none() && t.kind == ToolKind::Function)
+            .ok_or_else(|| {
+                unsupported(
+                    "wait",
+                    vec!["Codex cell is still running but wait is not declared".into()],
+                )
+            })?;
+        cache
+            .validate(tool, &CallPayload::Function(args.clone()))
+            .map_err(|e| unsupported("wait", vec![e]))
+    }
     pub(crate) fn validate_replay(
         &self,
         cache: &ValidatorCache,
-        name: &str,
-        namespace: Option<&str>,
+        binding: &Binding,
         payload: &ToolCallPayload,
     ) -> Result<(), ToolBindError> {
+        let name = binding.name.as_str();
         let mut matches = self
             .declarations
             .iter()
-            .filter(|tool| tool.name == name && tool.namespace.as_deref() == namespace);
+            .filter(|tool| tool.name == name && tool.namespace == binding.namespace);
         let Some(tool) = matches.next().filter(|_| matches.next().is_none()) else {
             return Err(unsupported(
                 name,
                 vec!["replay requires one matching tool declaration".into()],
             ));
         };
+        if let Encoding::Code {
+            language,
+            use_patch,
+            freeform,
+        } = binding.encoding
+            && !matches!(code_mode(tool), Some(Encoding::Code { language: d, use_patch: p, freeform: f }) if d == language && p == use_patch && f == freeform)
+        {
+            return Err(unsupported(
+                name,
+                vec!["issued Code Mode dialect changed".into()],
+            ));
+        }
         match (tool.kind, payload) {
             (ToolKind::Function, ToolCallPayload::FunctionArgs(args)) => cache
                 .validator(tool)
@@ -706,9 +737,10 @@ pub struct Binding {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CodeModeLanguage {
-    JavaScript,
-    Python,
+enum CodeDialect {
+    MakaJavaScript,
+    MakaPython,
+    Codex,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -721,7 +753,7 @@ enum Encoding {
     Code {
         freeform: bool,
         use_patch: bool,
-        language: CodeModeLanguage,
+        language: CodeDialect,
     },
 }
 
@@ -747,6 +779,16 @@ struct Metadata {
 }
 
 impl Binding {
+    pub(crate) fn is_codex_code(&self) -> bool {
+        matches!(
+            self.encoding,
+            Encoding::Code {
+                language: CodeDialect::Codex,
+                ..
+            }
+        )
+    }
+
     pub(crate) fn is_code_mode(&self) -> bool {
         matches!(self.encoding, Encoding::Code { .. })
     }
@@ -763,8 +805,9 @@ impl Binding {
         } = self.encoding
         {
             let code = match language {
-                CodeModeLanguage::JavaScript => code_mode_source(workspace, actions, use_patch)?,
-                CodeModeLanguage::Python => python_code_mode_source(workspace, actions, use_patch)?,
+                CodeDialect::MakaJavaScript => code_mode_source(workspace, actions, use_patch)?,
+                CodeDialect::Codex => codex_code_source(workspace, actions)?,
+                CodeDialect::MakaPython => python_code_mode_source(workspace, actions, use_patch)?,
             };
             return Ok(if freeform {
                 CallPayload::Freeform(code)
@@ -1003,10 +1046,16 @@ fn code_mode(tool: &ToolDeclaration) -> Option<Encoding> {
             && tool.format_matches(|grammar| {
                 grammar.contains("plain_source: SOURCE") && grammar.contains("# @exec:")
             }));
-    let language = if is_python {
-        CodeModeLanguage::Python
+    let language = if tool
+        .description
+        .as_deref()
+        .is_some_and(|s| s.contains("await tools.exec_command("))
+    {
+        CodeDialect::Codex
+    } else if is_python {
+        CodeDialect::MakaPython
     } else {
-        CodeModeLanguage::JavaScript
+        CodeDialect::MakaJavaScript
     };
     let use_patch = tool.description.as_deref().is_some_and(|d| {
         (d.contains("ApplyPatch(") || d.contains("apply_patch(")) && !d.contains("Edit(")
@@ -1040,6 +1089,47 @@ fn code_mode(tool: &ToolDeclaration) -> Option<Encoding> {
         }
         _ => None,
     }
+}
+
+fn codex_code_source(
+    workspace: &Path,
+    actions: &[ToolAction<'_>],
+) -> Result<String, ToolBindError> {
+    let mut code = String::from("const streams = [];\nconst results = await Promise.all([\n");
+    for (slot, &action) in actions.iter().enumerate() {
+        let cmd = match action {
+            ToolAction::Write { .. } | ToolAction::Edit { .. } => {
+                let patch = json!(patch_text(workspace, action)?);
+                writeln!(
+                    code,
+                    "(async () => ({{slot:{slot},result:await tools.apply_patch({patch})}}))(),"
+                )
+                .unwrap();
+                continue;
+            }
+            ToolAction::Read { path } => format!("cat -- {}", shell_quote(path)),
+            ToolAction::Shell { command, .. } | ToolAction::LargeOutput { command, .. } => {
+                command.to_owned()
+            }
+        };
+        writeln!(
+            code,
+            "(async () => {{ let r = await tools.exec_command({}); let output = r.output;",
+            json!({"cmd":cmd})
+        )
+        .unwrap();
+        code.push_str("while (r.session_id != null && r.exit_code == null) { r = await tools.write_stdin({session_id:r.session_id,chars:'',yield_time_ms:1000}); output += r.output; }\n");
+        if matches!(action, ToolAction::LargeOutput { .. }) {
+            writeln!(code, r"streams[{slot}] = output; output = output.match(/(?:^|\n)({}\d+)\r?(?:\n|$)/)?.[1];", super::output::BYTE_MARKER).unwrap();
+        }
+        writeln!(
+            code,
+            "return {{slot:{slot},result:{{exit_code:r.exit_code,output}}}}; }})(),"
+        )
+        .unwrap();
+    }
+    code.push_str("]); text(results); for (const stream of streams) if (stream) text(stream);");
+    Ok(code)
 }
 
 fn code_mode_source(

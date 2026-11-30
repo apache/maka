@@ -704,23 +704,49 @@ impl RequestClassifier {
             .or_else(|| self.model_aliases.get(&request.model).cloned());
 
         let system = request.system_text.as_deref().unwrap_or("");
-        let is_opencode = harness.is_some_and(|h| h == "opencode" || h.starts_with("opencode-"));
+        let family = |name: &str| {
+            harness.is_some_and(|id| {
+                id == name || id.strip_prefix(name).is_some_and(|s| s.starts_with('-'))
+            })
+        };
+        let is_opencode = family("opencode");
         let is_claude = harness
             .is_some_and(|h| h == "claude" || h == "claude-code" || h.starts_with("claude-"))
             && route.endpoint == AnthropicMessages;
-        let is_dim = harness.is_some_and(|h| h == "dim" || h.starts_with("dim-"));
-        let is_codex = harness.is_some_and(|h| h == "codex" || h.starts_with("codex-"));
+        let is_dim = family("dim");
+        let is_codex = family("codex");
         let last_user = request
             .messages
             .last()
             .filter(|msg| msg.role == NormalizedRole::User)
             .map_or("", |msg| msg.text.as_str());
 
+        let maka_summary = family("maka") && last_user.starts_with("Summarize the captured conversation above into a checkpoint handoff for the assistant that continues the work.");
+        let pi_summary = family("pi")
+            && system.starts_with("You are a context summarization assistant.")
+            && (last_user.starts_with("<conversation>") || (last_user.starts_with("# Conversation\n")
+                && last_user.contains("\n# Instructions\nThe messages above are earlier context from an ongoing conversation.")));
+        let dsh_summary = family("dsh")
+            && last_user.starts_with(
+                "You are now acting as a compaction engine for this AI coding assistant.",
+            );
+        let dim_summary = is_dim
+            && (system
+                .starts_with("You are producing a memory brief from your own execution history.")
+                || last_user.starts_with(
+                    "You are producing a memory brief from your own execution history.",
+                ));
+        if is_dim && (system.starts_with("You are reducing one chronological slice of your own execution history into a concise memory note.")
+            || last_user.starts_with("You are reducing one chronological slice of your own execution history into a concise memory note.")) {
+            return Side(SideKind::SummaryAux);
+        }
         let opencode_summary = is_opencode
-            && ((last_user
-                .starts_with("Provide a detailed prompt for continuing our conversation above.")
-                && last_user.contains("## Discoveries")
-                && last_user.contains("## Accomplished"))
+            && (last_user
+                == "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template."
+                || (last_user.starts_with(
+                    "Provide a detailed prompt for continuing our conversation above.",
+                ) && last_user.contains("## Discoveries")
+                    && last_user.contains("## Accomplished"))
                 || ((last_user.starts_with(
                     "You MUST summarize the conversation above into a structured summary",
                 ) || last_user
@@ -740,7 +766,14 @@ impl RequestClassifier {
                     "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM",
                 )
             });
-        if opencode_summary || claude_summary || codex_summary {
+        if maka_summary
+            || pi_summary
+            || dsh_summary
+            || dim_summary
+            || opencode_summary
+            || claude_summary
+            || codex_summary
+        {
             return Compact(CompactKind::ClientSummary);
         }
         if let Some(explicit) = explicit {
@@ -1416,6 +1449,58 @@ mod tests {
             classify("claude-code", Protocol::AnthropicMessages, body),
             RequestUse::Compact(CompactKind::AnthropicNative)
         );
+    }
+
+    #[test]
+    fn client_compactors_are_scoped_to_the_harness_and_instruction_role() {
+        let protocol = Protocol::OpenaiChatCompletions;
+        let compact = RequestUse::Compact(CompactKind::ClientSummary);
+        for (harness, system, user, expected) in [
+            (
+                "maka-host-codemode",
+                "",
+                "Summarize the captured conversation above into a checkpoint handoff for the assistant that continues the work.",
+                compact.clone(),
+            ),
+            (
+                "pi-durable-shared",
+                "You are a context summarization assistant.",
+                "<conversation>\nhistory\n</conversation>\n\n<previous-summary>old</previous-summary>",
+                compact.clone(),
+            ),
+            (
+                "dim-acp",
+                "You are reducing one chronological slice of your own execution history into a concise memory note.",
+                "history",
+                RequestUse::Side(SideKind::SummaryAux),
+            ),
+            (
+                "dim-acp",
+                "You are producing a memory brief from your own execution history.",
+                "notes",
+                compact.clone(),
+            ),
+            (
+                "dsh-acp",
+                "",
+                "You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE",
+                compact.clone(),
+            ),
+            (
+                "opencode-serve-api",
+                "",
+                "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template.",
+                compact,
+            ),
+        ] {
+            let mut body = json!({"messages":[{"role":"system","content":system},{"role":"user","content":user}],
+                "tools":[{"type":"function","function":{"name":"shell"}}]});
+            assert_eq!(classify(harness, protocol, body.clone()), expected);
+            assert_eq!(classify("other", protocol, body.clone()), RequestUse::Main);
+            body["messages"][1]["content"] = json!("Explain a summary of the edits.");
+            body["messages"][0]["content"] = json!("");
+            assert_eq!(classify(harness, protocol, body), RequestUse::Main);
+        }
     }
 
     #[test]

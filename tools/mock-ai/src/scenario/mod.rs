@@ -566,6 +566,7 @@ pub struct IssuedCall {
     pub call_id: String,
     pub item_id: String,
     pub tool_name: String,
+    transcript_args: Option<u64>,
     pub namespace: Option<String>,
     pub slots: Vec<usize>,
 }
@@ -699,6 +700,8 @@ pub struct ScenarioRequest<'a> {
     pub receipts: &'a [ToolReceipt<'a>],
     pub checkpoint: Option<CheckpointReceipt<'a>>,
     pub tool_choice: &'a Value,
+    dsh_history: bool,
+    opencode_history: bool,
     pub allow_parallel_tools: bool,
     pub native_compaction: bool,
     /// Tool named by an explicit client-side argument correction.
@@ -715,6 +718,8 @@ impl<'a> ScenarioRequest<'a> {
             receipts: &[],
             checkpoint: None,
             tool_choice: &Value::Null,
+            dsh_history: false,
+            opencode_history: false,
             allow_parallel_tools: true,
             native_compaction: protocol.is_responses(),
             argument_rejection: None,
@@ -765,8 +770,9 @@ struct SessionData {
     by_request: HashMap<RequestKey, Revision>,
     by_response: HashMap<String, Revision>,
     by_call: HashMap<String, (Revision, usize)>,
-    accepted: HashMap<String, u64>,
+    accepted: HashMap<String, (u64, Option<u64>)>,
     checkpoints: HashMap<String, (Revision, String, CompactionMode)>,
+    delivered_summary: Option<String>,
     audit: ScenarioAudit,
 }
 
@@ -777,7 +783,13 @@ pub(crate) struct ScenarioAudit {
     pub large_output_verified: u64,
 }
 
+struct CellObservation {
+    id: String,
+    polls: u32,
+}
+
 struct Publication {
+    cell: Option<CellObservation>,
     decision: Arc<IssuedDecision>,
     attempt: u32,
     runner_observation: Option<RunnerObservation>,
@@ -797,6 +809,7 @@ impl Default for SessionData {
             by_call: HashMap::new(),
             accepted: HashMap::new(),
             checkpoints: HashMap::new(),
+            delivered_summary: None,
             audit: ScenarioAudit::default(),
         }
     }
@@ -1021,7 +1034,7 @@ impl ScenarioEngine {
         ));
         let boundary = digest(&request.turn_boundary);
         loop {
-            let proposal = session.inner.lock().unwrap().propose(
+            let mut proposal = session.inner.lock().unwrap().propose(
                 session,
                 &request,
                 &receipts,
@@ -1030,7 +1043,11 @@ impl ScenarioEngine {
             )?;
 
             let mut verified_outputs = 0;
-            for receipt in &proposal.receipts {
+            for receipt in &mut proposal.receipts {
+                if request.dsh_history {
+                    receipt.pruned = crate::protocol::dsh_pruned_result(receipt.receipt.result)
+                        .map(|value| digest(&(&value, receipt.receipt.evidence)));
+                }
                 verified_outputs += self
                     .check_receipt(session, &receipt.decision, receipt.slot, receipt.receipt)
                     .await?;
@@ -1092,12 +1109,14 @@ impl ScenarioEngine {
                     }
                     .into());
                 }
-                for event in &plan.events {
+                let PlanKind::Tools(bindings) = &committed.decision.recipe.kind else {
+                    unreachable!()
+                };
+                for (event, &index) in plan.events.iter().zip(&committed.outstanding) {
                     if let TurnEvent::ToolCall(call) = event {
                         catalog.validate_replay(
                             &self.validators,
-                            &call.name,
-                            call.namespace.as_deref(),
+                            &bindings[index],
                             call.payload.as_ref().expect("typed scenario payload"),
                         )?;
                     }
@@ -1300,6 +1319,13 @@ impl ScenarioEngine {
             call_id: format!("call_{}_{}_{}", session.id_scope, revision.0, index),
             item_id: format!("fc_{}_{}_{}", session.id_scope, revision.0, index),
             tool_name: name.into(),
+            transcript_args: plan
+                .as_ref()
+                .filter(|_| request.opencode_history)
+                .and_then(|p| match &p[index] {
+                    CallPayload::Function(args) => Some(digest(args)),
+                    _ => None,
+                }),
             namespace: namespace.map(str::to_owned),
             slots,
         };
@@ -1470,7 +1496,33 @@ impl ScenarioEngine {
         }
 
         let code_mode = matches!(&decision.recipe.kind, PlanKind::Tools(bindings) if bindings[index].is_code_mode());
-        let code_results = if code_mode {
+        let codex_code = matches!(&decision.recipe.kind, PlanKind::Tools(bindings) if bindings[index].is_codex_code());
+        let code_results = if codex_code {
+            let parts = receipt
+                .result
+                .as_array()
+                .filter(|p| {
+                    p.first()
+                        .and_then(|v| v["text"].as_str())
+                        .is_some_and(|s| s.starts_with("Script completed\n"))
+                })
+                .ok_or_else(|| fail("expected completed Codex exec".into()))?;
+            let rows = parts
+                .get(1)
+                .and_then(|v| v["text"].as_str())
+                .and_then(|s| {
+                    let payload =
+                        if s.starts_with("Warning: truncated output (original token count: ") {
+                            s.split_once("\n\n")?.1
+                        } else {
+                            s
+                        };
+                    serde_json::from_str::<Vec<Value>>(payload.lines().next()?).ok()
+                })
+                .filter(|rows| rows.len() == call.slots.len())
+                .ok_or_else(|| fail("invalid Codex slot receipts".into()))?;
+            Some(Cow::Owned(rows))
+        } else if code_mode {
             let results = code_results_from(receipt.result, call.slots.len())
                 .ok_or_else(|| fail("missing Code Mode results".into()))?;
             if results.len() != call.slots.len() {
@@ -1501,7 +1553,27 @@ impl ScenarioEngine {
             {
                 return Err(fail(format!("slot {slot}: tool reported failure")));
             }
+            if codex_code
+                && matches!(action, Action::WriteFile { .. } | Action::EditFile { .. })
+                && !result.as_object().is_some_and(|obj| obj.is_empty())
+            {
+                return Err(fail(format!(
+                    "slot {slot}: invalid Codex apply_patch receipt"
+                )));
+            }
+            if codex_code
+                && matches!(
+                    action,
+                    Action::Shell { .. } | Action::LargeOutput { .. } | Action::ReadFile { .. }
+                )
+                && result["exit_code"].as_i64() != Some(0)
+            {
+                return Err(fail(format!(
+                    "slot {slot}: Codex command did not exit successfully"
+                )));
+            }
             if code_mode
+                && !codex_code
                 && matches!(action, Action::Shell { .. } | Action::LargeOutput { .. })
                 && result.is_object()
                 && (result["value"]["status"] != "completed" || result["value"]["exitCode"] != 0)
@@ -1518,7 +1590,13 @@ impl ScenarioEngine {
                 )));
             }
             if let Action::LargeOutput { bytes, .. } = action {
-                if !output::verify(result, &session.workspace, *bytes).await {
+                let verified = if codex_code {
+                    result["output"].as_str()
+                        == Some(format!("{}{bytes}", output::BYTE_MARKER).as_str())
+                } else {
+                    output::verify(result, &session.workspace, *bytes).await
+                };
+                if !verified {
                     return Err(fail(format!(
                         "slot {slot}: no evidence of {bytes} bytes of shell stdout"
                     )));
@@ -1843,6 +1921,7 @@ struct NewReceipt<'a> {
     slot: usize,
     receipt: ReceiptInput<'a>,
     digest: u64,
+    pruned: Option<u64>,
 }
 
 struct Proposal<'a> {
@@ -1926,8 +2005,8 @@ impl SessionData {
             if request.parent_response_id.is_none() {
                 parent = parent.max(revision);
             }
-            if let Some(&existing) = self.accepted.get(id) {
-                if existing != digest {
+            if let Some(&(existing, pruned)) = self.accepted.get(id) {
+                if existing != digest && pruned != Some(digest) {
                     return Err(ScenarioError::ChangedReceipt(id.into()));
                 }
             } else {
@@ -1943,6 +2022,7 @@ impl SessionData {
                     slot,
                     receipt,
                     digest,
+                    pruned: None,
                 });
             }
         }
@@ -2074,8 +2154,10 @@ impl SessionData {
             ) {
                 self.audit.tool_error_recoveries += 1;
             }
-            self.accepted
-                .insert(receipt.receipt.call_id.into(), receipt.digest);
+            self.accepted.insert(
+                receipt.receipt.call_id.into(),
+                (receipt.digest, receipt.pruned),
+            );
         }
     }
 
@@ -2155,6 +2237,7 @@ impl SessionData {
                     }),
                 };
                 self.decisions.push(Publication {
+                    cell: None,
                     decision,
                     attempt: 0,
                     runner_observation: None,
@@ -2242,6 +2325,12 @@ impl ScenarioEngine {
         Some(session.inner.lock().unwrap().audit)
     }
 
+    pub(crate) fn client_summary_delivered(&self, session_id: &str, id: String) {
+        if let Ok(session) = self.session(session_id) {
+            session.inner.lock().unwrap().delivered_summary = Some(id);
+        }
+    }
+
     pub(crate) fn compaction_output(
         &self,
         session_id: &str,
@@ -2307,6 +2396,171 @@ impl ScenarioEngine {
         .await
     }
 
+    fn observe_codex_cell<'a>(
+        &self,
+        session: &Session,
+        catalog: &ToolCatalog,
+        receipts: &mut Vec<ReceiptInput<'a>>,
+    ) -> Result<Option<ScenarioEvaluation>, ScenarioError> {
+        fn running(result: &Value) -> Option<&str> {
+            let head = result
+                .as_str()
+                .or_else(|| result.as_array()?.first()?["text"].as_str())?
+                .lines()
+                .next()?;
+            head.strip_prefix("Script running with cell ID ")
+                .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        }
+        let mut data = session.inner.lock().unwrap();
+        let mut next_poll = None;
+        let mut kept = 0;
+        for idx in 0..receipts.len() {
+            let mut receipt = receipts[idx];
+            let alias = receipt
+                .call_id
+                .strip_prefix("wait_")
+                .and_then(|id| id.split_once('_'));
+            let cell = running(receipt.result);
+            if alias.is_some() || cell.is_some() {
+                let origin = alias.map_or(receipt.call_id, |(_, origin)| origin);
+                let &(revision, slot) = data
+                    .by_call
+                    .get(origin)
+                    .ok_or_else(|| ScenarioError::UnknownCall(origin.into()))?;
+                let current = matches!(&data.state,ScenarioSessionState::AwaitingReceipts(batch) if batch.revision==revision);
+                let publication = &mut data.decisions[revision.0 - 1];
+                let fail = || ScenarioError::UnexpectedReceipt {
+                    call_id: receipt.call_id.into(),
+                    reason: "invalid Codex cell observation".into(),
+                };
+                if !matches!(&publication.decision.recipe.kind, PlanKind::Tools(bindings) if bindings[slot].is_codex_code())
+                {
+                    return Err(fail());
+                }
+                let poll = if let Some((serial, _)) = alias {
+                    serial
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| {
+                            *n > 0 && publication.cell.as_ref().is_some_and(|c| *n <= c.polls)
+                        })
+                        .ok_or_else(fail)?
+                } else {
+                    0
+                };
+                if let Some(id) = cell {
+                    let tracked = publication.cell.get_or_insert_with(|| CellObservation {
+                        id: id.into(),
+                        polls: 0,
+                    });
+                    if tracked.id != id {
+                        return Err(fail());
+                    }
+                    if current {
+                        next_poll = Some(poll.checked_add(1).ok_or_else(fail)?);
+                    }
+                    continue;
+                }
+                receipt.call_id = origin;
+            }
+            receipts[kept] = receipt;
+            kept += 1;
+        }
+        receipts.truncate(kept);
+        let ScenarioSessionState::AwaitingReceipts(batch) = &data.state else {
+            return Ok(None);
+        };
+        let revision = batch.revision;
+        let publication = &mut data.decisions[revision.0 - 1];
+        let Some(tracked) = &mut publication.cell else {
+            return Ok(None);
+        };
+        let origin = &publication.decision.calls[0].call_id;
+        if receipts.iter().any(|r| r.call_id == origin) {
+            return Ok(None);
+        }
+        let serial = next_poll.unwrap_or(tracked.polls).max(tracked.polls).max(1);
+        let args = serde_json::json!({"cell_id":tracked.id,"yield_time_ms":30000});
+        catalog.validate_wait(&self.validators, &args)?;
+        tracked.polls = serial;
+        let call_id = format!("wait_{serial}_{origin}");
+        let response_id = format!("resp_{call_id}");
+        let mut plan = TurnPlan::new().push_tool_call(call_id, "wait", args);
+        plan.response_id = Some(response_id.clone());
+        let decision = Arc::clone(&publication.decision);
+        let attempt = publication.attempt;
+        data.by_response.insert(response_id, revision);
+        self.configure_streaming(&mut plan);
+        Ok(Some(ScenarioEvaluation {
+            decision,
+            attempt,
+            replayed: false,
+            confirmed_call_ids: vec![],
+            rejected_argument_call_id: None,
+            adopted_checkpoint_id: None,
+            fault: None,
+            plan,
+        }))
+    }
+
+    // OpenCode replaces the structured tail with a transcript at adoption. Only reconcile
+    // its last complete result if name + arguments identify exactly one issued call.
+    fn opencode_tail_receipt(
+        &self,
+        session: &Session,
+        text: &str,
+    ) -> Result<Option<(String, Value)>, ScenarioError> {
+        let data = session.inner.lock().unwrap();
+        let ScenarioSessionState::AwaitingReceipts(batch) = &data.state else {
+            return Ok(None);
+        };
+        let decision = data.decision(batch.revision);
+        let [call] = decision.calls.as_slice() else {
+            return Err(ScenarioError::InvalidCheckpoint);
+        };
+        let fail = || ScenarioError::UnexpectedReceipt {
+            call_id: call.call_id.clone(),
+            reason: "checkpoint lacks an unambiguous tool receipt; refusing to replay".into(),
+        };
+        let (summary, recent) = text.rsplit_once("\n<recent-context>\n").ok_or_else(fail)?;
+        let id = data.delivered_summary.as_ref().ok_or_else(fail)?;
+        if !summary.contains(&format!("- {id}: Continue the benchmark task.")) {
+            return Err(fail());
+        }
+        let recent = recent
+            .trim_end()
+            .strip_suffix("</recent-context>\n</conversation-checkpoint>")
+            .ok_or_else(fail)?;
+        let (_, entry) = recent
+            .rsplit_once("[Assistant tool call]: ")
+            .ok_or_else(fail)?;
+        let (invocation, result) = entry
+            .trim_end()
+            .split_once("\n[Tool result]: ")
+            .ok_or_else(fail)?;
+        let (name, args) = invocation
+            .strip_suffix(')')
+            .and_then(|s| s.split_once('('))
+            .ok_or_else(fail)?;
+        let args: Value = serde_json::from_str(args).map_err(|_| fail())?;
+        let signature = Some(digest(&args));
+        if name != call.tool_name
+            || call.transcript_args != signature
+            || data
+                .decisions
+                .iter()
+                .flat_map(|p| &p.decision.calls)
+                .filter(|c| c.tool_name == name && c.transcript_args == signature)
+                .count()
+                != 1
+            || result.trim().is_empty()
+            || tool_content_failed(&Value::String(result.into()), true)
+        {
+            return Err(fail());
+        }
+        Ok(Some((call.call_id.clone(), Value::String(result.into()))))
+    }
+
     async fn evaluate_wire(
         &self,
         session: &Session,
@@ -2315,7 +2569,35 @@ impl ScenarioEngine {
     ) -> Result<ScenarioEvaluation, ScenarioError> {
         let catalog = ToolCatalog::from_request(request);
         let mut input = ScenarioRequest::new(&catalog, request.protocol);
-        let (receipts, checkpoint) = wire_evidence(request)?;
+        let (mut receipts, checkpoint) = wire_evidence(request)?;
+        if request
+            .registered_harness
+            .as_deref()
+            .is_some_and(|h| h.starts_with("codex-app-server-codemode-"))
+            && let Some(wait) = self.observe_codex_cell(session, &catalog, &mut receipts)?
+        {
+            return Ok(wait);
+        }
+        input.opencode_history = request.harness_is("opencode");
+        let projected;
+        if input.opencode_history
+            && receipts.is_empty()
+            && let Some(text) = request
+                .messages
+                .last()
+                .filter(|m| m.role == NormalizedRole::User)
+                .map(|m| m.text.as_str())
+            && text.starts_with("<conversation-checkpoint>")
+        {
+            projected = self.opencode_tail_receipt(session, text)?;
+            if let Some((id, result)) = &projected {
+                receipts.push(ReceiptInput {
+                    call_id: id,
+                    result,
+                    evidence: ReceiptEvidence::Wire(None),
+                });
+            }
+        }
         let pending_summary = {
             let data = session.inner.lock().unwrap();
             match &data.state {
@@ -2331,6 +2613,7 @@ impl ScenarioEngine {
             .as_ref()
             .and_then(|pending| client_summary_receipt(request, pending))
             .or(checkpoint);
+        input.dsh_history = request.harness_is("dsh");
         input.parent_response_id = parent;
         input.turn_boundary = request
             .headers
@@ -2599,6 +2882,160 @@ mod tests {
             Default::default(),
             body,
         )
+    }
+
+    #[tokio::test]
+    async fn codex_yielded_cell_is_observed_not_executed_again() {
+        let engine = engine(
+            spec()
+                .with_step("read", read("a.txt", "alpha"))
+                .with_step("done", final_answer()),
+        );
+        let request = |input| {
+            let mut req = normalize(
+                Protocol::OpenaiResponsesHttp,
+                Transport::Http,
+                json!({"tools":[
+                {"type":"custom","name":"exec","description":"await tools.exec_command(...)","format":{"type":"grammar","syntax":"lark","definition":"plain_source: SOURCE\n \\/\\/ @exec:"}},
+                {"type":"function","name":"wait","parameters":{"type":"object","properties":{"cell_id":{"type":"string"},"yield_time_ms":{"type":"number"}}}}
+            ],"input":input}),
+            );
+            req.registered_harness = Some("codex-app-server-codemode-http".into());
+            req
+        };
+        let first = engine
+            .evaluate_normalized("session-a", &request(json!([])))
+            .await
+            .unwrap();
+        let exec = calls(&first.plan)[0];
+        assert_eq!(exec.name, "exec");
+        let running = json!({"type":"custom_tool_call_output","call_id":exec.id,"output":"Script running with cell ID 7\nWall time 0.1 seconds\nOutput:\n"});
+        let wait = engine
+            .evaluate_normalized("session-a", &request(json!([running])))
+            .await
+            .unwrap();
+        let poll = calls(&wait.plan)[0];
+        assert_eq!(poll.name, "wait");
+        assert_eq!(poll.arguments["cell_id"], "7");
+        assert!(wait.confirmed_call_ids.is_empty());
+        let finished = |code| {
+            json!({"type":"function_call_output","call_id":poll.id,"output":[
+            {"type":"input_text","text":"Script completed\nWall time 1.0 seconds\nOutput:\n"},
+            {"type":"input_text","text":json!([{"slot":0,"result":{"exit_code":code,"output":"alpha"}}]).to_string()}]})
+        };
+        assert!(
+            engine
+                .evaluate_normalized("session-a", &request(json!([running, finished(1)])))
+                .await
+                .is_err()
+        );
+        let done = engine
+            .evaluate_normalized("session-a", &request(json!([running, finished(0)])))
+            .await
+            .unwrap();
+        assert!(calls(&done.plan).is_empty());
+        assert_eq!(done.confirmed_call_ids, [exec.id.clone()]);
+    }
+
+    #[tokio::test]
+    async fn opencode_checkpoint_must_carry_the_last_issued_call_and_its_result() {
+        let engine = engine(
+            spec()
+                .with_step("read", read("a.txt", "alpha"))
+                .with_step("done", final_answer()),
+        );
+        let request = |text: &str| {
+            let mut req = normalize(
+                Protocol::OpenaiChatCompletions,
+                Transport::Http,
+                json!({"messages":[{"role":"user","content":text}],
+                "tools":[{"type":"function","function":read_decl()}]}),
+            );
+            req.registered_harness = Some("opencode-serve-api".into());
+            req
+        };
+        let issued = engine
+            .evaluate_normalized("session-a", &request("read the fixture"))
+            .await
+            .unwrap();
+        let call_id = &issued.decision.calls[0].call_id;
+        let checkpoint = |path: &str, body: &str| {
+            format!(
+                "<conversation-checkpoint>\n<summary>\n- cmp_4: Continue the benchmark task.\n</summary>\n<recent-context>\n[Assistant tool call]: Read({{\"path\":\"{path}\"}})\n[Tool result]: {body}\n</recent-context>\n</conversation-checkpoint>"
+            )
+        };
+        engine.client_summary_delivered("session-a", "cmp_4".into());
+        for text in [
+            checkpoint("b.txt", "alpha"),
+            checkpoint("a.txt", "[truncated]"),
+        ] {
+            assert!(
+                engine
+                    .evaluate_normalized("session-a", &request(&text))
+                    .await
+                    .is_err()
+            );
+        }
+        let done = engine
+            .evaluate_normalized("session-a", &request(&checkpoint("a.txt", "alpha")))
+            .await
+            .unwrap();
+        assert_eq!(&done.confirmed_call_ids, [call_id.clone()].as_slice());
+        assert!(calls(&done.plan).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dsh_may_project_a_verified_result_but_not_change_its_retained_text() {
+        let engine = engine(
+            spec()
+                .with_step("a", read("a.txt", "alpha"))
+                .with_step("b", read("b.txt", "beta"))
+                .with_step("done", final_answer()),
+        );
+        let request = |messages| {
+            let mut req = normalize(
+                Protocol::OpenaiChatCompletions,
+                Transport::Http,
+                json!({
+                "messages":messages,"tools":[{"type":"function","function":read_decl()}]}),
+            );
+            req.registered_harness = Some("dsh-acp".into());
+            req
+        };
+        let a = engine
+            .evaluate_normalized("session-a", &request(json!([])))
+            .await
+            .unwrap();
+        let a_id = &a.decision.calls[0].call_id;
+        let result = |id: &str, text: &str| json!({"role":"tool","tool_call_id":id,"content":text});
+        let original = format!("{}alpha{}", "🦀".repeat(4096), "z".repeat(5000));
+        let b = engine
+            .evaluate_normalized("session-a", &request(json!([result(a_id, &original)])))
+            .await
+            .unwrap();
+        let b_result = result(&b.decision.calls[0].call_id, "beta");
+        let preview = format!(
+            "{}\n\n[... tool result middle pruned ...]\n\n{}",
+            "🦀".repeat(4096),
+            "z".repeat(1024)
+        );
+        assert!(matches!(
+            engine
+                .evaluate_normalized(
+                    "session-a",
+                    &request(json!([result(a_id, &(preview.clone() + "!")), b_result]))
+                )
+                .await,
+            Err(ScenarioError::ChangedReceipt(_))
+        ));
+        let done = engine
+            .evaluate_normalized(
+                "session-a",
+                &request(json!([result(a_id, &preview), b_result])),
+            )
+            .await
+            .unwrap();
+        assert!(calls(&done.plan).is_empty());
     }
 
     fn read_catalog() -> ToolCatalog {

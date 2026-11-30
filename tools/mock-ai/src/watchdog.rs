@@ -167,7 +167,7 @@ struct ResultDigest(u64);
 enum CallState {
     Issued,
     DeliveredComplete,
-    ReceiptObserved(ResultDigest),
+    ReceiptObserved(ResultDigest, Option<ResultDigest>),
 }
 
 #[derive(Default)]
@@ -350,7 +350,7 @@ impl ProtocolWatchdog {
 
         if self.config.check_tool_accounting {
             let mut seen = HashSet::new();
-            for (index, id, digest) in receipts {
+            for (index, id, digest, payload, is_error) in receipts {
                 if index < verified_items
                     && state.audit_incomplete
                     && !state.calls.contains_key(id)
@@ -363,14 +363,24 @@ impl ProtocolWatchdog {
                 }
                 let (kind, detail) = match state.calls.get_mut(id) {
                     Some(call @ CallState::DeliveredComplete) => {
-                        *call = CallState::ReceiptObserved(digest);
+                        let pruned = if req.harness_is("dsh") {
+                            crate::protocol::dsh_pruned_result(payload)
+                                .map(|p| result_digest(&p, is_error))
+                        } else {
+                            None
+                        };
+                        *call = CallState::ReceiptObserved(digest, pruned);
                         if self.config.check_missing_tool_results {
                             state.pending_tool_calls.remove(id);
                         }
                         continue;
                     }
-                    Some(CallState::ReceiptObserved(previous)) if *previous == digest => continue,
-                    Some(CallState::ReceiptObserved(_)) => (
+                    Some(CallState::ReceiptObserved(previous, pruned))
+                        if *previous == digest || *pruned == Some(digest) =>
+                    {
+                        continue;
+                    }
+                    Some(CallState::ReceiptObserved(..)) => (
                         ViolationKind::DuplicateToolResult,
                         "changed the result digest for",
                     ),
@@ -742,13 +752,25 @@ fn wire_excerpt(req: &NormalizedRequest) -> Option<String> {
     Some(excerpt)
 }
 
-fn result_receipts<'a>(req: &'a NormalizedRequest) -> Vec<(usize, &'a str, ResultDigest)> {
+fn result_digest(payload: &Value, is_error: bool) -> ResultDigest {
+    let mut hasher = DefaultHasher::new();
+    (payload, is_error).hash(&mut hasher);
+    ResultDigest(hasher.finish())
+}
+
+fn result_receipts<'a>(
+    req: &'a NormalizedRequest,
+) -> Vec<(usize, &'a str, ResultDigest, &'a Value, bool)> {
     let mut receipts = Vec::new();
-    let mut add = |index, id: Option<&'a str>, payload: &Value, is_error: bool| {
+    let mut add = |index, id: Option<&'a str>, payload: &'a Value, is_error: bool| {
         if let Some(id) = id {
-            let mut hasher = DefaultHasher::new();
-            (payload, is_error).hash(&mut hasher);
-            receipts.push((index, id, ResultDigest(hasher.finish())));
+            receipts.push((
+                index,
+                id,
+                result_digest(payload, is_error),
+                payload,
+                is_error,
+            ));
         }
     };
     let body = &req.raw_body;

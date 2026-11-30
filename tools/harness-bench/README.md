@@ -81,7 +81,8 @@ Use a freshly built mock with `--chunk-chars` and `--wire-poison` support. Wire 
 | `claude` | Anthropic Messages | Native, Shared MCP | Cold CLI | Disabled |
 | `codex-ws` | Responses WebSocket | Native, Shared MCP | Cold `codex exec` | Session files |
 | `codex-http` | Responses HTTP | Native, Shared MCP | Cold `codex exec` | Session files |
-| `codex-app-server-ws` | Responses WebSocket | Native | Shared stdio app-server, one ephemeral thread per lane | None |
+| `codex-app-server-ws`, `codex-app-server-http` | Responses WS / HTTP | Native | Shared stdio app-server, one ephemeral thread per lane | None |
+| `codex-app-server-codemode-ws`, `codex-app-server-codemode-http` | Responses WS / HTTP | Native | Shared app-server, nested native tools in one JS exec per batch | None |
 | `opencode-cold` | Chat Completions | Native, Shared MCP | Cold standalone CLI | Session store |
 | `opencode-attach` | Chat Completions | Native, Shared MCP | Native: shared daemon; MCP: cold client + daemon per lane | Session store |
 | `opencode-serve` | Chat Completions | Native | Shared daemon | Session store |

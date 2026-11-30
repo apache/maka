@@ -357,6 +357,7 @@ impl ServerState {
         if let Some(span) = &data.span {
             request.session_key.clone_from(&span.session_id.0);
         }
+        request.registered_harness.clone_from(&data.harness);
         let purpose = self
             .classifier
             .classify(route, request, data.harness.as_deref());
@@ -368,6 +369,36 @@ impl ServerState {
         {
             // Existing interactive scripts handle in-band compaction themselves.
             return RequestUse::Main;
+        }
+        drop(data);
+        if purpose == RequestUse::Main
+            && request.registered_harness.is_some()
+            && self.scenario.is_some()
+            && let Some(crate::watchdog::CompactionAudit::Issued {
+                checkpoint_id: Some(id),
+                ..
+            }) = self
+                .watchdog
+                .session_audit(&request.session_key)
+                .and_then(|s| s.compaction)
+            && id
+                .strip_prefix("cmp_")
+                .is_some_and(|s| s.parse::<u64>().is_ok())
+        {
+            let marker = format!("{id}: Continue the benchmark task.");
+            if request
+                .messages
+                .iter()
+                .filter(|m| {
+                    m.kind == crate::protocol::NormalizedMessageKind::Message
+                        && m.role != crate::protocol::NormalizedRole::Tool
+                })
+                .map(|m| &m.text)
+                .chain(request.system_text.iter())
+                .any(|text| text.contains(&marker))
+            {
+                attempt.checkpoint_adopted(request, &id, None);
+            }
         }
         purpose
     }
@@ -553,9 +584,17 @@ impl ServerState {
             let output = self.compaction(req, Some(attempt));
             let mut plan = match kind {
                 CompactKind::ClientSummary => {
+                    let summary = if req.harness_is("opencode") {
+                        format!(
+                            "## Objective\n- Complete the benchmark task.\n\n## Requirements\n- Preserve the verified workspace changes.\n\n## Decisions\n- (none)\n\n## Work State\n### Completed\n- (none)\n### Active\n- Continue the current task.\n### Blocked\n- (none)\n\n## Next Move\n1. Continue verification.\n\n## Relevant Files\n- (none)\n\n## Important Context\n- {}",
+                            output.summary
+                        )
+                    } else {
+                        output.summary
+                    };
                     attempt.0.data.lock().unwrap().summary_checkpoint = Some(output.id);
-                    attempt.buffering(output.summary.len());
-                    TurnPlan::text(output.summary)
+                    attempt.buffering(summary.len());
+                    TurnPlan::text(summary)
                 }
                 _ => TurnPlan::new().push_compaction(output),
             };
@@ -637,12 +676,15 @@ impl ServerState {
             return output;
         }
         let id = format!("cmp_{}", req.sequence);
-        let summary = match req.last_user_text() {
-            Some(text) => format!(
+        let summary = if self.scenario.is_some() && req.registered_harness.is_some() {
+            format!("{id}: Continue the benchmark task.")
+        } else if let Some(text) = req.last_user_text() {
+            format!(
                 "Continue the task: {}",
                 text.chars().take(160).collect::<String>()
-            ),
-            None => "Continue the benchmark task.".into(),
+            )
+        } else {
+            "Continue the benchmark task.".into()
         };
         CompactionOutput {
             encrypted_content: format!("mock:{id}"),
@@ -1247,6 +1289,11 @@ impl Attempt {
         let checkpoint = self.0.data.lock().unwrap().summary_checkpoint.take();
         if let Some(id) = checkpoint {
             self.compaction_delivered(req, &id);
+            if req.harness_is("opencode")
+                && let Some(scenario) = &self.0.state.scenario
+            {
+                scenario.client_summary_delivered(&req.session_key, id);
+            }
         }
     }
 
