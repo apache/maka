@@ -1467,6 +1467,12 @@ fn record_known(
     fact: &RecordedFact,
     precomputed: Option<&ContentBlob>,
     attempts: Option<&std::collections::BTreeMap<ModelAttemptId, Attempt>>,
+    cells: Option<
+        &std::collections::BTreeMap<
+            maka_agent_facts::cells::CellId,
+            maka_agent_facts::cells::CellView,
+        >,
+    >,
     history_cursor: &mut Option<crate::session_history::HistoryBatchCursor>,
 ) -> Result<u64, StoreError> {
     let owned_body;
@@ -1536,6 +1542,7 @@ fn record_known(
         &body.reference.digest,
         fact,
         attempts,
+        cells,
         history_cursor,
     )?;
     Ok(sequence)
@@ -1571,7 +1578,7 @@ fn tool_write_after_model_cleanup(
     {
         return Ok(false);
     }
-    let tool = match changes {
+    let attempt = match changes {
         [
             Change {
                 fact:
@@ -1582,7 +1589,7 @@ fn tool_write_after_model_cleanup(
                     | Fact::ToolAdmitted { tool },
                 ..
             },
-        ] => tool,
+        ] => tool.attempt,
         [
             Change {
                 fact: Fact::ApprovalConsumed { tool, .. },
@@ -1592,7 +1599,38 @@ fn tool_write_after_model_cleanup(
                 fact: Fact::ToolAdmitted { tool: admitted },
                 ..
             },
-        ] if tool == admitted => tool,
+        ] if tool == admitted => tool.attempt,
+        pair_changes if !pair_changes.is_empty() && pair_changes.len().is_multiple_of(2) => {
+            let mut batch_attempt = None;
+            for pair in pair_changes.as_chunks::<2>().0 {
+                let [
+                    Change {
+                        fact:
+                            Fact::ToolDecided {
+                                tool,
+                                decision: ToolDecision::Approved { approval: None, .. },
+                            },
+                        ..
+                    },
+                    Change {
+                        fact: Fact::ToolAdmitted { tool: admitted },
+                        ..
+                    },
+                ] = pair
+                else {
+                    return Ok(false);
+                };
+                if tool != admitted {
+                    return Ok(false);
+                }
+                match batch_attempt {
+                    None => batch_attempt = Some(tool.attempt),
+                    Some(prev) if prev != tool.attempt => return Ok(false),
+                    _ => {}
+                }
+            }
+            batch_attempt.expect("non-empty paired tool admission")
+        }
         _ => return Ok(false),
     };
     // Confirmed cleanup can resolve an old obligation, but cannot revoke a
@@ -1602,11 +1640,11 @@ fn tool_write_after_model_cleanup(
         [RecordedFact {
             revision,
             fact: Fact::ModelCleanupObserved {
-                attempt,
+                attempt: cleaned,
                 cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
             },
             ..
-        }] if *revision == actual.revision && *attempt == tool.attempt
+        }] if *revision == actual.revision && *cleaned == attempt
     ))
 }
 
@@ -1712,6 +1750,7 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         &recorded,
         None,
         Some(&view.attempts),
+        Some(&view.cells),
         &mut history_cursor,
     )?;
     crate::artifacts::admit(c, view.run, &view.spec, recorded.id)?;
@@ -1883,7 +1922,7 @@ pub(crate) fn append(
             }
     }
     let targets: Vec<_> = changes.iter().map(|c| &c.fact).collect();
-    let (mut view, admission_sequence) = load_with_admission(c, run, &targets, false)?;
+    let (view, admission_sequence) = load_with_admission(c, run, &targets, false)?;
     if matches!(mode, Mode::Historical)
         && (matches!(view.spec.origin, RunOrigin::Local)
             || !matches!(view.spec.backend, BackendSpec::Historical { .. }))
@@ -1972,11 +2011,255 @@ pub(crate) fn append(
         }
     }
     crate::external_publication::validate_batch(&view, changes)?;
+    commit_changes(
+        c,
+        run,
+        view,
+        admission_sequence,
+        changes,
+        AppendMaterial {
+            contents,
+            precomputed_facts,
+            artifacts,
+        },
+        steering,
+        crate::cells::CellApprovalValidation::Check,
+    )
+}
+
+pub(crate) fn append_cell_child_admission(
+    c: &Connection,
+    run: RunId,
+    admission: &crate::store::CellChildAdmission,
+    changes: &[Change],
+    material: AppendMaterial<'_>,
+) -> Result<(crate::store::CellChildAdmissionOutcome, bool), StoreError> {
+    use maka_agent_facts::cells::{CellEvent, CellStatus};
+
+    let is_prepare = match changes {
+        [] => return Err(invalid("empty canonical batch")),
+        [change] => match &change.fact {
+            Fact::Cell {
+                event:
+                    CellEvent::ChildPrepared {
+                        cell,
+                        operation,
+                        input,
+                        ..
+                    },
+            } if *cell == admission.cell
+                && *operation == admission.operation
+                && *input == admission.input =>
+            {
+                true
+            }
+            _ => {
+                return Err(invalid(
+                    "narrow Cell child admission accepts only matching ChildPrepared or ChildAdmitted batches",
+                ));
+            }
+        },
+        [first, middle @ .., last] => {
+            let valid_first = matches!(
+                &first.fact,
+                Fact::Cell {
+                    event: CellEvent::ChildDisplayRecorded { cell, operation, .. }
+                } if *cell == admission.cell && *operation == admission.operation
+            );
+            let valid_middle = middle.iter().all(|change| {
+                matches!(
+                    &change.fact,
+                    Fact::Cell {
+                        event: CellEvent::ChildApprovalConsumed { cell, operation, .. }
+                    } if *cell == admission.cell && *operation == admission.operation
+                )
+            });
+            let valid_last = matches!(
+                &last.fact,
+                Fact::Cell {
+                    event: CellEvent::ChildAdmitted { cell, operation }
+                } if *cell == admission.cell && *operation == admission.operation
+            );
+            if !(valid_first && valid_middle && valid_last) {
+                return Err(invalid(
+                    "narrow Cell child admission accepts only matching ChildPrepared or ChildAdmitted batches",
+                ));
+            }
+            false
+        }
+    };
+
+    let mut seen = BTreeSet::new();
+    let mut originals = Vec::new();
+    for change in changes {
+        if !seen.insert(change.id) {
+            return Err(StoreError::EventConflict);
+        }
+        if let Some(original) = fact(c, run, change.id)? {
+            if original.fact != change.fact {
+                return Err(StoreError::EventConflict);
+            }
+            originals.push(original);
+        }
+    }
+    let targets: Vec<_> = changes.iter().map(|c| &c.fact).collect();
+    let (view, admission_sequence) = load_with_admission(c, run, &targets, false)?;
+    if originals.len() == changes.len() {
+        return Ok((
+            crate::store::CellChildAdmissionOutcome::Committed(Commit {
+                head: Head::from(&view),
+                facts: originals,
+            }),
+            false,
+        ));
+    }
+    if !originals.is_empty() {
+        return Err(StoreError::EventConflict);
+    }
+    if !matches!(view.spec.origin, RunOrigin::Local) {
+        return Err(invalid(
+            "historical provenance cannot claim local execution",
+        ));
+    }
+    if view.stopped || view.terminal.is_some() {
+        return Ok((
+            crate::store::CellChildAdmissionOutcome::Rejected("Cell admission is stopped".into()),
+            false,
+        ));
+    }
+    match view.check_effect_admission() {
+        Ok(()) => {}
+        Err(StoreError::InvalidTransition(reason)) => {
+            return Ok((
+                crate::store::CellChildAdmissionOutcome::Rejected(format!(
+                    "Cell admission is quarantined: {reason}"
+                )),
+                false,
+            ));
+        }
+        Err(error) => return Err(error),
+    }
+    let cell_view = view
+        .cells
+        .get(&admission.cell)
+        .ok_or_else(|| invalid("Cell has not started"))?;
+    if cell_view.owner != admission.owner {
+        return Err(invalid(
+            "Cell belongs to a different original provider call",
+        ));
+    }
+    if !matches!(cell_view.status, CellStatus::Running) {
+        return Ok((
+            crate::store::CellChildAdmissionOutcome::Rejected(
+                "Cell child admission is closed".into(),
+            ),
+            false,
+        ));
+    }
+    if cell_view.finish_requested() {
+        return Ok((
+            crate::store::CellChildAdmissionOutcome::Rejected(
+                "Cell finish outcome prevents fresh child admission".into(),
+            ),
+            false,
+        ));
+    }
+    if !is_prepare {
+        let child = cell_view
+            .children
+            .get(&admission.operation)
+            .ok_or_else(|| invalid("Cell child not prepared"))?;
+        if child.input != admission.input {
+            return Err(invalid("Cell child original input changed"));
+        }
+        if child.admitted || child.rejected.is_some() {
+            return Ok((
+                crate::store::CellChildAdmissionOutcome::Rejected(
+                    "Cell child is no longer awaiting admission".into(),
+                ),
+                false,
+            ));
+        }
+        let consumed: BTreeSet<_> = changes
+            .iter()
+            .filter_map(|change| match &change.fact {
+                Fact::Cell {
+                    event: CellEvent::ChildApprovalConsumed { approval, .. },
+                } => Some(*approval),
+                _ => None,
+            })
+            .collect();
+        for approval in child.approvals.keys() {
+            if !consumed.contains(approval) {
+                return Ok((
+                    crate::store::CellChildAdmissionOutcome::Rejected(
+                        "Cell child admission requires same-batch consumption of every original approval"
+                            .into(),
+                    ),
+                    false,
+                ));
+            }
+        }
+        for approval in &consumed {
+            match crate::interactions::check_cell_approval_with_view(
+                c,
+                run,
+                &view,
+                cell_view,
+                admission.operation,
+                *approval,
+            )? {
+                crate::interactions::CellApprovalDecision::Authorized => {}
+                crate::interactions::CellApprovalDecision::Refused(reason) => {
+                    return Ok((
+                        crate::store::CellChildAdmissionOutcome::Rejected(reason),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+    let (commit, changed) = commit_changes(
+        c,
+        run,
+        view,
+        admission_sequence,
+        changes,
+        material,
+        None,
+        crate::cells::CellApprovalValidation::AlreadyVerified,
+    )?;
+    Ok((
+        crate::store::CellChildAdmissionOutcome::Committed(commit),
+        changed,
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Canonical commit helper threads precomputed batch material, optional steering consumption, and approval validation mode"
+)]
+fn commit_changes(
+    c: &Connection,
+    run: RunId,
+    mut view: RunView,
+    admission_sequence: u64,
+    changes: &[Change],
+    material: AppendMaterial<'_>,
+    steering: Option<&crate::queue::Consume>,
+    cell_approval_validation: crate::cells::CellApprovalValidation,
+) -> Result<(Commit, bool), StoreError> {
+    let AppendMaterial {
+        contents,
+        precomputed_facts,
+        artifacts,
+    } = material;
     let batch_blobs = insert_blobs(c, contents)?;
     let owner_json = serde_json::to_string(&view.spec.owner)?;
     let mut facts = Vec::with_capacity(changes.len());
     let mut sequences = Vec::with_capacity(changes.len());
     let mut persisted_external = Vec::with_capacity(changes.len());
+    let mut dirty_cells = BTreeSet::new();
     let mut consumed_steering = None;
     let mut history_cursor = None;
     for (index, change) in changes.iter().enumerate() {
@@ -2112,6 +2395,9 @@ pub(crate) fn append(
             at: change.at,
             fact: change.fact.clone(),
         };
+        if matches!(&recorded.fact, Fact::Cell { .. }) {
+            crate::cells::validate_event(c, &view, &recorded, changes, cell_approval_validation)?;
+        }
         view.apply(&recorded)?;
         let precomputed = precomputed_facts
             .get(index)
@@ -2126,6 +2412,7 @@ pub(crate) fn append(
             &recorded,
             precomputed,
             Some(&view.attempts),
+            Some(&view.cells),
             &mut history_cursor,
         )?;
         match &recorded.fact {
@@ -2158,11 +2445,20 @@ pub(crate) fn append(
         } else {
             None
         };
-        if matches!(&recorded.fact, Fact::Cell { .. })
-            || (matches!(&recorded.fact, Fact::ContextCompacted { .. })
-                && matches!(&view.spec.origin, RunOrigin::Local))
+        if let Fact::Cell { event } = &recorded.fact {
+            crate::cells::project_side_tables(
+                c,
+                &view.spec.session_id,
+                Some(run),
+                recorded.id,
+                event,
+                Some(sequence),
+            )?;
+            dirty_cells.insert(event.cell());
+        } else if matches!(&recorded.fact, Fact::ContextCompacted { .. })
+            && matches!(&view.spec.origin, RunOrigin::Local)
         {
-            crate::cells::apply(c, &view.spec.session_id, &recorded, changes)?;
+            crate::cells::clear_session_loaded_tools(c, &view.spec.session_id)?;
         }
         if matches!(recorded.fact, Fact::ToolsLoaded { .. }) {
             crate::cells::apply_tools_loaded(c, &view.spec.session_id, &recorded, changes)?;
@@ -2170,6 +2466,13 @@ pub(crate) fn append(
         facts.push(recorded);
         sequences.push(sequence);
         persisted_external.push(external);
+    }
+    for cell_id in dirty_cells {
+        let cell_view = view
+            .cells
+            .get(&cell_id)
+            .ok_or_else(|| invalid("dirty Cell missing from folded Run view"))?;
+        crate::cells::persist_view(c, &view.spec.session_id, Some(run), cell_view)?;
     }
     if steering.is_some() && consumed_steering.is_none() {
         return Err(invalid("steering consumption requires StepPrepared"));

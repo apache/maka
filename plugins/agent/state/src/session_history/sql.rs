@@ -554,35 +554,44 @@ fn blocker_attempt(reason: &BlockerKind) -> Option<ModelAttemptId> {
     }
 }
 fn fact_scope(c: &Connection, record: &RecordedFact) -> Result<HistoryScope, StoreError> {
-    fact_scope_with_attempts(c, record, true, None)
+    fact_scope_with_attempts(c, record, true, None, None)
 }
 fn fact_scope_with_attempts(
     c: &Connection,
     record: &RecordedFact,
     encoded_cell_body: bool,
     attempts: Option<&std::collections::BTreeMap<ModelAttemptId, crate::fold::Attempt>>,
+    cells: Option<
+        &std::collections::BTreeMap<
+            maka_agent_facts::cells::CellId,
+            maka_agent_facts::cells::CellView,
+        >,
+    >,
 ) -> Result<HistoryScope, StoreError> {
     let attempt = match &record.fact {
         Fact::Cell { event } => {
             use maka_agent_facts::cells::{CellEvent, CellOwner};
             let owner = match event {
                 CellEvent::Started { owner, .. } => owner.clone(),
-                _ => {
-                    let sql = if encoded_cell_body {
-                        "SELECT json_extract(maka_content_text(c.body,c.body_encoding),'$.owner') FROM agent_cells c
-                         JOIN agent_run_specs s ON s.run=c.run AND s.session=c.session
-                         WHERE c.cell=? AND c.run=?"
-                    } else {
-                        "SELECT json_extract(c.body,'$.owner') FROM agent_cells c
-                         JOIN agent_run_specs s ON s.run=c.run AND s.session=c.session
-                         WHERE c.cell=? AND c.run=?"
-                    };
-                    let owner: String = c.prepare_cached(sql)?.query_row(
-                        params![event.cell().to_string(), record.run.to_string()],
-                        |row| row.get(0),
-                    )?;
-                    serde_json::from_str(&owner)?
-                }
+                _ => match cells.and_then(|map| map.get(&event.cell())) {
+                    Some(cell) => cell.owner.clone(),
+                    None => {
+                        let sql = if encoded_cell_body {
+                            "SELECT json_extract(maka_content_text(c.body,c.body_encoding),'$.owner') FROM agent_cells c
+                             JOIN agent_run_specs s ON s.run=c.run AND s.session=c.session
+                             WHERE c.cell=? AND c.run=?"
+                        } else {
+                            "SELECT json_extract(c.body,'$.owner') FROM agent_cells c
+                             JOIN agent_run_specs s ON s.run=c.run AND s.session=c.session
+                             WHERE c.cell=? AND c.run=?"
+                        };
+                        let owner: String = c.prepare_cached(sql)?.query_row(
+                            params![event.cell().to_string(), record.run.to_string()],
+                            |row| row.get(0),
+                        )?;
+                        serde_json::from_str(&owner)?
+                    }
+                },
             };
             if owner.run() != Some(record.run) {
                 return Err(invalid("Cell history belongs to another Run"));
@@ -675,6 +684,12 @@ pub(crate) fn index_new_fact(
     body_digest: &str,
     record: &RecordedFact,
     attempts: Option<&std::collections::BTreeMap<ModelAttemptId, crate::fold::Attempt>>,
+    cells: Option<
+        &std::collections::BTreeMap<
+            maka_agent_facts::cells::CellId,
+            maka_agent_facts::cells::CellView,
+        >,
+    >,
     cursor: &mut Option<HistoryBatchCursor>,
 ) -> Result<(crate::namespace::NamespaceId, String), StoreError> {
     let (ns_id, previous) = if let Some(state) = cursor.as_ref() {
@@ -706,7 +721,7 @@ pub(crate) fn index_new_fact(
         (ns_id, previous)
     };
     let prefix = chain(&previous, sequence, body_digest)?;
-    let scope = fact_scope_with_attempts(c, record, true, attempts)?;
+    let scope = fact_scope_with_attempts(c, record, true, attempts, cells)?;
     let locator = tool_locator(record);
     let historical = if let Fact::RunAdmitted { spec: expected } = &record.fact {
         let (value, reference) = spec(
@@ -885,7 +900,7 @@ pub(crate) fn index_legacy_owner_session(
         None => seed(&owner_value, &session)?,
     };
     let prefix = chain(&previous, sequence, &digest)?;
-    let scope = fact_scope_with_attempts(c, record, false, None)?;
+    let scope = fact_scope_with_attempts(c, record, false, None, None)?;
     let locator = if let Fact::ExternalEffect { event } = &record.fact {
         let key = event.key();
         let original = match event {

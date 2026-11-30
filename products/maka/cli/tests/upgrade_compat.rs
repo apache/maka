@@ -2408,6 +2408,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             let mut saw_newly_inserted_compressed = false;
             let mut saw_compact_request_spec = false;
             let mut saw_layout_v3_request = false;
+            let mut saw_historical_provenance = false;
+            let mut saw_continuation_provenance = false;
             for db in dbs {
                 let conn =
                     Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -2450,6 +2452,43 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 if newly_compressed > 0 {
                     saw_newly_inserted_compressed = true;
                 }
+                let mut hist_stmt = conn
+                    .prepare(
+                        "SELECT maka_content_text(c.payload, c.encoding)
+                         FROM agent_request_specs r
+                         JOIN contents c ON c.id = r.content_id
+                         WHERE r.run != ?1",
+                    )
+                    .unwrap();
+                let historical_specs: Vec<String> = hist_stmt
+                    .query_map([&continuation_run_id], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                for raw in historical_specs {
+                    let parsed: Value = serde_json::from_str(&raw).unwrap();
+                    let provenance_digest = parsed
+                        .get("provenance")
+                        .and_then(|v| v.get("digest"))
+                        .and_then(Value::as_str)
+                        .expect("historical RequestSpec.provenance.digest must be present");
+                    let provenance_raw: String = conn
+                        .query_row(
+                            "SELECT maka_content_text(payload, encoding)
+                             FROM contents
+                             WHERE content_sha256 = ?1",
+                            [provenance_digest],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let _provenance: maka_agent_facts::context::RequestContextEvidence =
+                        serde_json::from_str(&provenance_raw).unwrap_or_else(|e| {
+                            panic!(
+                                "historical RequestContextEvidence provenance must remain readable after upgrade: {e}: {provenance_raw}"
+                            )
+                        });
+                    saw_historical_provenance = true;
+                }
                 let mut stmt = conn
                     .prepare(
                         "SELECT maka_content_text(c.payload, c.encoding)
@@ -2476,6 +2515,35 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                     {
                         saw_compact_request_spec = true;
                     }
+                    let provenance_digest = parsed
+                        .get("provenance")
+                        .and_then(|v| v.get("digest"))
+                        .and_then(Value::as_str)
+                        .expect("RequestSpec.provenance.digest must be present");
+                    let provenance_raw: String = conn
+                        .query_row(
+                            "SELECT maka_content_text(payload, encoding)
+                             FROM contents
+                             WHERE content_sha256 = ?1",
+                            [provenance_digest],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let provenance: maka_agent_facts::context::RequestContextEvidence =
+                        serde_json::from_str(&provenance_raw).unwrap_or_else(|e| {
+                            panic!(
+                                "continuation RequestContextEvidence provenance must decode cleanly: {e}: {provenance_raw}"
+                            )
+                        });
+                    assert!(
+                        provenance.route_identity.is_some(),
+                        "post-upgrade continuation run {continuation_run_id} must record RequestContextEvidence.routeIdentity"
+                    );
+                    assert!(
+                        provenance.request_compression.is_some(),
+                        "post-upgrade continuation run {continuation_run_id} must record RequestContextEvidence.requestCompression"
+                    );
+                    saw_continuation_provenance = true;
                     let req_digest = parsed
                         .get("request")
                         .and_then(|v| v.get("digest"))
@@ -2518,6 +2586,14 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert!(
                 saw_layout_v3_request,
                 "post-upgrade continuation run {continuation_run_id} must record at least one Layout v3 FrozenInput"
+            );
+            assert!(
+                saw_historical_provenance,
+                "historical capsule must retain readable RequestContextEvidence provenance across upgrade"
+            );
+            assert!(
+                saw_continuation_provenance,
+                "post-upgrade continuation run {continuation_run_id} must emit and read back RequestContextEvidence provenance"
             );
         }
 

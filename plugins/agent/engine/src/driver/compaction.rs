@@ -19,13 +19,13 @@
 
 use crate::{
     Engine, RunError,
-    reconcile::{CompactionLevel, ModelLevel},
+    reconcile::{CompactionLevel, ModelLevel, ProactiveDeferral},
 };
 use maka_agent_facts::{
     accounting::Outcome,
     context::{
-        CheckpointContent, CheckpointMode, CompactedContext, ContextCheckpoint,
-        ModelClosureProtocol, ModelOperation, ModelPurpose, NativeCheckpoint,
+        CheckpointContent, CheckpointMode, CompactedContext, CompactionOptions, ContextCheckpoint,
+        ModelClosureProtocol, ModelFailureProtocol, ModelOperation, ModelPurpose, NativeCheckpoint,
         RequestContextEvidence, SummaryOrigin, SummaryResult,
     },
     durable::*,
@@ -33,13 +33,49 @@ use maka_agent_facts::{
     input::RunInput,
     model::ModelFinishReason,
 };
-use maka_agent_state::{ContentBlob, fold::RunView};
+use maka_agent_state::{
+    ContentBlob,
+    fold::{Attempt, RunView},
+};
 use serde::{Deserialize, de::DeserializeOwned};
 
 #[derive(Deserialize)]
 struct FrozenRouteEvidence {
     #[serde(rename = "routeIdentity")]
     route_identity: String,
+}
+
+enum ProactiveFailureKind<'a> {
+    Deterministic,
+    EncodingRejected { encoding: &'a str },
+    Retryable { not_before: Option<UnixMillis> },
+    NonFailure,
+}
+
+fn classify_proactive_failure(error: &maka_model::ModelError) -> ProactiveFailureKind<'_> {
+    match error {
+        maka_model::ModelError::Cancelled
+        | maka_model::ModelError::LocalAuthorization(_)
+        | maka_model::ModelError::CleanupUnconfirmed => ProactiveFailureKind::NonFailure,
+        maka_model::ModelError::RequestEncodingRejected { encoding, .. } => {
+            ProactiveFailureKind::EncodingRejected { encoding }
+        }
+        maka_model::ModelError::TimedOut => ProactiveFailureKind::Retryable { not_before: None },
+        maka_model::ModelError::Provider(failure)
+            if failure.retryable() && failure.replay_safe() =>
+        {
+            match failure.retry_at_unix_ms() {
+                Some(ms) => match i64::try_from(ms) {
+                    Ok(ms) => ProactiveFailureKind::Retryable {
+                        not_before: Some(UnixMillis(ms)),
+                    },
+                    Err(_) => ProactiveFailureKind::Deterministic,
+                },
+                None => ProactiveFailureKind::Retryable { not_before: None },
+            }
+        }
+        _ => ProactiveFailureKind::Deterministic,
+    }
 }
 
 fn compaction_timing(evidence: &RequestContextEvidence) -> (bool, bool) {
@@ -184,6 +220,7 @@ impl Engine {
                     compaction_timing(provenance)
                 };
                 let mut can_prepare = true;
+                let mut deferred: Option<(ProactiveDeferral, SummaryOrigin)> = None;
                 let mut proactive_baseline = baseline
                     .as_ref()
                     .is_some_and(|baseline| baseline.summary_origin.is_some());
@@ -208,8 +245,6 @@ impl Engine {
                         baseline.checkpoint.summary_step_id == original.step
                     });
                     proactive_baseline |= already_adopted;
-                    // A failed or rejected summary leaves the level unset, so a later
-                    // Step may prepare another one instead of forcing foreground compaction.
                     if provenance.accepts_background_summary(&summary_provenance, &options) {
                         if original.closed.is_none() && original.interrupted.is_none() {
                             compaction = CompactionLevel::Pending {
@@ -231,6 +266,18 @@ impl Engine {
                             } else {
                                 CompactionLevel::Candidate { origin, adopt }
                             };
+                        } else if can_prepare
+                            && provenance.compaction_request.is_none()
+                            && provenance.same_summary_route(
+                                request,
+                                &summary_request,
+                                &summary_provenance,
+                            )
+                            && let Some(reason) = self
+                                .proactive_deferral(view, request, provenance, &options, original)
+                                .await?
+                        {
+                            deferred = Some((reason, origin));
                         }
                     }
                 }
@@ -315,9 +362,16 @@ impl Engine {
                             .await?
                             .is_some())
                 {
-                    compaction = CompactionLevel::Fresh {
-                        prepare: prepare && can_prepare,
-                        adopt,
+                    compaction = match deferred {
+                        Some((reason, origin)) if prepare => CompactionLevel::Deferred {
+                            reason,
+                            origin,
+                            adopt,
+                        },
+                        _ => CompactionLevel::Fresh {
+                            prepare: prepare && can_prepare,
+                            adopt,
+                        },
                     };
                 }
                 handoff = options.resume_model;
@@ -366,12 +420,94 @@ impl Engine {
             && previous.previous_checkpoint_id == provenance.previous_checkpoint_id)
     }
 
+    async fn attempt_failure(
+        &self,
+        run: RunId,
+        attempt: &Attempt,
+    ) -> Result<Option<ModelFailureProtocol>, RunError> {
+        if let Some(reference) = &attempt.source_failure {
+            Ok(Some(
+                decode::<ModelFailureProtocol>(self, run, reference, "model-source-failure-schema")
+                    .await?,
+            ))
+        } else if let Some(closed) = attempt
+            .closed
+            .as_ref()
+            .filter(|closed| closed.outcome == Outcome::Error)
+            && closed
+                .protocol
+                .get("failure")
+                .is_some_and(|failure| !failure.is_null())
+        {
+            serde_json::from_value::<ModelFailureProtocol>(closed.protocol.clone())
+                .map(Some)
+                .map_err(|error| unsupported(format!("model-failure-schema: {error}")))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn proactive_deferral(
+        &self,
+        view: &RunView,
+        main_request: &RequestSpec,
+        main_provenance: &RequestContextEvidence,
+        options: &CompactionOptions,
+        summary_attempt: &Attempt,
+    ) -> Result<Option<ProactiveDeferral>, RunError> {
+        let failed = summary_attempt.source_failure.is_some()
+            || summary_attempt
+                .closed
+                .as_ref()
+                .is_some_and(|closed| closed.outcome == Outcome::Error);
+        if !failed {
+            return Ok(None);
+        }
+        let Some(protocol) = self.attempt_failure(view.run, summary_attempt).await? else {
+            return Ok(Some(ProactiveDeferral::DeterministicFailure));
+        };
+        match classify_proactive_failure(&protocol.failure) {
+            ProactiveFailureKind::NonFailure => Ok(None),
+            ProactiveFailureKind::Deterministic => {
+                Ok(Some(ProactiveDeferral::DeterministicFailure))
+            }
+            ProactiveFailureKind::EncodingRejected { encoding } => {
+                if main_provenance.encoding_matches_compression(encoding) {
+                    Ok(Some(ProactiveDeferral::DeterministicFailure))
+                } else {
+                    Ok(None)
+                }
+            }
+            ProactiveFailureKind::Retryable { not_before } => {
+                let allowed_retries = u64::from(view.spec.budget.retries);
+                if allowed_retries == 0 {
+                    return Ok(Some(ProactiveDeferral::RetryExhausted));
+                }
+                let stop_after = allowed_retries.saturating_add(1);
+                let failed_attempts = self
+                    .store
+                    .count_matching_failed_proactive_summaries(
+                        view.run,
+                        main_request.step,
+                        options.clone(),
+                        stop_after,
+                    )
+                    .await?;
+                if failed_attempts > allowed_retries {
+                    Ok(Some(ProactiveDeferral::RetryExhausted))
+                } else {
+                    Ok(not_before.map(|not_before| ProactiveDeferral::RetryBackoff { not_before }))
+                }
+            }
+        }
+    }
+
     pub(super) async fn refresh_model_failure(
         &self,
         view: &RunView,
         level: &mut ModelLevel,
     ) -> Result<(), RunError> {
-        let failure = if let Some(attempt) = view
+        let failure = match view
             .current_attempt
             .and_then(|id| view.attempts.get(&id))
             .filter(|attempt| {
@@ -380,40 +516,8 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|request| request.step == attempt.step)
             }) {
-            if let Some(reference) = &attempt.source_failure {
-                Some(
-                    decode::<maka_agent_facts::context::ModelFailureProtocol>(
-                        self,
-                        view.run,
-                        reference,
-                        "model-source-failure-schema",
-                    )
-                    .await?,
-                )
-            } else if let Some(closed) = attempt
-                .closed
-                .as_ref()
-                .filter(|closed| closed.outcome == Outcome::Error)
-            {
-                if closed
-                    .protocol
-                    .get("failure")
-                    .is_some_and(|failure| !failure.is_null())
-                {
-                    Some(
-                        serde_json::from_value::<maka_agent_facts::context::ModelFailureProtocol>(
-                            closed.protocol.clone(),
-                        )
-                        .map_err(|error| unsupported(format!("model-failure-schema: {error}")))?,
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
+            Some(attempt) => self.attempt_failure(view.run, attempt).await?,
+            None => None,
         };
         level.fallback_available = false;
         if let (Some(transport), Some(request)) = (

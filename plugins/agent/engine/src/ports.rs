@@ -150,6 +150,11 @@ pub trait DriverPorts: Send + Sync {
     ) -> BoxFuture<'a, Result<(), RunError>>;
     fn external(&self) -> Option<Arc<dyn ExternalPorts>>;
     fn cells(&self) -> Option<Arc<dyn CellPorts>>;
+    /// Whether this activation runs Direct Mode model tool execution where
+    /// independent prevalidated tools may be fanned out and batch-admitted.
+    fn direct_tool_batching(&self) -> bool {
+        false
+    }
     fn publication(&self) -> Option<Arc<dyn ExternalPublicationPorts>>;
     fn now(&self) -> UnixMillis;
     /// Keep semantic preparation, compression and manual-continuation integrity
