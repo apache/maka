@@ -363,14 +363,25 @@ export function UsageLimitsSkeleton(props?: { rows?: number; label?: string }) {
     <SkeletonGroup
       delay={0}
       label={props?.label ?? tr('Loading usage limits…')}
-      style={{ gap: 8, marginTop: 4 }}
+      style={{
+        display: 'grid',
+        gridTemplateColumns: '84px minmax(48px, 160px) 32px 54px',
+        columnGap: 12,
+        rowGap: 8,
+        alignItems: 'center',
+        justifyContent: 'start',
+        marginTop: 8,
+      }}
     >
       {rows.map((index) => (
-        <View style={{ gap: 5 }}>
-          <SkeletonBlock width={index === 0 ? 156 : 132} height={11} radius={3} />
-          <SkeletonBlock width="100%" height={3} radius={2} />
-          <SkeletonBlock width={index === 0 ? 104 : 92} height={10} radius={3} />
-        </View>
+        <>
+          <View style={{ height: 16, justifyContent: 'center' }}>
+            <SkeletonBlock width={index === 0 ? 84 : 56} height={11} radius={3} />
+          </View>
+          <SkeletonBlock width="100%" height={4} radius={2} />
+          <SkeletonBlock width={32} height={11} radius={3} />
+          <SkeletonBlock width={54} height={11} radius={3} />
+        </>
       ))}
     </SkeletonGroup>
   );

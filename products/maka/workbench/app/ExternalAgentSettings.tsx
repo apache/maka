@@ -134,16 +134,14 @@ export function ExternalAgentSection(props: {
                       : undefined
                   }
                   detail={
-                    <>
-                      <If
-                        when={runtime().enabled && owner.checking() && !owner.status(runtime().id)}
-                      >
-                        <InlineSkeletonLine width={148} label={tr('Checking external agents…')} />
-                      </If>
-                      <If when={runtime().enabled && runtime().usageLimits}>
-                        <UsageLimits target={() => ({ kind: 'external', runtime: runtime().id })} />
-                      </If>
-                    </>
+                    <If when={runtime().enabled && owner.checking() && !owner.status(runtime().id)}>
+                      <InlineSkeletonLine width={148} label={tr('Checking external agents…')} />
+                    </If>
+                  }
+                  below={
+                    <If when={runtime().enabled && runtime().usageLimits}>
+                      <UsageLimits target={() => ({ kind: 'external', runtime: runtime().id })} />
+                    </If>
                   }
                   checked={runtime().enabled}
                   disabled={owner.disabled()}

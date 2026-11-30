@@ -32,7 +32,13 @@ import {
   menuDetailTextStyle,
   textTooltip,
 } from './ui';
-import { usageLabel, UsageLimitsList, useUsageLimits, type UsageLimit } from './UsageLimits';
+import {
+  usageLabel,
+  UsageLimitsList,
+  usageToneColor,
+  useUsageLimits,
+  type UsageLimit,
+} from './UsageLimits';
 import { isExternalUsageRuntime, type UsageTarget } from './usageLimitsReading';
 
 function targetForBackend(backend: ComposerBackend): UsageTarget | null {
@@ -76,14 +82,7 @@ function ComposerUsagePopover(props: {
     const current = props.summary();
     return current?.kind === 'balance' ? current : null;
   };
-  const fillColor = () => {
-    const tone = windowSummary()?.tone;
-    return tone === 'danger' ? C.danger : tone === 'warning' ? C.warning : C.accent;
-  };
-  const labelColor = () => {
-    const tone = windowSummary()?.tone;
-    return tone === 'danger' ? C.danger : tone === 'warning' ? C.warning : C.secondary;
-  };
+  const toneColor = () => usageToneColor(windowSummary()?.tone);
   const windowWideText = () => {
     const current = windowSummary();
     if (!current) return '';
@@ -105,7 +104,7 @@ function ComposerUsagePopover(props: {
       margin={8}
       popupStyle={{
         ...floatingStyle(),
-        width: 272,
+        width: 304,
         padding: 12,
         gap: 10,
       }}
@@ -144,14 +143,14 @@ function ComposerUsagePopover(props: {
                 cx.stroke();
                 const start = -Math.PI / 2;
                 const share = Math.max(0.04, current.remainingPercent / 100);
-                cx.strokeStyle = fillColor();
+                cx.strokeStyle = toneColor();
                 cx.beginPath();
                 cx.arc(7, 7, 5.5, start, start + share * Math.PI * 2);
                 cx.stroke();
               }}
             />
             <Text
-              style={[{ fontSize: 12, lineHeight: 16, color: labelColor() }, { numberOfLines: 1 }]}
+              style={[{ fontSize: 12, lineHeight: 16, color: toneColor() }, { numberOfLines: 1 }]}
             >
               {`${windowSummary()?.remainingPercent ?? 0}%`}
             </Text>
@@ -172,12 +171,12 @@ function ComposerUsagePopover(props: {
                   width: `${windowSummary()?.remainingPercent ?? 0}%`,
                   height: 4,
                   borderRadius: 2,
-                  backgroundColor: fillColor(),
+                  backgroundColor: toneColor(),
                 }}
               />
             </View>
             <Text
-              style={[{ fontSize: 12, lineHeight: 16, color: labelColor() }, { numberOfLines: 1 }]}
+              style={[{ fontSize: 12, lineHeight: 16, color: toneColor() }, { numberOfLines: 1 }]}
             >
               {windowWideText()}
             </Text>
@@ -205,7 +204,7 @@ function ComposerUsagePopover(props: {
             </If>
           </View>
         </If>
-        <UsageLimitsList limits={props.limits} />
+        <UsageLimitsList limits={props.limits} compact />
       </View>
     </Popover>
   );

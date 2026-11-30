@@ -96,6 +96,14 @@ const rowStyle = {
   alignItems: 'center',
   gap: 12,
 } as const;
+const belowRowStyle = {
+  minHeight: terminal ? 16 : 44,
+  paddingHorizontal: inset,
+  paddingVertical: terminal ? 0 : 8,
+  flexDirection: 'column',
+  alignItems: 'stretch',
+  justifyContent: 'center',
+} as const;
 const labelStyle = { fontSize: 14, lineHeight: terminal ? 16 : 20 };
 const textGap = terminal ? 0 : 2;
 export const cardRaisedHoverStyle = () =>
@@ -322,7 +330,10 @@ export type SettingsRowProps = {
   label: string;
   description?: string;
   strongLabel?: boolean;
+  /** Compact subtext stacked under description beside `trailing`. */
   detail?: JSX.Element;
+  /** Full-width content placed under the top header row, aligned with `label`. */
+  below?: JSX.Element;
   /** Something that needs action, in `warning`. */
   status?: string;
   leading?: JSX.Element;
@@ -339,28 +350,30 @@ export type SettingsRowProps = {
 };
 
 export function SettingsRow(props: SettingsRowProps) {
+  const below = props.below;
   const passThrough = () => (props.onPress ? ({ pointerEvents: 'none' } as const) : undefined);
-  const content = () => (
+  const labelBlock = () => (
+    <View style={[{ flex: 1, minWidth: 0, gap: textGap }, passThrough()]}>
+      <Text
+        style={[
+          {
+            ...labelStyle,
+            fontWeight: props.strongLabel ? '600' : undefined,
+            color: props.tone === 'danger' ? C.danger : props.tone === 'muted' ? C.muted : C.text,
+          },
+          { numberOfLines: 1, textOverflow: 'ellipsis' },
+        ]}
+      >
+        {props.label}
+      </Text>
+      <If when={props.description}>
+        <Text style={{ ...captionTextStyle, color: C.muted }}>{props.description}</Text>
+      </If>
+      {props.detail}
+    </View>
+  );
+  const trailingBlock = () => (
     <>
-      {props.leading}
-      <View style={[{ flex: 1, minWidth: 0, gap: textGap }, passThrough()]}>
-        <Text
-          style={[
-            {
-              ...labelStyle,
-              fontWeight: props.strongLabel ? '600' : undefined,
-              color: props.tone === 'danger' ? C.danger : props.tone === 'muted' ? C.muted : C.text,
-            },
-            { numberOfLines: 1, textOverflow: 'ellipsis' },
-          ]}
-        >
-          {props.label}
-        </Text>
-        <If when={props.description}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{props.description}</Text>
-        </If>
-        {props.detail}
-      </View>
       <If when={props.status}>
         <Text style={[{ ...captionTextStyle, color: C.warning }, passThrough()]}>
           {props.status}
@@ -372,6 +385,60 @@ export function SettingsRow(props: SettingsRowProps) {
       </If>
     </>
   );
+  const content = () => {
+    if (below === undefined) {
+      return (
+        <>
+          {props.leading}
+          {labelBlock()}
+          {trailingBlock()}
+        </>
+      );
+    }
+    const leading = props.leading;
+    const headerRow = (
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, minWidth: 0 }}>
+        {labelBlock()}
+        {trailingBlock()}
+      </View>
+    );
+    // box-none keeps child tooltips interactive inside clickable rows while clicks bubble to Button.
+    const belowBlock = (
+      <View
+        style={[
+          { minWidth: 0 },
+          props.onPress ? ({ pointerEvents: 'box-none' } as const) : undefined,
+        ]}
+      >
+        {below}
+      </View>
+    );
+    if (leading === undefined) {
+      return (
+        <>
+          {headerRow}
+          {belowBlock}
+        </>
+      );
+    }
+    return (
+      <View
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'max-content minmax(0, 1fr)',
+          columnGap: 12,
+          rowGap: 0,
+        }}
+      >
+        <View style={[{ alignSelf: 'center' }, passThrough()]}>{leading}</View>
+        {headerRow}
+        {/* Explicit cell keeps column 2 alignment in terminal grids (sequential auto-placement). */}
+        <View accessibilityElementsHidden style={{ pointerEvents: 'none' }} />
+        {belowBlock}
+      </View>
+    );
+  };
+  const containerStyle = below !== undefined ? belowRowStyle : rowStyle;
   return props.onPress ? (
     <Button
       accessibilityLabel={props.accessibilityLabel ?? props.label}
@@ -385,7 +452,9 @@ export function SettingsRow(props: SettingsRowProps) {
             }
           : props.onPress
       }
-      style={{ ...rowStyle, justifyContent: 'flex-start' }}
+      style={
+        below !== undefined ? containerStyle : { ...containerStyle, justifyContent: 'flex-start' }
+      }
       hoverStyle={{ backgroundColor: C.cardRaised }}
       activeStyle={{ backgroundColor: C.pressed }}
       focusStyle={quietFocusStyle()}
@@ -397,7 +466,7 @@ export function SettingsRow(props: SettingsRowProps) {
       {content()}
     </Button>
   ) : (
-    <View style={rowStyle}>
+    <View style={containerStyle}>
       <If when={props.line !== false}>
         <RowLine />
       </If>
@@ -465,6 +534,7 @@ export function SettingsSwitch(props: {
   label: string;
   description?: string;
   detail?: JSX.Element;
+  below?: JSX.Element;
   leading?: JSX.Element;
   tone?: 'muted';
   checked: boolean;
@@ -480,6 +550,7 @@ export function SettingsSwitch(props: {
       label={props.label}
       description={props.description}
       detail={props.detail}
+      below={props.below}
       leading={props.leading}
       tone={props.tone}
       status={props.status}

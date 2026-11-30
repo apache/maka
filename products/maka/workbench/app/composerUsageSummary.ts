@@ -17,10 +17,13 @@
  * under the License.
  */
 
-import type { UsageResult } from './usageLimitsReading.ts';
+import {
+  remainingShare,
+  type UsageLimit as UsageLimitEntry,
+  type UsagePeriod,
+} from './usageLimitsPresentation.ts';
 
-export type UsageLimitEntry = Extract<UsageResult, { kind: 'ready' }>['limits'][number];
-type UsageLimitPeriod = Extract<UsageLimitEntry, { kind: 'window' }>['period'];
+export type { UsageLimitEntry };
 export type UsageTone = 'normal' | 'warning' | 'danger';
 
 export type ComposerUsageSummary =
@@ -39,14 +42,26 @@ export type ComposerUsageSummary =
     };
 
 export function remainingPercent(usedPercent: number): number {
-  return Math.max(0, Math.min(100, Math.round(100 - usedPercent)));
+  return Math.round(remainingShare(usedPercent));
+}
+
+export function formatUsageBalance(
+  amount: number,
+  unit: string | null | undefined,
+  formatNumber: (value: number) => string = (value) => String(Math.round(value * 100) / 100),
+): string {
+  const formatted = formatNumber(amount);
+  const trimmed = unit?.trim() ?? '';
+  return trimmed === '$' || trimmed === '€' || trimmed === '£' || trimmed === '¥'
+    ? `${trimmed}${formatted}`
+    : [formatted, trimmed].filter(Boolean).join(' ');
 }
 
 export function usageSeverity(usedPercent: number): UsageTone {
   return usedPercent >= 95 ? 'danger' : usedPercent >= 80 ? 'warning' : 'normal';
 }
 
-export function shortUsagePeriod(period: UsageLimitPeriod | undefined): string {
+export function shortUsagePeriod(period: UsagePeriod | null | undefined): string {
   if (!period) return '';
   if (period.kind === 'monthly') return '1m';
   const seconds = period.seconds;
@@ -89,13 +104,12 @@ export function summarizeComposerUsage(
     (entry): entry is Extract<UsageLimitEntry, { kind: 'balance' }> => entry.kind === 'balance',
   );
   if (balance) {
-    const formatted = formatNumber(balance.amount);
-    const unit = balance.unit?.trim() ?? '';
-    const text =
-      unit === '$' || unit === '€' || unit === '£' || unit === '¥'
-        ? `${unit}${formatted}`
-        : [formatted, unit].filter(Boolean).join(' ');
-    const compactText = formatCompactBalance(balance.amount, unit, formatNumber);
+    const text = formatUsageBalance(balance.amount, balance.unit, formatNumber);
+    const compactText = formatCompactBalance(
+      balance.amount,
+      balance.unit ?? undefined,
+      formatNumber,
+    );
     return { kind: 'balance', limit: balance, text, compactText };
   }
   return null;
