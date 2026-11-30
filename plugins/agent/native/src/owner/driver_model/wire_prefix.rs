@@ -36,6 +36,7 @@ pub(super) struct Scope {
     surface: ContentRef,
     tools: Option<ContentRef>,
     provider: String,
+    baseline: Option<ContentRef>,
     checkpoint: Option<String>,
 }
 
@@ -61,6 +62,7 @@ impl Scope {
                 model.main_output_limit,
                 view.spec.language,
             ))?,
+            baseline: view.baseline.clone(),
             checkpoint: checkpoint.map(str::to_owned),
         })
     }
@@ -103,6 +105,11 @@ impl StepWirePrefix {
             + cut_bytes(&self.source.cut)
             + cut_bytes(&self.source.current)
             + self.scope.provider.capacity()
+            + self
+                .scope
+                .baseline
+                .as_ref()
+                .map_or(0, |baseline| baseline.digest.capacity())
             + self.scope.checkpoint.as_ref().map_or(0, String::capacity)
             + self.scope.surface.digest.capacity()
             + self
