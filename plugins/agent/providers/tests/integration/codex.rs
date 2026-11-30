@@ -361,3 +361,39 @@ fn subscription_inventory_preserves_long_compaction_hashes() {
         Some(hash.as_str())
     );
 }
+
+#[tokio::test]
+async fn request_compression_defaults_to_zstd_for_legacy_configs_and_allows_opt_out() {
+    use maka_agent_ports::model::RequestCompression;
+
+    let provider = Codex::new(Arc::new(
+        maka_providers::catalog::Snapshot::bundled().unwrap(),
+    ));
+    let definition = provider.definition().unwrap();
+    assert_eq!(
+        definition.descriptor().configuration_defaults["requestCompression"],
+        json!("zstd")
+    );
+
+    for (setting, expected) in [
+        (None, RequestCompression::Zstd),
+        (Some("none"), RequestCompression::None),
+        (Some("zstd"), RequestCompression::Zstd),
+    ] {
+        let mut conn = connection();
+        if let Some(value) = setting {
+            conn.configuration["requestCompression"] = json!(value);
+        }
+        let model = provider
+            .resolve(Resolve {
+                service_tier: None,
+                connection: conn,
+                model: maka_agent_facts::configuration::ModelInfo::new("gpt-6.2-sol"),
+                overrides: None,
+                thinking_level: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(model.request_compression, expected);
+    }
+}

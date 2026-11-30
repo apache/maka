@@ -331,6 +331,7 @@ impl Owner {
                 maka_model::ModelError::Http {
                     status: 401 | 403, ..
                 }
+                | maka_model::ModelError::RequestEncodingRejected { .. }
                 | maka_model::ModelError::LocalAuthorization(_),
             ) => (None, true),
             _ => (None, false),

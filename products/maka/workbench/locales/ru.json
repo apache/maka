@@ -445,6 +445,7 @@
   "Completed": "Завершено",
   "Composer": "Редактор сообщений",
   "Composer toolbar layout": "Макет панели ввода",
+  "Compress HTTP requests (zstd)": "Сжимать HTTP-запросы (zstd)",
   "Computer access": "Доступ к компьютеру",
   "Computer access for this session": "Доступ к компьютеру в этой сессии",
   "Computer access this turn": "Доступ к компьютеру в этом ходе",

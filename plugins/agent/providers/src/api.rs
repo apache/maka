@@ -23,6 +23,7 @@ use futures_util::future::BoxFuture;
 use maka_agent_facts::configuration::ApiProtocol as Wire;
 use maka_agent_facts::configuration::ModelInfo;
 use maka_agent_facts::configuration::ModelOverride;
+use maka_agent_ports::model::RequestCompression;
 use maka_agent_ports::provider::Connection;
 use maka_agent_ports::provider::Definition;
 use maka_agent_ports::provider::Descriptor;
@@ -139,6 +140,8 @@ struct ApiProvider {
 struct Configuration {
     #[schemars(length(min = 1))]
     base_url: String,
+    #[serde(default)]
+    request_compression: RequestCompression,
 }
 impl Configuration {
     fn read(value: &serde_json::Value) -> Result<Self, Error> {
@@ -294,6 +297,7 @@ impl ApiProvider {
             thinking_levels,
             provider_options: options,
             main_output_limit: output,
+            request_compression: configuration.request_compression,
         };
         model.validate().map_err(|_| Error::InvalidPreparedModel)?;
         Ok(model)

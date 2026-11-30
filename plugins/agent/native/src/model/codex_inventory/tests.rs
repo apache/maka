@@ -332,6 +332,7 @@ fn resolved_model(info: ModelInfo) -> Model {
         thinking_levels: vec![],
         provider_options: json!({"openai":{"store":false}}),
         main_output_limit,
+        request_compression: Default::default(),
     }
 }
 

@@ -588,6 +588,7 @@ mod tests {
             auth: crate::ProviderAuth::ApiKey("fixture".into()),
             headers: Default::default(),
             body_overlay: None,
+            request_compression: Default::default(),
         };
         let encoding = crate::WireEncoding::new(
             maka_agent_facts::language::Language::EN,

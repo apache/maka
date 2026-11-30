@@ -20,7 +20,7 @@
 use super::{ApiProvider, Configuration, Selection, route};
 use maka_agent_facts::configuration::ModelInfo;
 use maka_agent_ports::model::Credentials;
-use maka_agent_ports::model::ProviderKind;
+use maka_agent_ports::model::{ProviderKind, RequestCompression};
 use maka_agent_ports::provider::Context;
 use maka_agent_ports::provider::Discovery;
 use maka_agent_ports::provider::Error;
@@ -60,7 +60,21 @@ pub(super) async fn verify(
     };
     let credentials =
         super::authentication::authorize(provider.facts.auth_kind, request.credential)?;
-    let headers = headers(kind, credentials, request.request_headers)?;
+    let mut headers = headers(kind, credentials, request.request_headers)?;
+    if let Some(encoding) = configuration.request_compression.header_value() {
+        if let Some((_, existing)) = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        {
+            if !existing.trim().eq_ignore_ascii_case(encoding) {
+                return Err(Error::Invalid(
+                    "request headers conflict with request compression".into(),
+                ));
+            }
+        } else {
+            headers.insert("content-encoding".into(), encoding.into());
+        }
+    }
     let base = route.base_url.trim_end_matches('/');
     let (path, mut body) = match route.kind {
         ProviderKind::OpenaiResponses | ProviderKind::OpenResponses(_) => (
@@ -89,21 +103,135 @@ pub(super) async fn verify(
         }
         target.extend(overlay.clone());
     }
+    let body = std::sync::Arc::new(body);
+    let request_body = match configuration.request_compression {
+        RequestCompression::None => {
+            let length = json_byte_length(body.clone()).await?;
+            streaming_json_body(body, Some(length))
+        }
+        RequestCompression::Zstd => {
+            crate::compression::zstd_request_body(streaming_json_body(body, None))
+        }
+    };
     // Verification proves HTTP acceptance, not a full agent inference.
-    send(
+    match send(
         &context,
         http::Request {
             url: format!("{base}/{path}"),
             method: maka_plugin_core::http::Method::Post,
             headers: headers.into_iter().collect(),
-            body: serde_json::to_vec(&body)
-                .map_err(|_| Error::Invalid("invalid verification body".into()))?
-                .into(),
+            body: request_body,
         },
         ResponseBody::Discard,
     )
-    .await?;
-    Ok(())
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(Error::Http(415)) if configuration.request_compression == RequestCompression::Zstd => {
+            Err(Error::Rejected(
+                "endpoint rejected Content-Encoding: zstd (HTTP 415); disable request compression for this connection"
+                    .into(),
+            ))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn json_byte_length(value: std::sync::Arc<serde_json::Value>) -> Result<u64, Error> {
+    struct CountingWriter(u64);
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| std::io::Error::other("verification body length overflow"))?;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut counter = CountingWriter(0);
+        serde_json::to_writer(&mut counter, value.as_ref())
+            .map_err(|_| Error::Invalid("invalid verification body".into()))?;
+        Ok(counter.0)
+    })
+    .await
+    .map_err(|_| Error::Invalid("failed to measure verification body".into()))?
+}
+
+fn streaming_json_body(
+    value: std::sync::Arc<serde_json::Value>,
+    length: Option<u64>,
+) -> http::RequestBody {
+    const CHUNK_BYTES: usize = 16 * 1024;
+    struct ChunkWriter {
+        tx: tokio::sync::mpsc::Sender<Result<http::Bytes, http::Error>>,
+        buf: Vec<u8>,
+    }
+    impl ChunkWriter {
+        fn flush_chunk(&mut self) -> std::io::Result<()> {
+            if self.buf.is_empty() {
+                return Ok(());
+            }
+            let chunk = http::Bytes::from(std::mem::replace(
+                &mut self.buf,
+                Vec::with_capacity(CHUNK_BYTES),
+            ));
+            self.tx
+                .blocking_send(Ok(chunk))
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))
+        }
+    }
+    impl std::io::Write for ChunkWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let mut rest = data;
+            while !rest.is_empty() {
+                let space = CHUNK_BYTES.saturating_sub(self.buf.len());
+                if space == 0 {
+                    self.flush_chunk()?;
+                    continue;
+                }
+                let take = rest.len().min(space);
+                self.buf.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
+                if self.buf.len() >= CHUNK_BYTES {
+                    self.flush_chunk()?;
+                }
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flush_chunk()
+        }
+    }
+    http::RequestBody::replayable(move || {
+        let value = value.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tokio::task::spawn_blocking(move || {
+            let mut writer = ChunkWriter {
+                tx: tx.clone(),
+                buf: Vec::with_capacity(CHUNK_BYTES),
+            };
+            let result = serde_json::to_writer(&mut writer, value.as_ref())
+                .and_then(|()| std::io::Write::flush(&mut writer).map_err(serde_json::Error::io));
+            if let Err(error) = result
+                && error.io_error_kind() != Some(std::io::ErrorKind::BrokenPipe)
+            {
+                let _ = tx.blocking_send(Err(http::Error::Failed(format!(
+                    "verification JSON serialization failed: {error}"
+                ))));
+            }
+        });
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        match length {
+            Some(length) => http::RequestBody::with_length(stream, length),
+            None => http::RequestBody::stream(stream),
+        }
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

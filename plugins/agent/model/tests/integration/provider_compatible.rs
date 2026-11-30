@@ -47,6 +47,7 @@ fn request(base_url: &str) -> ModelRequest {
             headers: Default::default(),
             network: Default::default(),
             body_overlay: None,
+            request_compression: Default::default(),
         },
         prompt: vec![maka_model::prompt::Message::user("hello")].into(),
         tools: vec![],
@@ -634,6 +635,176 @@ async fn explicit_usage_opt_out_is_respected_on_the_first_request() {
         stream.cancel_and_wait().await.unwrap();
         assert_eq!(server.request_count(), 1);
         server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_request_compression_zstd_none_and_415_without_fallback() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_requests = requests.clone();
+        let server = tokio::spawn(async move {
+            // 1. Chat Completions with Zstd -> 200
+            let (mut socket, _) = listener.accept().await.unwrap();
+            server_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (head, raw) = crate::http_request(&mut socket).await;
+            assert!(head.starts_with("POST /v1/chat/completions "));
+            assert_eq!(header_value(&head, "content-encoding"), Some("zstd"));
+            let decoded = zstd::stream::decode_all(raw.as_slice()).expect("valid zstd body");
+            let json: Value = serde_json::from_slice(&decoded).unwrap();
+            assert_eq!(json["model"], "fixture");
+            response(
+                &mut socket,
+                200,
+                &completion(&[json!({"content":"compressed-ok"})]),
+            )
+            .await;
+            drop(socket);
+
+            // 2. Chat Completions with None -> 200, no content-encoding
+            let (mut socket, _) = listener.accept().await.unwrap();
+            server_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (head, raw) = crate::http_request(&mut socket).await;
+            assert!(head.starts_with("POST /v1/chat/completions "));
+            assert_eq!(header_value(&head, "content-encoding"), None);
+            let json: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(json["model"], "fixture");
+            response(
+                &mut socket,
+                200,
+                &completion(&[json!({"content":"plain-ok"})]),
+            )
+            .await;
+            drop(socket);
+
+            // 3. Chat Completions with Zstd -> 415 (must not silently retry uncompressed)
+            let (mut socket, _) = listener.accept().await.unwrap();
+            server_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (head, raw) = crate::http_request(&mut socket).await;
+            assert_eq!(header_value(&head, "content-encoding"), Some("zstd"));
+            let _ = zstd::stream::decode_all(raw.as_slice()).expect("valid zstd body");
+            response(
+                &mut socket,
+                415,
+                r#"{"error":{"message":"unsupported encoding"}}"#,
+            )
+            .await;
+            drop(socket);
+
+            // 4. Responses HTTP with Zstd -> 415 (must send zstd and fail explicitly without fallback)
+            let (mut socket, _) = listener.accept().await.unwrap();
+            server_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (head, raw) = crate::http_request(&mut socket).await;
+            assert!(head.starts_with("POST /v1/responses "));
+            assert_eq!(header_value(&head, "content-encoding"), Some("zstd"));
+            let decoded = zstd::stream::decode_all(raw.as_slice()).expect("valid zstd body");
+            let json: Value = serde_json::from_slice(&decoded).unwrap();
+            assert_eq!(json["model"], "fixture");
+            response(&mut socket, 415, "unsupported zstd").await;
+        });
+
+        let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+
+        // 1. Zstd succeeds
+        let mut zstd_req = request(&url);
+        zstd_req.provider.request_compression = maka_model::RequestCompression::Zstd;
+        let mut stream = executor
+            .stream(zstd_req, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut builder = StepBuilder::default();
+        while let Some(event) = stream.next().await {
+            builder.push(event.unwrap().event).unwrap();
+        }
+        stream.cancel_and_wait().await.unwrap();
+        let step = builder.finish().unwrap();
+        assert!(matches!(
+            step.parts.as_slice(),
+            [ModelPart::Text { text, text_kind: TextKind::Text, .. }]
+                if text.chunks().flat_map(str::bytes).eq(b"compressed-ok".iter().copied())
+        ));
+
+        // 2. None omits Content-Encoding
+        let plain_req = request(&url);
+        let mut stream = executor
+            .stream(plain_req, CancellationToken::new())
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+        stream.cancel_and_wait().await.unwrap();
+
+        // 3. Chat Completions 415 returns non-retryable RequestEncodingRejected
+        let mut rejected_chat = request(&url);
+        rejected_chat.provider.request_compression = maka_model::RequestCompression::Zstd;
+        let mut stream = executor
+            .stream(rejected_chat, CancellationToken::new())
+            .await
+            .unwrap();
+        let err = stream
+            .next()
+            .await
+            .expect("error event")
+            .expect_err("415 error");
+        stream.cancel_and_wait().await.unwrap();
+        match err {
+            maka_model::ModelError::RequestEncodingRejected {
+                encoding,
+                status,
+                message,
+            } => {
+                assert_eq!(encoding, "zstd");
+                assert_eq!(status, 415);
+                let message = message.expect("explicit 415 message");
+                assert!(message.contains("disable request compression"));
+                assert!(message.contains("unsupported encoding"));
+            }
+            other => panic!("expected non-retryable RequestEncodingRejected 415, got {other:?}"),
+        }
+
+        // 4. Responses HTTP 415 returns non-retryable RequestEncodingRejected
+        let mut rejected_responses = request(&url);
+        rejected_responses.provider.kind = ProviderKind::OpenaiResponses;
+        rejected_responses.provider.request_compression = maka_model::RequestCompression::Zstd;
+        let mut stream = executor
+            .stream(rejected_responses, CancellationToken::new())
+            .await
+            .unwrap();
+        let err = stream
+            .next()
+            .await
+            .expect("error event")
+            .expect_err("415 error");
+        stream.cancel_and_wait().await.unwrap();
+        match err {
+            maka_model::ModelError::RequestEncodingRejected {
+                encoding,
+                status,
+                message,
+            } => {
+                assert_eq!(encoding, "zstd");
+                assert_eq!(status, 415);
+                let message = message.expect("explicit 415 message");
+                assert!(message.contains("disable request compression"));
+                assert!(message.contains("unsupported zstd"));
+            }
+            other => panic!("expected non-retryable RequestEncodingRejected 415, got {other:?}"),
+        }
+
+        server.await.unwrap();
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 4);
     })
     .await
     .unwrap();

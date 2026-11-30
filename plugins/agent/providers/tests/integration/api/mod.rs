@@ -417,3 +417,257 @@ async fn repeated_definitions_keep_each_captured_model_observation() {
         }
     }
 }
+
+#[tokio::test]
+async fn api_request_compression_defaults_to_none_and_verify_handles_zstd_and_415() {
+    use futures_util::StreamExt;
+    use futures_util::future::BoxFuture;
+    use maka_agent_ports::model::{
+        Connect, Error as ModelError, RequestCompression, Socket, TextStream, Transport,
+    };
+    use maka_agent_ports::provider::authentication::Credential;
+    use maka_agent_ports::provider::{Context, Error, Verification};
+    use maka_capabilities::http;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    struct CapturedRequest {
+        headers: Vec<(String, String)>,
+        length: Option<u64>,
+        body: Vec<u8>,
+    }
+
+    struct CaptureTransport {
+        status: u16,
+        captured: Mutex<Vec<CapturedRequest>>,
+    }
+
+    struct EmptyBody;
+    impl http::Body for EmptyBody {
+        fn next(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, http::Error>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn cancel(&self) {}
+        fn close(&self) -> BoxFuture<'_, Result<(), http::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl Transport for CaptureTransport {
+        fn identity(&self) -> u64 {
+            1
+        }
+        fn request(
+            &self,
+            request: http::Request,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<http::Response, ModelError>> {
+            let status = self.status;
+            Box::pin(async move {
+                let length = request.body.length();
+                let mut stream = request.body.into_stream();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    bytes.extend_from_slice(&chunk.unwrap());
+                }
+                self.captured.lock().unwrap().push(CapturedRequest {
+                    headers: request.headers,
+                    length,
+                    body: bytes,
+                });
+                Ok(http::Response {
+                    head: http::Head {
+                        status,
+                        url: request.url,
+                        headers: vec![],
+                    },
+                    body: Arc::new(EmptyBody),
+                })
+            })
+        }
+        fn connect(&self, _: Connect) -> BoxFuture<'_, Result<Arc<dyn Socket>, ModelError>> {
+            Box::pin(async { Err(ModelError::Adapter("unexpected socket".into())) })
+        }
+        fn send_text(
+            &self,
+            _: Arc<dyn Socket>,
+            _: TextStream,
+        ) -> BoxFuture<'_, Result<(), ModelError>> {
+            Box::pin(async { Err(ModelError::Adapter("unexpected socket".into())) })
+        }
+    }
+
+    let openai = binding("openai");
+    // Legacy config defaults to None; explicit zstd resolves to Zstd
+    for (setting, expected) in [
+        (None, RequestCompression::None),
+        (Some("zstd"), RequestCompression::Zstd),
+        (Some("none"), RequestCompression::None),
+    ] {
+        let mut config = json!({"baseUrl": "https://relay.test/v1"});
+        if let Some(value) = setting {
+            config["requestCompression"] = json!(value);
+        }
+        let model = openai
+            .prepare(Resolve {
+                service_tier: None,
+                connection: Connection {
+                    id: "conn".into(),
+                    revision: 1,
+                    configuration: config,
+                },
+                model: ModelInfo::new("gpt-5.2"),
+                overrides: None,
+                thinking_level: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(model.request_compression, expected);
+    }
+
+    let zstd_connection = Connection {
+        id: "conn".into(),
+        revision: 1,
+        configuration: json!({
+            "baseUrl": "https://relay.test/v1",
+            "requestCompression": "zstd"
+        }),
+    };
+    let cred = Some(Credential {
+        secret: "sk-test".into(),
+        refresh_at: None,
+    });
+
+    // verify() on legacy/uncompressed connection preserves exact Content-Length (no 411 regression)
+    let plain_connection = Connection {
+        id: "conn-plain".into(),
+        revision: 1,
+        configuration: json!({"baseUrl": "https://relay.test/v1"}),
+    };
+    let plain_transport = Arc::new(CaptureTransport {
+        status: 200,
+        captured: Mutex::new(Vec::new()),
+    });
+    openai
+        .verify(
+            Verification {
+                connection: plain_connection,
+                credential: cred.clone(),
+                model: ModelInfo::new("gpt-5.2"),
+                overrides: None,
+                request_headers: BTreeMap::new(),
+                request_body_overlay: None,
+            },
+            Context {
+                transport: plain_transport.clone(),
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    {
+        let captured = plain_transport.captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let req = &captured[0];
+        assert!(
+            !req.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        );
+        assert_eq!(
+            req.length,
+            Some(req.body.len() as u64),
+            "uncompressed verify() must preserve exact Content-Length"
+        );
+    }
+
+    // verify() with zstd sends content-encoding: zstd and valid compressed JSON
+    let ok_transport = Arc::new(CaptureTransport {
+        status: 200,
+        captured: Mutex::new(Vec::new()),
+    });
+    openai
+        .verify(
+            Verification {
+                connection: zstd_connection.clone(),
+                credential: cred.clone(),
+                model: ModelInfo::new("gpt-5.2"),
+                overrides: None,
+                request_headers: BTreeMap::new(),
+                request_body_overlay: None,
+            },
+            Context {
+                transport: ok_transport.clone(),
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    {
+        let captured = ok_transport.captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let req = &captured[0];
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "zstd")
+        );
+        let decoded =
+            zstd::stream::decode_all(req.body.as_slice()).expect("valid zstd verify body");
+        let json: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(json["model"], "gpt-5.2");
+    }
+
+    // verify() rejects conflicting Content-Encoding custom header
+    let conflict = openai
+        .verify(
+            Verification {
+                connection: zstd_connection.clone(),
+                credential: cred.clone(),
+                model: ModelInfo::new("gpt-5.2"),
+                overrides: None,
+                request_headers: BTreeMap::from([("Content-Encoding".into(), "gzip".into())]),
+                request_body_overlay: None,
+            },
+            Context {
+                transport: ok_transport,
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await;
+    assert!(matches!(conflict, Err(Error::Invalid(_))));
+
+    // verify() maps HTTP 415 with zstd to explicit Error::Rejected
+    let reject_transport = Arc::new(CaptureTransport {
+        status: 415,
+        captured: Mutex::new(Vec::new()),
+    });
+    let rejected = openai
+        .verify(
+            Verification {
+                connection: zstd_connection,
+                credential: cred,
+                model: ModelInfo::new("gpt-5.2"),
+                overrides: None,
+                request_headers: BTreeMap::new(),
+                request_body_overlay: None,
+            },
+            Context {
+                transport: reject_transport,
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await;
+    match rejected {
+        Err(Error::Rejected(message)) => {
+            assert!(message.contains("Content-Encoding: zstd"));
+            assert!(message.contains("HTTP 415"));
+        }
+        other => panic!("expected Error::Rejected for HTTP 415, got {other:?}"),
+    }
+}

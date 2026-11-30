@@ -23,7 +23,7 @@ use maka_agent_facts::configuration::ApiProtocol;
 use maka_agent_facts::configuration::ModelInfo;
 use maka_agent_facts::execution::ThinkingLevel;
 use maka_agent_ports::model::Credentials;
-use maka_agent_ports::model::ProviderKind;
+use maka_agent_ports::model::{ProviderKind, RequestCompression};
 use maka_agent_ports::provider::Connection;
 use maka_agent_ports::provider::Context;
 use maka_agent_ports::provider::Definition;
@@ -46,12 +46,18 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex";
+fn default_request_compression() -> RequestCompression {
+    RequestCompression::Zstd
+}
+
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Configuration {
     base_url: String,
     #[serde(default)]
     server_side_compaction: bool,
+    #[serde(default = "default_request_compression")]
+    request_compression: RequestCompression,
 }
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -84,7 +90,11 @@ impl Codex {
             custom_endpoint: false,
             configuration_schema: serde_json::to_value(schemars::schema_for!(Configuration))
                 .map_err(|e| e.to_string())?,
-            configuration_defaults: json!({ "baseUrl": ENDPOINT, "serverSideCompaction": false }),
+            configuration_defaults: json!({
+                "baseUrl": ENDPOINT,
+                "serverSideCompaction": false,
+                "requestCompression": "zstd",
+            }),
             authentication: vec![Method {
                 id: "chatgpt".into(),
                 label: "Sign in with ChatGPT".into(),
@@ -189,6 +199,7 @@ impl Provider for Codex {
                 info,
                 thinking_levels,
                 provider_options: options,
+                request_compression: configuration.request_compression,
             };
             model.validate()?;
             Ok(model)
