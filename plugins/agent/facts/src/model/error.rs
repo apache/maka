@@ -205,6 +205,12 @@ pub enum ModelError {
         status: u16,
         message: Option<String>,
     },
+    #[error("provider rejected Content-Encoding: {encoding} (status {status}){detail}", detail = message.as_ref().map(|message| format!(": {message}")).unwrap_or_default())]
+    RequestEncodingRejected {
+        encoding: String,
+        status: u16,
+        message: Option<String>,
+    },
     #[error("model request cancelled")]
     Cancelled,
     #[error("local model authorization refused: {0}")]
@@ -240,7 +246,9 @@ impl ModelError {
     pub fn failure_cause(&self) -> Option<ModelFailureCause> {
         Some(match self {
             Self::Cancelled | Self::LocalAuthorization(_) => return None,
-            Self::Http { status, .. } => ModelFailureCause::Http { status: *status },
+            Self::Http { status, .. } | Self::RequestEncodingRejected { status, .. } => {
+                ModelFailureCause::Http { status: *status }
+            }
             Self::TimedOut => ModelFailureCause::TimedOut,
             Self::ContextOverflow { .. } => ModelFailureCause::ContextOverflow,
             Self::Provider(failure) => ModelFailureCause::Provider {

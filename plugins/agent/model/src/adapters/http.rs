@@ -293,6 +293,7 @@ async fn run_inner(
         body,
         mut decoder,
         compatible,
+        request_compression,
         mut anthropic_source,
         mut chat,
     } = prepared;
@@ -385,7 +386,7 @@ async fn run_inner(
                 method: maka_plugin_core::http::Method::Post,
                 url: url.clone(),
                 headers: headers.clone(),
-                body: upload,
+                body: super::compress::encode_body(upload, request_compression),
             },
         )
         .await
@@ -405,6 +406,19 @@ async fn run_inner(
             let read = read_body(&body.0, context).await;
             let (mut bytes, truncated) = match read {
                 Ok(result) => result,
+                Err(error @ (ModelError::Cancelled | ModelError::CleanupUnconfirmed)) => {
+                    return Err(error);
+                }
+                Err(_)
+                    if request_compression == crate::RequestCompression::Zstd && status == 415 =>
+                {
+                    return Err(super::compress::unsupported_encoding_error(
+                        request_compression,
+                        status,
+                        &[],
+                    )
+                    .expect("zstd 415 error"));
+                }
                 Err(error)
                     if !(200..300).contains(&status)
                         && (matches!(error, ModelError::TimedOut)
@@ -436,6 +450,11 @@ async fn run_inner(
             }
             if truncated {
                 bytes.extend_from_slice(b" [response body truncated]");
+            }
+            if let Some(error) =
+                super::compress::unsupported_encoding_error(request_compression, status, &bytes)
+            {
+                return Err(error);
             }
             return Err(events
                 .evidence

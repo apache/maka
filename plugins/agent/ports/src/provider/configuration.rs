@@ -21,7 +21,7 @@ use super::{Error, authentication::Method};
 use maka_agent_facts::configuration::ModelInfo;
 use maka_agent_facts::configuration::ModelOverride;
 use maka_agent_facts::execution::ThinkingLevel;
-use maka_agent_facts::model::request::ProviderKind;
+use maka_agent_facts::model::request::{ProviderKind, RequestCompression};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -103,6 +103,8 @@ pub struct Model {
     pub provider_options: Value,
     /// Resolved reply budget, distinct from the model's advertised capacity.
     pub main_output_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "RequestCompression::is_none")]
+    pub request_compression: RequestCompression,
 }
 
 impl Model {

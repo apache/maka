@@ -445,6 +445,7 @@
   "Completed": "Abgeschlossen",
   "Composer": "Eingabefeld",
   "Composer toolbar layout": "Layout der Eingabe-Symbolleiste",
+  "Compress HTTP requests (zstd)": "HTTP-Anfragen komprimieren (zstd)",
   "Computer access": "Computerzugriff",
   "Computer access for this session": "Computerzugriff für diese Sitzung",
   "Computer access this turn": "Computerzugriff in diesem Durchgang",

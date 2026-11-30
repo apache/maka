@@ -30,6 +30,7 @@ pub use maka_agent_facts::model::error::ProviderFailure;
 pub use maka_agent_facts::model::error::ProviderFailureReason;
 pub use maka_agent_facts::model::prompt;
 pub use maka_agent_facts::model::request::ProviderKind;
+pub use maka_agent_facts::model::request::RequestCompression;
 pub use maka_agent_facts::model::request::ToolChoiceMode;
 pub mod adapters;
 mod conversation;
@@ -73,6 +74,8 @@ pub struct ProviderConfig {
     pub headers: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_overlay: Option<serde_json::Map<String, Value>>,
+    #[serde(skip_serializing_if = "RequestCompression::is_none")]
+    pub request_compression: RequestCompression,
 }
 
 /// Provider input projected from canonical facts, never a history authority.
@@ -161,6 +164,7 @@ impl ModelRequest {
                 auth,
                 headers: self.provider.headers,
                 body_overlay: self.provider.body_overlay,
+                request_compression: self.provider.request_compression,
             },
             prompt: self.prompt,
             tools: self.tools,

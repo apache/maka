@@ -47,6 +47,7 @@ pub(crate) async fn encoded_request_bytes(
             auth: Credentials::RequestHeaders(Default::default()),
             headers: request.provider.headers.clone(),
             body_overlay: request.provider.body_overlay.clone(),
+            request_compression: request.provider.request_compression,
         },
         prompt: crate::reasoning::normalize(request.prompt.clone(), &request.provider.kind)?,
         tools: request.tools.clone(),

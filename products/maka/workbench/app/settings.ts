@@ -62,6 +62,7 @@ export type ConnectionEditor = {
   slug: string;
   baseUrl: string;
   serverSideCompaction: boolean;
+  requestCompression: boolean;
   enabled: boolean;
   overlay: string;
   apiKey: string;
@@ -72,6 +73,25 @@ function supportsServerSideCompaction(provider: SettingsProvider) {
     properties?: { serverSideCompaction?: { type?: string } };
   };
   return schema?.properties?.serverSideCompaction?.type === 'boolean';
+}
+function supportsRequestCompression(provider: SettingsProvider) {
+  const schema = provider.descriptor.configurationSchema as {
+    properties?: { requestCompression?: unknown };
+  };
+  return !!schema?.properties?.requestCompression;
+}
+function defaultRequestCompression(provider: SettingsProvider) {
+  const defaults = provider.descriptor.configurationDefaults as Record<string, unknown> | null;
+  return defaults?.requestCompression === 'zstd';
+}
+function readRequestCompression(
+  configuration: Record<string, unknown> | null | undefined,
+  provider: SettingsProvider,
+) {
+  const value = configuration?.requestCompression;
+  if (value === 'zstd') return true;
+  if (value === 'none') return false;
+  return defaultRequestCompression(provider);
 }
 export type ConnectionAction = { editor: number; revision: number | null };
 export type ModelAction = ConnectionAction & {
@@ -156,7 +176,7 @@ const basis = (detail: Detail): ConnectionVersionBasis => ({
   connectionId: detail.target.connectionId,
   revision: detail.target.revision,
 });
-const fields = (detail: Detail) => ({
+const fields = (detail: Detail, provider: SettingsProvider) => ({
   name: detail.name,
   slug: detail.target.slug,
   enabled: detail.enabled,
@@ -165,6 +185,7 @@ const fields = (detail: Detail) => ({
       ? detail.target.configuration.baseUrl
       : '',
   serverSideCompaction: detail.target.configuration.serverSideCompaction === true,
+  requestCompression: readRequestCompression(detail.target.configuration, provider),
   overlay: pretty(detail.editing!.requestBodyOverlay),
 });
 function overlay(text: string): Record<string, unknown> | null {
@@ -509,6 +530,7 @@ export function createModelSettings(
         apiKey: '',
         baseUrl: typeof configuration?.baseUrl === 'string' ? configuration.baseUrl : '',
         serverSideCompaction: configuration?.serverSideCompaction === true,
+        requestCompression: readRequestCompression(configuration, provider),
       });
       credential.set(null);
       discovery.set('idle');
@@ -614,7 +636,7 @@ export function createModelSettings(
         instance: ++editorInstance,
         baseline: detail,
         provider,
-        ...fields(detail),
+        ...fields(detail, provider),
         apiKey: '',
       });
       credential.set(status);
@@ -643,6 +665,12 @@ export function createModelSettings(
       (form.serverSideCompaction || 'serverSideCompaction' in value)
     )
       value.serverSideCompaction = form.serverSideCompaction;
+    if (supportsRequestCompression(form.provider)) {
+      const compression = form.requestCompression ? 'zstd' : 'none';
+      const defaultCompression = defaultRequestCompression(form.provider) ? 'zstd' : 'none';
+      if (compression !== defaultCompression || 'requestCompression' in value)
+        value.requestCompression = compression;
+    }
     return value;
   };
   const offersDictation = () => {
@@ -701,7 +729,7 @@ export function createModelSettings(
     if (!alive || editor()?.instance !== captured) return null;
     // Advance the basis before the independent credential stage. A key failure
     // must retry this existing connection, never create another one.
-    editor.set({ ...editor()!, baseline: detail, ...fields(detail) });
+    editor.set({ ...editor()!, baseline: detail, ...fields(detail, editor()!.provider) });
     if (key !== 'unchanged') {
       const status = await readCredential(detail);
       if (!alive || editor()?.instance !== captured) return null;
@@ -897,7 +925,7 @@ export function createModelSettings(
         model()
       )
         return;
-      editor.set({ ...editor()!, baseline: detail, ...fields(detail) });
+      editor.set({ ...editor()!, baseline: detail, ...fields(detail, editor()!.provider) });
       credential.set(status);
     } catch (reason) {
       if (generation === read) report(reason);
@@ -914,6 +942,8 @@ export function createModelSettings(
     applySwitch(request, { enabled: request.enabled });
   const toggleServerSideCompaction = (request: ConnectionAction & { enabled: boolean }) =>
     applySwitch(request, { serverSideCompaction: request.enabled });
+  const toggleRequestCompression = (request: ConnectionAction & { enabled: boolean }) =>
+    applySwitch(request, { requestCompression: request.enabled });
   const fetchModels = async (form: ConnectionEditor & { baseline: Detail }) => {
     discovery.set('fetching');
     try {
@@ -1542,6 +1572,8 @@ export function createModelSettings(
     toggleEnabled,
     supportsServerSideCompaction: () => supportsServerSideCompaction(editor()!.provider),
     toggleServerSideCompaction,
+    supportsRequestCompression: () => supportsRequestCompression(editor()!.provider),
+    toggleRequestCompression,
     discover,
     editModel,
     changeModel,

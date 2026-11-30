@@ -445,6 +445,7 @@
   "Completed": "완료됨",
   "Composer": "입력창",
   "Composer toolbar layout": "입력창 도구 모음 레이아웃",
+  "Compress HTTP requests (zstd)": "HTTP 요청 압축 (zstd)",
   "Computer access": "컴퓨터 접근",
   "Computer access for this session": "이 세션의 컴퓨터 접근 권한",
   "Computer access this turn": "이 턴의 컴퓨터 접근",

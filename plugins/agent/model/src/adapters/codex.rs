@@ -156,6 +156,7 @@ mod tests {
                 auth: Credentials::RequestHeaders(Default::default()),
                 headers: Default::default(),
                 body_overlay: None,
+                request_compression: Default::default(),
             },
             prompt: Prompt::from_messages(vec![
                 Message::System {

@@ -290,6 +290,7 @@ async fn source_request_bytes(messages: &[crate::prompt::Message]) -> Vec<u8> {
         auth: ProviderAuth::ApiKey("fixture".into()),
         headers: Default::default(),
         body_overlay: None,
+        request_compression: Default::default(),
     };
     let encoding =
         WireEncoding::new(Language::EN, &provider, &serde_json::Value::Null, &[]).unwrap();
