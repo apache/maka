@@ -2328,13 +2328,19 @@ fn children(surface: &Surface, id: NodeId) -> Vec<NodeId> {
         .unwrap_or_default()
 }
 
+/// Whether the event's window opts into dismissal by an unused Escape.
+pub(crate) fn closes_on_escape(surface: &Surface) -> bool {
+    let id = event_window(surface);
+    with_held(surface, id, |h| h.close_on_escape.get()).unwrap_or(false)
+}
+
 /// Escape reached window `id` with nothing in it taking it: with
 /// `closeOnEscape` it closes. Whether it did.
 pub(crate) fn escape(surface: &Rc<Surface>) -> bool {
-    let id = event_window(surface);
-    if !with_held(surface, id, |h| h.close_on_escape.get()).unwrap_or(false) {
+    if !closes_on_escape(surface) {
         return false;
     }
+    let id = event_window(surface);
     if id == ROOT_ID {
         crate::app::close_main_window(surface.key())
     } else {
