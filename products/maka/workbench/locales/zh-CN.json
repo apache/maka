@@ -432,6 +432,7 @@
   "Code Mode": "Code Mode",
   "Code Mode language": "Code Mode 语言",
   "Code copied": "代码已复制",
+  "Collapse ({count})": "收起（{count}）",
   "Collapse all files": "折叠全部文件",
   "Collapse all subcalls": "收起所有子调用",
   "Collapse all turns": "收起所有轮次",

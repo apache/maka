@@ -421,6 +421,7 @@
   "Code Mode": "Code Mode",
   "Code Mode language": "Code Mode 言語",
   "Code copied": "コードをコピーしました",
+  "Collapse ({count})": "折りたたむ（{count}）",
   "Collapse all files": "すべてのファイルを折りたたむ",
   "Collapse all subcalls": "すべてのサブ呼び出しを折りたたむ",
   "Collapse all turns": "すべてのターンを折りたたむ",

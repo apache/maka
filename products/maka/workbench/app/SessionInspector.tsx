@@ -343,7 +343,7 @@ export function SessionInspector(props: {
                             <If when={Boolean(link().label) && link().label !== link().target}>
                               <Text
                                 style={[
-                                  { fontSize: 12, lineHeight: 16, color: C.secondary },
+                                  { fontSize: 12, lineHeight: 16, color: C.strongText },
                                   { numberOfLines: 1, textOverflow: 'ellipsis-middle' },
                                 ]}
                               >
@@ -366,10 +366,7 @@ export function SessionInspector(props: {
                 >
                   <Text style={{ ...captionTextStyle, color: C.accentText }}>
                     {linksExpanded()
-                      ? tr('Collapse {name}', { name: tr('Session links') }) +
-                        ' (' +
-                        formatCount(props.links().length) +
-                        ')'
+                      ? tr('Collapse ({count})', { count: props.links().length })
                       : tr('Show all ({count})', { count: props.links().length })}
                   </Text>
                 </Button>

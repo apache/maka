@@ -421,6 +421,7 @@
   "Code Mode": "Code Mode",
   "Code Mode language": "Lenguaje de Code Mode",
   "Code copied": "Código copiado",
+  "Collapse ({count})": "Contraer ({count})",
   "Collapse all files": "Contraer todos los archivos",
   "Collapse all subcalls": "Contraer todas las subllamadas",
   "Collapse all turns": "Contraer todos los turnos",

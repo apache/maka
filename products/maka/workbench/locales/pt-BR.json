@@ -421,6 +421,7 @@
   "Code Mode": "Code Mode",
   "Code Mode language": "Linguagem do Code Mode",
   "Code copied": "Código copiado",
+  "Collapse ({count})": "Recolher ({count})",
   "Collapse all files": "Recolher todos os arquivos",
   "Collapse all subcalls": "Recolher todas as subchamadas",
   "Collapse all turns": "Recolher todos os turnos",
