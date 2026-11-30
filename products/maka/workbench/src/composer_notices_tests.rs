@@ -244,6 +244,14 @@ fn microphone_permission_keeps_composer_editable_and_sendable() {
     app.press("label:Dictate a message").unwrap();
     app.wait_for("label:Allow").unwrap();
     assert!(app.screen().enabled("label:Send message").unwrap());
+    // A simultaneous draft warning shares the shelf without replacing the permission action.
+    app.press_key("f3").unwrap();
+    app.wait_for(
+        "text:This conversation is archived. Restore it in Sessions to send; your draft is kept.",
+    )
+    .unwrap();
+    assert!(app.screen().enabled("label:Allow").unwrap());
+    app.press_key("f5").unwrap();
     app.press("label:Allow").unwrap();
     app.wait_for("label:Open System Settings").unwrap();
     // No click to refocus the editor after the permission action.

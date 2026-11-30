@@ -27,13 +27,11 @@ import {
   Text,
   View,
   windowSize,
+  type JSX,
 } from 'nsh';
 import { Button } from 'nsh/base';
-import type {
-  ComposerSession,
-  ComposerShelfStatus,
-} from '../../../../packages/plugin-sdk/src/composer-view.js';
-import { ComposerShelf, ComposerShelfRow } from './Feedback';
+import type { ComposerSession } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import { ComposerShelf } from './Feedback';
 import { createChecklist } from './Checklist';
 import { createComputerAppControls } from './ComputerAppControls';
 import { createMessagesDock } from './MessagesDock';
@@ -62,7 +60,8 @@ export function ComposerDetails(props: {
     | 'checkSend'
     | 'dismissSend'
   >;
-  status?(): ComposerShelfStatus | null;
+  hasStatus(): boolean;
+  statusRows(detailsFollow: boolean): JSX.Element;
 }) {
   const session = props.session;
   const height = () => windowSize().height / 4;
@@ -369,24 +368,10 @@ export function ComposerDetails(props: {
       )}
     </Each>
   );
-  const status = () => props.status?.() ?? null;
-  const statusRow = () => (
-    <If when={status() !== null}>
-      <ComposerShelfRow
-        tone={status()!.tone}
-        message={status()!.message}
-        detail={status()!.detail}
-        action={status()!.action}
-        secondaryAction={status()!.secondaryAction}
-        onDismiss={status()!.onDismiss}
-        divided={available().length > 0}
-      />
-    </If>
-  );
   return (
-    <If when={available().length > 0 || status() !== null}>
+    <If when={available().length > 0 || props.hasStatus()}>
       <ComposerShelf inset={composerCorner} accessibilityLabel={tr('Conversation details')}>
-        {statusRow()}
+        {props.statusRows(available().length > 0)}
         <If when={available().length > 0}>
           {platform.idiom === 'terminal' ? null : detail()}
           {row()}

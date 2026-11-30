@@ -36,11 +36,7 @@ import {
   StagedAttachments,
 } from '../../../../products/maka/workbench/app/Attachments';
 import { ComposerDetails } from '../../../../products/maka/workbench/app/ComposerDetails';
-import {
-  ComposerShelf,
-  ComposerShelfRow,
-  InlineCallout,
-} from '../../../../products/maka/workbench/app/Feedback';
+import { ComposerShelf, ComposerShelfRow } from '../../../../products/maka/workbench/app/Feedback';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { SessionPermissionsSelect } from '../../../../products/maka/workbench/app/SessionPermissionsSelect';
 import type { AgentExecution } from '../../../../packages/plugin-sdk/src/generated/runtime.js';
@@ -521,6 +517,45 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     return null;
   };
 
+  const microphoneStatus = (): ComposerShelfStatus | null => {
+    const state = dictation();
+    const permission = state?.permission();
+    if (!dictationPreferences.enabled() || !state || !permission) return null;
+    const request = permission === 'request';
+    return {
+      tone: 'info',
+      message: tr(
+        request ? 'dictation.permission.required' : 'dictation.error.microphone_permission_denied',
+      ),
+      action: {
+        label: tr(request ? 'Allow' : 'Open System Settings'),
+        disabled: state.authorizing(),
+        onPress: () => void state.authorize(),
+      },
+      onDismiss: state.dismissPermission,
+    };
+  };
+  const statuses = [shelfStatus, microphoneStatus];
+  const hasShelfRows = () => statuses.some((read) => read() !== null);
+  const shelfRows = (detailsFollow: boolean) => (
+    <Each of={statuses.filter((read) => read() !== null)} key={(read) => statuses.indexOf(read)}>
+      {(item) => {
+        const read = item();
+        return (
+          <ComposerShelfRow
+            tone={read()!.tone}
+            message={read()!.message}
+            detail={read()!.detail}
+            action={read()!.action}
+            secondaryAction={read()!.secondaryAction}
+            onDismiss={read()!.onDismiss}
+            divided={detailsFollow || (read === shelfStatus && !!microphoneStatus())}
+          />
+        );
+      }}
+    </Each>
+  );
+
   return (
     <View
       style={{
@@ -638,35 +673,9 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         </View>
       </If>
       {props.request}
-      <If when={dictationPreferences.enabled() && !!dictation()?.permission()}>
-        <InlineCallout
-          tone="info"
-          message={
-            dictation()!.permission() === 'request'
-              ? tr('dictation.permission.required')
-              : tr('dictation.error.microphone_permission_denied')
-          }
-          action={{
-            label:
-              dictation()!.permission() === 'request' ? tr('Allow') : tr('Open System Settings'),
-            disabled: dictation()!.authorizing(),
-            onPress: () => void dictation()?.authorize(),
-          }}
-          onDismiss={() => dictation()?.dismissPermission()}
-        />
-      </If>
       <View style={{ flexShrink: 0 }}>
-        <If when={props.session() === null && shelfStatus() !== null}>
-          <ComposerShelf inset={24}>
-            <ComposerShelfRow
-              tone={shelfStatus()!.tone}
-              message={shelfStatus()!.message}
-              detail={shelfStatus()!.detail}
-              action={shelfStatus()!.action}
-              secondaryAction={shelfStatus()!.secondaryAction}
-              onDismiss={shelfStatus()!.onDismiss}
-            />
-          </ComposerShelf>
+        <If when={props.session() === null && hasShelfRows()}>
+          <ComposerShelf inset={24}>{shelfRows(false)}</ComposerShelf>
         </If>
         <Each of={props.session() ? [props.session()!] : []} key={(session) => session.sessionId}>
           {(session) => {
@@ -674,7 +683,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
             return (
               <View>
                 <ProjectMcp owner={owner.projectMcp} />
-                <ComposerDetails session={owner} status={shelfStatus} />
+                <ComposerDetails session={owner} hasStatus={hasShelfRows} statusRows={shelfRows} />
               </View>
             );
           }}
