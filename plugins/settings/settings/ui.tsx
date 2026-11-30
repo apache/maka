@@ -31,7 +31,7 @@ import { BrandIcon } from '../../../products/maka/workbench/app/BrandIcon';
 import { ModelSettings } from '../../../products/maka/workbench/app/ModelSettings';
 import { dictationPreferences } from '../../../products/maka/workbench/app/dictationPreferences';
 import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
-import { SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
+import { SettingsBody, SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
 import { GeneralSettings } from '../../../products/maka/workbench/app/GeneralSettings';
 import { SystemPermissionSettings } from '../../../products/maka/workbench/app/SystemPermissionSettings';
@@ -429,9 +429,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 <If
                   when={form.editor() !== null}
                   else={
-                    <If when={!!operations.error()} else={<SettingsSkeleton rows={3} />}>
-                      <SettingsProblem retry={() => void open()} />
-                    </If>
+                    <SettingsBody>
+                      <If
+                        when={!!operations.error()}
+                        else={<SettingsSkeleton padded={false} rows={3} />}
+                      >
+                        <SettingsProblem retry={() => void open()} />
+                      </If>
+                    </SettingsBody>
                   }
                 >
                   <ConnectionSettings owner={form} />

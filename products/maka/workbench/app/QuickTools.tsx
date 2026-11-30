@@ -20,7 +20,17 @@
 // The quick tools as one model, which the launcher and Settings › Quick tools both show: the same
 // commands and the same pages, so a change in one is the change in the other.
 
-import { cleanup, keymap, signal, Storage, Scroll, View, type JSX, type Signal } from 'nsh';
+import {
+  cleanup,
+  keymap,
+  platform,
+  signal,
+  Storage,
+  Scroll,
+  View,
+  type JSX,
+  type Signal,
+} from 'nsh';
 import type {
   UiContributionRef,
   UiRuntime,
@@ -56,7 +66,7 @@ import {
   SettingsSection,
   SettingsSwitch,
   SettingsSwitchControl,
-  settingsGutter,
+  settingsColumnStyle,
   settingsInset,
 } from './SettingsPage';
 import { errorText, renderText } from './text';
@@ -312,12 +322,14 @@ export function QuickToolSettings(props: {
   attach(navigation: SettingsPageNavigation): () => void;
 }): JSX.Element {
   const { quick } = props;
+  const terminal = platform.idiom === 'terminal';
   const entries = () => quick.entries().filter((item) => item.tool.key === props.tool.key);
   const page = () => quick.page(props.tool);
+  const hasConversationSync = () => conversationTool(props.tool);
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
-      <If when={conversationTool(props.tool)}>
-        <View style={{ paddingHorizontal: settingsGutter }}>
+      <If when={hasConversationSync()}>
+        <View style={{ ...settingsColumnStyle(), paddingTop: terminal ? 0 : 12 }}>
           <SettingsSection>
             <SettingsSwitch
               label={tr('Save new quick questions to conversations')}
@@ -333,18 +345,29 @@ export function QuickToolSettings(props: {
       <If when={entries().length > 0}>
         <Scroll
           style={{ maxHeight: page() ? '50%' : '100%', flexShrink: 1 }}
-          contentStyle={{ paddingHorizontal: settingsGutter, paddingBottom: 24 }}
+          contentStyle={{
+            paddingTop: terminal ? 0 : hasConversationSync() ? 24 : 12,
+            paddingBottom: terminal ? 0 : page() ? 12 : 40,
+          }}
         >
-          <CommandSettings
-            entries={entries()}
-            all={quick.entries()}
-            commands={quick.commands}
-            recording={props.recording}
-          />
+          <View style={settingsColumnStyle()}>
+            <CommandSettings
+              entries={entries()}
+              all={quick.entries()}
+              commands={quick.commands}
+              recording={props.recording}
+            />
+          </View>
         </Scroll>
       </If>
       <If when={quick.commands.failure() !== null}>
-        <View style={{ paddingHorizontal: settingsGutter, paddingBottom: 12 }}>
+        <View
+          style={{
+            ...settingsColumnStyle(),
+            paddingTop: terminal ? 0 : 12,
+            paddingBottom: terminal ? 0 : 12,
+          }}
+        >
           <SettingsProblem
             message={renderText(
               errorText(quick.commands.failure(), 'Could not load or save quick tool settings.'),
