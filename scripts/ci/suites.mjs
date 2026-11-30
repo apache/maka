@@ -153,7 +153,13 @@ export const suites = {
       },
       { inputs: uiProductInputs, packages: productConsumers },
       {
-        inputs: ['packages/plugin-sdk', 'scripts/rust/package-ios.mjs'],
+        inputs: [
+          'packages/plugin-sdk',
+          'scripts/rust/package-ios.mjs',
+          'plugins/agent/conversations/navigationTriggers.ts',
+          'plugins/agent/composer/ui/composerCompletionSyntax.ts',
+          'products/maka/workbench/app/composerCommands.ts',
+        ],
         packages: ['maka-ios-shell'],
       },
       { inputs: skillInputs, packages: skillConsumers },

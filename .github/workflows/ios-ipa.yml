@@ -33,6 +33,9 @@ on:
     branches: [main]
     paths:
       - "products/maka/ios-shell/**"
+      - "plugins/agent/conversations/navigationTriggers.ts"
+      - "plugins/agent/composer/ui/composerCompletionSyntax.ts"
+      - "products/maka/workbench/app/composerCommands.ts"
       - "platform/remote-*/**"
       - "third-party/nsh/**"
       - "third-party/reqwest/**"
