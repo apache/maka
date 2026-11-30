@@ -1782,10 +1782,15 @@ export function createConversationUi(
       report(reason);
     }
   };
-  const openLink = async (sessionId: string, target: string, restoreFocus: () => boolean) => {
+  const openLink = async (
+    sessionId: string,
+    target: string,
+    restoreFocus: () => boolean,
+    sourceSessionId = sessionId,
+  ) => {
     if (!alive || selected() !== sessionId || overlay()) return;
     try {
-      await requireWorkspace().openLink(sessionId, target, restoreFocus);
+      await requireWorkspace().openLink(sessionId, target, restoreFocus, sourceSessionId);
     } catch (reason) {
       report(reason);
     }
@@ -3310,7 +3315,9 @@ export function createConversationUi(
                   filesOpener={(node) => resources.attachOpener(id(), node)}
                   previewImage={previewImage}
                   previewTerminal={(ref, restoreFocus) => previewTerminal(id(), ref, restoreFocus)}
-                  openLink={(target, restoreFocus) => openLink(id(), target, restoreFocus)}
+                  openLink={(target, restoreFocus, source) =>
+                    openLink(id(), target, restoreFocus, source)
+                  }
                   knownSession={(sessionId) =>
                     browsing.sessions().find((session) => session.id === sessionId)
                   }

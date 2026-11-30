@@ -265,6 +265,7 @@ export function createBotTranscriptCore(
       return fromKnown() === 'bot';
     },
     forTurn: (turnId: string): BotTranscriptMessage[] => byTurn.get(turnId) ?? [],
+    turns: () => byTurn,
     latest: () => latest,
     close() {
       alive = false;

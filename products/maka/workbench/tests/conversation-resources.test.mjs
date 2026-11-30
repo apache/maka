@@ -141,6 +141,19 @@ test('external links do not change the current preview, and file links open in t
   assert.deepEqual(opened, ['https://github.com/apache/maka', 'README.md']);
 });
 
+test('a reported file opens in the active pane using the reporting workspace for reads', async (t) => {
+  const opens = [];
+  const { resources } = setup(t, async (target, owner) => {
+    opens.push([target, owner]);
+    return { path };
+  });
+  resources.openFile(file('A'));
+  await resources.openLink('A', 'README.md', () => false, 'worker');
+  assert.deepEqual(opens, [['README.md', 'worker']]);
+  assert.equal(resources.activeTab().sessionId, 'A');
+  assert.equal(resources.activeTab().model.target.sessionId, 'worker');
+});
+
 test('a late file-link result cannot replace a newer request or reopen a closed source session', async (t) => {
   let resolve;
   const { resources, sessions } = setup(

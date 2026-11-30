@@ -64,7 +64,12 @@ export interface WorkspaceActions {
     restoreFocus: () => boolean,
   ): Promise<void>;
   openImage(image: WorkspaceImagePreview): void;
-  openLink(sessionId: string, target: string, restoreFocus: () => boolean): Promise<void>;
+  openLink(
+    sessionId: string,
+    target: string,
+    restoreFocus: () => boolean,
+    sourceSessionId?: string,
+  ): Promise<void>;
   attachOpener(sessionId: string, node: WorkspaceFocusTarget): void;
 }
 

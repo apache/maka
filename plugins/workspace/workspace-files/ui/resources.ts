@@ -156,6 +156,7 @@ export function createResources(
         (last.kind === 'pr' && step.kind === 'pr' && last.target.number === step.target.number) ||
         (last.kind === 'file' &&
           step.kind === 'file' &&
+          last.target.sessionId === step.target.sessionId &&
           last.target.path.bytesBase64 === step.target.path.bytesBase64 &&
           last.target.anchor?.line === step.target.anchor?.line) ||
         (last.kind === 'diff' &&
@@ -296,19 +297,24 @@ export function createResources(
     return tab;
   };
 
-  const openFile = (target: WorkspaceFileTarget, restoreFocus?: () => boolean) => {
-    if (!admits(target.sessionId)) return;
+  const openFile = (
+    target: WorkspaceFileTarget,
+    restoreFocus?: () => boolean,
+    displaySession = target.sessionId,
+  ) => {
+    if (!admits(displaySession)) return;
     const stampedAnchor: WorkspaceFileAnchor | undefined = target.anchor
       ? { ...target.anchor, nonce: ++anchorNonce }
       : undefined;
     const enriched: WorkspaceFileTarget = stampedAnchor
       ? { ...target, anchor: stampedAnchor }
       : target;
-    const tab = open(target.sessionId, `file:${target.path.bytesBase64}`, (instance) => ({
+    const identity = JSON.stringify(['file', target.sessionId, target.path.bytesBase64]);
+    const tab = open(displaySession, identity, (instance) => ({
       kind: 'file',
       instance,
-      identity: `file:${target.path.bytesBase64}`,
-      sessionId: target.sessionId,
+      identity,
+      sessionId: displaySession,
       title: target.title,
       model: createCurrentFile(host, enriched),
     }));
@@ -317,7 +323,7 @@ export function createResources(
     }
     recordStep({ kind: 'file', target: enriched });
     if (restoreFocus) {
-      const fallback = headerOpener(target.sessionId);
+      const fallback = headerOpener(displaySession);
       opener = () => restoreFocus() || fallback();
     }
   };
@@ -379,12 +385,17 @@ export function createResources(
   };
   const openImage = (image: ImagePreview) =>
     showImage(image.source.read.sessionId, image.uri, image.restoreFocus);
-  const openLink = async (sessionId: string, target: string, restoreFocus: () => boolean) => {
+  const openLink = async (
+    sessionId: string,
+    target: string,
+    restoreFocus: () => boolean,
+    sourceSessionId = sessionId,
+  ) => {
     if (!admits(sessionId)) return;
     const request = { sessionId };
     pendingPreview = request;
     try {
-      const link = await host.openLink(target, sessionId);
+      const link = await host.openLink(target, sourceSessionId);
       if (link && pendingPreview === request && admits(sessionId)) {
         if ('uri' in link) {
           showImage(sessionId, link.uri, restoreFocus);
@@ -400,13 +411,14 @@ export function createResources(
             : undefined;
         openFile(
           {
-            sessionId,
+            sessionId: sourceSessionId,
             path: link.path,
             parent: parentPathOf(link.path),
             title: host.pathLabel(link.path),
             ...(anchor ? { anchor } : {}),
           },
           restoreFocus,
+          sessionId,
         );
       }
     } catch (reason) {
@@ -441,7 +453,7 @@ export function createResources(
       if (step.kind === 'section') {
         inventory({ sessionId, kind: step.section });
       } else if (step.kind === 'file') {
-        openFile(step.target);
+        openFile(step.target, undefined, sessionId);
       } else if (step.kind === 'diff') {
         openDiff(step.target);
       } else if (step.kind === 'pr') {
