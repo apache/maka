@@ -4994,9 +4994,6 @@ async fn chat_commands_offer_next_model_skills_for_queued_followups() {
     fx.app
         .type_text("label:Search commands and skills", "review")
         .unwrap();
-    fx.app
-        .wait_for("text:Skills for queued follow-ups")
-        .unwrap();
     fx.app.wait_for("label:/skill:review").unwrap();
     fx.app.press("label:/skill:review").unwrap();
     assert!(

@@ -33,7 +33,6 @@ export function CommandSheet(props: {
   sessionId: string;
   initialQuery: string;
   backend: AgentBackendPreference | null;
-  skillsForQueue: boolean;
   commands: { trigger: string; title: string; run(): void }[];
   chooseSkill: (invocation: string) => void;
   close: () => void;
@@ -139,9 +138,7 @@ export function CommandSheet(props: {
             </Each>
           </InsetGroup>
         </If>
-        <InsetGroup
-          header={props.skillsForQueue ? tr('Skills for queued follow-ups') : tr('Skills')}
-        >
+        <InsetGroup header={tr('Skills')}>
           <Each of={skills()} key={(skill) => skill.reference}>
             {(skill) => (
               <GroupRow
