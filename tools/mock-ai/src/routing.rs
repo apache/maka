@@ -721,9 +721,18 @@ impl RequestClassifier {
             .filter(|msg| msg.role == NormalizedRole::User)
             .map_or("", |msg| msg.text.as_str());
 
+        const CHECKPOINT: &str = "Summarize the captured conversation above into a checkpoint handoff for the assistant that continues the work. Do not call any tools or initiate actions; output plain text only.";
+        const FITTED: &str = "Conversation excerpts for summarization: text is omitted to fit this model. Complete history remains stored locally.\nEarlier task or summary:\n";
         let maka_summary = family("maka")
-            && request.raw_body.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
-            && last_user.starts_with("Summarize the captured conversation above into a checkpoint handoff for the assistant that continues the work. Do not call any tools or initiate actions; output plain text only.");
+            && request
+                .raw_body
+                .get("tools")
+                .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+            && (last_user.starts_with(CHECKPOINT)
+                || last_user
+                    .strip_prefix(FITTED)
+                    .and_then(|text| text.split_once("\nRecent conversation:\n"))
+                    .is_some_and(|(_, recent)| recent.contains(CHECKPOINT)));
         let pi_summary = family("pi")
             && system.starts_with("You are a context summarization assistant.")
             && (last_user.starts_with("<conversation>") || (last_user.starts_with("# Conversation\n")
@@ -1457,6 +1466,33 @@ mod tests {
     fn maka_summary_requires_a_tool_free_request_with_the_final_checkpoint_instruction() {
         let protocol = Protocol::OpenaiChatCompletions;
         let summary = "Summarize the captured conversation above into a checkpoint handoff for the assistant that continues the work. Do not call any tools or initiate actions; output plain text only.";
+        let fitted = format!(
+            "Conversation excerpts for summarization: text is omitted to fit this model. Complete history remains stored locally.\nEarlier task or summary:\nold history\nRecent conversation:\n{summary}"
+        );
+        for (text, expected) in [
+            (summary, RequestUse::Compact(CompactKind::ClientSummary)),
+            (
+                fitted.as_str(),
+                RequestUse::Compact(CompactKind::ClientSummary),
+            ),
+            (&format!("Explain this prompt: {summary}"), RequestUse::Main),
+        ] {
+            let mut body = json!({"input":[{"role":"developer","content":"system"},
+                {"role":"user","content":[{"type":"input_text","text":text}]}]});
+            assert_eq!(
+                classify(
+                    "maka-host-codemode-responses-ws",
+                    Protocol::OpenaiResponsesHttp,
+                    body.clone()
+                ),
+                expected
+            );
+            body["tools"] = json!([{"type":"function","name":"exec"}]);
+            assert_eq!(
+                classify("maka", Protocol::OpenaiResponsesHttp, body),
+                RequestUse::Main
+            );
+        }
         let mut body = json!({"messages":[{"role":"user","content":summary}]});
         assert_eq!(
             classify("maka", protocol, body.clone()),
