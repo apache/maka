@@ -248,7 +248,7 @@ async function startChild(command, args, ctx, ready) {
       if (signal?.aborted) abort();
       timer = setTimeout(() => {
         reject(new Error('Daemon readiness timed out: ' + state.stderr));
-        ctx.abortBatch?.();
+        ctx.abortBatch?.('daemon_readiness_timeout');
       }, 30_000);
       lines.on('line', line => {
         const value = ready(line);
@@ -282,7 +282,7 @@ async function stopDaemon({ child, exited, monitor, observation }) {
 async function runSetup(ctx, args, stdinText) {
   const result = await runMonitoredProcess({
     command: ctx.command, args, env: ctx.env, cwd: ctx.workspace, stdinText,
-    timeoutMs: 30_000, monitor: ctx.monitor, onTimeout: ctx.abortBatch,
+    timeoutMs: 30_000, monitor: ctx.monitor, onTimeout: () => ctx.abortBatch?.('daemon_setup_timeout'),
   });
   if (result.code !== 0 || result.termination || result.stdinError) {
     throw new Error(`Setup ${args.slice(0, 2).join(' ')} failed (${result.termination ?? result.signal ?? result.code}): ${result.stderr}`);
@@ -647,7 +647,7 @@ function codexAppServerAdapter(ws, codeMode = false) {
       for (const turn of turns.values()) turn.reject(failure);
       pending.clear();
     }
-    const abort = () => fail(signal.reason);
+    const abort = () => fail(new Error('Cancelled by batch: ' + signal.reason.message, { cause: signal.reason }));
     signal.addEventListener('abort', abort, { once: true });
     if (signal.aborted) abort();
     child.on('error', fail);

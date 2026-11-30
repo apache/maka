@@ -309,7 +309,7 @@ export function renderMarkdownReport(manifest, summary, lanes, batches) {
   if (summary.length === 0) lines.push('No benchmark runs recorded.');
   else {
     lines.push(
-      '| Scenario | Track | Harness | Runs | Success | Verified work | Lane wall median (ms) | Lane wall p95 (ms) | Outside mock median (ms) | Mock union median (ms) | Lane process peak RSS median (MiB) | Retries | Violations |',
+      '| Scenario | Track | Harness | Runs | Success | Verified work | Lane wall median (ms) | Lane wall p95 (ms) | Outside mock median (ms) | Mock union median (ms) | Lane process peak RSS median (MiB) | Mock-observed retries | Violations |',
       '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     );
     for (const row of summary) {

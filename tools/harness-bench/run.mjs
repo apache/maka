@@ -194,14 +194,21 @@ async function prepareLane({ output, adapter, spec, origin, admin, repeat, laneI
   return lane;
 }
 
-async function finalizeWhenIdle(admin, sessionId) {
+async function finalizeWhenIdle(lane, admin) {
+  const { sessionId } = lane.identity;
   const deadline = performance.now() + 2000;
   while (true) {
     try {
       return await admin.finalizeSession(sessionId);
     } catch (error) {
       // A killed client can exit before the server drops its response body.
-      if (error.status !== 409 || !error.body.includes('in-flight attempts') || performance.now() >= deadline) throw error;
+      if (error.status !== 409 || !error.body.includes('in-flight attempts')) throw error;
+      if (performance.now() >= deadline) {
+        diagnose(lane.errors, 'Mock session finalize', error);
+        const detail = await admin.getSessionDetailPage(sessionId);
+        await json(join(lane.laneDir, 'mock-session.partial.json'), { status: 'partial/unsealed', ...detail });
+        return;
+      }
       await delay(20);
     }
   }
@@ -211,8 +218,8 @@ function endLane(lane, admin, endNs = process.hrtime.bigint()) {
   lane.endNs ??= endNs;
   if (lane.registered && !lane.finalization) {
     // Freeze the mock window now. The proof can be attached after reading the sealed export.
-    lane.finalization = finalizeWhenIdle(admin, lane.identity.sessionId).catch(error => {
-      diagnose(lane.errors, 'Mock session finalize', error);
+    lane.finalization = finalizeWhenIdle(lane, admin).catch(error => {
+      diagnose(lane.errors, 'Mock session finalize or diagnostic export', error);
     });
   }
 }
@@ -249,19 +256,15 @@ async function executeLane(lane, { adapter, options, monitor, abortBatch, shared
     monitor.signal.throwIfAborted();
     const ctx = { ...lane.context, monitor, abortBatch, onDaemon(metrics) { lane.daemonProcess = metrics; } };
     if (sharedDaemon?.runLane) {
-      const timeout = setTimeout(abortBatch, options.timeoutMs);
-      try {
-        const result = await sharedDaemon.runLane(ctx);
-        endNs = process.hrtime.bigint();
-        lane.segments.push({ code: 0, signal: null, termination: null, stderr: '', ...result });
-      } finally {
-        clearTimeout(timeout);
-      }
+      const result = await sharedDaemon.runLane(ctx);
+      endNs = process.hrtime.bigint();
+      lane.segments.push({ code: 0, signal: null, termination: null, stderr: '', ...result });
       return;
     }
     daemon = !sharedDaemon && adapter.startDaemon ? await adapter.startDaemon(ctx) : undefined;
     const invocation = await adapter.prepareInvocation({ ...ctx, daemonState: sharedDaemon ?? daemon });
-    const processOptions = { ...invocation, monitor, timeoutMs: options.timeoutMs, onTimeout: abortBatch };
+    const processOptions = { ...invocation, monitor, timeoutMs: options.timeoutMs,
+      onTimeout: () => abortBatch('lane_process_timeout: ' + lane.identity.logicalLane) };
     const proc = await runMonitoredProcess({ ...processOptions, sigkillAfterMs: options.sigkillAfterMs });
     lane.segments.push(proc);
     if (options.sigkillAfterMs !== undefined && proc.termination !== 'sigkill') {
@@ -274,7 +277,9 @@ async function executeLane(lane, { adapter, options, monitor, abortBatch, shared
   } catch (error) {
     diagnose(lane.errors, 'Lane process', error);
   } finally {
-    endLane(lane, admin, endNs);
+    lane.endNs = endNs ?? process.hrtime.bigint();
+    // A cancelled RPC is not a closed provider connection. Reap its daemon before starting the finalize window.
+    if (!sharedDaemon?.runLane || !monitor.signal.aborted) endLane(lane, admin);
     if (daemon) {
       try {
         await adapter.stopDaemon(daemon);
@@ -345,7 +350,7 @@ async function recordLane(lane, { admin, spec, diskStateMib, termination }) {
     }
   }
   result.failures.push(...lane.errors);
-  if (termination && !result.success && !result.failures.some(error => error.includes(termination))) {
+  if (termination && proc?.termination === 'aborted') {
     result.failures.push(termination);
   }
   result.success &&= result.failures.length === 0;
@@ -366,7 +371,7 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
   const lanes = await Promise.all(Array.from({ length: options.lanes }, (_, laneIndex) =>
     prepareLane({ output, adapter, spec, origin, admin, repeat, laneIndex, runId, options, tempDirs })));
   const batchController = new AbortController();
-  const abortBatch = (reason = 'timeout') => batchController.abort(new Error(reason));
+  const abortBatch = reason => batchController.abort(new Error(reason));
   const batchSignal = AbortSignal.any([signal, batchController.signal]);
   const shared = adapter.shared.includes(spec.track);
   const useSharedProcess = shared && adapter.prepareBatch
@@ -384,6 +389,7 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
   let sharedProcess;
   let sharedStderr;
   let driverEndNs;
+  let batchDeadline;
   const batchStartNs = process.hrtime.bigint();
   try {
     monitor.signal.throwIfAborted();
@@ -407,7 +413,7 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
         const invocation = await adapter.prepareBatch({ ...ctx, daemonState: daemon }, contexts);
         const pending = new Map(active.map(lane => [lane.identity.logicalLane, lane]));
         const proc = await runMonitoredProcess({
-          ...invocation, timeoutMs: options.timeoutMs, monitor, onTimeout: abortBatch,
+          ...invocation, timeoutMs: options.timeoutMs, monitor, onTimeout: () => abortBatch('batch_deadline_exceeded'),
           onStdoutLine(line) {
             const row = JSON.parse(line);
             const lane = pending.get(row.logicalLane);
@@ -432,18 +438,24 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
         sharedStderr = stderr;
         for (const lane of pending.values()) {
           if (proc.code === 0) lane.errors.push('Shared process did not return a lane result');
-          lane.segments.push({ code: proc.code, signal: proc.signal, termination: proc.termination, stdinError: proc.stdinError, stdout: '', stderr: '' });
+          lane.segments.push({ code: proc.code, signal: proc.signal, stdinError: proc.stdinError, stdout: '', stderr: '',
+            termination: proc.termination === 'timeout' ? 'cancelled_by_batch_deadline' : proc.termination });
           endLane(lane, admin, driverEndNs);
         }
       }
     }
     if (!useSharedProcess) {
+      if (daemon?.runLane) batchDeadline = setTimeout(abortBatch, options.timeoutMs, 'batch_deadline_exceeded');
       await Promise.all(active.map(lane => executeLane(lane, { adapter, options, monitor, abortBatch, sharedDaemon: daemon, admin })));
     }
   } catch (error) {
-    for (const lane of lanes) diagnose(lane.errors, 'Batch process', error);
+    diagnose(errors, 'Batch process', error);
+    for (const lane of lanes) {
+      if (!lane.endNs) diagnose(lane.errors, 'Batch process', error);
+    }
   } finally {
-    for (const lane of lanes) endLane(lane, admin);
+    clearTimeout(batchDeadline);
+    const endNs = process.hrtime.bigint();
     stopping = true;
     if (daemon) {
       try {
@@ -452,6 +464,7 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
         for (const lane of lanes) diagnose(lane.errors, 'Daemon shutdown', error);
       }
     }
+    for (const lane of lanes) endLane(lane, admin, endNs);
     try {
       if (sharedProcess) await writeFile(join(output, sharedProcess.stderrLog), sharedStderr);
       if (daemon) await writeFile(join(output, batchArtifact, 'daemon.stderr.log'), daemon.stderr);

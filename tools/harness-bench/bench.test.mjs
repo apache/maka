@@ -537,7 +537,7 @@ async function finalized(url) {
       reply(id, { thread: { id: lane }, cwd: params.cwd, modelProvider: threads.get(lane) });
     } else if (method === 'turn/start') {
       turns.push({ id, thread: params.threadId });
-      if (turns.length !== 2) continue;
+      if (turns.length !== urls.length) continue;
       turns.sort((a, b) => a.thread.localeCompare(b.thread));
       complete(turns[0].id, turns[0].thread);
       const deadline = performance.now() + 2_000;
@@ -546,7 +546,21 @@ async function finalized(url) {
         await delay(10);
       }
       assert.equal(await finalized(urls[1]), false);
+      if (urls.length === 3) {
+        // Leave a provider call live after this thread returns its final message.
+        const headers = { authorization: 'Bearer ' + process.env.OPENAI_API_KEY_1 };
+        const models = await fetch(urls[1] + '/models', { headers });
+        assert.equal(models.status, 200);
+        await models.text();
+        const upload = require('node:http').request(urls[1] + '/responses', {
+          method: 'POST', headers: { ...headers, expect: '100-continue', 'content-length': 2 },
+        });
+        const accepted = require('node:events').once(upload, 'continue');
+        upload.flushHeaders();
+        await accepted;
+      }
       complete(turns[1].id, turns[1].thread);
+      // In the deadline case the third thread remains pending.
     } else {
       throw new Error('Unexpected method: ' + method);
     }
@@ -574,6 +588,34 @@ async function finalized(url) {
     assert.ok(lane.failures.includes('Mock scenario completion unverified'));
   }
   await assertCleanServer(results);
+
+  await t.test('shared deadline cancels only pending turns; unsealed diagnostics never count as proof', async () => {
+    const output = join(dir, 'deadline');
+    await invoke([
+      'run', '--scenario', 'smoke-edit', '--harnesses', 'codex-app-server-ws',
+      '--lanes', '3', '--timeout-ms', '5000', '--mock-bin', mockBinary, '--output', output,
+    ], { env: { ...process.env, PATH: [dir, process.env.PATH].join(delimiter) }, expectedCode: 1 });
+    const { batches: [batch], lanes: [finished, unsealed, pending], server, errors } = await readJson(join(output, 'results.json'));
+    assert.equal(batch.termination, 'batch_deadline_exceeded');
+    assert.equal(finished.sessionDeleted, true);
+    assert.doesNotMatch([...finished.failures, ...unsealed.failures].join('\n'), /deadline|timeout/i);
+    assert.ok(pending.failures.includes('Lane process: Cancelled by batch: batch_deadline_exceeded'));
+    assert.equal(pending.sessionDeleted, true);
+    assert.match(unsealed.failures.join('\n'), /409.*in-flight attempts/);
+    assert.equal(unsealed.success, false);
+    assert.equal(unsealed.mockCompleted, false);
+    assert.equal(unsealed.sessionDeleted, false);
+    const path = join(output, unsealed.artifacts);
+    const partial = await readJson(join(path, 'mock-session.partial.json'));
+    assert.equal(partial.status, 'partial/unsealed');
+    assert.equal(partial.summary.finalized, false);
+    assert.equal(partial.summary.sessionId, unsealed.sessionId);
+    assert.ok(partial.items.length > 0);
+    assert.equal(partial.completionProof, undefined);
+    await assert.rejects(access(join(path, 'mock-session.json')), { code: 'ENOENT' });
+    assert.deepEqual(server.sessionsAfterCleanup.items.map(row => row.sessionId), [unsealed.sessionId]);
+    assert.deepEqual(errors, ['Mock still has sessions after cleanup']);
+  });
 });
 
 test('firehose reassembles fragmented multibyte JSON and final SSE text', async t => {

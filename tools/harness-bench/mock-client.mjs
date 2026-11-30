@@ -140,13 +140,16 @@ export class MockAdminClient {
     return this.#request(`/admin/sessions${params.size ? `?${params}` : ''}`);
   }
 
+  getSessionDetailPage(sessionId, after = 0) {
+    return this.#request(`/admin/sessions/${pathId(sessionId)}?after=${after}&limit=500`);
+  }
+
   // The optional finalization carries the result of the proof-bearing POST.
   async getSessionDetailAll(sessionId, { finalization } = {}) {
-    const path = `/admin/sessions/${pathId(sessionId)}`;
     const items = [];
     let after = 0;
     while (true) {
-      const page = await this.#request(`${path}?after=${after}&limit=500`);
+      const page = await this.getSessionDetailPage(sessionId, after);
       const { nextCursor, summary } = page;
       items.push(...page.items);
       // Only items are paged. nextCursor also acknowledges dropped attempts.
