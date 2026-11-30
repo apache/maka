@@ -239,8 +239,10 @@ export function SessionInspector(props: {
     return { top, height };
   };
 
-  const linksExpanded = signal(false);
-  const previewLinkCount = 3;
+  const linkContentHeight = signal(0);
+  const linkViewportHeight = signal(0);
+  const linkScrollY = signal(0);
+  const panelColor = () => (props.floating ? C.floating : C.card);
   const sectionTitleStyle = () => ({
     fontSize: 12,
     lineHeight: 16,
@@ -265,7 +267,7 @@ export function SessionInspector(props: {
         marginBottom: 12,
         marginRight: 12,
         borderRadius: radius(12),
-        backgroundColor: props.floating ? C.floating : C.card,
+        backgroundColor: panelColor(),
         ...(props.floating
           ? {
               borderWidth: lineWidth(),
@@ -294,83 +296,85 @@ export function SessionInspector(props: {
           <If when={props.links().length > 0}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
               <Text style={sectionTitleStyle()}>{tr('Session links')}</Text>
-              <Scroll style={{ maxHeight: 192, flexShrink: 0 }}>
-                <View>
-                  <Each
-                    of={linksExpanded() ? props.links() : props.links().slice(0, previewLinkCount)}
-                    key={(link) => link.key}
-                  >
-                    {(link) => {
-                      let ref: import('nsh').ViewRef | undefined;
-                      cleanup(() => {
-                        ref = undefined;
-                      });
-                      return (
-                        <Button
-                          ref={(node) => {
-                            ref = node;
-                          }}
-                          role="link"
-                          accessibilityLabel={link().label || link().target}
-                          tooltip={textTooltip(() => link().target)}
-                          onPress={() =>
-                            void props.openSessionLink(
-                              link().target,
-                              () => {
-                                if (!ref) return false;
-                                ref.focus();
-                                return true;
-                              },
-                              link().sessionId,
-                            )
-                          }
-                          style={{ ...menuRowStyle(), paddingVertical: 4 }}
-                          hoverStyle={menuRowHoverStyle()}
-                          focusStyle={quietFocusStyle()}
-                        >
-                          <View style={{ flex: 1, minWidth: 0 }}>
-                            <Text
-                              style={[
-                                { ...captionTextStyle, color: C.accentText },
-                                {
-                                  numberOfLines: 1,
-                                  textOverflow: link().label ? 'ellipsis' : 'ellipsis-middle',
+              <View style={{ position: 'relative' }}>
+                <Scroll
+                  style={{ maxHeight: 120, flexShrink: 0 }}
+                  onLayout={({ bounds }) => linkViewportHeight.set(bounds.size.height)}
+                  onScroll={({ offset }) => linkScrollY.set(offset.y)}
+                >
+                  <View onLayout={({ bounds }) => linkContentHeight.set(bounds.size.height)}>
+                    <Each of={props.links()} key={(link) => link.key}>
+                      {(link) => {
+                        let ref: import('nsh').ViewRef | undefined;
+                        cleanup(() => {
+                          ref = undefined;
+                        });
+                        return (
+                          <Button
+                            ref={(node) => {
+                              ref = node;
+                            }}
+                            role="link"
+                            accessibilityLabel={link().label || link().target}
+                            tooltip={textTooltip(() => link().target)}
+                            onPress={() =>
+                              void props.openSessionLink(
+                                link().target,
+                                () => {
+                                  if (!ref) return false;
+                                  ref.focus();
+                                  return true;
                                 },
-                              ]}
-                            >
-                              {link().label || link().target}
-                            </Text>
-                            <If when={Boolean(link().label) && link().label !== link().target}>
+                                link().sessionId,
+                              )
+                            }
+                            style={{ ...menuRowStyle(), paddingVertical: 4 }}
+                            hoverStyle={menuRowHoverStyle()}
+                            focusStyle={quietFocusStyle()}
+                          >
+                            <View style={{ flex: 1, minWidth: 0 }}>
                               <Text
                                 style={[
-                                  { fontSize: 12, lineHeight: 16, color: C.strongText },
-                                  { numberOfLines: 1, textOverflow: 'ellipsis-middle' },
+                                  { ...captionTextStyle, color: C.accentText },
+                                  {
+                                    numberOfLines: 1,
+                                    textOverflow: link().label ? 'ellipsis' : 'ellipsis-middle',
+                                  },
                                 ]}
                               >
-                                {link().target}
+                                {link().label || link().target}
                               </Text>
-                            </If>
-                          </View>
-                        </Button>
-                      );
+                              <If when={Boolean(link().label) && link().label !== link().target}>
+                                <Text
+                                  style={[
+                                    { fontSize: 12, lineHeight: 16, color: C.strongText },
+                                    { numberOfLines: 1, textOverflow: 'ellipsis-middle' },
+                                  ]}
+                                >
+                                  {link().target}
+                                </Text>
+                              </If>
+                            </View>
+                          </Button>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </Scroll>
+                <If when={linkContentHeight() - linkScrollY() > linkViewportHeight() + 1}>
+                  <View
+                    style={{
+                      position: 'absolute',
+                      bottom: 0,
+                      left: 0,
+                      right: 0,
+                      height: 12,
+                      pointerEvents: 'none',
+                      backgroundImage: `linear-gradient(180deg, ${panelColor()}00 0%, ${panelColor()} 100%)`,
                     }}
-                  </Each>
-                </View>
-              </Scroll>
-              <If when={props.links().length > previewLinkCount}>
-                <Button
-                  onPress={() => linksExpanded.set(!linksExpanded())}
-                  style={{ ...menuRowStyle(), paddingVertical: 2 }}
-                  hoverStyle={menuRowHoverStyle()}
-                  focusStyle={quietFocusStyle()}
-                >
-                  <Text style={{ ...captionTextStyle, color: C.accentText }}>
-                    {linksExpanded()
-                      ? tr('Collapse ({count})', { count: props.links().length })
-                      : tr('Show all ({count})', { count: props.links().length })}
-                  </Text>
-                </Button>
-              </If>
+                  />
+                </If>
+              </View>
             </View>
             {divider()}
           </If>
