@@ -176,7 +176,7 @@ impl Protocol<'_> {
     async fn converse(mut self, io: &mut Pipe) -> Result<Outcome, Error> {
         let instructions = turn_instructions(self.request["instructions"].as_str());
         let setup = self.prepare(io, &instructions).await;
-        let (session, blocks, model, system_prompt_append) = match setup {
+        let (session, blocks, model, system_prompt_append, setup_title) = match setup {
             Ok(setup) => setup,
             Err(
                 error @ (Error::Cancelled
@@ -210,7 +210,7 @@ impl Protocol<'_> {
                 prompt_id,
             })
             .await?;
-        let mut turn = Turn::new(session.clone(), prompt_id, true);
+        let mut turn = Turn::new(session.clone(), prompt_id, true, true);
         turn.clock = Some(clock);
         turn.model = model;
         if let Some(event) = io
@@ -219,6 +219,9 @@ impl Protocol<'_> {
             .filter(|e| e["params"]["sessionId"] == session)
         {
             turn.event(event, self.output.as_ref()).await?;
+        }
+        if let Some(title) = setup_title {
+            turn.emit_setup_title(title, self.output.as_ref()).await?;
         }
         let outcome = turn
             .observe(io, self.output.as_ref(), &self.bridge)
@@ -240,7 +243,7 @@ impl Protocol<'_> {
         &mut self,
         io: &mut Pipe,
         instructions: &str,
-    ) -> Result<(String, Vec<Value>, Option<String>, bool), Error> {
+    ) -> Result<(String, Vec<Value>, Option<String>, bool, Option<String>), Error> {
         let initialized = io.request("initialize", initialize_params()).await?;
         if initialized["protocolVersion"] != 1
             || initialized.pointer("/agentCapabilities/mcpCapabilities/http")
@@ -260,7 +263,13 @@ impl Protocol<'_> {
             self.journal.native_session(),
             system_prompt.as_deref(),
         );
-        let opened = io.request(method, params).await?;
+        let mut setup_title = None;
+        let expected_session = self.journal.native_session().map(str::to_owned);
+        let opened = io
+            .request_with(method, params, |event| {
+                capture_setup_title(&mut setup_title, expected_session.as_deref(), event);
+            })
+            .await?;
         let session = match self.journal.native_session() {
             Some(previous) => opened["sessionId"].as_str().unwrap_or(previous),
             None => string(&opened, "/sessionId")?,
@@ -272,11 +281,12 @@ impl Protocol<'_> {
                 "agy ACP did not discover Maka's MCP tools".into(),
             ));
         }
-        let model = select_model(io, &session, opened, self.request).await?;
+        let model = select_model(io, &session, opened, self.request, &mut setup_title).await?;
         let message = string(self.request, "/message")?;
         let blocks = prompt_blocks(message, &self.request["images"]).await?;
         self.bridge.admit()?;
-        Ok((session, blocks, model, system_prompt_append))
+        let setup_title = setup_title.and_then(|(id, title)| (id == session).then_some(title));
+        Ok((session, blocks, model, system_prompt_append, setup_title))
     }
 }
 
@@ -367,6 +377,7 @@ async fn select_model(
     session: &str,
     mut config: Value,
     request: &Value,
+    setup_title: &mut Option<(String, String)>,
 ) -> Result<Option<String>, Error> {
     let mut model_id = active_model(&config);
     if let Some(model) = request["model"]
@@ -380,9 +391,10 @@ async fn select_model(
         let (id, _) = config_value(&config, "model")
             .ok_or_else(|| Error::Invalid("agy ACP did not advertise model selection".into()))?;
         config = io
-            .request(
+            .request_with(
                 "session/set_config_option",
                 json!({"sessionId":session,"configId":id,"value":model}),
+                |event| capture_setup_title(setup_title, Some(session), event),
             )
             .await?;
         model_id = active_model(&config).or(model_id);
@@ -409,9 +421,10 @@ async fn select_model(
         })?;
         if current != level {
             let updated = io
-                .request(
+                .request_with(
                     "session/set_config_option",
                     json!({"sessionId":session,"configId":id,"value":level}),
+                    |event| capture_setup_title(setup_title, Some(session), event),
                 )
                 .await?;
             model_id = active_model(&updated).or(model_id);
@@ -453,15 +466,17 @@ struct Turn {
     prompt_id: u64,
     projection: AcpV1Projection,
     context: bool,
+    session_title: bool,
     model: Option<String>,
     clock: Option<crate::model_time::ModelTime>,
     host_calls: std::collections::BTreeSet<String>,
 }
 
 impl Turn {
-    fn new(session: String, prompt_id: u64, context: bool) -> Self {
+    fn new(session: String, prompt_id: u64, context: bool, session_title: bool) -> Self {
         Self {
             context,
+            session_title,
             model: None,
             clock: None,
             projection: AcpV1Projection::new(session.clone(), format!("agy:{prompt_id}")),
@@ -469,6 +484,17 @@ impl Turn {
             prompt_id,
             host_calls: Default::default(),
         }
+    }
+
+    async fn emit_setup_title(
+        &mut self,
+        title: String,
+        output: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        if self.session_title {
+            self.projection.emit_normalized_title(title, output).await?;
+        }
+        Ok(())
     }
 
     async fn observe(
@@ -591,6 +617,9 @@ impl Turn {
                         ))
                         .await?;
                 }
+                return Ok(None);
+            }
+            if update["sessionUpdate"] == "session_info_update" && !self.session_title {
                 return Ok(None);
             }
             if matches!(
@@ -717,8 +746,37 @@ fn usage(result: &Value) -> Option<TurnUsage> {
     })
 }
 
+fn capture_setup_title(
+    slot: &mut Option<(String, String)>,
+    expected_session: Option<&str>,
+    event: &Value,
+) {
+    if event["method"] != "session/update"
+        || event
+            .pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
+            != Some("session_info_update")
+    {
+        return;
+    }
+    let Some(session_id) = event.pointer("/params/sessionId").and_then(Value::as_str) else {
+        return;
+    };
+    if expected_session.is_some_and(|expected| expected != session_id) {
+        return;
+    }
+    if let Some(title) = event
+        .pointer("/params/update/title")
+        .and_then(Value::as_str)
+        .and_then(maka_session_title::normalize)
+    {
+        *slot = Some((session_id.to_owned(), title));
+    }
+}
+
 pub(super) async fn replay(
     context: bool,
+    session_title: bool,
     session: &str,
     prompt_id: u64,
     input: &mut replay::Stream,
@@ -754,16 +812,23 @@ pub(super) async fn replay(
     // Setup may replay history or a prior instructions-only prompt. Its final RPC
     // acknowledgement precedes the current prompt, which is the only turn projected.
     let mut setup_usage = None;
+    let mut setup_title = None;
     let mut model = None;
     loop {
         let event = stream.required().await?;
         if let Some(current) = active_model(&event["result"]) {
             model = Some(current);
         }
+        if session_title {
+            capture_setup_title(&mut setup_title, Some(session), &event);
+        }
         if context
             && event["method"] == "session/update"
             && event["params"]["sessionId"] == session
-            && event["params"]["update"]["sessionUpdate"] == "usage_update"
+            && event
+                .pointer("/params/update/sessionUpdate")
+                .and_then(Value::as_str)
+                == Some("usage_update")
         {
             setup_usage = Some(event);
             continue;
@@ -772,10 +837,13 @@ pub(super) async fn replay(
             break;
         }
     }
-    let mut turn = Turn::new(session.into(), prompt_id, context);
+    let mut turn = Turn::new(session.into(), prompt_id, context, session_title);
     turn.model = model;
     if let Some(event) = setup_usage {
         turn.event(event, output).await?;
+    }
+    if let Some((_, title)) = setup_title {
+        turn.emit_setup_title(title, output).await?;
     }
     loop {
         let event = stream.required().await?;
@@ -818,7 +886,7 @@ mod tests {
     #[tokio::test]
     async fn worker_progress_uses_acp_plan_and_active_tool() {
         let (sink, rows) = crate::owner::worker_progress::tests::worker();
-        let mut turn = Turn::new("session".into(), 4, true);
+        let mut turn = Turn::new("session".into(), 4, true, true);
         for (event, expected) in [
             (
                 json!({"sessionUpdate":"plan","entries":[{"status":"in_progress","content":"Run all tests","priority":"high"}]}),
@@ -871,7 +939,7 @@ mod tests {
             json!({"id":4,"result":{"stopReason":"end_turn","usage":{"cachedReadTokens":50,"totalTokens":70}}}),
         ];
         let live = Sink::default();
-        let mut turn = Turn::new("session".into(), 4, true);
+        let mut turn = Turn::new("session".into(), 4, true, true);
         turn.model = Some("test".into());
         turn.event(setup_context.clone(), &live).await.unwrap();
         let mut terminal = None;
@@ -880,6 +948,7 @@ mod tests {
         }
         let replayed = Sink::default();
         let outcome = replay(
+            true,
             true,
             "session",
             4,
@@ -986,5 +1055,82 @@ mod tests {
             );
             assert_eq!(user_block, &task);
         }
+    }
+
+    #[tokio::test]
+    async fn session_info_update_matches_between_live_and_replay_including_setup() {
+        let setup_title =
+            update(json!({"sessionUpdate":"session_info_update","title":"Setup ACP Title"}));
+        let events = [
+            update(
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}),
+            ),
+            update(json!({"sessionUpdate":"session_info_update","title":"Setup ACP Title"})),
+            update(json!({"sessionUpdate":"session_info_update","title":"Fixing ACP Title Sync"})),
+            json!({"id":3,"result":{"stopReason":"end_turn"}}),
+        ];
+        let live = Sink::default();
+        let mut turn = Turn::new("session".into(), 3, true, true);
+        turn.event(setup_title.clone(), &live).await.unwrap();
+        let mut terminal = None;
+        for event in &events {
+            terminal = turn.event(event.clone(), &live).await.unwrap();
+        }
+        let requests = [
+            json!({"id":1,"method":"initialize"}),
+            json!({"id":2,"method":"session/resume","params":{"sessionId":"session"}}),
+            json!({"id":3,"method":"session/prompt","params":{"sessionId":"session","prompt":[{"type":"text","text":"task"}]}}),
+        ];
+        let setup_events = [
+            setup_title,
+            update(json!({"sessionUpdate":"session_info_update","title":null})),
+            json!({"id":2,"result":{"sessionId":"session"}}),
+        ];
+        let replayed = Sink::default();
+        let outcome = replay(
+            true,
+            true,
+            "session",
+            3,
+            &mut spool(requests.clone()),
+            &mut spool(setup_events.iter().cloned().chain(events.iter().cloned())),
+            &replayed,
+        )
+        .await
+        .unwrap();
+        assert!(replay::same_outcome(&terminal.unwrap(), &outcome));
+        let observations = live.0.into_inner().unwrap();
+        assert_eq!(observations, replayed.0.into_inner().unwrap());
+        let titles: Vec<_> = observations
+            .iter()
+            .filter_map(|o| match o {
+                Output::SessionTitle { title } => Some(title.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(titles, vec!["Setup ACP Title", "Fixing ACP Title Sync"]);
+
+        // Pre-SESSION_TITLE_VERSION spools must omit SessionTitle so prefix hashes match.
+        let legacy = Sink::default();
+        let legacy_outcome = replay(
+            true,
+            false,
+            "session",
+            3,
+            &mut spool(requests),
+            &mut spool(setup_events.into_iter().chain(events)),
+            &legacy,
+        )
+        .await
+        .unwrap();
+        assert!(replay::same_outcome(&outcome, &legacy_outcome));
+        assert!(
+            !legacy
+                .0
+                .into_inner()
+                .unwrap()
+                .iter()
+                .any(|o| matches!(o, Output::SessionTitle { .. }))
+        );
     }
 }

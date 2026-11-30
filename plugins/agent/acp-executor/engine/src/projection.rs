@@ -48,6 +48,7 @@ pub struct Projection {
     span: Option<TextSpan>,
     next_span: u64,
     last_body: Option<String>,
+    last_title: Option<String>,
     config_options: Option<Vec<acp::SessionConfigOption>>,
     finished: bool,
 }
@@ -64,6 +65,7 @@ impl Projection {
             span: None,
             next_span: 0,
             last_body: None,
+            last_title: None,
             config_options: None,
             finished: false,
         }
@@ -71,6 +73,25 @@ impl Projection {
 
     pub fn last_body_message_id(&self) -> Option<String> {
         self.last_body.clone()
+    }
+
+    pub async fn emit_normalized_title(
+        &mut self,
+        title: String,
+        sink: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        emit_normalized_title(&mut self.last_title, title, sink).await
+    }
+
+    pub(crate) async fn emit_title(
+        &mut self,
+        raw: Option<&str>,
+        sink: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        let Some(title) = raw.and_then(maka_session_title::normalize) else {
+            return Ok(());
+        };
+        self.emit_normalized_title(title, sink).await
     }
 
     async fn text(
@@ -189,11 +210,14 @@ impl Projection {
             acp::SessionUpdate::ConfigOptionUpdate(update) => {
                 self.config_options = Some(update.config_options);
             }
+            acp::SessionUpdate::SessionInfoUpdate(info) => {
+                self.emit_title(info.title.value().map(String::as_str), sink)
+                    .await?;
+            }
             // User echoes and session metadata do not form assistant output.
             acp::SessionUpdate::UserMessageChunk(_)
             | acp::SessionUpdate::AvailableCommandsUpdate(_)
             | acp::SessionUpdate::CurrentModeUpdate(_)
-            | acp::SessionUpdate::SessionInfoUpdate(_)
             | acp::SessionUpdate::UsageUpdate(_) => {}
             _ => return Err(invalid("unsupported ACP session update")),
         }
@@ -353,6 +377,18 @@ fn tool_text(content: Vec<acp::ToolCallContent>) -> Result<String, Error> {
         text.push_str(&part);
     }
     Ok(text)
+}
+
+pub(crate) async fn emit_normalized_title(
+    last: &mut Option<String>,
+    title: String,
+    sink: &dyn OutputSink,
+) -> Result<(), Error> {
+    if last.as_deref() == Some(title.as_str()) {
+        return Ok(());
+    }
+    *last = Some(title.clone());
+    emit(sink, Output::SessionTitle { title }).await
 }
 
 pub(crate) async fn emit(sink: &dyn OutputSink, output: Output) -> Result<(), Error> {
@@ -685,6 +721,47 @@ mod tests {
         );
         assert!(
             matches!(&events[3], Output::ToolResult { text, is_error: false, .. } if text == &"x".repeat(64 * 1024))
+        );
+    }
+
+    #[tokio::test]
+    async fn session_info_update_projects_normalized_titles_without_splitting_messages() {
+        let sink = Sink::default();
+        let mut projection = Projection::new("s".into(), "turn".into());
+        for value in [
+            serde_json::json!({"sessionUpdate":"session_info_update","updatedAt":"2026-11-26T00:00:00Z"}),
+            serde_json::json!({"sessionUpdate":"session_info_update","title":null}),
+            serde_json::json!({"sessionUpdate":"session_info_update","title":" \t\n "}),
+            serde_json::json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello "}}),
+            serde_json::json!({"sessionUpdate":"session_info_update","title":"  First\tTitle  "}),
+            serde_json::json!({"sessionUpdate":"session_info_update","title":"First Title"}),
+            serde_json::json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"world"}}),
+        ] {
+            projection.update(update(value), &sink).await.unwrap();
+        }
+        projection.finish(&sink, true).await.unwrap();
+        let id = "4:turn:message:0";
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            vec![
+                Output::MessageStart {
+                    message_id: id.into()
+                },
+                Output::OutputDelta {
+                    message_id: id.into(),
+                    text: "hello ".into()
+                },
+                Output::SessionTitle {
+                    title: "First Title".into()
+                },
+                Output::OutputDelta {
+                    message_id: id.into(),
+                    text: "world".into()
+                },
+                Output::MessageEnd {
+                    message_id: id.into()
+                },
+            ]
         );
     }
 }

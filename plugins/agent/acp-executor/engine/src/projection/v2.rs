@@ -47,6 +47,7 @@ pub(crate) struct Projection {
     invocation_id: String,
     messages: Vec<Message>,
     last_body: Option<String>,
+    last_title: Option<String>,
     tools: BTreeMap<String, Tool>,
     users: Vec<String>,
     accepted: Option<String>,
@@ -63,6 +64,7 @@ impl Projection {
             invocation_id,
             messages: vec![],
             last_body: None,
+            last_title: None,
             tools: BTreeMap::new(),
             users: vec![],
             accepted: None,
@@ -87,6 +89,21 @@ impl Projection {
     pub(crate) fn last_body_message_id(&self) -> Option<String> {
         self.last_body.clone()
     }
+    pub(crate) async fn emit_normalized_title(
+        &mut self,
+        title: String,
+        sink: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        super::emit_normalized_title(&mut self.last_title, title, sink).await?;
+        Ok(())
+    }
+
+    async fn emit_title(&mut self, raw: Option<&str>, sink: &dyn OutputSink) -> Result<(), Error> {
+        let Some(title) = raw.and_then(maka_session_title::normalize) else {
+            return Ok(());
+        };
+        self.emit_normalized_title(title, sink).await
+    }
 
     async fn observation(&self, text: String, sink: &dyn OutputSink) -> Result<(), Error> {
         let message_id = uuid::Uuid::new_v4().to_string();
@@ -110,11 +127,7 @@ impl Projection {
         &mut self,
         notification: acp::UpdateSessionNotification,
         sink: &dyn OutputSink,
-        replay: bool,
     ) -> Result<(), Error> {
-        if replay {
-            return Ok(());
-        }
         match notification.update {
             acp::SessionUpdate::AgentMessageChunk(chunk) => {
                 self.message(
@@ -198,9 +211,12 @@ impl Projection {
                 self.observation(serde_json::to_string(&chunk)?, sink)
                     .await?
             }
-            acp::SessionUpdate::AvailableCommandsUpdate(_)
-            | acp::SessionUpdate::SessionInfoUpdate(_)
-            | acp::SessionUpdate::UsageUpdate(_) => {}
+            acp::SessionUpdate::SessionInfoUpdate(info) => {
+                self.emit_title(info.title.value().map(String::as_str), sink)
+                    .await?;
+            }
+            acp::SessionUpdate::AvailableCommandsUpdate(_) | acp::SessionUpdate::UsageUpdate(_) => {
+            }
             other => {
                 self.observation(serde_json::to_string(&other)?, sink)
                     .await?
@@ -322,7 +338,6 @@ mod tests {
                 serde_json::from_value(serde_json::json!({"sessionId":"s", "update":value}))
                     .unwrap(),
                 sink,
-                false,
             )
             .await
             .unwrap();

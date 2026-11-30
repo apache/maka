@@ -926,6 +926,7 @@ fn known_publication_failure_only_fences_followup_until_original_cleanup() {
         context_usage: None,
         model_time_ms: None,
         turn_usage: None,
+        session_title: None,
         closed: Some(ExternalClosure {
             outcome: Terminal::Completed,
             diagnostic: None,
@@ -1002,6 +1003,7 @@ fn a_finished_turn_fails_the_run_when_its_external_task_closed_as_failed() {
         context_usage: None,
         model_time_ms: None,
         turn_usage: None,
+        session_title: None,
         closed: None,
         cleanup: OperationCleanup::Confirmed,
         cleanup_not_before: None,

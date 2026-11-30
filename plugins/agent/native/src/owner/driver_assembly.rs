@@ -540,7 +540,21 @@ impl Owner {
                     },
                 );
                 self.runs.state().await.preparing.remove(&view.spec.session_id);
-                self.title_after_message(access.execution().clone(), access.custody().clone());
+                if let Some(title) = view
+                    .external
+                    .as_ref()
+                    .and_then(|task| task.session_title.as_deref())
+                {
+                    self.apply_executor_title(
+                        &access.execution().session_id,
+                        title,
+                        access.custody().as_ref(),
+                        &cancellation,
+                    )
+                    .await;
+                } else {
+                    self.title_after_message(access.execution().clone(), access.custody().clone());
+                }
                 preflight_stage = None;
                 let engine = Engine::new(state.clone());
                 let mut changes = state.subscribe()?;

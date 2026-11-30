@@ -906,6 +906,14 @@ impl Pipe {
         }
     }
     pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.request_with(method, params, |_| {}).await
+    }
+    pub async fn request_with(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut on_setup: impl FnMut(&Value),
+    ) -> Result<Value, RpcError> {
         let id = self.begin(method, params).await?;
         let mut buffered_bytes: usize = self.events.iter().map(|(_, bytes)| bytes).sum();
         let deadline = tokio::time::sleep(SETUP_TIMEOUT);
@@ -938,6 +946,7 @@ impl Pipe {
             }
             // Startup/load notifications may contain historical tools.
             if !matches!(method, "turn/start" | "turn/steer") {
+                on_setup(&value);
                 if (value["method"] == "session/update"
                     && value
                         .pointer("/params/update/sessionUpdate")
