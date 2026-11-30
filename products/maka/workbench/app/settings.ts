@@ -22,6 +22,7 @@ import type { Host } from './host';
 import { invalidateUsageLimits } from './usageLimitsReading';
 import { message, UiError } from './text';
 import { sameValue } from '../../../../plugins/shared/value';
+import { providerVendorMode, requiresSubscriptionRiskAck } from './providerCatalog';
 import { providerLabel } from './settingsLabels';
 import type {
   CatalogModelReference,
@@ -54,9 +55,12 @@ import {
 import { createConnectionLogin, type LoginAction } from './connectionLoginState.ts';
 
 type Detail = Extract<SettingsConnectionDetail, { kind: 'ready' }>;
+export type ConnectionOrigin = 'connections' | 'providers';
 export type ConnectionEditor = {
   instance: number;
   baseline: Detail | null;
+  /** Which settings level opened a new-connection draft so Back returns there. */
+  origin?: ConnectionOrigin;
   provider: SettingsProvider;
   name: string;
   slug: string;
@@ -245,6 +249,7 @@ export function createModelSettings(
   const modelQuery = signal(restored?.modelQuery ?? '');
   const openingProvider = signal<SettingsProviderSummary['identity'] | null>(null);
   const selectedProvider = signal<SettingsProviderSummary['identity'] | null>(null);
+  const selectedExternal = signal<string | null>(null);
   const failedProvider = signal<SettingsProviderSummary['identity'] | null>(null);
   const revision = signal<number | null>(restored?.revision ?? null);
   const defaultTarget = signal<{
@@ -265,6 +270,7 @@ export function createModelSettings(
   const confirmation = signal<'connection' | 'key' | 'model' | null>(
     restored?.confirmation ?? null,
   );
+  const signInConfirmation = signal<{ editor: number; method: string } | null>(null);
   const discardTarget = signal<'connection' | 'model' | null>(null);
   const connectionIndex = computed(() =>
     connections().map((item) => ({
@@ -335,6 +341,8 @@ export function createModelSettings(
   });
   let alive = true;
   let read = 0;
+  let openGen = 0;
+  let shortlistRead = 0;
   let modelRead = 0;
   let editorInstance = restored?.editor?.instance ?? 0;
   let pendingInitialModel = restored?.initialModel ?? (restored ? null : (initialModel ?? null));
@@ -342,6 +350,8 @@ export function createModelSettings(
   cleanup(() => {
     alive = false;
     read += 1;
+    openGen += 1;
+    shortlistRead += 1;
     editor.set(null);
   });
   const action = (): ConnectionAction => ({
@@ -364,13 +374,16 @@ export function createModelSettings(
     model()?.originalId === request.originalId;
   const cancelRead = () => {
     read += 1;
+    openGen += 1;
+    shortlistRead += 1;
     modelRead += 1;
     loading.set(false);
     modelLoading.set(false);
     openingProvider.set(null);
   };
   const loadConnections = async (more = false) => {
-    if (!alive || !active() || loading() || (more && next() === null)) return;
+    if (!alive || !active() || loading() || openingProvider() !== null || (more && next() === null))
+      return;
     const generation = ++read;
     const extent = more
       ? connections().length + 16
@@ -414,7 +427,12 @@ export function createModelSettings(
           continue;
         break;
       }
-      if (!more) await loadModelChoices(generation);
+      if (!more) {
+        await Promise.all([
+          loadModelChoices(generation),
+          rows.length === 0 ? loadShortlist() : Promise.resolve(),
+        ]);
+      }
     } catch (reason) {
       if (alive && generation === read) {
         connectionsFailed.set(true);
@@ -431,9 +449,26 @@ export function createModelSettings(
       defaultModel.set(catalog.defaultModel);
     }
   };
+  const loadShortlist = async () => {
+    const ok = () => alive && active() && page() === 'connections' && !connections().length;
+    if (!ok() || (providers().length > 0 && providerNext() === null)) return;
+    const gen = ++shortlistRead;
+    try {
+      const rows: SettingsProviderSummary[] = [];
+      for (let offset: number | null = 0; offset !== null; ) {
+        const res: SettingsProvidersPage = await host.query('settings', 'providers', { offset });
+        if (!ok() || gen !== shortlistRead || (res.next !== null && res.next <= offset)) return;
+        rows.push(...res.providers);
+        offset = res.next;
+      }
+      providers.set(rows);
+      providerNext.set(null);
+    } catch {}
+  };
   const loadProviders = async (more = false) => {
     const start = more ? providerNext() : 0;
-    if (!alive || !active() || loading() || start === null || page() !== 'providers') return;
+    if (!alive || !active() || loading() || openingProvider()) return;
+    if (start === null || page() !== 'providers') return;
     let offset = start;
     const generation = ++read;
     loading.set(true);
@@ -473,6 +508,7 @@ export function createModelSettings(
     editor.set(null);
     providerQuery.set('');
     selectedProvider.set(null);
+    selectedExternal.set(null);
     discovery.set('idle');
     model.set(null);
     modelQuery.set('');
@@ -494,26 +530,36 @@ export function createModelSettings(
     for (let suffix = 2; used.has(slug); suffix++) slug = `${base}-${suffix}`;
     return slug;
   };
-  const chooseProvider = async (identity: SettingsProviderSummary['identity']) => {
-    if (!alive || !active() || busy() || openingProvider() || page() !== 'providers') return;
+  const hasApiKeyAuth = (p: SettingsProvider) =>
+    p.descriptor.authentication.some((m) => m.id === 'api-key' && !m.interactive);
+  const hasKey = (f: ConnectionEditor) => !!f.apiKey && hasApiKeyAuth(f.provider);
+  const assertSupportedProvider = (p: SettingsProvider) => {
+    const d = p.descriptor;
+    if (d.anonymous || hasApiKeyAuth(p) || d.authentication.some((m) => m.interactive)) return;
+    throw new UiError(
+      'This provider does not offer an API key or interactive sign-in supported here.',
+    );
+  };
+  const chooseProvider = async (
+    identity: SettingsProviderSummary['identity'],
+    origin?: ConnectionOrigin,
+    externalRuntime?: string | null,
+  ) => {
+    const fromProviders = page() === 'providers';
+    if (!alive || !active() || busy() || openingProvider()) return;
+    if (!fromProviders && page() !== 'connections') return;
     selectedProvider.set(identity);
     openingProvider.set(identity);
     const generation = ++read;
-    loading.set(true);
+    const og = ++openGen;
+    shortlistRead += 1;
+    if (fromProviders) loading.set(true);
     error.set('');
     failedProvider.set(null);
     try {
       const provider: SettingsProvider = await host.query('authentication', 'provider', identity);
       if (!alive || !active() || generation !== read) return;
-      if (
-        !provider.descriptor.anonymous &&
-        !provider.descriptor.authentication.some(
-          (method) => (method.id === 'api-key' && !method.interactive) || method.interactive,
-        )
-      )
-        throw new UiError(
-          'This provider does not offer an API key or interactive sign-in supported here.',
-        );
+      assertSupportedProvider(provider);
       const configuration = provider.descriptor.configurationDefaults as Record<
         string,
         unknown
@@ -522,8 +568,9 @@ export function createModelSettings(
       editor.set({
         instance: ++editorInstance,
         baseline: null,
+        origin: origin ?? (fromProviders ? 'providers' : 'connections'),
         provider,
-        name: provider.descriptor.label,
+        name: providerLabel(provider.descriptor.label),
         slug,
         enabled: true,
         overlay: 'null',
@@ -534,17 +581,63 @@ export function createModelSettings(
       });
       credential.set(null);
       discovery.set('idle');
+      signInConfirmation.set(null);
+      selectedExternal.set(externalRuntime ?? null);
       page.set('connection');
     } catch (reason) {
       if (generation === read) {
-        failedProvider.set(identity);
+        if (fromProviders) failedProvider.set(identity);
         report(reason);
       }
     } finally {
-      if (alive && generation === read) {
-        loading.set(false);
-        openingProvider.set(null);
-      }
+      if (alive && fromProviders && generation === read) loading.set(false);
+      if (alive && og === openGen) openingProvider.set(null);
+    }
+  };
+  const chooseProviderVariant = async (identity: SettingsProviderSummary['identity']) => {
+    const cur = editor();
+    if (!alive || !active() || busy() || openingProvider() || page() !== 'connection') return;
+    if (!cur || cur.baseline || sameValue(cur.provider.identity, identity)) return;
+    const gen = ++read;
+    const og = ++openGen;
+    selectedProvider.set(identity);
+    openingProvider.set(identity);
+    error.set('');
+    try {
+      const p: SettingsProvider = await host.query('authentication', 'provider', identity);
+      const lat = editor();
+      if (!alive || !active() || gen !== read || lat?.baseline || lat?.instance !== cur.instance)
+        return;
+      assertSupportedProvider(p);
+      const cfg = (x: SettingsProvider) =>
+        x.descriptor.configurationDefaults as Record<string, unknown> | null;
+      const [pc, nc] = [cfg(lat.provider), cfg(p)];
+      const url = (c: Record<string, unknown> | null) =>
+        typeof c?.baseUrl === 'string' ? c.baseUrl : '';
+      const swap = <T>(v: T, o: T, n: T) => (v === o ? n : v);
+      const resetUrl =
+        requiresSubscriptionRiskAck(p.identity) || providerVendorMode(p.identity) === 'method';
+      const [pl, nl] = [
+        providerLabel(lat.provider.descriptor.label),
+        providerLabel(p.descriptor.label),
+      ];
+      const [pz, nz] = [readRequestCompression(pc, lat.provider), readRequestCompression(nc, p)];
+      const [ps, ns] = [pc?.serverSideCompaction === true, nc?.serverSideCompaction === true];
+      editor.set({
+        ...lat,
+        provider: p,
+        apiKey: hasApiKeyAuth(p) ? lat.apiKey : '',
+        name: swap(lat.name, pl, nl),
+        slug: swap(lat.slug, suggestedSlug(lat.provider.identity), suggestedSlug(p.identity)),
+        baseUrl: resetUrl ? url(nc) : swap(lat.baseUrl, url(pc), url(nc)),
+        serverSideCompaction: swap(lat.serverSideCompaction, ps, ns),
+        requestCompression: swap(lat.requestCompression, pz, nz),
+      });
+      signInConfirmation.set(null);
+    } catch (reason) {
+      if (gen === read) report(reason);
+    } finally {
+      if (alive && og === openGen) openingProvider.set(null);
     }
   };
   const readDetail = async (
@@ -615,7 +708,7 @@ export function createModelSettings(
     return updated;
   };
   const openConnection = async (target: { connectionId: string; revision?: number }) => {
-    if (!alive || !active() || busy() || page() !== 'connections') return;
+    if (!alive || !active() || busy() || openingProvider() || page() !== 'connections') return;
     const generation = ++read;
     loading.set(true);
     error.set('');
@@ -642,6 +735,7 @@ export function createModelSettings(
       credential.set(status);
       model.set(null);
       confirmation.set(null);
+      selectedExternal.set(null);
       page.set('connection');
     } catch (reason) {
       if (generation === read) report(reason);
@@ -694,7 +788,7 @@ export function createModelSettings(
     if (!form?.baseline) return !!form;
     try {
       return (
-        !!form.apiKey ||
+        hasKey(form) ||
         (offersDictation() && !!form.useForDictation) ||
         form.name !== form.baseline.name ||
         form.enabled !== form.baseline.enabled ||
@@ -742,14 +836,15 @@ export function createModelSettings(
     return run(async () => {
       const form = editor();
       if (!form) return;
+      const apiKey = hasKey(form) ? form.apiKey : '';
       const useForDictation = offersDictation() && form.useForDictation;
-      if (useForDictation && !form.apiKey.trim() && !credential()?.configured)
+      if (useForDictation && !apiKey.trim() && !credential()?.configured)
         throw new UiError('Enter a DeepSeek API key to enable dictation.');
       if (!form.name.trim()) throw new UiError('Enter a connection name.');
       const body = overlay(form.overlay);
       const config = configuration(form);
       const refreshModels =
-        !form.baseline || !!form.apiKey || !sameValue(config, form.baseline.target.configuration);
+        !form.baseline || !!apiKey || !sameValue(config, form.baseline.target.configuration);
       let result: CatalogMutationResult | null = null;
       const original = form.baseline;
       const expectedCredential = credentialBasis(credential());
@@ -793,15 +888,11 @@ export function createModelSettings(
       let detail = original;
       if (result) {
         if (result.kind !== 'committed' || !result.connection) throw rejection(result);
-        detail = await adopt(
-          result.connection,
-          form.instance,
-          form.apiKey ? 'unchanged' : 'refresh',
-        );
+        detail = await adopt(result.connection, form.instance, apiKey ? 'unchanged' : 'refresh');
         if (!detail) return;
         notice.set(message('Connection saved.'));
       }
-      if (form.apiKey) {
+      if (apiKey) {
         if (!alive || editor()?.instance !== form.instance) return;
         if (!detail) throw new UiError('Save the connection before saving its API key.');
         if (alive) notice.set(message('Connection saved; saving API key…'));
@@ -812,7 +903,7 @@ export function createModelSettings(
             expected: detail.target,
             expectedCredential,
           },
-          form.apiKey,
+          apiKey,
         );
         if (saved.kind !== 'saved') throw rejection(saved);
         invalidateUsageLimits(host, {
@@ -897,6 +988,25 @@ export function createModelSettings(
     if (!editor()?.baseline || dirty()) await saveConnection(request);
     if (!alive || editor()?.instance !== request.editor || !editor()?.baseline || dirty()) return;
     await login.start(loginAction(request.method));
+  };
+  const pendingSignIn = (r: ConnectionAction) => {
+    const p = signInConfirmation();
+    return current(r) && !busy() && p?.editor === r.editor ? p : null;
+  };
+  const requestSignIn = (r: ConnectionAction & { method: string }) => {
+    const form = editor();
+    if (!current(r) || !form || busy()) return;
+    if (!requiresSubscriptionRiskAck(form.provider.identity)) return signIn(r);
+    error.set('');
+    notice.set('');
+    signInConfirmation.set({ editor: r.editor, method: r.method });
+  };
+  const cancelSignIn = (r: ConnectionAction) => pendingSignIn(r) && signInConfirmation.set(null);
+  const confirmSignIn = (r: ConnectionAction) => {
+    const p = pendingSignIn(r);
+    if (!p) return;
+    signInConfirmation.set(null);
+    return signIn({ ...r, method: p.method });
   };
   const reloadConnection = (request: ConnectionAction) => {
     if (!current(request) || !editor()?.baseline) return;
@@ -1340,18 +1450,24 @@ export function createModelSettings(
     cancelRead();
     editor.set(null);
     confirmation.set(null);
+    signInConfirmation.set(null);
+    selectedExternal.set(null);
     page.set('connections');
     void loadConnections();
   };
   const leaveEditor = () => {
-    if (editor()?.baseline) leaveConnection();
+    const current = editor();
+    if (current?.baseline || current?.origin === 'connections') leaveConnection();
     else {
       cancelRead();
       editor.set(null);
       confirmation.set(null);
+      signInConfirmation.set(null);
+      selectedExternal.set(null);
       page.set('providers');
       error.set('');
       notice.set('');
+      if (!providers().length) void loadProviders();
     }
   };
   const connectionEdited = () => {
@@ -1364,9 +1480,9 @@ export function createModelSettings(
     > | null;
     const slug = suggestedSlug(form.provider.identity);
     return (
-      !!form.apiKey ||
+      hasKey(form) ||
       (offersDictation() && !!form.useForDictation) ||
-      form.name !== form.provider.descriptor.label ||
+      form.name !== providerLabel(form.provider.descriptor.label) ||
       form.slug !== slug ||
       !form.enabled ||
       form.overlay.trim() !== 'null' ||
@@ -1388,6 +1504,7 @@ export function createModelSettings(
       error.set('');
       return false;
     }
+    if (signInConfirmation()) return (signInConfirmation.set(null), false);
     if (page() === 'model') {
       if (modelDirty()) {
         discardTarget.set('model');
@@ -1415,6 +1532,7 @@ export function createModelSettings(
   const deactivate = () => {
     cancelRead();
     clearDiscard();
+    signInConfirmation.set(null);
     if (editor()) editor.set({ ...editor()!, instance: ++editorInstance });
   };
   const activate = () => {
@@ -1424,7 +1542,8 @@ export function createModelSettings(
     else if (page() === 'model') void loadModelMetadata(modelAction());
   };
   const refresh = () => {
-    if (!alive || !active() || busy() || loading() || confirmation() || discardTarget()) return;
+    if (!alive || !active() || busy() || loading() || openingProvider()) return;
+    if (confirmation() || signInConfirmation() || discardTarget()) return;
     if (page() === 'connections') void loadConnections();
     else if (page() === 'connection' || page() === 'advanced') void refreshConnection();
   };
@@ -1435,6 +1554,8 @@ export function createModelSettings(
     editor.set(null);
     model.set(null);
     confirmation.set(null);
+    signInConfirmation.set(null);
+    selectedExternal.set(null);
     page.set('connections');
     pendingInitialModel = target;
     if (active()) activate();
@@ -1493,6 +1614,8 @@ export function createModelSettings(
     providerQuery,
     openingProvider,
     selectedProvider,
+    selectedExternal,
+    selectExternal: (rt: string | null) => !busy() && selectedExternal.set(rt),
     failedProvider,
     modelQuery,
     filteredConnections,
@@ -1521,6 +1644,7 @@ export function createModelSettings(
     pending,
     pendingKnown,
     confirmation,
+    signInConfirmation,
     discardTarget,
     discardEdits(request: ConnectionAction) {
       if (!current(request) || busy()) return;
@@ -1537,6 +1661,7 @@ export function createModelSettings(
     keepEditing: clearDiscard,
     leave(next: () => void) {
       if (discardTarget() || confirmation()) return;
+      signInConfirmation.set(null);
       const target =
         page() === 'model' && modelDirty()
           ? 'model'
@@ -1554,9 +1679,13 @@ export function createModelSettings(
     login,
     loginAction,
     signIn,
+    requestSignIn,
+    cancelSignIn,
+    confirmSignIn,
     reloadConnection,
     editableBaseUrl: () =>
-      !!editor()?.provider.descriptor.customEndpoint || 'baseUrl' in configuration(editor()!),
+      !requiresSubscriptionRiskAck(editor()!.provider.identity) &&
+      (!!editor()?.provider.descriptor.customEndpoint || 'baseUrl' in configuration(editor()!)),
     modelAction,
     modelDirty,
     modelProblem,
@@ -1565,7 +1694,9 @@ export function createModelSettings(
     loadProviders,
     newConnection,
     chooseProvider,
+    chooseProviderVariant,
     openConnection,
+    providerNext,
     edit,
     saveConnection,
     setUsageAccessKey,
@@ -1618,6 +1749,7 @@ export function createModelSettings(
         model()?.originalId,
         model()?.id,
         confirmation(),
+        signInConfirmation() !== null,
       ]),
     activate,
     deactivate,

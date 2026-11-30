@@ -69,7 +69,11 @@ function connectionEditor(dictation) {
     discovery: !dictation,
     configurationSchema: { properties: {} },
     configurationDefaults: configuration,
-    authentication: [{ id: 'device', interactive: true, label: 'Sign in with ChatGPT' }],
+    authentication: [
+      dictation
+        ? { id: 'api-key', interactive: false, label: 'API key' }
+        : { id: 'device', interactive: true, label: 'Sign in with ChatGPT' },
+    ],
   };
   const status = () => ({
     locator: { scope: 'connection', connectionId: 'connection', kind: 'provider' },
