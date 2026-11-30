@@ -29,6 +29,7 @@ import {
   type JSX,
 } from 'nsh';
 import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
+import { titleBar } from 'nsh/desktop';
 import { C, radius } from './ui';
 import { tr } from './locale';
 import { dialogTop, PANEL_INSET } from './chrome';
@@ -156,6 +157,12 @@ export function Workbench(props: {
   const browser = () =>
     props.expanded() && canDockBrowser(props.previewShown() && !fullscreen(), cardWidth());
   const room = () => (fullscreen() ? 0 : sidePaneRoom(browser(), preview(), cardWidth()));
+  const visibleSideCount = () => Math.min(room(), props.sides?.().length ?? 0);
+  const cardTop = () => {
+    const { height, right } = titleBar();
+    // At the window edge, the card starts below the native caption buttons.
+    return !preview() && visibleSideCount() === 0 && right > 0 ? Math.max(12, height - INSET) : 12;
+  };
   let unbindFullscreen: (() => void) | undefined;
   cleanup(() => unbindFullscreen?.());
   const panes = () => (
@@ -173,7 +180,7 @@ export function Workbench(props: {
                 style={{
                   width: sideCardWidth(),
                   minHeight: 0,
-                  paddingTop: 12,
+                  paddingTop: cardTop(),
                   paddingRight: 12,
                   paddingBottom: 12,
                 }}
@@ -212,9 +219,7 @@ export function Workbench(props: {
   const panesMin = () =>
     (fullscreen()
       ? PREVIEW_MIN
-      : CENTER_MIN * (1 + Math.min(room(), props.sides?.().length ?? 0)) +
-        cardWidth() +
-        (preview() ? PREVIEW_MIN : 0)) +
+      : CENTER_MIN * (1 + visibleSideCount()) + cardWidth() + (preview() ? PREVIEW_MIN : 0)) +
     INSET * (browser() ? 1 : 2);
   return (
     <View
