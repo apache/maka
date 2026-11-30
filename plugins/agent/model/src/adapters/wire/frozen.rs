@@ -1121,9 +1121,7 @@ mod tests {
             }
             items
         }
-        async fn metadata_positions(
-            source: &dyn wire::WireSource,
-        ) -> Vec<(usize, usize, usize)> {
+        async fn metadata_positions(source: &dyn wire::WireSource) -> Vec<(usize, usize, usize)> {
             let mut cursor = source.open_metadata(0).expect("metadata cursor");
             let mut out = Vec::new();
             while let Some(row) = cursor.next().await.unwrap() {
@@ -1222,7 +1220,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(appended.identity, full.identity, "identity mismatch for {kind:?}");
+            assert_eq!(
+                appended.identity, full.identity,
+                "identity mismatch for {kind:?}"
+            );
             for i in 0..=messages.len() {
                 assert_eq!(
                     appended.source.prefix_identity(i).await.unwrap(),
@@ -1368,10 +1369,9 @@ mod tests {
         use crate::prompt::{AssistantPart, Message, ToolOutput};
         use futures_util::StreamExt;
         use maka_agent_facts::model::prompt_source::source::{
-            self,
+            self, MessageMetadata, MessageRecipe, MessageSource, RecipeCursor, RecipeSource,
+            SourceBytes, SourceRead,
             generated::{GeneratedMessages, GeneratedRecipes},
-            MessageMetadata, MessageRecipe, MessageSource, RecipeCursor, RecipeSource, SourceBytes,
-            SourceRead,
         };
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1531,12 +1531,10 @@ mod tests {
         let turn1_recipes = vec![
             MessageRecipe::User {
                 is_pinned_memory: false,
-                content: Arc::new(GeneratedRecipes::new(vec![
-                    source::ContentRecipe::Text {
-                        text: closable_text("hello"),
-                        provider_options: None,
-                    },
-                ])),
+                content: Arc::new(GeneratedRecipes::new(vec![source::ContentRecipe::Text {
+                    text: closable_text("hello"),
+                    provider_options: None,
+                }])),
                 provider_options: None,
             },
             MessageRecipe::Assistant {
@@ -1634,8 +1632,8 @@ mod tests {
         while let Some(chunk) = stream.next().await {
             uploaded.extend_from_slice(&chunk.expect("streaming cached prefix must not fail"));
         }
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&uploaded).expect("uploaded Anthropic request must be valid JSON");
+        let parsed: serde_json::Value = serde_json::from_slice(&uploaded)
+            .expect("uploaded Anthropic request must be valid JSON");
         assert_eq!(parsed["messages"].as_array().unwrap().len(), 3);
     }
 }

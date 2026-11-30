@@ -313,9 +313,7 @@ fn fact_cache_bytes(fact: &RecordedFact) -> Option<usize> {
             id.capacity()
                 + name.capacity()
                 + json_heap_bytes(output)?
-                + provider_options
-                    .as_ref()
-                    .map_or(Some(0), json_heap_bytes)?
+                + provider_options.as_ref().map_or(Some(0), json_heap_bytes)?
                 + continuation
                     .as_ref()
                     .map_or(0, |reference| reference.digest.capacity())
@@ -1047,13 +1045,11 @@ mod tests {
         // Request nearly the entire resident pool via blocking admission; idle
         // replay cache must evict instead of deadlocking.
         let staged = resources.reserve_staging(24 * 1024).await.unwrap();
-        let active = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            staged.promote(28 * 1024),
-        )
-        .await
-        .expect("blocking resident promotion must evict replay cache rather than deadlock")
-        .unwrap();
+        let active =
+            tokio::time::timeout(std::time::Duration::from_secs(2), staged.promote(28 * 1024))
+                .await
+                .expect("blocking resident promotion must evict replay cache rather than deadlock")
+                .unwrap();
         assert!(
             cache
                 .history

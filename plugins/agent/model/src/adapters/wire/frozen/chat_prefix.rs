@@ -186,7 +186,9 @@ impl ChatWirePrefix {
         let budget = work.budget();
         let mut cursor = recipes.open(prefix.messages);
         let mut chat_compiler = match encoding.options.as_ref() {
-            WireOptions::Chat(options) => Some(chat_source::Compiler::new(options, encoding.language)),
+            WireOptions::Chat(options) => {
+                Some(chat_source::Compiler::new(options, encoding.language))
+            }
             _ => None,
         };
         let anthropic_compiler = match encoding.options.as_ref() {
@@ -210,10 +212,11 @@ impl ChatWirePrefix {
             match encoding.options.as_ref() {
                 WireOptions::Chat(_) => {
                     // With no media there is nothing deferred to the following role.
-                    let mut encoded = chat_compiler
-                        .as_mut()
-                        .expect("Chat compiler")
-                        .open(recipe, true, budget.clone());
+                    let mut encoded = chat_compiler.as_mut().expect("Chat compiler").open(
+                        recipe,
+                        true,
+                        budget.clone(),
+                    );
                     while let Some(item) = encoded.next().await? {
                         if !push_item(
                             &mut tail,
@@ -400,12 +403,10 @@ async fn push_item(
                 }
                 // Detach any TextSource handles so cached wire metadata never
                 // retains references into a closed turn's capture arena.
-                let meta = if meta.source_id.is_some()
-                    || meta.mcp_id.is_some()
-                    || meta.caller.is_some()
-                {
-                    Arc::new(meta.map_text(|text| {
-                        maka_agent_facts::model::prompt_source::source::IdentifiedText {
+                let meta =
+                    if meta.source_id.is_some() || meta.mcp_id.is_some() || meta.caller.is_some() {
+                        Arc::new(meta.map_text(|text| {
+                            maka_agent_facts::model::prompt_source::source::IdentifiedText {
                             text: maka_agent_facts::model::prompt_source::source::TextSource::new(
                                 maka_agent_facts::model::prompt_source::source::SourceBytes::Inline(
                                     Bytes::new(),
@@ -414,10 +415,10 @@ async fn push_item(
                             ),
                             identity: text.identity,
                         }
-                    }))
-                } else {
-                    meta
-                };
+                        }))
+                    } else {
+                        meta
+                    };
                 let Some(meta_bytes) = size_of_val(meta.as_ref())
                     .checked_add(2 * size_of::<usize>())
                     .and_then(|bytes| bytes.checked_add(meta.local_allocation_bytes()))
@@ -452,8 +453,7 @@ async fn push_item(
     let body = if bytes.values.is_empty() {
         Bytes::new()
     } else {
-        let Some(owner) =
-            resources.try_retain_resident(size_of::<ItemBody>() + size_of::<usize>())
+        let Some(owner) = resources.try_retain_resident(size_of::<ItemBody>() + size_of::<usize>())
         else {
             return Ok(false);
         };

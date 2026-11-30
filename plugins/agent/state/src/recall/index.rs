@@ -233,10 +233,7 @@ pub(crate) enum PendingFtsOp {
     Insert { rowid: i64, folded: String },
 }
 
-fn flush_pending_fts(
-    c: &Connection,
-    ops: &mut Vec<PendingFtsOp>,
-) -> Result<(), StoreError> {
+fn flush_pending_fts(c: &Connection, ops: &mut Vec<PendingFtsOp>) -> Result<(), StoreError> {
     if ops.is_empty() {
         return Ok(());
     }

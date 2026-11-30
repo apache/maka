@@ -19,10 +19,10 @@
 
 //! Bounded outgoing WebSocket messages with cancellation-safe connection retirement.
 use super::websocket_failure;
+use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use maka_agent_facts::model::error::{ProviderFailure, ProviderFailureReason};
 use maka_agent_ports::model::{Error, Frame, Socket, TextStream};
-use bytes::BytesMut;
 use maka_capabilities::http::Bytes;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_tungstenite::tungstenite::{

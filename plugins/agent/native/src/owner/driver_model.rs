@@ -3568,9 +3568,9 @@ impl DriverModel {
         if closed.outcome != maka_agent_facts::accounting::Outcome::Success {
             return Ok(None);
         }
-        let Ok(protocol) = serde_json::from_value::<
-            maka_agent_facts::context::ModelClosureProtocol,
-        >(closed.protocol.clone()) else {
+        let Ok(protocol) = serde_json::from_value::<maka_agent_facts::context::ModelClosureProtocol>(
+            closed.protocol.clone(),
+        ) else {
             return Ok(None);
         };
         if protocol.summary.is_some() || protocol.compaction.is_some() {

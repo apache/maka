@@ -349,8 +349,8 @@ fn json_bytes(value: &impl Serialize) -> Result<usize, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::Query;
-    use maka_event_log::{RootStore, StoreError};
     use maka_event_log::root::{RootNamespaces, RootOwner};
+    use maka_event_log::{RootStore, StoreError};
     use rusqlite::{Connection, params};
     use std::sync::Arc;
 

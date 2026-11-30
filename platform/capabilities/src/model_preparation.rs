@@ -151,7 +151,10 @@ impl ModelPreparationResources {
     }
 
     /// Reserve resident budget before allocating or copying a large idle cache payload.
-    pub fn try_reserve_idle<T: Send + 'static>(&self, heap_bytes: usize) -> Option<IdleReservation<T>> {
+    pub fn try_reserve_idle<T: Send + 'static>(
+        &self,
+        heap_bytes: usize,
+    ) -> Option<IdleReservation<T>> {
         // An idle entry may occupy a sparse BTreeMap node on its own.
         const IDLE_NODE_BYTES: usize = 12
             * (size_of::<u64>() + size_of::<IdleEntry>() + size_of::<usize>())
@@ -305,7 +308,10 @@ impl<T: Send + 'static> ResidentCache<T> {
     pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
         let idle = self.resident.idle.lock().unwrap();
         let entry = idle.entries.get(&self.key)?;
-        let value = entry.value.downcast_ref().expect("typed resident cache owner");
+        let value = entry
+            .value
+            .downcast_ref()
+            .expect("typed resident cache owner");
         Some(f(value))
     }
 

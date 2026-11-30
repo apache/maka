@@ -120,8 +120,10 @@ fn hash_value(hasher: &mut Sha256, value: &Value) {
         }
         Value::Object(map) => {
             hasher.update([5]);
-            let mut entries: Vec<(&str, &Value)> =
-                map.iter().map(|(key, value)| (key.as_str(), value)).collect();
+            let mut entries: Vec<(&str, &Value)> = map
+                .iter()
+                .map(|(key, value)| (key.as_str(), value))
+                .collect();
             entries.sort_unstable_by_key(|(key, _)| *key);
             hasher.update((entries.len() as u64).to_le_bytes());
             for (key, value) in entries {
