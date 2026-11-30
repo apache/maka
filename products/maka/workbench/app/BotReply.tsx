@@ -17,13 +17,14 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, computed, platform, reduceMotion, signal, Text, View } from 'nsh';
+import { cleanup, Clipboard, computed, platform, signal, Text, View } from 'nsh';
 import { Button, ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
 import { ThemeCard } from './ThemeCard';
-import { workerLabel, shownWorkers, workerPulse } from './botWorkerStatus';
+import { ShimmerText } from './Loading';
+import { workerLabel, workerStatus, shownWorkers } from './botWorkerStatus';
 import type { ActiveWorker } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
 import { tr } from './locale';
@@ -276,46 +277,73 @@ export function BotWaiting(props: {
     <View style={{ width: '100%', paddingVertical: 8, gap: 8 }}>
       <Each of={shownWorkers(props.workers(), expanded())} key={(worker) => worker.id}>
         {(worker) => {
-          const label = () => workerLabel(worker(), tr);
+          const status = () => workerStatus(worker(), tr);
+          const hasTitle = () => !!worker().title.trim() && worker().title.trim() !== status();
+          const marker = () => {
+            switch (worker().activity) {
+              case 'completed':
+                return { name: 'check', color: C.success } as const;
+              case 'cancelled':
+                return { name: 'stop', color: C.muted } as const;
+              case 'blocked':
+                return { name: 'lock', color: C.danger } as const;
+              case 'failed':
+                return { name: 'close', color: C.danger } as const;
+              case 'retrying':
+              case 'awaitingAccess':
+              case 'waiting':
+                return { name: 'pause', color: C.warning } as const;
+              default:
+                return { name: 'activity', color: C.accentText } as const;
+            }
+          };
           return (
             <Button
               disabled={!props.open}
-              accessibilityLabel={label()}
+              accessibilityLabel={workerLabel(worker(), tr)}
               style={{
                 flexDirection: 'row',
                 alignItems: 'center',
-                gap: 8,
-                alignSelf: 'flex-start',
+                gap: 5,
+                width: '100%',
+                minWidth: 0,
                 maxWidth: '100%',
               }}
               onPress={() => props.open?.(worker().id)}
             >
               <View
-                style={{
-                  animationName: workerPulse(
-                    worker().activity,
-                    platform.idiom === 'terminal',
-                    reduceMotion(),
-                  ),
-                  animationDuration: 2000,
-                  animationIterationCount: 'infinite',
-                  animationTimingFunction: 'ease-in-out',
-                  animationFrameRate: 24,
-                }}
+                style={{ top: platform.os === 'macos' && platform.idiom === 'desktop' ? 1 : 0 }}
               >
-                <Icon
-                  name="activity"
-                  color={worker().activity === 'waiting' ? C.warning : C.accentText}
-                />
+                <Icon name={marker().name} size={14} color={marker().color} />
               </View>
-              <Text
-                style={[
-                  { ...captionTextStyle, color: C.text, flexShrink: 1 },
-                  { numberOfLines: 1 },
-                ]}
-              >
-                {label()}
-              </Text>
+              <If when={hasTitle()}>
+                <Text
+                  style={[
+                    { ...captionTextStyle, color: C.muted, minWidth: 0, flexShrink: 1 },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {worker().title.trim()}
+                </Text>
+                <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
+              </If>
+              <View style={{ maxWidth: hasTitle() ? '63%' : '90%', minWidth: 0, flexShrink: 0 }}>
+                <If
+                  when={worker().activity === 'working'}
+                  else={
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.text, flexShrink: 1, minWidth: 0 },
+                        { numberOfLines: 1, textOverflow: 'ellipsis' },
+                      ]}
+                    >
+                      {status()}
+                    </Text>
+                  }
+                >
+                  <ShimmerText text={status()} style={captionTextStyle} />
+                </If>
+              </View>
             </Button>
           );
         }}

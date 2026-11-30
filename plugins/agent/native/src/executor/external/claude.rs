@@ -451,7 +451,7 @@ mod tests {
             ),
             (
                 json!({"type":"assistant","session_id":"session","uuid":"b","message":{"id":"n","content":[{"type":"tool_use","id":"c","name":"Bash","input":{"command":"cargo test"}}]}}),
-                "cargo test",
+                "test",
             ),
             (
                 json!({"type":"user","session_id":"session","message":{"content":[{"type":"tool_result","tool_use_id":"c","content":"ok"}]}}),

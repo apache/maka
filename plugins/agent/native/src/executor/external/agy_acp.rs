@@ -894,7 +894,7 @@ mod tests {
             ),
             (
                 json!({"sessionUpdate":"tool_call","toolCallId":"cmd","name":"run_command","status":"in_progress","title":"cargo test","rawInput":{"CommandLine":"cargo test","toolSummary":"Test agent"}}),
-                "Test agent",
+                "test",
             ),
             (
                 json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"completed"}),

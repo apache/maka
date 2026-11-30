@@ -1049,7 +1049,7 @@ mod tests {
             (
                 "item/started",
                 json!({"item":{"id":"tool","type":"commandExecution","command":"cargo test"}}),
-                "cargo test",
+                "test",
             ),
             (
                 "item/completed",

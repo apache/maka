@@ -395,10 +395,12 @@ export async function assembleChildren<S extends Session, P extends Page<S>>(
   return [...rows.values()];
 }
 
+export type WorkerEnding = 'completed' | 'cancelled' | 'failed';
+export type ObservedState = WorkerEnding | 'blocked' | 'retrying' | 'awaitingAccess';
 export type ActiveWorker = {
   id: string;
   title: string;
-  activity: 'working' | 'waiting';
+  activity: 'working' | 'waiting' | ObservedState;
   progress?: AgentWorkerProgress;
 };
 /**
@@ -417,12 +419,22 @@ export function activeWorkers<
   sessions: readonly T[],
   bot: string | null | undefined,
   progress?: ReadonlyMap<string, AgentWorkerProgress>,
+  receipts?: ReadonlyMap<string, ObservedState>,
 ): ActiveWorker[] {
   if (!bot) return [];
   const found: ActiveWorker[] = [];
   for (const session of sessions) {
     if (session.parentSessionId !== bot || session.archived) continue;
     const live = progress?.get(session.id);
+    const receipt = receipts?.get(session.id);
+    if (receipt && !live) {
+      const suspended =
+        receipt === 'blocked' || receipt === 'retrying' || receipt === 'awaitingAccess';
+      if (suspended ? session.activity === 'working' : session.activity === 'idle') {
+        found.push({ id: session.id, title: session.title, activity: receipt });
+        continue;
+      }
+    }
     if (session.activity === 'working' || session.activity === 'waiting') {
       const waiting = live && ['approval', 'question', 'permission', 'form'].includes(live.kind);
       found.push({
@@ -434,5 +446,11 @@ export function activeWorkers<
     }
   }
   // What waits for the user comes first.
-  return found.sort((a, b) => Number(b.activity === 'waiting') - Number(a.activity === 'waiting'));
+  const rank = (row: ActiveWorker) =>
+    row.activity === 'working'
+      ? 1
+      : ['completed', 'cancelled', 'failed'].includes(row.activity)
+        ? 2
+        : 0;
+  return found.sort((a, b) => rank(a) - rank(b));
 }
