@@ -99,24 +99,66 @@ fn compaction_options(
     Ok(CompactionOptions::from_input(&call.input)?)
 }
 
-pub(crate) struct FailedModelAttempts(pub RunId);
+pub(crate) struct CountMatchingFailedProactiveSummaries {
+    pub run: RunId,
+    pub current_proactive: ModelAttemptId,
+    pub main_step: StepId,
+    pub options: CompactionOptions,
+    pub stop_after: u64,
+}
 
-impl Query for FailedModelAttempts {
-    type Output = Vec<Attempt>;
+impl Query for CountMatchingFailedProactiveSummaries {
+    type Output = u64;
 
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        if self.stop_after == 0 {
+            return Ok(0);
+        }
+        let main_request = request(c, self.run, self.main_step)?;
+        let main_provenance: RequestContextEvidence =
+            original(c, self.run, &main_request.provenance)?;
         let mut statement = c.prepare_cached(
             "SELECT body FROM agent_attempts
              WHERE run=?1
+               AND (json_extract(body,'$.proactive')=1 OR key=?2)
                AND (json_extract(body,'$.sourceFailure') IS NOT NULL
-                    OR json_extract(body,'$.closed.outcome')='error')",
+                    OR json_extract(body,'$.closed.outcome')='error')
+             ORDER BY rowid DESC",
         )?;
-        let rows = statement.query_map([self.0.to_string()], |row| row.get::<_, String>(0))?;
-        let mut attempts = Vec::new();
-        for body in rows {
-            attempts.push(serde_json::from_str(&body?)?);
+        let mut rows = statement.query(params![
+            self.run.to_string(),
+            self.current_proactive.to_string()
+        ])?;
+        let mut count = 0u64;
+        while let Some(row) = rows.next()? {
+            let body: String = row.get(0)?;
+            let attempt: Attempt = serde_json::from_str(&body)?;
+            let summary_request = request(c, self.run, attempt.step)?;
+            if summary_request.accounting.purpose != ModelPurpose::Summary
+                || summary_request.compaction_recovery.is_some()
+                || summary_request.summary_repair_of.is_some()
+            {
+                continue;
+            }
+            let summary_provenance: RequestContextEvidence =
+                original(c, self.run, &summary_request.provenance)?;
+            if summary_provenance.previous_checkpoint_id != main_provenance.previous_checkpoint_id {
+                break;
+            }
+            if main_provenance.accepts_background_summary(&summary_provenance, &self.options)
+                && main_provenance.same_summary_route(
+                    &main_request,
+                    &summary_request,
+                    &summary_provenance,
+                )
+            {
+                count = count.saturating_add(1);
+                if count >= self.stop_after {
+                    break;
+                }
+            }
         }
-        Ok(attempts)
+        Ok(count)
     }
 }
 

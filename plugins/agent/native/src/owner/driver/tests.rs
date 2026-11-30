@@ -9482,7 +9482,7 @@ async fn deterministic_422_background_summary_defers_in_soft_window_and_runs_for
             &session,
             Budget {
                 tokens: None,
-                retries: 0,
+                retries: 1,
                 deadline: None,
             },
             false,

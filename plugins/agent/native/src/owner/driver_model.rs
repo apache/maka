@@ -1296,6 +1296,7 @@ impl DriverModel {
                 "compactionRequest": compaction_request,
                 "resumeModel": summary_options.resume_model,
                 "routeIdentity": request.route_identity,
+                "requestCompression": model.provider.request_compression,
                 "modelInputPolicy": {"vision": model.supports_vision, "imageInput": model.provider.image_input},
                 "breakdown": request.context_breakdown,
                 "estimatedInputTokens":request.estimated_input_tokens,
@@ -5825,6 +5826,7 @@ mod withheld_recovery_tests {
             retry: None,
             private_partial: None,
             source_failure: None,
+            proactive: false,
         }
     }
 

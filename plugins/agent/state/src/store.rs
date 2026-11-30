@@ -530,12 +530,22 @@ impl Store {
             None => Ok(Default::default()),
         }
     }
-    pub async fn failed_model_attempts(
+    pub async fn count_matching_failed_proactive_summaries(
         &self,
         run: RunId,
-    ) -> Result<Vec<crate::fold::Attempt>, StoreError> {
+        current_proactive: ModelAttemptId,
+        main_step: StepId,
+        options: maka_agent_facts::context::CompactionOptions,
+        stop_after: u64,
+    ) -> Result<u64, StoreError> {
         self.data
-            .query(sql::compaction::FailedModelAttempts(run))
+            .query(sql::compaction::CountMatchingFailedProactiveSummaries {
+                run,
+                current_proactive,
+                main_step,
+                options,
+                stop_after,
+            })
             .await
     }
     pub async fn previous_proactive_summary(

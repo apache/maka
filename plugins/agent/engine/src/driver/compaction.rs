@@ -45,36 +45,43 @@ struct FrozenRouteEvidence {
     route_identity: String,
 }
 
-enum ProactiveFailureKind {
+#[derive(Deserialize)]
+struct RequestProviderCompression {
+    provider: Option<RequestCompressionField>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestCompressionField {
+    #[serde(default)]
+    request_compression: maka_agent_facts::model::request::RequestCompression,
+}
+
+enum ProactiveFailureKind<'a> {
     Deterministic,
+    EncodingRejected { encoding: &'a str },
     Retryable { not_before: Option<UnixMillis> },
     NonFailure,
 }
 
-fn same_summary_route(
-    main: &RequestSpec,
-    main_provenance: &RequestContextEvidence,
-    summary: &RequestSpec,
-    summary_provenance: &RequestContextEvidence,
+fn compression_uses_encoding(
+    compression: maka_agent_facts::model::request::RequestCompression,
+    encoding: &str,
 ) -> bool {
-    main.accounting.binding == summary.accounting.binding
-        && main.accounting.model_id == summary.accounting.model_id
-        && main_provenance.route_identity == summary_provenance.route_identity
-        && main_provenance
-            .model_context
-            .as_ref()
-            .map(|c| &c.provider_id)
-            == summary_provenance
-                .model_context
-                .as_ref()
-                .map(|c| &c.provider_id)
+    matches!(
+        compression,
+        maka_agent_facts::model::request::RequestCompression::Zstd
+    ) && encoding.eq_ignore_ascii_case("zstd")
 }
 
-fn classify_proactive_failure(error: &maka_model::ModelError) -> ProactiveFailureKind {
+fn classify_proactive_failure(error: &maka_model::ModelError) -> ProactiveFailureKind<'_> {
     match error {
         maka_model::ModelError::Cancelled
         | maka_model::ModelError::LocalAuthorization(_)
         | maka_model::ModelError::CleanupUnconfirmed => ProactiveFailureKind::NonFailure,
+        maka_model::ModelError::RequestEncodingRejected { encoding, .. } => {
+            ProactiveFailureKind::EncodingRejected { encoding }
+        }
         maka_model::ModelError::TimedOut => ProactiveFailureKind::Retryable { not_before: None },
         maka_model::ModelError::Provider(failure)
             if failure.retryable() && failure.replay_safe() =>
@@ -283,14 +290,15 @@ impl Engine {
                             };
                         } else if can_prepare
                             && provenance.compaction_request.is_none()
-                            && same_summary_route(
+                            && provenance.same_summary_route(
                                 request,
-                                provenance,
                                 &summary_request,
                                 &summary_provenance,
                             )
                             && let Some(reason) = self
-                                .proactive_deferral(view, request, provenance, &options, original)
+                                .proactive_deferral(
+                                    view, request, provenance, &options, summary, original,
+                                )
                                 .await?
                         {
                             deferred = Some((reason, origin));
@@ -463,12 +471,28 @@ impl Engine {
         }
     }
 
+    async fn request_compression(
+        &self,
+        run: RunId,
+        request: &RequestSpec,
+        provenance: &RequestContextEvidence,
+    ) -> Result<Option<maka_agent_facts::model::request::RequestCompression>, RunError> {
+        if let Some(compression) = provenance.request_compression {
+            return Ok(Some(compression));
+        }
+        let bytes = self.store.content(run, request.request.clone()).await?;
+        Ok(serde_json::from_slice::<RequestProviderCompression>(&bytes)
+            .ok()
+            .and_then(|parsed| parsed.provider.map(|provider| provider.request_compression)))
+    }
+
     async fn proactive_deferral(
         &self,
         view: &RunView,
         main_request: &RequestSpec,
         main_provenance: &RequestContextEvidence,
         options: &CompactionOptions,
+        summary_attempt_id: ModelAttemptId,
         summary_attempt: &Attempt,
     ) -> Result<Option<ProactiveDeferral>, RunError> {
         let failed = summary_attempt.source_failure.is_some()
@@ -487,10 +511,33 @@ impl Engine {
             ProactiveFailureKind::Deterministic => {
                 Ok(Some(ProactiveDeferral::DeterministicFailure))
             }
+            ProactiveFailureKind::EncodingRejected { encoding } => {
+                let current_compression = self
+                    .request_compression(view.run, main_request, main_provenance)
+                    .await?;
+                if current_compression
+                    .is_none_or(|compression| compression_uses_encoding(compression, encoding))
+                {
+                    Ok(Some(ProactiveDeferral::DeterministicFailure))
+                } else {
+                    Ok(None)
+                }
+            }
             ProactiveFailureKind::Retryable { not_before } => {
-                let allowed_retries = u64::from(view.spec.budget.retries.max(1));
+                let allowed_retries = u64::from(view.spec.budget.retries);
+                if allowed_retries == 0 {
+                    return Ok(Some(ProactiveDeferral::RetryExhausted));
+                }
+                let stop_after = allowed_retries.saturating_add(1);
                 let failed_attempts = self
-                    .matching_failed_summary_attempts(view, main_request, main_provenance, options)
+                    .store
+                    .count_matching_failed_proactive_summaries(
+                        view.run,
+                        summary_attempt_id,
+                        main_request.step,
+                        options.clone(),
+                        stop_after,
+                    )
                     .await?;
                 if failed_attempts > allowed_retries {
                     Ok(Some(ProactiveDeferral::RetryExhausted))
@@ -499,35 +546,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    async fn matching_failed_summary_attempts(
-        &self,
-        view: &RunView,
-        main_request: &RequestSpec,
-        main_provenance: &RequestContextEvidence,
-        options: &CompactionOptions,
-    ) -> Result<u64, RunError> {
-        let mut count = 0u64;
-        for attempt in self.store.failed_model_attempts(view.run).await? {
-            let request = self.store.request(view.run, attempt.step).await?;
-            if request.accounting.purpose != ModelPurpose::Summary {
-                continue;
-            }
-            let provenance: RequestContextEvidence = decode(
-                self,
-                view.run,
-                &request.provenance,
-                "request-provenance-schema",
-            )
-            .await?;
-            if main_provenance.accepts_background_summary(&provenance, options)
-                && same_summary_route(main_request, main_provenance, &request, &provenance)
-            {
-                count = count.saturating_add(1);
-            }
-        }
-        Ok(count)
     }
 
     pub(super) async fn refresh_model_failure(
