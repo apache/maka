@@ -430,49 +430,7 @@ impl DriverModel {
                     });
                 }
             };
-            let no_observed_on_current = current_purpose != ModelPurpose::Main
-                || !view
-                    .attempts
-                    .values()
-                    .any(|a| a.step == current && a.observed > 0);
-            let pending_prompt_prefix = if !cut_off
-                && producer == view.run
-                && view.run == self.execution.run_id
-                && view.terminal.is_none()
-                && view.cells.is_empty()
-                && view.external.is_none()
-                && view.replans.is_empty()
-                && no_observed_on_current
-                && frozen.operation == ModelOperation::Inference
-                && summary_capture.current_revision > 0
-                && capture.current_revision >= summary_capture.current_revision
-            {
-                let seeded = self
-                    .build_compacted_prompt_prefix(
-                        &reader,
-                        view,
-                        &model,
-                        target,
-                        frozen.operation,
-                        baseline,
-                        &checkpoint,
-                        compacted,
-                        &capture,
-                        summary_capture.current_revision,
-                    )
-                    .await;
-                match seeded {
-                    Ok(cached) => cached,
-                    Err(error) => {
-                        return Err(match builder.close().await {
-                            Ok(()) => error,
-                            Err(close) => preparation::preparation_cleanup_error(error, close),
-                        });
-                    }
-                }
-            } else {
-                None
-            };
+
             let (mut prompt, shared_snapshot) = if use_dispatch {
                 preparation::prepare_dispatch_prompt(
                     builder,
@@ -583,18 +541,55 @@ impl DriverModel {
                     prompt: None,
                 },
                 bound.catalog,
-                pending_prompt_prefix,
+                summary_capture.current_revision,
                 next_wire,
             ))
         }.await;
-        let (prepared, catalog, pending_prompt_prefix, next_wire) = match original.close().await {
+        let (prepared, catalog, covered_through, next_wire) = match original.close().await {
             Ok(()) => result,
             Err(close) => Err(match result {
                 Ok(_) => self.cleanup.preparation_failed(close),
                 Err(error) => preparation::preparation_cleanup_error(error, close),
             }),
         }?;
+        drop(original);
         driver.install_step_tools(prepared.request.step, catalog)?;
+        // Build the optional prompt prefix seed only after both prompt and original
+        // have closed and released their staging permits, using non-blocking staging
+        // admission so tight staging quotas can never self-deadlock adoption.
+        let no_observed_on_current = current_purpose != ModelPurpose::Main
+            || !view
+                .attempts
+                .values()
+                .any(|a| a.step == current && a.observed > 0);
+        let pending_prompt_prefix = if !cut_off
+            && producer == view.run
+            && view.run == self.execution.run_id
+            && view.terminal.is_none()
+            && view.cells.is_empty()
+            && view.external.is_none()
+            && view.replans.is_empty()
+            && no_observed_on_current
+            && frozen.operation == ModelOperation::Inference
+            && covered_through > 0
+            && capture.current_revision >= covered_through
+        {
+            self.build_compacted_prompt_prefix(
+                &reader,
+                view,
+                &model,
+                ReplayTarget::new(&model, frozen.operation),
+                frozen.operation,
+                baseline,
+                &checkpoint,
+                compacted,
+                &capture,
+                covered_through,
+            )
+            .await?
+        } else {
+            None
+        };
         if let Some(cached_prompt) = pending_prompt_prefix {
             *self.replay_cache.prompt_prefix.lock().unwrap() = Some(cached_prompt);
         }
@@ -784,19 +779,23 @@ impl DriverModel {
         let mut system = self.cached_spec_system(view).await?;
         resolve_input_skills(&self.state, view, &input, &mut system).await?;
         let (base_recorded, scan_from) = (recovered::RecordedInputs::default(), 0);
-        let capture_view = if capture.current_revision == view.revision {
-            std::borrow::Cow::Borrowed(view)
-        } else {
-            let mut capped = view.clone();
-            capped.revision = capture.current_revision;
-            std::borrow::Cow::Owned(capped)
-        };
-        let mut seed_builder = preparation::PromptBuilder::new(
+        // Replay against the full historical RunView at capture.current rather than
+        // mutating the live sparse frontier so retired attempts (e.g., reasoning-only
+        // successful closures) match cold projection identically.
+        let capture_reader = HistorySource::live(&self.state, &capture.current);
+        let capture_view = capture_reader.view(view.run).await?;
+        if capture_view.revision != capture.current_revision {
+            return Ok(None);
+        }
+        let Some(mut seed_builder) = preparation::PromptBuilder::try_new(
             self.preparation_io()?,
             self.resources.clone(),
             &self.cancellation,
         )
-        .await?;
+        .await?
+        else {
+            return Ok(None);
+        };
         let result = async {
             self.append_pinned(&mut seed_builder).await?;
             self.append_compacted_material(
@@ -812,7 +811,7 @@ impl DriverModel {
             let (replayed_tail, recorded, allowed_attempts) = self
                 .semantic_tail_from(
                     target,
-                    reader,
+                    &capture_reader,
                     &capture_view,
                     None,
                     model.supports_vision,
@@ -832,14 +831,14 @@ impl DriverModel {
                 || replayed_tail.compaction_request.is_some()
                 || !recorded.cells.is_empty()
                 || !recorded.unfinished_provider_calls.is_empty()
-                || view.attempts.iter().any(|(id, a)| {
+                || capture_view.attempts.iter().any(|(id, a)| {
                     allowed_attempts.contains(id)
                         && a.closed.is_none()
                         && !(a.interrupted.is_some()
                             && a.cleanup
                                 == maka_plugin_core::operation::OperationCleanup::Confirmed)
                 })
-                || !view.tools.values().all(|t| {
+                || !capture_view.tools.values().all(|t| {
                     t.accepted.is_some()
                         || t.prohibited_before_host.is_some()
                         || matches!(t.decision, Some(ToolDecision::Rejected { .. }))

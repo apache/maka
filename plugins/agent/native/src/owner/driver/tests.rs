@@ -7990,6 +7990,694 @@ mod model_recovery {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adopt_compaction_does_not_deadlock_under_tight_staging_budget() -> TestResult<()> {
+        use maka_agent_engine::{
+            ports::{CompactionAdoption, Preparation},
+            preparation::{PromptBuilder, RequestSource},
+        };
+        use maka_agent_facts::context::{
+            CheckpointContent, CheckpointMode, CompactedContext, ContextCheckpoint, SummaryOrigin,
+        };
+        use maka_model::prompt::WireFormat;
+        use std::time::Duration;
+
+        let mut rig = Rig::new()?;
+        rig.model_overrides = json!({"llama3.2":{"apiProtocol":"openai-chat-completions"}});
+        let session = rig.start().await?;
+        rig.assemble(&session).await?;
+        let outcome = AssertUnwindSafe(async {
+            let driver = rig.driver.as_ref().unwrap();
+            let model = driver.model()?;
+            let run = driver.access.execution().run_id;
+
+            let (_, attempt1, _) = rig
+                .record_model_request_for(Preparation::Initial, PrepareStepFor::Dispatch)
+                .await?;
+            record_accepted_local_tool(&rig, attempt1, "pre-1", "TIGHT_STAGING_PRE").await?;
+
+            // Step 2 (pending Main) starts, background summary runs in parallel, then Step 2
+            // overflows with zero output so AdoptCompaction is legal.
+            let view2 = driver.state.frontier(run).await?;
+            let mut step2 = model
+                .prepare_step(
+                    &view2,
+                    Preparation::ToolContinuation { attempt: attempt1 },
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            let step2_body = ContentBlob::json(&step2.request)?;
+            step2.contents.push(step2_body.clone());
+            let overflow_attempt = ModelAttemptId::new();
+            rig.append(
+                vec![
+                    Fact::StepPrepared {
+                        step: step2.request.step,
+                        request: step2_body.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    Fact::ModelAttemptPrepared {
+                        attempt: overflow_attempt,
+                        step: step2.request.step,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: overflow_attempt,
+                        upstream: json!({"fixture": "tight-staging-overflow"}),
+                    },
+                ],
+                step2.contents,
+            )
+            .await?;
+
+            let view_sum = driver.state.frontier(run).await?;
+            let mut sum = model
+                .prepare_step(
+                    &view_sum,
+                    Preparation::Summary,
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            let sum_body = ContentBlob::json(&sum.request)?;
+            sum.contents.push(sum_body.clone());
+            let bg = ModelAttemptId::new();
+            rig.append(
+                vec![
+                    Fact::ProactiveSummaryPrepared {
+                        step: sum.request.step,
+                        request: sum_body.reference().clone(),
+                        attempt: bg,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: bg,
+                        upstream: json!({"fixture": "tight-staging-summary"}),
+                    },
+                    Fact::ModelInterrupted {
+                        attempt: overflow_attempt,
+                        diagnostic: "context_length_exceeded".into(),
+                    },
+                    Fact::AttemptRecoveryRecorded {
+                        attempt: overflow_attempt,
+                        recovery: AttemptRecovery::ContextOverflow {
+                            observed_output: false,
+                        },
+                    },
+                    Fact::ModelCleanupObserved {
+                        attempt: overflow_attempt,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                ],
+                sum.contents,
+            )
+            .await?;
+            rig.finish_model_request(bg, Some("TIGHT_STAGING_CP"))
+                .await?;
+
+            let sum_capture: RequestSource = serde_json::from_slice(
+                &driver
+                    .state
+                    .content(run, sum.request.source_capture.clone())
+                    .await?,
+            )?;
+            let material = CompactedContext {
+                memory_replay: sum.request.memory_replay,
+                summary_origin: None,
+                source_capture: sum.request.source_capture.clone(),
+                checkpoint: ContextCheckpoint {
+                    mode: CheckpointMode::PreTurn,
+                    covered_through: sum_capture.current.through_sequence,
+                    source_digest: sum.request.source_digest.clone(),
+                    previous_checkpoint_id: None,
+                    summary: CheckpointContent::Text("TIGHT_STAGING_CP".into()),
+                    summary_step_id: sum.request.step,
+                },
+                native: None,
+            };
+            let baseline = ContentBlob::json(&material)?;
+            let checkpoint_change = Change::new(
+                Fact::ContextCompacted {
+                    baseline: baseline.reference().clone(),
+                },
+                at(),
+            );
+
+            // Calibrate staging headroom so exactly two concurrent PromptBuilders (+ small
+            // snapshot margin, strictly less than a 3rd PromptBuilder) fit in the pool.
+            // Holding original + builder + a nested PromptBuilder::new would self-deadlock.
+            let resources = model.resources.clone();
+            let io = maka_agent_engine::preparation::PreparationIo::new(
+                &rig.lease.as_ref().unwrap().store(),
+            )?;
+            let stop = CancellationToken::new();
+            let mut drained = vec![
+                resources
+                    .reserve_staging(resources.policy().staging_bytes * 7 / 8)
+                    .await?,
+            ];
+            let b1 = PromptBuilder::new(io.clone(), resources.clone(), &stop).await?;
+            let b2 = PromptBuilder::new(io.clone(), resources.clone(), &stop).await?;
+            let margin = resources.reserve_staging(4 * 1024).await?;
+            let mut chunk = resources.policy().staging_bytes / 8;
+            while chunk >= 256 {
+                while let Some(permit) = resources.try_reserve_staging(chunk)? {
+                    drained.push(permit);
+                }
+                chunk /= 2;
+            }
+            drop(margin);
+            b2.close().await?;
+            drop(b2);
+            b1.close().await?;
+            drop(b1);
+
+            // Prove a 3rd concurrent PromptBuilder cannot fit under this tight budget.
+            let probe1 = PromptBuilder::try_new(io.clone(), resources.clone(), &stop)
+                .await?
+                .ok_or("first builder slot must fit")?;
+            let probe2 = PromptBuilder::try_new(io.clone(), resources.clone(), &stop)
+                .await?
+                .ok_or("second builder slot must fit")?;
+            assert!(
+                PromptBuilder::try_new(io.clone(), resources.clone(), &stop)
+                    .await?
+                    .is_none(),
+                "third concurrent PromptBuilder must not fit in the remaining staging budget"
+            );
+            probe2.close().await?;
+            drop(probe2);
+            probe1.close().await?;
+            drop(probe1);
+
+            let view_adopt = driver.state.frontier(run).await?;
+            let mut adopted = tokio::time::timeout(
+                Duration::from_secs(5),
+                model.prepare_step(
+                    &view_adopt,
+                    Preparation::AdoptCompaction(Box::new(CompactionAdoption {
+                        origin: SummaryOrigin { run, attempt: bg },
+                        checkpoint: checkpoint_change.id,
+                        baseline: baseline.reference().clone(),
+                        material,
+                    })),
+                    driver,
+                    PrepareStepFor::Publication,
+                ),
+            )
+            .await
+            .map_err(|_| "AdoptCompaction deadlocked on staging semaphore")??;
+            drop(drained);
+
+            let adopted_body = ContentBlob::json(&adopted.request)?;
+            adopted.contents.push(adopted_body.clone());
+            adopted.contents.push(baseline);
+            let adopted_attempt = ModelAttemptId::new();
+            driver
+                .state
+                .append(
+                    driver.access.claim(),
+                    (&view_adopt).into(),
+                    vec![
+                        checkpoint_change,
+                        Change::new(
+                            Fact::StepPrepared {
+                                step: adopted.request.step,
+                                request: adopted_body.reference().clone(),
+                                adjudications: vec![],
+                            },
+                            at(),
+                        ),
+                        Change::new(
+                            Fact::ModelAttemptPrepared {
+                                attempt: adopted_attempt,
+                                step: adopted.request.step,
+                            },
+                            at(),
+                        ),
+                        Change::new(
+                            Fact::ModelAttemptAdmitted {
+                                attempt: adopted_attempt,
+                                upstream: json!({"fixture": "tight-staging-adopted"}),
+                            },
+                            at(),
+                        ),
+                    ],
+                    adopted.contents,
+                )
+                .await?;
+            record_accepted_local_tool(&rig, adopted_attempt, "after-tight", "AFTER_TIGHT_STAGING")
+                .await?;
+
+            // First ToolContinuation after tight-staging adoption matches cold oracle and
+            // re-seeds the prefix cleanly once staging pressure eases.
+            let view_next = driver.state.frontier(run).await?;
+            let hot_next = model
+                .prepare_step(
+                    &view_next,
+                    Preparation::ToolContinuation {
+                        attempt: adopted_attempt,
+                    },
+                    driver,
+                    PrepareStepFor::Dispatch,
+                )
+                .await?;
+            let (next_attempt, _) = commit_hot_and_assert_wire_matches_cold(
+                &rig,
+                hot_next,
+                WireFormat::ChatCompletions,
+            )
+            .await?;
+            record_accepted_local_tool(&rig, next_attempt, "after-tight-2", "AFTER_TIGHT_STEP2")
+                .await?;
+
+            let view_after = driver.state.frontier(run).await?;
+            let s_before = model.prefix_reuse_stats();
+            let hot_after = model
+                .prepare_step(
+                    &view_after,
+                    Preparation::ToolContinuation {
+                        attempt: next_attempt,
+                    },
+                    driver,
+                    PrepareStepFor::Dispatch,
+                )
+                .await?;
+            let s_after = model.prefix_reuse_stats();
+            assert_eq!(s_after.prompt_hits, s_before.prompt_hits + 1);
+            assert_eq!(s_after.wire_hits, s_before.wire_hits + 1);
+            assert_hot_request_matches_cold_oracle(
+                &rig,
+                &view_after,
+                Preparation::ToolContinuation {
+                    attempt: next_attempt,
+                },
+                &hot_after,
+            )
+            .await?;
+            commit_hot_and_assert_wire_matches_cold(&rig, hot_after, WireFormat::ChatCompletions)
+                .await?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = rig.finish().await;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        match outcome {
+            Ok(result) => result?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adopt_compaction_first_continuation_preserves_retired_reasoning_only_attempt()
+    -> TestResult<()> {
+        use maka_agent_engine::{
+            ports::{CompactionAdoption, Preparation},
+            preparation::RequestSource,
+        };
+        use maka_agent_facts::context::{
+            CheckpointContent, CheckpointMode, CompactedContext, ContextCheckpoint, SummaryOrigin,
+        };
+        use maka_agent_facts::message::MessageOrigin;
+        use maka_agent_facts::model::{ModelPart, TextKind};
+        use maka_model::prompt::WireFormat;
+
+        let mut rig = Rig::new()?;
+        rig.model_overrides = json!({"llama3.2":{"apiProtocol":"openai-chat-completions"}});
+        let session = rig.start().await?;
+        rig.assemble(&session).await?;
+        let outcome = AssertUnwindSafe(async {
+            let driver = rig.driver.as_ref().unwrap();
+            let model = driver.model()?;
+            let execution = driver.access.execution();
+            let run = execution.run_id;
+
+            // Step 1 + tool result covered by background summary.
+            let (_, attempt1, _) = rig
+                .record_model_request_for(Preparation::Initial, PrepareStepFor::Dispatch)
+                .await?;
+            record_accepted_local_tool(&rig, attempt1, "pre-1", "BEFORE_REASONING_CP").await?;
+
+            // Step 2 starts first; background summary runs in parallel (so its covered_through
+            // precedes Step 2's reasoning observation). Then Step 2 emits only Thinking and closes
+            // with Outcome::Success + finishReason=stop. replay.rs only keeps this if view.attempts
+            // contains its closed Success record.
+            let reasoning_marker = "RETIRED_REASONING_ONLY_MARKER";
+            let view2 = driver.state.frontier(run).await?;
+            let mut step2 = model
+                .prepare_step(
+                    &view2,
+                    Preparation::ToolContinuation { attempt: attempt1 },
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            let step2_body = ContentBlob::json(&step2.request)?;
+            step2.contents.push(step2_body.clone());
+            let reasoning_attempt = ModelAttemptId::new();
+            rig.append(
+                vec![
+                    Fact::StepPrepared {
+                        step: step2.request.step,
+                        request: step2_body.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    Fact::ModelAttemptPrepared {
+                        attempt: reasoning_attempt,
+                        step: step2.request.step,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: reasoning_attempt,
+                        upstream: json!({"fixture": "reasoning-only-step"}),
+                    },
+                ],
+                step2.contents,
+            )
+            .await?;
+
+            // Prepare background summary covering Step 1 only (before reasoning_attempt emits).
+            let view_sum = driver.state.frontier(run).await?;
+            let mut sum = model
+                .prepare_step(
+                    &view_sum,
+                    Preparation::Summary,
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            let sum_body = ContentBlob::json(&sum.request)?;
+            sum.contents.push(sum_body.clone());
+            let bg = ModelAttemptId::new();
+            rig.append(
+                vec![
+                    Fact::ProactiveSummaryPrepared {
+                        step: sum.request.step,
+                        request: sum_body.reference().clone(),
+                        attempt: bg,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: bg,
+                        upstream: json!({"fixture": "summary-before-reasoning"}),
+                    },
+                ],
+                sum.contents,
+            )
+            .await?;
+            rig.finish_model_request(bg, Some("CHECKPOINT_BEFORE_REASONING"))
+                .await?;
+
+            // Now reasoning_attempt emits reasoning only and closes cleanly after covered_through.
+            rig.append(
+                vec![
+                    Fact::ModelObserved {
+                        attempt: reasoning_attempt,
+                        index: 0,
+                        part: ModelPart::Text {
+                            text_kind: TextKind::Thinking,
+                            text: reasoning_marker.into(),
+                            provider_options: None,
+                        },
+                        continuation: None,
+                    },
+                    Fact::ModelClosed {
+                        attempt: reasoning_attempt,
+                        outcome: maka_agent_facts::accounting::Outcome::Success,
+                        diagnostic: None,
+                        usage: Default::default(),
+                        protocol: json!({"finishReason": "stop"}),
+                    },
+                    Fact::ModelCleanupObserved {
+                        attempt: reasoning_attempt,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                ],
+                vec![],
+            )
+            .await?;
+
+            // Deliver steering on Step 3 so reasoning_attempt retires from the sparse frontier.
+            let owner = &driver.owner;
+            owner
+                .prepare_notification(
+                    execution,
+                    &owner.return_route(execution).await?,
+                    "after-reasoning-steering",
+                    |_| "STEERING_AFTER_REASONING".into(),
+                    MessageOrigin::SessionCompletion {
+                        session_id: session.clone(),
+                        message_id: "steer-after-reasoning".into(),
+                    },
+                )
+                .await?
+                .ok_or("steering was not queued")?;
+            let view3 = driver.state.frontier(run).await?;
+            let mut step3 = model
+                .prepare_step(
+                    &view3,
+                    Preparation::Steering {
+                        attempt: reasoning_attempt,
+                    },
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            let step3_body = ContentBlob::json(&step3.request)?;
+            step3.contents.push(step3_body.clone());
+            let attempt3 = ModelAttemptId::new();
+            driver
+                .state
+                .append_steering(
+                    driver.access.claim(),
+                    (&view3).into(),
+                    vec![
+                        Change::new(
+                            Fact::StepPrepared {
+                                step: step3.request.step,
+                                request: step3_body.reference().clone(),
+                                adjudications: vec![],
+                            },
+                            at(),
+                        ),
+                        Change::new(
+                            Fact::ModelAttemptPrepared {
+                                attempt: attempt3,
+                                step: step3.request.step,
+                            },
+                            at(),
+                        ),
+                        Change::new(
+                            Fact::ModelAttemptAdmitted {
+                                attempt: attempt3,
+                                upstream: json!({"fixture": "step3-after-reasoning"}),
+                            },
+                            at(),
+                        ),
+                    ],
+                    step3.contents,
+                    step3.steering.ok_or("steering not consumed")?,
+                )
+                .await?;
+            record_accepted_local_tool(&rig, attempt3, "tail-1", "TAIL_AFTER_REASONING").await?;
+
+            // Step 4 overflows with zero output; reasoning_attempt is now retired from sparse frontier.
+            let view4 = driver.state.frontier(run).await?;
+            let mut step4 = model
+                .prepare_step(
+                    &view4,
+                    Preparation::ToolContinuation { attempt: attempt3 },
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            let step4_body = ContentBlob::json(&step4.request)?;
+            step4.contents.push(step4_body.clone());
+            let overflow_attempt = ModelAttemptId::new();
+            rig.append(
+                vec![
+                    Fact::StepPrepared {
+                        step: step4.request.step,
+                        request: step4_body.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    Fact::ModelAttemptPrepared {
+                        attempt: overflow_attempt,
+                        step: step4.request.step,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: overflow_attempt,
+                        upstream: json!({"fixture": "step4-overflow"}),
+                    },
+                    Fact::ModelInterrupted {
+                        attempt: overflow_attempt,
+                        diagnostic: "context_length_exceeded".into(),
+                    },
+                    Fact::AttemptRecoveryRecorded {
+                        attempt: overflow_attempt,
+                        recovery: AttemptRecovery::ContextOverflow {
+                            observed_output: false,
+                        },
+                    },
+                    Fact::ModelCleanupObserved {
+                        attempt: overflow_attempt,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                ],
+                step4.contents,
+            )
+            .await?;
+
+            let view_adopt = driver.state.frontier(run).await?;
+            assert!(
+                !view_adopt.attempts.contains_key(&reasoning_attempt),
+                "reasoning-only attempt must have exited the live sparse frontier before adoption"
+            );
+
+            let sum_capture: RequestSource = serde_json::from_slice(
+                &driver
+                    .state
+                    .content(run, sum.request.source_capture.clone())
+                    .await?,
+            )?;
+            let material = CompactedContext {
+                memory_replay: sum.request.memory_replay,
+                summary_origin: None,
+                source_capture: sum.request.source_capture.clone(),
+                checkpoint: ContextCheckpoint {
+                    mode: CheckpointMode::PreTurn,
+                    covered_through: sum_capture.current.through_sequence,
+                    source_digest: sum.request.source_digest.clone(),
+                    previous_checkpoint_id: None,
+                    summary: CheckpointContent::Text("CHECKPOINT_BEFORE_REASONING".into()),
+                    summary_step_id: sum.request.step,
+                },
+                native: None,
+            };
+            let baseline = ContentBlob::json(&material)?;
+            let checkpoint_change = Change::new(
+                Fact::ContextCompacted {
+                    baseline: baseline.reference().clone(),
+                },
+                at(),
+            );
+            let mut adopted = model
+                .prepare_step(
+                    &view_adopt,
+                    Preparation::AdoptCompaction(Box::new(CompactionAdoption {
+                        origin: SummaryOrigin { run, attempt: bg },
+                        checkpoint: checkpoint_change.id,
+                        baseline: baseline.reference().clone(),
+                        material,
+                    })),
+                    driver,
+                    PrepareStepFor::Publication,
+                )
+                .await?;
+            let adopted_body = ContentBlob::json(&adopted.request)?;
+            adopted.contents.push(adopted_body.clone());
+            adopted.contents.push(baseline);
+            let adopted_attempt = ModelAttemptId::new();
+            driver
+                .state
+                .append(
+                    driver.access.claim(),
+                    (&view_adopt).into(),
+                    vec![
+                        checkpoint_change,
+                        Change::new(
+                            Fact::StepPrepared {
+                                step: adopted.request.step,
+                                request: adopted_body.reference().clone(),
+                                adjudications: vec![],
+                            },
+                            at(),
+                        ),
+                        Change::new(
+                            Fact::ModelAttemptPrepared {
+                                attempt: adopted_attempt,
+                                step: adopted.request.step,
+                            },
+                            at(),
+                        ),
+                        Change::new(
+                            Fact::ModelAttemptAdmitted {
+                                attempt: adopted_attempt,
+                                upstream: json!({"fixture": "adopted-with-reasoning"}),
+                            },
+                            at(),
+                        ),
+                    ],
+                    adopted.contents,
+                )
+                .await?;
+            record_accepted_local_tool(
+                &rig,
+                adopted_attempt,
+                "after-reasoning",
+                "AFTER_REASONING_ADOPT",
+            )
+            .await?;
+
+            // First ToolContinuation after adoption must hit both prompt and wire prefixes,
+            // retain the retired reasoning-only turn, and match cold oracle byte-for-byte.
+            let view_first = driver.state.frontier(run).await?;
+            let s_before = model.prefix_reuse_stats();
+            let hot_first = model
+                .prepare_step(
+                    &view_first,
+                    Preparation::ToolContinuation {
+                        attempt: adopted_attempt,
+                    },
+                    driver,
+                    PrepareStepFor::Dispatch,
+                )
+                .await?;
+            let s_after = model.prefix_reuse_stats();
+            assert_eq!(s_after.prompt_hits, s_before.prompt_hits + 1);
+            assert_eq!(s_after.prompt_misses, s_before.prompt_misses);
+            assert_eq!(s_after.wire_hits, s_before.wire_hits + 1);
+            assert_hot_request_matches_cold_oracle(
+                &rig,
+                &view_first,
+                Preparation::ToolContinuation {
+                    attempt: adopted_attempt,
+                },
+                &hot_first,
+            )
+            .await?;
+            let (_, items_first) = commit_hot_and_assert_wire_matches_cold(
+                &rig,
+                hot_first,
+                WireFormat::ChatCompletions,
+            )
+            .await?;
+            let joined_first = items_first
+                .iter()
+                .map(|b| String::from_utf8_lossy(b))
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                );
+            assert!(joined_first.contains("CHECKPOINT_BEFORE_REASONING"));
+            assert!(
+                joined_first.contains(reasoning_marker),
+                "first ToolContinuation after adoption must retain retired reasoning-only attempt"
+            );
+            assert!(joined_first.contains("AFTER_REASONING_ADOPT"));
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = rig.finish().await;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        match outcome {
+            Ok(result) => result?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn interrupted_empty_model_stream_retries_the_same_run() -> TestResult<()> {
         let mut rig = Rig::new()?;
         let session = rig
