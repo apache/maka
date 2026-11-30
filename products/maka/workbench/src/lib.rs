@@ -2302,6 +2302,26 @@ mod tests {
     }
 
     #[test]
+    fn model_select_tells_an_empty_catalog_from_a_search_without_matches() {
+        let mut app = fixture("model-select.tsx");
+        app.set_viewport(Size::new(px(640.0), px(480.0))).unwrap();
+        app.send_host_event(
+            "fixture.publish",
+            serde_json::json!({ "choices": [], "refreshing": false }),
+        )
+        .unwrap();
+        app.wait_for("label:Choose model and effort").unwrap();
+        app.press("label:Choose model and effort").unwrap();
+        app.wait_for("text:No models added yet.").unwrap();
+        assert!(!app.shows("No models match this search."));
+
+        app.type_text("label:Search models and sources", "zzz")
+            .unwrap();
+        app.wait_for("text:No models match this search.").unwrap();
+        assert!(!app.shows("No models added yet."));
+    }
+
+    #[test]
     fn models_settings_brand_marks_rasterize_at_menu_size() {
         #[derive(serde::Deserialize)]
         struct Mark {
