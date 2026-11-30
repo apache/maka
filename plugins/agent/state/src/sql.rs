@@ -1578,7 +1578,7 @@ fn tool_write_after_model_cleanup(
     {
         return Ok(false);
     }
-    let tool = match changes {
+    let attempt = match changes {
         [
             Change {
                 fact:
@@ -1589,7 +1589,7 @@ fn tool_write_after_model_cleanup(
                     | Fact::ToolAdmitted { tool },
                 ..
             },
-        ] => tool,
+        ] => tool.attempt,
         [
             Change {
                 fact: Fact::ApprovalConsumed { tool, .. },
@@ -1599,7 +1599,38 @@ fn tool_write_after_model_cleanup(
                 fact: Fact::ToolAdmitted { tool: admitted },
                 ..
             },
-        ] if tool == admitted => tool,
+        ] if tool == admitted => tool.attempt,
+        pair_changes if !pair_changes.is_empty() && pair_changes.len().is_multiple_of(2) => {
+            let mut batch_attempt = None;
+            for pair in pair_changes.as_chunks::<2>().0 {
+                let [
+                    Change {
+                        fact:
+                            Fact::ToolDecided {
+                                tool,
+                                decision: ToolDecision::Approved { approval: None, .. },
+                            },
+                        ..
+                    },
+                    Change {
+                        fact: Fact::ToolAdmitted { tool: admitted },
+                        ..
+                    },
+                ] = pair
+                else {
+                    return Ok(false);
+                };
+                if tool != admitted {
+                    return Ok(false);
+                }
+                match batch_attempt {
+                    None => batch_attempt = Some(tool.attempt),
+                    Some(prev) if prev != tool.attempt => return Ok(false),
+                    _ => {}
+                }
+            }
+            batch_attempt.expect("non-empty paired tool admission")
+        }
         _ => return Ok(false),
     };
     // Confirmed cleanup can resolve an old obligation, but cannot revoke a
@@ -1609,11 +1640,11 @@ fn tool_write_after_model_cleanup(
         [RecordedFact {
             revision,
             fact: Fact::ModelCleanupObserved {
-                attempt,
+                attempt: cleaned,
                 cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
             },
             ..
-        }] if *revision == actual.revision && *attempt == tool.attempt
+        }] if *revision == actual.revision && *cleaned == attempt
     ))
 }
 

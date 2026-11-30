@@ -27,6 +27,7 @@ use maka_agent_facts::{
     context::{CheckpointMode, SummaryOrigin},
     durable::*,
     tool_call::ToolRejection,
+    tools::ToolSemantics,
 };
 use maka_agent_state::{
     Change, Commit, ContentBlob, DriverClaim, Head, Store,
@@ -34,9 +35,18 @@ use maka_agent_state::{
 };
 use maka_event_log::StoreError;
 use maka_plugin_core::operation::OperationOutcome;
-use std::{fmt, future::poll_fn, sync::Arc, task::Poll, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    fmt,
+    future::poll_fn,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+mod batch_admission_tests;
 mod cells;
 mod cleanup;
 mod compaction;
@@ -526,6 +536,50 @@ enum Completion {
         observation: Option<Result<ModelObservation, RunError>>,
     },
 }
+struct ReadyDecidedTool {
+    key: ToolKey,
+    prepared: PreparedDecision,
+}
+
+fn batchable_decided_scope(completion: &Completion) -> Option<(ModelAttemptId, u64)> {
+    match completion {
+        Completion::Decided {
+            key,
+            control,
+            result:
+                Ok(PreparedDecision {
+                    decision:
+                        ToolDecision::Approved {
+                            approval: None,
+                            semantics: ToolSemantics::Parallel,
+                            resources,
+                            ..
+                        },
+                    ..
+                }),
+            prevalidated: Some(Ok(PrevalidatedTool::Allowed)),
+        } if resources
+            .iter()
+            .all(|resource| matches!(resource, ResourceRecovery::Reference { .. })) =>
+        {
+            Some((key.attempt, *control))
+        }
+        _ => None,
+    }
+}
+
+fn take_batchable_decided(completion: Completion) -> Option<ReadyDecidedTool> {
+    match completion {
+        Completion::Decided {
+            key,
+            result: Ok(prepared),
+            prevalidated: Some(Ok(PrevalidatedTool::Allowed)),
+            ..
+        } => Some(ReadyDecidedTool { key, prepared }),
+        _ => None,
+    }
+}
+
 type Work = FuturesUnordered<BoxFuture<'static, Completion>>;
 fn read_model(
     work: &mut Work,
@@ -629,6 +683,7 @@ impl Engine {
         let retirement = claim.retirement();
         let mut live = Live::default();
         let mut work = Work::new();
+        let mut pending_completions: VecDeque<Completion> = VecDeque::new();
         let mut cancellation_sent = false;
         let mut recovery_cancelled = false;
         let mut authority_checked = false;
@@ -638,12 +693,25 @@ impl Engine {
         let mut model_failure_key: Option<(ModelAttemptId, Option<ContentRef>, bool)> = None;
         let mut changes = self.store.subscribe_driver(&claim)?;
         'drive: loop {
-            // Subscribe/mark before the authoritative read, so a commit between
-            // reading the level and waiting cannot lose its invalidation hint.
-            changes.borrow_and_update();
             if retirement.is_cancelled() {
                 cancellation.cancel();
             }
+            if let Some(completion) = pending_completions.pop_front() {
+                Box::pin(self.complete_next(
+                    &claim,
+                    &ports,
+                    &mut live,
+                    &mut work,
+                    &mut pending_completions,
+                    completion,
+                    cancellation.is_cancelled(),
+                ))
+                .await?;
+                continue;
+            }
+            // Subscribe/mark before the authoritative read, so a commit between
+            // reading the level and waiting cannot lose its invalidation hint.
+            changes.borrow_and_update();
             let view = self.store.frontier(run).await?;
             let now = ports.now();
             if !authority_checked && view.terminal.is_none() && !cancellation.is_cancelled() {
@@ -1227,41 +1295,59 @@ impl Engine {
                         );
                     }
                     Action::Decide(key) => {
-                        live.work.insert(WorkKey::Tool(key.clone()));
-                        let ports = ports.clone();
-                        let snapshot = view.clone();
-                        work.push(
-                            async move {
-                                let result = ports
-                                    .decide_tool(&snapshot, &snapshot.tools[&tool_key(&key)])
-                                    .await;
-                                let prevalidated = match &result {
-                                    Ok(prepared)
-                                        if matches!(
-                                            prepared.decision,
-                                            ToolDecision::Approved { approval: None, .. }
-                                        ) =>
-                                    {
-                                        ports
-                                            .prevalidate_decided_tool(
-                                                &snapshot,
-                                                &snapshot.tools[&tool_key(&key)],
-                                                prepared,
-                                            )
-                                            .await
-                                            .transpose()
+                        let attempt = key.attempt;
+                        let snapshot = Arc::new(view.clone());
+                        let mut next_key = Some(key);
+                        while let Some(key) = next_key.take() {
+                            live.work.insert(WorkKey::Tool(key.clone()));
+                            let ports = ports.clone();
+                            let snapshot = Arc::clone(&snapshot);
+                            work.push(
+                                async move {
+                                    let result = ports
+                                        .decide_tool(&snapshot, &snapshot.tools[&tool_key(&key)])
+                                        .await;
+                                    let prevalidated = match &result {
+                                        Ok(prepared)
+                                            if matches!(
+                                                prepared.decision,
+                                                ToolDecision::Approved { approval: None, .. }
+                                            ) =>
+                                        {
+                                            ports
+                                                .prevalidate_decided_tool(
+                                                    &snapshot,
+                                                    &snapshot.tools[&tool_key(&key)],
+                                                    prepared,
+                                                )
+                                                .await
+                                                .transpose()
+                                        }
+                                        _ => None,
+                                    };
+                                    Completion::Decided {
+                                        key,
+                                        control: snapshot.control_version,
+                                        result,
+                                        prevalidated,
                                     }
-                                    _ => None,
-                                };
-                                Completion::Decided {
-                                    key,
-                                    control: snapshot.control_version,
-                                    result,
-                                    prevalidated,
                                 }
+                                .boxed(),
+                            );
+                            if !retiring
+                                && !fenced
+                                && let Action::Decide(following) = reconcile::next(
+                                    &view,
+                                    &live,
+                                    now,
+                                    model_level.as_ref().map(|(_, _, level)| level),
+                                    complete_at_budget,
+                                )
+                                && following.attempt == attempt
+                            {
+                                next_key = Some(following);
                             }
-                            .boxed(),
-                        );
+                        }
                     }
                     Action::Lookup(key) => {
                         live.looked_up.insert(key.clone());
@@ -1535,17 +1621,240 @@ impl Engine {
                 None
             };
             if let Some(completion) = completion {
-                Box::pin(self.complete(
+                Box::pin(self.complete_next(
                     &claim,
                     &ports,
                     &mut live,
                     &mut work,
+                    &mut pending_completions,
                     completion,
                     cancellation.is_cancelled(),
                 ))
                 .await?;
             }
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Coalescing already-ready parallel tool decisions threads the driver's live work and pending completion queue"
+    )]
+    async fn complete_next(
+        &self,
+        claim: &DriverClaim,
+        ports: &Arc<dyn DriverPorts>,
+        live: &mut Live,
+        work: &mut Work,
+        pending_completions: &mut VecDeque<Completion>,
+        completion: Completion,
+        cancelled: bool,
+    ) -> Result<(), RunError> {
+        let Some((attempt, control)) = batchable_decided_scope(&completion) else {
+            return self
+                .complete(claim, ports, live, work, completion, cancelled)
+                .await;
+        };
+        let mut batch = Vec::new();
+        let mut seen = HashSet::new();
+        let first = take_batchable_decided(completion).expect("validated batchable tool decision");
+        seen.insert(tool_key(&first.key));
+        batch.push(first);
+
+        let mut remaining = VecDeque::with_capacity(pending_completions.len());
+        while let Some(queued) = pending_completions.pop_front() {
+            if batchable_decided_scope(&queued) == Some((attempt, control)) {
+                let item =
+                    take_batchable_decided(queued).expect("validated batchable tool decision");
+                if seen.insert(tool_key(&item.key)) {
+                    batch.push(item);
+                }
+            } else {
+                remaining.push_back(queued);
+            }
+        }
+        *pending_completions = remaining;
+
+        // Non-blocking drain only: collect already-ready independent sibling decisions
+        // without waiting on slow siblings or adding any timer.
+        while let Some(next) = poll_fn(|cx| {
+            Poll::Ready(match work.poll_next_unpin(cx) {
+                Poll::Ready(item) => item,
+                Poll::Pending => None,
+            })
+        })
+        .await
+        {
+            if batchable_decided_scope(&next) == Some((attempt, control)) {
+                let item = take_batchable_decided(next).expect("validated batchable tool decision");
+                if seen.insert(tool_key(&item.key)) {
+                    batch.push(item);
+                }
+            } else {
+                pending_completions.push_back(next);
+            }
+        }
+
+        self.complete_decided_batch(claim, ports, live, work, attempt, control, batch, cancelled)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Batch admission commits prevalidated independent parallel tools atomically against one authoritative frontier"
+    )]
+    async fn complete_decided_batch(
+        &self,
+        claim: &DriverClaim,
+        ports: &Arc<dyn DriverPorts>,
+        live: &mut Live,
+        work: &mut Work,
+        attempt: ModelAttemptId,
+        control: u64,
+        batch: Vec<ReadyDecidedTool>,
+        cancelled: bool,
+    ) -> Result<(), RunError> {
+        for item in &batch {
+            live.work.remove(&WorkKey::Tool(item.key.clone()));
+        }
+        let run = claim.run();
+        let view = self.store.frontier(run).await?;
+        let now = ports.now();
+        let retiring = cancelled || view.terminal.is_some();
+        if retiring
+            || control != view.control_version
+            || view.stopped
+            || view.terminal.is_some()
+            || view.recovery_failure().is_some()
+            || view.finish_requested()
+            || view.model_steered(attempt)
+            || view.current_attempt != Some(attempt)
+            || view
+                .blockers
+                .values()
+                .any(|blocker| blocker.decision.is_none() && blocker.resolved_by.is_none())
+        {
+            return Ok(());
+        }
+
+        let recovering = live.recovering_tools(&view);
+        let mut ready = Vec::with_capacity(batch.len());
+        let mut fallback_decided = Vec::new();
+        for item in batch {
+            let Some(current) = view.tools.get(&tool_key(&item.key)) else {
+                continue;
+            };
+            if current.decision.is_some()
+                || current.admitted
+                || current.accepted.is_some()
+                || current.approval_refusal.is_some()
+                || current.call.provider_executed
+            {
+                continue;
+            }
+            if recovering {
+                fallback_decided.push(item);
+                continue;
+            }
+            match reconcile::tool_incomplete(&view, &item.key) {
+                Ok(false) => ready.push(item),
+                Ok(true) => fallback_decided.push(item),
+                Err(reason) => return self.block(claim, &view, *reason, now).await,
+            }
+        }
+
+        if !ready.is_empty() {
+            let mut changes = Vec::with_capacity(ready.len() * 2);
+            let mut contents = Vec::new();
+            let mut seen_contents = HashSet::new();
+            let mut dispatch = Vec::with_capacity(ready.len());
+            for item in ready {
+                let mut tool = view.tools[&tool_key(&item.key)].clone();
+                changes.push(Change::new(
+                    Fact::ToolDecided {
+                        tool: item.key.clone(),
+                        decision: item.prepared.decision.clone(),
+                    },
+                    now,
+                ));
+                changes.push(Change::new(
+                    Fact::ToolAdmitted {
+                        tool: item.key.clone(),
+                    },
+                    now,
+                ));
+                for blob in item.prepared.contents {
+                    if seen_contents.insert(blob.reference().digest.clone()) {
+                        contents.push(blob);
+                    }
+                }
+                tool.decision = Some(item.prepared.decision);
+                tool.admitted = true;
+                dispatch.push((item.key, tool));
+            }
+            let publication = PendingPublication {
+                run,
+                claim: Some(claim.clone()),
+                head: Head::from(&view),
+                changes,
+                contents,
+                steering: None,
+            };
+            match publication.submit(&self.store).await {
+                Ok(_) => {
+                    for (key, tool) in dispatch {
+                        live.looked_up.remove(&key);
+                        live.work.insert(WorkKey::Dispatch(key.clone()));
+                        let ports = ports.clone();
+                        work.push(
+                            async move {
+                                Completion::Dispatched {
+                                    key,
+                                    result: ports.dispatch_tool(run, tool).await,
+                                }
+                            }
+                            .boxed(),
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(StoreError::RevisionConflict { .. }) => {
+                    // Pre-execution control/Stop fence tripped; re-read authoritative frontier.
+                    return Ok(());
+                }
+                Err(source)
+                    if matches!(
+                        source.underlying(),
+                        StoreError::CommitUnknown(_) | StoreError::OperationUnknown
+                    ) =>
+                {
+                    return Err(RunError::PublicationUncertain {
+                        publication: Box::new(publication),
+                        source,
+                    });
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        if !fallback_decided.is_empty() {
+            let mut facts = Vec::with_capacity(fallback_decided.len());
+            let mut contents = Vec::new();
+            let mut seen_contents = HashSet::new();
+            for item in fallback_decided {
+                facts.push(Fact::ToolDecided {
+                    tool: item.key,
+                    decision: item.prepared.decision,
+                });
+                for blob in item.prepared.contents {
+                    if seen_contents.insert(blob.reference().digest.clone()) {
+                        contents.push(blob);
+                    }
+                }
+            }
+            self.publish(Some(claim), &view, facts, contents, now)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn complete(
