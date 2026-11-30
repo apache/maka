@@ -86,11 +86,6 @@ export const configurations = {
         type: 'boolean',
         default: false,
       },
-      recaps: {
-        description: 'Enable explicit, bounded session recap requests and cached reads.',
-        type: 'boolean',
-        default: false,
-      },
       recall: {
         description: 'Explicit access to this Agent’s earlier conversations for model tools.',
         type: 'boolean',

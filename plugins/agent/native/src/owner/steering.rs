@@ -20,8 +20,8 @@
 use super::send::{PreparedAgentSend, PreparedSend};
 use super::*;
 use crate::executor::ActiveDelivery;
-use maka_agent_facts::durable::{BackendSpec, ExecutionIdentity, UnixMillis};
-use maka_agent_state::{Head, queue as durable_queue};
+use maka_agent_facts::durable::{BackendSpec, UnixMillis};
+use maka_agent_state::{Head, fold::RunView, queue as durable_queue};
 
 impl Owner {
     pub(super) async fn active_delivery(
@@ -60,20 +60,15 @@ impl Owner {
         unprepared: MessageInput,
         origin: Option<MessageOrigin>,
         key: &str,
-        execution: &ExecutionIdentity,
+        target: &RunView,
         basis: &CapturedRun,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
         completion_request: Option<completions::CompletionRequest>,
     ) -> Result<PreparedSend, String> {
-        let session = execution.session_id.as_str();
-        let target = self
-            .durable
-            .frontier(execution.run_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        if target.spec.session_id != session
-            || target.spec.owner != self.run_owner()
+        let session = target.spec.session_id.as_str();
+        self.require_execution_spec(&target.spec).await?;
+        if target.spec.owner != self.run_owner()
             || !parent
                 .sandbox_floor()
                 .contains(&target.spec.permission_ceiling.sandbox)
@@ -85,8 +80,13 @@ impl Owner {
         {
             return Err("agent_steering_isolation_unavailable".into());
         }
-        let mut basis = basis.clone();
-        basis.fingerprint = operation.fingerprint.clone();
+        if basis.workspace.path != target.spec.workspace {
+            return Ok(PreparedSend::Returned(SendResult::Rejected {
+                session_id: session.into(),
+                reason: SendRejection::WorkspaceUnavailable,
+                skills: None,
+            }));
+        }
         let (message, required_tools) = match self
             .prepare_skills(
                 unprepared.clone(),
@@ -95,7 +95,7 @@ impl Owner {
                 parent,
                 self.skill_tool_names(
                     session,
-                    &basis,
+                    basis,
                     basis.model.as_ref().and_then(|model| model.editing_tools),
                 )?,
             )
@@ -116,7 +116,7 @@ impl Owner {
         let source = RootSourceMessage {
             message: DeliveredMessage {
                 origin,
-                message_id: format!("m_{key}"),
+                message_id: maka_operation_id::message_id(key),
                 submitted_content_digest: unprepared
                     .content_digest()
                     .map_err(|_| "agent_message_invalid")?,
@@ -128,19 +128,11 @@ impl Owner {
             submitted_intent: None,
         };
         let (request, contents) = self
-            .freeze_request(
-                session,
-                source,
-                &basis,
-                required_tools,
-                key,
-                operation,
-                parent,
-            )
+            .freeze_request(session, source, basis, required_tools, key, parent)
             .await?;
         let command_id = self.control_id(operation, &format!("{key}:steer_message"));
         let at = UnixMillis(now().try_into().expect("Unix milliseconds"));
-        let Some(view) = self.session_run(session, execution.run_id).await? else {
+        let Some(view) = self.session_run(session, target.run).await? else {
             return Err("agent_execution_unavailable".into());
         };
         if view.stopped || view.terminal.is_some() {
@@ -163,7 +155,7 @@ impl Owner {
             edit: durable_queue::QueueEdit::Enqueue {
                 request: Box::new(request.clone()),
                 placement: durable_queue::Placement::Steering {
-                    run: execution.run_id,
+                    run: target.run,
                     expected_head: Head::from(&view),
                 },
             },

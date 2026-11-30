@@ -56,7 +56,12 @@ import {
 import { currentWindow } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
 import { appUpdater } from './appUpdater';
-import { createQuickTools, QuickToolsSettings, type QuickTools } from './QuickTools';
+import {
+  createQuickTools,
+  quickSettingsItems,
+  QuickToolsSettings,
+  type QuickTools,
+} from './QuickTools';
 import { ownTitleBar, windowTitle } from './chrome';
 import {
   createPreviewDialog,
@@ -112,10 +117,27 @@ function App(
   const sidebarExpanded = signal(saved?.sidebarExpanded ?? true);
   const workspaceMode = signal<'conversations' | 'rooms'>(saved?.workspaceMode ?? 'conversations');
   const roomWorkspace = signal<RoomWorkspaceHandle | null>(null);
+  const pendingRoom = signal<{ id: string; resolve: (opened: boolean) => void } | null>(null);
+  let initialRoomSessionId: string | null = saved?.roomSessionId ?? null;
+  const roomsMounted = signal(workspaceMode() === 'rooms');
   const settingsOpened = signal(saved?.settings !== null && saved?.settings !== undefined);
+  const settingsMounted = signal(settingsOpened());
   const settingsModel = signal<ModelSelection | undefined>(saved?.settings?.model);
   const settingsPage = signal<string | undefined>(saved?.settings?.page);
   const settingsNavigation = signal(0);
+  const cancelPendingRoom = () => {
+    const pending = pendingRoom();
+    if (!pending) return;
+    pendingRoom.set(null);
+    pending.resolve(false);
+  };
+  effect(() => {
+    const rooms = roomWorkspace();
+    const pending = pendingRoom();
+    if (!rooms || !pending) return;
+    pendingRoom.set(null);
+    void rooms.open(pending.id).then(pending.resolve, () => pending.resolve(false));
+  });
   const session = signal<ConversationSessionHandle | null>(null);
   windowTitle(() =>
     settingsOpened()
@@ -172,6 +194,7 @@ function App(
   cleanup(() => {
     alive = false;
     navigationGeneration++;
+    cancelPendingRoom();
   });
   const mainWindow = currentWindow();
   const plugins = createWorkbenchPlugins(runtime, {
@@ -399,11 +422,27 @@ function App(
       return false;
     }
   };
+  const openRoom = (id: string): Promise<boolean> => {
+    cancelPendingRoom();
+    const rooms = roomWorkspace();
+    if (rooms) return rooms.open(id);
+    return new Promise<boolean>((resolve) => {
+      pendingRoom.set({ id, resolve });
+    });
+  };
   const openSession = async (id: string | null): Promise<boolean> => {
     if (id !== null) {
       if ((await session()?.kind(id)) === 'room') {
-        if (!(await roomWorkspace()?.open(id))) return false;
-        return switchWorkspace('rooms');
+        const generation = ++navigationGeneration;
+        if (!(await switchWorkspace('rooms', id))) return false;
+        if (
+          !alive ||
+          blocked() ||
+          generation !== navigationGeneration ||
+          workspaceMode() !== 'rooms'
+        )
+          return false;
+        return openRoom(id);
       }
     }
     await roomWorkspace()?.flush();
@@ -425,6 +464,7 @@ function App(
         (id !== null && openElsewhere(id))
       )
         return false;
+      cancelPendingRoom();
       batch(() => {
         settingsOpened.set(false);
         workspaceMode.set('conversations');
@@ -501,6 +541,7 @@ function App(
         settingsModel.set(model);
         settingsPage.set(page);
         settingsNavigation.set(settingsNavigation() + 1);
+        if (!settingsMounted()) settingsMounted.set(true);
         settingsOpened.set(true);
       });
     },
@@ -541,11 +582,16 @@ function App(
   const sidebarHover = createSidebarHover(
     () => !sidebarExpanded() && conversationPaneVisible() && !blocked(),
   );
-  const switchWorkspace = async (mode: 'conversations' | 'rooms') => {
+  const switchWorkspace = async (mode: 'conversations' | 'rooms', initialRoomId?: string) => {
     if (blocked()) return false;
-    if (mode === workspaceMode()) return true;
-    if (workspaceMode() === 'rooms') await roomWorkspace()?.flush();
-    else {
+    if (mode === workspaceMode()) {
+      if (settingsOpened()) settingsOpened.set(false);
+      return true;
+    }
+    if (workspaceMode() === 'rooms') {
+      cancelPendingRoom();
+      await roomWorkspace()?.flush();
+    } else {
       const panes = [
         session(),
         ...sides().map((pane) => pane.handle()),
@@ -555,6 +601,10 @@ function App(
     }
     batch(() => {
       settingsOpened.set(false);
+      if (mode === 'rooms' && !roomsMounted()) {
+        if (initialRoomId !== undefined) initialRoomSessionId = initialRoomId;
+        roomsMounted.set(true);
+      }
       workspaceMode.set(mode);
     });
     return true;
@@ -687,7 +737,8 @@ function App(
       await roomWorkspace()?.flush();
       return {
         workspaceMode: workspaceMode(),
-        roomSessionId: roomWorkspace()?.selected() ?? saved?.roomSessionId ?? null,
+        roomSessionId:
+          roomWorkspace()?.selected() ?? pendingRoom()?.id ?? saved?.roomSessionId ?? null,
         sessionId: selected(),
         sideSessionIds: besides(),
         sidebarExpanded: sidebarExpanded(),
@@ -707,6 +758,10 @@ function App(
       <If when={ownTitleBar}>
         <QuickLauncher
           quick={props.quick}
+          openSystemPermissions={() => {
+            shell.openSettings(undefined, 'system-permissions');
+            mainWindow.focus();
+          }}
           currentSession={selected}
           showQuestion={async (id) => {
             if (await closeLauncher()) await showSession(id);
@@ -778,47 +833,51 @@ function App(
           )}
         </Workbench>
       </WorkspaceSurface>
-      <WorkspaceSurface visible={() => !settingsOpened() && workspaceMode() === 'rooms'}>
-        {runtime.renderView(configuration.rooms, roomWorkspaceView, {
-          initialSessionId: saved?.roomSessionId ?? null,
-          agentSessionId: selected,
-          active: () => workspaceMode() === 'rooms',
-          visible: () => workspaceMode() === 'rooms' && !settingsOpened(),
-          blocked,
-          sidebarExpanded,
-          setSidebarExpanded: (expanded) => sidebarExpanded.set(expanded),
-          openSession: (id) => {
-            void openSession(id);
-          },
-          openSettings: () => shell.openSettings(),
-          modeSwitch,
-          attach: (handle) => {
-            if (roomWorkspace() !== handle) roomWorkspace.set(handle);
-          },
-        })}
-      </WorkspaceSurface>
-      <WorkspaceSurface visible={settingsOpened}>
-        {runtime.renderView(
-          configuration.settings,
-          settingsViewContract,
-          {
-            opened: settingsOpened,
-            navigation: settingsNavigation,
-            close: () => {
-              if (!alive || blocked()) return;
-              navigationGeneration++;
-              settingsOpened.set(false);
+      <If when={roomsMounted()}>
+        <WorkspaceSurface visible={() => !settingsOpened() && workspaceMode() === 'rooms'}>
+          {runtime.renderView(configuration.rooms, roomWorkspaceView, {
+            initialSessionId: initialRoomSessionId,
+            agentSessionId: selected,
+            active: () => workspaceMode() === 'rooms',
+            visible: () => workspaceMode() === 'rooms' && !settingsOpened(),
+            blocked,
+            sidebarExpanded,
+            setSidebarExpanded: (expanded) => sidebarExpanded.set(expanded),
+            openSession: (id) => {
+              void openSession(id);
             },
-            get model() {
-              return settingsModel();
+            openSettings: () => shell.openSettings(),
+            modeSwitch,
+            attach: (handle) => {
+              if (roomWorkspace() !== handle) roomWorkspace.set(handle);
             },
-            get page() {
-              return settingsPage();
+          })}
+        </WorkspaceSurface>
+      </If>
+      <If when={settingsMounted()}>
+        <WorkspaceSurface visible={settingsOpened}>
+          {runtime.renderView(
+            configuration.settings,
+            settingsViewContract,
+            {
+              opened: settingsOpened,
+              navigation: settingsNavigation,
+              close: () => {
+                if (!alive || blocked()) return;
+                navigationGeneration++;
+                settingsOpened.set(false);
+              },
+              get model() {
+                return settingsModel();
+              },
+              get page() {
+                return settingsPage();
+              },
             },
-          },
-          { loading: false },
-        )}
-      </WorkspaceSurface>
+            { loading: false },
+          )}
+        </WorkspaceSurface>
+      </If>
       <If when={platform.idiom === 'terminal' && runtime.updateError() !== null}>
         <View
           style={{
@@ -905,6 +964,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     exports: {
       quickTools: {
         kind: 'settings',
+        search: () => quickSettingsItems(quick),
         render: ({ input }) => (
           <QuickToolsSettings quick={quick} input={input as SettingsPageInput | undefined} />
         ),

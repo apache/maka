@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
 import { platform, signal, type JSX } from 'nsh';
 import { host } from 'maka/host';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
@@ -74,26 +75,34 @@ function Preferences() {
   return (
     <SettingsBody>
       <SettingsSection note={tr('Dictation uses the model connection from General settings.')}>
-        <SettingsSwitch
-          label={tr('Enable dictation')}
-          checked={preferences.enabled()}
-          disabled={preferences.busy()}
-          onPress={() => void preferences.save('enabled', String(!preferences.enabled()))}
-        />
-        <SettingsSwitch
-          label={tr('Listen when Quick Tools opens')}
-          checked={preferences.listenOnOpen()}
-          disabled={!preferences.enabled() || preferences.busy()}
-          onPress={() => void preferences.save('listenOnOpen', String(!preferences.listenOnOpen()))}
-        />
-        <SettingsSelect
-          label={tr('Microphone')}
-          value={preferences.microphone()}
-          choices={choices()}
-          disabled={preferences.busy()}
-          onOpen={() => devices.set(microphones())}
-          change={(value) => void preferences.save('microphone', value)}
-        />
+        <SettingsAnchor id="enable-dictation">
+          <SettingsSwitch
+            label={tr('Enable dictation')}
+            checked={preferences.enabled()}
+            disabled={preferences.busy()}
+            onPress={() => void preferences.save('enabled', String(!preferences.enabled()))}
+          />
+        </SettingsAnchor>
+        <SettingsAnchor id="listen-when-quick-tools-opens">
+          <SettingsSwitch
+            label={tr('Listen when Quick Tools opens')}
+            checked={preferences.listenOnOpen()}
+            disabled={!preferences.enabled() || preferences.busy()}
+            onPress={() =>
+              void preferences.save('listenOnOpen', String(!preferences.listenOnOpen()))
+            }
+          />
+        </SettingsAnchor>
+        <SettingsAnchor id="microphone">
+          <SettingsSelect
+            label={tr('Microphone')}
+            value={preferences.microphone()}
+            choices={choices()}
+            disabled={preferences.busy()}
+            onOpen={() => devices.set(microphones())}
+            change={(value) => void preferences.save('microphone', value)}
+          />
+        </SettingsAnchor>
       </SettingsSection>
       <If when={!!preferences.error()}>
         <SettingsProblem message={preferences.error()} />

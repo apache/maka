@@ -199,6 +199,7 @@ import {
 } from '../../../../products/maka/workbench/app/TerminalInterrupt';
 import { viewRuntimeContext } from '../../../../products/maka/workbench/app/plugins/viewContext';
 import { projectComposerAttachments } from '../../../../products/maka/workbench/app/composerSession';
+import { watchBotHead } from '../../../../products/maka/workbench/app/botNotificationHead';
 import { watchNotifications } from '../../../../products/maka/workbench/app/notifications';
 
 type OverlayTarget = {
@@ -283,6 +284,7 @@ type Submission =
 export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
   sessions(): readonly string[];
+  sideViewing(id: string): boolean;
   command(id: string): void;
   prompt?(sessionId: string, input: { text: string; mode: 'insert' | 'send' }): boolean;
 };
@@ -303,9 +305,17 @@ export function createConversationUi(
     if (shell() !== next) shell.set(next);
   };
   const browsing = side?.browsing ?? createBrowsing(host);
-  const foreground = createForeground();
+  const nativeForeground = createForeground();
+  const paneWindow = ownTitleBar ? currentWindow() : null;
+  const foreground = () =>
+    nativeForeground() && (!paneWindow || paneWindow.state()?.focused === true);
   const selected = () => shell()?.sessionId() ?? null;
   const overlay = signal<Overlay | null>(null);
+  const paneVisible = () => {
+    const surface = shell();
+    return overlay() === null && (surface?.paneVisible?.() ?? surface?.visible() ?? false);
+  };
+  const viewing = (id: string) => selected() === id && paneVisible() && foreground();
   const reloading = () => runtime.reloading() || (shell()?.blocked() ?? false);
   const workspace = window.workspace;
   const requireWorkspace = () => {
@@ -1779,10 +1789,15 @@ export function createConversationUi(
       report(reason);
     }
   };
-  const openLink = async (sessionId: string, target: string, restoreFocus: () => boolean) => {
+  const openLink = async (
+    sessionId: string,
+    target: string,
+    restoreFocus: () => boolean,
+    sourceSessionId = sessionId,
+  ) => {
     if (!alive || selected() !== sessionId || overlay()) return;
     try {
-      await requireWorkspace().openLink(sessionId, target, restoreFocus);
+      await requireWorkspace().openLink(sessionId, target, restoreFocus, sourceSessionId);
     } catch (reason) {
       report(reason);
     }
@@ -2083,20 +2098,51 @@ export function createConversationUi(
   let paneKeys: ViewRef | undefined;
   let paneRoot: ViewRef | undefined;
   const computerViewport = signal({ width: 0, height: 0 });
-  const notificationSessions = computed(() => {
-    const roots = browsing.sessions();
-    const waiting = waitingChildren();
-    if (!waiting.length) return roots;
-    const seen = new Set(roots.map((session) => session.id));
-    return [...roots, ...waiting.filter((session) => !seen.has(session.id))];
-  });
   if (!side) {
     bindKeys();
-    watchNotifications({
-      sessions: notificationSessions,
-      foreground,
-      open: (sessionId) => void selectBrowsed(sessionId, selected()),
-    });
+    if (ownTitleBar) {
+      // Browser paging and project selection do not narrow app-wide alerts.
+      const sessions = createScopedCatalog(host, () => ({ kind: 'all' }), {
+        kind: 'agent',
+        rootsOnly: true,
+      });
+      const waiting = createScopedCatalog(host, () => ({ kind: 'all' }), {
+        kind: 'agent',
+        filter: 'needs_you',
+        rootsOnly: false,
+      });
+      const notificationSessions = computed(() => {
+        if (!sessions.ready() || !waiting.ready()) return null;
+        const rows = new Map(sessions().map((row) => [row.id, row]));
+        for (const child of waiting()) if (!rows.has(child.id)) rows.set(child.id, child);
+        return [...rows.values()];
+      });
+      const pressed = signal<string | null>(null);
+      effect(() => {
+        const id = pressed();
+        const surface = shell();
+        if (!id || !surface || reloading()) return;
+        pressed.set(null);
+        untracked(
+          () =>
+            void surface
+              .openSession(id)
+              .then((opened) => {
+                if (opened) {
+                  overlay.set(null);
+                  if (resources.fullscreen()) resources.setFullscreen(false);
+                }
+              })
+              .catch(report),
+        );
+      });
+      watchNotifications({
+        sessions: notificationSessions,
+        bot: watchBotHead(host),
+        viewing: (id) => viewing(id) || window.sideViewing(id),
+        open: (id) => pressed.set(id),
+      });
+    }
   }
   let projectActionBusy = () => false;
   const recoverControls = async () => {
@@ -2523,8 +2569,18 @@ export function createConversationUi(
     })().catch(() => undefined);
   });
   const composerTarget = context.configuration.composer as UiTarget;
-  const ComposerView = (input: ComposerViewInput<JSX.Element>) =>
-    runtime.renderView(composerTarget, composerViewContract, input);
+  const ComposerView = (input: ComposerViewInput<JSX.Element>) => (
+    <View
+      style={{
+        flex: (input.session()?.empty() ?? true) ? 1 : 'initial',
+        flexShrink: 1,
+        minHeight: 0,
+        paddingRight: handle()?.inspectorInset() ?? 0,
+      }}
+    >
+      {runtime.renderView(composerTarget, composerViewContract, input)}
+    </View>
+  );
   const commandCandidates = computed(() =>
     runtime
       .contributions()
@@ -2785,6 +2841,7 @@ export function createConversationUi(
   };
   return {
     sessionId: selected,
+    viewing,
     deliverPrompt,
     focused: () => paneRoot !== undefined && keymap.focusedWithin(paneRoot),
     command: invokeOwn,
@@ -3186,10 +3243,8 @@ export function createConversationUi(
                   client={host.session(id())}
                   connectionLost={connectionLost}
                   botSession={botSession}
-                  visible={() =>
-                    selected() === id() && overlay() === null && (shell()?.visible() ?? false)
-                  }
-                  foreground={input.compact ? () => true : foreground}
+                  visible={() => selected() === id() && paneVisible()}
+                  foreground={foreground}
                   control={control}
                   continuationPending={() =>
                     !controlsKnown() ||
@@ -3305,7 +3360,9 @@ export function createConversationUi(
                   filesOpener={(node) => resources.attachOpener(id(), node)}
                   previewImage={previewImage}
                   previewTerminal={(ref, restoreFocus) => previewTerminal(id(), ref, restoreFocus)}
-                  openLink={(target, restoreFocus) => openLink(id(), target, restoreFocus)}
+                  openLink={(target, restoreFocus, source) =>
+                    openLink(id(), target, restoreFocus, source)
+                  }
                   knownSession={(sessionId) =>
                     browsing.sessions().find((session) => session.id === sessionId)
                   }

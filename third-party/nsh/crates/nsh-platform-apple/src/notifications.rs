@@ -658,8 +658,37 @@ fn marked(
     (!ids.is_empty()).then(|| NSArray::from_retained_slice(&ids))
 }
 
-#[cfg(target_os = "macos")]
 fn set_badge(count: u32) {
+    let Some(center) = center() else {
+        #[cfg(target_os = "macos")]
+        set_legacy_badge(count);
+        return;
+    };
+    // SAFETY: query NSObject before using the macOS 13 / iOS 16 selector.
+    let available: bool = unsafe {
+        msg_send![&*center, respondsToSelector: objc2::sel!(setBadgeCount:withCompletionHandler:)]
+    };
+    if !available {
+        set_legacy_badge(count);
+        return;
+    }
+    let done = RcBlock::new(move |error: *mut NSError| {
+        // SAFETY: an error of the call or nil.
+        if let Some(error) = unsafe { error.as_ref() } {
+            log::warn!(
+                "notifications: cannot set the badge: {}",
+                error.localizedDescription()
+            );
+        }
+    });
+    // SAFETY: the selector accepts an NSInteger and an NSError completion block.
+    let () = unsafe {
+        msg_send![&*center, setBadgeCount: count as isize, withCompletionHandler: &*done]
+    };
+}
+
+#[cfg(target_os = "macos")]
+fn set_legacy_badge(count: u32) {
     use objc2_app_kit::NSApplication;
     let Some(mtm) = objc2::MainThreadMarker::new() else {
         return;
@@ -673,35 +702,12 @@ fn set_badge(count: u32) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn set_badge(count: u32) {
-    let Some(center) = center() else { return };
-    let done = RcBlock::new(move |error: *mut NSError| {
-        // SAFETY: an error of the call or nil.
-        if let Some(error) = unsafe { error.as_ref() } {
-            log::warn!(
-                "notifications: cannot set the badge: {}",
-                error.localizedDescription()
-            );
-        }
-    });
-    // SAFETY: documented selectors: `setBadgeCount:` from iOS 16, the
-    // application's property (deprecated by it) before; on the main thread.
-    unsafe {
-        let responds: bool = msg_send![
-            &*center,
-            respondsToSelector: objc2::sel!(setBadgeCount:withCompletionHandler:)
-        ];
-        if responds {
-            let () = msg_send![
-                &*center,
-                setBadgeCount: count as isize,
-                withCompletionHandler: &*done
-            ];
-        } else if let Some(mtm) = objc2::MainThreadMarker::new() {
-            let app = objc2_ui_kit::UIApplication::sharedApplication(mtm);
-            let () = msg_send![&*app, setApplicationIconBadgeNumber: count as isize];
-        }
+#[cfg(target_os = "ios")]
+fn set_legacy_badge(count: u32) {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = objc2_ui_kit::UIApplication::sharedApplication(mtm);
+        // SAFETY: the legacy badge property is set on the main thread.
+        let () = unsafe { msg_send![&*app, setApplicationIconBadgeNumber: count as isize] };
     }
 }
 

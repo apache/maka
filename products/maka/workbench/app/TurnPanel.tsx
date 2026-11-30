@@ -187,6 +187,7 @@ export function liveActivityTitle(activity: LiveActivity, tool: ToolActivity | u
 }
 
 export function TurnSummary(props: {
+  followedByReply?: boolean;
   turn: () => TurnPresentation;
   state: TurnViewState;
   groups: () => readonly ProcessGroup[];
@@ -291,7 +292,8 @@ export function TurnSummary(props: {
     <View
       style={{
         marginTop: platform.idiom === 'terminal' ? 8 : 0,
-        marginBottom: platform.idiom === 'terminal' || props.expanded() ? 0 : 8,
+        marginBottom:
+          platform.idiom === 'terminal' || props.expanded() || props.followedByReply ? 0 : 8,
       }}
     >
       <Disclosure

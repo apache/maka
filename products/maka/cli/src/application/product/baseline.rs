@@ -50,6 +50,11 @@ pub(super) struct Metadata {
     pub native: Vec<maka_host_runtime::application::transport::NativeGrant>,
 }
 
+/// This CLI's real file, so launching it through a symlink keeps the same baseline.
+pub(super) fn helper() -> Result<PathBuf, HostError> {
+    Ok(dunce::canonicalize(std::env::current_exe()?)?)
+}
+
 pub(super) fn metadata(package: &Package) -> Result<Metadata, HostError> {
     if package.application_ref().id != ID {
         return Err("not a product baseline package".into());
@@ -165,6 +170,28 @@ pub(super) async fn generate(
     Ok((sources, package))
 }
 
+fn installed_metadata(input: &Input, installed: &[Package]) -> Result<Option<Metadata>, HostError> {
+    let Some(base) = input.base.as_ref().filter(|base| base.package.id == ID) else {
+        return Ok(None);
+    };
+    let package = installed
+        .iter()
+        .find(|bytes| bytes.application_ref() == base.package)
+        .ok_or("installed product baseline bytes missing")?;
+    Ok(Some(metadata(package)?))
+}
+
+pub(super) fn is_current(
+    input: &Input,
+    installed: &[Package],
+    release: &str,
+) -> Result<bool, HostError> {
+    let Some(metadata) = installed_metadata(input, installed)? else {
+        return Ok(false);
+    };
+    Ok(metadata.release == release && metadata.environment.helper == helper()?)
+}
+
 pub(super) async fn rebase(
     input: &Input,
     installed: &[Package],
@@ -173,22 +200,14 @@ pub(super) async fn rebase(
     source: &str,
     release: &str,
 ) -> Result<Option<(Input, Package)>, HostError> {
-    let Some(base) = &input.base else {
+    let Some(metadata) = installed_metadata(input, installed)? else {
         return Ok(None);
     };
-    if base.package.id != ID {
-        return Ok(None);
-    }
-    let package = installed
-        .iter()
-        .find(|bytes| bytes.application_ref() == base.package)
-        .ok_or("installed product baseline bytes missing")?;
-    let metadata = metadata(package)?;
-    if metadata.release == release && metadata.environment.helper == std::env::current_exe()? {
+    if metadata.release == release && metadata.environment.helper == helper()? {
         return Ok(None);
     }
     let mut environment = metadata.environment;
-    environment.helper = std::env::current_exe()?;
+    environment.helper = helper()?;
     let (_, package) = generate(
         environment,
         deployment,

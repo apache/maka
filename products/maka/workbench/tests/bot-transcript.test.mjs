@@ -24,11 +24,14 @@ import test from 'node:test';
 import {
   botChatHidesRow,
   botTurnEnding,
+  botTurnReply,
   createBotTranscriptCore,
   reportedWorker,
+  reportedImageSession,
   activeWorkers,
   assembleChildren,
 } from '../app/botTranscriptCore.ts';
+import { HistoryRows } from '../app/history.ts';
 import { projectProcessGroups } from '../app/processGroups.ts';
 import { projectTrajectory, trajectoryRecordKey } from '../app/trajectory.ts';
 
@@ -41,6 +44,7 @@ const native = {
       read.set = next => { value = next; };
       return read;
     };
+    export const batch = fn => fn();
     export const effect = fn => { fn(); };
     export const cleanup = fn => { globalThis.__botWorkersCleanup?.(fn); };`,
   locale: `export const tr = key => key;`,
@@ -133,6 +137,77 @@ function host({
   return { state, announce, host: { query, subscribe } };
 }
 const replies = (core, id) => core.forTurn(id).map((m) => m.text);
+
+test('turn previews update independently across consecutive SendUser deliveries', async () => {
+  const { host: h, state, announce } = host({ messages: [message(1, 'b', 'Other answer')] });
+  const core = createBotTranscriptCore(h, SESSION, () => {});
+  try {
+    await core.started;
+    await settle();
+    const preview = (turn) => botTurnReply(core.forTurn(turn));
+    assert.equal(preview('a'), undefined);
+    for (const [sequence, text] of [
+      [2, 'The build passed.'],
+      [3, 'The tests passed too.'],
+    ]) {
+      state.messages.push(message(sequence, 'a', text));
+      announce();
+      await settle();
+      assert.equal(preview('a'), text);
+      assert.equal(preview('b'), 'Other answer');
+      assert.equal(preview('c'), undefined);
+    }
+    assert.deepEqual(replies(core, 'a'), ['The build passed.', 'The tests passed too.']);
+  } finally {
+    core.close();
+  }
+});
+
+test('a forwarded table image retains the reporting session after reopening the outbox', async () => {
+  const target = 'maka://runtime/attachments/tool-projection-example';
+  const table = '| Result |\n|---|\n| ![Preview](' + target + ') |';
+  const report = {
+    key: 'completion-message',
+    messageId: 'completion-message',
+    position: { kind: 'live', sequence: 1, itemIndex: 0, fact: 'completion' },
+    turnId: 'turn',
+    role: 'user',
+    field: 'body',
+    text: table,
+    origin: { kind: 'session_completion', sessionId: 'worker' },
+  };
+  const { host: h } = host({ messages: [message(1, 'turn', table)] });
+  for (let open = 0; open < 2; open++) {
+    const core = createBotTranscriptCore(h, SESSION, () => {});
+    await core.started;
+    await settle();
+    const [reply] = core.forTurn('turn');
+    const image = /!\[Preview\]\(([^)]+)\)/.exec(reply.text)[1];
+    const history = new HistoryRows();
+    history.put([structuredClone(report)]);
+    assert.equal(reportedImageSession(history.byTurn.get(reply.turnId), image), 'worker');
+    assert.equal(reportedImageSession(history.byTurn.get('other-turn') ?? [], image), undefined);
+    core.close();
+  }
+  // Bot uploads, remote images and relative paths keep their own resolution paths.
+  for (const other of [
+    'attachment:upload',
+    'https://example.org/image.png',
+    'screenshot.png',
+    'attachment:tool-projection-ex',
+  ]) {
+    assert.equal(reportedImageSession([report], other), undefined);
+  }
+  assert.equal(reportedImageSession([{ ...report, origin: undefined }], target), undefined);
+  assert.equal(reportedImageSession([{ ...report, role: 'assistant' }], target), undefined);
+  assert.equal(
+    reportedImageSession(
+      [report, { ...report, origin: { ...report.origin, sessionId: 'another-worker' } }],
+      target,
+    ),
+    undefined,
+  );
+});
 
 test('replies are grouped by the Turn that sent them and read in order across pages', async () => {
   const { state, host: h } = host({
@@ -756,8 +831,8 @@ test('Bot Chat hidden rows resolve to their Trajectory record once reading switc
   assert.equal(target?.rowId, assistantId);
 });
 
-test('worker rows keep their session targets, localized status and motion preference', async () => {
-  const { workerLabel, shownWorkers, workerPulse } = await import('../app/botWorkerStatus.ts');
+test('worker rows keep their session targets and localized single-line labels', async () => {
+  const { workerLabel, shownWorkers } = await import('../app/botWorkerStatus.ts');
   const sessions = ['a', 'b', 'c'].map((id, i) => ({
     id,
     title: id,
@@ -784,13 +859,16 @@ test('worker rows keep their session targets, localized status and motion prefer
   );
   assert.deepEqual(
     rows.map((r) => workerLabel(r, translate)),
-    ['c · Waiting for approval', 'a · Worker running · Running cargo test', 'b · Worker running'],
+    ['c · Waiting for approval', 'a · Running a command', 'b · Worker running'],
+  );
+  assert.equal(
+    workerLabel(
+      { title: 'Review', activity: 'working', progress: { kind: 'summary', detail: 'Review' } },
+      translate,
+    ),
+    'Review',
   );
   assert.equal(shownWorkers(rows.slice(1, 2), false)[0].id, 'a');
-  assert.equal(workerPulse('working', false, false), 'pulse');
-  assert.equal(workerPulse('working', true, false), 'none');
-  assert.equal(workerPulse('working', false, true), 'none');
-  assert.equal(workerPulse('waiting', false, false), 'none');
 });
 
 test('worker rows use translated status text in every Workbench locale', async () => {
@@ -806,11 +884,15 @@ test('worker rows use translated status text in every Workbench locale', async (
     const worker = { title: 'task1', activity: 'working' };
     for (const kind of ['thinking', 'generating', 'command', 'tool', 'read', 'edit']) {
       const label = workerLabel({ ...worker, progress: { kind, detail: 'cargo test' } }, tr);
-      if (file === 'zh-CN.json' && kind === 'command')
-        assert.equal(label, 'task1 · 处理中 · 正在运行 cargo test');
+      if (file === 'zh-CN.json' && kind === 'command') assert.equal(label, 'task1 · 正在执行命令');
     }
     for (const kind of ['question', 'approval', 'permission', 'form'])
       workerLabel({ ...worker, activity: 'waiting', progress: { kind } }, tr);
+    for (const detail of ['test', 'build', 'inspect'])
+      workerLabel({ ...worker, progress: { kind: 'command', detail } }, tr);
+    for (const activity of ['blocked', 'completed', 'failed', 'cancelled']) {
+      workerLabel({ ...worker, activity }, tr);
+    }
     tr('Collapse tasks');
     tr('Show {count} more tasks');
   }
@@ -834,7 +916,11 @@ test('worker progress subscription merges ordered deltas independently of catalo
         },
       };
     },
-    query: () => assert.fail('progress updates must not refresh the catalog'),
+    query: async (_, method, input) => {
+      assert.equal(method, 'execution');
+      assert.deepEqual(input, { sessionId: 'child', runId: 'two' });
+      return { kind: 'found', execution: { state: { kind: 'completed' } } };
+    },
   };
   const workers = createBotWorkers(
     host,
@@ -870,6 +956,87 @@ test('worker progress subscription merges ordered deltas independently of catalo
   deliver({ snapshot: false, upsert: [], remove: ['child'] });
   await settle();
   assert.equal(workers.progress().size, 0);
+  assert.equal(
+    activeWorkers(
+      [{ ...catalog, activity: 'idle' }],
+      'bot',
+      workers.progress(),
+      workers.receipts(),
+    )[0].activity,
+    'completed',
+  );
+  deliver({ snapshot: false, upsert: [{ ...row, runId: 'three', seq: 8 }], remove: [] });
+  await settle();
+  assert.equal(workers.receipts().size, 0);
   currentCleanup();
   assert.equal(closed, true);
+});
+
+test('only observed run receipts survive removal, replacements, and expiry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const flush = async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+  let deliver;
+  const lookups = [];
+  const workers = createBotWorkers(
+    {
+      subscribe: async (_, method) => ({
+        next: () =>
+          new Promise((resolve) => {
+            if (method === 'watchWorkerProgress') deliver = resolve;
+          }),
+        close: async () => {},
+      }),
+      query: (_, method, input) => {
+        assert.equal(method, 'execution');
+        return new Promise((resolve) => lookups.push({ input, resolve }));
+      },
+    },
+    () => 'bot',
+    () => true,
+  );
+  await flush();
+  const frame = async (upsert, remove) => {
+    deliver({ snapshot: false, upsert, remove });
+    await flush();
+  };
+  const row = (sessionId, seq) => ({
+    sessionId,
+    runId: 'run-' + seq,
+    seq,
+    kind: 'working',
+    detail: '',
+  });
+  await frame([row('target', 1)], []);
+  t.mock.timers.tick(24 * 60 * 60 * 1000);
+  assert.equal(workers.progress().get('target').kind, 'working');
+  await frame([], ['target']);
+  await frame([row('target', 2)], []);
+  lookups.shift().resolve({ kind: 'found', execution: { state: { kind: 'failed' } } });
+  await flush();
+  assert.equal(workers.receipts().size, 0);
+  const states = [
+    { kind: 'completed' },
+    { kind: 'cancelled' },
+    { kind: 'failed' },
+    { kind: 'waiting', waits: [{ kind: 'blocker' }] },
+    { kind: 'waiting', waits: [{ kind: 'retry' }] },
+  ];
+  for (const [i, state] of states.entries()) {
+    const id = String(i);
+    await frame([row(id, i + 3)], []);
+    await frame([], [id]);
+    const request = lookups.shift();
+    assert.deepEqual(request.input, { sessionId: id, runId: 'run-' + (i + 3) });
+    request.resolve({ kind: 'found', execution: { state } });
+    await flush();
+  }
+  assert.deepEqual(
+    [...workers.receipts().values()],
+    ['cancelled', 'failed', 'blocked', 'retrying'],
+  );
+  t.mock.timers.tick(12000);
+  assert.equal(workers.receipts().size, 0);
+  currentCleanup();
 });

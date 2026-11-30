@@ -401,6 +401,7 @@ export function executor(
         ...globSync(
           [
             'scripts/**/*.test.mjs',
+            'products/maka/ios-shell/tests/*.test.mjs',
             'products/maka/workbench/tests/*.test.mjs',
             'packages/cli/tests/*.test.mjs',
           ],
@@ -627,10 +628,10 @@ export function executor(
       await run(join(target, 'ci/maka-bridge'), ['--version']);
       await nextest(id);
     } else if (id === 'macos-nsh') {
-      await runSuites(['unit', 'menu', 'undo'], async (stage) => {
+      await runSuites(['unit', 'menu', 'shader-resize', 'undo'], async (stage) => {
         if (stage === 'unit')
           await nextest(id, false, filter, ['--no-tests=fail', '-j', '1', ...extra]);
-        else if (stage === 'menu')
+        else if (stage === 'menu' || stage === 'shader-resize')
           await cargo(
             [
               'test',
@@ -646,7 +647,14 @@ export function executor(
               '--',
               '--ignored',
             ],
-            { env: { ...suiteEnv(id), NSH_MENU_LABELS_CHECK_ONLY: '1' } },
+            {
+              env: {
+                ...suiteEnv(id),
+                ...(stage === 'menu'
+                  ? { NSH_MENU_LABELS_CHECK_ONLY: '1' }
+                  : { NSH_SHADER_CONTENT_CHECK_ONLY: 'resize' }),
+              },
+            },
           );
         else {
           const metadata = JSON.parse(
@@ -783,6 +791,10 @@ export function executor(
             '--test',
             'third-party/nsh/crates/nsh-platform-web/web/nsh.test.mjs',
             'third-party/nsh/crates/nsh-platform-web/web/browser/dom.test.mjs',
+            'third-party/nsh/crates/nsh-platform-web/web/mouse.test.mjs',
+            'third-party/nsh/crates/nsh-platform-web/web/mouse-browser.test.mjs',
+            'third-party/nsh/crates/nsh-platform-web/web/local-time.test.mjs',
+            'third-party/nsh/crates/nsh-platform-web/web/touch-browser.test.mjs',
           ]);
       });
     } else if (!['native', 'native-build'].includes(id)) {

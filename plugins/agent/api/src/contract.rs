@@ -54,8 +54,6 @@ mod todo;
 pub use todo::*;
 mod predictions;
 pub use predictions::*;
-mod recap;
-pub use recap::*;
 mod scheduler;
 pub use scheduler::*;
 mod bot;
@@ -116,9 +114,6 @@ pub struct Configuration {
     /// Generate a bounded auxiliary title for automatically named conversations.
     #[serde(default)]
     pub automatic_titles: bool,
-    /// Enable explicit, bounded session recap requests and cached reads.
-    #[serde(default)]
-    pub recaps: bool,
     /// Explicit access to this Agent’s earlier conversations for model tools.
     #[serde(default)]
     pub recall: bool,
@@ -611,6 +606,9 @@ pub use maka_agent_facts::executor::BackendPreference;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentModelChoice")]
 pub struct ModelChoice {
+    /// Provider preset behind this connection, independent of its editable display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub service_tiers: Vec<maka_agent_facts::configuration::ModelServiceTier>,
     pub selection: BackendPreference,
@@ -2376,6 +2374,8 @@ pub fn contract() -> Contract {
                 ("memory".into(), method::<MemoryRead, Option<MemoryRecord>>(MethodMode::Query)),
                 ("changeMemory".into(), method::<MemoryChange, MemoryResult>(MethodMode::Mutation)),
                 ("reconcileMemories".into(), method::<ReconcileMemories, MemoryBatchResult>(MethodMode::Mutation)),
+                ("rememberConversation".into(), method::<RememberConversation, MemoryBatchResult>(MethodMode::Mutation)),
+                ("extractMemories".into(), method::<ExtractMemories, MemoryBatchResult>(MethodMode::Mutation)),
                 ("createPreset".into(), method::<PresetCreate, PresetResult>(MethodMode::Mutation)),
                 ("updatePreset".into(), method::<PresetUpdate, PresetResult>(MethodMode::Mutation)),
                 ("deletePreset".into(), method::<PresetDelete, PresetResult>(MethodMode::Mutation)),
@@ -2434,14 +2434,6 @@ pub fn contract() -> Contract {
                 (
                     "predictNextMessage".into(),
                     method::<PredictNextMessage, MessagePrediction>(MethodMode::Mutation),
-                ),
-                (
-                    "recap".into(),
-                    method::<RecapRead, Option<RecapReceipt>>(MethodMode::Query),
-                ),
-                (
-                    "generateRecap".into(),
-                    method::<RecapGenerate, RecapReceipt>(MethodMode::Mutation),
                 ),
                 (
                     "watchWorkerProgress".into(),
@@ -2867,6 +2859,7 @@ pub fn contract() -> Contract {
                         MethodMode::Query,
                     ),
                 ),
+                ("hostPermissions".into(), method::<HostPermissionsRead, HostPermissions>(MethodMode::Query)),
                 (
                     "systemPermissionStatus".into(),
                     method::<InteractionRead, SystemPermissionStatus>(MethodMode::Query),

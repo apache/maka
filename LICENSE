@@ -340,15 +340,23 @@ third-party/nsh contains NSH initially imported from
 https://github.com/M4n5ter/nsh at revision
 de176695240d550f2b303643b8019146c7989e7f and synchronized with
 https://github.com/longbridge/nsh through revision
-a901baa2e2d82a17066abb589b542b0a90890e0a.
+bdba103fd31a22a188bebd6b19df54a99204bb0a.
 Copyright 2026 Longbridge <https://longbridge.com>.
 Original license texts, the complete source inventory and local integration
 changes are recorded in third-party/nsh/{LICENSE-APACHE,upstream.json,SOURCE.md}.
 The snapshot preserves the separate licenses for its bundled icy_sixel
 sources, LLRT type definitions, browser polyfills, KaTeX fonts, sound
 fixtures, and example and test fonts.
+The vendored NsMetry JavaScript SDK from
+https://github.com/huacnlee/nsmetry at revision 35f6d75 retains its MIT
+license in third-party/nsh/website/src/lib/nsmetry/LICENSE.
 The IBM Plex Sans test font in products/maka/workbench/tests/fonts retains
 its SIL Open Font License in the adjacent OFL.txt.
+
+Maka for iOS also includes Longbridge's nsh-system-controls 0.1.0
+(Apache License 2.0) from https://crates.io/crates/nsh-system-controls/0.1.0.
+The published archive contains LICENSE-APACHE and records upstream revision
+a1c8d5f1807f2ab0c60ccf3e59bb8598e9a6ff97 in .cargo_vcs_info.json.
 
 async-io timer source (adapted, Apache License 2.0 OR MIT)
 
@@ -491,3 +499,36 @@ SOFTWARE.
 Pierre Trees file icons and filename rules (@pierre/trees, Apache-2.0).
 The icon artwork from @pierre/vscode-icons is used under the MIT License.
 See scripts/rust/licenses/pierre-vscode-icons.txt.
+
+Workbench provider and agent brand artwork (products/maka/workbench/app/brandMarks.json)
+
+The provider marks were adapted from Maka's Electron renderer at 4daab16b15,
+including paths from Lobe Icons (@lobehub/icons-static-svg 1.91.0 and 1.92.0,
+https://github.com/lobehub/lobe-icons). AiHubMix, ModelScope, New API and Zhipu
+use the monochrome paths from version 1.92.0. The LocalAI artwork comes from https://github.com/mudler/LocalAI at
+b10e330590766ea621c0b03401e77a0589558e76 (docs/assets/images/logos/logo.svg).
+These works are distributed under the MIT License below.
+
+Copyright (c) 2023 LobeHub
+Copyright (c) 2023-2025 Ettore Di Giacinto (mudler@localai.io)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Brand names and marks identify their respective services and remain the
+trademarks of their owners.

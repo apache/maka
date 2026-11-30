@@ -29,6 +29,7 @@ pub(super) fn settings(
     secret: Option<String>,
 ) -> Result<Attachments, String> {
     let (required, error) = match (endpoint, method) {
+        ("web", "saveKey") => (true, "web.saveKey requires a secret"),
         ("settings", "updateNetwork") => (
             match input.get("credential").and_then(Value::as_str) {
                 Some("replace") => true,
@@ -72,5 +73,25 @@ impl ReadResource for Text {
             .get(range)
             .map(|text| text.as_bytes().to_vec())
             .ok_or_else(|| "text resource range is not on UTF-8 boundaries".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_web_key_save_attaches_the_entered_secret() {
+        let input = json!({});
+        let entered = || Some("fixture".to_owned());
+        let attachments = settings("web", "saveKey", &input, entered()).unwrap();
+        assert_eq!(attachments.len(), 1);
+        let secret = &attachments["secret"];
+        assert_eq!(secret.read(0..secret.bytes()).unwrap(), b"fixture");
+        assert!(settings("web", "saveKey", &input, None).is_err());
+        for method in ["save", "deleteKey", "checkKey"] {
+            assert!(settings("web", method, &input, entered()).is_err());
+            assert!(settings("web", method, &input, None).unwrap().is_empty());
+        }
     }
 }

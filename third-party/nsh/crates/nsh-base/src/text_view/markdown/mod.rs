@@ -235,27 +235,50 @@ fn tree(parser: &Parser, source: Source, first: bool) -> Tree {
         // Pairs of `$` that are prose: their opening `$` escaped, the text
         // is read again, as a whole (emphasis may span the pair); a
         // closing `$` may pair with a later one, so again until none is.
-        for _ in 0..16 {
-            let mut opens = Vec::new();
-            prose_math(&root, &parsed, &mut opens);
-            if opens.is_empty() {
-                break;
+        // Defer escape validation until no prose `$` remains: intermediate
+        // rounds can temporarily place an escaped `$` inside a still-open
+        // prose math span, whereas at fixpoint any escape still outside
+        // escapable text (inline code, autolink, or real math) is a literal
+        // `\` and must be dropped.
+        let mut opens = Vec::new();
+        prose_math(&root, &parsed, &mut opens);
+        if !opens.is_empty() {
+            let base = parsed.into_owned();
+            let mut escaped_dollars = Vec::new();
+            let mut current = String::new();
+            let mut settled = false;
+            for _ in 0..32 {
+                if opens.is_empty() {
+                    if !retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
+                        settled = true;
+                        break;
+                    }
+                } else {
+                    let added: Vec<usize> = opens
+                        .iter()
+                        .map(|&open| to_base_offset(&escaped_dollars, open))
+                        .collect();
+                    escaped_dollars.extend(added);
+                    escaped_dollars.sort_unstable();
+                }
+                current = with_escaped_dollars(&base, &escaped_dollars);
+                root = Mdast(parse_tree(parser, &current, first));
+                opens.clear();
+                prose_math(&root, &current, &mut opens);
             }
-            opens.sort_unstable();
-            opens.dedup();
-            let mut escaped = String::with_capacity(parsed.len() + opens.len());
-            let mut at = 0;
-            for &open in &opens {
-                escaped.push_str(&parsed[at..open]);
-                escaped.push('\\');
-                at = open;
+            // Out of rounds: leftover prose may read as math, but never
+            // leave a literal `\` inside inline code, autolinks, or math.
+            while !settled && retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
+                current = with_escaped_dollars(&base, &escaped_dollars);
+                root = Mdast(parse_tree(parser, &current, first));
             }
-            escaped.push_str(&parsed[at..]);
-            inserted.insert(&opens, 1);
-            root = Mdast(parse_tree(parser, &escaped, first));
-            parsed = Cow::Owned(escaped);
+            if !escaped_dollars.is_empty() {
+                inserted.insert(&escaped_dollars, 1);
+            }
+            parsed = Cow::Owned(current);
         }
     }
+    restore_leading_escapes(&mut root, &parsed);
     if !inserted.is_empty() {
         offsets::restore(&mut root, &parsed, &inserted, strip);
     }
@@ -384,12 +407,7 @@ fn prose_math_at(node: &Node, source: &str, opens: &mut Vec<usize>, depth: usize
     }
     if let Node::InlineMath(math) = node
         && let Some(position) = &math.position
-        && is_prose(
-            source,
-            &math.value,
-            position.start.offset,
-            position.end.offset,
-        )
+        && is_prose(source, position.start.offset, position.end.offset)
     {
         opens.push(position.start.offset);
         return;
@@ -399,16 +417,132 @@ fn prose_math_at(node: &Node, source: &str, opens: &mut Vec<usize>, depth: usize
     }
 }
 
-fn is_prose(source: &str, tex: &str, start: usize, end: usize) -> bool {
+fn is_prose(source: &str, start: usize, end: usize) -> bool {
     let Some(literal) = source.get(start..end) else {
         return false;
     };
     if literal.starts_with("$$") {
         return false;
     }
-    tex.starts_with(char::is_whitespace)
-        || tex.ends_with(char::is_whitespace)
+    // Check raw source rather than `math.value`, which has surrounding spaces
+    // stripped by `markdown-rs` (so `$ 5 and $` would otherwise look non-prose).
+    let Some(raw) = literal.strip_prefix('$').and_then(|s| s.strip_suffix('$')) else {
+        return false;
+    };
+    raw.starts_with(char::is_whitespace)
+        || raw.ends_with(char::is_whitespace)
         || source[end..].starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// `markdown-rs` starts a `Node::Text` that begins with a character escape at
+/// the escaped ASCII punctuation byte rather than its preceding `\`. Restore
+/// that `\` into the node's span when it sits in the gap before the node
+/// (never overlapping a preceding sibling or inside an autolink).
+fn restore_leading_escapes(node: &mut Node, source: &str) {
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if matches!(node, Node::Link(_))
+            && node
+                .position()
+                .and_then(|p| source.get(p.start.offset..p.end.offset))
+                .is_none_or(|raw| !raw.starts_with('['))
+        {
+            continue;
+        }
+        let parent_start = node.position().map_or(0, |p| p.start.offset);
+        let Some(children) = node.children_mut() else {
+            continue;
+        };
+        let mut prev_end = parent_start;
+        for child in children.iter_mut() {
+            if let Node::Text(text) = child
+                && let Some(pos) = text.position.as_mut()
+                && pos.start.offset > prev_end
+                && source.as_bytes().get(pos.start.offset - 1) == Some(&b'\\')
+                && source
+                    .as_bytes()
+                    .get(pos.start.offset)
+                    .is_some_and(u8::is_ascii_punctuation)
+            {
+                pos.start.offset -= 1;
+                pos.start.column = pos.start.column.saturating_sub(1).max(1);
+            }
+            if let Some(pos) = child.position() {
+                prev_end = prev_end.max(pos.end.offset);
+            }
+        }
+        stack.extend(children.iter_mut());
+    }
+}
+
+fn with_escaped_dollars(base: &str, escaped_dollars: &[usize]) -> String {
+    let mut out = String::with_capacity(base.len() + escaped_dollars.len());
+    let mut at = 0;
+    for &open in escaped_dollars {
+        out.push_str(&base[at..open]);
+        out.push('\\');
+        at = open;
+    }
+    out.push_str(&base[at..]);
+    out
+}
+
+fn to_base_offset(escaped_dollars: &[usize], offset: usize) -> usize {
+    let mut lo = 0;
+    let mut hi = escaped_dollars.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if escaped_dollars[mid] + mid < offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    offset - lo
+}
+
+/// Drops any speculative `\` escape whose `\$` pair does not land inside a
+/// `Node::Text` that decodes Markdown backslash escapes (excluding autolinks).
+/// Returns `true` if any escape was dropped.
+fn retain_escapable_dollars(root: &Node, source: &str, escaped_dollars: &mut Vec<usize>) -> bool {
+    if escaped_dollars.is_empty() {
+        return false;
+    }
+    let mut ranges = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Text(_) => {
+                if let Some(pos) = node.position() {
+                    ranges.push(pos.start.offset..pos.end.offset);
+                }
+            }
+            // Autolinks (`<https://…>` and GFM autolink literals) keep
+            // backslashes literally inside their `Text` child.
+            Node::Link(_)
+                if node
+                    .position()
+                    .and_then(|p| source.get(p.start.offset..p.end.offset))
+                    .is_none_or(|raw| !raw.starts_with('[')) => {}
+            _ => {
+                if let Some(children) = node.children() {
+                    stack.extend(children.iter().rev());
+                }
+            }
+        }
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    let prev_len = escaped_dollars.len();
+    let mut idx = 0;
+    escaped_dollars.retain(|&base_off| {
+        // `markdown-rs` starts a leading escaped `Text` node at `$`, not `\`,
+        // so check the `$` byte itself.
+        let dollar_off = base_off + idx + 1;
+        idx += 1;
+        let pos = ranges.partition_point(|r| r.end <= dollar_off);
+        ranges.get(pos).is_some_and(|r| r.contains(&dollar_off))
+    });
+    escaped_dollars.len() != prev_len
 }
 
 /// Reads the trees into the document.
@@ -422,7 +556,7 @@ struct Converter<'a> {
     document_source: &'a Source,
     mapped: bool,
     anchors: anchors::Anchors<'a>,
-    quote: u32,
+    prefixes: Vec<source::Prefix>,
     /// Link and image definitions by identifier.
     definitions: HashMap<&'a str, &'a mdast::Definition>,
     /// Footnote definitions by identifier, with the source of their tree.
@@ -452,7 +586,7 @@ impl<'a> Converter<'a> {
             document_source,
             mapped: mapped || !anchors.is_empty(),
             anchors,
-            quote: 0,
+            prefixes: Vec::new(),
             definitions: HashMap::new(),
             footnote_definitions: HashMap::new(),
             footnote_order: Vec::new(),
@@ -713,12 +847,12 @@ impl<'a> Converter<'a> {
                 });
             }
             Node::Blockquote(quote) => {
-                self.quote += 1;
+                self.prefixes.push(source::Prefix::Quote);
                 let alert = self
                     .parser
                     .options
                     .alerts
-                    .then(|| alert(&quote.children, self.source, self.quote))
+                    .then(|| alert(&quote.children, self.source, &self.prefixes))
                     .flatten();
                 let mut children = Vec::new();
                 let alert = match alert {
@@ -734,7 +868,7 @@ impl<'a> Converter<'a> {
                         None
                     }
                 };
-                self.quote -= 1;
+                self.prefixes.pop();
                 out.push(Block::Blockquote { children, alert });
             }
             Node::List(list) => {
@@ -747,8 +881,11 @@ impl<'a> Converter<'a> {
                             return None;
                         };
                         loose |= item.spread;
+                        let indent = source::list_item_indent(self.source, &self.prefixes, item);
+                        self.prefixes.push(source::Prefix::Item { indent });
                         let mut children = Vec::new();
                         self.blocks_into(&item.children, &mut children);
+                        self.prefixes.pop();
                         Some(ListItem {
                             checked: item.checked,
                             children,
@@ -973,10 +1110,12 @@ impl<'a> Converter<'a> {
         if !self.mapped {
             return Vec::new();
         }
-        self.source.project(
-            text,
-            source::code(self.source, node, text).expect("Markdown code/formula provenance"),
-        )
+        let segments = source::code(self.source, node, text).unwrap_or_else(|err| {
+            debug_assert!(false, "Markdown code/formula provenance: {err}");
+            log::error!("Markdown code/formula provenance: {err}");
+            replacement_segment(node, text)
+        });
+        self.source.project(text, segments)
     }
 
     /// A literal source range is exact only when its visible bytes agree.
@@ -1364,20 +1503,18 @@ impl<'a> Converter<'a> {
                 inlines_text(&content)
             };
             let segments = match node {
-                Node::Text(_) => source::text(self.source, node, &rendered, self.quote),
+                Node::Text(_) => source::text(self.source, node, &rendered, &self.prefixes),
                 Node::InlineCode(_) => {
-                    source::inline_code(self.source, node, &rendered, self.quote)
+                    source::inline_code(self.source, node, &rendered, &self.prefixes)
                 }
                 Node::Break(_) => Ok(source::line_break(self.source, node)),
-                _ => Ok(vec![nsh_core::TextSourceSegment {
-                    start: 0,
-                    end: rendered.encode_utf16().count() as u32,
-                    source_start: node.position().map_or(0, |p| p.start.offset) as u64,
-                    source_end: node.position().map_or(0, |p| p.end.offset) as u64,
-                    kind: nsh_core::TextSourceKind::Replacement,
-                }]),
+                _ => Ok(replacement_segment(node, &rendered)),
             }
-            .expect("Markdown inline provenance");
+            .unwrap_or_else(|err| {
+                debug_assert!(false, "Markdown inline provenance: {err}");
+                log::error!("Markdown inline provenance: {err}");
+                replacement_segment(node, &rendered)
+            });
             let segments = self.source.project(&rendered, segments);
             if matches!(node, Node::Text(_)) && !self.anchors.is_empty() {
                 let markers = self.anchors.take(self.source, node_range(node));
@@ -1468,7 +1605,24 @@ fn node_range(node: &Node) -> std::ops::Range<usize> {
 /// The alert a quote's blocks make (GitHub's: the first line of its first
 /// paragraph is `[!NOTE]`, ...), and that paragraph without it (`None`
 /// when nothing else was in it).
-fn alert(children: &[Node], source: &Source, quote: u32) -> Option<(Alert, Option<Node>)> {
+fn replacement_segment(node: &Node, rendered: &str) -> Vec<nsh_core::TextSourceSegment> {
+    if rendered.is_empty() {
+        return Vec::new();
+    }
+    vec![nsh_core::TextSourceSegment {
+        start: 0,
+        end: rendered.encode_utf16().count() as u32,
+        source_start: node.position().map_or(0, |p| p.start.offset) as u64,
+        source_end: node.position().map_or(0, |p| p.end.offset) as u64,
+        kind: nsh_core::TextSourceKind::Replacement,
+    }]
+}
+
+fn alert(
+    children: &[Node],
+    source: &Source,
+    prefixes: &[source::Prefix],
+) -> Option<(Alert, Option<Node>)> {
     let Some(Node::Paragraph(paragraph)) = children.first() else {
         return None;
     };
@@ -1508,7 +1662,7 @@ fn alert(children: &[Node], source: &Source, quote: u32) -> Option<(Alert, Optio
             if let Some(position) = text.position.as_mut() {
                 let raw = &source[position.start.offset..position.end.offset];
                 let newline = raw.find('\n')? + 1;
-                let prefix = source::continuation_length(&raw[newline..], quote);
+                let prefix = source::continuation_length(&raw[newline..], prefixes);
                 position.start.offset += newline + prefix;
                 position.start.line += 1;
                 position.start.column = prefix + 1;

@@ -55,26 +55,26 @@ export function installation(
     'files',
     'read',
     'Read',
-    'Read UTF-8 workspace files, PNG/JPEG/GIF/WebP images, or Maka resources (maka://session/<id>, maka://session/<id>/tool-results/<event-id>, attachment:<id>, archive:<event-id>). Line offset is 0-based; relative paths cannot contain ".." or cross symlinks. In Code Mode, pass an image result to image() to show it to the model.',
+    'Read UTF-8 files or PNG/JPEG/GIF/WebP images under the selected workspace permissions, or Maka resources (maka://session/<id>, maka://session/<id>/tool-results/<event-id>, attachment:<id>, archive:<event-id>). Line offset is 0-based; relative paths resolve against the selected workspace. In Code Mode, pass an image result to image() to show it to the model.',
     'image',
   );
   add(
     'files',
     'write',
     'Write',
-    'Create or overwrite a UTF-8 file in the selected workspace. Parent directories must already exist; paths cannot contain ".." or cross symlinks.',
+    'Create or overwrite a UTF-8 file under the selected workspace permissions. Parent directories must already exist; relative paths resolve against the selected workspace and write paths cannot contain ".." or cross symlinks.',
   );
   add(
     'files',
     'edit',
     'Edit',
-    'Replace an exact, unique old_string with new_string in an existing workspace file. Read the file first; paths cannot contain ".." or cross symlinks.',
+    'Replace an exact, unique old_string with new_string in an existing UTF-8 file under the selected workspace permissions. Read the file first; relative paths resolve against the selected workspace and edit paths cannot contain ".." or cross symlinks.',
   );
   add(
     'files',
     'applyPatch',
     'ApplyPatch',
-    'Apply a patch to create, update, or delete one or more files in the selected workspace. Pass `patch` wrapped in `*** Begin Patch` and `*** End Patch`, using sections `*** Add File: <path>` (every line prefixed with `+`), `*** Update File: <path>` (contextual `@@` hunks with ` `, `-`, `+` line prefixes; optional `*** End of File`), and `*** Delete File: <path>`. Parent directories must exist when adding files; paths cannot contain ".." or cross symlinks; moves are unsupported.',
+    'Apply a patch to create, update, or delete one or more files under the selected workspace permissions. Pass `patch` wrapped in `*** Begin Patch` and `*** End Patch`, using sections `*** Add File: <path>` (every line prefixed with `+`), `*** Update File: <path>` (contextual `@@` hunks with ` `, `-`, `+` line prefixes; optional `*** End of File`), and `*** Delete File: <path>`. Parent directories must exist when adding files; patch paths cannot contain ".." or cross symlinks; moves are unsupported.',
   );
   add('processes', 'execute', 'Shell', 'Run a command under the selected workspace permissions.');
   add(
@@ -228,6 +228,11 @@ export function installation(
       'Delete an explicitly requested shared preset by stable ID and expectedRevision. Existing sessions keep their applied role; on revision conflict, re-read before retrying.',
     ],
     [
+      'rememberConversation',
+      'RememberConversation',
+      'Save a grounded memory when the user asks to remember something. Use scope="personal" for a personal preference across projects. The default scope is the current project. Use mode="organize" when asked to organize the discussion. The Host reads the original user request. Report the actual outcome returned by the tool.',
+    ],
+    [
       'sessionList',
       'SessionList',
       'List or search Agent conversations and Rooms. Filter by kind ("agent" | "room"), scope ("all" | "children" | "archived"), query (matches title or workspace path), workspacePath, or activity ("idle" | "working" | "waiting"). With scope="children", parentSessionId defaults to your own Session. Pass nextCursor as cursor to paginate.',
@@ -286,7 +291,6 @@ export function installation(
     bot: true,
     goals: true,
     automaticTitles: true,
-    recaps: true,
     tools,
     skillLibrary: 'skills',
   };

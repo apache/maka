@@ -26,12 +26,16 @@ import {
   type SettingsRoute,
   type SettingsViewInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
+import { settingsItems } from '../../../products/maka/workbench/app/settingsSearchCatalog';
+import { BrandIcon } from '../../../products/maka/workbench/app/BrandIcon';
 import { ModelSettings } from '../../../products/maka/workbench/app/ModelSettings';
 import { dictationPreferences } from '../../../products/maka/workbench/app/dictationPreferences';
 import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
-import { SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
+import { SettingsBody, SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
 import { GeneralSettings } from '../../../products/maka/workbench/app/GeneralSettings';
+import { SystemPermissionSettings } from '../../../products/maka/workbench/app/SystemPermissionSettings';
+import { createPermissionSettings } from '../../../products/maka/workbench/app/permissionSettingsState';
 import { RemoteAccessSettings } from '../../../products/maka/workbench/app/RemoteAccessSettings';
 import { createRemoteAccessSettings } from '../../../products/maka/workbench/app/remoteAccessSettingsState';
 import { NetworkSettings } from '../../../products/maka/workbench/app/NetworkSettings';
@@ -65,7 +69,10 @@ import { createSettingsOperations } from '../../../products/maka/workbench/app/s
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { providerLabel } from '../../../products/maka/workbench/app/settingsLabels';
 import { appearance, initializeAppearance } from '../../../products/maka/workbench/app/appearance';
-import { initializeComposerToolbar } from '../../../products/maka/workbench/app/composerToolbar';
+import {
+  composerToolbar,
+  initializeComposerToolbar,
+} from '../../../products/maka/workbench/app/composerToolbar';
 import {
   initializeUiScale,
   uiScale,
@@ -150,6 +157,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     (locale) => runtime.setLocale(locale),
   );
   const webSearch = createWebSearchSettings(host, operations, active('web-search'));
+  const permissions = createPermissionSettings(host);
   const remoteAccess = createRemoteAccessSettings();
   const network = createNetworkSettings(host, operations, active('network'), restored?.network);
   const plugins = createPluginSettings(
@@ -192,7 +200,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     id: string,
     owner: PageOwner,
     props: UiViewProps<JSX.Element>,
-    navigation: SettingsPageNavigation,
+    navigation: SettingsPageNavigation<JSX.Element>,
     render: () => JSX.Element,
   ) => {
     mounted.set(id, (mounted.get(id) ?? 0) + 1);
@@ -325,8 +333,28 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       },
       general: {
         kind: 'settings',
+        search: () =>
+          settingsItems('general').filter((item) => {
+            if (item.id === 'interface-scale')
+              return uiScale.supported || platform.idiom === 'terminal';
+            if (item.id === 'bash-tool-shell') return platform.os === 'windows';
+            if (item.id === 'dictation' || item.id === 'enable-dictation')
+              return platform.os === 'macos' && platform.idiom !== 'terminal';
+            if (['appearance', 'theme', 'text-size'].includes(item.id)) return appearance.supported;
+            if (['context-usage', 'usage-limits', 'composer'].includes(item.id))
+              return composerToolbar.supported;
+            return true;
+          }),
         render: (props) => {
           const adding = signal(false);
+          const openDictation = signal(false);
+          effect(() => {
+            if (!openDictation() || general.disabled()) return;
+            untracked(() => {
+              openDictation.set(false);
+              general.open({ request: general.action(), kind: 'dictation' });
+            });
+          });
           const finish = () => {
             adding.set(false);
             form.deactivate();
@@ -373,10 +401,19 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                     ? tr('Advanced')
                     : tr('Add a DeepSeek connection')
                   : general.title(),
+              titleIcon: () => (
+                <If when={adding()}>
+                  <BrandIcon id="deepseek" />
+                </If>
+              ),
               nested: () => adding() || general.editor() !== null,
               navigation: () => (adding() ? form.navigation() : general.navigation()),
               back,
               leave: (next) => (adding() ? form.leave(next) : general.leave(next)),
+              revealTarget(id) {
+                openDictation.set(id === 'enable-dictation');
+                return id;
+              },
               returnToRoot: () => {
                 if (adding()) finish();
                 if (general.editor() !== null) general.back();
@@ -392,9 +429,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 <If
                   when={form.editor() !== null}
                   else={
-                    <If when={!!operations.error()} else={<SettingsSkeleton rows={3} />}>
-                      <SettingsProblem retry={() => void open()} />
-                    </If>
+                    <SettingsBody>
+                      <If
+                        when={!!operations.error()}
+                        else={<SettingsSkeleton padded={false} rows={3} />}
+                      >
+                        <SettingsProblem retry={() => void open()} />
+                      </If>
+                    </SettingsBody>
                   }
                 >
                   <ConnectionSettings owner={form} />
@@ -406,12 +448,30 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       },
       connections: {
         kind: 'settings',
+        search: () => settingsItems('connections'),
         render: (props) =>
           mountPage(
             'connections',
             modelsOwner,
             props,
             {
+              titleIcon: () => (
+                <If
+                  when={externalAgents.confirmation()}
+                  else={
+                    <If
+                      when={
+                        connections.editor() &&
+                        ['connection', 'advanced', 'model'].includes(connections.page())
+                      }
+                    >
+                      <BrandIcon id={connections.editor()!.provider.identity.name} />
+                    </If>
+                  }
+                >
+                  <BrandIcon agent id={externalAgents.confirmation()!.runtime} />
+                </If>
+              ),
               title: () => {
                 if (externalAgents.confirmation()) return externalAgents.title();
                 const editor = connections.editor();
@@ -435,34 +495,38 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 }
               },
               action: () =>
-                connections.page() === 'connections' &&
-                !connections.confirmation() &&
-                !externalAgents.confirmation()
+                connections.page() === 'connections' && !externalAgents.confirmation()
                   ? {
                       label: tr('Add connection'),
                       run: connections.newConnection,
                       disabled: connections.loading(),
                     }
                   : null,
-              nested: () =>
-                connections.page() !== 'connections' ||
-                !!connections.confirmation() ||
-                !!externalAgents.confirmation(),
+              nested: () => connections.page() !== 'connections' || !!externalAgents.confirmation(),
               navigation: modelsOwner.navigation,
               back: modelsOwner.back,
+              returnToRoot: () => connections.reset(),
               leave: (next) => {
                 if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
                 connections.leave(next);
               },
               backLabel: () => tr('Back from connection settings'),
               busy: operations.navigationBusy,
-              ownsError: () => connections.page() === 'providers',
+              ownsError: () => connections.page() === 'providers' || !!connections.confirmation(),
             },
             () => <ConnectionSettings owner={connections} externalAgents={externalAgents} />,
           ),
       },
       subagents: {
         kind: 'settings',
+        search: () => [
+          ...settingsItems('subagents'),
+          ...(presets.rows() ?? []).map((preset) => ({
+            id: `preset/${preset.id}`,
+            title: preset.name,
+            keywords: [preset.description, preset.model.modelId, 'subagent', '子代理'],
+          })),
+        ],
         render: (props) =>
           mountPage(
             'subagents',
@@ -481,14 +545,17 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               nested: () => !!presets.editor(),
               navigation: presets.navigation,
               back: presets.back,
+              returnToRoot: () => presets.cancel(),
               leave: presets.leave,
               busy: presets.busy,
+              ownsError: () => !!presets.deleting(),
             },
             () => <SubagentSettings owner={presets} />,
           ),
       },
       skills: {
         kind: 'settings',
+        search: () => settingsItems('skills'),
         render: (props) =>
           mountPage(
             'skills',
@@ -502,19 +569,25 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                     ? (skills.document()?.entry.name ?? tr('Skill details'))
                     : tr('Skills'),
               action: () =>
-                skills.screen() === 'library' && !skills.deleting() && skills.page()?.writable
+                skills.screen() === 'library' && skills.page()?.writable
                   ? { label: tr('Add skills'), run: skills.add, disabled: skills.loading() }
                   : null,
-              nested: () => skills.screen() !== 'library' || !!skills.deleting(),
+              nested: () => skills.screen() !== 'library',
               navigation: skills.navigation,
               back: skills.back,
+              returnToRoot: () => {
+                skills.cancelDelete();
+                skills.back();
+              },
               busy: operations.navigationBusy,
+              ownsError: () => !!skills.deleting(),
             },
             () => <SkillSettings owner={skills} />,
           ),
       },
       mcp: {
         kind: 'settings',
+        search: () => settingsItems('mcp'),
         render: (props) =>
           mountPage(
             'mcp',
@@ -528,24 +601,27 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                     : tr('Add MCP server')
                   : tr('MCP servers'),
               action: () =>
-                !mcp.editor() && !mcp.deleting()
+                !mcp.editor()
                   ? {
                       label: tr('Add MCP server'),
                       run: () => mcp.open(null),
                       disabled: mcp.loading() || !mcp.inventory()?.locations.length,
                     }
                   : null,
-              nested: () => !!mcp.editor() || !!mcp.deleting(),
+              nested: () => !!mcp.editor(),
               navigation: mcp.navigation,
               back: mcp.back,
+              returnToRoot: () => mcp.cancel(),
               leave: mcp.leave,
               busy: operations.navigationBusy,
+              ownsError: () => !!mcp.deleting(),
             },
             () => <McpSettings owner={mcp} />,
           ),
       },
       'web-search': {
         kind: 'settings',
+        search: () => settingsItems('web-search'),
         render: (props) =>
           mountPage(
             'web-search',
@@ -564,6 +640,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       },
       network: {
         kind: 'settings',
+        search: () => settingsItems('network'),
         render: (props) =>
           mountPage(
             'network',
@@ -580,8 +657,31 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             () => <NetworkSettings owner={network} />,
           ),
       },
+      'system-permissions': {
+        kind: 'settings',
+        render: (props) =>
+          mountPage(
+            'system-permissions',
+            permissions,
+            props,
+            {
+              title: () => tr('System permissions'),
+              navigation: permissions.navigation,
+              nested: () => false,
+              back: permissions.back,
+              ownsError: () => true,
+              action: () => ({
+                label: tr('Refresh'),
+                run: permissions.refresh,
+                disabled: permissions.busy(),
+              }),
+            },
+            () => <SystemPermissionSettings owner={permissions} />,
+          ),
+      },
       'remote-access': {
         kind: 'settings',
+        search: () => settingsItems('remote-access'),
         render: (props) =>
           mountPage(
             'remote-access',
@@ -589,7 +689,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             props,
             {
               title: () => tr('Remote Access'),
-              nested: () => !!remoteAccess.confirming() || remoteAccess.discarding.asking(),
+              nested: () => false,
               navigation: remoteAccess.navigation,
               back: remoteAccess.back,
               leave: remoteAccess.leave,
@@ -600,6 +700,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       },
       marketplace: {
         kind: 'settings',
+        search: () => settingsItems('marketplace'),
         render: (props) =>
           mountPage(
             'marketplace',
@@ -617,6 +718,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       },
       plugins: {
         kind: 'settings',
+        search: () => settingsItems('plugins'),
         render: (props) =>
           mountPage(
             'plugins',
@@ -627,6 +729,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               nested: () => plugins.selected() !== null,
               navigation: plugins.navigation,
               back: plugins.back,
+              returnToRoot: () => plugins.returnToRoot(),
               leave: plugins.leave,
               backLabel: () => tr('Back from plugins settings'),
               busy: () => operations.navigationBusy() || plugins.rootUi.busy(),

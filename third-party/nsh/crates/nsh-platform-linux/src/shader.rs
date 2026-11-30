@@ -79,8 +79,6 @@ pub(crate) struct ShaderState {
     owner: Option<NodeId>,
     /// It mounts a screen effect or transition: its layer is the root's.
     screen: bool,
-    /// When the transition that runs ends.
-    until: Option<Instant>,
     /// The hash of the children's picture it was last given.
     children: Option<u64>,
     /// The children's render nodes that picture was rendered from: while
@@ -115,7 +113,7 @@ impl ShaderState {
         match self.role() {
             Some(ShaderRole::Effect | ShaderRole::Screen) => true,
             Some(ShaderRole::Transition | ShaderRole::ScreenTransition) => {
-                self.until.is_some_and(|u| Instant::now() < u)
+                self.view.is_transitioning(Instant::now())
             }
             _ => false,
         }
@@ -233,7 +231,6 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
         }
         if layer.is_none() {
             shader.texture = None;
-            shader.until = None;
         }
         shader.owner = (screen && layer.is_some()).then(|| view.id());
         shader.children = None;
@@ -273,9 +270,33 @@ pub(crate) fn set_args(view: &NshView, values: &[(u16, AnimationValue)]) {
     tick(&view);
 }
 
-/// Its size changed: a frame of the new size is rendered.
+/// Its size changed: a frame of the new size is rendered, or retired
+/// synchronously when collapsed to zero area.
 pub(crate) fn resized(view: &NshView) {
-    if view.state().shader.is_some() {
+    let scale = scale_of(view);
+    let redraw = {
+        let mut state = view.state_mut();
+        let frame_size = state.frame.size;
+        let Some(shader) = state.shader.as_mut() else {
+            return;
+        };
+        match shader.view.set_size(
+            size(Points(frame_size.width.0), Points(frame_size.height.0)),
+            scale,
+        ) {
+            nsh_engine::shader::SizeChange::Collapsed => {
+                shader.texture = None;
+                shader.drawn = None;
+                true
+            }
+            nsh_engine::shader::SizeChange::Resized | nsh_engine::shader::SizeChange::Unchanged => {
+                false
+            }
+        }
+    };
+    if redraw {
+        view.redraw();
+    } else {
         tick(view);
     }
 }
@@ -333,7 +354,6 @@ pub(crate) fn start_transition(view: &NshView, duration: Duration) {
         }
         let now = Instant::now();
         shader.view.start_transition(duration, now);
-        shader.until = Some(now + duration);
         shader.children = None;
         shader.drawn = None;
     }
@@ -402,23 +422,26 @@ fn frame(view: &NshView, _clock: &gdk::FrameClock) -> bool {
         let Some(renderer) = shader.renderer.clone() else {
             return false;
         };
-        shader.view.set_size(
-            size(Points(frame_size.width.0), Points(frame_size.height.0)),
-            scale,
+        let had_transition = shader.view.has_transition();
+        let collapsed = matches!(
+            shader.view.set_size(
+                size(Points(frame_size.width.0), Points(frame_size.height.0)),
+                scale,
+            ),
+            nsh_engine::shader::SizeChange::Collapsed
         );
         let now = Instant::now();
-        // A transition that ended: the children show as they are again.
-        let ended = shader.until.is_some_and(|u| now >= u);
-        if ended {
-            shader.until = None;
-        }
         let new = shader.view.render(&renderer, now);
-        if new {
+        let ended = had_transition && !shader.view.has_transition();
+        if collapsed {
+            shader.texture = None;
+            shader.drawn = None;
+        } else if new {
             let f = shader.view.frame();
             shader.texture = (f.width > 0 && f.height > 0)
                 .then(|| texture(f.width, f.height, &f.pixels, f.stride as usize));
         }
-        new || ended
+        collapsed || new || ended
     };
     // Its own frame: what is behind other views is not taken again for it.
     if draw {
@@ -427,7 +450,7 @@ fn frame(view: &NshView, _clock: &gdk::FrameClock) -> bool {
     view.state()
         .shader
         .as_ref()
-        .is_some_and(|s| s.view.wants_frame() || s.until.is_some())
+        .is_some_and(|s| s.view.wants_frame())
 }
 
 /// Starts the shader views that came into sight (every frame, after layout).
@@ -495,6 +518,9 @@ pub(crate) fn effect(state: &ViewState) -> bool {
 pub(crate) fn draw_effect(snapshot: &gtk::Snapshot, view: &NshView) -> bool {
     let (input, reads, overflow, frame) = {
         let s = view.state();
+        if s.frame.size.width.0 <= 0.0 || s.frame.size.height.0 <= 0.0 {
+            return false;
+        }
         let Some(shader) = s.shader.as_ref() else {
             return false;
         };
@@ -1271,7 +1297,9 @@ mod tests {
             assert!(!shader.replaces());
         }
         shader.view.set_layer(Some(layer(ShaderRole::Transition)));
-        shader.until = Some(Instant::now() + Duration::from_secs(60));
+        shader
+            .view
+            .start_transition(Duration::from_secs(60), Instant::now());
         assert!(!shader.replaces());
     }
 

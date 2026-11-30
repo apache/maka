@@ -164,6 +164,10 @@ impl OriginalModelCleanup {
             .unwrap()
             .retain(|owned| owned.attempt != attempt);
     }
+    pub(super) fn mark_confirmed(&self, attempt: ModelAttemptId) {
+        self.acknowledged(attempt);
+        self.changes.0.send_replace(());
+    }
     pub(super) fn retain_failure(&self, error: maka_model::StreamCleanupError) {
         self.failures.lock().unwrap().push(error);
     }
@@ -318,7 +322,7 @@ impl OriginalModelCleanup {
         attempt: ModelAttemptId,
         pending: &PendingObservation,
     ) -> Result<FactId, Arc<RunError>> {
-        match pending.publication.reconcile().await {
+        match pending.publication.record().await {
             Ok(fact) => Ok(fact),
             Err(error) => {
                 let error = Arc::new(error);

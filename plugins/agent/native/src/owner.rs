@@ -81,7 +81,6 @@ mod projects;
 mod queue;
 mod quick_question;
 mod recall;
-mod recap;
 mod runs;
 mod scheduler;
 pub(crate) mod setup;
@@ -255,7 +254,6 @@ pub(crate) struct Owner {
     todo: Arc<todo::Todo>,
     bot: Arc<bot::Bot>,
     goals: Arc<goal::Goals>,
-    recap_storage: Arc<maka_host_runtime::storage::Storage>,
     quick_answer: Mutex<quick_question::QuickHistory>,
     auxiliary: auxiliary::Auxiliary,
     titles: title::Registry,
@@ -559,15 +557,6 @@ impl Owner {
         if settings.goals {
             additional.extend(goals.tools());
         }
-        let recap_storage = Arc::new(maka_host_runtime::storage::Storage::new(
-            persistence.store().clone(),
-            prefix.clone(),
-            maka_plugin_core::storage::Namespace::new(
-                "maka.session-recap",
-                maka_plugin_core::scope::Scope::Profile,
-            )
-            .expect("recap namespace"),
-        ));
         let bot = Arc::new(bot::Bot::new(persistence.store().clone(), prefix.clone()));
         // Bot identity must be known before activation schedules queued work.
         if let Err(error) = bot.load().await {
@@ -710,7 +699,6 @@ impl Owner {
             todo,
             bot,
             progress: Default::default(),
-            recap_storage,
             scheduler,
             recall,
             store: persistence.store().clone(),
@@ -785,7 +773,6 @@ impl Owner {
     fn physical_availability_changed_after(&self, probe_authority: bool) {
         self.physical_changes.send_modify(|_| {});
         self.goals.execution_changed();
-        self.scheduler.execution_changed();
         // A retired business probe can unblock cleanup without changing authority.
         self.wake_notify.notify_one();
         if probe_authority && let Ok(root) = self.store.owned_root() {
@@ -797,8 +784,7 @@ impl Owner {
         // operations across provider namespaces or deployments. The Host journal
         // still rejects conflicting reuse inside its original operation namespace.
         let bytes = serde_json::to_vec(operation).expect("admitted operation reference");
-        let digest = hex::encode(Sha256::digest(bytes));
-        format!("{}{}", self.prefix, &digest[..32])
+        maka_operation_id::operation_id(&self.prefix, &bytes)
     }
     pub fn owns(&self, id: &str) -> bool {
         owns_session(&self.prefix, id)
@@ -836,7 +822,8 @@ impl Owner {
         {
             let custody = scope.work_custody().ok_or("agent_work_custody_required")?;
             self.store
-                .session_for_work(custody.as_ref(), id)
+                .session_for_work_async(custody.as_ref(), id)
+                .await
                 .map_err(|error| match error {
                     maka_event_log::StoreError::SessionNotFound => {
                         "agent_session_unavailable".to_owned()
@@ -1511,7 +1498,6 @@ impl Owner {
             let todo = owner.todo.finish().await;
             let bot = owner.bot.finish().await;
             let goals = owner.goals.finish().await;
-            let recap = owner.recap_storage.finish().await;
             let executors = owner.executors.finish().await;
             let auxiliary = owner.auxiliary.resources.finish().await;
             let projects = owner.mcp_projects.close().await;
@@ -1537,7 +1523,6 @@ impl Owner {
             todo?;
             bot?;
             goals?;
-            recap?;
             executors?;
             auxiliary.map_err(|error| error.to_string())?;
             configuration.map_err(|_| "agent_configuration_cleanup_unconfirmed".into())

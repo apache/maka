@@ -273,6 +273,71 @@ test('appUpdater keeps receiving updates after an earlier owner unsubscribes and
   offSecond();
 });
 
+test('appUpdater refreshReady keeps ready status and sidebar button visible on RPC timeout', async (t) => {
+  const { createAppUpdater } = await loadUpdaterModule(t);
+  const calls = [];
+  const listeners = new Map();
+  const readyV1 = {
+    channel: 'nightly',
+    currentVersion: '0.2.0-nightly.20261121.1',
+    canInstall: true,
+    status: 'ready',
+    available: {
+      version: '0.2.0-nightly.20261121.2',
+      url: 'https://github.com/apache/maka/releases/download/nightly/Maka-nightly-macos-arm64.tar.gz',
+      size: 1000,
+    },
+    progress: null,
+    error: null,
+  };
+  const readyV2 = {
+    ...readyV1,
+    available: {
+      ...readyV1.available,
+      version: '0.2.0-nightly.20261121.3',
+    },
+  };
+
+  const updater = createAppUpdater(
+    {
+      async call(method) {
+        calls.push(method);
+        if (method === 'updater.state') return readyV1;
+        if (method === 'updater.check') throw new Error('ETIMEDOUT');
+        throw new Error('unexpected ' + method);
+      },
+      on(event, listener) {
+        listeners.set(event, listener);
+        return () => listeners.delete(event);
+      },
+      async openUrl() {
+        return null;
+      },
+    },
+    true,
+  );
+
+  updater.init();
+  await Promise.resolve();
+  assert.equal(updater.snapshot()?.status, 'ready');
+  assert.equal(updater.sidebarVisible(), true);
+
+  updater.refreshReady();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls, ['updater.state', 'updater.check']);
+  assert.equal(updater.snapshot()?.status, 'ready');
+  assert.equal(updater.snapshot()?.available?.version, '0.2.0-nightly.20261121.2');
+  assert.equal(updater.snapshot()?.error ?? null, null);
+  assert.equal(updater.sidebarVisible(), true);
+
+  // Subsequent push from the desktop controller still advances the ready version.
+  listeners.get('updater.state')(readyV2);
+  assert.equal(updater.snapshot()?.status, 'ready');
+  assert.equal(updater.snapshot()?.available?.version, '0.2.0-nightly.20261121.3');
+  assert.equal(updater.sidebarVisible(), true);
+});
+
 test('appUpdater stays inert on terminal idiom', async (t) => {
   const { createAppUpdater } = await loadUpdaterModule(t);
   let called = false;

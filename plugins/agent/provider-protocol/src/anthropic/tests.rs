@@ -223,12 +223,37 @@ fn a_stop_at_a_full_context_window_is_a_provider_error() {
         events.extend(stream.value(record, &mut || "unused".into()));
     }
     assert!(
-        matches!(events.as_slice(), [.., Event::ProviderError(error)] if error.kind.as_deref() == Some("model_context_window_exceeded")),
+        matches!(events.as_slice(), [.., Event::ProviderError { error, usage: Some(usage) }] if error.kind.as_deref() == Some("model_context_window_exceeded") && usage.input == Some(4) && usage.output == Some(6) && usage.cache_write.is_none()),
         "{events:?}"
     );
     assert!(
         !events.iter().any(|event| matches!(event, Event::Finish(_))),
         "{events:?}"
+    );
+}
+
+#[test]
+fn a_refusal_reports_only_counters_from_its_own_message() {
+    use crate::output::{Event, Stop};
+    let mut stream = stream::Stream::new(response::Options::default());
+    for record in [
+        json!({"type":"message_start","message":{"id":"earlier","usage":{"input_tokens":3,"cache_creation_input_tokens":2}}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7,"output_tokens_details":{"thinking_tokens":5}}}),
+        json!({"type":"message_stop"}),
+        json!({"type":"message_start","message":{"id":"refused","stop_reason":"refusal","usage":{"input_tokens":11,"cache_read_input_tokens":0}}}),
+    ] {
+        stream.value(record, &mut || "unused".into());
+    }
+    let events = stream.value(json!({"type":"message_stop"}), &mut || "unused".into());
+    let [Event::Finish(finish)] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(finish.reason, Stop::ContentFilter);
+    let usage = finish.usage.as_ref().unwrap();
+    assert_eq!((usage.input, usage.cache_read), (Some(11), Some(0)));
+    assert_eq!(
+        (usage.output, usage.reasoning, usage.cache_write),
+        (None, None, None)
     );
 }
 

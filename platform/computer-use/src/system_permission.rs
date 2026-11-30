@@ -87,6 +87,25 @@ pub fn required(command: &Command) -> &'static [SystemPermissionGrant] {
     }
 }
 
+pub use maka_agent_facts::interaction::HostPermissionState as PermissionState;
+
+pub fn states(
+    required: &[SystemPermissionGrant],
+) -> Result<Vec<(SystemPermissionGrant, PermissionState)>, String> {
+    if required.is_empty() {
+        return Ok(Vec::new());
+    }
+    #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+    {
+        process::states(required)
+    }
+    #[cfg(not(all(feature = "native-desktop", target_os = "macos")))]
+    {
+        let _ = required;
+        Ok(Vec::new())
+    }
+}
+
 /// Whether this Host can observe and request macOS privacy grants.
 pub const fn supported() -> bool {
     cfg!(all(feature = "native-desktop", target_os = "macos"))
@@ -159,6 +178,13 @@ pub fn failure(grants: &[SystemPermissionGrant], application: &str) -> String {
 mod tests {
     use super::*;
     use crate::protocol::AppReference;
+
+    // A test binary has no permission worker. Finder identity lookup must still succeed.
+    #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+    #[test]
+    fn identity_only_selection_needs_no_permission_worker() {
+        assert!(states(&[]).unwrap().is_empty());
+    }
 
     #[test]
     fn browser_setup_and_documentation_do_not_require_native_grants() {

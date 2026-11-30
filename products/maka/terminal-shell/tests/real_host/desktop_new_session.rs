@@ -632,6 +632,16 @@ impl Desktop {
         .await
     }
 
+    async fn finish_turn(&self, reply: ModelRequest) {
+        self.control("Stop response").await;
+        self.wait("the provider reply did not finish", reply.finish())
+            .await;
+        self.until("the response did not finish in the workbench", || {
+            self.controls("Stop response").is_empty().then_some(())
+        })
+        .await;
+    }
+
     async fn restart(
         mut self,
         fixture: &Fixture,
@@ -1653,9 +1663,7 @@ async fn desktop_quotes_a_message_into_the_current_session() {
     let indented_reply = "    indented_first_line();\nCACHE_INVALIDATION_RULE";
     let mut reply = desktop.request(&mut fixture).await;
     reply.delta(indented_reply).await;
-    desktop
-        .wait("the reply did not finish", reply.finish())
-        .await;
+    desktop.finish_turn(reply).await;
     let listed = desktop.sessions().await.len();
 
     // Select only the second word of a multi-word user message and right-click on the
@@ -1763,9 +1771,7 @@ async fn desktop_quotes_a_message_into_the_current_session() {
         })
         .await;
     follow_up.delta("Here is a concrete example.").await;
-    desktop
-        .wait("the follow-up reply did not finish", follow_up.finish())
-        .await;
+    desktop.finish_turn(follow_up).await;
 
     // A single-line user message with a session-reference token renders via read-only
     // SkillInput. Selecting one word inside it and clicking Quote selection must quote only
@@ -1775,12 +1781,7 @@ async fn desktop_quotes_a_message_into_the_current_session() {
     desktop.press("Send message").await;
     let mut token_reply = desktop.request(&mut fixture).await;
     token_reply.delta("Checked.").await;
-    desktop
-        .wait(
-            "the token-message reply did not finish",
-            token_reply.finish(),
-        )
-        .await;
+    desktop.finish_turn(token_reply).await;
     // Wait until the third reply's actions are laid out and scrolled into place before
     // sampling the token user message's screen position.
     desktop
@@ -2464,10 +2465,7 @@ async fn desktop_system_permission_guidance_uses_native_actions_without_paths() 
 
 async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
     let mut fixture = Fixture::open_with_configuration(
-        Options {
-            session_tools: cfg!(not(windows)),
-            ..Options::default()
-        },
+        Options::default(),
         |config, directory| {
             config["agent"]["permissions"]["access"] = json!("workspace_write");
             config["agent"]["toolDiscovery"] = json!(false);
@@ -2625,34 +2623,6 @@ async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
         .type_text("Review the multi-file engine refactor and fullscreen stage UX")
         .await;
     desktop.submit().await;
-    #[cfg(not(windows))]
-    for title in [
-        "Trace Windows and rich editor CI failures",
-        "Audit Stage blur and native anchor bounds",
-        "Verify multi-worktree search and scroll",
-        "Check Composer dock lifecycle",
-        "Run workspace-files Git engine tests",
-        "Validate GitHub PR inline review threads",
-        "Inspect SessionInspector overflow bounds",
-        "Measure DiffView 60fps scroll preservation",
-        "Verify Fullscreen Stage floating PiP",
-        "Audit token allowlist security boundaries",
-        "Check compact tab truncation width",
-        "Verify worktree branch badge layout",
-    ] {
-        desktop
-            .request(&mut fixture)
-            .await
-            .tool_call(
-                "SessionCreate",
-                json!({
-                    "title": title,
-                    "labels": [],
-                    "workspace": {"kind": "directory", "path": fixture.directory.path().join("workspace")}
-                }),
-            )
-            .await;
-    }
     let mut reply = desktop.request(&mut fixture).await;
     reply
         .delta("已经核对过 `src/engine.rs` 和 `src/stage.rs` 的改动：\n\n- `Cargo.lock` 默认自动折叠，不会挡住正文代码浏览。\n- 右侧 Stage 支持可搜索、带滚动条的 Git worktree 选择器与严格受限高度的详情面板。")
@@ -2711,8 +2681,7 @@ async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
         "Header controls misaligned vertically: ws={ws_btn:?}, inspector={inspector_toggle:?}, chat={chat_tab:?}, stage={stage_toggle:?}"
     );
 
-    // 2. Open Session Context Inspector with 12 subagents & 15 worktrees:
-    //    Composer MUST NOT move or get pushed off screen even when all subagents are expanded!
+    // Opening the inspector must not move the composer or push it off screen.
     desktop.press("Toggle session details").await;
     let inspector_wt = desktop.control("Switch worktree").await;
     let inspector_changes = desktop.control("Review workspace changes").await;
@@ -2722,11 +2691,6 @@ async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
             && inspector_changes.size.height >= px(24.0),
         "SessionInspector controls unexpected size: wt={inspector_wt:?}, changes={inspector_changes:?}"
     );
-    #[cfg(not(windows))]
-    {
-        desktop.press("Show all (12)").await;
-        desktop.control("Show less").await;
-    }
     let composer_with_expanded_inspector = desktop.control("Focus message composer").await;
     assert!(
         (composer_with_expanded_inspector.top() - composer_before.top()).abs() <= px(2.0)

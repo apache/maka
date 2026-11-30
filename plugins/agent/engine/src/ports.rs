@@ -82,6 +82,12 @@ pub struct PreparedStep {
     pub request: RequestSpec,
     pub contents: Vec<ContentBlob>,
     pub steering: Option<maka_agent_state::queue::Consume>,
+    pub prompt: Option<Box<crate::prepared_prompt::PreparedPrompt>>,
+}
+pub struct AdmittedModelInput {
+    pub request: RequestSpec,
+    pub bytes: Vec<u8>,
+    pub prompt: Option<Box<crate::prepared_prompt::PreparedPrompt>>,
 }
 pub struct RecoveryEvidence {
     pub recovery: AttemptRecovery,
@@ -112,14 +118,10 @@ pub enum ToolValidation {
     Denied { rejection: ToolRejection },
     Blocked(BlockerKind),
 }
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Dispatch transfers the original operation reply inline without a separate allocation per observation"
-)]
 pub enum DispatchOutcome {
     /// Original worker already committed its evidence, even if this observer was dropped.
     Recorded {
-        fact: FactId,
+        original: RecordedFact,
     },
     Original(OperationReply),
     /// Positive proof from this actual Host admission, not a timeout or absent row.
@@ -148,6 +150,11 @@ pub trait DriverPorts: Send + Sync {
     ) -> BoxFuture<'a, Result<(), RunError>>;
     fn external(&self) -> Option<Arc<dyn ExternalPorts>>;
     fn cells(&self) -> Option<Arc<dyn CellPorts>>;
+    /// Whether this activation runs Direct Mode model tool execution where
+    /// independent prevalidated tools may be fanned out and batch-admitted.
+    fn direct_tool_batching(&self) -> bool {
+        false
+    }
     fn publication(&self) -> Option<Arc<dyn ExternalPublicationPorts>>;
     fn now(&self) -> UnixMillis;
     /// Keep semantic preparation, compression and manual-continuation integrity
@@ -178,8 +185,7 @@ pub trait DriverPorts: Send + Sync {
         &self,
         run: RunId,
         attempt: ModelAttemptId,
-        request: RequestSpec,
-        bytes: Vec<u8>,
+        input: AdmittedModelInput,
         witness: crate::ModelWitness,
     ) -> BoxFuture<'_, Result<ModelConnection, RunError>>;
     /// Observe the exact original response/job; never send a new generation request.
@@ -196,6 +202,16 @@ pub trait DriverPorts: Send + Sync {
         view: &'a RunView,
         tool: &'a Tool,
     ) -> BoxFuture<'a, Result<PreparedDecision, RunError>>;
+    /// Optional fast-path prevalidation of an auto-approved decision so
+    /// `ToolDecided` and `ToolAdmitted` can commit atomically in one fence.
+    fn prevalidate_decided_tool<'a>(
+        &'a self,
+        _view: &'a RunView,
+        _tool: &'a Tool,
+        _decision: &'a PreparedDecision,
+    ) -> BoxFuture<'a, Result<Option<PrevalidatedTool>, RunError>> {
+        Box::pin(async { Ok(None) })
+    }
     /// Recheck the current permission ceiling/resource availability immediately
     /// before fresh Host admission. Saved approval is not a restored grant.
     fn validate_tool<'a>(
@@ -229,6 +245,14 @@ pub trait DriverPorts: Send + Sync {
         attempt: ModelAttemptId,
     ) -> BoxFuture<'_, Result<(), RunError>>;
 }
+pub enum PrevalidatedTool {
+    Allowed,
+    Denied(ToolRejection),
+    Blocked(BlockerKind),
+    Found,
+    LookupBlocked(BlockerKind),
+}
+
 pub type Capabilities = Arc<dyn DriverPorts>;
 
 /// One original admitted task's physical cleanup; no business or execution ports.

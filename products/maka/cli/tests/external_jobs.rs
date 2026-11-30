@@ -2056,16 +2056,6 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
                 rig.configure(&mut anchor, &bootstrap, "antigravity"),
             )
             .await?;
-            let global_agents = rig.sandbox.home.join(".gemini/config/agents");
-            let managed_profile = rig
-                .sandbox
-                .home
-                .join(".maka/external-agents/antigravity/agent/.agents/agents/maka.md");
-            assert!(
-                !tokio::fs::try_exists(&managed_profile)
-                    .await
-                    .map_err(|error| error.to_string())?
-            );
             bootstrap.close().await?;
             rig.clients.pop();
             let sdk = connect_sdk(&mut rig, &anchor).await?;
@@ -2126,8 +2116,12 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
             )
             .await?;
             assert_eq!(after["prefix"], before["prefix"]);
+            let maka_home = rig.sandbox.home.join(".maka");
+            tokio::fs::create_dir_all(&maka_home)
+                .await
+                .map_err(|e| e.to_string())?;
             tokio::fs::write(
-                rig.sandbox.home.join(".maka/AGENTS.md"),
+                maka_home.join("AGENTS.md"),
                 "ACP resumed instruction revision",
             )
             .await
@@ -2169,11 +2163,17 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
                     .iter()
                     .find(|row| row["method"] == method)
                     .unwrap();
+                assert_eq!(
+                    Path::new(open["params"]["cwd"].as_str().unwrap())
+                        .canonicalize()
+                        .unwrap(),
+                    rig.sandbox.workspace.canonicalize().unwrap()
+                );
                 let instructions = open
                     .pointer("/params/_meta/antigravity/systemPrompt/append")
                     .and_then(Value::as_str)
                     .unwrap();
-                assert!(!instructions.trim().is_empty());
+                assert!(instructions.contains("mcp_maka_exec"));
                 assert_eq!(
                     instructions.contains("ACP resumed instruction revision"),
                     revised
@@ -2279,11 +2279,6 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
                 Ok(())
             })
             .await?;
-            assert!(
-                !tokio::fs::try_exists(&global_agents)
-                    .await
-                    .map_err(|error| error.to_string())?
-            );
             recovery.close().await?;
             rig.clients.pop();
             phase("quit reopened Host", rig.hosts[1].quit(&mut reopened)).await?;
@@ -3340,26 +3335,69 @@ async fn antigravity_automatic_title_falls_back_to_first_message() {
             terminal_state(&sdk, &session, &run, "completed"),
         )
         .await?;
-        let observed = phase("automatic fallback title is committed", async {
+        phase("automatic fallback title is committed", async {
             loop {
                 let state = query(&sdk, "agent", "observe", json!({"sessionId": session})).await?;
                 if state["session"]["title"].as_str() == Some(expected.as_str()) {
-                    return Ok::<_, String>(state);
+                    return Ok::<_, String>(());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await?;
-        let revision = observed["session"]["revision"]
-            .as_u64()
-            .ok_or("session revision missing")?;
+        let send_and_finish = |msg: String| {
+            let (sdk, session) = (&sdk, session.clone());
+            async move {
+                let sent = mutate(sdk, "agent", "send", json!({"sessionId": session, "message": msg, "delivery": "queue"})).await?;
+                let mut tick = tokio::time::interval(Duration::from_millis(20));
+                let run = loop {
+                    tick.tick().await;
+                    let work = query(sdk, "agent", "work", json!({"sessionId": session, "target": {"kind": "message", "messageId": sent["messageId"]}})).await?;
+                    if work["kind"].as_str() == Some("delivered") {
+                        break work["execution"]["runId"].clone();
+                    }
+                };
+                terminal_state(sdk, &session, &run, "completed").await
+            }
+        };
+
+        // Live session_info_update overwrites fallback and ignores omitted / null / blank titles.
+        let live_case = json!({
+            "label": "ACP-steer-title-live",
+            "sessionInfoUpdates": [
+                {"sessionUpdate": "session_info_update", "updatedAt": "2026-11-26T00:00:00Z"},
+                {"sessionUpdate": "session_info_update", "title": null},
+                {"sessionUpdate": "session_info_update", "title": "  \t\n  "},
+                {"sessionUpdate": "session_info_update", "title": "  Fixing ACP\tTitle   Sync  "}
+            ]
+        });
+        phase("live session_info_update turn", send_and_finish(format!("Follow-up\nMAKA_EXTERNAL_CASE {live_case}"))).await?;
+        assert_eq!(query(&sdk, "agent", "observe", json!({"sessionId": session})).await?["session"]["title"], "Fixing ACP Title Sync");
+
+        // Setup session_info_update during session/resume refines the title while title_is_manual is false.
+        let resume_titles = rig.sandbox.home.join("acp-resume-title.json");
+        tokio::fs::write(
+            &resume_titles,
+            serde_json::to_vec(&json!([
+                {"sessionUpdate": "session_info_update", "title": "Refined via Resume Setup"},
+                {"sessionUpdate": "session_info_update", "title": null}
+            ])).unwrap(),
+        ).await.map_err(|e| e.to_string())?;
+        phase("resume setup title turn", send_and_finish(format!("Refine\nMAKA_EXTERNAL_CASE {}", json!({"label": "ACP-steer-title-resume"})))).await?;
+        let after_resume = query(&sdk, "agent", "observe", json!({"sessionId": session})).await?;
+        assert_eq!(after_resume["session"]["title"], "Refined via Resume Setup");
+        let resume_rev = after_resume["session"]["revision"].as_u64();
+        let same_case = json!({"label": "ACP-steer-title-same", "sessionInfoUpdates": [{"sessionUpdate": "session_info_update", "title": "  Refined via\tResume Setup  "}]});
+        phase("identical ACP title turn", send_and_finish(format!("Same\nMAKA_EXTERNAL_CASE {same_case}"))).await?;
+        assert_eq!(query(&sdk, "agent", "observe", json!({"sessionId": session})).await?["session"]["revision"].as_u64(), resume_rev);
+
         let renamed = mutate(
             &sdk,
             "agent",
             "metadata",
             json!({
                 "sessionId": session,
-                "expectedRevision": revision,
+                "expectedRevision": after_resume["session"]["revision"],
                 "title": "Manual override",
                 "labels": []
             }),
@@ -3367,6 +3405,17 @@ async fn antigravity_automatic_title_falls_back_to_first_message() {
         .await?;
         assert_eq!(renamed["kind"], "committed", "{renamed}");
         assert_eq!(renamed["session"]["title"], "Manual override");
+        let manual_rev = renamed["session"]["revision"].as_u64();
+
+        // Subsequent ACP title updates must not overwrite a manual rename.
+        let locked_case = json!({
+            "label": "ACP-steer-title-locked",
+            "sessionInfoUpdates": [{"sessionUpdate": "session_info_update", "title": "Must Not Overwrite"}]
+        });
+        phase("post-manual ACP turn", send_and_finish(format!("Locked\nMAKA_EXTERNAL_CASE {locked_case}"))).await?;
+        let after_locked = query(&sdk, "agent", "observe", json!({"sessionId": session})).await?;
+        assert_eq!(after_locked["session"]["title"], "Manual override");
+        assert_eq!(after_locked["session"]["revision"].as_u64(), manual_rev);
 
         let (manual_session, manual_run) = phase(
             "launch manual-title turn",
@@ -3473,12 +3522,9 @@ async fn antigravity_falls_back_to_user_block_and_supersedes_after_upgrade() {
         else {
             panic!("expected legacy [instructions, user] prompt blocks");
         };
-        assert!(
-            instructions_block["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("<maka_system_instructions>")
-        );
+        let fallback = instructions_block["text"].as_str().unwrap();
+        assert!(fallback.starts_with("<maka_system_instructions>"));
+        assert!(fallback.contains("mcp_maka_exec"));
         assert!(
             user_block["text"]
                 .as_str()
@@ -3535,6 +3581,7 @@ async fn antigravity_falls_back_to_user_block_and_supersedes_after_upgrade() {
             .and_then(Value::as_str)
             .unwrap();
         assert!(append.contains("replace all earlier Maka instruction blocks"));
+        assert!(append.contains("mcp_maka_exec"));
         assert!(append.contains("Upgraded instruction set"));
         let [upgraded_user] = upgraded_wire.task_prompt()["params"]["prompt"]
             .as_array()

@@ -33,6 +33,7 @@ const USAGE: &str = "usage: cargo run -p maka-workbench --example ui_types -- OU
 OUTPUT_DIR must not exist; choose a task-private directory outside the checkout";
 const SOURCES: &[&str] = &[
     "products/maka/ios-shell/app/Entry.tsx",
+    "products/maka/ios-shell/app/native.d.ts",
     "products/maka/workbench/app/Bootstrap.tsx",
     "products/maka/workbench/app/ComputerPermissionSetupEntry.tsx",
     "products/maka/workbench/app/App.tsx",
@@ -46,7 +47,9 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/discovery.tsx",
     "products/maka/workbench/tests/fixtures/stage-quotes.tsx",
     "products/maka/workbench/tests/fixtures/model-select.tsx",
+    "products/maka/workbench/tests/fixtures/permission-settings.tsx",
     "products/maka/workbench/tests/fixtures/models-settings.tsx",
+    "products/maka/workbench/tests/fixtures/quick-settings.tsx",
     "products/maka/workbench/tests/fixtures/terminal-sidebar.tsx",
     "products/maka/workbench/tests/fixtures/sidebar-add-project.tsx",
     "products/maka/workbench/tests/fixtures/skill-input.tsx",
@@ -109,6 +112,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .sets()
         .into_iter()
         .map(Into::into)
+        .chain(std::iter::once(nsh_system_controls::registry().into()))
         .chain(std::iter::once(
             maka_workbench::bindings::ui_set_description(),
         ))
@@ -120,6 +124,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         "nsh/tokens.d.ts".to_owned(),
         nsh_bundler::tokens_declaration(&tokens),
     ));
+    // Both shells type their message catalogs independently of nsh/i18n.
+    definitions.push((
+        "nsh/translations.d.ts".to_owned(),
+        nsh_bundler::translations_declaration(&Default::default()),
+    ));
 
     let types = output.join(".nsh/types");
     for (name, contents) in definitions {
@@ -129,7 +138,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &output.join(".nsh/tsconfig.json"),
         nsh_bundler::TSCONFIG_BASE.as_bytes(),
     )?;
-    // Keep the base config's generated globals, assets and tokens in `files`.
+    // Keep NSH's generated declarations in `files`.
     let config = serde_json::json!({
         "extends": "./.nsh/tsconfig.json",
         "compilerOptions": {

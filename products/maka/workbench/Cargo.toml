@@ -74,12 +74,14 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 zstd.workspace = true
 cc = "1"
 maka-ui-build.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
+nsh-system-controls.workspace = true
 nsh-testing = { path = "../../../third-party/nsh/crates/nsh-testing", default-features = false }
 nsh-bundler = { workspace = true, features = ["bundle"] }
 # The ui_types example writes the specs' TypeScript, which only this feature keeps.
-nsh-core = { workspace = true, features = ["declarations"] }
+nsh-core = { workspace = true, features = ["declarations", "svg"] }
 nsh-js.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]

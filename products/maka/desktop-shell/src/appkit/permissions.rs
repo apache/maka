@@ -20,16 +20,23 @@
 //! Permission setup windows and their application-file drag source. Paths only
 //! enter through the verified workbench request, never component props.
 
-use maka_workbench::bindings::SystemPermissionWindow;
-use nsh_engine::{EngineConfig, JsonValue};
+use maka_workbench::bindings::{PermissionGuide, SystemPermissionWindow};
+use nsh_engine::{CacheOptions, EngineConfig, JsonValue, StorageBackend};
 use nsh_platform_macos::{
     AppOptions, AppView,
-    objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained},
-    objc2_app_kit::{
-        NSBackingStoreType, NSResponder, NSWindow, NSWindowButton, NSWindowStyleMask,
-        NSWindowTitleVisibility,
+    objc2::{
+        DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+        runtime::ProtocolObject,
     },
-    objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString},
+    objc2_app_kit::{
+        NSBackingStoreType, NSFloatingWindowLevel, NSPanel, NSResponder, NSWindow, NSWindowButton,
+        NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowTitleVisibility,
+        NSWindowWillMoveNotification,
+    },
+    objc2_foundation::{
+        NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+        NSString,
+    },
 };
 use std::{
     cell::RefCell,
@@ -46,7 +53,24 @@ struct SetupWindow {
     view: Rc<AppView>,
 }
 
+struct GuideWindow {
+    lease: PermissionGuide,
+    panel: Retained<NSPanel>,
+    view: Rc<AppView>,
+    moved: Rc<std::cell::Cell<bool>>,
+    observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+impl Drop for GuideWindow {
+    fn drop(&mut self) {
+        // SAFETY: this is our observer token, registered on the default center.
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver(self.observer.as_ref());
+        }
+    }
+}
+
 thread_local! {
+    static GUIDE: RefCell<Option<GuideWindow>> = const { RefCell::new(None) };
     static WINDOWS: RefCell<HashMap<String, SetupWindow>> = RefCell::new(HashMap::new());
 }
 
@@ -71,7 +95,28 @@ define_class!(
     }
 );
 
-pub(super) fn open(request: SystemPermissionWindow, alive: Arc<AtomicBool>, parent: &EngineConfig) {
+#[derive(Clone)]
+pub(super) struct ParentStorage {
+    data_dir: Option<std::path::PathBuf>,
+    cache: CacheOptions,
+    storage: Option<Arc<dyn StorageBackend>>,
+}
+
+impl From<&EngineConfig> for ParentStorage {
+    fn from(config: &EngineConfig) -> Self {
+        Self {
+            data_dir: config.data_dir.clone(),
+            cache: config.cache.clone(),
+            storage: config.storage.clone(),
+        }
+    }
+}
+
+pub(super) fn open(
+    request: SystemPermissionWindow,
+    alive: Arc<AtomicBool>,
+    parent: &ParentStorage,
+) {
     let key = request.key().to_owned();
     if WINDOWS.with(|windows| {
         let windows = windows.borrow();
@@ -99,12 +144,21 @@ pub(super) fn open(request: SystemPermissionWindow, alive: Arc<AtomicBool>, pare
         data_dir: config.data_dir.clone(),
         ..Default::default()
     };
+    let lease = request.guide.clone();
+    if lease.as_ref().is_some_and(|guide| !guide.active()) {
+        return;
+    }
+    let drag_alive = alive.clone();
+    let drag_lease = lease.clone();
     let native_drag = match request.application() {
         Some(application) => match crate::permission_application::register(
             &options.components,
             mtm,
             application,
-            alive.clone(),
+            Rc::new(move || {
+                drag_alive.load(Ordering::Acquire)
+                    && drag_lease.as_ref().is_none_or(PermissionGuide::active)
+            }),
         ) {
             Ok(()) => true,
             Err(error) => {
@@ -117,6 +171,10 @@ pub(super) fn open(request: SystemPermissionWindow, alive: Arc<AtomicBool>, pare
     let mut params = config.host.params();
     params.insert("nativeApplicationDrag".into(), JsonValue::Bool(native_drag));
     config.host.set_params(params);
+    if let Some(guide) = lease {
+        open_guide(guide, config, options, mtm);
+        return;
+    }
     let resizing = key.clone();
     let resize_alive = alive.clone();
     config.host.handle(
@@ -197,6 +255,129 @@ pub(super) fn open(request: SystemPermissionWindow, alive: Arc<AtomicBool>, pare
     });
 }
 
+fn open_guide(
+    guide: PermissionGuide,
+    config: EngineConfig,
+    mut options: AppOptions,
+    mtm: MainThreadMarker,
+) {
+    close_guide(None);
+    if !guide.active() {
+        return;
+    }
+    options.size = (400, 144);
+    let closing = guide.clone();
+    config
+        .host
+        .handle("computerPermissions.close", move |call| {
+            closing.close();
+            call.resolve(JsonValue::Null);
+        });
+    let size = NSSize::new(400., 144.);
+    // SAFETY: the main thread owns the panel, its engine and its content view.
+    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+        NSPanel::alloc(mtm),
+        NSRect::new(NSPoint::ZERO, size),
+        NSWindowStyleMask::NonactivatingPanel
+            | NSWindowStyleMask::Titled
+            | NSWindowStyleMask::FullSizeContentView,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    unsafe {
+        panel.setReleasedWhenClosed(false);
+    }
+    panel.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    panel.setTitlebarAppearsTransparent(true);
+    panel.setFloatingPanel(true);
+    panel.setHidesOnDeactivate(false);
+    panel.setBecomesKeyOnlyIfNeeded(true);
+    panel.setMovableByWindowBackground(true);
+    let view = AppView::new(mtm, options);
+    panel.setContentView(Some(&view.view()));
+    panel.setLevel(NSFloatingWindowLevel);
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    let placement = crate::permission_window::place_guide(&panel, false);
+    view.load_with_config(config);
+    if placement == Some(true) {
+        panel.orderFrontRegardless();
+    }
+    let moved = Rc::new(std::cell::Cell::new(false));
+    let observer = observe_interactive_move(&panel, moved.clone());
+    let id = guide.id;
+    GUIDE.with(|slot| {
+        *slot.borrow_mut() = Some(GuideWindow {
+            lease: guide,
+            panel,
+            view,
+            moved,
+            observer,
+        })
+    });
+    follow_settings(id, placement.is_some());
+}
+
+// None ends the timer after a previously visible Settings window disappears.
+fn settings_presence(seen: bool, placement: Option<bool>) -> Option<bool> {
+    if seen && placement.is_none() {
+        None
+    } else {
+        Some(seen || placement.is_some())
+    }
+}
+
+fn follow_settings(id: uuid::Uuid, seen: bool) {
+    let next = dispatch2::DispatchTime::NOW.time(350_000_000);
+    if let Err(error) = dispatch2::DispatchQueue::main().after(next, move || {
+        let panel = GUIDE.with(|slot| {
+            let slot = slot.borrow();
+            let window = slot.as_ref()?;
+            (window.lease.id == id && window.lease.active())
+                .then(|| (window.panel.clone(), window.moved.get()))
+        });
+        if let Some((panel, moved)) = panel {
+            let placement = crate::permission_window::place_guide(&panel, moved);
+            let Some(seen) = settings_presence(seen, placement) else {
+                close_guide(Some(id));
+                return;
+            };
+            let fits = placement == Some(true);
+            if fits && !panel.isVisible() {
+                panel.orderFrontRegardless();
+            }
+            if !fits && panel.isVisible() {
+                panel.orderOut(None);
+            }
+            follow_settings(id, seen);
+        }
+    }) {
+        eprintln!("maka-desktop-shell: scheduling permission guide placement: {error:?}");
+    }
+}
+
+pub(super) fn close_guide(id: Option<uuid::Uuid>) {
+    let old = GUIDE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|window| id.is_none_or(|id| id == window.lease.id))
+        {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    if let Some(window) = old {
+        window.lease.close();
+        window.panel.orderOut(None);
+        window.view.stop();
+        window.panel.close();
+    }
+}
+
 fn close(key: &str) {
     let window = WINDOWS.with(|windows| windows.borrow().get(key).map(|w| w.window.clone()));
     if let Some(window) = window {
@@ -205,6 +386,7 @@ fn close(key: &str) {
 }
 
 pub(super) fn close_all() {
+    close_guide(None);
     // Close outside the borrow: NSWindow's close override removes its entry.
     let windows: Vec<_> = WINDOWS.with(|windows| {
         windows
@@ -215,5 +397,55 @@ pub(super) fn close_all() {
     });
     for window in windows {
         window.close();
+    }
+}
+
+fn observe_interactive_move(
+    sender: &NSObject,
+    drag: Rc<std::cell::Cell<bool>>,
+) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| drag.set(true));
+    // WillMove is the AppKit notification for the start of an interactive move.
+    // Frame changes made by setFrame:display: only post DidMove.
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSWindowWillMoveNotification),
+            Some(sender),
+            None,
+            &block,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn waits_for_settings_then_ends_when_the_window_is_closed() {
+        let waiting = settings_presence(false, None).unwrap();
+        assert!(!waiting);
+        let seen = settings_presence(waiting, Some(false)).unwrap();
+        assert!(seen);
+        assert_eq!(settings_presence(seen, Some(true)), Some(true));
+        assert_eq!(settings_presence(seen, None), None);
+    }
+
+    #[test]
+    fn only_an_interactive_move_of_this_panel_disables_following() {
+        use nsh_platform_macos::objc2_app_kit::NSWindowDidMoveNotification;
+        let panel = NSObject::new();
+        let other = NSObject::new();
+        let moved = Rc::new(std::cell::Cell::new(false));
+        let observer = observe_interactive_move(&panel, moved.clone());
+        let center = NSNotificationCenter::defaultCenter();
+        // SAFETY: notifications and registration are synchronous on this test thread.
+        unsafe {
+            center.postNotificationName_object(NSWindowDidMoveNotification, Some(&panel));
+            center.postNotificationName_object(NSWindowWillMoveNotification, Some(&other));
+            assert!(!moved.get());
+            center.postNotificationName_object(NSWindowWillMoveNotification, Some(&panel));
+            center.removeObserver(observer.as_ref());
+        }
+        assert!(moved.get());
     }
 }

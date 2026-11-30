@@ -332,6 +332,7 @@ pub(super) fn same_tool_contract(
 pub(super) struct BoundStepTools {
     pub(super) definitions: Vec<maka_agent_facts::tools::ToolDefinition>,
     pub(super) catalog: maka_tools::ToolCatalog,
+    pub(super) config: maka_agent_api::session::ResolvedConfiguration,
 }
 
 #[expect(
@@ -462,7 +463,7 @@ impl NativeDriver {
         let execution = self.access.execution().clone();
         let custody = self.access.custody().clone();
         let cancellation = self.cancellation.clone();
-        let cwd = current.workspace.path;
+        let cwd = current.workspace.path.clone();
         let original = self.workers.spawn(async move {
             availability
                 .capture(Some(model), execution, Some(custody), cwd, cancellation)
@@ -472,7 +473,6 @@ impl NativeDriver {
             .await
             .map_err(|error| RunError::Internal(error.to_string()))?
             .map_err(RunError::Tool)?;
-        self.access.live_configuration().await?;
         let catalog = bound.all();
         let (mut definitions, top_level) = match &self.backend {
             NativeBackend::Model {
@@ -492,6 +492,7 @@ impl NativeDriver {
         Ok(BoundStepTools {
             definitions,
             catalog,
+            config: current,
         })
     }
 
@@ -505,6 +506,69 @@ impl NativeDriver {
             .lock()
             .map_err(|_| RunError::Internal("bound step tools lock poisoned".into()))? =
             Some((step, catalog));
+        Ok(())
+    }
+
+    pub(super) fn installed_step_tools(&self, step: StepId) -> Option<maka_tools::ToolCatalog> {
+        self.step_tools.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(installed, _)| *installed == step)
+                .map(|(_, catalog)| catalog.clone())
+        })
+    }
+
+    pub(super) async fn validate_cached_step_catalog(
+        &self,
+        request: &RequestSpec,
+        surface: &maka_agent_facts::composition::CompositionSurface,
+        tool_contracts: &BTreeMap<String, String>,
+        bound_catalog: &maka_tools::ToolCatalog,
+        current: &maka_agent_api::session::ResolvedConfiguration,
+    ) -> Result<(), RunError> {
+        validate_tool_digest(request, surface)?;
+        let code = matches!(&self.backend, NativeBackend::Model { cells: Some(_), .. });
+        let (mcp, mode) = self.access.current_model_tools(&current.workspace)?;
+        let selection = self
+            .owner
+            .selection_snapshot(
+                &self.state,
+                self.access.execution().run_id,
+                &self.access.spec().tool_selection,
+            )
+            .await?;
+        let _ = self.access.validate_model_tools_with_contracts(
+            surface,
+            &selection,
+            &self.catalog,
+            bound_catalog,
+            &mcp,
+            mode,
+            current,
+            tool_contracts,
+        )?;
+        for original in &surface.tools {
+            if code || original.name == maka_tools::availability::SEARCH {
+                let actual = match original.name.as_str() {
+                    "exec" | "wait" | maka_tools::availability::SEARCH => Some(original.as_ref()),
+                    _ => bound_catalog
+                        .definitions()
+                        .find(|tool| tool.name == original.name),
+                }
+                .ok_or_else(|| {
+                    source_authority_changed(format!(
+                        "selected control {} is unavailable",
+                        original.name
+                    ))
+                })?;
+                if !same_tool_contract(original, actual) {
+                    return Err(source_authority_changed(format!(
+                        "selected control {} contract changed",
+                        original.name
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -538,8 +602,24 @@ impl NativeDriver {
         let code = matches!(&self.backend, NativeBackend::Model { cells: Some(_), .. });
         let current = self.access.live_configuration().await?;
         let (mcp, mode) = self.access.current_model_tools(&current.workspace)?;
+        let selection = self
+            .owner
+            .selection_snapshot(
+                &self.state,
+                self.access.execution().run_id,
+                &self.access.spec().tool_selection,
+            )
+            .await?;
         self.access
-            .validate_model_tools(request, &surface, &self.catalog, &bound.catalog, &mcp, mode)
+            .validate_model_tools(
+                request,
+                &surface,
+                &selection,
+                &self.catalog,
+                &bound.catalog,
+                &mcp,
+                mode,
+            )
             .await?;
         for original in &surface.tools {
             if code || original.name == maka_tools::availability::SEARCH {
@@ -904,6 +984,9 @@ impl DriverPorts for NativeDriver {
         self.run_cells()
             .map(|cells| cells.clone() as Arc<dyn CellPorts>)
     }
+    fn direct_tool_batching(&self) -> bool {
+        matches!(self.backend, NativeBackend::Model { cells: None, .. })
+    }
     fn now(&self) -> UnixMillis {
         UnixMillis(now().try_into().expect("Unix milliseconds"))
     }
@@ -924,7 +1007,17 @@ impl DriverPorts for NativeDriver {
             let worker = self.clone();
             let mut handle = AbortOnDrop(self.workers.spawn(async move {
                 worker.access.live_configuration().await?;
-                worker.model()?.prepare_step(&view, mode, &worker).await
+                use super::driver_model::PrepareStepFor;
+                let target = match mode {
+                    Preparation::Initial | Preparation::ToolContinuation { .. } => {
+                        PrepareStepFor::Dispatch
+                    }
+                    _ => PrepareStepFor::Publication,
+                };
+                worker
+                    .model()?
+                    .prepare_step(&view, mode, &worker, target)
+                    .await
             }));
             (&mut handle.0).await.map_err(|error| {
                 if error.is_cancelled() {
@@ -982,8 +1075,7 @@ impl DriverPorts for NativeDriver {
         &self,
         run: RunId,
         attempt: ModelAttemptId,
-        request: RequestSpec,
-        bytes: Vec<u8>,
+        input: AdmittedModelInput,
         witness: maka_agent_engine::ModelWitness,
     ) -> BoxFuture<'_, Result<ModelConnection, RunError>> {
         Box::pin(async move {
@@ -992,7 +1084,7 @@ impl DriverPorts for NativeDriver {
                 &self.owner,
                 &view,
                 attempt,
-                &request,
+                &input.request,
             )?;
             let writer = self.owner.store.data_writer_for_work(
                 self.access.custody().as_ref(),
@@ -1000,7 +1092,7 @@ impl DriverPorts for NativeDriver {
             )?;
             let witness = witness.with_data_writer(writer)?;
             self.model()?
-                .start_model(&view, attempt, request, bytes, witness, self)
+                .start_model(&view, attempt, input, witness, self)
                 .await
         })
     }
@@ -1097,6 +1189,107 @@ impl DriverPorts for NativeDriver {
                 },
                 contents: vec![input],
             })
+        })
+    }
+    fn prevalidate_decided_tool<'a>(
+        &'a self,
+        view: &'a RunView,
+        tool: &'a Tool,
+        decision: &'a PreparedDecision,
+    ) -> BoxFuture<'a, Result<Option<maka_agent_engine::ports::PrevalidatedTool>, RunError>> {
+        Box::pin(async move {
+            use maka_agent_engine::ports::PrevalidatedTool;
+            let ToolDecision::Approved {
+                input,
+                resources,
+                approval: None,
+                semantics,
+                ..
+            } = &decision.decision
+            else {
+                return Ok(None);
+            };
+            self.owner
+                .require_execution(&self.access.execution().session_id)
+                .await
+                .map_err(RunError::InvalidInput)?;
+            let configuration = match self.access.live_configuration().await {
+                Ok(configuration) => configuration,
+                Err(error) => {
+                    return Ok(Some(PrevalidatedTool::Denied(
+                        ToolRejection::PolicyDenied {
+                            message: error.to_string(),
+                        },
+                    )));
+                }
+            };
+            let virtual_cell = matches!(tool.call.name.as_str(), "exec" | "wait")
+                && matches!(&self.backend, NativeBackend::Model { cells: Some(_), .. });
+            let discovery = view.spec.tool_discovery
+                && tool.call.name == maka_tools::availability::SEARCH
+                && matches!(&self.backend, NativeBackend::Model { .. });
+            if !virtual_cell
+                && !discovery
+                && configuration
+                    .tools
+                    .as_ref()
+                    .is_some_and(|names| !names.contains(&tool.call.name))
+            {
+                return Ok(Some(PrevalidatedTool::Denied(
+                    ToolRejection::PolicyDenied {
+                        message: "tool is outside current selection".into(),
+                    },
+                )));
+            }
+            if resources
+                .iter()
+                .any(|resource| matches!(resource, ResourceRecovery::Unavailable { .. }))
+            {
+                return Ok(Some(PrevalidatedTool::Blocked(
+                    BlockerKind::ResourcesUnavailable {
+                        tool: tool.key.clone(),
+                    },
+                )));
+            }
+            let Some(bytes) = decision
+                .contents
+                .iter()
+                .find(|blob| blob.reference() == input)
+                .and_then(|blob| blob.memory_bytes())
+            else {
+                return Ok(None);
+            };
+            let saved: serde_json::Value = serde_json::from_slice(bytes).map_err(RunError::Json)?;
+            if tool.call.input.as_json() != Some(&saved) {
+                return Ok(Some(PrevalidatedTool::Denied(
+                    ToolRejection::PolicyDenied {
+                        message: "tool input differs from its decided input".into(),
+                    },
+                )));
+            }
+            {
+                let prepared_map = self.prepared.lock().await;
+                let Some(prepared) = prepared_map.get(&tool_key(&tool.key)) else {
+                    return Ok(None);
+                };
+                if prepared.tool.semantics != *semantics || prepared.tool.approval_id().is_some() {
+                    return Ok(None);
+                }
+            }
+            let mut prospective = tool.clone();
+            prospective.decision = Some(decision.decision.clone());
+            match self
+                .original_effects
+                .lookup_prospective_operation(prospective)
+                .await
+            {
+                Ok(OriginalLookup::Absent) => Ok(Some(PrevalidatedTool::Allowed)),
+                Ok(OriginalLookup::Found(_)) => Ok(Some(PrevalidatedTool::Found)),
+                Ok(OriginalLookup::Blocked(reason)) => {
+                    Ok(Some(PrevalidatedTool::LookupBlocked(reason)))
+                }
+                Err(error) => Err(error),
+            }
         })
     }
     fn validate_tool<'a>(

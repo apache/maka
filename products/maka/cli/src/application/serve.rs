@@ -105,6 +105,7 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
                 },
                 Options {
                     lifecycle_mode: LifecycleMode::Service,
+                    request_permission: Some(maka_computer_use::system_permission::request),
                     ..Default::default()
                 },
             )

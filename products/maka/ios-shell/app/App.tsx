@@ -84,7 +84,12 @@ import {
 } from './state/hostPool';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
-import { findScopedSession, startSessionsStore, type ScopedSession } from './state/sessions';
+import {
+  catalogHeadDeferred,
+  findScopedSession,
+  startSessionsStore,
+  type ScopedSession,
+} from './state/sessions';
 import { type } from './theme/tokens';
 import { BannerNotice } from './ui';
 
@@ -240,18 +245,23 @@ function MainTabShell() {
         .session,
     );
 
+  let openRequest = 0;
   const openConversation = (
     rootId: string,
     sessionId: string,
     hostName: string,
     known: ScopedSession | undefined,
     pending?: InboxRoute,
+    stillSelected?: () => boolean,
   ) => {
+    const request = ++openRequest;
     const routes = chatsNav.routes();
     const inboxRoutes = pending ? inboxNav.routes() : undefined;
     const tab = tabEpoch;
     const generation = activeHostInfo(rootId)?.generation;
     const current = () =>
+      request === openRequest &&
+      (!stillSelected || stillSelected()) &&
       tab === tabEpoch &&
       chatsNav.routes() === routes &&
       (!inboxRoutes ||
@@ -261,7 +271,10 @@ function MainTabShell() {
       activeHostInfo(rootId)?.generation === generation;
     if (!current()) return;
     void (async () => {
-      const item = known ?? (await observeSession(rootId, sessionId, hostName));
+      const item =
+        known && (generation == null || !catalogHeadDeferred(rootId))
+          ? known
+          : await observeSession(rootId, sessionId, hostName);
       if (!current()) return;
       let main: ScopedSession | undefined;
       const branch = item.session.branch;
@@ -325,8 +338,7 @@ function MainTabShell() {
                       void sendDraft(
                         rootId,
                         session.id,
-                        false,
-                        async () => observed.session.backend ?? observed.rememberedBackend ?? null,
+                        observed.session.backend ?? observed.rememberedBackend ?? null,
                       );
                       if (chatsNav.routes().at(-1) === route)
                         chatsNav.replace(
@@ -341,10 +353,26 @@ function MainTabShell() {
               return (
                 <ChatScreen
                   item={route.item}
+                  backToChat={chatsNav.routes().indexOf(route) > 1}
                   mainChat={route.main}
                   onBack={() => chatsNav.pop()}
                   active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
                   onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
+                  onFamily={(target) => {
+                    const { rootId, hostName } = route.item;
+                    if (target.kind === 'parent')
+                      openConversation(
+                        rootId,
+                        target.id,
+                        hostName,
+                        findScopedSession(rootId, target.id),
+                      );
+                    else
+                      chatsNav.push({
+                        name: 'chat',
+                        item: scoped(rootId, hostName, target.session),
+                      });
+                  }}
                   onOpenSideQuestion={(main, session) => chatsNav.push(wireSide(main, session))}
                   onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
                 />
@@ -374,8 +402,15 @@ function MainTabShell() {
             }
             return (
               <ChatListScreen
-                onOpenSession={(item) =>
-                  openConversation(item.rootId, item.session.id, item.hostName, item)
+                onOpenSession={(item, stillSelected) =>
+                  openConversation(
+                    item.rootId,
+                    item.session.id,
+                    item.hostName,
+                    item,
+                    undefined,
+                    stillSelected,
+                  )
                 }
               />
             );
@@ -662,89 +697,85 @@ function MainTabShell() {
         </NavStack>
       </View>
 
-      <If
-        when={
-          (activeTab() === 0 && chatsNav.routes().length === 1) ||
-          (activeTab() === 1 && inboxNav.routes().length === 1) ||
-          (activeTab() === 2 && settingsNav.routes().length === 1)
-        }
-      >
-        {/* Native iOS UITabBar (Liquid Glass on iOS 26+) */}
+      {/* The visible UIKit stack owns the bar’s visibility; keep the bar mounted. */}
+      {isAvailable ? (
+        <TabBar
+          testID="main-tab-bar"
+          items={tabItems()}
+          selectedIndex={activeTab()}
+          onChange={({ index }) => handleTabChange(index)}
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            bottom: 0,
+          }}
+        />
+      ) : (
         <If
-          when={isAvailable}
-          else={
-            <View
-              testID="main-tab-bar"
-              style={{
-                position: 'absolute',
-                left: 0,
-                right: 0,
-                bottom: 0,
-                height: 54,
-                backgroundColor: token('surface'),
-                borderTopWidth: 0.5,
-                borderTopColor: token('separator'),
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-around',
-              }}
-            >
-              <Each of={tabItems()} key={(item) => item.title}>
-                {(item, index) => (
-                  <View
-                    role="button"
-                    accessibilityLabel={item().title}
-                    onPress={() => handleTabChange(index())}
-                    style={{
-                      flex: 1,
-                      minHeight: 44,
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      flexDirection: 'row',
-                      gap: 4,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        ...type.footnote,
-                        fontWeight: activeTab() === index() ? '600' : '400',
-                        color:
-                          activeTab() === index() ? token('primary') : token('muted-foreground'),
-                      }}
-                    >
-                      {item().title}
-                    </Text>
-                    <If when={item().badge}>
-                      <Text
-                        style={{
-                          ...type.caption,
-                          fontWeight: '700',
-                          color: token('primary'),
-                        }}
-                      >
-                        {item().badge}
-                      </Text>
-                    </If>
-                  </View>
-                )}
-              </Each>
-            </View>
+          when={
+            (activeTab() === 0 && chatsNav.routes().length === 1) ||
+            (activeTab() === 1 && inboxNav.routes().length === 1) ||
+            (activeTab() === 2 && settingsNav.routes().length === 1)
           }
         >
-          <TabBar
+          <View
             testID="main-tab-bar"
-            items={tabItems()}
-            selectedIndex={activeTab()}
-            onChange={({ index }) => handleTabChange(index)}
             style={{
               position: 'absolute',
               left: 0,
               right: 0,
               bottom: 0,
+              height: 54,
+              backgroundColor: token('surface'),
+              borderTopWidth: 0.5,
+              borderTopColor: token('separator'),
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-around',
             }}
-          />
+          >
+            <Each of={tabItems()} key={(item) => item.title}>
+              {(item, index) => (
+                <View
+                  role="button"
+                  accessibilityLabel={item().title}
+                  onPress={() => handleTabChange(index())}
+                  style={{
+                    flex: 1,
+                    minHeight: 44,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexDirection: 'row',
+                    gap: 4,
+                  }}
+                >
+                  <Text
+                    style={{
+                      ...type.footnote,
+                      fontWeight: activeTab() === index() ? '600' : '400',
+                      color: activeTab() === index() ? token('primary') : token('muted-foreground'),
+                    }}
+                  >
+                    {item().title}
+                  </Text>
+                  <If when={item().badge}>
+                    <Text
+                      style={{
+                        ...type.caption,
+                        fontWeight: '700',
+                        color: token('primary'),
+                      }}
+                    >
+                      {item().badge}
+                    </Text>
+                  </If>
+                </View>
+              )}
+            </Each>
+          </View>
         </If>
-      </If>
+      )}
     </View>
   );
 }

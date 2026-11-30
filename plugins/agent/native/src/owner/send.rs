@@ -19,7 +19,7 @@
 
 use super::*;
 use crate::executor::ActiveDelivery;
-use maka_agent_facts::durable::{BackendSpec, ExecutionIdentity, UnixMillis};
+use maka_agent_facts::durable::{BackendSpec, UnixMillis};
 use maka_agent_state::queue::{
     Followup, Placement as QueuePlacement, PreparedEnqueue, QueueCommand, QueueEdit,
 };
@@ -443,8 +443,7 @@ impl Owner {
         operation: &maka_plugin_core::operation::RecoveryRef,
         target: &str,
     ) -> String {
-        let target = hex::encode(Sha256::digest(target.as_bytes()));
-        format!("{}_{}", self.operation_id(operation), &target[..16])
+        maka_operation_id::agent_send_key(&self.operation_id(operation), target)
     }
 
     pub(super) async fn prepare_agent_send(
@@ -535,9 +534,21 @@ impl Owner {
         } else {
             latest.filter(|view| view.terminal.is_none())
         };
-        let active_delivery = match (&active, delivery, handoff) {
+        let active_delivery = match (&active, delivery, &handoff) {
             (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
             _ => ActiveDelivery::Queue,
+        };
+        // A later Run captures its own memory projection. Steering cannot change
+        // the active Run's projection, even when it falls back to a followup.
+        let queued_eligibility = if origin.is_none()
+            && matches!(
+                parent.identity,
+                maka_capabilities::call::Identity::Native
+                    | maka_capabilities::call::Identity::Remote { .. }
+            ) {
+            maka_agent_facts::memory::MemoryAdmission::Disabled
+        } else {
+            maka_agent_facts::memory::MemoryAdmission::Excluded
         };
         let mut backend = backend;
         let followup = active.as_ref().map(|view| {
@@ -565,12 +576,6 @@ impl Owner {
         } else {
             PinCapture::NewRun
         };
-        let user_message = origin.is_none()
-            && matches!(
-                parent.identity,
-                maka_capabilities::call::Identity::Native
-                    | maka_capabilities::call::Identity::Remote { .. }
-            );
         let mut basis = match self
             .capture_current_run(&id, backend, operation.fingerprint.clone(), pins, parent)
             .await
@@ -588,26 +593,14 @@ impl Owner {
             }
             Err(error) => return Err(error.into()),
         };
-        // A queued spec records the submitter's eligibility. Mutable session
-        // settings and the projection are selected when it starts a Run.
-        let queued_eligibility = if user_message {
-            maka_agent_facts::memory::MemoryAdmission::Disabled
-        } else {
-            maka_agent_facts::memory::MemoryAdmission::Excluded
-        };
-        if let (Some(view), ActiveDelivery::Steer) = (&active, active_delivery) {
+        if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
             basis.memory_admission = queued_eligibility;
-            let execution = ExecutionIdentity {
-                session_id: id.clone(),
-                turn_id: view.spec.turn_id.clone(),
-                run_id: view.run,
-            };
             return self
                 .steer_message(
                     unprepared,
                     origin,
                     key,
-                    &execution,
+                    view,
                     &basis,
                     operation,
                     parent,
@@ -649,7 +642,7 @@ impl Owner {
         let source = RootSourceMessage {
             message: DeliveredMessage {
                 origin,
-                message_id: format!("m_{key}"),
+                message_id: maka_operation_id::message_id(key),
                 submitted_content_digest: unprepared.content_digest().map_err(|e| e.to_string())?,
                 content: message,
             },
@@ -668,7 +661,7 @@ impl Owner {
         };
         let message_id = source.message.message_id.clone();
         let (request, contents) = self
-            .freeze_request(&id, source, &basis, required_tools, key, operation, parent)
+            .freeze_request(&id, source, &basis, required_tools, key, parent)
             .await?;
         let revision = self
             .durable

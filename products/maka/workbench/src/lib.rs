@@ -26,6 +26,7 @@ mod clipboard;
 mod composer_input;
 pub mod host;
 mod live_image;
+mod locales;
 pub mod reload;
 
 use nsh_engine::{Bundle, Capabilities, EngineConfig, Limits, Policy};
@@ -49,9 +50,15 @@ pub struct UiScale {
     pub current: Box<dyn Fn() -> Result<f32, String> + Send + Sync>,
 }
 
+pub const MERMAID_CHUNK_ID: &str = "maka-mermaid.js";
+
 fn bundle_source(frame: &[u8]) -> String {
     String::from_utf8(zstd::decode_all(frame).expect("bundled UI frame"))
         .expect("bundled UI source")
+}
+
+pub fn mermaid_chunk_source() -> String {
+    bundle_source(include_bytes!(concat!(env!("OUT_DIR"), "/mermaid.js.zst")))
 }
 
 /// The common loader for trusted UI packages, without a product root or assets.
@@ -73,6 +80,7 @@ fn system_permission_bundle() -> Bundle {
     let mut capabilities = Capabilities::all();
     capabilities.host = vec![
         "computerPermissions.close".into(),
+        "permissionGuide.reveal".into(),
         "appearance.textSize".into(),
     ];
     Bundle::source(bundle_source(include_bytes!(concat!(
@@ -119,6 +127,17 @@ mod tests {
         pub fn system_locale(&self) -> String {
             "en".into()
         }
+
+        pub fn dictation_storage_prefix(&self) -> String {
+            "test:".into()
+        }
+    }
+
+    #[test]
+    fn permission_guide_may_reveal_its_application() {
+        let access = super::system_permission_bundle().policy.access();
+        assert!(nsh_core::host_channel::check_call(&access, "permissionGuide.reveal").is_ok());
+        assert!(nsh_core::host_channel::check_call(&access, "workspace.chooseFolder").is_err());
     }
 
     fn fixture(entry: &str) -> nsh_testing::Headless {
@@ -506,6 +525,76 @@ mod tests {
             native_focus_scopes,
             Environment::default().idiom,
         )
+    }
+
+    #[test]
+    fn permission_settings_show_only_local_actions_for_a_remote_host() {
+        let mut app = headless_fixture(
+            "tests/fixtures/permission-settings.tsx",
+            Size::new(px(760.0), px(1200.0)),
+            false,
+        );
+        app.wait_for("text:Connected to a remote device.").unwrap();
+        app.wait_for("text:Maka Dev").unwrap();
+        app.wait_for("text:/Maka Dev[.]app$/").unwrap();
+        assert_eq!(
+            app.screen().count("role:button[Show in Finder]").unwrap(),
+            1
+        );
+        app.wait_for("role:button[Allow · Microphone]").unwrap();
+        app.wait_for("text:Remote Host").unwrap();
+        app.wait_for("text:Allowed").unwrap();
+        let screen = app.screen();
+        let bounds = |selector| screen.layout(selector).unwrap().unwrap().bounds;
+        let allow = bounds("role:button[Allow · Microphone]");
+        let allowed = bounds("text:Allowed");
+        let microphone_settings = bounds("role:button[Open Microphone settings…]");
+        let accessibility_settings = bounds("role:button[Open Accessibility settings…]");
+        assert!((allow.right().0 - allowed.right().0).abs() <= 1.0);
+        assert!((allow.center().y.0 - microphone_settings.center().y.0).abs() <= 1.0);
+        assert!((allowed.center().y.0 - accessibility_settings.center().y.0).abs() <= 1.0);
+        assert!((0.0..=8.0).contains(&(microphone_settings.origin.x.0 - allow.right().0)));
+        assert_eq!(
+            microphone_settings.origin.x,
+            accessibility_settings.origin.x
+        );
+
+        assert_eq!(app.screen().count("text:Not enabled yet").unwrap(), 1);
+        app.wait_for("text:Restart Remote Host on the remote device, then check again.")
+            .unwrap();
+        app.press("role:button[Check again]").unwrap();
+        app.wait_for("text:Restart Remote Host on the remote device, then check again.")
+            .unwrap();
+        assert_eq!(
+            app.screen().count("text:Check in System Settings").unwrap(),
+            0
+        );
+        assert_eq!(
+            app.screen()
+                .count("role:button[Open Accessibility settings…]")
+                .unwrap(),
+            1
+        );
+        app.press("role:button[Allow · Microphone]").unwrap();
+        app.wait_for("text:Denied").unwrap();
+        assert_eq!(
+            app.screen()
+                .count("role:button[Allow · Microphone]")
+                .unwrap(),
+            0
+        );
+        app.press("role:button[Open Screen & System Audio Recording settings…]")
+            .unwrap();
+        app.wait_for("role:button[Restart Maka Dev]").unwrap();
+        app.press("role:button[Restart Maka Dev]").unwrap();
+        app.wait_for(
+            "text:Maka could not restart. Finish any pending quit or update, then try again.",
+        )
+        .unwrap();
+        app.press("role:button[Open Full disk access settings…]")
+            .unwrap();
+        app.wait_for("text:Open System Settings → Privacy & Security → Full disk access.")
+            .unwrap();
     }
 
     #[test]
@@ -2213,6 +2302,59 @@ mod tests {
     }
 
     #[test]
+    fn models_settings_brand_marks_rasterize_at_menu_size() {
+        #[derive(serde::Deserialize)]
+        struct Mark {
+            template: bool,
+            svg: String,
+        }
+        fn luminance(color: [f64; 3]) -> f64 {
+            let [r, g, b] = color.map(|value| {
+                let c = value / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        let marks: std::collections::BTreeMap<String, Mark> =
+            serde_json::from_str(include_str!("../app/brandMarks.json")).unwrap();
+        for (name, mark) in marks {
+            let raster = nsh_core::svg::rasterize(mark.svg.as_bytes(), 16)
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            for (background, foreground) in [
+                ([245.0, 245.0, 246.0], [28.0, 29.0, 31.0]),
+                ([32.0, 33.0, 35.0], [240.0, 241.0, 243.0]),
+            ] {
+                let surface = luminance(background) + 0.05;
+                let visible = raster
+                    .pixels
+                    .chunks_exact(4)
+                    .filter(|rgba| {
+                        let alpha = f64::from(rgba[3]) / 255.0;
+                        let color = std::array::from_fn(|i| {
+                            let paint = if mark.template {
+                                foreground[i] * alpha
+                            } else {
+                                f64::from(rgba[i])
+                            };
+                            paint + background[i] * (1.0 - alpha)
+                        });
+                        let ink = luminance(color) + 0.05;
+                        ink.max(surface) / ink.min(surface) >= 3.0
+                    })
+                    .count();
+                assert!(
+                    visible >= 8,
+                    "{name}: only {visible} contrasting pixels on {background:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn models_settings_unifies_sources_without_inline_layout_jumps() {
         let mut app = fixture("models-settings.tsx");
         app.set_viewport(Size::new(px(1040.0), px(900.0))).unwrap();
@@ -2237,6 +2379,29 @@ mod tests {
                 .checked,
             Some(nsh_core::Checked::False)
         );
+        for selector in [
+            "label:Edit connection OpenAI",
+            "role:switch[Codex]",
+            "role:switch[Claude Code]",
+        ] {
+            let screen = app.screen();
+            let center_y = screen
+                .layout(selector)
+                .unwrap()
+                .unwrap()
+                .bounds
+                .center()
+                .y
+                .0;
+            assert!(
+                screen.layout_nodes().iter().any(|node| {
+                    node.kind == nsh_core::ViewKind::Image
+                        && node.bounds.size == Size::new(px(18.0), px(18.0))
+                        && (node.bounds.center().y.0 - center_y).abs() < 1.0
+                }),
+                "missing brand image alongside {selector}"
+            );
+        }
         assert!(
             !app.screen()
                 .matches("label:Checking external agents…")
@@ -2292,6 +2457,16 @@ mod tests {
         app.wait_for("text:Save or discard the connection changes before editing models.")
             .unwrap();
         assert_eq!(y_of(&app, "label:Edit model gpt-4.1"), model_row_y);
+        app.press("label:Back to app").unwrap();
+        app.wait_for("role:alertdialog[Discard unsaved changes?]")
+            .unwrap();
+        app.press_key("escape").unwrap();
+        app.next_frame(std::time::Duration::from_secs(1)).unwrap();
+        app.press_key("x").unwrap();
+        assert_eq!(
+            app.screen().input_text("label:API key").unwrap().as_deref(),
+            Some("sk-testx")
+        );
         app.press("label:Discard changes and reload").unwrap();
         app.wait_for("label:Edit model gpt-4.1").unwrap();
 
@@ -2521,6 +2696,144 @@ mod tests {
     }
 
     #[test]
+    fn quick_settings_navigates_tools_and_commands_and_restores_the_tool() {
+        let mut app = fixture("quick-settings.tsx");
+        app.wait_for("text:Alpha").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Beta One").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.press_key("z").unwrap();
+        app.wait_for("text:z").unwrap();
+        app.press_key("escape").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:Gamma").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Beta Two").unwrap();
+    }
+
+    #[test]
+    fn launcher_filters_selected_actions_and_restores_the_query() {
+        let mut app = fixture("quick-settings.tsx");
+        app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();
+        app.press_key("f8").unwrap();
+        app.wait_for("label:Search tools or ask Maka").unwrap();
+        app.press_key("up").unwrap();
+        app.wait_for("text:remembered").unwrap();
+        app.press_key("down").unwrap();
+        app.type_text("label:Search tools or ask Maka", "Alpha")
+            .unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.wait_for("label:Alpha settings").unwrap();
+        app.wait_for("label:Search tools or ask Maka").unwrap();
+        app.press_key("s").unwrap();
+        app.wait_for("label:Alpha settings").unwrap();
+        assert!(!app.screen().matches("role:menuitem[Open]").unwrap());
+        app.press_key("mod+1").unwrap();
+        app.wait_for("label:Search actions").unwrap();
+        app.press_key("mod+2").unwrap();
+        app.wait_for("text:Alpha plugin preferences").unwrap();
+        app.wait_for("text:Alpha One").unwrap();
+        app.wait_for("text:Alpha Two").unwrap();
+        app.press_key("escape").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("up").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Alpha plugin preferences").unwrap();
+        app.press_key("escape").unwrap();
+        app.press_key("x").unwrap();
+        app.wait_for("text:Alphax").unwrap();
+        app.press_key("backspace").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.compose("label:Search actions", "she").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("enter").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("label:Search actions").unwrap();
+        app.compose("label:Search actions", "").unwrap();
+        app.type_text("label:Search actions", "找不到").unwrap();
+        app.wait_for("text:No matches.").unwrap();
+        app.press_key("enter").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:AlphaTwo").unwrap();
+        app.press_key("x").unwrap();
+        app.wait_for("text:Alphax").unwrap();
+    }
+
+    #[test]
+    fn quick_question_menu_keeps_the_followup_draft() {
+        let mut app = fixture("quick-settings.tsx");
+        app.wait_for("label:Alpha").unwrap();
+        app.press_key("f9").unwrap();
+        app.wait_for("label:Quick question").unwrap();
+        app.type_text("label:Quick question", "draft").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.wait_for("text:Continue as a conversation").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:draft").unwrap();
+        app.press_key("mod+k").unwrap();
+        app.press("text:Continue as a conversation").unwrap();
+        app.wait_for("text:Promoted").unwrap();
+    }
+
+    #[test]
+    fn web_search_footer_saves_and_discards_in_place() {
+        let mut app = fixture("web-search-settings.tsx");
+        app.set_viewport(Size::new(px(960.0), px(700.0))).unwrap();
+        let toggle = "role:switch[Web tools]";
+        let save = "role:button[Save web search settings]";
+        let discard = "role:button[Discard changes to Web search settings]";
+        app.wait_for(toggle).unwrap();
+        app.press(toggle).unwrap();
+        app.press(save).unwrap();
+        assert!(app.settle());
+        assert!(!app.screen().matches(save).unwrap());
+        app.press(toggle).unwrap();
+        app.press(discard).unwrap();
+        assert!(app.settle());
+        assert_eq!(
+            app.screen().accessibility_state(toggle).unwrap().checked,
+            Some(nsh_core::Checked::False)
+        );
+        assert!(!app.screen().matches(discard).unwrap());
+        assert!(!app.screen().matches("role:alertdialog").unwrap());
+    }
+
+    #[test]
+    fn settings_search_protects_drafts_and_opens_a_result_from_the_keyboard() {
+        let mut app = fixture("models-settings.tsx");
+        app.set_viewport(Size::new(px(1040.0), px(900.0))).unwrap();
+        app.wait_for("label:Checking external agents…").unwrap();
+        app.press_key("f7").unwrap();
+        app.wait_for("label:Edit connection OpenAI").unwrap();
+        app.press("label:Edit connection OpenAI").unwrap();
+        app.wait_for("label:Edit model gpt-4.1").unwrap();
+        app.press("label:Edit model gpt-4.1").unwrap();
+        app.wait_for("role:switch[Use provider reasoning efforts]")
+            .unwrap();
+        app.press("role:switch[Use provider reasoning efforts]")
+            .unwrap();
+        app.set_viewport(Size::new(px(1040.0), px(280.0))).unwrap();
+        app.type_text("label:Search settings", "外部代理").unwrap();
+        app.wait_for("text:Models › External agents").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:Discard unsaved changes?").unwrap();
+        app.press("text:Discard changes").unwrap();
+        app.wait_for("id:settings-highlight-external-agents")
+            .unwrap();
+        app.type_text("label:Search settings", "xxxxx").unwrap();
+        app.wait_for("text:No matching settings").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("label:Search settings").unwrap();
+        assert!(!app.screen().matches("text:No matching settings").unwrap());
+    }
+
+    #[test]
     fn settings_page_shell_navigation_and_terminal_folding() {
         let mut app = fixture("models-settings.tsx");
         app.set_viewport(Size::new(px(1120.0), px(900.0))).unwrap();
@@ -2549,16 +2862,38 @@ mod tests {
         app.press("role:switch[Use provider reasoning efforts]")
             .unwrap();
         app.wait_for("label:Support effort high").unwrap();
+        let effort = app.screen().id("label:Support effort high").unwrap();
         app.press_key("escape").unwrap();
-        app.wait_for("text:Discard unsaved changes?").unwrap();
+        app.wait_for("role:alertdialog[Discard unsaved changes?] >> role:button[Keep editing]")
+            .unwrap();
         app.press_key("escape").unwrap();
+        assert!(app.settle());
+        assert!(!app.screen().matches("role:alertdialog").unwrap());
         app.wait_for("label:Support effort high").unwrap();
+        assert_eq!(
+            app.screen().id("label:Support effort high").unwrap(),
+            effort
+        );
         assert_eq!(
             app.screen()
                 .accessibility_state("role:switch[Use provider reasoning efforts]")
                 .unwrap()
                 .checked,
             Some(nsh_core::Checked::False)
+        );
+
+        // Two Tab presses return to the safe action in the two-button dialog.
+        app.press_key("escape").unwrap();
+        app.wait_for("role:alertdialog[Discard unsaved changes?]")
+            .unwrap();
+        app.press_key("tab").unwrap();
+        app.press_key("tab").unwrap();
+        app.press_key("enter").unwrap();
+        assert!(app.settle());
+        assert!(!app.screen().matches("role:alertdialog").unwrap());
+        assert_eq!(
+            app.screen().id("label:Support effort high").unwrap(),
+            effort
         );
 
         // Back to app while dirty also protects unsaved edits before leaving Settings.
@@ -2596,7 +2931,9 @@ mod tests {
         let back = bounds_of(&tui, "label:Back to app");
         let section = bounds_of(&tui, "label:Settings section Models");
         let content = bounds_of(&tui, "label:Edit connection OpenAI");
+        let search = bounds_of(&tui, "label:Search settings");
         assert!(back.origin.x + back.size.width <= section.origin.x);
+        assert!(section.origin.y + section.size.height <= search.origin.y);
         assert!(back.origin.y + back.size.height <= content.origin.y);
         assert!(section.origin.y + section.size.height <= content.origin.y);
         tui.press_key("escape").unwrap();
@@ -2843,6 +3180,9 @@ mod tests {
 
 #[cfg(test)]
 mod composer_notices_tests;
+
+#[cfg(test)]
+mod deferred_workspaces_tests;
 
 #[cfg(test)]
 mod desktop_residency_tests;

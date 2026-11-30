@@ -249,6 +249,7 @@ impl SessionHistory {
         if excerpts.is_empty() {
             return Ok(BTreeMap::new());
         }
+        crate::recall::ensure_owner_caught_up(&self.data, &self.namespace.owner).await?;
         self.data
             .query(ExcerptOffsets(self.namespace.owner.clone(), excerpts))
             .await

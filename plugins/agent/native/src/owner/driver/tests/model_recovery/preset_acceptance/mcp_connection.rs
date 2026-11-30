@@ -960,7 +960,10 @@ fn read_json_file(path: &Path) -> TestResult<Value> {
     Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
 }
 
-async fn await_service_approval(client: &HostClient, session: &str) -> TestResult<Value> {
+pub(super) async fn await_service_approval(
+    client: &HostClient,
+    session: &str,
+) -> TestResult<Value> {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let pending = call(
@@ -1026,7 +1029,7 @@ async fn verify_approval_source(
     Ok(())
 }
 
-async fn allow_service_approval(
+pub(super) async fn allow_service_approval(
     client: &HostClient,
     session: &str,
     request_id: &str,

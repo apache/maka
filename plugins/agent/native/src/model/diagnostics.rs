@@ -113,13 +113,15 @@ pub(super) fn model(stage: &'static str, error: &ModelError, connection_id: &str
             connection_id,
             "Model dispatch authorization refused"
         ),
-        ModelError::Http { status, .. } => tracing::warn!(
-            stage,
-            cause = "model_http",
-            connection_id,
-            status,
-            "Model preparation failed"
-        ),
+        ModelError::Http { status, .. } | ModelError::RequestEncodingRejected { status, .. } => {
+            tracing::warn!(
+                stage,
+                cause = "model_http",
+                connection_id,
+                status,
+                "Model preparation failed"
+            )
+        }
         ModelError::TimedOut => tracing::warn!(
             stage,
             cause = "model_timed_out",

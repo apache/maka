@@ -25,7 +25,6 @@ use maka_agent_state::{
     queue::{PreparedRequest, RequestId},
 };
 use maka_capabilities::call::Scope;
-use maka_plugin_core::operation::RecoveryRef;
 
 impl Owner {
     pub(super) async fn capture_sandbox(
@@ -55,10 +54,6 @@ impl Owner {
             None => Ok(sandbox),
         }
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Admission captures source content with target-specific identity and original call authority"
-    )]
     pub(super) async fn freeze_request(
         &self,
         session_id: &str,
@@ -66,7 +61,6 @@ impl Owner {
         basis: &CapturedRun,
         required_tools: BTreeSet<String>,
         key: &str,
-        operation: &RecoveryRef,
         parent: &Scope,
     ) -> Result<(PreparedRequest, Vec<ContentBlob>), String> {
         self.freeze_captured_request(
@@ -75,7 +69,7 @@ impl Owner {
             basis,
             required_tools,
             key,
-            Some(operation.fingerprint.clone()),
+            Some(basis.fingerprint.clone()),
             parent,
         )
         .await

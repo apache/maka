@@ -27,6 +27,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { type AnswerSource, AnswerSourceList } from './AnswerSources';
 import { useHost } from './host';
+import type { SessionLink } from './sessionLinks';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText, errorText } from './text';
@@ -82,6 +83,12 @@ export function SessionInspector(props: {
   selectWorktree?(worktreePath: string | null): void;
   sources?(): readonly WorkspaceSourceItem[];
   answerSources(): readonly AnswerSource[];
+  links(): readonly SessionLink[];
+  openSessionLink(
+    target: string,
+    restoreFocus: () => boolean,
+    sourceSessionId: string,
+  ): Promise<void>;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   openChanges?(worktreePath?: string | null): void;
   openFiles?(): void;
@@ -283,6 +290,60 @@ export function SessionInspector(props: {
             {divider()}
           </If>
           {/* 1. Worktree reference & switcher */}
+          <If when={props.links().length > 0}>
+            <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
+              <Text style={sectionTitleStyle}>{tr('Session links')}</Text>
+              <Each of={props.links()} key={(link) => link.key}>
+                {(link) => {
+                  let ref: import('nsh').ViewRef | undefined;
+                  cleanup(() => {
+                    ref = undefined;
+                  });
+                  return (
+                    <Button
+                      ref={(node) => {
+                        ref = node;
+                      }}
+                      role="link"
+                      accessibilityLabel={link().label || link().target}
+                      tooltip={textTooltip(() => link().target)}
+                      onPress={() =>
+                        void props.openSessionLink(
+                          link().target,
+                          () => {
+                            if (!ref) return false;
+                            ref.focus();
+                            return true;
+                          },
+                          link().sessionId,
+                        )
+                      }
+                      style={menuRowStyle()}
+                      hoverStyle={menuRowHoverStyle()}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text
+                          style={[
+                            { ...captionTextStyle, color: C.accentText },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {link().label || link().target}
+                        </Text>
+                        <If when={Boolean(link().label) && link().label !== link().target}>
+                          <Text style={[captionTextStyle, { numberOfLines: 1 }]}>
+                            {link().target}
+                          </Text>
+                        </If>
+                      </View>
+                    </Button>
+                  );
+                }}
+              </Each>
+            </View>
+            {divider()}
+          </If>
           <If when={Boolean(effectivePath())}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 8 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>

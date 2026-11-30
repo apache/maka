@@ -560,6 +560,21 @@ impl Prepared {
         self.0.mount_lease.take()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn spawn_piped(&self) -> std::io::Result<crate::stdio_exec::SpawnedPipe> {
+        use std::os::fd::AsRawFd;
+        let plan = &self.0;
+        let directory = plan.directory.as_ref().map(|dir| dir.file.as_raw_fd());
+        crate::stdio_exec::spawn_piped(
+            &plan.executable,
+            &plan.args,
+            &plan.environment,
+            plan.cwd.captured(),
+            directory,
+            plan.private_stdio,
+        )
+    }
+
     #[cfg(unix)]
     pub(crate) fn isolate_stdio(
         &self,

@@ -119,6 +119,7 @@ test('independent UI bundles retain user choices and restore untouched startup p
   settings.appearance.chooseTheme('dark');
   settings.appearance.choosePreset('paper');
   reads.get('appearance-theme').resolve('light');
+  reads.get('appearance-chat-line-spacing').resolve(null);
   reads.get('appearance-text-size').resolve('1.15');
   reads.get('appearance-tray-icon').resolve('tile');
   reads.get('appearance-look').resolve(JSON.stringify(look.presetLooks.mono));
@@ -374,4 +375,25 @@ test('a hidden tray icon is restored only where the platform offers it', async (
   linux.root.initializeAppearance();
   await setImmediate();
   assert.equal(linux.root.appearance.trayIcon(), 'bold');
+});
+
+test('chat spacing defaults to standard and restores the choice alongside text size', async (t) => {
+  const saved = new Map();
+  const storage = {
+    getItem: async (key) => saved.get(key) ?? null,
+    setItem: async (key, value) => saved.set(key, value),
+  };
+  const first = await setup(t, storage);
+  await first.root.initializeAppearance();
+  assert.equal(first.root.appearance.chatLineSpacing(), 'standard');
+  first.settings.appearance.chooseChatLineSpacing('compact');
+  first.settings.appearance.stepTextSize(1);
+  await first.settings.appearance.whenIdle();
+  const reopened = await setup(t, storage);
+  await reopened.root.initializeAppearance();
+  assert.equal(reopened.root.appearance.chatLineSpacing(), 'compact');
+  assert.equal(reopened.root.appearance.fontSize(), 15);
+  reopened.settings.appearance.chooseChatLineSpacing('standard');
+  await reopened.settings.appearance.whenIdle();
+  assert.equal(saved.get('appearance-chat-line-spacing'), 'standard');
 });

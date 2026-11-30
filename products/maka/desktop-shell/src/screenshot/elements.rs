@@ -26,13 +26,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A window as the window server lists it, in global points.
-#[derive(Clone, Copy)]
-pub(super) struct Source {
-    pub pid: i32,
-    pub bounds: CGRect,
-}
-
 /// Points a control must span on each side to be a target.
 const SMALLEST: f64 = 6.0;
 /// Bounds on one window's walk: some apps (browsers) have tens of thousands of nodes.
@@ -45,28 +38,9 @@ pub(super) fn trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
-/// Asks macOS to list Maka under Accessibility, with its prompt to open the settings.
-pub(super) fn request() {
-    let key = Cf::string("AXTrustedCheckOptionPrompt");
-    // SAFETY: a one-entry dictionary of CF objects, retained by the dictionary for the call.
-    unsafe {
-        let keys = [key.0];
-        let values = [kCFBooleanTrue];
-        let options = Cf(CFDictionaryCreate(
-            std::ptr::null(),
-            keys.as_ptr(),
-            values.as_ptr(),
-            1,
-            &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks,
-        ));
-        AXIsProcessTrustedWithOptions(options.0);
-    }
-}
-
 /// The controls of each of `windows`, in global points; none for a window Accessibility cannot
 /// read. Blocks on the apps' answers, so it runs off the main thread.
-pub(super) fn scan(windows: &[Source]) -> Vec<Vec<CGRect>> {
+pub(super) fn scan(windows: &[crate::window_list::Window]) -> Vec<Vec<CGRect>> {
     let mut found = vec![Vec::new(); windows.len()];
     let deadline = Instant::now() + BUDGET;
     let attributes = Attributes::new();
@@ -219,7 +193,6 @@ const AX_VALUE_CG_SIZE: u32 = 2;
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
-    fn AXIsProcessTrustedWithOptions(options: CfRef) -> bool;
     fn AXUIElementCreateSystemWide() -> CfRef;
     fn AXUIElementCreateApplication(pid: i32) -> CfRef;
     fn AXUIElementSetMessagingTimeout(element: CfRef, seconds: f32) -> i32;
@@ -229,20 +202,9 @@ unsafe extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    static kCFBooleanTrue: CfRef;
-    static kCFTypeDictionaryKeyCallBacks: c_void;
-    static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFRetain(object: CfRef) -> CfRef;
     fn CFRelease(object: CfRef);
     fn CFArrayGetCount(array: CfRef) -> isize;
     fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
     fn CFStringCreateWithCString(allocator: CfRef, text: *const c_char, encoding: u32) -> CfRef;
-    fn CFDictionaryCreate(
-        allocator: CfRef,
-        keys: *const CfRef,
-        values: *const CfRef,
-        count: isize,
-        key_callbacks: *const c_void,
-        value_callbacks: *const c_void,
-    ) -> CfRef;
 }

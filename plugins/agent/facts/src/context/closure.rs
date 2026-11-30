@@ -93,7 +93,7 @@ impl SummaryResult {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionOptions {
     pub prompt: Option<String>,
@@ -115,6 +115,10 @@ pub struct RequestContextEvidence {
     pub resume_model: Option<crate::configuration::ModelSelection>,
     pub compaction_request: Option<crate::durable::ToolKey>,
     pub codex_preflight: Option<super::CodexPreflight>,
+    #[serde(default)]
+    pub route_identity: Option<String>,
+    #[serde(default)]
+    pub request_compression: Option<crate::model::request::RequestCompression>,
     pub estimated_input_tokens: u64,
     pub breakdown: PreparedContextBreakdown,
     pub model_context: Option<ModelRequestContext>,
@@ -122,6 +126,29 @@ pub struct RequestContextEvidence {
 }
 
 impl RequestContextEvidence {
+    pub fn same_summary_route(
+        &self,
+        main_request: &crate::durable::RequestSpec,
+        summary_request: &crate::durable::RequestSpec,
+        summary_provenance: &Self,
+    ) -> bool {
+        main_request.accounting.binding == summary_request.accounting.binding
+            && main_request.accounting.model_id == summary_request.accounting.model_id
+            && self.route_identity == summary_provenance.route_identity
+            && self.model_context.as_ref().map(|c| &c.provider_id)
+                == summary_provenance
+                    .model_context
+                    .as_ref()
+                    .map(|c| &c.provider_id)
+    }
+
+    pub fn encoding_matches_compression(&self, encoding: &str) -> bool {
+        matches!(
+            self.request_compression,
+            Some(crate::model::request::RequestCompression::Zstd)
+        ) && encoding.eq_ignore_ascii_case("zstd")
+    }
+
     pub fn same_compaction_input(&self, other: &Self) -> bool {
         self.previous_checkpoint_id == other.previous_checkpoint_id
             && self.compaction_request == other.compaction_request

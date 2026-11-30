@@ -51,6 +51,7 @@ export function createBotTranscript(
     identity: () => (version(), known(), core.identity()),
     whenIdentified: core.whenIdentified,
     forTurn: (turnId: string) => (version(), core.forTurn(turnId)),
+    turns: () => (version(), core.turns()),
     latest: () => (version(), core.latest()),
     close: () => core.close(),
   };

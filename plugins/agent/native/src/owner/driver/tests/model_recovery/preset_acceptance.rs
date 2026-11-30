@@ -20,6 +20,8 @@
 use super::*;
 mod ax_session_tools;
 mod code_mode_budget;
+mod extract_management;
+mod grounded_memory;
 mod keyed_submission;
 mod mcp_connection;
 pub(super) mod pinned_memory;
@@ -580,6 +582,142 @@ async fn code_mode_turn_pages_only_image_results_and_keeps_its_latest_four() -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_direct_run_keeps_each_settled_tool_result_in_the_provider_prefix() -> TestResult<()> {
+    const ROUNDS: usize = 64;
+    let mut rig = Rig::new()?;
+    let mut provider = Provider::start().await?;
+    let base = rig.directory.path().to_path_buf();
+    let boot = bootstrap_with(&base, provider.server.base_url(), |config| {
+        config["tools"] = json!([{
+            "name":"Read","description":"Read local file","target":{"kind":"import","name":"files"},
+            "method":"read","nestable":true,"result":"image","confirmation":"preapproved"
+        }]);
+    })
+    .await?;
+    std::fs::write(base.join("workspace/marker.txt"), "durable replay marker")?;
+    attach(&mut rig, &boot).await?;
+    let client = rig.client.as_ref().unwrap();
+    let model = model(client, &boot.base_url, false).await?;
+    let session = create(client, &base, &model, None).await?;
+    let id = session["id"].as_str().unwrap();
+    let sent = call(
+        client,
+        "agent",
+        "send",
+        json!({"sessionId":id,"message":"Read the fixture repeatedly."}),
+    )
+    .await?;
+    let mut previous = Vec::new();
+    for round in 0..=ROUNDS {
+        let (request, reply) = provider.next().await?;
+        let messages = request["messages"]
+            .as_array()
+            .ok_or("missing model messages")?;
+        assert!(
+            messages.starts_with(&previous),
+            "round {round} changed its prefix"
+        );
+        let results: Vec<_> = messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .collect();
+        assert_eq!(results.len(), round);
+        if let Some(last) = results.last() {
+            assert_eq!(last["tool_call_id"], format!("read-{round}"));
+            assert!(
+                last["content"]
+                    .as_str()
+                    .is_some_and(|value| value.contains("durable replay marker"))
+            );
+        }
+        previous.clone_from(messages);
+        if round == ROUNDS {
+            reply.reply_text("Finished reading.");
+        } else {
+            reply.send_plan(
+                TurnPlan::new()
+                    .push_tool_call(
+                        format!("read-{}", round + 1),
+                        "Read",
+                        json!({"path":"marker.txt"}),
+                    )
+                    .finish(FinishReason::ToolCalls),
+            );
+        }
+    }
+    quiescent_message(client, id, &sent["messageId"]).await?;
+    assert!(rig.finish().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_ws_live_tool_continuation_sends_previous_response_id_delta() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let mut provider = Provider::start().await?;
+    let base = rig.directory.path().to_path_buf();
+    let mut boot = bootstrap_with(&base, provider.server.base_url(), |config| {
+        config["tools"] = json!([{
+            "name":"Read","description":"Read local file","target":{"kind":"import","name":"files"},
+            "method":"read","nestable":true,"result":"image","confirmation":"preapproved"
+        }]);
+    })
+    .await?;
+    boot.replay = true;
+    std::fs::write(base.join("workspace/marker.txt"), "durable replay marker")?;
+    attach(&mut rig, &boot).await?;
+    let client = rig.client.as_ref().unwrap();
+    let model = model(client, &boot.base_url, false).await?;
+    let session = create(client, &base, &model, None).await?;
+    let id = session["id"].as_str().unwrap();
+    let sent = call(
+        client,
+        "agent",
+        "send",
+        json!({"sessionId": id, "message": "Read the fixture twice."}),
+    )
+    .await?;
+    for round in 0..=2 {
+        let (request, reply) = provider.next().await?;
+        let input = request["input"]
+            .as_array()
+            .ok_or_else(|| format!("missing responses input: {request}"))?;
+        if round == 0 {
+            assert!(request.get("previous_response_id").is_none(), "{request}");
+        } else {
+            assert_eq!(
+                request["previous_response_id"].as_str(),
+                Some(format!("resp-ws-{round}").as_str()),
+                "round {round} must send previous_response_id delta: {request}"
+            );
+            assert_eq!(
+                input.len(),
+                1,
+                "round {round} delta must contain only the settled tool output: {request}"
+            );
+            assert_eq!(input[0]["type"], "function_call_output", "{request}");
+            assert_eq!(input[0]["call_id"], format!("read-{round}"), "{request}");
+        }
+        if round == 2 {
+            reply.send_plan(TurnPlan::text("Finished reading.").with_response_id("resp-ws-3"));
+        } else {
+            reply.send_plan(
+                TurnPlan::new()
+                    .with_response_id(format!("resp-ws-{}", round + 1))
+                    .push_tool_call(
+                        format!("read-{}", round + 1),
+                        "Read",
+                        json!({"path": "marker.txt"}),
+                    )
+                    .finish(FinishReason::ToolCalls),
+            );
+        }
+    }
+    quiescent_message(client, id, &sent["messageId"]).await?;
+    assert!(rig.finish().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_and_preset_tools_share_direct_execution_and_permission_denials() -> TestResult<()>
 {
     tool_matrix(false).await
@@ -970,6 +1108,19 @@ async fn read_only_writes_ask_for_permission() -> TestResult<()> {
         let notes = std::fs::read_to_string(workspace.join("notes.md"))
             .map_err(|error| format!("read notes.md: {error}; Write result: {write}"))?;
         assert_eq!(notes, "approved", "{write}");
+        let run = owner.durable.latest_run(id.into()).await?.ok_or("missing Write run")?;
+        let facts = owner.durable.history(run, 0, 256).await?;
+        let bindings: Vec<_> = facts.iter().filter_map(|fact| match &fact.fact {
+            Fact::ToolOriginalBound { tool, reference } => Some((fact.revision, tool, reference)),
+            _ => None,
+        }).collect();
+        let [(bound_at, tool, reference)] = bindings.as_slice() else {
+            return Err(format!("expected exactly one Write binding, got {bindings:?}").into());
+        };
+        assert!(facts.iter().any(|fact| fact.revision > *bound_at
+            && matches!(&fact.fact, Fact::HostToolResultRecorded {
+                tool: returned, reference: original, is_error: false, ..
+            } if returned == *tool && original == *reference)));
 
         // On Linux the sandbox must mount an existing target for an exact writable path.
         let shell_file = workspace.join("shell.txt");
@@ -1476,6 +1627,13 @@ async fn preset_role_and_request_survive_physical_rate_limit_retry() -> TestResu
         let id = session["id"].as_str().unwrap();
         let sent = call(client,"agent","send",json!({"sessionId":id,"message":"Retry this task."})).await?;
         let (first,reply) = provider.next().await?;
+        let owner = rig.captured.lock().unwrap().clone().unwrap();
+        let source = owner.durable.session_history(owner.run_owner(), id.into());
+        let cut = source.capture().await?;
+        let run = source.latest(&cut).await?.ok_or("provider request has no durable Run")?.run;
+        let active = source.view_at(&cut, run).await?;
+        let attempt = active.current_attempt.ok_or("provider request has no durable attempt")?;
+        assert!(active.attempts[&attempt].admission.is_some());
         // Change the live preset while the accepted request is still in flight.
         assert_eq!(call(client,"agent","updatePreset",json!({"id":preset["id"],"expectedRevision":1,"instruction":"changed-after-admission"})).await?["kind"],"saved");
         reply.send_plan(TurnPlan::http_error(HttpErrorSpec::plain(429, "rate limited").with_header("retry-after", "0")));
@@ -1485,8 +1643,7 @@ async fn preset_role_and_request_survive_physical_rate_limit_retry() -> TestResu
         assert_eq!(text.matches("physical-retry-role-marker").count(),1);
         assert!(!text.contains("changed-after-admission"));
         reply.reply_text("Retried.");
-        let run = quiescent_message(client,id,&sent["messageId"]).await?;
-        let owner = rig.captured.lock().unwrap().clone().unwrap();
+        assert_eq!(quiescent_message(client,id,&sent["messageId"]).await?, run);
         let history = facts(&owner.durable,run).await?;
         assert_eq!(history.iter().filter(|f|f["fact"]["kind"]=="step_prepared").count(),1,"retry rebuilt the logical request");
         let attempts: Vec<_> = history.iter().filter(|f|f["fact"]["kind"]=="model_attempt_prepared").collect();
@@ -1502,6 +1659,127 @@ async fn preset_role_and_request_survive_physical_rate_limit_retry() -> TestResu
         Err(panic) => std::panic::resume_unwind(panic),
     };
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_revocation_fences_service_execution_and_model_retry() -> TestResult<()> {
+    use super::bot_tools::has_tool;
+    use maka_agent_api::session::StoredSessionConfiguration;
+    use maka_event_log::sessions::SessionMutation;
+    use mcp_connection::{allow_service_approval, await_service_approval};
+
+    let mut rig = Rig::new()?;
+    let mut provider = Provider::start().await?;
+    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(90), async {
+        let base = rig.directory.path().to_path_buf();
+        let boot = bootstrap_with(&base, provider.server.base_url(), |config| {
+            config["tools"] = json!([{
+                "name":"Write","description":"Write a local file",
+                "target":{"kind":"import","name":"files"},"method":"write",
+                "nestable":true,"result":"json","confirmation":"required"
+            }]);
+        })
+        .await?;
+        attach(&mut rig, &boot).await?;
+        let client = rig.client.as_ref().unwrap();
+        let owner = rig.captured.lock().unwrap().clone().unwrap();
+        let model = model(client, &provider.server.base_url(), true).await?;
+        let select_tools = async |id: &str, tools: Vec<String>| -> TestResult<()> {
+            let revision = owner.mutable_session(id).await?.revision;
+            let change = owner
+                .store
+                .update_session_metadata(id, revision, |config: &mut StoredSessionConfiguration| {
+                    config.tools = Some(tools);
+                    Ok(())
+                })
+                .await?;
+            assert!(matches!(change, SessionMutation::Committed(_)));
+            Ok(())
+        };
+        let session = create(client, &base, &model, None).await?;
+        let id = session["id"].as_str().unwrap();
+        let changed = call(client, "agent", "metadata", json!({
+            "sessionId":id,"expectedRevision":session["revision"],"title":"Service approval","labels":[],
+            "permissions":{"settings":{"access":"workspace_write","requestPermissions":false},"revokeGrants":true}
+        })).await?;
+        assert_eq!(changed["kind"], "committed", "{changed}");
+        for (filename, revoked) in [("allowed.txt", false), ("blocked.txt", true)] {
+            let sent = call(client, "agent", "send", json!({
+                "sessionId":id,"message":format!("Write {filename}")
+            })).await?;
+            let (request, reply) = provider.next().await?;
+            assert!(has_tool(&request, "exec"), "{request}");
+            let input = json!({"path":filename,"content":"approved write"});
+            reply.send_plan(tool_response("exec", json!({
+                "code":format!("text(await tools.Write({input}));"),"yield_time_ms":30000
+            })));
+            let approval = await_service_approval(client, id).await?;
+            if revoked {
+                select_tools(id, vec![]).await?;
+            }
+            allow_service_approval(client, id, approval["requestId"].as_str().unwrap()).await?;
+            let (request, reply) = provider.next().await?;
+            let path = base.join("workspace").join(filename);
+            if revoked {
+                let result = request["messages"].as_array().unwrap().iter().rev()
+                    .find(|message| message["role"] == "tool").ok_or("missing Write result")?;
+                assert!(result["content"].as_str().unwrap().contains(
+                    "Tool is outside this Run's current permission ceiling"
+                ), "{result}");
+                assert!(!tokio::fs::try_exists(path).await?);
+            } else {
+                assert_eq!(tokio::fs::read_to_string(path).await?, "approved write");
+            }
+            reply.reply_text("Done.");
+            quiescent_message(client, id, &sent["messageId"]).await?;
+        }
+
+        let session = create(client, &base, &model, None).await?;
+        let id = session["id"].as_str().unwrap();
+        select_tools(id, vec!["Write".into()]).await?;
+        call(client, "agent", "send", json!({
+            "sessionId":id,"message":"Keep the request open until tool access changes."
+        })).await?;
+        let (request, reply) = provider.next().await?;
+        assert!(has_tool(&request, "exec"), "{request}");
+        let redirect = || TurnPlan::http_error(
+            HttpErrorSpec::plain(307, "replay request").with_header("location", "/v1/chat/completions"),
+        );
+        reply.send_plan(redirect());
+        let (replayed, reply) = provider.next().await?;
+        assert_eq!(request, replayed);
+        let history = owner.durable.session_history(owner.run_owner(), id.into());
+        let cut = history.capture().await?;
+        let run = history.latest(&cut).await?.ok_or("missing replayed Run")?.run;
+        let attempt = history.view_at(&cut, run).await?.current_attempt.ok_or("missing replayed attempt")?;
+        let mut changes = owner.durable.subscribe()?;
+        select_tools(id, vec![]).await?;
+        reply.send_plan(redirect());
+        let interrupted = async {
+            loop {
+                let view = owner.durable.frontier(run).await?;
+                if let Some(diagnostic) = &view.attempts[&attempt].interrupted {
+                    assert!(diagnostic.contains("selected tool Write is outside current authority"), "{diagnostic}");
+                    assert_eq!(view.attempts[&attempt].cleanup, OperationCleanup::Confirmed);
+                    return Ok(());
+                }
+                changes.changed().await?;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = provider.requests.recv() => Err("revoked replay reached the provider".into()),
+            result = interrupted => result,
+        }
+    }))
+    .catch_unwind()
+    .await;
+    let cleanup = rig.finish().await;
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    match outcome {
+        Ok(result) => result?,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

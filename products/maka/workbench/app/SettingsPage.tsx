@@ -17,10 +17,22 @@
  * under the License.
  */
 
-import { Canvas, platform, Scroll, signal, Text, View, windowSize, type JSX } from 'nsh';
+import {
+  Canvas,
+  cleanup,
+  context,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  View,
+  windowSize,
+  type JSX,
+} from 'nsh';
 import type { InputRef, ScrollRef } from 'nsh';
 import { Button, Input, Select, Switch } from 'nsh/base';
 import { Icon } from './Icon';
+import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
 import {
   C,
@@ -44,6 +56,33 @@ const terminal = platform.idiom === 'terminal';
 export const settingsGutter = terminal ? 0 : 24;
 /** Where text starts inside a group; the title, section names and notes align to it. */
 export const settingsInset = terminal ? 0 : 12;
+/** Maximum width of a settings card on desktop; 680 + 24px gutters = 728px column. */
+export const settingsContentWidth = 680;
+export const settingsColumnWidth = settingsContentWidth + 2 * 24;
+/** Wide two-column layout (e.g. ThemeEditor beside preview): 24 + 680 + 32 + 440 + 24. */
+export const settingsWideColumnWidth = 1200;
+/** Centered reading column used by settings content, headers, callouts, and footers. */
+export const settingsColumnStyle = (wide = false) =>
+  terminal
+    ? ({ width: '100%' } as const)
+    : ({
+        width: '100%',
+        maxWidth: wide ? settingsWideColumnWidth : settingsColumnWidth,
+        alignSelf: 'center',
+        paddingHorizontal: settingsGutter,
+      } as const);
+
+type SettingsWideContext = (wide: boolean) => void;
+// Plugins can bundle their own copy of this module in the shared UI VM.
+const wideSlot = Symbol.for('maka.settings.wide-context');
+const sharedWide = globalThis as typeof globalThis & {
+  [wideSlot]?: ReturnType<typeof context<SettingsWideContext>>;
+};
+const wideTarget = (sharedWide[wideSlot] ??= context<SettingsWideContext>(() => {}));
+export const SettingsWideProvider = wideTarget.Provider;
+export function useSettingsWide() {
+  return wideTarget();
+}
 const inset = settingsInset;
 const rowStyle = {
   minHeight: terminal ? 16 : 44,
@@ -60,23 +99,30 @@ export const cardRaisedHoverStyle = () =>
 export const cardRaisedActiveStyle = () =>
   !terminal && isDark() ? { opacity: 0.72 } : { backgroundColor: C.pressed };
 
-function SettingsFooter(props: { render: () => JSX.Element | undefined }) {
+function SettingsFooter(props: { render: () => JSX.Element | undefined; constrained?: boolean }) {
   const content = props.render();
   return (
     <View
       style={{
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'flex-end',
-        flexWrap: 'wrap',
-        gap: 8,
-        paddingHorizontal: terminal ? 0 : 16,
-        paddingVertical: terminal ? 0 : 12,
         borderTopWidth: 1,
         borderTopColor: C.line,
       }}
     >
-      {content}
+      <View
+        style={{
+          ...(props.constrained !== false
+            ? settingsColumnStyle()
+            : { paddingHorizontal: settingsGutter }),
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'flex-end',
+          flexWrap: 'wrap',
+          gap: 8,
+          paddingVertical: terminal ? 0 : 12,
+        }}
+      >
+        {content}
+      </View>
     </View>
   );
 }
@@ -89,10 +135,13 @@ export function SettingsBody(props: {
   children: JSX.Element;
   footer?: JSX.Element;
   footerShown?: boolean;
+  /** Disable centering when an outer layout owns the page's column width (e.g. two-column editor). */
+  constrained?: boolean;
   ref?: (node: ScrollRef) => void;
   accessibilityLabel?: string;
 }) {
   const hasFooter = 'footer' in props;
+  const constrain = () => props.constrained !== false;
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
       <Scroll
@@ -102,9 +151,9 @@ export function SettingsBody(props: {
       >
         <View
           style={{
-            paddingHorizontal: settingsGutter,
-            paddingTop: terminal ? 0 : 4,
-            paddingBottom: terminal ? 0 : 24,
+            ...(constrain() ? settingsColumnStyle() : { paddingHorizontal: settingsGutter }),
+            paddingTop: terminal ? 0 : 12,
+            paddingBottom: terminal ? 0 : 40,
             gap: terminal ? 16 : 24,
           }}
         >
@@ -112,7 +161,7 @@ export function SettingsBody(props: {
         </View>
       </Scroll>
       <If when={'footerShown' in props ? props.footerShown : hasFooter}>
-        <SettingsFooter render={() => props.footer} />
+        <SettingsFooter render={() => props.footer} constrained={constrain()} />
       </If>
     </View>
   );
@@ -137,6 +186,8 @@ export function SettingsLede(props: { children: string }) {
 /** A group of rows on `card`, optionally named, with an optional note below. */
 export function SettingsSection(props: {
   title?: string;
+  titleTag?: string;
+  description?: JSX.Element;
   trailing?: JSX.Element;
   note?: string;
   /** The note reports something that went wrong, not how the section works. */
@@ -155,21 +206,36 @@ export function SettingsSection(props: {
             paddingLeft: inset,
           }}
         >
-          <Text
-            style={{
-              ...captionTextStyle,
-              lineHeight: terminal ? 16 : 20,
-              fontWeight: '600',
-              color: C.secondary,
-              flex: 1,
-              minWidth: 0,
-            }}
+          <View
+            style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8 }}
           >
-            {props.title ?? ''}
-          </Text>
+            <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.secondary }}>
+              {props.title ?? ''}
+            </Text>
+            <If when={props.titleTag}>
+              <View
+                style={{
+                  backgroundColor: C.raised,
+                  borderRadius: 4,
+                  paddingHorizontal: 6,
+                  flexShrink: 1,
+                }}
+              >
+                <Text
+                  style={[
+                    { ...captionTextStyle, color: C.secondary },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {props.titleTag}
+                </Text>
+              </View>
+            </If>
+          </View>
           {props.trailing}
         </View>
       </If>
+      {props.description}
       <View
         style={{
           backgroundColor: terminal ? undefined : C.card,
@@ -219,6 +285,7 @@ export function RowLine() {
 export type SettingsRowProps = {
   label: string;
   description?: string;
+  strongLabel?: boolean;
   detail?: JSX.Element;
   /** Something that needs action, in `warning`. */
   status?: string;
@@ -245,6 +312,7 @@ export function SettingsRow(props: SettingsRowProps) {
           style={[
             {
               ...labelStyle,
+              fontWeight: props.strongLabel ? '600' : undefined,
               color: props.tone === 'danger' ? C.danger : props.tone === 'muted' ? C.muted : C.text,
             },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -273,7 +341,14 @@ export function SettingsRow(props: SettingsRowProps) {
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       disabled={props.disabled}
       selected={props.selected}
-      onPress={props.onPress}
+      onPress={
+        typeof props.onPress === 'function'
+          ? () => {
+              clearDraftFocus();
+              props.onPress!();
+            }
+          : props.onPress
+      }
       style={{ ...rowStyle, justifyContent: 'flex-start' }}
       hoverStyle={{ backgroundColor: C.cardRaised }}
       activeStyle={{ backgroundColor: C.pressed }}
@@ -295,37 +370,6 @@ export function SettingsRow(props: SettingsRowProps) {
   );
 }
 
-export function SettingsMonogram(props: { name: string; muted: boolean }) {
-  return (
-    <If when={!terminal}>
-      <View
-        style={[
-          {
-            width: 28,
-            height: 28,
-            borderRadius: radius(8),
-            backgroundColor: C.cardRaised,
-            alignItems: 'center',
-            justifyContent: 'center',
-          },
-          { pointerEvents: 'none' },
-        ]}
-      >
-        <Text
-          style={{
-            fontSize: 13,
-            lineHeight: 16,
-            fontWeight: '600',
-            color: props.muted ? C.muted : C.secondary,
-          }}
-        >
-          {Array.from(props.name.trim())[0]?.toUpperCase() ?? '?'}
-        </Text>
-      </View>
-    </If>
-  );
-}
-
 /** A standalone on/off switch control; only the switch itself is interactive. */
 export function SettingsSwitchControl(props: {
   accessibilityLabel: string;
@@ -338,7 +382,14 @@ export function SettingsSwitchControl(props: {
       accessibilityLabel={props.accessibilityLabel}
       checked={props.checked}
       disabled={props.disabled}
-      onChange={props.onChange}
+      onChange={
+        typeof props.onChange === 'function'
+          ? () => {
+              clearDraftFocus();
+              props.onChange();
+            }
+          : props.onChange
+      }
       hitSlop={terminal ? undefined : 6}
       style={{
         flexShrink: 0,
@@ -457,10 +508,14 @@ export function SettingsSelect(props: {
       <Select
         items={props.choices}
         onOpenChange={({ open }) => {
-          if (open) props.onOpen?.();
+          if (open) {
+            clearDraftFocus();
+            props.onOpen?.();
+          }
         }}
         value={props.value}
         onChange={({ value }) => {
+          clearDraftFocus();
           if (value !== null && value !== props.value) props.change(value);
         }}
         accessibilityLabel={props.label}
@@ -603,8 +658,52 @@ export function SettingsFields(props: { children: JSX.Element }) {
   );
 }
 
+type DraftField = {
+  node: InputRef;
+  editable(): boolean;
+  selection?: { start: number; end: number };
+};
+type DraftFocusScope = { field?: DraftField };
+// Plugins can bundle their own copy of this module in the shared UI VM.
+const draftFocusSlot = Symbol.for('maka.settings.draft-focus-context');
+const sharedDraftFocus = globalThis as typeof globalThis & {
+  [draftFocusSlot]?: ReturnType<typeof context<DraftFocusScope | null>>;
+};
+const draftFocusTarget = (sharedDraftFocus[draftFocusSlot] ??= context<DraftFocusScope | null>(
+  null,
+));
+export const SettingsDraftFocusProvider = draftFocusTarget.Provider;
+
+function clearDraftFocus() {
+  const scope = draftFocusTarget();
+  if (scope) scope.field = undefined;
+}
+
+/** A sidebar click can blur the editor before the native dialog records its previous focus. */
+export function draftFieldFocus(editable: () => boolean, onFocus?: () => void) {
+  const scope = draftFocusTarget();
+  if (!scope) return { onFocus };
+  let field: DraftField | undefined;
+  cleanup(() => {
+    if (scope.field === field) scope.field = undefined;
+  });
+  return {
+    ref: (node: InputRef) => {
+      field = { node, editable };
+    },
+    onFocus() {
+      scope.field = field;
+      onFocus?.();
+    },
+    onSelectionChange({ start, end }: { start: number; end: number }) {
+      if (field) field.selection = { start, end };
+    },
+  };
+}
+
 /** A field inside `SettingsFields`, named only for assistive technology and its placeholder. */
 export function SettingsInlineInput(props: {
+  ref?: (node: InputRef) => void;
   label: string;
   value: string;
   change(value: string): void;
@@ -613,8 +712,14 @@ export function SettingsInlineInput(props: {
   disabled?: boolean;
   grow?: number;
 }) {
+  const focus = draftFieldFocus(() => !props.disabled);
   return (
     <Input
+      {...focus}
+      ref={(node) => {
+        focus.ref?.(node);
+        props.ref?.(node);
+      }}
       accessibilityLabel={props.label}
       value={props.value}
       placeholder={props.placeholder ?? props.label}
@@ -640,6 +745,7 @@ export function SettingsSearch(props: {
   value: string;
   change(value: string): void;
   autoFocus?: boolean;
+  composing?(value: boolean): void;
   ref?: (node: InputRef) => void;
   onSubmit?(): void;
 }) {
@@ -651,6 +757,7 @@ export function SettingsSearch(props: {
       placeholder={`${props.label}…`}
       value={props.value}
       onChange={({ value }) => props.change(value)}
+      onCompositionChange={({ composing }) => props.composing?.(composing)}
       onSubmit={props.onSubmit}
       submitBehavior="submit"
       autoCapitalize="none"
@@ -671,6 +778,7 @@ export function SettingsInput(props: {
   label: string;
   description?: string;
   stacked?: boolean;
+  inputMaxWidth?: number;
   value: string;
   change(value: string): void;
   /** The value typed is done: Return, or the focus left the field. */
@@ -682,6 +790,7 @@ export function SettingsInput(props: {
   autoFocus?: boolean;
   error?: string;
 }) {
+  const focus = draftFieldFocus(() => !props.readonly && !props.disabled);
   return (
     <View
       style={{
@@ -702,8 +811,16 @@ export function SettingsInput(props: {
           <Text style={{ ...captionTextStyle, color: C.muted }}>{props.description}</Text>
         </If>
       </View>
-      <View style={{ flex: props.stacked ? undefined : 1, minWidth: 0, gap: 4 }}>
+      <View
+        style={{
+          flex: props.stacked ? undefined : 1,
+          minWidth: 0,
+          maxWidth: props.inputMaxWidth,
+          gap: 4,
+        }}
+      >
         <Input
+          {...focus}
           accessibilityLabel={props.label}
           autoFocus={props.autoFocus}
           value={props.value}
@@ -746,6 +863,10 @@ export function SettingsTextArea(props: {
   const padding = terminal ? 0 : 8;
   const visible = () => (props.lines ?? 8) * lineHeight;
   const focused = signal(false);
+  const focus = draftFieldFocus(
+    () => !props.readonly && !props.disabled,
+    () => focused.set(true),
+  );
   const measured = signal(0);
   const text = () => ({
     ...inputTextStyle,
@@ -757,12 +878,12 @@ export function SettingsTextArea(props: {
       <RowLine />
       <View style={{ height: visible() + 2 * padding + 2, minHeight: 0 }}>
         <Input
+          {...focus}
           accessibilityLabel={props.label}
           autoFocus={props.autoFocus}
           value={props.value}
           placeholder={props.placeholder}
           onChange={({ value }) => props.change(value)}
-          onFocus={() => focused.set(true)}
           onBlur={() => focused.set(false)}
           multiline
           submitBehavior="newline"
@@ -917,23 +1038,30 @@ export function SettingsButton(props: {
   );
 }
 
-/** Cancel and Save for a page whose values apply together, after any page-specific command. */
-export function SettingsFormFooter(props: {
-  saveLabel: string;
-  canSave: boolean;
-  busy: boolean;
-  save(): void;
-  cancel(): void;
-  extra?: JSX.Element;
-}) {
+/** Editors close on Cancel. An in-place discard keeps the settings section open. */
+export function SettingsFormFooter(
+  props: {
+    saveLabel: string;
+    canSave: boolean;
+    busy: boolean;
+    save(): void;
+    extra?: JSX.Element;
+  } & ({ cancel(): void } | { discard(): void; section: string }),
+) {
+  const staysOnPage = 'discard' in props;
   return (
     <>
       {props.extra}
       <SettingsButton
-        label={tr('Cancel')}
+        label={staysOnPage ? tr('Discard changes') : tr('Cancel')}
+        accessibilityLabel={
+          staysOnPage
+            ? tr('Discard changes to {section} settings', { section: props.section })
+            : undefined
+        }
         tone="quiet"
         disabled={props.busy}
-        onPress={props.cancel}
+        onPress={staysOnPage ? props.discard : props.cancel}
       />
       <SettingsButton
         label={tr('Save')}
@@ -970,7 +1098,7 @@ export function SettingsProblem(props: { message?: string; retry?: () => void })
   );
 }
 
-/** Asks before a destructive or discarding action; it replaces the page body. */
+/** Keeps the decision and its actions together above the settings page. */
 export function SettingsConfirm(props: {
   title: string;
   body?: string;
@@ -982,44 +1110,56 @@ export function SettingsConfirm(props: {
   onConfirm(): void;
   onCancel(): void;
 }) {
+  const cancel = () => {
+    if (!props.disabled) props.onCancel();
+  };
   return (
-    <SettingsBody
-      footer={
-        <>
-          <SettingsButton
-            label={props.cancel ?? tr('Cancel')}
-            tone="quiet"
-            disabled={props.disabled}
-            onPress={props.onCancel}
-          />
-          <SettingsButton
-            label={props.confirm}
-            tone={props.destructive ? 'danger' : 'primary'}
-            disabled={props.disabled}
-            onPress={props.onConfirm}
-          />
-        </>
-      }
+    <ModalDialog
+      size="alert"
+      role="alertdialog"
+      accessibilityLabel={props.title}
+      accessibilityDescription={props.body}
+      onCancel={cancel}
     >
-      <View style={{ gap: 8, paddingHorizontal: inset }}>
-        <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: '600', color: C.text }}>
-          {props.title}
-        </Text>
-        <If when={props.body}>
-          <Text style={{ ...captionTextStyle, lineHeight: 20, color: C.secondary }}>
-            {props.body}
-          </Text>
+      <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 8 }}>
+        <DialogHeader title={props.title} detail={props.body} wrapTitle />
+        <If when={props.error}>
+          <SettingsProblem message={props.error} />
         </If>
-      </View>
-      <If when={props.error}>
-        <SettingsProblem message={props.error} />
-      </If>
-    </SettingsBody>
+      </Scroll>
+      <DialogFooter>
+        <SettingsButton
+          label={props.cancel ?? tr('Cancel')}
+          tone="quiet"
+          autoFocus
+          disabled={props.disabled}
+          onPress={cancel}
+        />
+        <SettingsButton
+          label={props.confirm}
+          tone={props.destructive ? 'danger' : 'primary'}
+          disabled={props.disabled}
+          onPress={props.onConfirm}
+        />
+      </DialogFooter>
+    </ModalDialog>
   );
 }
 
 /** Asks before leaving a page with unsaved changes; the name says which draft. */
 export function SettingsDiscard(props: { name?: string; onDiscard(): void; onKeep(): void }) {
+  const scope = draftFocusTarget();
+  const field = scope?.field;
+  const selection = field?.selection;
+  const keep = () => {
+    props.onKeep();
+    if (field?.editable())
+      requestAnimationFrame(() => {
+        if (scope?.field !== field || !field.editable() || hasOpenModalSurface()) return;
+        field.node.focus();
+        if (selection) field.node.setSelection(selection.start, selection.end);
+      });
+  };
   return (
     <SettingsConfirm
       title={tr('Discard unsaved changes?')}
@@ -1028,7 +1168,7 @@ export function SettingsDiscard(props: { name?: string; onDiscard(): void; onKee
       cancel={tr('Keep editing')}
       destructive
       onConfirm={props.onDiscard}
-      onCancel={props.onKeep}
+      onCancel={keep}
     />
   );
 }

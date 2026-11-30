@@ -21,6 +21,7 @@
 pub mod api;
 pub mod catalog;
 pub mod codex;
+pub mod compression;
 mod facts;
 mod metadata;
 mod usage;

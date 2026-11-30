@@ -194,9 +194,6 @@ export type RuntimeProtocol =
   | AgentWorkerProgressFrame
   | AgentChecklistRead
   | AgentChecklist
-  | AgentRecapRead
-  | AgentRecapGenerate
-  | AgentRecapReceipt
   | AgentScheduleRead
   | AgentSchedules
   | AgentScheduleChange
@@ -1176,6 +1173,10 @@ export type ExecutorOutput =
   | {
       type: 'turn_usage';
       usage: ExecutorTurnUsage;
+    }
+  | {
+      type: 'session_title';
+      title: string;
     };
 export type ProtocolProcessProgress =
   | {
@@ -2515,29 +2516,6 @@ export type AgentWorkerProgressKind =
   | 'form'
   | 'permission';
 export type AgentTodoStatus = 'pending' | 'in_progress' | 'completed';
-export type AgentRecapReceipt =
-  | {
-      kind: 'pending';
-      operationId: string;
-      through: number;
-    }
-  | {
-      kind: 'ready';
-      operationId: string;
-      through: number;
-      text: string;
-      modelId: string;
-    }
-  | {
-      kind: 'failed';
-      operationId: string;
-      through: number;
-      reason: AgentRecapFailure;
-    };
-export type AgentRecapFailure =
-  | 'empty_or_oversized_output'
-  | 'incomplete_output'
-  | 'model_unavailable';
 export type AgentScheduleRead =
   | {
       kind: 'preview_discovery';
@@ -4551,6 +4529,10 @@ export type HistoryPosition =
   | {
       kind: 'event';
       sequence: number;
+    }
+  | {
+      kind: 'after_event';
+      sequence: number;
     };
 /**
  * A readable field in a conversation window, in presentation order.
@@ -5935,10 +5917,6 @@ export interface AgentConfiguration {
    */
   automaticTitles?: boolean;
   /**
-   * Enable explicit, bounded session recap requests and cached reads.
-   */
-  recaps?: boolean;
-  /**
    * Explicit access to this Agent’s earlier conversations for model tools.
    */
   recall?: boolean;
@@ -6265,6 +6243,10 @@ export interface AgentModelsCursor {
   offset: number;
 }
 export interface AgentModelChoice {
+  /**
+   * Provider preset behind this connection, independent of its editable display name.
+   */
+  providerId?: string | null;
   serviceTiers?: ModelServiceTier[];
   selection: AgentBackendPreference;
   /**
@@ -6964,6 +6946,10 @@ export interface SettingsPreferencesUpdate {
   mutation: SettingsPreferencesMutation;
 }
 export interface SettingsModelChoice {
+  /**
+   * Provider preset behind this connection, independent of its editable display name.
+   */
+  providerId?: string | null;
   tools?: SettingsModelToolPreferences | null;
   limits?: SettingsModelLimitSettings | null;
   selection: ModelSelection;
@@ -7724,14 +7710,6 @@ export interface AgentChecklist {
 export interface AgentTodoItem {
   content: string;
   status: AgentTodoStatus;
-}
-export interface AgentRecapRead {
-  sessionId: string;
-  operationId?: string | null;
-}
-export interface AgentRecapGenerate {
-  sessionId: string;
-  model: ModelSelection;
 }
 export interface AgentScheduledSummary {
   id: string;

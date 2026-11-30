@@ -270,6 +270,7 @@ impl EventLog {
                 tx.execute("INSERT INTO application_source_packages VALUES (?, ?, ?, ?)", params![&id, revision as i64, &reference.id, &reference.revision])?;
             }
             tx.commit().map_err(StoreError::CommitUnknown)?;
+            commits.topic(crate::CommitTopic::Deployments);
             commits.metadata();
             let reference = DeploymentRef { state_domain: domain, deployment, revision };
             let snapshot = SourceSnapshot::new(owner, reference.clone(), &plan);
@@ -519,22 +520,24 @@ impl EventLog {
             return Ok(None);
         };
         tokio::task::spawn_blocking(move || {
-            let mut packages = Vec::with_capacity(raw_packages.len());
-            for (reference, files) in raw_packages {
-                packages.push(build_checked_package(files, &reference)?);
-            }
-            let plan = validate(
-                &metadata.source.input,
-                &metadata.source.remote_exports,
-                &packages,
-            )?;
-            let snapshot = SourceSnapshot::new(owner, metadata.source.reference.clone(), &plan);
-            Ok(Some(LoadedDeployment {
-                snapshot,
-                source: metadata.source,
-                packages,
-                plan,
-            }))
+            maka_plugin_core::with_validation_cache(|| {
+                let mut packages = Vec::with_capacity(raw_packages.len());
+                for (reference, files) in raw_packages {
+                    packages.push(build_checked_package(files, &reference)?);
+                }
+                let plan = validate(
+                    &metadata.source.input,
+                    &metadata.source.remote_exports,
+                    &packages,
+                )?;
+                let snapshot = SourceSnapshot::new(owner, metadata.source.reference.clone(), &plan);
+                Ok(Some(LoadedDeployment {
+                    snapshot,
+                    source: metadata.source,
+                    packages,
+                    plan,
+                }))
+            })
         })
         .await
         .map_err(|error| {

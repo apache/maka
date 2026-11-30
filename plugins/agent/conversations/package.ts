@@ -19,6 +19,7 @@
 
 import { contracts } from '../../../packages/plugin-sdk/src/index.js';
 import { one, localizePackage, localizedTitle } from '../../shared/package.js';
+import { navigationTriggers } from './navigationTriggers.js';
 
 const target = {
   type: 'object',
@@ -153,7 +154,7 @@ export default localizePackage({
           title: localizedTitle('Files'),
           description: localizedTitle('Browse workspace files and current changes'),
           order: 60,
-          trigger: 'files',
+          trigger: navigationTriggers.files,
         },
         goal: {
           kind: 'command',
@@ -179,7 +180,7 @@ export default localizePackage({
           description: localizedTitle('Return to the newest messages'),
           order: 80,
           shortcut: 'mod+l',
-          trigger: 'latest',
+          trigger: navigationTriggers.latest,
         },
         'history-focus': {
           kind: 'command',

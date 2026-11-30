@@ -16,7 +16,18 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { cleanup, platform, signal, Text, View, Scroll, inputAction, windowSize } from 'nsh';
+import { BrandIcon } from './BrandIcon';
+import {
+  cleanup,
+  computed,
+  platform,
+  signal,
+  Text,
+  View,
+  Scroll,
+  inputAction,
+  windowSize,
+} from 'nsh';
 import { Button } from 'nsh/base';
 import type {
   AgentScheduledDetail,
@@ -104,16 +115,23 @@ function DiscoveryModelField(props: {
     }
   };
   void load();
+  const byKey = computed(
+    () => new Map(choices().map((choice) => [settingsModelKey(choice.selection), choice])),
+  );
   const key = () => (props.model ? settingsModelKey(props.model) : null);
   const current = () =>
     props.verified && settingsModelKey(props.verified.selection) === key()
       ? props.verified
-      : choices().find((choice) => settingsModelKey(choice.selection) === key());
+      : byKey().get(key() ?? '');
   return (
     <View style={{ gap: 2 }}>
       <SettingsSelect
         flush
         label={tr('Discovery model')}
+        preview={
+          <If when={current()}>{(item) => <BrandIcon id={item().providerId ?? ''} size={16} />}</If>
+        }
+        choicePreview={(value) => <BrandIcon id={byKey().get(value)?.providerId ?? ''} size={16} />}
         value={key()}
         choices={choices().map((choice) => ({
           value: settingsModelKey(choice.selection),
@@ -129,7 +147,7 @@ function DiscoveryModelField(props: {
               : tr('Choose a model'))
         }
         change={(value) => {
-          const choice = choices().find((item) => settingsModelKey(item.selection) === value);
+          const choice = byKey().get(value);
           if (choice) props.change(choice);
         }}
         disabled={props.disabled || !choices().length}

@@ -63,28 +63,32 @@ impl Owner {
         cache.push((reference, snapshot));
     }
 
+    pub(super) fn cached_selection_snapshot(
+        &self,
+        reference: &ContentRef,
+    ) -> Option<Arc<crate::tools::SelectionSnapshot>> {
+        let mut cache = self
+            .selection_cache
+            .lock()
+            .expect("selection snapshot cache poisoned");
+        cache
+            .iter()
+            .position(|(key, _)| key == reference)
+            .map(|index| {
+                let entry = cache.remove(index);
+                let snapshot = Arc::clone(&entry.1);
+                cache.push(entry);
+                snapshot
+            })
+    }
+
     pub(super) async fn selection_snapshot(
         &self,
         state: &maka_agent_state::Store,
         run: RunId,
         reference: &ContentRef,
     ) -> Result<Arc<crate::tools::SelectionSnapshot>, RunError> {
-        let cached = {
-            let mut cache = self
-                .selection_cache
-                .lock()
-                .expect("selection snapshot cache poisoned");
-            cache
-                .iter()
-                .position(|(key, _)| key == reference)
-                .map(|index| {
-                    let entry = cache.remove(index);
-                    let snapshot = Arc::clone(&entry.1);
-                    cache.push(entry);
-                    snapshot
-                })
-        };
-        if let Some(snapshot) = cached {
+        if let Some(snapshot) = self.cached_selection_snapshot(reference) {
             state.verify_owned_content(run, reference.clone()).await?;
             return Ok(snapshot);
         }
@@ -436,6 +440,7 @@ impl Owner {
                         workers: workers.clone(),
                         original_cleanup: Default::default(),
                         conversation: Default::default(),
+                        replay_cache: Default::default(),
                         preview: preview_sender,
                         };
                         driver::NativeBackend::Model { model, cells: cells.clone() }
@@ -535,7 +540,21 @@ impl Owner {
                     },
                 );
                 self.runs.state().await.preparing.remove(&view.spec.session_id);
-                self.title_after_message(access.execution().clone(), access.custody().clone());
+                if let Some(title) = view
+                    .external
+                    .as_ref()
+                    .and_then(|task| task.session_title.as_deref())
+                {
+                    self.apply_executor_title(
+                        &access.execution().session_id,
+                        title,
+                        access.custody().as_ref(),
+                        &cancellation,
+                    )
+                    .await;
+                } else {
+                    self.title_after_message(access.execution().clone(), access.custody().clone());
+                }
                 preflight_stage = None;
                 let engine = Engine::new(state.clone());
                 let mut changes = state.subscribe()?;
@@ -646,11 +665,15 @@ impl Owner {
                         "Original driver finish left cleanup unconfirmed"
                     );
                 }
-                // Preserve an uncertain original batch alongside its cleanup state.
-                if !matches!(&driven, Err(RunError::PublicationUncertain { .. })) {
-                    cleaned?;
+                // Preserve any original driver failure alongside its cleanup state;
+                // unconfirmed cleanup is still enforced below via `cleanup_confirmed`.
+                match driven {
+                    Ok(exit) => {
+                        cleaned?;
+                        Ok(exit)
+                    }
+                    Err(error) => Err(error),
                 }
-                driven
             })
             .await;
             let result = match (result, preflight_stage) {

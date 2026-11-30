@@ -151,6 +151,7 @@ function connectionEditor(dictation) {
         baseUrl: original.target.configuration.baseUrl,
         enabled: true,
         serverSideCompaction: false,
+        requestCompression: false,
         overlay: 'null',
         apiKey: '',
       },
@@ -164,7 +165,7 @@ function connectionEditor(dictation) {
     dictation?.enable,
   );
 
-  return { owner };
+  return { owner, api };
 }
 
 test('leaving a connection runs the exit at once when clean and only after discarding edits', async () => {
@@ -177,9 +178,25 @@ test('leaving a connection runs the exit at once when clean and only after disca
   owner.keepEditing();
   assert.equal(owner.editor().name, 'A personal name');
   owner.leave(() => ran.push('discarded'));
+  owner.leave(() => ran.push('later section'));
   owner.discardEdits(owner.action());
   assert.deepEqual(ran, ['clean', 'discarded']);
   assert.equal(owner.page(), 'connections');
+});
+
+test('a failed removal keeps the connection and its confirmation available', async () => {
+  const { owner, api } = connectionEditor();
+  api.settingsMutation = async () => {
+    throw new Error('Connection removal failed.');
+  };
+  owner.confirm({ ...owner.action(), kind: 'connection', modelId: null });
+  await owner.remove(owner.removalAction());
+  assert.equal(owner.confirmation(), 'connection');
+  assert.match(owner.error(), /Connection removal failed/);
+  owner.cancelRemoval(owner.removalAction());
+  assert.equal(owner.confirmation(), null);
+  assert.equal(owner.error(), '');
+  assert.equal(owner.editor().name, 'ChatGPT Subscription');
 });
 
 test('model key saves apply dictation only after an opted-in DeepSeek credential commits', async () => {
@@ -206,4 +223,104 @@ test('model key saves apply dictation only after an opted-in DeepSeek credential
     await owner.saveConnection(owner.action());
     assert.deepEqual(selected, optIn && !reject ? ['connection'] : []);
   }
+});
+
+test('request compression switch follows schema, defaults, and writes explicit overrides', async () => {
+  const provider = {
+    packageId: 'maka.codex',
+    entryId: 'maka.codex',
+    scope: 'profile',
+    name: 'chatgpt',
+  };
+  const descriptor = {
+    label: 'ChatGPT Subscription',
+    anonymous: false,
+    discovery: true,
+    configurationSchema: {
+      properties: {
+        baseUrl: { type: 'string' },
+        requestCompression: { $ref: '#/definitions/RequestCompression' },
+      },
+    },
+    configurationDefaults: {
+      baseUrl: 'https://chatgpt.com/backend-api/codex',
+      requestCompression: 'zstd',
+    },
+    authentication: [{ id: 'chatgpt', interactive: true, label: 'Sign in with ChatGPT' }],
+  };
+  let savedConfig = { baseUrl: 'https://chatgpt.com/backend-api/codex' };
+  let revision = 1;
+  const detail = () => ({
+    kind: 'ready',
+    target: {
+      connectionId: 'connection',
+      revision,
+      slug: 'chatgpt',
+      provider,
+      configuration: { ...savedConfig },
+    },
+    name: 'ChatGPT Subscription',
+    enabled: true,
+    editing: {
+      discoveredModelIds: [],
+      enabledModelIds: [],
+      modelOverrides: null,
+      requestBodyOverlay: null,
+    },
+  });
+  const credentialStatus = {
+    locator: { scope: 'connection', connectionId: 'connection', kind: 'provider' },
+    configured: true,
+    credentialId: 'cred-1',
+    revision: 1,
+    updatedAt: null,
+  };
+  const savedPayloads = [];
+  const api = {
+    pendingSettings: async () => [],
+    async query(_, method) {
+      if (method === 'connection') return detail();
+      if (method === 'provider') return { kind: 'ready', identity: provider, descriptor };
+      if (method === 'credentialStatus') return { kind: 'status', status: credentialStatus };
+      if (method === 'connections')
+        return { kind: 'page', connections: [], revision, next: null, defaultTarget: null };
+      if (method === 'models')
+        return { kind: 'ready', revision, choices: [], defaultModel: { kind: 'none' }, next: null };
+      throw new Error(`unexpected query ${method}`);
+    },
+  };
+  const operations = createSettingsOperations(api);
+  operations.mutate = async (_, method, input) => {
+    if (method === 'discoverModels') return { kind: 'ready', models: [] };
+    assert.equal(method, 'update');
+    savedPayloads.push(input.changes.configuration);
+    savedConfig = { ...input.changes.configuration };
+    revision += 1;
+    return {
+      kind: 'committed',
+      connection: { connectionId: 'connection', revision },
+    };
+  };
+  operations.pendingKnown.set(true);
+  const owner = createModelSettings(api, operations, () => true);
+  await owner.openConnection({ connectionId: 'connection', revision: 1 });
+  assert.equal(owner.supportsRequestCompression(), true);
+  assert.equal(owner.editor().requestCompression, true);
+  assert.equal(owner.dirty(), false);
+
+  await owner.toggleRequestCompression({ ...owner.action(), enabled: false });
+  assert.deepEqual(savedPayloads.at(-1), {
+    baseUrl: 'https://chatgpt.com/backend-api/codex',
+    requestCompression: 'none',
+  });
+  assert.equal(owner.editor().requestCompression, false);
+  assert.equal(owner.dirty(), false);
+
+  await owner.toggleRequestCompression({ ...owner.action(), enabled: true });
+  assert.deepEqual(savedPayloads.at(-1), {
+    baseUrl: 'https://chatgpt.com/backend-api/codex',
+    requestCompression: 'zstd',
+  });
+  assert.equal(owner.editor().requestCompression, true);
+  assert.equal(owner.dirty(), false);
 });

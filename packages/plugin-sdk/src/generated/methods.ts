@@ -425,6 +425,70 @@ export type AgentExternalUsageLimitsOutput_UsagePeriod =
   | {
       kind: 'monthly';
     };
+export type AgentExtractMemoriesInput_MemoryScope =
+  | {
+      kind: 'personal';
+    }
+  | {
+      kind: 'project';
+      sessionId: string;
+    };
+export type AgentExtractMemoriesInput_MemoryExtractionIntent =
+  | {
+      kind: 'remember';
+      instruction: string;
+    }
+  | {
+      kind: 'organize';
+    };
+export type AgentExtractMemoriesOutput_MemoryResult =
+  | {
+      kind: 'created';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'revised';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'unresolved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    }
+  | {
+      kind: 'evidence_added';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'suppressed';
+    }
+  | {
+      kind: 'saved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'deleted';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'conflict';
+      actual: number;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'invalid_state';
+    };
 export type AgentGitCompareInput_AgentGitCompareSpec =
   | {
       kind: 'branch';
@@ -584,6 +648,19 @@ export type AgentHistoryRequestsOutput_AgentHistoryRequestRetry =
       kind: 'cancelled';
       [k: string]: unknown | undefined;
     };
+/**
+ * A macOS privacy grant (TCC) that the Host process itself needs before native
+ * Computer Use can run. This is operating-system state the user changes in
+ * System Settings, not a Maka grant; the Host observes it and commits the outcome.
+ */
+export type AgentHostPermissionsOutput_SystemPermissionGrant = 'accessibility' | 'screen_recording';
+/**
+ * Effective in the resident Host, missing, or granted to a fresh process only.
+ */
+export type AgentHostPermissionsOutput_HostPermissionState =
+  | 'missing'
+  | 'effective'
+  | 'pendingHost';
 export type AgentLoadHistoryCheckpointOutput_AgentCheckpointLoadState =
   | {
       kind: 'preparing';
@@ -679,6 +756,10 @@ export type AgentLoadedHistoryCheckpointHistoryInput_HistoryPosition =
     }
   | {
       kind: 'event';
+      sequence: number;
+    }
+  | {
+      kind: 'after_event';
       sequence: number;
     };
 /**
@@ -1142,6 +1223,56 @@ export type AgentReconcileMemoriesInput_MemoryTemporal =
       end?: number | null;
     };
 export type AgentReconcileMemoriesOutput_MemoryResult =
+  | {
+      kind: 'created';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'revised';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'unresolved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'retryable';
+      reason: string;
+    }
+  | {
+      kind: 'evidence_added';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'suppressed';
+    }
+  | {
+      kind: 'saved';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'deleted';
+      id: string;
+      revision: number;
+    }
+  | {
+      kind: 'conflict';
+      actual: number;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'invalid_state';
+    };
+export type AgentRememberConversationInput_ConversationMemoryScope = 'project' | 'personal';
+export type AgentRememberConversationInput_ConversationMemoryMode = 'remember' | 'organize';
+export type AgentRememberConversationOutput_MemoryResult =
   | {
       kind: 'created';
       id: string;
@@ -3360,6 +3491,25 @@ export interface ServiceMethods {
             kind: 'unavailable';
           };
     };
+    extractMemories: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        model: AgentExtractMemoriesInput_ModelSelection;
+        scope: AgentExtractMemoriesInput_MemoryScope;
+        range: AgentExtractMemoriesInput_MemoryExtractionRange;
+        intent: AgentExtractMemoriesInput_MemoryExtractionIntent;
+      };
+      output:
+        | {
+            kind: 'committed';
+            results: AgentExtractMemoriesOutput_MemoryResult[];
+          }
+        | {
+            kind: 'retryable';
+            reason: string;
+          };
+    };
     fileCandidates: {
       mode: 'subscription';
       input: Runtime.AgentFileCandidatesRead;
@@ -3374,11 +3524,6 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentForkReceipt;
       output: Runtime.AgentForkReceiptResult;
-    };
-    generateRecap: {
-      mode: 'mutation';
-      input: Runtime.AgentRecapGenerate;
-      output: Runtime.AgentRecapReceipt;
     };
     gitCompare: {
       mode: 'query';
@@ -3684,6 +3829,22 @@ export interface ServiceMethods {
         next?: number | null;
         runTerminated: boolean;
         [k: string]: unknown | undefined;
+      };
+    };
+    hostPermissions: {
+      mode: 'query';
+      input: {
+        /**
+         * Omit for all grants. An empty selection returns only the Host identity.
+         */
+        grants?: Runtime.SystemPermissionGrant[] | null;
+      };
+      output: {
+        stateDomain: string;
+        supported: boolean;
+        application: string;
+        bundlePath: string | null;
+        grants: AgentHostPermissionsOutput_HostGrantState[];
       };
     };
     import: {
@@ -4173,11 +4334,6 @@ export interface ServiceMethods {
       input: Runtime.RecallQuery;
       output: Runtime.AgentRecallPage;
     };
-    recap: {
-      mode: 'query';
-      input: Runtime.AgentRecapRead;
-      output: Runtime.AgentRecapReceipt | null;
-    };
     reconcileMemories: {
       mode: 'mutation';
       input: {
@@ -4189,6 +4345,25 @@ export interface ServiceMethods {
         | {
             kind: 'committed';
             results: AgentReconcileMemoriesOutput_MemoryResult[];
+          }
+        | {
+            kind: 'retryable';
+            reason: string;
+          };
+    };
+    rememberConversation: {
+      mode: 'mutation';
+      /**
+       * The Host derives the instruction, model and source range from the calling Run.
+       */
+      input: {
+        scope?: AgentRememberConversationInput_ConversationMemoryScope & string;
+        mode?: AgentRememberConversationInput_ConversationMemoryMode & string;
+      };
+      output:
+        | {
+            kind: 'committed';
+            results: AgentRememberConversationOutput_MemoryResult[];
           }
         | {
             kind: 'retryable';
@@ -6077,6 +6252,25 @@ export interface AgentExternalUsageLimitsOutput_UsageQuantity {
   limit: number;
   unit?: string | null;
 }
+/**
+ * Selected model and optional service tier, resolved from the connection at admission.
+ */
+export interface AgentExtractMemoriesInput_ModelSelection {
+  serviceTier?: string | null;
+  connectionId: string;
+  modelId: string;
+  [k: string]: unknown | undefined;
+}
+export interface AgentExtractMemoriesInput_MemoryExtractionRange {
+  /**
+   * Exclusive lower bound of the authorized history range.
+   */
+  afterSequence: number;
+  /**
+   * Inclusive upper bound identifying an exact committed history boundary.
+   */
+  throughSequence: number;
+}
 export interface AgentGitCompareOutput_AgentGitCompare {
   baseOid: string | null;
   headOid: string;
@@ -6415,6 +6609,10 @@ export interface AgentHistoryRequestsOutput_ModelUsage {
   cache_write_tokens?: number | null;
   reasoning_tokens?: number | null;
   [k: string]: unknown | undefined;
+}
+export interface AgentHostPermissionsOutput_HostGrantState {
+  grant: AgentHostPermissionsOutput_SystemPermissionGrant;
+  state: AgentHostPermissionsOutput_HostPermissionState;
 }
 export interface AgentLoadHistoryCheckpointOutput_AgentHistoryCheckpointHead {
   revision: string;

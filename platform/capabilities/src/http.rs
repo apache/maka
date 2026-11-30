@@ -109,6 +109,37 @@ impl RequestBody {
         }
     }
 
+    /// Transform pulled chunks without buffering the body. Because the transform
+    /// may change the encoded length, any declared length is cleared. Replayed
+    /// streams apply the same transform and retain cleanup ownership.
+    pub fn map_stream<S>(
+        self,
+        transform: impl Fn(BoxStream<'static, Result<Bytes, Error>>) -> S
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self
+    where
+        S: Stream<Item = Result<Bytes, Error>> + Send + 'static,
+    {
+        let replay_transform = transform.clone();
+        Self {
+            stream: transform(self.stream).boxed(),
+            length: None,
+            cleanup: self.cleanup,
+            replay: self.replay.map(|replay| {
+                ReplaySource(Arc::new(move |cancellation| {
+                    let replay = replay.clone();
+                    let transform = replay_transform.clone();
+                    Box::pin(
+                        async move { Ok(replay.open(cancellation).await?.map_stream(transform)) },
+                    )
+                }))
+            }),
+        }
+    }
+
     pub fn stream(stream: impl Stream<Item = Result<Bytes, Error>> + Send + 'static) -> Self {
         Self {
             stream: stream.boxed(),

@@ -28,6 +28,7 @@ mod agent;
 mod animation;
 mod app;
 mod blur;
+mod box_none;
 mod canvas;
 #[cfg(any(feature = "dev", feature = "terminal"))]
 mod capture;
@@ -54,11 +55,11 @@ mod navigation;
 mod net;
 mod panels;
 mod picker;
+mod presenting;
 mod screen_color;
 mod scroll;
 mod selectable_view;
 mod shader;
-mod share;
 mod sight;
 // Shared with iOS.
 use nsh_platform_apple::{audio, notifications};
@@ -91,10 +92,12 @@ pub use terminal::TerminalSurface;
 pub use crate::app::set_root;
 pub use crate::{
     app::{
-        ActivationPolicy, AppOptions, AppSource, AppView, WindowDisplay, quit_app, run_app,
-        run_app_with_config, set_components, set_ui_sets, with_running_view,
+        ActivationPolicy, AppOptions, AppSource, AppView, WindowDisplay, on_external_quit,
+        quit_app, run_app, run_app_with_config, set_components, set_ui_sets, try_quit_for_relaunch,
+        with_running_view,
     },
     image::AssetBase,
     native::{ComponentContext, ComponentFactory, Components, NativeComponent},
+    presenting::{native_view, presenting_view},
     text::CoreTextEngine,
 };

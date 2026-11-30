@@ -65,6 +65,9 @@ pub enum Output {
     TurnUsage {
         usage: TurnUsage,
     },
+    SessionTitle {
+        title: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -114,6 +117,12 @@ impl Output {
             | Self::ToolResult {
                 tool_call_id, text, ..
             } => (Some(tool_call_id), Some(text)),
+            Self::SessionTitle { title } => {
+                if title.trim().is_empty() {
+                    return Err("invalid executor session title");
+                }
+                (None, Some(title))
+            }
             Self::ContextUsage(_) | Self::TurnUsage { .. } => (None, None),
         };
         if let Some(id) = id {
@@ -131,4 +140,32 @@ fn opaque(value: &str) -> Result<(), &'static str> {
         return Err("invalid executor activity identity");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_title_output_rejects_empty_and_nul() {
+        let long = "a".repeat(257);
+        for valid in ["Fix ACP title sync", "line1\nline2", long.as_str()] {
+            assert!(
+                Output::SessionTitle {
+                    title: valid.into()
+                }
+                .validate()
+                .is_ok()
+            );
+        }
+        for invalid in ["", "   ", "nul\0byte"] {
+            assert!(
+                Output::SessionTitle {
+                    title: invalid.into()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+    }
 }

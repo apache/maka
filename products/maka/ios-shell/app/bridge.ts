@@ -130,18 +130,32 @@ interface SubscriptionEndedPayload {
 
 import type {
   AgentModelChoice,
+  AgentGoalChange,
+  AgentGoalRead,
+  AgentGoalResult,
+  AgentGoalView,
   AgentBackendPreference,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 export type { AgentModelChoice, AgentBackendPreference };
 
 export type {
   AgentProject,
+  AgentGoalApproval,
+  AgentGoalChange,
+  AgentGoalDetail,
+  AgentGoalView,
+  GoalControl,
+  GoalStatus,
   AgentFork,
   AgentForkResult,
   AgentInteractionResult,
   AgentMetadataResult,
+  AgentQueueAction,
+  AgentQueueEntry,
+  AgentQueueMessageResult,
   AgentQueueMutationResult,
   AgentSendResult,
+  AgentRun,
   HistoryOrder,
   HistoryPosition,
   HistoryRowAddress,
@@ -155,6 +169,9 @@ export type {
   AgentHistoryPage,
   AgentRoomMessage,
   AgentDeliveryPage,
+  AgentExecution,
+  AgentSessionMetrics,
+  ThinkingLevel,
   AgentQueue,
   AgentPreviewPage,
   AgentInteractionSummary,
@@ -265,10 +282,12 @@ export async function hostQuery<T = unknown>(
   input: Record<string, unknown> = {},
   targetAnchor = hostState?.active?.session,
   rootId?: string,
+  generation?: number,
 ): Promise<T> {
   const res = (await host.call('ios.hostQuery', {
     anchorSession: rootId ? undefined : targetAnchor,
     rootId,
+    generation,
     endpoint,
     method,
     input,
@@ -294,21 +313,36 @@ function progressKey(rootId: string, generation: number, progressId: string) {
 }
 
 host.on('ios.mutationProgress', (data) => {
-  const progress = data as unknown as MutationProgress & { deliveryId: number; sequence: number };
+  const progress = data as unknown as MutationProgress & {
+    deliveryId: number;
+    sequence: number;
+    requiresObserver?: boolean;
+  };
+  let observed = false;
   try {
-    if (connection(progress.rootId)?.generation === progress.generation) {
-      progressListeners.get(
-        progressKey(progress.rootId, progress.generation, progress.progressId),
-      )?.(progress);
+    const listener =
+      connection(progress.rootId)?.generation === progress.generation
+        ? progressListeners.get(
+            progressKey(progress.rootId, progress.generation, progress.progressId),
+          )
+        : undefined;
+    if (listener) {
+      listener(progress);
+      observed = true;
     }
   } finally {
-    // Return credit even if the event belongs to a Host or call that has since ended.
-    host.post('ios.ackMutationProgress', {
-      deliveryId: progress.deliveryId,
-      sequence: progress.sequence,
-    });
+    // Regular progress returns credit even for ended calls. Prepared posts
+    // must not confirm if the UI timed out and dropped the identity listener.
+    if (!progress.requiresObserver || observed) {
+      host.post('ios.ackMutationProgress', {
+        deliveryId: progress.deliveryId,
+        sequence: progress.sequence,
+      });
+    }
   }
 });
+
+export class MutationNotSubmitted extends Error {}
 
 export async function hostMutate<T = unknown>(
   endpoint: string,
@@ -319,12 +353,14 @@ export async function hostMutate<T = unknown>(
     generation,
     secret,
     progressId,
+    prepareMessage,
     onProgress,
   }: {
     rootId?: string;
     generation?: number;
     secret?: string;
     progressId?: string;
+    prepareMessage?: 'agent' | 'room';
     onProgress?: ProgressListener;
   } = {},
 ): Promise<T> {
@@ -333,15 +369,23 @@ export async function hostMutate<T = unknown>(
     (rootId !== undefined && target?.generation === undefined) ||
     (generation !== undefined && target?.generation !== generation)
   )
-    throw new Error(tr('Computer is offline'));
+    throw new MutationNotSubmitted(tr('Computer is offline'));
   let key: string | undefined;
   if (onProgress) {
-    if (!target) throw new Error(tr('Computer is offline'));
+    if (!target) throw new MutationNotSubmitted(tr('Computer is offline'));
     progressId ??= 'mutation:' + String(++nextProgressId);
     key = progressKey(target.rootId, target.generation, progressId);
-    if (progressListeners.has(key)) throw new Error('mutation progress ID is already in use');
+    if (progressListeners.has(key))
+      throw new MutationNotSubmitted('mutation progress ID is already in use');
     progressListeners.set(key, onProgress);
   }
+  // Let Rust report which phase failed instead of timing out above it.
+  const chatMutation =
+    endpoint === 'agent' &&
+    (method === 'send' ||
+      method === 'continueRun' ||
+      method === 'stop' ||
+      method === 'predictNextMessage');
   try {
     const res = (await host.call(
       'ios.hostMutate',
@@ -354,9 +398,11 @@ export async function hostMutate<T = unknown>(
         input,
         secret,
         progressId: onProgress ? progressId : undefined,
+        prepareMessage,
       },
-      onProgress ? { timeout: 0 } : undefined,
-    )) as { value: T };
+      onProgress || chatMutation ? { timeout: 0 } : undefined,
+    )) as { value: T } | { notSubmitted: string };
+    if ('notSubmitted' in res) throw new MutationNotSubmitted(res.notSubmitted);
     return res.value;
   } finally {
     if (key !== undefined) progressListeners.delete(key);
@@ -498,3 +544,28 @@ export function onHostPath(
     listener(event as unknown as Parameters<typeof listener>[0]),
   );
 }
+
+let goalWatchSeq = 0;
+
+export const goalHost = {
+  read: (rootId: string, generation: number, input: AgentGoalRead) =>
+    hostQuery<AgentGoalView>('agent', 'goal', { ...input }, undefined, rootId, generation),
+  watch: (
+    rootId: string,
+    generation: number,
+    input: AgentGoalRead,
+    onItem: (view: AgentGoalView) => void,
+    onError: (cause: unknown) => void,
+  ) =>
+    watchHost(
+      rootId,
+      generation,
+      'goal:' + ++goalWatchSeq,
+      'watchGoal',
+      { ...input },
+      onItem,
+      onError,
+    ),
+  change: (rootId: string, generation: number, input: AgentGoalChange) =>
+    hostMutate<AgentGoalResult>('agent', 'changeGoal', input, { rootId, generation }),
+};

@@ -25,7 +25,7 @@ use maka_agent_facts::durable::{AcceptedResult, FactId, ModelAttemptId, RunId, S
 use maka_agent_facts::model::ModelPart;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct RecordedInputs {
     pub unfinished_provider_calls: BTreeSet<ToolKey>,
     pub cells: BTreeMap<CellId, FrozenCellKnowledge>,
@@ -36,7 +36,7 @@ pub(super) struct RecordedInputs {
     pub attempt_steps: BTreeMap<ModelAttemptId, StepId>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct RestrictedCells {
     first_revision: BTreeMap<CellId, u64>,
     pub notifications: BTreeSet<FactId>,
@@ -52,26 +52,36 @@ impl RestrictedCells {
 }
 
 impl DriverModel {
-    pub(super) async fn recorded_inputs(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Incremental input scan carries optional prefetched tail facts from the step snapshot"
+    )]
+    pub(super) async fn recorded_inputs_from(
         &self,
         reader: &HistorySource<'_>,
         view: &RunView,
         covered_through: u64,
+        start_after: u64,
+        mut original: RecordedInputs,
         aliases: &BTreeMap<String, crate::tools::HistoryReader>,
+        prefetched: Option<(
+            u64,
+            &[std::sync::Arc<maka_agent_facts::durable::RecordedFact>],
+        )>,
     ) -> Result<RecordedInputs, RunError> {
-        let mut original = RecordedInputs::default();
         let mut cells = BTreeMap::<CellId, CellView>::new();
         let mut recovered = BTreeMap::new();
-        let mut after = 0;
-        'history: loop {
-            let page = reader.history(view.run, after, 256).await?;
+        let mut after = start_after;
+        loop {
+            let page = self
+                .replay_history_prefetched(reader, view, after, prefetched)
+                .await?;
             if page.is_empty() {
                 break;
             }
             let restricted = if view.run != self.execution.run_id {
                 let facts = page
                     .iter()
-                    .take_while(|f| f.revision <= view.revision)
                     .filter(|f| {
                         matches!(
                             f.fact,
@@ -99,9 +109,6 @@ impl DriverModel {
                 Default::default()
             };
             for fact in page {
-                if fact.revision > view.revision {
-                    break 'history;
-                }
                 after = fact.revision;
                 match &fact.fact {
                     Fact::ModelObserved {
@@ -232,17 +239,14 @@ impl DriverModel {
                 if let Fact::ModelAttemptPrepared { attempt, step } = &fact.fact {
                     original.attempt_steps.insert(*attempt, *step);
                 }
-                if let Fact::StepPrepared { step, .. } = fact.fact {
-                    let request = reader.request(view.run, step).await?;
-                    original
-                        .step_purposes
-                        .insert(step, request.accounting.purpose);
-                    if request.accounting.purpose != ModelPurpose::Main {
+                if let Fact::StepPrepared { step, .. } = &fact.fact {
+                    let replay = self.replay_step(reader, view.run, *step).await?;
+                    original.step_purposes.insert(*step, replay.purpose);
+                    if replay.purpose != ModelPurpose::Main {
                         continue;
                     }
-                    let frozen = self.frozen_input(reader, view.run, &request).await?;
                     if fact.revision <= covered_through {
-                        for reference in &request.steering {
+                        for reference in &replay.steering {
                             let source: maka_agent_facts::message::RootSourceMessage =
                                 reader.decode(view.run, reference).await?;
                             original
@@ -250,16 +254,19 @@ impl DriverModel {
                                 .insert((view.run, source.message.message_id));
                         }
                         original.notifications.extend(
-                            frozen
+                            replay
                                 .notifications
                                 .iter()
                                 .map(|notice| (view.run, notice.id)),
                         );
                     }
-                    for knowledge in frozen.recovered_cells {
+                    for knowledge in replay.recovered_cells {
                         // A consumed observation never acquires later child knowledge.
                         recovered.remove(&knowledge.cell);
-                        original.cells.entry(knowledge.cell).or_insert(knowledge);
+                        original
+                            .cells
+                            .entry(knowledge.cell)
+                            .or_insert_with(|| knowledge.clone());
                     }
                 }
             }

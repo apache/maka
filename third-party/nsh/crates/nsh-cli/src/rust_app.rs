@@ -2504,10 +2504,16 @@ impl RustApp {
     }
 
     /// Its crates' packages, for what the steps say they build
-    /// (`charts, storage`).
+    /// (`charts, storage`), counted past two (`4 crates`): a step's line
+    /// stays one short line however many crates the app has.
     fn packages(&self) -> String {
-        let packages: Vec<&str> = self.crates.iter().map(|c| c.package.as_str()).collect();
-        packages.join(", ")
+        match self.crates.len() {
+            0..=2 => {
+                let packages: Vec<&str> = self.crates.iter().map(|c| c.package.as_str()).collect();
+                packages.join(", ")
+            }
+            n => format!("{n} crates"),
+        }
     }
 
     /// Whether `path` is part of the app's Rust code (the sources and
@@ -2609,11 +2615,12 @@ impl RustApp {
     }
 
     /// What the steps say they build: `the Rust crate charts`, `the Rust
-    /// crates charts, storage`.
+    /// crates charts, storage`, `4 Rust crates`.
     fn crates_what(&self) -> String {
         match self.crates.as_slice() {
             [one] => format!("the Rust crate {}", one.package),
-            _ => format!("the Rust crates {}", self.packages()),
+            [_, _] => format!("the Rust crates {}", self.packages()),
+            crates => format!("{} Rust crates", crates.len()),
         }
     }
 
@@ -3546,7 +3553,7 @@ opt-level = \"s\"
             .filter(|c| !installed.as_ref().is_some_and(|d| c.dir.starts_with(d)))
             .map(|c| c.package.as_str())
             .collect();
-        if self.nsh.source().is_some() {
+        if matches!(self.nsh, Nsh::Source(_)) {
             changing.extend(
                 NSH_CRATES
                     .iter()
@@ -5239,6 +5246,33 @@ mod tests {
         }
     }
 
+    /// A step names one or two crates and counts more, so its line stays
+    /// short.
+    #[test]
+    fn steps_name_two_crates_and_count_more() {
+        let dir = Path::new("/app");
+        let named = |packages: &[&str]| {
+            let crates: Vec<(&str, PathBuf)> = packages.iter().map(|p| (*p, dir.join(p))).collect();
+            let app = app(dir, &crates, None);
+            (app.crates_what(), app.packages())
+        };
+        assert_eq!(
+            named(&["charts"]),
+            ("the Rust crate charts".to_owned(), "charts".to_owned())
+        );
+        assert_eq!(
+            named(&["charts", "storage"]),
+            (
+                "the Rust crates charts, storage".to_owned(),
+                "charts, storage".to_owned()
+            )
+        );
+        assert_eq!(
+            named(&["nsh-extra", "nsh-icon", "nsh-icon-lucide", "nsmetry"]),
+            ("4 Rust crates".to_owned(), "4 crates".to_owned())
+        );
+    }
+
     /// Builds for an Apple system get the deployment target of the app's
     /// packages (the raised one when the app raises it); one the user set
     /// is theirs.
@@ -6554,6 +6588,27 @@ mod tests {
         let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
         assert!(manifest.contains("[patch.crates-io]"), "{manifest}");
         assert!(manifest.contains(&format!("[patch.{url:?}]")), "{manifest}");
+        // An immutable Cargo Git checkout keeps `[profile.dev.package."*"]`
+        // (`opt-level = 3`) for `nsh-*` crates; only the app's own crates stay
+        // unoptimized.
+        assert!(
+            manifest.contains("[profile.dev.package.\"git-app\"]\nopt-level = 0"),
+            "{manifest}"
+        );
+        assert!(
+            !manifest.contains("[profile.dev.package.\"nsh-platform-macos\"]"),
+            "{manifest}"
+        );
+        // A local editable checkout (`Nsh::Source`) still overrides `nsh-*` to
+        // `opt-level = 0` for fast incremental rebuilds.
+        let source_dir = app.nsh.source().expect("checkout path").to_path_buf();
+        app.nsh = Nsh::Source(source_dir);
+        app.write_workspace().unwrap();
+        let source_manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        assert!(
+            source_manifest.contains("[profile.dev.package.\"nsh-platform-macos\"]\nopt-level = 0"),
+            "{source_manifest}"
+        );
         let host = std::fs::read_to_string(app.workspace.join("ios-host/Cargo.toml")).unwrap();
         assert!(host.contains("nsh-ios-host = { path ="), "{host}");
         assert!(!host.contains("version = \"="), "{host}");

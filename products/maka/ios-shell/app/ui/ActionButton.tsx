@@ -22,7 +22,16 @@ import { Button } from 'nsh/base';
 import { spacing, type } from '../theme/tokens';
 import { Icon, type IconName } from './Icon';
 
-export type ButtonVariant = 'primary' | 'secondary' | 'quiet' | 'destructive' | 'destructiveFilled';
+export type ButtonVariant =
+  | 'primary'
+  | 'secondary'
+  | 'glassPrimary'
+  | 'glassDestructive'
+  | 'glassSecondary'
+  | 'glassQuiet'
+  | 'quiet'
+  | 'destructive'
+  | 'destructiveFilled';
 
 export function ActionButton(props: {
   title: string;
@@ -32,11 +41,21 @@ export function ActionButton(props: {
   disabled?: boolean;
   compact?: boolean;
   minHeight?: number;
+  pill?: boolean;
   accessibilityLabel?: string;
   testID?: string;
 }) {
   const variant = () => props.variant ?? 'primary';
   const compact = () => !!props.compact;
+  const glass = () => variant().startsWith('glass');
+  const pressedColor = () =>
+    token(
+      variant() === 'glassPrimary'
+        ? 'glass-primary-pressed-bg'
+        : variant() === 'glassDestructive'
+          ? 'glass-destructive-pressed-bg'
+          : 'glass-action-pressed-bg',
+    );
 
   const backgroundColor = () => {
     switch (variant()) {
@@ -44,6 +63,13 @@ export function ActionButton(props: {
         return token('primary');
       case 'secondary':
         return token('primary-tint');
+      case 'glassPrimary':
+        return token('glass-accent');
+      case 'glassSecondary':
+        return token('glass-action-bg');
+      case 'glassDestructive':
+      case 'glassQuiet':
+        return token('surface-elevated');
       case 'destructive':
         return token('destructive-tint');
       case 'destructiveFilled':
@@ -61,6 +87,13 @@ export function ActionButton(props: {
       case 'secondary':
       case 'quiet':
         return token('primary');
+      case 'glassPrimary':
+        return token('glass-primary-fg');
+      case 'glassDestructive':
+        return token('glass-destructive');
+      case 'glassSecondary':
+      case 'glassQuiet':
+        return token('glass-accent');
       case 'destructive':
         return token('destructive');
     }
@@ -72,12 +105,19 @@ export function ActionButton(props: {
       accessibilityLabel={props.accessibilityLabel ?? props.title}
       disabled={props.disabled}
       onPress={props.onPress}
-      class="active:opacity-70 transition-opacity duration-150 disabled:opacity-45"
+      class={
+        glass()
+          ? 'disabled:opacity-45'
+          : 'active:opacity-70 transition-opacity duration-150 disabled:opacity-45'
+      }
+      activeStyle={glass() ? { backgroundColor: pressedColor() } : undefined}
       style={{
         minHeight: props.minHeight ?? (compact() ? 40 : spacing.buttonMinHeight),
+        minWidth: spacing.rowMinHeight,
+        maxWidth: '100%',
         paddingHorizontal: compact() ? 14 : 18,
         paddingVertical: compact() ? 9 : 13,
-        borderRadius: spacing.controlRadius,
+        borderRadius: props.pill ? spacing.pillRadius : spacing.controlRadius,
         borderCurve: 'continuous',
         backgroundColor: backgroundColor(),
         flexDirection: 'row',
@@ -92,8 +132,9 @@ export function ActionButton(props: {
       <Text
         style={{
           ...(compact() ? type.subheadlineMedium : type.headline),
-          fontWeight: variant() === 'quiet' ? '500' : '600',
+          fontWeight: variant() === 'quiet' || variant() === 'glassQuiet' ? '500' : '600',
           color: foregroundColor(),
+          flexShrink: 1,
           textAlign: 'center',
         }}
       >

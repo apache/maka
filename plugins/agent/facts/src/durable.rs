@@ -662,6 +662,62 @@ pub enum Fact {
     },
 }
 impl Fact {
+    /// Canonical snake_case serde `kind` discriminator for this fact.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::SessionTitleFailed { .. } => "session_title_failed",
+            Self::StopAssessed { .. } => "stop_assessed",
+            Self::BlockerResolved { .. } => "blocker_resolved",
+            Self::ModelCleanupObserved { .. } => "model_cleanup_observed",
+            Self::ExternalSteering { .. } => "external_steering",
+            Self::ExternalEffect { .. } => "external_effect",
+            Self::ExternalPublication { .. } => "external_publication",
+            Self::ToolsLoaded { .. } => "tools_loaded",
+            Self::HostToolResultRecorded { .. } => "host_tool_result_recorded",
+            Self::ContextCompacted { .. } => "context_compacted",
+            Self::Cell { .. } => "cell",
+            Self::ExternalTaskPrepared { .. } => "external_task_prepared",
+            Self::ExternalTaskAdmitted { .. } => "external_task_admitted",
+            Self::ExternalTaskBound { .. } => "external_task_bound",
+            Self::ExternalTaskObserved { .. } => "external_task_observed",
+            Self::ExternalTaskClosed { .. } => "external_task_closed",
+            Self::ExternalTaskCleanupObserved { .. } => "external_task_cleanup_observed",
+            Self::ExternalTaskCleanupDeferred { .. } => "external_task_cleanup_deferred",
+            Self::RunAdmitted { .. } => "run_admitted",
+            Self::StepPrepared { .. } => "step_prepared",
+            Self::ModelAttemptPrepared { .. } => "model_attempt_prepared",
+            Self::ProactiveSummaryPrepared { .. } => "proactive_summary_prepared",
+            Self::ModelAttemptAdmitted { .. } => "model_attempt_admitted",
+            Self::ModelFirstTokenObserved { .. } => "model_first_token_observed",
+            Self::ModelTransportSelected { .. } => "model_transport_selected",
+            Self::ModelPrivatePartialCaptured { .. } => "model_private_partial_captured",
+            Self::ModelSourceFailureCaptured { .. } => "model_source_failure_captured",
+            Self::ModelObserved { .. } => "model_observed",
+            Self::AttemptRecoveryRecorded { .. } => "attempt_recovery_recorded",
+            Self::ModelInterrupted { .. } => "model_interrupted",
+            Self::ModelClosed { .. } => "model_closed",
+            Self::ToolDecided { .. } => "tool_decided",
+            Self::ToolOriginalBound { .. } => "tool_original_bound",
+            Self::ToolAdmitted { .. } => "tool_admitted",
+            Self::ToolPreventedBeforeHostAdmission { .. } => "tool_prevented_before_host_admission",
+            Self::LocalToolReturned { .. } => "local_tool_returned",
+            Self::ToolResultAccepted { .. } => "tool_result_accepted",
+            Self::OperationObserved { .. } => "operation_observed",
+            Self::StopRequested { .. } => "stop_requested",
+            Self::ApprovalRecorded { .. } => "approval_recorded",
+            Self::ApprovalRefused { .. } => "approval_refused",
+            Self::ApprovalConsumed { .. } => "approval_consumed",
+            Self::RetryCharged { .. } => "retry_charged",
+            Self::BudgetCharged { .. } => "budget_charged",
+            Self::Blocked { .. } => "blocked",
+            Self::RiskAdjudicated { .. } => "risk_adjudicated",
+            Self::WaitRegistered { .. } => "wait_registered",
+            Self::WaitCancelled { .. } => "wait_cancelled",
+            Self::WaitSatisfied { .. } => "wait_satisfied",
+            Self::RunTerminated { .. } => "run_terminated",
+        }
+    }
+
     /// New actions require a current driver and unrevoked control frontier.
     pub fn is_admission(&self) -> bool {
         if let Self::ExternalSteering { event } = self {

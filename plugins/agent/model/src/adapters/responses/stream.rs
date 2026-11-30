@@ -31,6 +31,7 @@ use maka_agent_ports::model::Credentials as ProviderAuth;
 use maka_agent_ports::model::Events;
 use maka_agent_ports::model::ProviderKind;
 use maka_agent_ports::model::Request as ModelRequest;
+use maka_agent_ports::model::RequestCompression;
 use maka_capabilities::http;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -127,7 +128,7 @@ async fn emit(
     cancellation: &CancellationToken,
 ) -> Result<(), ModelError> {
     for event in decoder
-        .push(value)
+        .push_with_terminal_usage(value, |usage| sender.observe_terminal_usage(usage))
         .map_err(|error| failure(error, quota_scope))?
     {
         tokio::select! {
@@ -179,6 +180,7 @@ async fn run(
     {
         return Err(ModelError::Adapter("Responses primary conversation cannot silently use HTTP for custom headers or request overlays".into()));
     }
+    let request_compression = request.provider.request_compression;
     drop(request);
     if let Some(lane) = lane {
         let exchange = Exchange::new(lane, cancellation.clone(), network.clone(), transport);
@@ -222,13 +224,15 @@ async fn run(
             }
         }
     }
+    let mut headers = headers;
+    super::super::compress::apply_header(&mut headers, request_compression)?;
     let response = request_http(
         network.as_ref(),
         http::Request {
             method: maka_plugin_core::http::Method::Post,
             url: url.to_string(),
             headers: headers.into_iter().collect(),
-            body: body.http(source),
+            body: super::super::compress::encode_body(body.http(source), request_compression),
         },
         &cancellation,
         idle_timeout,
@@ -244,6 +248,7 @@ async fn run(
         &cancellation,
         retry_at,
         quota_scope,
+        request_compression,
     )
     .await
     .map_err(|error| match error {
@@ -259,6 +264,7 @@ async fn run(
     })?;
     result
 }
+#[allow(clippy::too_many_arguments)]
 async fn read_response(
     response: &http::Response,
     decoder: &mut Decoder,
@@ -267,6 +273,7 @@ async fn read_response(
     cancellation: &CancellationToken,
     retry_at: Option<u64>,
     quota_scope: QuotaScope,
+    request_compression: RequestCompression,
 ) -> Result<(), ModelError> {
     let content_type = header(&response.head, "content-type");
     // Some Responses endpoints omit Content-Type even for a valid event
@@ -289,27 +296,31 @@ async fn read_response(
                 retry_at,
             )
         };
+        let is_zstd_415 = request_compression == RequestCompression::Zstd && status == 415;
         let mut bytes = Vec::new();
-        while let Some(chunk) = wait(idle_timeout, decoder, cancellation, response.body.next())
-            .await
-            .map_err(|error| {
-                if matches!(error, ModelError::Cancelled) {
-                    error
-                } else {
-                    body_failure(error.to_string())
+        loop {
+            let next = match wait(idle_timeout, decoder, cancellation, response.body.next()).await {
+                Ok(result) => result,
+                Err(ModelError::Cancelled) => return Err(ModelError::Cancelled),
+                Err(_) if is_zstd_415 => break,
+                Err(error) => return Err(body_failure(error.to_string())),
+            };
+            match next {
+                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(http::Error::Denied) => return Err(ModelError::Cancelled),
+                Err(http::Error::CleanupUnconfirmed) => {
+                    return Err(ModelError::CleanupUnconfirmed);
                 }
-            })?
-            .map_err(|error| match error {
-                http::Error::Denied => ModelError::Cancelled,
-                http::Error::CleanupUnconfirmed => ModelError::CleanupUnconfirmed,
-                http::Error::Failed(message) => body_failure(
-                    ProviderFailure::new(ProviderFailureReason::Network, message, false, None)
-                        .to_string(),
-                ),
-                error => body_failure(error.to_string()),
-            })?
-        {
-            bytes.extend_from_slice(&chunk);
+                Err(_) if is_zstd_415 => break,
+                Err(http::Error::Failed(message)) => {
+                    return Err(body_failure(
+                        ProviderFailure::new(ProviderFailureReason::Network, message, false, None)
+                            .to_string(),
+                    ));
+                }
+                Err(error) => return Err(body_failure(error.to_string())),
+            }
         }
         let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if (200..300).contains(&status) {
@@ -336,6 +347,11 @@ async fn read_response(
             return Err(ModelError::Adapter(format!(
                 "Responses HTTP {status} returned {content_type}, expected text/event-stream: {message}"
             )));
+        }
+        if let Some(error) =
+            super::super::compress::unsupported_encoding_error(request_compression, status, &bytes)
+        {
+            return Err(error);
         }
         return Err(super::super::error::Evidence {
             quota_scope,

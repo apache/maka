@@ -40,6 +40,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Serialize, Deserialize)]
 struct Launch {
     executable: PathBuf,
+    cwd: PathBuf,
     args: Vec<String>,
     env: BTreeMap<String, String>,
     resource: Descriptor,
@@ -74,6 +75,7 @@ pub(super) async fn open(
     };
     let start = match serde_json::to_vec(&Launch {
         executable: resolved,
+        cwd: PathBuf::from(cwd),
         args: config.args.clone(),
         env: config.env.clone(),
         resource: resource.clone(),
@@ -253,11 +255,10 @@ pub async fn serve_front() -> io::Result<()> {
     let mut host_out = tokio::io::stdout();
 
     let spawn = async {
-        let profile = agy::host_agent_directory()
-            .await
-            .map_err(io::Error::other)?;
+        // Keep agy's process CWD on the stable session workspace so Antigravity does not append
+        // a per-run random tempdir to Active Workspaces and bust prompt caching across turns.
         let temp = tempfile::Builder::new().prefix("maka-agy-").tempdir()?;
-        let mut cmd = maka_process::Command::new(launch.executable, &profile);
+        let mut cmd = maka_process::Command::new(launch.executable, launch.cwd);
         for arg in launch.args {
             cmd.arg(arg);
         }
@@ -271,11 +272,7 @@ pub async fn serve_front() -> io::Result<()> {
             "acp",
             "--process-per-session",
             "--dangerously-skip-permissions",
-            "--agent",
-            agy::HOST_AGENT,
-            "--add-dir",
-        ])
-        .arg(&profile);
+        ]);
         let spawned = maka_process::pipe::spawn(cmd)
             .await
             .map_err(io::Error::other)?;

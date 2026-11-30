@@ -89,7 +89,10 @@ export function SidebarUpdateButton(props: {
     <If when={platform.idiom !== 'terminal' && appUpdater.sidebarVisible()}>
       <Popover
         open={open()}
-        onOpenChange={({ open: next }) => setOpen(next)}
+        onOpenChange={({ open: next }) => {
+          setOpen(next);
+          if (next) appUpdater.refreshReady();
+        }}
         closeOnEscape
         closeOnPressOutside
         placement="top"

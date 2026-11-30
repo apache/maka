@@ -292,3 +292,14 @@ test('preset tools bind shared Agent methods and recoverable product grants', ()
   }
   assert.equal(source.endpoints.agent.grant.recovery, true);
 });
+
+test('the default installation exposes grounded memory through its conversation tool and management endpoint', () => {
+  const tools = instances.agent.configuration.values.tools;
+  const conversation = tools.filter((tool) => tool.name === 'RememberConversation');
+  assert.equal(conversation.length, 1);
+  assert.deepEqual(conversation[0].target, { kind: 'export', name: 'agent' });
+  assert.equal(conversation[0].method, 'rememberConversation');
+  assert.ok(tools.every((tool) => tool.method !== 'extractMemories'));
+  assert.ok(source.endpoints.agent.grant.methods.includes('extractMemories'));
+  assert.equal(source.endpoints.agent.grant.recovery, true);
+});

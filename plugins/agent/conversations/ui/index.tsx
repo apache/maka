@@ -70,6 +70,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }),
       ...rooms().map((room) => room.id),
     ],
+    sideViewing: (id) => sides().some((pane) => pane.viewing(id)),
     command: (id) => invokeFocusedConversation([views, ...sides()], id),
     prompt: (sessionId, action) =>
       [views, ...sides()].find((pane) => pane.sessionId() === sessionId)?.deliverPrompt(action) ??

@@ -951,6 +951,7 @@ pub(crate) fn batch_applied(surface: &Rc<Surface>) {
     if surface.input.cursor_changed.take() {
         crate::window::refresh_cursor(surface);
     }
+    crate::keyboard::release_hidden_focus(surface);
 }
 
 /// `SetJsResponder` / `ClearJsResponder`. Runs while the mounter applies a
@@ -1851,7 +1852,7 @@ fn collect_stops(view: &NshView, out: &mut Vec<NshView>) {
             return false;
         }
         if view.kind() == ViewKind::Input {
-            focusable(&view.state())
+            crate::keyboard::has_area(view) && focusable(&view.state())
         } else {
             crate::keyboard::is_stop(view)
         }
@@ -1880,6 +1881,13 @@ pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshV
         }
         view = view.parent_view()?;
     }
+}
+
+/// Whether a press at `(x, y)` (root coordinates) lands on a view in
+/// `root` that takes it, the root aside, as if it were `box-none`: where a
+/// window whose `pointerEvents` is `"box-none"` takes the pointer.
+pub(crate) fn takes_pointer(root: &NshView, x: f32, y: f32) -> bool {
+    pick(root, x, y, true).is_some_and(|hit| hit.item.is_some() || hit.view.id() != root.id())
 }
 
 /// The innermost view at `(x, y)` (root coordinates); hosted items are
@@ -2022,14 +2030,17 @@ fn down(
         return;
     };
     let touch = key != Key::Mouse;
-    if let Some(view) = chain(&hit.view).into_iter().find(|view| {
-        let state = view.state();
-        focusable(&state)
-    }) {
-        crate::text_input::focus_view(surface, &view);
-    }
+    let mut focus_target = chain(&hit.view)
+        .into_iter()
+        .find(|view| focusable(&view.state()));
+    let mut focus_hit = || {
+        if let Some(view) = focus_target.take() {
+            crate::text_input::focus_view(surface, &view);
+        }
+    };
     let mut item = None;
     if let Some(native) = hit.item.take() {
+        focus_hit();
         let hosted = Item::Hosted(hit.view.clone(), native);
         if hosted.send(surface, PointerKind::Down, (x, y), clicks, modifiers) {
             item = Some(hosted);
@@ -2052,6 +2063,7 @@ fn down(
         })
         .flatten();
     if let Some(view) = thumb {
+        focus_hit();
         let input = &surface.input;
         if input.pointers.borrow().is_empty() {
             input.js_block.set(false);
@@ -2099,33 +2111,9 @@ fn down(
             None
         };
         if let Some(c) = candidate {
+            focus_hit();
             c.send(surface, PointerKind::Down, (x, y), clicks, modifiers);
             item = Some(c);
-        }
-    }
-    // The press gives the keyboard focus to the stop it is on (the view or
-    // its nearest focusable ancestor), as a click does on a desktop; a
-    // hosted item (a video's controls, a component's window) or a field
-    // keeps the keys for itself.
-    match &item {
-        Some(Item::Input(_)) => {}
-        Some(Item::Hosted(..)) => {
-            crate::keyboard::blur_window(surface, crate::app_window::window_of(surface, &hit.view))
-        }
-        _ => {
-            if let Some(target) = crate::keyboard::focus_target(surface, &hit.view) {
-                crate::keyboard::focus_pointer(surface, &target);
-            } else if !matches!(item, Some(Item::Text(_) | Item::Area(..)))
-                && let Some(field) = crate::text_input::focused(surface)
-            {
-                // A press on no stop (blank space) leaves the field of its
-                // window, as one on a stop does: the field is drawn here,
-                // not a system control that would lose the focus to the
-                // click itself. A press that starts a text selection keeps
-                // the field focused, so Ctrl+C copies the selection around
-                // a chat's composer (copy-selection-windows.test.tsx).
-                crate::text_input::blur(&field);
-            }
         }
     }
     let native = matches!(item, Some(Item::Hosted(..) | Item::Input(_)));
@@ -2207,6 +2195,41 @@ fn down(
         mode: Mode::Idle,
         moved: false,
     };
+    let mut focus = |p: &Pointer| {
+        focus_hit();
+        match &p.item {
+            Some(Item::Input(_)) => {}
+            Some(Item::Hosted(..)) => crate::keyboard::blur_window(
+                surface,
+                crate::app_window::window_of(surface, &p.target),
+            ),
+            _ => {
+                if let Some(target) = crate::keyboard::focus_target(surface, &p.target) {
+                    crate::keyboard::focus_pointer(surface, &target);
+                } else if !matches!(p.item, Some(Item::Text(_) | Item::Area(..)))
+                    && let Some(field) = crate::text_input::focused(surface)
+                {
+                    // A press on no stop (blank space) leaves the field of its
+                    // window, as one on a stop does: the field is drawn here,
+                    // not a system control that would lose the focus to the
+                    // click itself. A press that starts a text selection keeps
+                    // the field focused, so Ctrl+C copies the selection around
+                    // a chat's composer (copy-selection-windows.test.tsx).
+                    crate::text_input::blur(&field);
+                }
+            }
+        }
+    };
+    // A mouse-down listener can capture the field's selection before the
+    // default focus transfer blurs it. Native items handle their own down.
+    let focus_after_press = !touch
+        && p.item.is_none()
+        && p.press
+            .as_ref()
+            .is_some_and(|press| press.events.contains(EventKind::PressDown));
+    if !focus_after_press {
+        focus(&p);
+    }
     p.velocity.add(time, point(Points(x), Points(y)));
     if p.reporting {
         report(surface, TouchPhase::Start, &p, None);
@@ -2244,6 +2267,9 @@ fn down(
                 press_event(surface, press, EventKind::LongPress, (p.x, p.y));
             });
         }
+    }
+    if focus_after_press {
+        focus(&p);
     }
     put(surface, p);
 }
@@ -3589,6 +3615,7 @@ mod tests {
         assert_eq!(value(), "draft");
 
         let second = NshView::new(3, ViewKind::Modal);
+        second.insert_before(&surface.root, None);
         crate::app_window::command(
             surface,
             second.id(),
@@ -4077,6 +4104,39 @@ mod tests {
         assert_eq!(at(&root, 25.0, 25.0), Some(2));
         a.state_mut().props.pointer_events = PointerEvents::None;
         assert_eq!(at(&root, 25.0, 25.0), Some(ROOT_ID));
+    }
+
+    #[test]
+    fn a_box_none_window_takes_the_pointer_over_its_views_only() {
+        let root = root();
+        // A panel at the top of a window larger than it.
+        let panel = view(&root, 2, ViewKind::View, rect(100.0, 0.0, 200.0, 80.0));
+        view(&panel, 4, ViewKind::View, rect(10.0, 10.0, 40.0, 40.0));
+        assert!(takes_pointer(&root, 120.0, 20.0));
+        assert!(takes_pointer(&root, 250.0, 60.0));
+        // Below and beside it: the root's own, so nothing.
+        assert!(!takes_pointer(&root, 200.0, 200.0));
+        assert!(!takes_pointer(&root, 20.0, 20.0));
+        // A view filling the root takes it, as in a `box-none` view, unless
+        // it is `box-none` itself.
+        let fill = view(&root, 6, ViewKind::View, rect(0.0, 0.0, 400.0, 400.0));
+        assert!(takes_pointer(&root, 200.0, 200.0));
+        fill.state_mut().props.pointer_events = PointerEvents::BoxNone;
+        assert!(!takes_pointer(&root, 200.0, 200.0));
+        // Views the pointer cannot reach take nothing.
+        let hidden = view(&fill, 8, ViewKind::View, rect(0.0, 300.0, 100.0, 100.0));
+        hidden.state_mut().style.hidden = true;
+        let none = view(&fill, 10, ViewKind::View, rect(200.0, 300.0, 100.0, 100.0));
+        none.state_mut().props.pointer_events = PointerEvents::None;
+        assert!(!takes_pointer(&root, 50.0, 350.0));
+        assert!(!takes_pointer(&root, 250.0, 350.0));
+        // The panel's hit slop reaches past its frame.
+        panel.state_mut().props.hit_slop = EdgeInsets {
+            bottom: Points(10.0),
+            ..Default::default()
+        };
+        assert!(takes_pointer(&root, 200.0, 85.0));
+        assert!(!takes_pointer(&root, 200.0, 95.0));
     }
 
     #[test]

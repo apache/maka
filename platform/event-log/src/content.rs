@@ -185,6 +185,15 @@ pub fn encode(bytes: &[u8]) -> Result<EncodedContent<'_>, StoreError> {
     if bytes.len() <= DICT_MAX_BYTES && json_like {
         let dict_compressed = with_dict_compressor(|compressor| compressor.compress(bytes))?;
         if bytes.len() >= COMPRESS_THRESHOLD_BYTES {
+            // Skip redundant plain-zstd pass when the bundled schema dictionary already
+            // shrinks the payload by at least 25% (typical Maka fact JSON shrinks ~50%).
+            if dict_compressed.len().saturating_mul(4) <= bytes.len().saturating_mul(3) {
+                return Ok(EncodedContent {
+                    payload: Cow::Owned(dict_compressed),
+                    encoding: ENCODING_ZSTD_DICT_V1,
+                    logical_bytes: Some(logical),
+                });
+            }
             let plain_compressed = with_compressor(|compressor| compressor.compress(bytes))?;
             if dict_compressed.len() <= plain_compressed.len()
                 && dict_compressed.len() < bytes.len()
@@ -908,6 +917,28 @@ pub fn put(
         params![digest, stored.as_ref(), encoding, logical_bytes],
         |row| row.get(0),
     )?)
+}
+
+/// Insert bytes already encoded off-thread by `encode`, avoiding redundant writer-thread compression.
+pub fn put_encoded(
+    connection: &rusqlite::Connection,
+    digest: &str,
+    payload: &[u8],
+    encoding: i64,
+    logical_bytes: Option<i64>,
+) -> Result<i64, StoreError> {
+    if let Some(id) = connection
+        .prepare_cached(READ_ID)?
+        .query_row([digest], |row| row.get(0))
+        .optional()?
+    {
+        return Ok(id);
+    }
+    Ok(connection
+        .prepare_cached(INSERT)?
+        .query_row(params![digest, payload, encoding, logical_bytes], |row| {
+            row.get(0)
+        })?)
 }
 
 /// Read immutable bytes by digest in the caller's already authorized Root view.

@@ -578,6 +578,61 @@ async fn external_return_keeps_the_name_of_its_original_call() -> TestResult<()>
         before.contains("[Tool calendar_lookup · error]"),
         "{before}"
     );
+    let page = query(
+        &rig,
+        "history",
+        json!({
+            "sessionId": session,
+            "through": cut.through_sequence,
+            "position": {"kind": "row", "position": position, "field": "body"},
+            "includeThinking": true,
+            "view": "conversation",
+        }),
+    )
+    .await?;
+    let history_chunk = page["chunks"]
+        .as_array()
+        .and_then(|chunks| chunks.first())
+        .ok_or("missing history return chunk")?;
+    let expected_tool_id = history_chunk["tool"]["toolUseId"]
+        .as_str()
+        .ok_or("missing history toolUseId")?;
+    assert_eq!(
+        history_chunk["tool"]["result"]["settlement"], "failed",
+        "{history_chunk}"
+    );
+    let mut watch = rig
+        .client
+        .as_ref()
+        .unwrap()
+        .call(
+            "agent",
+            "watch".into(),
+            json!({"sessionId": session, "after": sequence - 1}),
+            Attachments::new(),
+        )
+        .await?;
+    watch.start().await?;
+    assert!(matches!(watch.receive().await?, Reply::Subscribed));
+    let events = loop {
+        let Reply::Item { value } = watch.pull().await? else {
+            return Err("watch ended before delivering external return".into());
+        };
+        if value["kind"] == "events" {
+            break value;
+        }
+    };
+    watch.cancel().await?;
+    let delivered = events["events"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["sequence"] == sequence))
+        .ok_or_else(|| format!("missing watch event at sequence {sequence}: {events}"))?;
+    assert_eq!(delivered["fact"]["kind"], "tool_settled", "{delivered}");
+    assert_eq!(
+        delivered["fact"]["toolUseId"], expected_tool_id,
+        "{delivered}"
+    );
+    assert_eq!(delivered["fact"]["settlement"], "failed", "{delivered}");
     suppress_history_quotes(&rig, &session, &[(sequence, 0, "Monday")]).await?;
     let source = crate::service::history::source(&driver.owner, reader.scope(), serde_json::from_value(json!({
         "sessionId":session,"through":cut.through_sequence,"source":{"kind":"row","position":position},
@@ -1312,6 +1367,100 @@ async fn unknown_tool_effect_releases_followup_only_after_cleanup() {
     assert!(cleanup.is_empty(), "{cleanup:?}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn not_executed_result_binds_the_original_operation() -> TestResult<()> {
+    use maka_plugin_core::operation::{NotExecutedProof, RecoveryContract, RecoveryProtocol};
+
+    let mut rig = Rig::new()?;
+    let result = AssertUnwindSafe(async {
+        let session = rig.start().await?;
+        rig.assemble(&session).await?;
+        let attempt = rig.attempt().await?;
+        let (tool, _) = rig.tool(attempt, "Write", "prevented", json!({})).await?;
+        let driver = rig.driver.as_ref().unwrap();
+        let run = driver.access.execution().run_id;
+        let owner = &driver.state.frontier(run).await?.spec.owner;
+        let digest = format!("sha256-{}", "a".repeat(64));
+        let reference = RecoveryRef {
+            source: maka_plugin_core::deployment::DeploymentRef {
+                state_domain: "b".repeat(64),
+                deployment: owner.deployment,
+                revision: 1,
+            },
+            namespace: owner.namespace.clone(),
+            export: "files".into(),
+            method: "write".into(),
+            operation: Uuid::new_v4(),
+            fingerprint: digest.clone(),
+            contract: RecoveryContract {
+                name: "maka.workspace.Files".into(),
+                version: 1,
+                transport: maka_plugin_core::contract::Transport::Local,
+                digest,
+            },
+            recovery: RecoveryProtocol::JournalV1,
+        };
+        let prevented = |reference| {
+            ToolSuccess::from(ToolOutput::Operation(Box::new(OperationReply {
+                reference,
+                receipt: Receipt::Recorded {
+                    outcome: OperationOutcome::NotExecuted {
+                        proof: NotExecutedProof::ProviderPreventedBeforeStart,
+                    },
+                    cleanup: OperationCleanup::Confirmed,
+                },
+            })))
+            .reporting_error(true)
+        };
+        let fact = super::super::effects::publish_return_for_test(
+            &driver.state,
+            &driver.access,
+            &tool,
+            prevented(reference.clone()),
+            None,
+        )
+        .await?;
+        assert!(matches!(&fact, Fact::HostToolResultRecorded {
+            tool: returned, reference: original, is_error: true, ..
+        } if returned == &tool && original == &reference));
+        let other = RecoveryRef {
+            operation: Uuid::new_v4(),
+            ..reference.clone()
+        };
+        let conflict = super::super::effects::publish_return_for_test(
+            &driver.state,
+            &driver.access,
+            &tool,
+            prevented(other).with_confirmed_operation_binding(&reference),
+            None,
+        )
+        .await;
+        assert!(matches!(conflict, Err(RunError::Store(error))
+            if matches!(error.underlying(), maka_event_log::StoreError::EventConflict)));
+        let view = driver.state.frontier(run).await?;
+        let state = &view.tools[&tool_key(&tool)];
+        assert_eq!(state.original.as_ref(), Some(&reference));
+        assert!(matches!(
+            &state.receipt,
+            Some(Receipt::Recorded {
+                outcome: OperationOutcome::NotExecuted {
+                    proof: NotExecutedProof::ProviderPreventedBeforeStart,
+                },
+                cleanup: OperationCleanup::Confirmed,
+            })
+        ));
+        Ok(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.finish().await;
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 /// Both kinds of ended call: a local tool that returned OutcomeUnknown and a
 /// Host operation whose receipt is Unknown with confirmed cleanup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1354,19 +1503,21 @@ async fn ended_calls_with_unknown_results_reach_the_model_and_settle_the_run() {
             driver.original_effects.clone(),
             released.clone(),
         )?;
-        let DispatchOutcome::Recorded { fact } = rig.complete().await? else {
+        let DispatchOutcome::Recorded { original } = rig.complete().await? else {
             return Err("an unknown local result must be recorded".into());
         };
+        assert_eq!(original.run, run);
+        assert_eq!(
+            driver.state.fact(run, original.id).await?.as_ref(),
+            Some(&original)
+        );
         assert!(matches!(
-            driver
-                .state
-                .fact(run, fact)
-                .await?
-                .map(|recorded| recorded.fact),
-            Some(Fact::LocalToolReturned {
+            &original.fact,
+            Fact::LocalToolReturned {
+                tool,
                 settlement: ToolSettlement::Unknown,
                 ..
-            })
+            } if tool == &local
         ));
         // The call returned, so it holds no resources once its return is durable.
         assert!(released.load(Ordering::SeqCst));
@@ -2970,13 +3121,14 @@ async fn named_cell_tools_survive_receipt_only_pages_and_frozen_history() {
                 text: "background progress".into(),
             },
         })?;
+        let notice_ref = notice.reference().clone();
         rig.append(
             (0..40)
                 .map(|_| Fact::Cell {
                     event: CellEvent::NotificationQueued {
                         cell,
                         notification: FactId::new(),
-                        content: notice.reference().clone(),
+                        content: notice_ref.clone(),
                     },
                 })
                 .collect(),
@@ -3023,11 +3175,12 @@ async fn named_cell_tools_survive_receipt_only_pages_and_frozen_history() {
                 CancellationToken::new(),
             )
             .await?;
+        let large_result = "No receipt yet. ".repeat(3_000);
         let unknown = ContentBlob::json(&ToolReturn {
             schema_version: SCHEMA_VERSION,
             artifacts: vec![],
             body: CellReturnedResult {
-                output: ToolOutput::Text("No receipt yet".into()),
+                output: ToolOutput::Text(large_result.clone()),
                 projection: None,
                 is_error: true,
             },
@@ -3048,6 +3201,34 @@ async fn named_cell_tools_survive_receipt_only_pages_and_frozen_history() {
         let uncertain = live(&rig, &session, wire::Position::Tail).await?;
         let uncertain_child = tools(&uncertain).into_iter().find(|tool| tool.call.as_ref().is_some_and(|call| call.name == "Recall")).ok_or("uncertain child disappeared")?;
         assert_eq!(uncertain_child.result.as_ref().map(|result| result.settlement),Some(Some(ToolSettlement::Unknown)),"unknown outcomes remain visible until evidence arrives");
+        rig.append(
+            vec![Fact::Cell {
+                event: CellEvent::NotificationQueued {
+                    cell,
+                    notification: FactId::new(),
+                    content: notice_ref,
+                },
+            }],
+            vec![],
+        )
+        .await?;
+        let through = history.capture().await?.through_sequence;
+        let after_result = uncertain["through"].as_u64().unwrap();
+        let navigation = query(&rig, "history", json!({
+            "sessionId":session, "through":through, "position":{"kind":"event","sequence":through},
+        })).await?;
+        let tail = &navigation["chunks"][0];
+        assert_eq!(tail["position"]["sequence"], after_result);
+        let offset = tail["offset"].as_u64().unwrap() as usize;
+        assert!(offset > 0, "the large result spans history pages");
+        assert_eq!(tail["text"], &large_result[offset..]);
+
+        let incremental = query(&rig, "history", json!({
+            "sessionId":session, "through":through, "position":{"kind":"after_event","sequence":after_result},
+        })).await?;
+        assert_eq!(incremental["chunks"], json!([]), "Cell bookkeeping must never replay the previous result's suffix");
+        assert_eq!(incremental["after"], Value::Null);
+
         let returned = ContentBlob::json(&ToolReturn {
             schema_version: SCHEMA_VERSION,
             artifacts: vec![],
@@ -4227,10 +4408,11 @@ async fn shared_cell_child_receipt_survives_snapshot_transfer() {
 async fn executor_history_keeps_message_boundaries_and_tool_results() {
     use maka_agent_facts::executor::{Output, ToolResultDetails, TurnUsage};
     let mut rig = Rig::new().unwrap();
-    let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+    let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), Box::pin(async {
         let session = rig.start().await?;
         rig.assemble(&session).await?;
         let driver = rig.driver.as_ref().unwrap();
+        let (position, page, displayed) = Box::pin(async {
         let claim = admit_external_history(driver, "antigravity").await?;
         let run = claim.run();
         let task = ExternalTaskId::new();
@@ -4485,6 +4667,10 @@ async fn executor_history_keeps_message_boundaries_and_tool_results() {
             assert_eq!(tool.tool_use_id, displayed[0].tool_use_id);
             assert_eq!(call.position, displayed[0].call.as_ref().unwrap().position);
         }
+            Ok::<_, Box<dyn Error + Send + Sync>>((position, page, displayed))
+        })
+        .await?;
+        let (sequence, quote, arguments, history, cut, reader, model, external_result) = Box::pin(async {
         let wire::HistoryRowAddress::Live {sequence, ..} = displayed[0].call.as_ref().unwrap().position else {
             return Err("missing live tool start".into());
         };
@@ -4536,8 +4722,12 @@ async fn executor_history_keeps_message_boundaries_and_tool_results() {
         assert_eq!(source["source"]["text"], "File not found");
         assert!(source["source"]["tool"]["call"].is_null());
         assert!(!source.to_string().contains(quote));
+            Ok::<_, Box<dyn Error + Send + Sync>>((sequence, quote, arguments, history, cut, reader, model, external_result.clone()))
+        })
+        .await?;
         use maka_agent_state::session_history::{navigation::SourceFind, source_tree::SourceTree};
-        let snapshot = history.capture_snapshot(
+        let snapshot = Box::pin(async {
+            let snapshot = history.capture_snapshot(
             CaptureRequest { id: SnapshotId::new(), cut: cut.clone() }, CancellationToken::new()
         ).await?;
         for tree in [SourceTree::live(&history, &cut).await?, SourceTree::snapshot(&snapshot).await?] {
@@ -4572,6 +4762,10 @@ async fn executor_history_keeps_message_boundaries_and_tool_results() {
             assert!(found.matches.iter().any(|hit| hit.field == maka_agent_state::recall::Field::Body
                 && hit.preview.contains("tmp_test_fi") && !hit.preview.contains("Written")));
         }
+            Ok::<_, Box<dyn Error + Send + Sync>>(snapshot)
+        })
+        .await?;
+        Box::pin(async {
         let start_row = &displayed[0].call.as_ref().unwrap().position;
         let text_page = crate::service::history::model_text_page(
             &driver.owner, reader.scope(),
@@ -4599,7 +4793,7 @@ async fn executor_history_keeps_message_boundaries_and_tool_results() {
         suppress_history_quotes(&rig, &session, &[(sequence, 0, "run_")]).await?;
         let name = crate::service::history::source(&driver.owner, reader.scope(), tool_name(start_row)?).await?;
         assert_eq!(serde_json::to_value(name)?["source"]["text"], "****command");
-        let wire::HistoryRowAddress::Live { sequence: result_seq, .. } = external_result else {
+        let wire::HistoryRowAddress::Live { sequence: result_seq, .. } = &external_result else {
             return Err("missing live executor result".into());
         };
         suppress_history_quotes(&rig, &session, &[(*result_seq, 0, "File")]).await?;
@@ -4619,7 +4813,10 @@ async fn executor_history_keeps_message_boundaries_and_tool_results() {
         let results = tools(&model);
         assert!(results.iter().any(|tool| tool.call.is_none() && tool.result.as_ref().is_some_and(|r| r.is_error)));
         Ok::<_, Box<dyn Error + Send + Sync>>(())
-    }))
+        })
+        .await?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    })))
     .catch_unwind()
     .await;
     let cleanup = rig.finish().await;
@@ -5943,7 +6140,7 @@ async fn recall_jump_anchors_verify_for_executor_deltas_and_hidden_facts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() {
-    use maka_agent_engine::preparation;
+    use maka_agent_engine::{RunError, preparation};
     use maka_agent_facts::model::prompt_source::source::{
         ContentRecipe, MessageRecipe, SourceBytes, ToolOutputRecipe, json as prompt_json,
     };
@@ -6055,7 +6252,9 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
         };
 
         // 1. Snapshot prompt with repeated image A (user + tool) and distinct image B.
-        let live_prompt = build_prompt("system-prefix-v1").await?;
+        let mut system_text = "a".repeat(8 * 32 * 1024);
+        system_text.push_str(&"b".repeat(2 * 32 * 1024));
+        let live_prompt = build_prompt(&system_text).await?;
         let live_model = live_prompt.model();
         let live_identity = live_model.identity().to_owned();
         let snap1 = preparation::snapshot_prompt(
@@ -6077,9 +6276,12 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
         assert_eq!(media1[0].reference(), &expected_ref_a);
         assert_eq!(media1[1].reference(), &expected_ref_b);
         let total_chunk_bytes: u64 = chunks1.iter().map(|c| c.reference().bytes).sum();
+        let metadata_bytes = total_chunk_bytes
+            .checked_sub(system_text.len() as u64)
+            .ok_or("snapshot lost system text bytes")?;
         assert!(
-            total_chunk_bytes < 8 * 1024,
-            "chunks must hold only compact refs, not base64 or raw images (got {total_chunk_bytes} bytes)"
+            metadata_bytes < 8 * 1024,
+            "snapshot metadata grew to {metadata_bytes} bytes"
         );
 
         // 2. Shifting an earlier system-prompt byte must keep media ContentRefs identical.
@@ -6179,6 +6381,8 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
         persist_blobs.extend(chunks1);
         persist_blobs.extend(media1);
         persist_blobs.extend(t_chunks);
+        let history = driver.state.session_history(owner, session.clone());
+        let before_step = history.capture().await?;
         driver
             .state
             .append(
@@ -6198,8 +6402,48 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
         cleanup1.await?;
         t_cleanup.await?;
 
-        let history = driver.state.session_history(owner, session.clone());
         let cut = history.capture().await?;
+        let cancel = CancellationToken::new();
+        history
+            .verify_prompt_refs(&cut, run, &ref1, &chunk_refs1)
+            .await?;
+
+        let mut wrong_length = chunk_refs1.clone();
+        wrong_length[7].bytes -= 1;
+        wrong_length[9].bytes += 1;
+        for (at_cut, source_run, refs) in [
+            (&before_step, run, chunk_refs1.as_slice()),
+            (&cut, RunId::new(), chunk_refs1.as_slice()),
+            (&cut, run, wrong_length.as_slice()),
+        ] {
+            let error = history
+                .verify_prompt_refs(at_cut, source_run, &ref1, refs)
+                .await
+                .expect_err("expected the chunk to be outside the requested source");
+            assert!(matches!(
+                error,
+                maka_event_log::StoreError::InvalidTransition(ref message)
+                    if message == "content is not owned by this Run within the captured source cut"
+            ), "{error}");
+        }
+
+        let mut swapped_chunks = chunk_refs1.clone();
+        assert_eq!(swapped_chunks[1].bytes, swapped_chunks[9].bytes);
+        assert_ne!(swapped_chunks[1], swapped_chunks[9]);
+        swapped_chunks.swap(1, 9);
+        let swapped_error = preparation::restore_prompt(
+            io()?, resources.clone(), &history, &cut, run, &ref1,
+            &swapped_chunks, &media_refs1, &layout1, &cancel,
+        )
+        .await
+        .err()
+        .ok_or("restore accepted reordered chunks")?;
+        assert!(matches!(
+            swapped_error,
+            RunError::Preparation(ref cause)
+                if cause.to_string() == "frozen prompt content digest or length differs from its reference"
+        ), "{swapped_error}");
+
         let restored = preparation::restore_prompt(
             io()?,
             resources.clone(),
@@ -6222,6 +6466,10 @@ async fn frozen_prompt_externalizes_and_deduplicates_media_with_tamper_guards() 
         let budget = work.budget();
         let mut observed_media = Vec::new();
         let mut messages = restored.recipes().ok_or("restored recipes missing")?.open(0);
+        let Some(MessageRecipe::System { content, .. }) = messages.next().await? else {
+            return Err("expected ordered system text in restored prompt".into());
+        };
+        assert!(prompt_json::text_eq(&content, &system_text, budget.clone()).await?);
         while let Some(msg) = messages.next().await? {
             match msg {
                 MessageRecipe::User { content, .. } => {

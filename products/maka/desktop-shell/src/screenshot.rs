@@ -52,18 +52,17 @@ use nsh_platform_macos::{
         NSImageInterpolation, NSImageScaling, NSImageView, NSModalResponse, NSModalResponseOK,
         NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel, NSResponder,
         NSScreen, NSStringDrawing, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
-        NSWindingRule, NSWorkspace,
+        NSWindingRule,
     },
     objc2_foundation::{
-        NSArray, NSBundle, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSPoint,
-        NSRect, NSSize, NSString, NSURL,
+        NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect,
+        NSSize, NSString, NSURL,
     },
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGImage, CGPreflightScreenCaptureAccess,
-    CGRequestScreenCaptureAccess, CGWarpMouseCursorPosition, CGWindowListCopyWindowInfo,
-    CGWindowListOption,
+    CGWarpMouseCursorPosition,
 };
 use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCContentFilter, SCScreenshotManager, SCShareableContent,
@@ -391,7 +390,6 @@ impl Stage {
             return self.fail("screenshots need macOS 14 or later".into(), false);
         }
         if !CGPreflightScreenCaptureAccess() {
-            CGRequestScreenCaptureAccess();
             return self.fail("Screen Recording permission is missing".into(), true);
         }
         let Some(display) = display_of(&screen) else {
@@ -399,7 +397,7 @@ impl Stage {
         };
         let scale = screen.backingScaleFactor();
         let origin = CGDisplayBounds(display).origin;
-        let sources = windows_on();
+        let sources = crate::window_list::on_screen(None);
         let stage = Arc::new(MainThreadBound::new(self.retain(), self.mtm()));
         let found = RcBlock::new(
             move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -452,13 +450,13 @@ impl Stage {
         }
     }
 
-    fn freeze(&self, mut shot: Shot, sources: Vec<elements::Source>) {
+    fn freeze(&self, mut shot: Shot, sources: Vec<crate::window_list::Window>) {
         if !matches!(*self.ivars().phase.borrow(), Phase::Capturing) {
             return;
         }
         let whole = shot.whole;
         let smallest = (SMALLEST_WINDOW * shot.scale) as i64;
-        let (windows, sources): (Vec<Window>, Vec<elements::Source>) = sources
+        let (windows, sources): (Vec<Window>, Vec<crate::window_list::Window>) = sources
             .into_iter()
             .filter_map(|source| {
                 let area = shot.area(source.bounds)?;
@@ -1166,19 +1164,6 @@ impl NativeComponent for StageComponent {
         let stage = &self.stage;
         let text = |key: &str| args.get(key).and_then(JsonValue::as_str);
         match name {
-            // A build macOS has not seen is missing from the privacy list until it is dragged in.
-            "revealApplication" => {
-                let application = NSBundle::mainBundle().bundleURL();
-                NSWorkspace::sharedWorkspace()
-                    .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[application]));
-                // The stage floats above Finder.
-                return stage.emit("cancel");
-            }
-            "requestAccessibility" => {
-                elements::request();
-                // The stage floats above the prompt.
-                return stage.emit("cancel");
-            }
             "tool" => stage.choose(text("tool").and_then(Tool::named)),
             "ink" => stage.set_ink(
                 text("color").and_then(annotate::color),
@@ -1197,7 +1182,7 @@ impl NativeComponent for StageComponent {
 
 fn deliver(
     stage: Arc<MainThreadBound<Retained<Stage>>>,
-    shot: Result<(Shot, Vec<elements::Source>), String>,
+    shot: Result<(Shot, Vec<crate::window_list::Window>), String>,
 ) {
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
@@ -1263,47 +1248,6 @@ fn display_of(screen: &NSScreen) -> Option<CGDirectDisplayID> {
         .downcast::<NSNumber>()
         .ok()?;
     Some(number.unsignedIntValue())
-}
-
-/// The on-screen windows of the normal level, front to back.
-fn windows_on() -> Vec<elements::Source> {
-    let Some(list) = CGWindowListCopyWindowInfo(
-        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
-        0,
-    ) else {
-        return Vec::new();
-    };
-    // SAFETY: CFArray is toll-free bridged to NSArray, and the window server's entries are
-    // dictionaries with string keys; `list` outlives the borrow.
-    let list: &NSArray<NSDictionary<NSString, AnyObject>> =
-        unsafe { &*CFRetained::as_ptr(&list).as_ptr().cast() };
-    let number = |info: &NSDictionary<NSString, AnyObject>, key: &str| {
-        info.objectForKey(&NSString::from_str(key))?
-            .downcast::<NSNumber>()
-            .ok()
-            .map(|number| number.doubleValue())
-    };
-    list.iter()
-        .filter_map(|info| {
-            if number(&info, "kCGWindowLayer")? != 0.0 || number(&info, "kCGWindowAlpha")? == 0.0 {
-                return None;
-            }
-            let bounds = info
-                .objectForKey(&NSString::from_str("kCGWindowBounds"))?
-                .downcast::<NSDictionary>()
-                .ok()?;
-            // SAFETY: the window server keys a window's bounds by string.
-            let bounds: Retained<NSDictionary<NSString, AnyObject>> =
-                unsafe { Retained::cast_unchecked(bounds) };
-            Some(elements::Source {
-                pid: number(&info, "kCGWindowOwnerPID")? as i32,
-                bounds: CGRect::new(
-                    CGPoint::new(number(&bounds, "X")?, number(&bounds, "Y")?),
-                    CGSize::new(number(&bounds, "Width")?, number(&bounds, "Height")?),
-                ),
-            })
-        })
-        .collect()
 }
 
 /// `rect`, in global points, in pixels of the display at `origin`.

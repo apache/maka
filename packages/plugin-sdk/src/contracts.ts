@@ -11602,6 +11602,359 @@ export const contracts: {
           },
           resources: {},
         },
+        extractMemories: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ExtractMemories',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              model: {
+                $ref: '#/$defs/ModelSelection',
+              },
+              scope: {
+                $ref: '#/$defs/MemoryScope',
+              },
+              range: {
+                $ref: '#/$defs/MemoryExtractionRange',
+              },
+              intent: {
+                $ref: '#/$defs/MemoryExtractionIntent',
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'model', 'scope', 'range', 'intent'],
+            $defs: {
+              ModelSelection: {
+                description:
+                  'Selected model and optional service tier, resolved from the connection at admission.',
+                type: 'object',
+                properties: {
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  connectionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  modelId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                required: ['connectionId', 'modelId'],
+              },
+              MemoryScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'personal',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'project',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                ],
+              },
+              MemoryExtractionRange: {
+                type: 'object',
+                properties: {
+                  afterSequence: {
+                    description: 'Exclusive lower bound of the authorized history range.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  throughSequence: {
+                    description:
+                      'Inclusive upper bound identifying an exact committed history boundary.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['afterSequence', 'throughSequence'],
+              },
+              MemoryExtractionIntent: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remember',
+                      },
+                      instruction: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'instruction'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'organize',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'MemoryBatchResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'committed',
+                  },
+                  results: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/MemoryResult',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'results'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'retryable',
+                  },
+                  reason: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'reason'],
+              },
+            ],
+            $defs: {
+              MemoryResult: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'created',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'revised',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'unresolved',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'retryable',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'evidence_added',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suppressed',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'saved',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deleted',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'conflict',
+                      },
+                      actual: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'actual'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'not_found',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'invalid_state',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
         fileCandidates: {
           mode: 'subscription',
           input: {
@@ -13582,127 +13935,6 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
-              },
-            },
-          },
-          resources: {},
-        },
-        generateRecap: {
-          mode: 'mutation',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentRecapGenerate',
-            type: 'object',
-            properties: {
-              sessionId: {
-                type: 'string',
-              },
-              model: {
-                $ref: '#/$defs/ModelSelection',
-              },
-            },
-            additionalProperties: false,
-            required: ['sessionId', 'model'],
-            $defs: {
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
-                    type: ['string', 'null'],
-                  },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                },
-                required: ['connectionId', 'modelId'],
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentRecapReceipt',
-            oneOf: [
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'pending',
-                  },
-                  operationId: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  through: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'operationId', 'through'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'ready',
-                  },
-                  operationId: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  through: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  text: {
-                    type: 'string',
-                  },
-                  modelId: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'operationId', 'through', 'text', 'modelId'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'failed',
-                  },
-                  operationId: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  through: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  reason: {
-                    $ref: '#/$defs/AgentRecapFailure',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'operationId', 'through', 'reason'],
-              },
-            ],
-            $defs: {
-              AgentRecapFailure: {
-                type: 'string',
-                enum: ['empty_or_oversized_output', 'incomplete_output', 'model_unavailable'],
               },
             },
           },
@@ -16241,6 +16473,25 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint64',
                         minimum: 1,
+                        maximum: 9007199254740991,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence'],
+                  },
+                  {
+                    description:
+                      'Start a live Text or Conversation window strictly after a raw-event fence.\nThe fence need not identify an event in this session.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'after_event',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
                         maximum: 9007199254740991,
                       },
                     },
@@ -20480,6 +20731,110 @@ export const contracts: {
                     required: ['kind'],
                   },
                 ],
+              },
+            },
+          },
+          resources: {},
+        },
+        hostPermissions: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'HostPermissionsRead',
+            type: 'object',
+            properties: {
+              grants: {
+                description:
+                  'Omit for all grants. An empty selection returns only the Host identity.',
+                type: ['array', 'null'],
+                items: {
+                  $ref: '#/$defs/SystemPermissionGrant',
+                },
+              },
+            },
+            additionalProperties: false,
+            $defs: {
+              SystemPermissionGrant: {
+                description:
+                  'A macOS privacy grant (TCC) that the Host process itself needs before native\nComputer Use can run. This is operating-system state the user changes in\nSystem Settings, not a Maka grant; the Host observes it and commits the outcome.',
+                oneOf: [
+                  {
+                    description: 'System Settings > Privacy & Security > Accessibility.',
+                    type: 'string',
+                    const: 'accessibility',
+                  },
+                  {
+                    description:
+                      'System Settings > Privacy & Security > Screen & System Audio Recording.',
+                    type: 'string',
+                    const: 'screen_recording',
+                  },
+                ],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'HostPermissions',
+            type: 'object',
+            properties: {
+              stateDomain: {
+                type: 'string',
+              },
+              supported: {
+                type: 'boolean',
+              },
+              application: {
+                type: 'string',
+              },
+              bundlePath: {
+                type: ['string', 'null'],
+              },
+              grants: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/HostGrantState',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['stateDomain', 'supported', 'application', 'bundlePath', 'grants'],
+            $defs: {
+              HostGrantState: {
+                type: 'object',
+                properties: {
+                  grant: {
+                    $ref: '#/$defs/SystemPermissionGrant',
+                  },
+                  state: {
+                    $ref: '#/$defs/HostPermissionState',
+                  },
+                },
+                additionalProperties: false,
+                required: ['grant', 'state'],
+              },
+              SystemPermissionGrant: {
+                description:
+                  'A macOS privacy grant (TCC) that the Host process itself needs before native\nComputer Use can run. This is operating-system state the user changes in\nSystem Settings, not a Maka grant; the Host observes it and commits the outcome.',
+                oneOf: [
+                  {
+                    description: 'System Settings > Privacy & Security > Accessibility.',
+                    type: 'string',
+                    const: 'accessibility',
+                  },
+                  {
+                    description:
+                      'System Settings > Privacy & Security > Screen & System Audio Recording.',
+                    type: 'string',
+                    const: 'screen_recording',
+                  },
+                ],
+              },
+              HostPermissionState: {
+                description:
+                  'Effective in the resident Host, missing, or granted to a fresh process only.',
+                type: 'string',
+                enum: ['missing', 'effective', 'pendingHost'],
               },
             },
           },
@@ -26255,6 +26610,25 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint64',
                         minimum: 1,
+                        maximum: 9007199254740991,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence'],
+                  },
+                  {
+                    description:
+                      'Start a live Text or Conversation window strictly after a raw-event fence.\nThe fence need not identify an event in this session.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'after_event',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
                         maximum: 9007199254740991,
                       },
                     },
@@ -32884,6 +33258,11 @@ export const contracts: {
               AgentModelChoice: {
                 type: 'object',
                 properties: {
+                  providerId: {
+                    description:
+                      'Provider preset behind this connection, independent of its editable display name.',
+                    type: ['string', 'null'],
+                  },
                   serviceTiers: {
                     type: 'array',
                     items: {
@@ -33148,6 +33527,11 @@ export const contracts: {
               AgentModelChoice: {
                 type: 'object',
                 properties: {
+                  providerId: {
+                    description:
+                      'Provider preset behind this connection, independent of its editable display name.',
+                    type: ['string', 'null'],
+                  },
                   serviceTiers: {
                     type: 'array',
                     items: {
@@ -37857,118 +38241,6 @@ export const contracts: {
           },
           resources: {},
         },
-        recap: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentRecapRead',
-            type: 'object',
-            properties: {
-              sessionId: {
-                type: 'string',
-              },
-              operationId: {
-                type: ['string', 'null'],
-                format: 'uuid',
-                default: null,
-              },
-            },
-            additionalProperties: false,
-            required: ['sessionId'],
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'Nullable_AgentRecapReceipt',
-            anyOf: [
-              {
-                $ref: '#/$defs/AgentRecapReceipt',
-              },
-              {
-                type: 'null',
-              },
-            ],
-            $defs: {
-              AgentRecapReceipt: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'pending',
-                      },
-                      operationId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      through: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'operationId', 'through'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'ready',
-                      },
-                      operationId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      through: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      text: {
-                        type: 'string',
-                      },
-                      modelId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'operationId', 'through', 'text', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'failed',
-                      },
-                      operationId: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      through: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      reason: {
-                        $ref: '#/$defs/AgentRecapFailure',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'operationId', 'through', 'reason'],
-                  },
-                ],
-              },
-              AgentRecapFailure: {
-                type: 'string',
-                enum: ['empty_or_oversized_output', 'incomplete_output', 'model_unavailable'],
-              },
-            },
-          },
-          resources: {},
-        },
         reconcileMemories: {
           mode: 'mutation',
           input: {
@@ -38367,6 +38639,264 @@ export const contracts: {
                   },
                 },
                 required: ['connectionId', 'modelId'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'MemoryBatchResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'committed',
+                  },
+                  results: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/MemoryResult',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'results'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'retryable',
+                  },
+                  reason: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'reason'],
+              },
+            ],
+            $defs: {
+              MemoryResult: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'created',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'revised',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'unresolved',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'retryable',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'evidence_added',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suppressed',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'saved',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deleted',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'conflict',
+                      },
+                      actual: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'actual'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'not_found',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'invalid_state',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
+        rememberConversation: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RememberConversation',
+            description:
+              'The Host derives the instruction, model and source range from the calling Run.',
+            type: 'object',
+            properties: {
+              scope: {
+                $ref: '#/$defs/ConversationMemoryScope',
+                default: 'project',
+              },
+              mode: {
+                $ref: '#/$defs/ConversationMemoryMode',
+                default: 'remember',
+              },
+            },
+            additionalProperties: false,
+            $defs: {
+              ConversationMemoryScope: {
+                type: 'string',
+                enum: ['project', 'personal'],
+              },
+              ConversationMemoryMode: {
+                type: 'string',
+                enum: ['remember', 'organize'],
               },
             },
           },
@@ -59259,6 +59789,11 @@ export const contracts: {
               AgentModelChoice: {
                 type: 'object',
                 properties: {
+                  providerId: {
+                    description:
+                      'Provider preset behind this connection, independent of its editable display name.',
+                    type: ['string', 'null'],
+                  },
                   serviceTiers: {
                     type: 'array',
                     items: {
@@ -62137,6 +62672,20 @@ export const contracts: {
                     },
                     required: ['type', 'usage'],
                   },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      type: {
+                        type: 'string',
+                        const: 'session_title',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['type', 'title'],
+                  },
                 ],
                 description:
                   'External tool activity is observation, never a request to dispatch a Host tool.',
@@ -62488,6 +63037,20 @@ export const contracts: {
                       },
                     },
                     required: ['type', 'usage'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      type: {
+                        type: 'string',
+                        const: 'session_title',
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['type', 'title'],
                   },
                 ],
                 description:
@@ -73718,6 +74281,11 @@ export const contracts: {
               SettingsModelChoice: {
                 type: 'object',
                 properties: {
+                  providerId: {
+                    description:
+                      'Provider preset behind this connection, independent of its editable display name.',
+                    type: ['string', 'null'],
+                  },
                   tools: {
                     anyOf: [
                       {
@@ -74985,6 +75553,11 @@ export const contracts: {
               SettingsModelChoice: {
                 type: 'object',
                 properties: {
+                  providerId: {
+                    description:
+                      'Provider preset behind this connection, independent of its editable display name.',
+                    type: ['string', 'null'],
+                  },
                   tools: {
                     anyOf: [
                       {

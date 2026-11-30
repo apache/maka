@@ -17,11 +17,26 @@
  * under the License.
  */
 
-import { cleanup, effect, Image, platform, signal, Text, View } from 'nsh';
+import { cleanup, effect, Image, importModule, platform, signal, Text, View } from 'nsh';
 import type { ViewRef } from 'nsh';
 import { Button, TextView } from 'nsh/base';
 import { host } from 'maka/host';
-import { diagramSvg, type DiagramPalette } from './mermaid';
+import type { DiagramPalette, diagramSvg as DiagramSvgFn } from './mermaid';
+
+const MERMAID_CHUNK_ID = 'maka-mermaid.js';
+let mermaidModule: Promise<{ diagramSvg: typeof DiagramSvgFn }> | null = null;
+
+function loadDiagramSvg() {
+  if (!mermaidModule) {
+    mermaidModule = importModule<{ diagramSvg: typeof DiagramSvgFn }>(MERMAID_CHUNK_ID).catch(
+      (error) => {
+        mermaidModule = null;
+        throw error;
+      },
+    );
+  }
+  return mermaidModule;
+}
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { Icon } from './Icon';
 import { ImageViewer, type ViewerImage } from './ImageViewer';
@@ -111,6 +126,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
     const maxWidth = Math.max(Math.floor(width()), selected.width);
     void (async () => {
       try {
+        const { diagramSvg } = await loadDiagramSvg();
         const darkDiagram = diagramSvg(source, DARK_PALETTE, maxWidth);
         const uri = await host.diagramImage(darkDiagram.svg);
         if (alive && viewerGeneration === current) {
@@ -129,6 +145,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
     pending = null;
     running = true;
     try {
+      const { diagramSvg } = await loadDiagramSvg();
       const diagram = diagramSvg(request.source, request.palette, request.maxWidth);
       const uri = await host.diagramImage(diagram.svg);
       if (alive && generation === request.generation)

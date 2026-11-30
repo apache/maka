@@ -17,29 +17,31 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, computed, platform, reduceMotion, signal, Text, View } from 'nsh';
+import { cleanup, Clipboard, computed, platform, signal, Text, View } from 'nsh';
 import { Button, ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
 import { ThemeCard } from './ThemeCard';
-import { workerLabel, shownWorkers, workerPulse } from './botWorkerStatus';
+import { ShimmerText } from './Loading';
+import { workerLabel, workerStatus, shownWorkers } from './botWorkerStatus';
 import type { ActiveWorker } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
 import { tr } from './locale';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
-import { ShimmerText, ThinkingMark } from './Loading';
+export { BotWorking } from './BotWorking';
 import { splitSpecMarkdown } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
-import { C, bodyTextStyle, captionTextStyle } from './ui';
+import { C, chatBodyTextStyle, captionTextStyle } from './ui';
 
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
 export function BotReply(props: {
   messages: () => BotTranscriptMessage[];
   bindToc?: BindTextViewToc;
   sessionId?: string;
+  imageSession?(target: string): string;
   metrics?(at: number): ReturnType<typeof replyMetrics>;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
@@ -147,19 +149,27 @@ export function BotReply(props: {
                                 renderImage={
                                   props.sessionId
                                     ? (image, context) => (
-                                        <MarkdownImageView
-                                          image={() => image}
-                                          sessionId={props.sessionId!}
-                                          linked={context.link != null}
-                                          flow={context.flow}
-                                          lineHeight={context.lineHeight}
-                                        />
+                                        <Each
+                                          of={[props.imageSession?.(image.src) ?? props.sessionId!]}
+                                          key={(id) => id}
+                                        >
+                                          {(id) => (
+                                            <MarkdownImageView
+                                              image={() => image}
+                                              sessionId={id()}
+                                              linked={context.link != null}
+                                              flow={context.flow}
+                                              lineHeight={context.lineHeight}
+                                            />
+                                          )}
+                                        </Each>
                                       )
                                     : undefined
                                 }
                                 styles={{
-                                  root: { ...bodyTextStyle, color: C.text },
-                                  paragraph: bodyTextStyle,
+                                  root: { ...chatBodyTextStyle(), color: C.text },
+                                  paragraph: chatBodyTextStyle(),
+                                  link: { color: C.accentText, textDecorationColor: C.accentText },
                                   code: { color: C.accentHover, backgroundColor: C.card },
                                 }}
                               />
@@ -267,46 +277,73 @@ export function BotWaiting(props: {
     <View style={{ width: '100%', paddingVertical: 8, gap: 8 }}>
       <Each of={shownWorkers(props.workers(), expanded())} key={(worker) => worker.id}>
         {(worker) => {
-          const label = () => workerLabel(worker(), tr);
+          const status = () => workerStatus(worker(), tr);
+          const hasTitle = () => !!worker().title.trim() && worker().title.trim() !== status();
+          const marker = () => {
+            switch (worker().activity) {
+              case 'completed':
+                return { name: 'check', color: C.success } as const;
+              case 'cancelled':
+                return { name: 'stop', color: C.muted } as const;
+              case 'blocked':
+                return { name: 'lock', color: C.danger } as const;
+              case 'failed':
+                return { name: 'close', color: C.danger } as const;
+              case 'retrying':
+              case 'awaitingAccess':
+              case 'waiting':
+                return { name: 'pause', color: C.warning } as const;
+              default:
+                return { name: 'activity', color: C.accentText } as const;
+            }
+          };
           return (
             <Button
               disabled={!props.open}
-              accessibilityLabel={label()}
+              accessibilityLabel={workerLabel(worker(), tr)}
               style={{
                 flexDirection: 'row',
                 alignItems: 'center',
-                gap: 8,
-                alignSelf: 'flex-start',
+                gap: 5,
+                width: '100%',
+                minWidth: 0,
                 maxWidth: '100%',
               }}
               onPress={() => props.open?.(worker().id)}
             >
               <View
-                style={{
-                  animationName: workerPulse(
-                    worker().activity,
-                    platform.idiom === 'terminal',
-                    reduceMotion(),
-                  ),
-                  animationDuration: 2000,
-                  animationIterationCount: 'infinite',
-                  animationTimingFunction: 'ease-in-out',
-                  animationFrameRate: 24,
-                }}
+                style={{ top: platform.os === 'macos' && platform.idiom === 'desktop' ? 1 : 0 }}
               >
-                <Icon
-                  name="activity"
-                  color={worker().activity === 'waiting' ? C.warning : C.accentText}
-                />
+                <Icon name={marker().name} size={14} color={marker().color} />
               </View>
-              <Text
-                style={[
-                  { ...captionTextStyle, color: C.text, flexShrink: 1 },
-                  { numberOfLines: 1 },
-                ]}
-              >
-                {label()}
-              </Text>
+              <If when={hasTitle()}>
+                <Text
+                  style={[
+                    { ...captionTextStyle, color: C.muted, minWidth: 0, flexShrink: 1 },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {worker().title.trim()}
+                </Text>
+                <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
+              </If>
+              <View style={{ maxWidth: hasTitle() ? '63%' : '90%', minWidth: 0, flexShrink: 0 }}>
+                <If
+                  when={worker().activity === 'working'}
+                  else={
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.text, flexShrink: 1, minWidth: 0 },
+                        { numberOfLines: 1, textOverflow: 'ellipsis' },
+                      ]}
+                    >
+                      {status()}
+                    </Text>
+                  }
+                >
+                  <ShimmerText text={status()} style={captionTextStyle} />
+                </If>
+              </View>
             </Button>
           );
         }}
@@ -319,31 +356,8 @@ export function BotWaiting(props: {
           focusStyle={{ backgroundColor: C.pressed }}
           onPress={() => expanded.set(!expanded())}
         >
-          <Text style={captionTextStyle}>{toggleLabel()}</Text>
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>{toggleLabel()}</Text>
         </Button>
-      </If>
-    </View>
-  );
-}
-
-/** Shown at the end of Chat while a Turn is at work and has no header of its own yet. */
-export function BotWorking(props: { detail: () => string }) {
-  const text = () => (props.detail() ? `${tr('Working…')} · ${props.detail()}` : tr('Working…'));
-  return (
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 8 }}>
-      <If
-        when={platform.idiom === 'terminal'}
-        else={
-          <>
-            <ThinkingMark />
-            <ShimmerText text={text()} style={captionTextStyle} />
-          </>
-        }
-      >
-        <Icon name="activity" color={C.accentText} />
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
-          {text()}
-        </Text>
       </If>
     </View>
   );

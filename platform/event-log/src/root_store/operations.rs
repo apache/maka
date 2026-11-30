@@ -317,6 +317,26 @@ impl OperationStore {
             .dispatch_prepared_with_lifetime(prepared, Some(lifetime))
             .await
     }
+    pub async fn record_intent_and_dispatch_prepared(
+        &self,
+        source: &crate::applications::SourceSnapshot,
+        consumer: InstanceId,
+        recovery: serde_json::Value,
+        prepared: PreparedOperation,
+    ) -> Result<(crate::applications::intents::RecordedIntent, Dispatch), StoreError> {
+        self.check(prepared.reference())?;
+        let (owner, lifetime) = self.admission()?;
+        owner
+            .scoped(lifetime.clone())
+            .record_intent_and_dispatch_prepared_with_lifetime(
+                source,
+                consumer,
+                recovery,
+                prepared,
+                Some(lifetime),
+            )
+            .await
+    }
     pub fn start_operation(&self, claim: &DispatchClaim) -> Result<(), StoreError> {
         self.check(claim.reference())?;
         self.owner()?.start_operation(claim)
@@ -343,6 +363,19 @@ impl OperationStore {
         owner
             .scoped(owner.clone())
             .record_operation_outcome(claim, outcome)
+            .await
+    }
+    pub async fn record_operation_outcome_and_cleanup(
+        &self,
+        claim: &DispatchClaim,
+        outcome: OperationOutcome,
+        cleanup: OperationCleanup,
+    ) -> Result<OperationObservation, StoreError> {
+        self.check(claim.reference())?;
+        let owner = self.log.upgrade().ok_or(StoreError::ConnectionClosed)?;
+        owner
+            .scoped(owner.clone())
+            .record_operation_outcome_and_cleanup(claim, outcome, cleanup)
             .await
     }
     pub async fn record_operation_cleanup(

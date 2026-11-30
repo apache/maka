@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `a901baa2e2d82a17066abb589b542b0a90890e0a`.
+synchronized through revision `bdba103fd31a22a188bebd6b19df54a99204bb0a`.
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -52,9 +52,21 @@ bound rows. Keyed changes use NSH's `ListDiff` and sibling placement logic.
 AppKit uses the upstream keyboard monitor for both raw keys and scoped
 shortcuts. Windows uses the upstream selection lifecycle when text changes.
 
+Virtual-list scope replacement, pointer-focus override eligibility and GPU
+surface collapse/static shader redraw use upstream #3516, #3532 and #3533.
+The List items memo also drives empty, separator and viewability checks for
+indexed sources. NSH's optional `Share` module now lives in `nsh-extra`;
+Maka does not register it.
+
 Asset builds use upstream app roots, package-relative paths and default unresolved-import errors; built-in plugin builds declare the Maka
 repository as their shared root. Callers migrate with upstream rather than
 keeping aliases or older implementations.
+
+The iOS shell links the official [`nsh-system-controls` 0.1.0](https://crates.io/crates/nsh-system-controls/0.1.0)
+extension for UIKit segmented controls and switches. The crates.io release is
+from revision `a1c8d5f1807f2ab0c60ccf3e59bb8598e9a6ff97`. Its Cargo dependencies
+use the same vendored NSH types as the host; the UI compiler and runtime register
+the extension's own module.
 
 Installed plugin modules are immutable compiled artifacts. A compiler contract
 change requires rebuilding and repinning external UI packages; invalidating a
@@ -67,38 +79,84 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 
 ## Retained local capabilities
 
+- **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
+- **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
+
+- **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
+  in the calling VM without deriving an image cache key on the VM thread.
 - **Terminal transport:** `crates/nsh-terminal` and `third-party/icy_sixel`
   provide Kitty, Sixel and iTerm2 pixel transport, shared with the AppKit and
   Direct2D offscreen terminal surfaces and the TUI image store. GPUI and its
   embed example remain retired.
+- **Linux embedded loading:** both configured and default engine loading read the standalone flag from the owning surface, matching the upstream ownership move.
 - **Embedding and packages:** `EmbeddedHost` binds the main `AppView` window to
-  `ROOT_ID`; configured host loading, lazy plugin chunks,
+  `ROOT_ID` and already mounts plain JS roots inline (#3528). Configured host loading, lazy plugin chunks,
   `import.meta.assetBase` resource namespaces, main-thread lifecycle hooks and
   terminal inspection are required by Maka's shells and plugin composition.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
+  List geometry replays pending instant scrolls without projecting animated
+  targets; end-follow tolerates platform rounding without quantizing reading
+  anchors or native overscroll.
   Markdown without source mapping uses the upstream incremental parser,
   including chunked reads for long documents with eligible plugins.
   RichEditor exposes leased geometry for the composer and terminal surfaces.
 - **Input ordering and scopes:** `inputAction`, `ScrollIntent`, scoped/fallback
   key bindings and focus-event fences preserve editor actions, IME, paste and
   reload ordering. Scoped lookups also enforce upstream window isolation.
+  GTK checks shortcut triggers before resolving window, focus scope and IME
+  eligibility on menu arbitration, raw keys, held-key replay and fallback.
   On Windows, selecting output keeps an input focused only in the same window,
   and moving RichEdit's client rectangle shifts its cached caret so small
   layout shifts keep drawn and IME caret bounds aligned.
+  The cross-window regression attaches the modal root before opening its HWND,
+  matching the Windows mount order.
   Copy prefers the focused RichEditor's document selection, then the output.
 - **Localization and TUI:** Maka's CJK locale and international formatting
   support and bandless selection and focus marks remain local extensions.
 - **Native lifecycle:** terminal surfaces keep host ownership of windows and
   event loops while honoring menu labels, quit requests and system session
   termination. Stopping an engine revokes its input and frame receipts.
+- **Shader submission and retirement (upstream #3534):** Metal uploads and
+  surface copies share the submission queue with surface and readback draws.
+  Apple and Windows surface pools keep frames that finish during collection
+  when they are newer than the selected frame.
+  `ShaderView::set_size` synchronously retires displayed/in-flight frames and
+  active transitions on zero-area collapse, keeps collapsed and idle
+  transitions off the frame clock, and platform layout hooks clear displayed
+  surfaces and child masks immediately (including UIKit and desktop root
+  resizes for screen shaders).
+- **iOS keyboard geometry:** `nsh-platform-ios` ignores floating or undocked
+  keyboard frames that leave the bottom edge clear when the docked guide covers
+  only the safe area. Animated updates start from the notification's end
+  frame and reconcile visible occlusion with the docked guide once UIKit
+  finishes the change. UIKit can omit a late input accessory from the frame
+  after modal dismissal. Instantaneous docked frames still use the guide,
+  and a completion cannot undo a hide. An idle surface resize also reconciles
+  against the docked guide when UIKit sends no new keyboard notification.
+  A docked keyboard remains visible to the platform even if the resized
+  surface temporarily has zero overlap.
+- **iOS navigation:** the persistent system tab bar reconciles directly with
+  the visible stack at `didShow`, even when UIKit still exposes the finished
+  transition coordinator. A coordinator that refuses an animation does not
+  drop the bar update.
+- **iOS image decoding:** ImageIO selects a bounded single-frame raster size
+  and uses a 64 MiB decoded-frame budget. Animations that don't fit show their
+  first frame rather than accumulating all frames in memory. Once a native zoom
+  settles, inline images re-decode from their mounted bytes at the zoomed pixel
+  size, within the same bounds, without another download or app load event.
+  Natural-size decodes keep Canvas crop coordinates intact when the raster
+  fits the byte budget, even past the view-sized long-edge limit.
 
 ## Maintenance and verification
 
-Local test adjustments: `mouse.test.mjs` expects pointer metadata
-(`pointerType`, pressure and tilt). AppKit's `menu_labels`, `menu_lifetime`
-and `text_view_selection` find layer-backed text through accessibility (#2997);
-selection drags use accessibility frames converted to window coordinates.
+On macOS, a queued window resignation captures the close-on-blur policy at the
+time focus was lost and rechecks the current policy and key window at delivery.
+
+The Web mouse fixtures use upstream's pointer metadata assertions (#3566).
+AppKit's local `menu_labels`, `menu_lifetime` and `text_view_selection` tests
+find layer-backed text through accessibility (#2997); selection drags use
+accessibility frames converted to window coordinates.
 
 Compare retained changes against each recorded upstream baseline. Remove local
 patches when upstream supplies the same behavior; migrate all product, plugin,

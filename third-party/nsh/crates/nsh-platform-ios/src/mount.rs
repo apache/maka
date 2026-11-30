@@ -622,6 +622,8 @@ struct Slot {
     image: Option<ImageSource>,
     /// The load in flight for this view.
     image_key: Option<String>,
+    /// Long edge in pixels of the latest requested image decode (0: natural).
+    image_pixels: u32,
     /// Placeholder, blur and fade of the image.
     image_options: nsh_core::ImageOptions,
     /// The placeholder's load in flight.
@@ -691,6 +693,7 @@ impl Slot {
             horizontal: false,
             image: None,
             image_key: None,
+            image_pixels: 0,
             image_options: nsh_core::ImageOptions::default(),
             placeholder_key: None,
             poster_key: None,
@@ -873,11 +876,6 @@ pub(crate) struct Mounter {
     alert_tint: Option<nsh_core::element::AdaptiveColor>,
     /// The alerts shown and not answered yet (`Command::CloseDialog`).
     dialogs: crate::system::Dialogs,
-    /// The surface's share sheet, which a new share replaces
-    /// ([`crate::share`]).
-    share: crate::share::Current,
-    /// The sign-in session showing ([`crate::auth_session`]).
-    auth_session: crate::auth_session::Current,
     /// `SplitView`s' splits, by their native component's node
     /// ([`crate::split`]).
     splits: rustc_hash::FxHashMap<NodeId, crate::split::SplitHost>,
@@ -958,8 +956,6 @@ impl Mounter {
             leaving_screens: rustc_hash::FxHashMap::default(),
             alert_tint: None,
             dialogs: Default::default(),
-            share: Default::default(),
-            auth_session: Default::default(),
             hosts: Default::default(),
             dirty_stacks: Vec::new(),
             untransformed: Vec::new(),
@@ -2266,6 +2262,22 @@ impl Mounter {
             }
             return;
         }
+        if let Command::SelectAll = command {
+            // The outermost selectable view `id` is or is inside, as a
+            // press selects in it.
+            let mut area = None;
+            let mut at = Some(id);
+            while let Some(node) = at {
+                if let Some((_, responder)) = self.areas.iter().find(|(a, _)| *a == node) {
+                    area = Some(responder);
+                }
+                at = self.slot(node).and_then(|s| s.parent);
+            }
+            if let Some(responder) = area {
+                responder.select_everything();
+            }
+            return;
+        }
         let Some(s) = self.slot(id) else { return };
         match (command, &s.native) {
             (
@@ -2397,29 +2409,6 @@ impl Mounter {
                 native,
             ) if id == nsh_core::ROOT_ID => {
                 crate::picker::pick_files(request, asked, native.view(), &self.control);
-            }
-            (Command::AuthSession { id: request, page }, native) if id == nsh_core::ROOT_ID => {
-                crate::auth_session::open(
-                    request,
-                    &page,
-                    native.view(),
-                    &self.auth_session,
-                    &self.control,
-                );
-            }
-            (Command::CloseAuthSession(request), _) if id == nsh_core::ROOT_ID => {
-                crate::auth_session::close(request, &self.auth_session);
-            }
-            (Command::Share { id: request, sheet }, native) if id == nsh_core::ROOT_ID => {
-                let anchor = sheet.anchor.and_then(|anchor| self.ui_view(anchor));
-                crate::share::show(
-                    request,
-                    &sheet,
-                    native.view(),
-                    anchor.as_deref(),
-                    &self.share,
-                    &self.control,
-                );
             }
             (
                 Command::RenderCanvas {
@@ -3683,6 +3672,45 @@ impl Mounter {
         self.start_image_loads();
     }
 
+    /// Sharpen inline images from their existing encoded bytes. Don't refetch
+    /// a remote URI on pinch, or replace a larger image when zooming back out.
+    fn queue_sharper_image(&mut self, id: NodeId) -> bool {
+        let Some(s) = self.slot(id) else { return false };
+        if !s.image_shown || s.image_key.is_some() || s.image_pixels == 0 {
+            return false;
+        }
+        let Some(zoom) = s
+            .image
+            .as_ref()
+            .and_then(|source| source.data.as_ref())
+            .and_then(|_| crate::zoom::image_zoom(s.native.view()))
+        else {
+            return false;
+        };
+        if zoom <= 1.0 {
+            return false;
+        }
+        let bounds = s.native.view().bounds().size;
+        let wanted =
+            crate::image::display_pixels(bounds.width.max(bounds.height), self.image_scale, zoom);
+        if wanted <= s.image_pixels || self.pending_images.contains(&id) {
+            return false;
+        }
+        self.pending_images.push(id);
+        true
+    }
+
+    pub(crate) fn zoom_ended(&mut self, id: NodeId, scale: CGFloat) {
+        if let Some(zoom) = self.slot(id).and_then(Slot::zoom_view) {
+            crate::zoom::sharpen(&zoom, scale, |child| {
+                if child.tag() > 0 {
+                    self.queue_sharper_image(child.tag() as NodeId);
+                }
+            });
+            self.start_image_loads();
+        }
+    }
+
     /// Starts loads queued during the batch, now that frames are known so
     /// images can be decoded at their display size.
     fn start_image_loads(&mut self) {
@@ -3698,8 +3726,14 @@ impl Mounter {
             let max_pixels = if s.decor.resize_mode() == ResizeMode::Center {
                 0
             } else {
-                (size.width.max(size.height) * scale).ceil() as u32
+                let zoom = if s.image.as_ref().is_some_and(|source| source.data.is_some()) {
+                    crate::zoom::image_zoom(view).unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+                crate::image::display_pixels(size.width.max(size.height), scale, zoom)
             };
+            let first_load = !s.image_shown;
             let filters = s
                 .style
                 .effects
@@ -3718,6 +3752,9 @@ impl Mounter {
                     .map(|s| (s.uri.clone(), s.data.clone())),
             );
             if let Some((uri, data)) = source {
+                if let Some(s) = self.slot_mut(id) {
+                    s.image_pixels = max_pixels;
+                }
                 match self
                     .images
                     .request(id, &uri, data.as_ref(), max_pixels, scale, look)
@@ -3727,12 +3764,14 @@ impl Mounter {
                             s.decor.set_image(Some(&decoded.image), 0.0);
                             s.image_shown = true;
                         }
-                        self.image_event(id, Ok(&decoded));
+                        if first_load {
+                            self.image_event(id, Ok(&decoded));
+                        }
                     }
                     Request::Pending => {
                         if let Some(s) = self.slot_mut(id) {
                             s.image_key = Some(ImageLoader::key(&uri, max_pixels, look));
-                            if s.events.contains(EventKind::LoadStart) {
+                            if first_load && s.events.contains(EventKind::LoadStart) {
                                 self.control.dispatch_event(
                                     id,
                                     EventKind::LoadStart,
@@ -3907,18 +3946,31 @@ impl Mounter {
                 continue;
             }
             s.image_key = None;
+            let first_load = !s.image_shown;
             match &result {
                 Ok(decoded) => {
-                    // React Native fades images in on Android only.
-                    let fade = s.image_options.fade_ms.unwrap_or(0.0) as f64 / 1000.0;
+                    // A refinement keeps the displayed image until its sharper
+                    // replacement is ready, without another JS load cycle.
+                    let fade = if first_load {
+                        s.image_options.fade_ms.unwrap_or(0.0) as f64 / 1000.0
+                    } else {
+                        0.0
+                    };
                     s.decor.set_image(Some(&decoded.image), fade);
                     s.image_shown = true;
-                    self.image_event(id, Ok(decoded));
+                    if first_load {
+                        self.image_event(id, Ok(decoded));
+                    }
+                    if self.queue_sharper_image(id) {
+                        self.start_image_loads();
+                    }
                 }
                 Err(message) => {
                     log::warn!("image failed: {message}");
-                    // The placeholder (if any) stays.
-                    self.image_event(id, Err(message));
+                    // The placeholder or already displayed image stays.
+                    if first_load {
+                        self.image_event(id, Err(message));
+                    }
                 }
             }
         }
@@ -5648,17 +5700,21 @@ impl Mounter {
                 // Scroll views and inputs: only what UIKit offers directly.
                 use objc2_ui_kit::{NSObjectUIAccessibility, UIAccessibilityIdentification};
                 let view = s.native.view();
+                let accessibility_view = match &s.native {
+                    Native::Input(input) => input.editor_view(),
+                    _ => view,
+                };
                 let test_id = props
                     .test_id
                     .as_deref()
                     .map(objc2_foundation::NSString::from_str);
-                view.setAccessibilityIdentifier(test_id.as_deref());
+                accessibility_view.setAccessibilityIdentifier(test_id.as_deref());
                 let label = props
                     .accessibility
                     .label
                     .as_deref()
                     .map(objc2_foundation::NSString::from_str);
-                view.setAccessibilityLabel(label.as_deref(), mtm);
+                accessibility_view.setAccessibilityLabel(label.as_deref(), mtm);
                 view.setAccessibilityElementsHidden(props.accessibility.hidden, mtm);
                 // An input that is no target lets touches through to the
                 // views below it (an editor's hidden input at its caret,
@@ -5811,7 +5867,11 @@ impl Mounter {
             None => {
                 use objc2_ui_kit::NSObjectUIAccessibility;
                 let label = label.as_deref().map(objc2_foundation::NSString::from_str);
-                s.native.view().setAccessibilityLabel(label.as_deref(), mtm);
+                let view = match &s.native {
+                    Native::Input(input) => input.editor_view(),
+                    _ => s.native.view(),
+                };
+                view.setAccessibilityLabel(label.as_deref(), mtm);
             }
         }
     }
@@ -6274,6 +6334,12 @@ impl Mounter {
         if let Some(s) = self.views.get(id as usize).and_then(Option::as_ref) {
             self.shaders.layout(id, &s.style, scale);
         }
+    }
+
+    /// Screen shaders hosted on `root` follow its UIKit bounds.
+    pub(crate) fn root_shader_layout(&mut self, root: &UIView) {
+        let scale = self.display_scale();
+        self.shaders.root_layout(root, scale);
     }
 
     /// GPU view `id` (if it is one) follows its frame and corners.

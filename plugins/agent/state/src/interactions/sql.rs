@@ -159,7 +159,7 @@ fn tool_id(request: &InteractionRequest) -> Option<&str> {
         _ => None,
     }
 }
-fn require_boundary(c: &Connection, record: &InteractionRecord) -> Result<(), StoreError> {
+fn boundary_matches(c: &Connection, record: &InteractionRecord) -> Result<bool, StoreError> {
     let captured: Option<String> = c
         .query_row(
             "SELECT basis_json FROM agent_interaction_requests WHERE session=? AND request=?",
@@ -171,9 +171,12 @@ fn require_boundary(c: &Connection, record: &InteractionRecord) -> Result<(), St
     let captured: Option<PermissionBasis> =
         captured.map(|raw| serde_json::from_str(&raw)).transpose()?;
     let current = current_basis(c, &record.execution.session_id)?;
-    if captured.is_some_and(|expected| current != Some(expected))
-        || basis(&record.request).is_some_and(|expected| current != Some(expected))
-    {
+    Ok(!captured.is_some_and(|expected| current != Some(expected))
+        && !basis(&record.request).is_some_and(|expected| current != Some(expected)))
+}
+
+fn require_boundary(c: &Connection, record: &InteractionRecord) -> Result<(), StoreError> {
+    if !boundary_matches(c, record)? {
         return Err(invalid("interaction permission boundary changed"));
     }
     Ok(())
@@ -454,6 +457,7 @@ pub(super) fn answer(
             crate::sql::AppendMaterial {
                 contents: vec![],
                 artifacts: &crate::artifacts::ArtifactBatch::default(),
+                precomputed_facts: Vec::new(),
             },
             &Mode::Control,
             None,
@@ -760,14 +764,15 @@ pub(crate) fn consume(
     require_boundary(c, &record)?;
     Ok(())
 }
-fn approved(
+fn approved_decision(
     c: &Connection,
     run: RunId,
     approval: ApprovalId,
-) -> Result<(InteractionRecord, ApprovalBinding), StoreError> {
+) -> Result<Result<(InteractionRecord, ApprovalBinding), &'static str>, StoreError> {
     let row: Option<(String,String,String,bool)> = c.query_row("SELECT r.record_json,r.binding_json,o.outcome_json,o.eligible FROM agent_interaction_requests r JOIN agent_interaction_outcomes o ON o.request=r.request WHERE r.run=? AND r.approval=?",params![run.to_string(),approval.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    let (raw, binding, outcome, eligible) =
-        row.ok_or_else(|| invalid("approval has no canonical human answer"))?;
+    let Some((raw, binding, outcome, eligible)) = row else {
+        return Ok(Err("approval has no canonical human answer"));
+    };
     let mut record: InteractionRecord = serde_json::from_str(&raw)?;
     let binding: ApprovalBinding = serde_json::from_str(&binding)?;
     let outcome: InteractionOutcome = serde_json::from_str(&outcome)?;
@@ -777,10 +782,18 @@ fn approved(
         || record.execution.run_id != run
         || post_admission(&binding)
     {
-        return Err(invalid("approval is not an eligible answer"));
+        return Ok(Err("approval is not an eligible answer"));
     }
     record.outcome = Some(outcome);
-    Ok((record, binding))
+    Ok(Ok((record, binding)))
+}
+
+fn approved(
+    c: &Connection,
+    run: RunId,
+    approval: ApprovalId,
+) -> Result<(InteractionRecord, ApprovalBinding), StoreError> {
+    approved_decision(c, run, approval)?.map_err(invalid)
 }
 pub(crate) fn validate_approval_refusal(
     c: &Connection,
@@ -1113,25 +1126,78 @@ pub(crate) fn validate_cell_approval(
     }
     require_boundary(c, &record)
 }
-pub(crate) fn consume_cell_approval(
+pub(crate) enum CellApprovalDecision {
+    Authorized,
+    Refused(String),
+}
+
+pub(crate) fn check_cell_approval_with_view(
     c: &Connection,
     run: RunId,
-    cell: CellId,
+    run_view: &RunView,
+    cell_view: &maka_agent_facts::cells::CellView,
     operation: Uuid,
     approval: ApprovalId,
-    input: &ContentRef,
-    resources: &[ResourceRecovery],
-) -> Result<(), StoreError> {
-    validate_cell_approval(c, run, cell, operation, approval, input, resources)?;
-    let view = crate::cells::read_cell(c, run, cell)?;
-    let child = view
+) -> Result<CellApprovalDecision, StoreError> {
+    if operation.is_nil() {
+        return Err(invalid("nil Cell child operation"));
+    }
+    let child = cell_view
         .children
         .get(&operation)
-        .ok_or_else(|| invalid("Cell child disappeared before approval consumption"))?;
-    if child.approvals.get(&approval) != Some(&false) {
-        return Err(invalid("Cell approval is absent or already consumed"));
+        .ok_or_else(|| invalid("Cell approval child not prepared"))?;
+    let (record, binding) = match approved_decision(c, run, approval)? {
+        Ok(approved) => approved,
+        Err(reason) => return Ok(CellApprovalDecision::Refused(reason.into())),
+    };
+    if binding.target
+        != (AuthorizationObligation::Cell {
+            cell: cell_view.id,
+            operation,
+        })
+        || binding.input != child.input
+        || binding.resources != child.resources
+    {
+        return Ok(CellApprovalDecision::Refused(
+            "Cell approval differs from canonical human answer binding".into(),
+        ));
     }
-    Ok(())
+    if !live(run_view)
+        || !matches!(binding.phase, ApprovalPhase::Preparation)
+        || !matches!(cell_view.status, CellStatus::Running)
+        || child.admitted
+        || child.known()
+        || child.reference.is_some()
+    {
+        return Ok(CellApprovalDecision::Refused(
+            "Cell approval cannot authorize a stopped or settled obligation".into(),
+        ));
+    }
+    if !boundary_matches(c, &record)? {
+        return Ok(CellApprovalDecision::Refused(
+            "interaction permission boundary changed".into(),
+        ));
+    }
+    if child.approvals.get(&approval) != Some(&false) {
+        return Ok(CellApprovalDecision::Refused(
+            "Cell approval is absent or already consumed".into(),
+        ));
+    }
+    Ok(CellApprovalDecision::Authorized)
+}
+
+pub(crate) fn consume_cell_approval_with_view(
+    c: &Connection,
+    run: RunId,
+    run_view: &RunView,
+    cell_view: &maka_agent_facts::cells::CellView,
+    operation: Uuid,
+    approval: ApprovalId,
+) -> Result<(), StoreError> {
+    match check_cell_approval_with_view(c, run, run_view, cell_view, operation, approval)? {
+        CellApprovalDecision::Authorized => Ok(()),
+        CellApprovalDecision::Refused(reason) => Err(invalid(&reason)),
+    }
 }
 pub(crate) fn consume_external_approval(
     c: &Connection,

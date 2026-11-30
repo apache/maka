@@ -19,8 +19,8 @@
 
 use maka_remote_client::{
     Attachments, DeviceIdentity, HostProfile, PairingNameError, PendingPairing, ReadResource,
-    RelayAuthorization, RemoteCallHandle, RemoteClientError, RemoteHostConnection, SavedHosts,
-    TlsTrust, validate_pairing_name,
+    RelayAuthorization, RemoteCallHandle, RemoteClientError, RemoteHostConnection,
+    RemoteSubscription, SavedHosts, TlsTrust, validate_pairing_name,
 };
 use nsh_engine::{HostCall, HostChannel, HostSender};
 use serde::{Deserialize, Serialize};
@@ -36,13 +36,16 @@ use std::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{Mutex, oneshot, watch},
+    sync::{Mutex, Semaphore, oneshot, watch},
     task::AbortHandle,
 };
 use tokio_util::sync::CancellationToken;
 
 const PAIR_SCHEME: &str = "maka://pair/v1?payload=";
 const PROGRESS_WINDOW: u64 = 8;
+const RECEIPT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const UPLOAD_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
+const CHAT_MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
 const PROGRESS_ACK_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.bootstrap",
@@ -142,6 +145,14 @@ struct Rpc {
     input: Value,
     subscription_id: Option<String>,
     progress_id: Option<String>,
+    prepare_message: Option<MessageKind>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MessageKind {
+    Agent,
+    Room,
 }
 
 #[derive(Deserialize)]
@@ -190,6 +201,7 @@ struct Pending {
 }
 
 struct ActiveHost {
+    image_slots: Arc<Semaphore>,
     id: u64,
     info: Value,
     calls: RemoteCallHandle,
@@ -211,6 +223,110 @@ impl Drop for ActiveHost {
 struct ReceiptScope {
     root: String,
     host_peer_id: String,
+}
+
+struct UncertainOperation {
+    reference: Value,
+    upload: Option<UploadReceipt>,
+}
+
+struct UploadReceipt {
+    reply: oneshot::Sender<Option<Value>>,
+    cancel: CancellationToken,
+}
+
+#[derive(Clone)]
+pub(crate) struct AttachmentHost(Bridge);
+
+pub(crate) struct AttachmentConnection {
+    calls: RemoteCallHandle,
+    retired: CancellationToken,
+    receipt_scope: Option<ReceiptScope>,
+}
+
+impl AttachmentHost {
+    pub(crate) fn runtime(&self) -> &Handle {
+        &self.0.runtime
+    }
+
+    pub(crate) fn upload_started(&self, attempt_id: &str) {
+        self.0.emit(
+            "ios.attachmentProgress",
+            json!({"attemptId": attempt_id, "phase": "uploading"}),
+        );
+    }
+
+    pub(crate) async fn connection(
+        &self,
+        root: &str,
+        generation: u64,
+    ) -> Option<AttachmentConnection> {
+        let state = self.0.state.lock().await;
+        let active = state.current(root, generation)?;
+        Some(AttachmentConnection {
+            calls: active.calls.clone(),
+            retired: active.retired.clone(),
+            receipt_scope: active.receipt_scope.clone(),
+        })
+    }
+
+    pub(crate) async fn receipt(
+        &self,
+        connection: AttachmentConnection,
+        generation: u64,
+        attempt_id: &str,
+        reference: Value,
+        cancel: &CancellationToken,
+    ) -> Option<Value> {
+        let scope = connection.receipt_scope?;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        self.0.emit(
+            "ios.attachmentProgress",
+            json!({"attemptId": attempt_id, "phase": "confirming"}),
+        );
+        let (reply, receive) = oneshot::channel();
+        let cancel = cancel.child_token();
+        self.0
+            .register_uncertain_operation(
+                generation,
+                scope.clone(),
+                reference.clone(),
+                Some(UploadReceipt {
+                    reply,
+                    cancel: cancel.clone(),
+                }),
+            )
+            .await;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            _ = self.0.shutdown.cancelled() => {}
+            reply = receive => return reply.ok().flatten(),
+            _ = tokio::time::sleep(UPLOAD_RECEIPT_TIMEOUT) => {}
+        }
+        cancel.cancel();
+        let mut state = self.0.state.lock().await;
+        if let Some(operations) = state.uncertain.get_mut(&scope) {
+            operations
+                .retain(|operation| operation.upload.is_none() || operation.reference != reference);
+            if operations.is_empty() {
+                state.uncertain.remove(&scope);
+            }
+        }
+        None
+    }
+}
+
+impl AttachmentConnection {
+    pub(crate) fn calls(&self) -> &RemoteCallHandle {
+        &self.calls
+    }
+
+    pub(crate) fn retired(&self) -> &CancellationToken {
+        &self.retired
+    }
 }
 
 struct ProgressWindow {
@@ -239,7 +355,7 @@ struct State {
     profiles: BTreeMap<RootId, HostProfile>,
     credentials: BTreeMap<RootId, Arc<RelayCredential>>,
     filter: Option<RootId>,
-    uncertain: BTreeMap<ReceiptScope, Vec<Value>>,
+    uncertain: BTreeMap<ReceiptScope, Vec<UncertainOperation>>,
 }
 
 impl State {
@@ -306,6 +422,7 @@ struct Bridge {
     snapshot_revision: Arc<AtomicU64>,
     shutdown: CancellationToken,
     progress_ack_stall_timeout: Duration,
+    chat_mutation_timeout: Duration,
     runtime: Handle,
 }
 
@@ -319,9 +436,16 @@ struct MutationProgress<'a> {
 }
 
 impl MutationProgress<'_> {
-    async fn emit(&self, bridge: &Bridge, root: &str, generation: u64, value: Value) {
+    async fn emit(
+        &self,
+        bridge: &Bridge,
+        root: &str,
+        generation: u64,
+        value: Value,
+        requires_observer: bool,
+    ) -> Option<u64> {
         if self.stalled.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
         let mut ack = self.ack.clone();
         let mut event = json!({
@@ -329,10 +453,13 @@ impl MutationProgress<'_> {
             "deliveryId": self.delivery_id,
         });
         event["value"] = value;
+        if requires_observer {
+            event["requiresObserver"] = true.into();
+        }
         loop {
             let mut state = bridge.state.lock().await;
             if self.retired.is_cancelled() || state.current(root, generation).is_none() {
-                return;
+                return None;
             }
             let window = state
                 .mutation_progress
@@ -347,18 +474,19 @@ impl MutationProgress<'_> {
                     .expect("valid progress event name")
                 {
                     window.sent = sequence;
+                    return Some(sequence);
                 }
-                return;
+                return None;
             }
             drop(state);
             // A dead or stalled consumer must not hold up the terminal receipt.
             tokio::select! {
                 biased;
-                _ = self.retired.cancelled() => return,
-                _ = self.sender.closed() => return,
+                _ = self.retired.cancelled() => return None,
+                _ = self.sender.closed() => return None,
                 changed = ack.changed() => {
                     if changed.is_err() {
-                        return;
+                        return None;
                     }
                 }
                 _ = tokio::time::sleep(bridge.progress_ack_stall_timeout) => {
@@ -367,7 +495,7 @@ impl MutationProgress<'_> {
                         "iOS mutation progress ACK stalled for Host {root}, delivery {}; continuing without progress",
                         self.delivery_id,
                     );
-                    return;
+                    return None;
                 }
             }
         }
@@ -380,19 +508,21 @@ impl HostBridge {
         support_dir: PathBuf,
         runtime: Handle,
     ) -> Result<Self, String> {
-        Self::attach_with_progress_stall_timeout(
+        Self::attach_with_timeouts(
             channel,
             support_dir,
             runtime,
             PROGRESS_ACK_STALL_TIMEOUT,
+            CHAT_MUTATION_TIMEOUT,
         )
     }
 
-    fn attach_with_progress_stall_timeout(
+    fn attach_with_timeouts(
         channel: HostChannel,
         support_dir: PathBuf,
         runtime: Handle,
         progress_ack_stall_timeout: Duration,
+        chat_mutation_timeout: Duration,
     ) -> Result<Self, String> {
         let identity = crate::identity::load(&support_dir)?;
         let profile_path = support_dir.join("hosts.json");
@@ -417,6 +547,7 @@ impl HostBridge {
             snapshot_revision: Arc::new(AtomicU64::new(0)),
             shutdown: CancellationToken::new(),
             progress_ack_stall_timeout,
+            chat_mutation_timeout,
         };
         for &name in ALLOWED_HOST_CALLS {
             let bridge = bridge.clone();
@@ -444,7 +575,17 @@ impl HostBridge {
                             Err(err) => call.reply(Err(err)),
                         }
                     } else if name == "ios.hostMutate" {
-                        let result = bridge.mutate(data, Some(&call)).await;
+                        let chat_mutation = data["endpoint"]
+                            .as_str()
+                            .zip(data["method"].as_str())
+                            .is_some_and(|(endpoint, method)| is_chat_mutation(endpoint, method));
+                        let result = match bridge.mutate(data, Some(&call)).await {
+                            Ok(value) => Ok(value),
+                            Err(MutationFailure::NotSubmitted(detail)) if chat_mutation => {
+                                Ok(json!({"notSubmitted": detail}))
+                            }
+                            Err(MutationFailure::NotSubmitted(detail) | MutationFailure::Unconfirmed(detail)) => Err(detail),
+                        };
                         call.reply(result);
                     } else {
                         call.reply(bridge.dispatch(name, data).await);
@@ -453,6 +594,10 @@ impl HostBridge {
             });
         }
         Ok(Self { bridge })
+    }
+
+    pub(crate) fn attachment_host(&self) -> AttachmentHost {
+        AttachmentHost(self.bridge.clone())
     }
 
     pub fn queue_pairing_uri(&self, uri: String) {
@@ -479,6 +624,26 @@ impl Drop for HostBridge {
             }
             state.connections.clear();
         });
+    }
+}
+
+fn is_chat_mutation(endpoint: &str, method: &str) -> bool {
+    endpoint == "agent"
+        && matches!(
+            method,
+            "send" | "continueRun" | "stop" | "predictNextMessage"
+        )
+}
+
+#[derive(Debug)]
+enum MutationFailure {
+    NotSubmitted(String),
+    Unconfirmed(String),
+}
+
+impl From<String> for MutationFailure {
+    fn from(cause: String) -> Self {
+        Self::NotSubmitted(cause)
     }
 }
 
@@ -633,11 +798,28 @@ impl Bridge {
             }
             "ios.hostQuery" => {
                 let rpc = read_only_rpc(data)?;
-                let (root, id, calls) = self.calls(&rpc).await?;
-                let value = calls
-                    .query(&rpc.endpoint, &rpc.method, rpc.input)
-                    .await
-                    .map_err(error)?;
+                let (root, id, calls, image) = {
+                    let state = self.state.lock().await;
+                    let (root, active) = Self::target(&state, &rpc)?;
+                    let image = (rpc.endpoint == "agent" && rpc.method == "attachmentImage")
+                        .then(|| (active.image_slots.clone(), active.retired.clone()));
+                    (root.clone(), active.id, active.calls.clone(), image)
+                };
+                let query = calls.query(&rpc.endpoint, &rpc.method, rpc.input);
+                let value = if let Some((slots, retired)) = image {
+                    // Bound actual remote streams across overlapping/replaced previews.
+                    // A JS host.call timeout alone doesn't drop the native query.
+                    tokio::select! {
+                        biased;
+                        _ = retired.cancelled() => return Err("remote Host changed during the call".into()),
+                        result = tokio::time::timeout(Duration::from_secs(30), async {
+                            let _slot = slots.acquire().await.expect("image slots never close");
+                            query.await
+                        }) => result.map_err(|_| "attachment image query timed out")?,
+                    }
+                } else {
+                    query.await
+                }.map_err(error)?;
                 self.check_active(&root, id).await?;
                 Ok(json!({"value": value}))
             }
@@ -687,17 +869,39 @@ impl Bridge {
         }
     }
 
-    async fn mutate(&self, mut data: Value, caller: Option<&HostCall>) -> Result<Value, String> {
+    async fn mutate(
+        &self,
+        mut data: Value,
+        caller: Option<&HostCall>,
+    ) -> Result<Value, MutationFailure> {
         // Do not feed a credential to serde's diagnostics or the Host's JSON input.
         let secret = match data.as_object_mut().and_then(|data| data.remove("secret")) {
             Some(Value::String(secret)) => Some(secret),
             None | Some(Value::Null) => None,
-            Some(_) => return Err("secret must be UTF-8 text".into()),
+            Some(_) => return Err("secret must be UTF-8 text".to_owned().into()),
         };
         let rpc: Rpc = decode(data)?;
+        let deadline = is_chat_mutation(&rpc.endpoint, &rpc.method)
+            .then(|| tokio::time::Instant::now() + self.chat_mutation_timeout);
+        let message = if let Some(kind) = rpc.prepare_message {
+            if rpc.endpoint != "agent" || rpc.method != "send" {
+                return Err("Message preparation requires agent.send".to_owned().into());
+            }
+            Some((
+                kind,
+                rpc.input["sessionId"]
+                    .as_str()
+                    .ok_or_else(|| "Message session is required".to_owned())?
+                    .to_owned(),
+            ))
+        } else {
+            None
+        };
         let attachments = credential_attachments(&rpc, secret)?;
         if rpc.root_id.is_some() && rpc.generation.is_none() {
-            return Err("root-scoped mutations require a connection generation".into());
+            return Err("root-scoped mutations require a connection generation"
+                .to_owned()
+                .into());
         }
         let (root, id, calls, receipt_scope, progress) = {
             let mut state = self.state.lock().await;
@@ -733,23 +937,79 @@ impl Bridge {
                 });
             (root, id, calls, receipt_scope, progress)
         };
-        let result = calls
-            .mutate_with_progress(
-                &rpc.endpoint,
-                &rpc.method,
-                rpc.input,
-                attachments,
-                |value| {
-                    let progress = progress.as_ref();
-                    let root = root.as_str();
-                    async move {
-                        if let Some(progress) = progress {
-                            progress.emit(self, root, id, value).await;
-                        }
-                    }
-                },
-            )
-            .await;
+        let prepare = async {
+            let prepared = calls
+                .prepare_mutation(&rpc.endpoint, &rpc.method, rpc.input, attachments)
+                .await
+                .map_err(error)?;
+            if let Some((kind, session)) = message {
+                let unavailable =
+                    || "Message identity could not be delivered before confirmation".to_owned();
+                let progress = progress.as_ref().ok_or_else(unavailable)?;
+                let reference = prepared.reference().get().as_bytes();
+                let message_id = match kind {
+                    MessageKind::Room => maka_operation_id::room_post(&session, reference),
+                    MessageKind::Agent => maka_operation_id::agent_message(&session, reference),
+                }
+                .ok_or_else(|| "Invalid message session ID".to_owned())?;
+                let sequence = progress
+                    .emit(
+                        self,
+                        &root,
+                        id,
+                        json!({
+                            "kind":"message_prepared", "messageId":message_id,
+                        }),
+                        true,
+                    )
+                    .await
+                    .ok_or_else(unavailable)?;
+                // Watches are independent streams. Wait for the UI to install
+                // the identity before submitting the write.
+                let mut ack = progress.ack.clone();
+                tokio::select! {
+                    biased;
+                    _ = progress.retired.cancelled() => return Err(unavailable()),
+                    _ = progress.sender.closed() => return Err(unavailable()),
+                    seen = ack.wait_for(|value| *value >= sequence) => seen.map(drop).map_err(|_| unavailable())?,
+                    _ = tokio::time::sleep(self.progress_ack_stall_timeout) => return Err(unavailable()),
+                }
+            }
+            Ok::<_, String>(prepared)
+        };
+        let result = async {
+            let prepared = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, prepare)
+                    .await
+                    .map_err(|_| "Timed out preparing the Host mutation".to_owned())??,
+                None => prepare.await?,
+            };
+            let on_progress = async |value| {
+                if let Some(progress) = &progress {
+                    progress.emit(self, &root, id, value, false).await;
+                }
+            };
+            // Keep the operation reference on a confirm timeout so recovery can
+            // still query the original receipt. Only the first phase is retryable.
+            let result = if let Some(deadline) = deadline {
+                let reference = serde_json::from_str(prepared.reference().get()).map_err(error)?;
+                tokio::time::timeout_at(deadline, prepared.confirm(on_progress))
+                    .await
+                    .unwrap_or_else(|cause| {
+                        Err(RemoteClientError::MutationUncertain {
+                            reference,
+                            cause: Box::new(RemoteClientError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                cause,
+                            ))),
+                        })
+                    })
+            } else {
+                prepared.confirm(on_progress).await
+            };
+            Ok::<_, String>(result)
+        }
+        .await;
         if let Some(progress) = progress {
             self.state
                 .lock()
@@ -757,6 +1017,7 @@ impl Bridge {
                 .mutation_progress
                 .remove(&progress.delivery_id);
         }
+        let result = result?;
         if let Err(RemoteClientError::MutationUncertain { reference, .. }) = &result
             && let Some(scope) = receipt_scope
         {
@@ -770,9 +1031,9 @@ impl Bridge {
                     "remote Host mutation cleanup failed (operation {})",
                     reference["operation"]
                 );
-                result.map_err(error)?
+                result.map_err(|cause| MutationFailure::Unconfirmed(error(cause)))?
             }
-            result => result.map_err(error)?,
+            result => result.map_err(|cause| MutationFailure::Unconfirmed(error(cause)))?,
         };
         Ok(json!({"value": value}))
     }
@@ -1253,12 +1514,25 @@ impl Bridge {
                 } else {
                     None
                 };
+            // A replacement binding without this receipt scope cannot settle
+            // the upload. Send recovery keeps its existing journal references.
+            state.uncertain.retain(|scope, operations| {
+                if scope.root == root && Some(scope) != receipt_scope.as_ref() {
+                    operations.retain(|operation| operation.upload.is_none());
+                }
+                !operations.is_empty()
+            });
             let reconcile = receipt_scope.as_ref().and_then(|scope| {
-                Some((
-                    scope.clone(),
-                    state.uncertain.get(scope)?.clone(),
-                    connection.call_handle(),
-                ))
+                let mut references = Vec::new();
+                let mut uploads = Vec::new();
+                for operation in state.uncertain.get(scope)? {
+                    if operation.upload.is_some() {
+                        uploads.push(operation.reference.clone());
+                    } else {
+                        references.push(operation.reference.clone());
+                    }
+                }
+                Some((scope.clone(), references, uploads, connection.call_handle()))
             });
             let info = json!({
                 "rootId": connection.root_id(), "epoch": connection.epoch(),
@@ -1268,6 +1542,7 @@ impl Bridge {
             state.connections.insert(
                 root.into(),
                 ActiveHost {
+                    image_slots: Arc::new(Semaphore::new(4)),
                     id,
                     calls: connection.call_handle(),
                     receipt_scope,
@@ -1282,18 +1557,41 @@ impl Bridge {
         self.runtime.spawn(async move {
             bridge.monitor(id, connection, retired).await;
         });
-        if let Some((scope, references, calls)) = reconcile {
-            let bridge = self.clone();
-            self.runtime.spawn(async move {
-                bridge.reconcile(id, scope, references, calls).await;
-            });
+        if let Some((scope, references, uploads, calls)) = reconcile {
+            // A live attachment waiter has its own deadline, independent of journal recovery.
+            for reference in uploads {
+                self.spawn_reconcile(id, scope.clone(), vec![reference], calls.clone());
+            }
+            if !references.is_empty() {
+                self.spawn_reconcile(id, scope, references, calls);
+            }
         }
         Ok(snapshot)
     }
 
     async fn register_uncertain(&self, id: u64, scope: ReceiptScope, reference: Value) {
+        self.register_uncertain_operation(id, scope, reference, None)
+            .await;
+    }
+
+    async fn register_uncertain_operation(
+        &self,
+        id: u64,
+        scope: ReceiptScope,
+        reference: Value,
+        upload: Option<UploadReceipt>,
+    ) {
+        let is_upload = upload.is_some();
         let late = {
             let mut state = self.state.lock().await;
+            if is_upload
+                && state
+                    .connections
+                    .get(&scope.root)
+                    .is_some_and(|active| active.receipt_scope.as_ref() != Some(&scope))
+            {
+                return;
+            }
             if state
                 .profiles
                 .get(&scope.root)
@@ -1303,12 +1601,16 @@ impl Bridge {
                     .uncertain
                     .entry(scope.clone())
                     .or_default()
-                    .push(reference.clone());
+                    .push(UncertainOperation {
+                        reference: reference.clone(),
+                        upload,
+                    });
                 state
                     .connections
                     .get(&scope.root)
                     .filter(|active| {
-                        active.id != id && active.receipt_scope.as_ref() == Some(&scope)
+                        (is_upload || active.id != id)
+                            && active.receipt_scope.as_ref() == Some(&scope)
                     })
                     .map(|active| (active.id, active.calls.clone()))
             } else {
@@ -1316,13 +1618,21 @@ impl Bridge {
             }
         };
         if let Some((active, calls)) = late {
-            let bridge = self.clone();
-            self.runtime.spawn(async move {
-                bridge
-                    .reconcile(active, scope, vec![reference], calls)
-                    .await;
-            });
+            self.spawn_reconcile(active, scope, vec![reference], calls);
         }
+    }
+
+    fn spawn_reconcile(
+        &self,
+        id: u64,
+        scope: ReceiptScope,
+        references: Vec<Value>,
+        calls: RemoteCallHandle,
+    ) {
+        let bridge = self.clone();
+        self.runtime.spawn(async move {
+            bridge.reconcile(id, scope, references, calls).await;
+        });
     }
 
     async fn reconcile(
@@ -1334,23 +1644,67 @@ impl Bridge {
     ) {
         let mut settled = 0;
         for reference in references {
-            if self.check_active(&scope.root, id).await.is_err() {
-                return;
-            }
-            match calls.query("receipts", "read", reference.clone()).await {
-                Ok(reply) if terminal_receipt(&reference, &reply) => {
-                    settled += 1;
-                    let mut state = self.state.lock().await;
-                    if let Some(refs) = state.uncertain.get_mut(&scope) {
-                        refs.retain(|item| *item != reference);
-                        if refs.is_empty() {
-                            state.uncertain.remove(&scope);
-                        }
-                    }
+            let (retired, cancelled) =
+                {
+                    let state = self.state.lock().await;
+                    let Some(active) = state.current(&scope.root, id) else {
+                        return;
+                    };
+                    let Some(operation) = state.uncertain.get(&scope).and_then(|operations| {
+                        operations.iter().find(|op| op.reference == reference)
+                    }) else {
+                        continue;
+                    };
+                    (
+                        active.retired.clone(),
+                        operation
+                            .upload
+                            .as_ref()
+                            .map(|upload| upload.cancel.clone()),
+                    )
+                };
+            let cancelled = async {
+                match cancelled {
+                    Some(cancel) => cancel.cancelled().await,
+                    None => std::future::pending().await,
                 }
-                Ok(_) => {}
+            };
+            // Retirement leaves the original reference for the successor.
+            let reply = tokio::select! {
+                biased;
+                _ = retired.cancelled() => return,
+                _ = cancelled => continue,
+                result = tokio::time::timeout(RECEIPT_QUERY_TIMEOUT, calls.query("receipts", "read", reference.clone())) => result,
+            };
+            let reply = match reply {
+                Ok(Ok(reply)) => Some(reply),
+                Ok(Err(err)) => {
+                    log::warn!("read remote operation receipt: {err}");
+                    None
+                }
                 Err(err) => {
                     log::warn!("read remote operation receipt: {err}");
+                    None
+                }
+            };
+            let returned = reply.filter(|reply| terminal_receipt(&reference, reply));
+            let terminal = returned.is_some();
+            let mut state = self.state.lock().await;
+            if state.current(&scope.root, id).is_none() {
+                return;
+            }
+            if let Some(refs) = state.uncertain.get_mut(&scope) {
+                if let Some(index) = refs.iter().position(|item| {
+                    item.reference == reference && (terminal || item.upload.is_some())
+                }) {
+                    let operation = refs.remove(index);
+                    settled += usize::from(terminal);
+                    if let Some(upload) = operation.upload {
+                        let _ = upload.reply.send(returned);
+                    }
+                }
+                if refs.is_empty() {
+                    state.uncertain.remove(&scope);
                 }
             }
         }
@@ -1473,16 +1827,31 @@ impl Bridge {
     async fn open_subscription(
         &self,
         data: Value,
-        caller: HostSender,
+        sender: HostSender,
     ) -> Result<(RootId, String, u64, oneshot::Sender<()>), String> {
         let rpc = read_only_rpc(data)?;
         let (root, active, calls) = self.calls(&rpc).await?;
         let id = rpc.subscription_id.ok_or("missing subscription ID")?;
-        let mut subscription = calls
+        let subscription = calls
             .subscribe(&rpc.endpoint, &rpc.method, rpc.input)
             .await
             .map_err(error)?;
+        self.register_subscription(root, active, id, sender, subscription)
+            .await
+    }
+
+    async fn register_subscription(
+        &self,
+        root: RootId,
+        active: u64,
+        id: String,
+        sender: HostSender,
+        mut subscription: RemoteSubscription,
+    ) -> Result<(RootId, String, u64, oneshot::Sender<()>), String> {
         let mut state = self.state.lock().await;
+        if sender.is_closed() {
+            return Err("app closed during subscription setup".into());
+        }
         if state.current(&root, active).is_none() {
             return Err("remote Host changed during subscription setup".into());
         }
@@ -1492,41 +1861,41 @@ impl Bridge {
         let key = id.clone();
         let host_root = root.clone();
         let task = self.runtime.spawn(async move {
-            let outcome = if wait.await.is_err() {
-                None
-            } else {
-                loop {
-                    let next = tokio::select! {
-                        biased;
-                        _ = caller.closed() => break None,
-                        next = subscription.next() => next,
-                    };
-                    match next {
-                        Ok(Some(item)) => {
-                            if !caller.send(
-                                "ios.subscriptionItem",
-                                json!({
-                                    "rootId": host_root, "subscriptionId": key, "generation": generation, "item": item,
-                                }),
-                            ).expect("valid subscription event name") {
-                                break None;
+            let outcome = tokio::select! {
+                biased;
+                _ = sender.closed() => None,
+                outcome = async {
+                    wait.await.ok()?;
+                    loop {
+                        match subscription.next().await {
+                            Ok(Some(item)) => {
+                                if !sender.send(
+                                    "ios.subscriptionItem",
+                                    json!({
+                                        "rootId": host_root, "subscriptionId": key, "generation": generation, "item": item,
+                                    }),
+                                ).expect("valid subscription event name") {
+                                    return None;
+                                }
                             }
+                            Ok(None) => return Some(Ok(())),
+                            Err(err) => return Some(Err(err)),
                         }
-                        Ok(None) => break Some(None),
-                        Err(err) => break Some(Some(err.to_string())),
                     }
-                }
+                } => outcome,
             };
+            drop(subscription);
             let mut state = bridge.state.lock().await;
             if let Some(host) = state.connections.get_mut(&host_root)
                 && host.subscriptions.get(&key).is_some_and(|(current, _)| *current == generation)
             {
                 host.subscriptions.remove(&key);
-                if let Some(error) = outcome {
-                    caller.send(
+                if let Some(outcome) = outcome {
+                    sender.send(
                         "ios.subscriptionEnded",
                         json!({
-                            "rootId": host_root, "subscriptionId": key, "generation": generation, "error": error,
+                            "rootId": host_root, "subscriptionId": key, "generation": generation,
+                            "error": outcome.err().map(error),
                         }),
                     ).expect("valid subscription event name");
                 }
@@ -1701,7 +2070,12 @@ mod tests {
                         .await
                         .unwrap_err()
                 } else if call == "ios.hostMutate" {
-                    bridge.mutate(args, None).await.unwrap_err()
+                    let Err(MutationFailure::NotSubmitted(detail)) =
+                        bridge.mutate(args, None).await
+                    else {
+                        panic!("invalid mutation must not be submitted");
+                    };
+                    detail
                 } else {
                     bridge.dispatch(call, args).await.unwrap_err()
                 };
@@ -1723,7 +2097,8 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert!(error.contains("must be a JSON object"), "{error}");
+            assert!(matches!(error, MutationFailure::NotSubmitted(detail)
+                if detail.contains("must be a JSON object")));
         }
     }
 
@@ -1852,9 +2227,9 @@ mod tests {
                 query.unwrap_err(),
                 "remote Host anchor no longer matches UI"
             );
-            assert_eq!(
-                mutation.unwrap_err(),
-                "remote Host anchor no longer matches UI"
+            assert!(
+                matches!(mutation, Err(MutationFailure::NotSubmitted(reason))
+                if reason == "remote Host anchor no longer matches UI")
             );
             assert!(
                 matches!(attached.bridge.open_subscription(stale, HostSender::default()).await,
@@ -1867,7 +2242,7 @@ mod tests {
 
     async fn send_frame(
         ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-        value: Value,
+        value: impl serde::Serialize,
     ) {
         let bytes = serde_json::to_vec(&value).unwrap();
         let mut frame = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
@@ -1880,6 +2255,48 @@ mod tests {
     ) -> Value {
         let _prefix = ws.next().await.unwrap().unwrap();
         serde_json::from_slice(&ws.next().await.unwrap().unwrap().into_data()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stalled_image_pages_do_not_use_another_connections_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let attached =
+            HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current()).unwrap();
+        let bridge = &attached.bridge;
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (ga, sa, _aa) = progress_host(bridge, &a, "a").await;
+            let (gb, sb, _ab) = progress_host(bridge, &b, "b").await;
+            let read = |root: &str, generation, offset| bridge.dispatch("ios.hostQuery", json!({
+                "rootId":root,"generation":generation,"endpoint":"agent","method":"attachmentImage",
+                "input":{"sessionId":"chat","source":{"kind":"uploaded","id":"photo"},"offset":offset}
+            }));
+            let finish = json!({"kind":"finished","result":{"Ok":"page"},"cleanup":{"Ok":null}});
+            let (pages, ()) = tokio::join!(
+                futures_util::future::join_all((0..5).map(|n| read("a", ga, n * 32768))),
+                async {
+                    let mut held = Vec::new();
+                    for _ in 0..4 {
+                        held.push(open_rpc(&a, sa).await.1);
+                    }
+                    let (page, ()) = tokio::join!(read("b", gb, 0), async {
+                        let (_, mut b_page) = open_rpc(&b, sb).await;
+                        send_frame(&mut b_page, finish.clone()).await;
+                    });
+                    assert_eq!(page.unwrap()["value"], "page");
+                    assert!(futures_util::poll!(Box::pin(a.accept())).is_pending());
+                    send_frame(held.last_mut().unwrap(), finish.clone()).await;
+                    let (_, mut last) = open_rpc(&a, sa).await;
+                    send_frame(&mut last, finish.clone()).await;
+                    for stream in &mut held[..3] {
+                        send_frame(stream, finish.clone()).await;
+                    }
+                },
+            );
+            assert!(pages.into_iter().all(|page| page.unwrap()["value"] == "page"));
+        }).await.unwrap();
     }
 
     #[tokio::test]
@@ -1971,7 +2388,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn progress_backpressure_is_lossless_and_isolated_to_the_call() {
-        let (_dir, host, app, mut events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT);
+        let (_dir, host, app, mut events) =
+            progress_fixture(PROGRESS_ACK_STALL_TIMEOUT, CHAT_MUTATION_TIMEOUT);
         let bridge = &host.bridge;
         let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2036,7 +2454,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retiring_the_host_wakes_unacked_progress_without_masking_the_error() {
-        let (_dir, host, app, mut events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT);
+        let (_dir, host, app, mut events) =
+            progress_fixture(PROGRESS_ACK_STALL_TIMEOUT, CHAT_MUTATION_TIMEOUT);
         let bridge = &host.bridge;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2078,7 +2497,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn detaching_the_app_or_dropping_the_bridge_wakes_unacked_progress() {
         for detach_app in [true, false] {
-            let (_dir, host, app, mut events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT);
+            let (_dir, host, app, mut events) =
+                progress_fixture(PROGRESS_ACK_STALL_TIMEOUT, CHAT_MUTATION_TIMEOUT);
             let bridge = host.bridge.clone();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -2106,7 +2526,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stalled_progress_leaves_the_terminal_host_error_visible() {
         let stall_timeout = Duration::from_millis(50);
-        let (_dir, host, _app, mut events) = progress_fixture(stall_timeout);
+        let (_dir, host, _app, mut events) = progress_fixture(stall_timeout, CHAT_MUTATION_TIMEOUT);
         let bridge = &host.bridge;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2151,8 +2571,229 @@ mod tests {
         .expect("stalled progress blocked the terminal Host error");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn message_identity_reaches_the_ui_before_confirm_even_if_the_receipt_is_lost() {
+        let (_dir, host, _app, mut events) =
+            progress_fixture(PROGRESS_ACK_STALL_TIMEOUT, CHAT_MUTATION_TIMEOUT);
+        let bridge = &host.bridge;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (generation, session, _anchor) = progress_host(bridge, &listener, "root").await;
+            let namespace = format!("ma_{}", "b".repeat(64));
+            for room in [true, false] {
+                bridge.channel.send("test.mutate", json!({
+                    "rootId":"root","generation":generation,"endpoint":"agent","method":"send",
+                    "progressId":"shared","prepareMessage":if room {"room"} else {"agent"},
+                    "input":{"sessionId":format!("{namespace}_{}", "0".repeat(32)),"message":"hello"},
+                })).unwrap();
+                let (method, mut call) = open_rpc(&listener, session).await;
+                assert_eq!(method, "send");
+                let reference = json!({
+                    "source":{"stateDomain":"a".repeat(64),"deployment":"00000000-0000-4000-8000-000000000001","revision":1},
+                    "namespace":["00000000-0000-4000-8000-000000000002"],
+                    "export":"agent","method":"send","operation":"00000000-0000-4000-8000-000000000003",
+                    "fingerprint":"c".repeat(64),
+                    "contract":{"name":"agent","version":1,"transport":"remote","digest":"d".repeat(64)},
+                    "recovery":"journal_v1",
+                });
+                let prepared = maka_host_runtime::application::transport::Reply::Prepared {
+                    reference: serde_json::from_value(reference.clone()).unwrap(),
+                };
+                send_frame(&mut call, prepared).await;
+
+                let event = events.recv().await.unwrap();
+                assert_eq!(event["requiresObserver"], true);
+                assert_progress(&event, "root", generation, json!({
+                    "kind":"message_prepared",
+                    "messageId":format!("m_{namespace}_d890eb52ae2e14fd98c6e212a7a0f214{}", if room { "" } else { "_aa2c0a3f8a5be49f" }),
+                }));
+                assert!(tokio::time::timeout(Duration::from_millis(50), call.next()).await.is_err(),
+                    "the Host could commit before the UI installed the message ID");
+                ack_progress(bridge, &event, event["sequence"].as_u64().unwrap());
+                assert_eq!(read_frame(&mut call).await["kind"], "confirm");
+                if !room {
+                    drop(call);
+                    let reply = events.recv().await.unwrap();
+                    assert!(reply["error"].as_str().unwrap().contains("not acknowledged"), "{reply}");
+                    continue;
+                }
+                finish_mutation(&mut call, reference).await;
+                assert_eq!(events.recv().await.unwrap(), json!({"rootId":"root","reply":{"value":"done"}}));
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_timeout_only_reports_not_submitted_before_confirm() {
+        let (_dir, host, _app, mut events) =
+            progress_fixture(Duration::from_millis(60), Duration::from_millis(500));
+        let bridge = &host.bridge;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (generation, session, _anchor) = progress_host(bridge, &listener, "root").await;
+            for room in [false, true] {
+                let start_send = || bridge.channel.send("test.mutate", json!({
+                    "rootId":"root","generation":generation,"endpoint":"agent","method":"send",
+                    "progressId":"shared","prepareMessage":room.then_some("room"),
+                    "input":{"sessionId":format!("ma_test_{}", "0".repeat(32)),"message":"Keep this"},
+                })).unwrap();
+
+                start_send();
+                let (_, mut call) = open_rpc(&listener, session).await;
+                let reference = json!({"operation":Uuid::new_v4()});
+                if room {
+                    send_frame(&mut call, json!({"kind":"prepared","reference":reference})).await;
+                    assert_eq!(events.recv().await.unwrap()["value"]["kind"], "message_prepared");
+                    // The UI never ACKs this Prepared event.
+                }
+                let reply = events.recv().await.unwrap();
+                assert!(reply["reply"]["notSubmitted"].is_string(), "{reply}");
+                assert!(matches!(call.next().await, None | Some(Err(_))), "pre-confirm timeout sent a frame");
+                assert!(bridge.state.lock().await.mutation_progress.is_empty());
+
+                start_send();
+                let (_, mut call) = open_rpc(&listener, session).await;
+                let reference = json!({"operation":Uuid::new_v4()});
+                send_frame(&mut call, json!({"kind":"prepared","reference":reference})).await;
+                if room {
+                    let event = events.recv().await.unwrap();
+                    ack_progress(bridge, &event, event["sequence"].as_u64().unwrap());
+                }
+                assert_eq!(read_frame(&mut call).await["kind"], "confirm");
+                // No terminal receipt: the Host might already have committed.
+                let reply = events.recv().await.unwrap();
+                assert!(reply["error"].as_str().unwrap().contains("not acknowledged"), "{reply}");
+                assert!(bridge.state.lock().await.mutation_progress.is_empty());
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prediction_deadline_distinguishes_preparation_from_confirmation() {
+        let (_dir, host, _app, mut events) =
+            progress_fixture(PROGRESS_ACK_STALL_TIMEOUT, Duration::from_secs(1));
+        let bridge = &host.bridge;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (generation, session, _anchor) = progress_host(bridge, &listener, "root").await;
+            let start = |turn| {
+                bridge
+                    .channel
+                    .send(
+                        "test.mutate",
+                        json!({
+                            "rootId":"root","generation":generation,"endpoint":"agent",
+                            "method":"predictNextMessage",
+                            "input":{"sessionId":"chat","expectedTurnId":turn,"trigger":"live"},
+                        }),
+                    )
+                    .unwrap();
+            };
+
+            start("t1");
+            let (method, mut call) = open_rpc(&listener, session).await;
+            assert_eq!(method, "predictNextMessage");
+            let reply = events.recv().await.unwrap();
+            assert_eq!(
+                reply["reply"]["notSubmitted"],
+                "Timed out preparing the Host mutation"
+            );
+            assert!(matches!(call.next().await, None | Some(Err(_))));
+
+            start("t1");
+            let (method, mut call) = open_rpc(&listener, session).await;
+            assert_eq!(method, "predictNextMessage");
+            prepare_mutation(&mut call).await;
+            let reply = events.recv().await.unwrap();
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not acknowledged"),
+                "{reply}"
+            );
+            assert!(reply.get("reply").is_none(), "{reply}");
+
+            start("t2");
+            let (method, mut call) = open_rpc(&listener, session).await;
+            assert_eq!(method, "predictNextMessage");
+            let reference = prepare_mutation(&mut call).await;
+            finish_mutation(&mut call, reference).await;
+            assert_eq!(
+                events.recv().await.unwrap(),
+                json!({"rootId":"root","reply":{"value":"done"}})
+            );
+        })
+        .await
+        .expect("prediction calls did not observe the native deadline");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_controls_can_retry_after_prepare_failure() {
+        let (_dir, host, _app, mut events) =
+            progress_fixture(PROGRESS_ACK_STALL_TIMEOUT, CHAT_MUTATION_TIMEOUT);
+        let bridge = &host.bridge;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (generation, session, _anchor) = progress_host(bridge, &listener, "root").await;
+            for method in ["continueRun", "stop"] {
+                let data = json!({"rootId":"root","generation":generation,"endpoint":"agent",
+                    "method":method,"input":{"sessionId":"chat","runId":"run","sourceRunId":"run"}});
+                bridge.channel.send("test.mutate", data.clone()).unwrap();
+                let (actual, mut call) = open_rpc(&listener, session).await;
+                assert_eq!(actual, method);
+                send_frame(&mut call, json!({"kind":"aborted","reason":"prepare refused"})).await;
+
+                let reply = events.recv().await.unwrap();
+                assert!(reply["reply"]["notSubmitted"].as_str().unwrap().contains("prepare refused"), "{reply}");
+                assert!(matches!(call.next().await, None | Some(Err(_))));
+
+                bridge.channel.send("test.mutate", data).unwrap();
+                let (actual, mut retry) = open_rpc(&listener, session).await;
+                assert_eq!(actual, method);
+                let reference = prepare_mutation(&mut retry).await;
+                finish_mutation(&mut retry, reference).await;
+                assert_eq!(events.recv().await.unwrap(), json!({"rootId":"root","reply":{"value":"done"}}));
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_controls_losing_the_connection_after_confirm_have_no_retryable_receipt() {
+        let (_dir, host, _app, mut events) =
+            progress_fixture(PROGRESS_ACK_STALL_TIMEOUT, CHAT_MUTATION_TIMEOUT);
+        let bridge = &host.bridge;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (generation, session, _anchor) = progress_host(bridge, &listener, "root").await;
+            for method in ["continueRun", "stop"] {
+                bridge.channel.send("test.mutate", json!({
+                    "rootId":"root","generation":generation,"endpoint":"agent","method":method,
+                    "input":{"sessionId":"chat","runId":"run","sourceRunId":"run"},
+                })).unwrap();
+                let (actual, mut call) = open_rpc(&listener, session).await;
+                assert_eq!(actual, method);
+                let _reference = prepare_mutation(&mut call).await;
+                drop(call);
+
+                let reply = events.recv().await.unwrap();
+                assert!(
+                    reply["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("not acknowledged"),
+                    "{reply}"
+                );
+                assert!(reply.get("reply").is_none(), "{reply}");
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     fn progress_fixture(
         stall_timeout: Duration,
+        chat_mutation_timeout: Duration,
     ) -> (
         tempfile::TempDir,
         HostBridge,
@@ -2161,11 +2802,12 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let channel = HostChannel::new();
-        let host = HostBridge::attach_with_progress_stall_timeout(
+        let host = HostBridge::attach_with_timeouts(
             channel.clone(),
             dir.path().into(),
             Handle::current(),
             stall_timeout,
+            chat_mutation_timeout,
         )
         .unwrap();
         let bundle = nsh_engine::Bundle::source(
@@ -2351,6 +2993,116 @@ mod tests {
         (call["method"].as_str().unwrap().to_owned(), ws)
     }
 
+    async fn accept_subscription(
+        listener: &TcpListener,
+        session: Uuid,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (method, mut stream) = open_rpc(listener, session).await;
+        assert_eq!(method, "watch");
+        send_frame(&mut stream, json!({"kind":"subscribed"})).await;
+        stream
+    }
+
+    #[tokio::test]
+    async fn reloading_closes_live_subscriptions_and_rejects_late_registrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = HostChannel::new();
+        let host =
+            HostBridge::attach(channel.clone(), dir.path().into(), Handle::current()).unwrap();
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        channel.handle("test.event", move |mut call| {
+            events.send((call.sender(), call.take_data())).unwrap();
+        });
+        let bundle = nsh_engine::Bundle::source(
+            r#"
+            import { host } from 'nsh';
+            host.on('ios.subscriptionItem', event => host.post('test.event', {item: event.item}));
+            host.on('ios.subscriptionEnded', event => host.post('test.event', {ended: event}));
+            host.on('test.subscribe', async data => {
+                const handle = await host.call('ios.subscribe', data, {timeout: 0});
+                host.post('test.event', {handle});
+            });
+            host.on('test.unsubscribe', async handle => {
+                const reply = await host.call('ios.unsubscribe', handle);
+                host.post('test.event', reply);
+            });
+            host.post('test.event', 'ready');
+            "#
+            .to_owned(),
+        )
+        .with_capabilities_json(Some(r#"{"host":true}"#))
+        .unwrap();
+        let mut config = nsh_engine::EngineConfig::new(bundle);
+        config.host = channel.clone();
+        let bridge = &host.bridge;
+        let _original = nsh_testing::Headless::start(config.clone()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (active, session, _anchor) = progress_host(bridge, &listener, "root").await;
+            let (old_caller, ready) = received.recv().await.unwrap();
+            assert_eq!(ready, "ready");
+            let id = "stream";
+            let input = json!({
+                "rootId":"root", "generation":active, "endpoint":"agent",
+                "method":"watch", "subscriptionId":id, "input":{},
+            });
+            let accept = || accept_subscription(&listener, session);
+            channel.send("test.subscribe", input.clone()).unwrap();
+            let mut old_stream = accept().await;
+            let (_, reply) = received.recv().await.unwrap();
+            let old_handle = &reply["handle"];
+            assert_eq!(old_handle["subscriptionId"], id);
+            assert_eq!(read_frame(&mut old_stream).await["kind"], "pull");
+            send_frame(&mut old_stream, json!({"kind":"item","value":"old app"})).await;
+            assert_eq!(received.recv().await.unwrap().1, json!({"item":"old app"}));
+            assert_eq!(read_frame(&mut old_stream).await["kind"], "pull");
+
+            let (_, _, calls) = bridge
+                .calls(&read_only_rpc(input.clone()).unwrap())
+                .await
+                .unwrap();
+            // Park a second old call after its handshake, before registration.
+            let (late_subscription, mut late_stream) =
+                tokio::join!(calls.subscribe("agent", "watch", json!({})), accept());
+            let late_subscription = late_subscription.unwrap();
+
+            // Keep the original engine alive: taking over its channel must
+            // wake the idle stream without waiting for the next remote item.
+            let _replacement = nsh_testing::Headless::start(config).unwrap();
+            assert_eq!(received.recv().await.unwrap().1, "ready");
+            // On this single-thread runtime, the task closes the stream and
+            // unregisters it before the server can observe the disconnect.
+            assert!(matches!(old_stream.next().await, None | Some(Err(_))));
+            channel
+                .send("test.unsubscribe", old_handle.clone())
+                .unwrap();
+            assert_eq!(received.recv().await.unwrap().1, json!({"cancelled":false}));
+
+            channel.send("test.subscribe", input).unwrap();
+            let mut new_stream = accept().await;
+            assert_eq!(
+                received.recv().await.unwrap().1["handle"]["subscriptionId"],
+                id
+            );
+            assert_eq!(read_frame(&mut new_stream).await["kind"], "pull");
+            let late = bridge
+                .register_subscription(
+                    "root".into(),
+                    active,
+                    id.into(),
+                    old_caller,
+                    late_subscription,
+                )
+                .await;
+            assert_eq!(late.unwrap_err(), "app closed during subscription setup");
+            assert!(matches!(late_stream.next().await, None | Some(Err(_))));
+            send_frame(&mut new_stream, json!({"kind":"item","value":"new app"})).await;
+            assert_eq!(received.recv().await.unwrap().1, json!({"item":"new app"}));
+        })
+        .await
+        .expect("reloading must close the old stream without disturbing the replacement");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipts_are_read_for_both_early_and_late_registrations() {
         let dir = tempfile::tempdir().unwrap();
@@ -2438,12 +3190,328 @@ mod tests {
         .unwrap();
     }
 
-    async fn answer_receipt(
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attachment_cancel_before_prepare_closes_without_confirm() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = HostChannel::new();
+        let attached =
+            HostBridge::attach(channel.clone(), dir.path().into(), Handle::current()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (generation, session, _anchor) =
+            progress_host(&attached.bridge, &listener, "root").await;
+        let (_app, mut events) = attachment_driver(&attached, &channel);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            channel
+                .send("test.upload", json!({"generation": generation}))
+                .unwrap();
+            let mut call = accept_upload(&listener, session).await;
+            channel.send("test.leaveUpload", json!("attempt")).unwrap();
+            assert_eq!(events.recv().await.unwrap(), json!({"left":"attempt"}));
+            assert_eq!(events.recv().await.unwrap()["kind"], "cancelled");
+            assert!(matches!(
+                call.next().await,
+                None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+            ));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnect_recovers_confirmed_upload_ahead_of_stalled_journal_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = HostChannel::new();
+        let attached =
+            HostBridge::attach(channel.clone(), dir.path().into(), Handle::current()).unwrap();
+        let bridge = &attached.bridge;
+        save_upload_test_host(bridge).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (generation, session, _anchor) = upload_receipt_connection(bridge, &listener).await;
+        let (_app, mut events) = attachment_driver(&attached, &channel);
+        let scope = ReceiptScope {
+            root: "root".into(),
+            host_peer_id: bridge.peer_id.to_string(),
+        };
+        let journal: Vec<_> = (0..3)
+            .map(|_| json!({"operation":Uuid::new_v4()}))
+            .collect();
+        for reference in &journal {
+            bridge
+                .register_uncertain(generation, scope.clone(), reference.clone())
+                .await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            channel
+                .send("test.upload", json!({"generation": generation}))
+                .unwrap();
+            let mut upload = accept_upload(&listener, session).await;
+            let reference = prepare_mutation(&mut upload).await;
+            channel.send("test.leaveUpload", json!("attempt")).unwrap();
+            assert_eq!(events.recv().await.unwrap(), json!({"left":"attempt"}));
+            drop(upload);
+            assert_eq!(
+                events.recv().await.unwrap(),
+                json!({"attemptId":"attempt","phase":"confirming"})
+            );
+            let _old_receipt = accept_receipt(&listener, session, &reference).await;
+            bridge.state.lock().await.remove_connection("root");
+            let (_, reconnected, _new_anchor) = upload_receipt_connection(bridge, &listener).await;
+            let restored = json!({"kind":"uploaded","attachment":{
+                "sessionId":"conversation","id":"original-id","bytes":2,
+                "name":"raw.bin","mimeType":"application/octet-stream",
+            }});
+            // Accept both streams in whichever order they start. The journal
+            // never replies, and all three entries precede the upload.
+            let (first, first_stream) = open_receipt(&listener, reconnected).await;
+            let (second, second_stream) = open_receipt(&listener, reconnected).await;
+            let (mut receipt, _stalled) = if first == reference {
+                assert!(journal.contains(&second));
+                (first_stream, second_stream)
+            } else {
+                assert!(journal.contains(&first));
+                assert_eq!(second, reference);
+                (second_stream, first_stream)
+            };
+            finish_receipt(
+                &mut receipt,
+                &reference,
+                json!({
+                    "kind":"recorded","outcome":{"kind":"returned",
+                        "result":{"kind":"success","value":restored}},
+                }),
+            )
+            .await;
+            assert_eq!(events.recv().await.unwrap(), restored);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leaving_chat_cancels_queued_upload_without_waiting_for_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = HostChannel::new();
+        let attached =
+            HostBridge::attach(channel.clone(), dir.path().into(), Handle::current()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (generation, session, _anchor) =
+            progress_host(&attached.bridge, &listener, "root").await;
+        let (_app, mut events) = attachment_driver(&attached, &channel);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            channel
+                .send("test.upload", json!({"generation":generation}))
+                .unwrap();
+            let mut first = accept_upload(&listener, session).await;
+            let reference = prepare_mutation(&mut first).await;
+            channel
+                .send(
+                    "test.upload",
+                    json!({"generation":generation,"attempt":"queued"}),
+                )
+                .unwrap();
+            channel.send("test.leaveUpload", json!("queued")).unwrap();
+            assert_eq!(events.recv().await.unwrap(), json!({"left":"queued"}));
+            assert_eq!(events.recv().await.unwrap(), json!({"kind":"cancelled"}));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+            finish_mutation(&mut first, reference).await;
+            assert_eq!(events.recv().await.unwrap(), "done");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upload_receipt_stream_failure_timeout_and_cancel_settle_without_reupload() {
+        enum ReceiptStream {
+            Disconnect,
+            Stall,
+            Cancel,
+        }
+        for fault in [
+            ReceiptStream::Disconnect,
+            ReceiptStream::Stall,
+            ReceiptStream::Cancel,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let channel = HostChannel::new();
+            let attached =
+                HostBridge::attach(channel.clone(), dir.path().into(), Handle::current()).unwrap();
+            let bridge = &attached.bridge;
+            save_upload_test_host(bridge).await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (generation, session, _anchor) = upload_receipt_connection(bridge, &listener).await;
+            let (_app, mut events) = attachment_driver(&attached, &channel);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                channel
+                    .send("test.upload", json!({"generation": generation}))
+                    .unwrap();
+                let mut upload = accept_upload(&listener, session).await;
+                let reference = prepare_mutation(&mut upload).await;
+                drop(upload);
+                assert_eq!(
+                    events.recv().await.unwrap(),
+                    json!({"attemptId":"attempt","phase":"confirming"})
+                );
+                let receipt = accept_receipt(&listener, session, &reference).await;
+                let (_stalled, deadline) = match fault {
+                    ReceiptStream::Disconnect => {
+                        drop(receipt);
+                        (None, Duration::from_secs(2))
+                    }
+                    ReceiptStream::Stall => (
+                        Some(receipt),
+                        RECEIPT_QUERY_TIMEOUT + Duration::from_secs(2),
+                    ),
+                    ReceiptStream::Cancel => {
+                        channel.send("test.cancelUpload", json!(null)).unwrap();
+                        (Some(receipt), Duration::from_secs(2))
+                    }
+                };
+                let result = tokio::time::timeout(deadline, events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result["kind"], "unconfirmed");
+                assert!(
+                    bridge
+                        .state
+                        .lock()
+                        .await
+                        .current("root", generation)
+                        .is_some()
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                        .await
+                        .is_err(),
+                    "a failed receipt lookup must not start another upload"
+                );
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn save_upload_test_host(bridge: &Bridge) {
+        bridge.state.lock().await.profiles.insert(
+            "root".into(),
+            serde_json::from_value(json!({
+                "rootId":"root","hostName":"test","hostPeerId":bridge.peer_id.to_string(),
+                "relays":[],"directEndpoints":[],
+            }))
+            .unwrap(),
+        );
+    }
+
+    fn attachment_driver(
+        attached: &HostBridge,
+        channel: &HostChannel,
+    ) -> (
+        nsh_testing::Headless,
+        tokio::sync::mpsc::UnboundedReceiver<Value>,
+    ) {
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        channel.handle("test.uploadEvent", move |mut call| {
+            send.send(call.take_data()).unwrap();
+        });
+        let mut config =
+            crate::engine_config_with_bridge(channel.clone(), Handle::current(), attached);
+        config.app = nsh_engine::Bundle::source(
+            r#"
+            import { host } from 'nsh';
+            import { iosAttachments } from 'maka/host';
+            host.on('ios.attachmentProgress', event => {
+                if (event.phase === 'confirming') host.post('test.uploadEvent', event);
+            });
+            host.on('test.upload', async ({generation, attempt = 'attempt'}) => {
+                const url = URL.createObjectURL(new File([new Uint8Array([0, 255])], 'raw.bin'));
+                try {
+                    const result = await iosAttachments.upload('root', generation, 'conversation',
+                        attempt, 'raw.bin', url);
+                    host.post('test.uploadEvent', result);
+                } catch (err) {
+                    host.post('test.uploadEvent', {error: String(err)});
+                } finally {
+                    URL.revokeObjectURL(url);
+                }
+            });
+            host.on('test.cancelUpload', () => iosAttachments.cancel('attempt'));
+            host.on('test.leaveUpload', attempt => {
+                iosAttachments.cancelBeforeConfirm(attempt);
+                host.post('test.uploadEvent', {left: attempt});
+            });
+        "#
+            .into(),
+        )
+        .with_capabilities_json(Some(r#"{"host":true}"#))
+        .unwrap()
+        .into();
+        (nsh_testing::Headless::start(config).unwrap(), receive)
+    }
+
+    async fn upload_receipt_connection(
+        bridge: &Bridge,
+        listener: &TcpListener,
+    ) -> (
+        u64,
+        Uuid,
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) {
+        let generation = bridge
+            .state
+            .lock()
+            .await
+            .start_admission("root", CancellationToken::new());
+        let session = Uuid::new_v4();
+        let endpoint = format!("ws://{}/runtime-host", listener.local_addr().unwrap());
+        let (snapshot, anchor) =
+            tokio::join!(
+                async {
+                    let connection = RemoteHostConnection::connect_websocket(
+                        &endpoint,
+                        TlsTrust::System,
+                        "fixture".into(),
+                        "root",
+                        "test".into(),
+                    )
+                    .await
+                    .unwrap();
+                    bridge
+                        .install(generation, connection, "quic", None)
+                        .await
+                        .unwrap()
+                },
+                async {
+                    let mut anchor = open_anchor(listener).await;
+                    send_frame(&mut anchor, json!({"kind":"connected","value":{
+                    "version":1,"epoch":Uuid::new_v4(),"session":session,
+                    "source":{"stateDomain":"root","deployment":Uuid::new_v4(),"revision":1},
+                    "consumers":{"agent":[Uuid::new_v4()], "receipts":[Uuid::new_v4()]},
+                    "catalogue":{"endpoints":{
+                        "agent":{"registration_epoch":Uuid::new_v4()},
+                        "receipts":{"registration_epoch":Uuid::new_v4()},
+                    }},
+                }})).await;
+                    anchor
+                },
+            );
+        assert_eq!(snapshot["active"]["generation"], generation);
+        (generation, session, anchor)
+    }
+
+    async fn accept_upload(
         listener: &TcpListener,
         session: Uuid,
-        reference: &Value,
-        receipt: Value,
-    ) {
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
         let (socket, _) = listener.accept().await.unwrap();
         let mut ws = accept_async(socket).await.unwrap();
         assert_eq!(
@@ -2452,18 +3520,77 @@ mod tests {
         );
         send_frame(&mut ws, json!({"kind":"accepted"})).await;
         let call = read_frame(&mut ws).await;
-        assert_eq!(call["endpoint"], "receipts");
-        assert_eq!(call["method"], "read");
-        assert_eq!(&call["input"], reference);
-        let _descriptors = read_frame(&mut ws).await;
+        assert_eq!(call["endpoint"], "agent");
+        assert_eq!(call["method"], "uploadAttachment");
+        assert_eq!(call["input"]["bytes"], 2);
+        let resource = read_frame(&mut ws).await;
+        assert_eq!(resource["file"]["encoding"], "bytes");
         send_frame(&mut ws, json!({"kind":"ready"})).await;
+        let mut bytes = Vec::new();
+        while bytes.len() < 6 {
+            let Message::Binary(part) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected binary resource")
+            };
+            bytes.extend_from_slice(&part);
+        }
+        assert_eq!(bytes, [0, 0, 0, 2, 0, 255]);
+        ws
+    }
+
+    async fn answer_receipt(
+        listener: &TcpListener,
+        session: Uuid,
+        reference: &Value,
+        receipt: Value,
+    ) {
+        let mut ws = accept_receipt(listener, session, reference).await;
+        finish_receipt(&mut ws, reference, receipt).await;
+    }
+
+    async fn finish_receipt(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        reference: &Value,
+        receipt: Value,
+    ) {
         send_frame(
-            &mut ws,
+            ws,
             json!({"kind":"finished",
                 "result":{"Ok":{"reference":reference,"receipt":receipt}},
                 "cleanup":{"Ok":null}
             }),
         )
         .await;
+    }
+
+    async fn accept_receipt(
+        listener: &TcpListener,
+        session: Uuid,
+        reference: &Value,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (request, ws) = open_receipt(listener, session).await;
+        assert_eq!(&request, reference);
+        ws
+    }
+
+    async fn open_receipt(
+        listener: &TcpListener,
+        session: Uuid,
+    ) -> (
+        Value,
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        assert_eq!(
+            read_frame(&mut ws).await["request"]["session"],
+            session.to_string()
+        );
+        send_frame(&mut ws, json!({"kind":"accepted"})).await;
+        let mut call = read_frame(&mut ws).await;
+        assert_eq!(call["endpoint"], "receipts");
+        assert_eq!(call["method"], "read");
+        let _descriptors = read_frame(&mut ws).await;
+        send_frame(&mut ws, json!({"kind":"ready"})).await;
+        (call["input"].take(), ws)
     }
 }

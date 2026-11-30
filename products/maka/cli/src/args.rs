@@ -140,6 +140,10 @@ struct Log {
     root: PathBuf,
     #[arg(long)]
     session: String,
+    #[arg(long)]
+    through: Option<u64>,
+    #[arg(long)]
+    after: Option<u64>,
 }
 
 impl Cli {
@@ -297,7 +301,13 @@ impl Cli {
                         .await?
                         .ok_or(maka_event_log::StoreError::SessionNotFound)?;
                     let data = store.data_writer()?;
-                    maka_agent_state::session_history::inspection::read(&data, session.id()).await
+                    maka_agent_state::session_history::inspection::read_page(
+                        &data,
+                        session.id(),
+                        args.through,
+                        args.after,
+                    )
+                    .await
                 }
                 .await;
                 let closed = store.shutdown().await;

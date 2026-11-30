@@ -2216,3 +2216,108 @@ fn inline_html_text_colors_hold_markdown() {
         vec![p(vec![t("a **b**")])]
     );
 }
+
+#[test]
+fn prose_math_does_not_leak_escapes_into_inline_code_autolinks_or_math() {
+    let prices_and_code = "**估算 ~$2,400（窗口 $600）**，按 `$3/M in + $0.15/M cache + $15/M out` 计费，折合 **$24**。";
+    assert_eq!(
+        blocks(prices_and_code),
+        vec![p(vec![
+            strong(vec![t("估算 ~$2,400（窗口 $600）")]),
+            t("，按 "),
+            Inline::Code {
+                code: "$3/M in + $0.15/M cache + $15/M out".into(),
+            },
+            t(" 计费，折合 "),
+            strong(vec![t("$24")]),
+            t("。"),
+        ])]
+    );
+    assert!(
+        node_sources(prices_and_code)
+            .contains(&"InlineCode: `$3/M in + $0.15/M cache + $15/M out`".to_owned())
+    );
+
+    let autolink = "$0 https://example.com/$1/$2 $3";
+    assert_eq!(
+        blocks(autolink),
+        vec![p(vec![
+            t("$0 "),
+            link(
+                "https://example.com/$1/$2",
+                vec![t("https://example.com/$1/$2")],
+            ),
+            t(" $3"),
+        ])]
+    );
+
+    assert_eq!(
+        blocks("$1 $a+$ 2$c$"),
+        vec![p(vec![
+            t("$1 "),
+            Inline::Math { tex: "a+".into() },
+            t(" 2"),
+            Inline::Math { tex: "c".into() },
+        ])]
+    );
+
+    // Leading prose `$` at paragraph or emphasis start.
+    assert_eq!(
+        blocks("**$10** and $20"),
+        vec![p(vec![strong(vec![t("$10")]), t(" and $20")])]
+    );
+    assert_eq!(blocks("\\\\$1 $2"), vec![p(vec![t("\\$1 $2")])]);
+
+    // Surrounding spaces inside `$ ... $` are prose even though `markdown-rs`
+    // strips one padding space from `InlineMath.value`.
+    assert_eq!(
+        blocks("costs $ 5 and $ more"),
+        vec![p(vec![t("costs $ 5 and $ more")])]
+    );
+
+    let many = (1..=100)
+        .map(|n| format!("${n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(blocks(&many), vec![p(vec![t(&many)])]);
+}
+
+#[test]
+fn container_multiline_inline_code_and_leading_escape_provenance() {
+    let parser = Parser::new();
+    let prices_and_code = "**估算 ~$2,400（窗口 $600）**，按 `$3/M in + $0.15/M cache + $15/M out` 计费，折合 **$24**。";
+    let streaming = Parser::new().options(MarkdownOptions {
+        streaming: true,
+        preserve_line_breaks: true,
+        ..options()
+    });
+    for (i, _) in prices_and_code
+        .char_indices()
+        .chain(std::iter::once((prices_and_code.len(), '\0')))
+    {
+        let _ = streaming.markdown_projection(&prices_and_code[..i]);
+    }
+
+    for (input, expected) in [
+        ("> ` foo\n> `", " foo\n"),
+        ("> ` foo\n>  `", "foo\n"),
+        ("> ` > `", ">"),
+        ("- ` foo\n  `", " foo\n"),
+        ("- ` foo\n   `", "foo\n"),
+        ("1. ` foo\n   `", " foo\n"),
+        ("> - ` foo\n>   `", " foo\n"),
+        ("- > ` foo\n  > `", " foo\n"),
+        ("- - ` foo\n    `", " foo\n"),
+        ("- a\n\ta", "a \ta"),
+        ("\\\\-\\>", "\\->"),
+        ("\\\\(\\[", "\\(["),
+        ("\\&amp;\n)", "&amp; )"),
+        ("https://example.com/\\.", "https://example.com/\\."),
+    ] {
+        assert_eq!(
+            parser.markdown_projection(input).plain_text(),
+            expected,
+            "input: {input:?}"
+        );
+    }
+}

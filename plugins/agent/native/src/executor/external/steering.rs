@@ -29,8 +29,13 @@ pub(super) struct Steering {
     task: maka_agent_facts::durable::ExternalTaskId,
     cancellation: CancellationToken,
     material_root: PathBuf,
+    resources: Arc<CallResources>,
 }
 impl Steering {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "steering binds one external turn's artifacts, cancellation, and cleanup custody"
+    )]
     pub fn new(
         artifacts: ArtifactStore,
         scope: SessionScope,
@@ -39,6 +44,7 @@ impl Steering {
         inputs: Arc<dyn Inputs>,
         task: maka_agent_facts::durable::ExternalTaskId,
         material_root: PathBuf,
+        resources: Arc<CallResources>,
     ) -> Self {
         Self {
             artifacts,
@@ -48,6 +54,7 @@ impl Steering {
             task,
             cancellation,
             material_root,
+            resources,
         }
     }
     pub async fn ready(&self) -> Result<(), Error> {
@@ -77,7 +84,9 @@ impl Steering {
         if self.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let _ = materials.handoff();
+        if let Some(dir) = materials.handoff() {
+            self.resources.record_materialized_dir(dir);
+        }
         Ok(Some(value))
     }
 }

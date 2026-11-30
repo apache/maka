@@ -27,20 +27,44 @@ use crate::{
 use agent_client_protocol::{self as sdk, v1::schema as acp};
 use maka_agent_ports::executor;
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 mod attachments;
+pub use attachments::remove_materialized_dir;
 mod configure;
 mod events;
 mod v2;
+
+pub(super) enum ObservationPhase {
+    Setup { pending_title: Option<String> },
+    Live,
+}
+
+impl ObservationPhase {
+    pub(super) fn capture_title(&mut self, raw: Option<&String>) {
+        if let Self::Setup { pending_title } = self
+            && let Some(title) = raw.and_then(|title| maka_session_title::normalize(title))
+        {
+            *pending_title = Some(title);
+        }
+    }
+
+    pub(super) fn enter_live(&mut self) -> Option<String> {
+        match std::mem::replace(self, Self::Live) {
+            Self::Setup { pending_title } => pending_title,
+            Self::Live => None,
+        }
+    }
+}
 
 pub(crate) struct Driver<'a> {
     host: &'a Ports,
     request: &'a executor::Request,
     context: &'a executor::Context,
     projection: Option<Projection>,
-    replay: bool,
+    phase: ObservationPhase,
     v2: Option<v2::Projection>,
+    staged_attachments: Vec<PathBuf>,
 }
 impl<'a> Driver<'a> {
     pub fn new(
@@ -53,9 +77,16 @@ impl<'a> Driver<'a> {
             request,
             context,
             projection: None,
-            replay: false,
+            phase: ObservationPhase::Setup {
+                pending_title: None,
+            },
             v2: None,
+            staged_attachments: Vec::new(),
         }
+    }
+
+    pub(crate) fn take_staged_attachments(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.staged_attachments)
     }
 
     pub async fn connect(
@@ -128,16 +159,14 @@ impl<'a> Driver<'a> {
                     session_id.clone(),
                     self.request.task_id.to_string(),
                 ));
-                self.replay = true;
                 let result = self
                     .rpc(
                         &mut connection,
                         acp::LoadSessionRequest::new(session_id.clone(), &private_cwd),
                         Some(Duration::from_secs(30)),
                     )
-                    .await;
-                self.replay = false;
-                (session_id, result?.config_options.unwrap_or_default())
+                    .await?;
+                (session_id, result.config_options.unwrap_or_default())
             }
             State::Running { .. } => {
                 return Err(Error::Continuity("previous prompt outcome is unknown"));
@@ -196,7 +225,11 @@ impl<'a> Driver<'a> {
             self.request.task_id.to_string(),
         ));
         self.configure(live, &journal.record.defaults).await?;
-        let mut content = self.prompt_content(&live.connection)?;
+        let prepared = self.prompt_content(&live.connection).await?;
+        if let Some(dir) = prepared.staging_dir {
+            self.staged_attachments.push(dir);
+        }
+        let mut content = prepared.blocks;
         content.insert(0, self.history_reference()?);
         journal
             .save(
@@ -207,6 +240,13 @@ impl<'a> Driver<'a> {
                 },
             )
             .await?;
+        if let Some(title) = self.phase.enter_live() {
+            self.projection
+                .as_mut()
+                .expect("prompt projection")
+                .emit_normalized_title(title, self.context.output.as_ref())
+                .await?;
+        }
         let result = self
             .rpc(
                 &mut live.connection,

@@ -73,16 +73,14 @@ impl Driver<'_> {
                     self.request.task_id.to_string(),
                 ));
                 // No replay cursor: retained history must not become this task's output.
-                self.replay = true;
                 let result = self
                     .rpc(
                         &mut connection,
                         acp::ResumeSessionRequest::new(session_id.clone(), &private_cwd),
                         Some(Duration::from_secs(30)),
                     )
-                    .await;
-                self.replay = false;
-                (session_id, result?.config_options)
+                    .await?;
+                (session_id, result.config_options)
             }
             State::Running { .. } => {
                 return Err(Error::Continuity("previous prompt outcome is unknown"));
@@ -124,7 +122,11 @@ impl Driver<'_> {
             live.session_id.clone(),
             self.request.task_id.to_string(),
         ));
-        let mut content = self.prompt_content(&live.connection)?;
+        let prepared = self.prompt_content(&live.connection).await?;
+        if let Some(dir) = prepared.staging_dir {
+            self.staged_attachments.push(dir);
+        }
+        let mut content = prepared.blocks;
         content.insert(0, self.history_reference()?);
         journal
             .save(
@@ -135,6 +137,13 @@ impl Driver<'_> {
                 },
             )
             .await?;
+        if let Some(title) = self.phase.enter_live() {
+            self.v2
+                .as_mut()
+                .unwrap()
+                .emit_normalized_title(title, self.context.output.as_ref())
+                .await?;
+        }
         let deadline = None;
         let result = async {
             let accepted = self

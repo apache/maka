@@ -441,7 +441,16 @@ impl DriverModel {
                 Ok(contents)
             }.await;
             let contents=match prompt.close().await{Ok(())=>result,Err(close)=>Err(match result{Ok(_)=>self.cleanup.preparation_failed(close),Err(error)=>preparation::preparation_cleanup_error(error,close)})}?;
-            Ok((PreparedStep{request,contents,notifications:vec![],steering:None}, bound.catalog))
+            Ok((
+                PreparedStep {
+                    request,
+                    contents,
+                    notifications: vec![],
+                    steering: None,
+                    prompt: None,
+                },
+                bound.catalog,
+            ))
         }.await;
         let (prepared, catalog) = match original.close().await {
             Ok(()) => result,
@@ -467,6 +476,15 @@ impl DriverModel {
         let sample = history
             .calibration_sample(&source.current, Some(&self.cancellation))
             .await?;
+        self.calibration_from_sample(sample, model, checkpoint)
+    }
+
+    pub(super) fn calibration_from_sample(
+        &self,
+        sample: Option<maka_agent_state::session_history::ModelCalibrationSample>,
+        model: &maka_agent_engine::PreparedModel,
+        checkpoint: Option<&str>,
+    ) -> Result<Option<maka_agent_engine::preparation::Calibration>, RunError> {
         let route = preparation::route_identity(&model.provider)?;
         Ok(sample.and_then(|sample| {
             maka_agent_engine::preparation::Calibration::for_route(

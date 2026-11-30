@@ -20,13 +20,14 @@
 use crate::{
     Engine, RunError,
     ports::*,
-    reconcile::{self, Action, Live, WorkKey},
+    reconcile::{self, Action, Live, PreparedStepPrompt, WorkKey},
 };
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use maka_agent_facts::{
     context::{CheckpointMode, SummaryOrigin},
     durable::*,
     tool_call::ToolRejection,
+    tools::ToolSemantics,
 };
 use maka_agent_state::{
     Change, Commit, ContentBlob, DriverClaim, Head, Store,
@@ -34,9 +35,18 @@ use maka_agent_state::{
 };
 use maka_event_log::StoreError;
 use maka_plugin_core::operation::OperationOutcome;
-use std::{fmt, future::poll_fn, sync::Arc, task::Poll, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    fmt,
+    future::poll_fn,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+mod batch_admission_tests;
 mod cells;
 mod cleanup;
 mod compaction;
@@ -216,6 +226,216 @@ impl PendingPublication {
             }
         }
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preparation publication threads optional model admission for coalesced pre-model dispatch"
+    )]
+    fn prepared_step(
+        claim: &DriverClaim,
+        view: RunView,
+        live: &Live,
+        model_admission: Option<ModelAdmissionFn<'_>>,
+        prepared: PreparedStep,
+        try_attempt: bool,
+        compaction: Option<Box<CompactionCommit>>,
+        now: UnixMillis,
+    ) -> Result<(Self, Option<PreparedStepPrompt>, Option<AdmittedLaunch>), RunError> {
+        let request = ContentBlob::json(&prepared.request)?;
+        let step = prepared.request.step;
+        let change = Change::new(
+            Fact::StepPrepared {
+                step,
+                request: request.reference().clone(),
+                adjudications: prepared
+                    .request
+                    .adjudications
+                    .iter()
+                    .map(|basis| basis.blocker)
+                    .collect(),
+            },
+            now,
+        );
+        let run = view.run;
+        let head = Head::from(&view);
+        let paired = if try_attempt && compaction.is_none() {
+            attempt_after_step(view, live, model_admission, &prepared, &change)
+        } else {
+            None
+        };
+        let mut changes = vec![change];
+        let mut admitted_attempt = None;
+        if let Some(paired) = paired {
+            changes.push(paired.prepared);
+            if let Some((attempt_id, admitted_change)) = paired.admitted {
+                changes.push(admitted_change);
+                admitted_attempt = Some(attempt_id);
+            }
+        }
+        let mut contents = prepared.contents;
+        let frozen_request_bytes = admitted_attempt.and_then(|_| {
+            contents
+                .iter()
+                .find(|blob| blob.reference() == &prepared.request.request)
+                .and_then(|blob| blob.memory_bytes().map(ToOwned::to_owned))
+        });
+        contents.push(request);
+        if let Some(compaction) = compaction {
+            let CompactionCommit {
+                mut checkpoint,
+                baseline,
+                ..
+            } = *compaction;
+            checkpoint.at = now;
+            changes.insert(0, checkpoint);
+            contents.push(baseline);
+        }
+        for notice in prepared.notifications {
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: maka_agent_facts::cells::CellEvent::NotificationConsumed {
+                        cell: notice.cell,
+                        notification: notice.id,
+                        step,
+                    },
+                },
+                now,
+            ));
+        }
+        let (prompt, launch) = match (admitted_attempt, frozen_request_bytes) {
+            (Some(attempt), Some(bytes)) => (
+                None,
+                Some(AdmittedLaunch {
+                    attempt,
+                    input: AdmittedModelInput {
+                        request: prepared.request,
+                        bytes,
+                        prompt: prepared.prompt,
+                    },
+                }),
+            ),
+            _ => (
+                prepared.prompt.map(|prompt| PreparedStepPrompt {
+                    step,
+                    request: prepared.request.request,
+                    prompt,
+                }),
+                None,
+            ),
+        };
+        Ok((
+            Self {
+                run,
+                claim: Some(claim.clone()),
+                head,
+                changes,
+                contents,
+                steering: prepared.steering,
+            },
+            prompt,
+            launch,
+        ))
+    }
+}
+
+struct AdmittedLaunch {
+    attempt: ModelAttemptId,
+    input: AdmittedModelInput,
+}
+
+struct PairedAttempt {
+    prepared: Change,
+    admitted: Option<(ModelAttemptId, Change)>,
+}
+
+type ModelAdmissionFn<'a> =
+    &'a dyn Fn(RunId, ModelAttemptId, &RequestSpec) -> Result<serde_json::Value, RunError>;
+
+fn attempt_after_step(
+    mut view: RunView,
+    live: &Live,
+    model_admission: Option<ModelAdmissionFn<'_>>,
+    prepared: &PreparedStep,
+    step: &Change,
+) -> Option<PairedAttempt> {
+    if !live.work.is_empty()
+        || live.preparation_failure.is_some()
+        || view.spec.budget.deadline.is_some()
+        || view.retry_pending.is_some()
+        || !view.replans.is_empty()
+        || !view.waits.is_empty()
+        || !prepared.request.adjudications.is_empty()
+        || !prepared.notifications.is_empty()
+        || prepared.steering.is_some()
+        || !compaction::ordinary_main(&view, prepared)
+    {
+        return None;
+    }
+    // For this plain Main the new request has no planner work of its own.
+    // Project only the new Step and let reconciliation order the existing work.
+    let recorded = RecordedFact {
+        schema_version: SCHEMA_VERSION,
+        id: step.id,
+        run: view.run,
+        revision: view.revision.checked_add(1)?,
+        at: step.at,
+        fact: step.fact.clone(),
+    };
+    view.apply(&recorded).ok()?;
+    let step_id = prepared.request.step;
+    if !matches!(reconcile::next(&view, live, step.at, None, false), Action::Attempt(next) if next == step_id)
+    {
+        return None;
+    }
+    let attempt_id = ModelAttemptId::new();
+    let attempt = Change::new(
+        Fact::ModelAttemptPrepared {
+            attempt: attempt_id,
+            step: step_id,
+        },
+        step.at,
+    );
+    // Keep the standalone Step when the original fold would reject the next action.
+    view.apply(&RecordedFact {
+        schema_version: SCHEMA_VERSION,
+        id: attempt.id,
+        run: view.run,
+        revision: view.revision.checked_add(1)?,
+        at: attempt.at,
+        fact: attempt.fact.clone(),
+    })
+    .ok()?;
+    // Coalesce ModelAttemptAdmitted into the exact same atomic pre-model authority
+    // fence when the planner would immediately dispatch this attempt and admission succeeds.
+    let admitted = (|| {
+        if !matches!(reconcile::next(&view, live, step.at, None, false), Action::Start(next) if next == attempt_id)
+        {
+            return None;
+        }
+        view.check_effect_admission().ok()?;
+        let upstream = model_admission?(view.run, attempt_id, &prepared.request).ok()?;
+        let admitted_change = Change::new(
+            Fact::ModelAttemptAdmitted {
+                attempt: attempt_id,
+                upstream,
+            },
+            step.at,
+        );
+        view.apply(&RecordedFact {
+            schema_version: SCHEMA_VERSION,
+            id: admitted_change.id,
+            run: view.run,
+            revision: view.revision.checked_add(1)?,
+            at: admitted_change.at,
+            fact: admitted_change.fact.clone(),
+        })
+        .ok()?;
+        Some((attempt_id, admitted_change))
+    })();
+    Some(PairedAttempt {
+        prepared: attempt,
+        admitted,
+    })
 }
 
 struct CompactionCommit {
@@ -264,6 +484,7 @@ enum Completion {
     },
     Prepared {
         control: u64,
+        try_attempt: bool,
         compaction: Option<Box<CompactionCommit>>,
         result: Result<PreparedStep, RunError>,
     },
@@ -275,6 +496,7 @@ enum Completion {
         key: ToolKey,
         control: u64,
         result: Result<PreparedDecision, RunError>,
+        prevalidated: Option<Result<PrevalidatedTool, RunError>>,
     },
     Looked {
         key: ToolKey,
@@ -314,6 +536,80 @@ enum Completion {
         observation: Option<Result<ModelObservation, RunError>>,
     },
 }
+struct ReadyDecidedTool {
+    key: ToolKey,
+    prepared: PreparedDecision,
+}
+
+fn port_error_blocker(error: RunError) -> Result<BlockerKind, RunError> {
+    match error {
+        RunError::IsolationUnavailable(diagnostic) => {
+            Ok(BlockerKind::CurrentAuthorityUnavailable {
+                stage: AuthorityStage::BackendScope,
+                diagnostic,
+            })
+        }
+        RunError::Blocked(reason) => Ok(*reason),
+        error => Err(error),
+    }
+}
+
+fn batchable_decided_scope(completion: &Completion) -> Option<(ModelAttemptId, u64)> {
+    match completion {
+        Completion::Decided {
+            key,
+            control,
+            result:
+                Ok(PreparedDecision {
+                    decision:
+                        ToolDecision::Approved {
+                            approval: None,
+                            semantics: ToolSemantics::Parallel,
+                            resources,
+                            ..
+                        },
+                    ..
+                }),
+            prevalidated: Some(Ok(PrevalidatedTool::Allowed)),
+        } if resources
+            .iter()
+            .all(|resource| matches!(resource, ResourceRecovery::Reference { .. })) =>
+        {
+            Some((key.attempt, *control))
+        }
+        _ => None,
+    }
+}
+
+fn take_batchable_decided(completion: Completion) -> Option<ReadyDecidedTool> {
+    match completion {
+        Completion::Decided {
+            key,
+            result: Ok(prepared),
+            prevalidated: Some(Ok(PrevalidatedTool::Allowed)),
+            ..
+        } => Some(ReadyDecidedTool { key, prepared }),
+        _ => None,
+    }
+}
+
+fn is_batch_collection_boundary(completion: &Completion) -> bool {
+    match completion {
+        Completion::Decided { result: Err(_), .. }
+        | Completion::Decided {
+            prevalidated: Some(Err(_)),
+            ..
+        }
+        | Completion::Decided {
+            prevalidated:
+                Some(Ok(PrevalidatedTool::Blocked(_) | PrevalidatedTool::LookupBlocked(_))),
+            ..
+        } => true,
+        Completion::Decided { .. } => false,
+        _ => true,
+    }
+}
+
 type Work = FuturesUnordered<BoxFuture<'static, Completion>>;
 fn read_model(
     work: &mut Work,
@@ -372,19 +668,19 @@ impl Engine {
             Err(error) => Err(error.into()),
         }
     }
-    async fn block(
+    async fn try_block(
         &self,
         claim: &DriverClaim,
         view: &RunView,
         reason: BlockerKind,
         now: UnixMillis,
-    ) -> Result<(), RunError> {
+    ) -> Result<bool, RunError> {
         if view.blockers.values().any(|blocker| {
             (blocker.reason == reason || matches!((&blocker.reason, &reason),
                 (BlockerKind::CurrentAuthorityUnavailable { stage: old, .. }, BlockerKind::CurrentAuthorityUnavailable { stage: new, .. }) if old == new))
                 && blocker.decision.is_none() && blocker.resolved_by.is_none()
         }) {
-            return Ok(());
+            return Ok(true);
         }
         self.publish(
             Some(claim),
@@ -396,8 +692,54 @@ impl Engine {
             vec![],
             now,
         )
-        .await?;
+        .await
+    }
+    async fn block(
+        &self,
+        claim: &DriverClaim,
+        view: &RunView,
+        reason: BlockerKind,
+        now: UnixMillis,
+    ) -> Result<(), RunError> {
+        self.try_block(claim, view, reason, now).await?;
         Ok(())
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Settling a decided-tool blocker retries only on same-control revision movement so queued siblings cannot bypass it"
+    )]
+    async fn settle_decided_blocker(
+        &self,
+        claim: &DriverClaim,
+        ports: &Arc<dyn DriverPorts>,
+        mut view: RunView,
+        control: u64,
+        attempt: ModelAttemptId,
+        reason: BlockerKind,
+        mut now: UnixMillis,
+        cancellation: &CancellationToken,
+        retirement: &CancellationToken,
+    ) -> Result<(), RunError> {
+        loop {
+            if self.try_block(claim, &view, reason.clone(), now).await? {
+                return Ok(());
+            }
+            if cancellation.is_cancelled() || retirement.is_cancelled() {
+                return Ok(());
+            }
+            view = self.store.frontier(claim.run()).await?;
+            now = ports.now();
+            if control != view.control_version
+                || view.stopped
+                || view.terminal.is_some()
+                || view.recovery_failure().is_some()
+                || view.finish_requested()
+                || view.model_steered(attempt)
+                || view.current_attempt != Some(attempt)
+            {
+                return Ok(());
+            }
+        }
     }
     /// Drive one original logical Run using a live Native claim. Model streaming,
     /// tool preparation and original receipt observation are polled concurrently.
@@ -417,6 +759,7 @@ impl Engine {
         let retirement = claim.retirement();
         let mut live = Live::default();
         let mut work = Work::new();
+        let mut pending_completions: VecDeque<Completion> = VecDeque::new();
         let mut cancellation_sent = false;
         let mut recovery_cancelled = false;
         let mut authority_checked = false;
@@ -424,14 +767,28 @@ impl Engine {
             None;
         let mut summary_key = None;
         let mut model_failure_key: Option<(ModelAttemptId, Option<ContentRef>, bool)> = None;
-        let mut changes = self.store.subscribe()?;
+        let mut changes = self.store.subscribe_driver(&claim)?;
         'drive: loop {
-            // Subscribe/mark before the authoritative read, so a commit between
-            // reading the level and waiting cannot lose its invalidation hint.
-            changes.borrow_and_update();
             if retirement.is_cancelled() {
                 cancellation.cancel();
             }
+            if let Some(completion) = pending_completions.pop_front() {
+                Box::pin(self.complete_next(
+                    &claim,
+                    &ports,
+                    &mut live,
+                    &mut work,
+                    &mut pending_completions,
+                    completion,
+                    &cancellation,
+                    &retirement,
+                ))
+                .await?;
+                continue;
+            }
+            // Subscribe/mark before the authoritative read, so a commit between
+            // reading the level and waiting cannot lose its invalidation hint.
+            changes.borrow_and_update();
             let view = self.store.frontier(run).await?;
             let now = ports.now();
             if !authority_checked && view.terminal.is_none() && !cancellation.is_cancelled() {
@@ -674,6 +1031,19 @@ impl Engine {
                     action = Action::Start(attempt);
                 }
             }
+            // Carry only the preparation of the Step going directly to admission.
+            let starting_step = match &action {
+                Action::Attempt(step) => Some(*step),
+                Action::Start(attempt) => Some(view.attempts[attempt].step),
+                _ => None,
+            };
+            if live
+                .prepared_prompt
+                .as_ref()
+                .is_some_and(|prepared| Some(prepared.step) != starting_step)
+            {
+                live.prepared_prompt = None;
+            }
             let idle = matches!(action, Action::Idle);
             if idle {
                 let observing_cell = live.work.iter().any(|key| matches!(key, WorkKey::Cell(_)));
@@ -822,6 +1192,7 @@ impl Engine {
                                 async move {
                                     Completion::Prepared {
                                         control,
+                                        try_attempt: false,
                                         compaction: Some(compaction),
                                         result: ports.prepare_step(snapshot, preparation).await,
                                     }
@@ -839,6 +1210,10 @@ impl Engine {
                             .await?;
                     }
                     Action::Prepare(preparation) => {
+                        let try_attempt = matches!(
+                            preparation,
+                            Preparation::Initial | Preparation::ToolContinuation { .. },
+                        );
                         live.work.insert(WorkKey::Prepare);
                         let ports = ports.clone();
                         let snapshot = view.clone();
@@ -847,6 +1222,7 @@ impl Engine {
                             async move {
                                 Completion::Prepared {
                                     control,
+                                    try_attempt,
                                     compaction: None,
                                     result: ports.prepare_step(snapshot, preparation).await,
                                 }
@@ -927,12 +1303,22 @@ impl Engine {
                             let ports = ports.clone();
                             let witness =
                                 ModelWitness::new(self.store.clone(), claim.clone(), attempt);
+                            let prompt = live.prepared_prompt.take().and_then(|prepared| {
+                                (prepared.step == request.step
+                                    && prepared.request == request.request)
+                                    .then_some(prepared.prompt)
+                            });
+                            let input = AdmittedModelInput {
+                                request,
+                                bytes,
+                                prompt,
+                            };
                             work.push(
                                 async move {
                                     Completion::Connected {
                                         attempt,
                                         result: ports
-                                            .start_model(run, attempt, request, bytes, witness)
+                                            .start_model(run, attempt, input, witness)
                                             .await,
                                     }
                                 }
@@ -986,22 +1372,62 @@ impl Engine {
                         );
                     }
                     Action::Decide(key) => {
-                        live.work.insert(WorkKey::Tool(key.clone()));
-                        let ports = ports.clone();
-                        let snapshot = view.clone();
-                        work.push(
-                            async move {
-                                let result = ports
-                                    .decide_tool(&snapshot, &snapshot.tools[&tool_key(&key)])
-                                    .await;
-                                Completion::Decided {
-                                    key,
-                                    control: snapshot.control_version,
-                                    result,
+                        let allow_direct_batch = ports.direct_tool_batching()
+                            && matches!(view.spec.backend, BackendSpec::Model { .. });
+                        let attempt = key.attempt;
+                        let snapshot = Arc::new(view.clone());
+                        let mut next_key = Some(key);
+                        while let Some(key) = next_key.take() {
+                            live.work.insert(WorkKey::Tool(key.clone()));
+                            let ports = ports.clone();
+                            let snapshot = Arc::clone(&snapshot);
+                            work.push(
+                                async move {
+                                    let result = ports
+                                        .decide_tool(&snapshot, &snapshot.tools[&tool_key(&key)])
+                                        .await;
+                                    let prevalidated = match &result {
+                                        Ok(prepared)
+                                            if matches!(
+                                                prepared.decision,
+                                                ToolDecision::Approved { approval: None, .. }
+                                            ) =>
+                                        {
+                                            ports
+                                                .prevalidate_decided_tool(
+                                                    &snapshot,
+                                                    &snapshot.tools[&tool_key(&key)],
+                                                    prepared,
+                                                )
+                                                .await
+                                                .transpose()
+                                        }
+                                        _ => None,
+                                    };
+                                    Completion::Decided {
+                                        key,
+                                        control: snapshot.control_version,
+                                        result,
+                                        prevalidated,
+                                    }
                                 }
+                                .boxed(),
+                            );
+                            if allow_direct_batch
+                                && !retiring
+                                && !fenced
+                                && let Action::Decide(following) = reconcile::next(
+                                    &view,
+                                    &live,
+                                    now,
+                                    model_level.as_ref().map(|(_, _, level)| level),
+                                    complete_at_budget,
+                                )
+                                && following.attempt == attempt
+                            {
+                                next_key = Some(following);
                             }
-                            .boxed(),
-                        );
+                        }
                     }
                     Action::Lookup(key) => {
                         live.looked_up.insert(key.clone());
@@ -1275,19 +1701,292 @@ impl Engine {
                 None
             };
             if let Some(completion) = completion {
-                Box::pin(self.complete(
+                Box::pin(self.complete_next(
                     &claim,
                     &ports,
                     &mut live,
                     &mut work,
+                    &mut pending_completions,
                     completion,
-                    cancellation.is_cancelled(),
+                    &cancellation,
+                    &retirement,
                 ))
                 .await?;
             }
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Coalescing already-ready parallel tool decisions threads the driver's live work, pending queue, and live cancellation tokens"
+    )]
+    async fn complete_next(
+        &self,
+        claim: &DriverClaim,
+        ports: &Arc<dyn DriverPorts>,
+        live: &mut Live,
+        work: &mut Work,
+        pending_completions: &mut VecDeque<Completion>,
+        completion: Completion,
+        cancellation: &CancellationToken,
+        retirement: &CancellationToken,
+    ) -> Result<(), RunError> {
+        if !ports.direct_tool_batching() {
+            return self
+                .complete(
+                    claim,
+                    ports,
+                    live,
+                    work,
+                    completion,
+                    cancellation,
+                    retirement,
+                )
+                .await;
+        }
+        let Some((attempt, control)) = batchable_decided_scope(&completion) else {
+            return self
+                .complete(
+                    claim,
+                    ports,
+                    live,
+                    work,
+                    completion,
+                    cancellation,
+                    retirement,
+                )
+                .await;
+        };
+        let mut batch = Vec::new();
+        let mut seen = HashSet::new();
+        let first = take_batchable_decided(completion).expect("validated batchable tool decision");
+        seen.insert(tool_key(&first.key));
+        batch.push(first);
+
+        let mut hit_boundary = false;
+        let mut remaining = VecDeque::with_capacity(pending_completions.len());
+        while let Some(queued) = pending_completions.pop_front() {
+            if batchable_decided_scope(&queued) == Some((attempt, control)) {
+                let item =
+                    take_batchable_decided(queued).expect("validated batchable tool decision");
+                if seen.insert(tool_key(&item.key)) {
+                    batch.push(item);
+                }
+            } else {
+                let boundary = is_batch_collection_boundary(&queued);
+                remaining.push_back(queued);
+                if boundary {
+                    remaining.append(pending_completions);
+                    hit_boundary = true;
+                    break;
+                }
+            }
+        }
+        *pending_completions = remaining;
+
+        // Non-blocking drain only: collect already-ready independent sibling decisions
+        // without waiting on slow siblings or adding any timer, stopping immediately at
+        // any Run-level blocker/error or non-Decided completion boundary.
+        while !hit_boundary
+            && !cancellation.is_cancelled()
+            && !retirement.is_cancelled()
+            && let Some(next) = poll_fn(|cx| {
+                Poll::Ready(match work.poll_next_unpin(cx) {
+                    Poll::Ready(item) => item,
+                    Poll::Pending => None,
+                })
+            })
+            .await
+        {
+            if batchable_decided_scope(&next) == Some((attempt, control)) {
+                let item = take_batchable_decided(next).expect("validated batchable tool decision");
+                if seen.insert(tool_key(&item.key)) {
+                    batch.push(item);
+                }
+            } else {
+                let boundary = is_batch_collection_boundary(&next);
+                pending_completions.push_back(next);
+                if boundary {
+                    break;
+                }
+            }
+        }
+
+        self.complete_decided_batch(
+            claim,
+            ports,
+            live,
+            work,
+            attempt,
+            control,
+            batch,
+            cancellation,
+            retirement,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Batch admission commits prevalidated independent parallel tools atomically against one authoritative frontier with live cancellation checks"
+    )]
+    async fn complete_decided_batch(
+        &self,
+        claim: &DriverClaim,
+        ports: &Arc<dyn DriverPorts>,
+        live: &mut Live,
+        work: &mut Work,
+        attempt: ModelAttemptId,
+        control: u64,
+        batch: Vec<ReadyDecidedTool>,
+        cancellation: &CancellationToken,
+        retirement: &CancellationToken,
+    ) -> Result<(), RunError> {
+        for item in &batch {
+            live.work.remove(&WorkKey::Tool(item.key.clone()));
+        }
+        if cancellation.is_cancelled() || retirement.is_cancelled() {
+            return Ok(());
+        }
+        let run = claim.run();
+        let view = self.store.frontier(run).await?;
+        let now = ports.now();
+        let retiring =
+            cancellation.is_cancelled() || retirement.is_cancelled() || view.terminal.is_some();
+        if retiring
+            || !matches!(view.spec.backend, BackendSpec::Model { .. })
+            || control != view.control_version
+            || view.stopped
+            || view.recovery_failure().is_some()
+            || view.finish_requested()
+            || view.model_steered(attempt)
+            || view.current_attempt != Some(attempt)
+            || view
+                .blockers
+                .values()
+                .any(|blocker| blocker.decision.is_none() && blocker.resolved_by.is_none())
+        {
+            return Ok(());
+        }
+
+        let recovering = live.recovering_tools(&view);
+        let incomplete = if recovering {
+            false
+        } else {
+            match reconcile::tool_incomplete(&view, attempt) {
+                Ok(incomplete) => incomplete,
+                Err(reason) => {
+                    return self
+                        .settle_decided_blocker(
+                            claim,
+                            ports,
+                            view,
+                            control,
+                            attempt,
+                            *reason,
+                            now,
+                            cancellation,
+                            retirement,
+                        )
+                        .await;
+                }
+            }
+        };
+        let admit = !recovering && !incomplete;
+
+        let mut changes = Vec::with_capacity(if admit { batch.len() * 2 } else { batch.len() });
+        let mut contents = Vec::new();
+        let mut seen_contents = HashSet::new();
+        let mut dispatch = Vec::with_capacity(if admit { batch.len() } else { 0 });
+        for item in batch {
+            let Some(current) = view.tools.get(&tool_key(&item.key)) else {
+                continue;
+            };
+            if current.decision.is_some()
+                || current.admitted
+                || current.accepted.is_some()
+                || current.approval_refusal.is_some()
+                || current.call.provider_executed
+            {
+                continue;
+            }
+            changes.push(Change::new(
+                Fact::ToolDecided {
+                    tool: item.key.clone(),
+                    decision: item.prepared.decision.clone(),
+                },
+                now,
+            ));
+            for blob in item.prepared.contents {
+                if seen_contents.insert(blob.reference().digest.clone()) {
+                    contents.push(blob);
+                }
+            }
+            if admit {
+                changes.push(Change::new(
+                    Fact::ToolAdmitted {
+                        tool: item.key.clone(),
+                    },
+                    now,
+                ));
+                let mut tool = current.clone();
+                tool.decision = Some(item.prepared.decision);
+                tool.admitted = true;
+                dispatch.push((item.key, tool));
+            }
+        }
+        if changes.is_empty() || cancellation.is_cancelled() || retirement.is_cancelled() {
+            return Ok(());
+        }
+        let publication = PendingPublication {
+            run,
+            claim: Some(claim.clone()),
+            head: Head::from(&view),
+            changes,
+            contents,
+            steering: None,
+        };
+        match publication.submit(&self.store).await {
+            Ok(_) => {
+                for (key, tool) in dispatch {
+                    live.looked_up.remove(&key);
+                    live.work.insert(WorkKey::Dispatch(key.clone()));
+                    let ports = ports.clone();
+                    work.push(
+                        async move {
+                            Completion::Dispatched {
+                                key,
+                                result: ports.dispatch_tool(run, tool).await,
+                            }
+                        }
+                        .boxed(),
+                    );
+                }
+                Ok(())
+            }
+            Err(StoreError::RevisionConflict { .. }) => {
+                // Pre-execution control/Stop fence tripped; re-read authoritative frontier.
+                Ok(())
+            }
+            Err(source)
+                if matches!(
+                    source.underlying(),
+                    StoreError::CommitUnknown(_) | StoreError::OperationUnknown
+                ) =>
+            {
+                Err(RunError::PublicationUncertain {
+                    publication: Box::new(publication),
+                    source,
+                })
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Completion handling checks live physical cancellation and retirement tokens after reading the authoritative frontier"
+    )]
     async fn complete(
         &self,
         claim: &DriverClaim,
@@ -1295,12 +1994,14 @@ impl Engine {
         live: &mut Live,
         work: &mut Work,
         completion: Completion,
-        cancelled: bool,
+        cancellation: &CancellationToken,
+        retirement: &CancellationToken,
     ) -> Result<(), RunError> {
         let run = claim.run();
         let view = self.store.frontier(run).await?;
         let now = ports.now();
-        let retiring = cancelled || view.terminal.is_some();
+        let retiring =
+            cancellation.is_cancelled() || retirement.is_cancelled() || view.terminal.is_some();
         match completion {
             completion @ (Completion::PublicationPrepared { .. }
             | Completion::PublicationValidated { .. }
@@ -1323,6 +2024,7 @@ impl Engine {
             }
             Completion::Prepared {
                 control,
+                try_attempt,
                 compaction,
                 result,
             } => {
@@ -1369,53 +2071,41 @@ impl Engine {
                     }
                     Err(error) => return self.port_failure(claim, &view, error, now).await,
                 };
-                let request = ContentBlob::json(&prepared.request)?;
-                let mut contents = prepared.contents;
-                contents.push(request.clone());
-                let mut publication = PendingPublication {
-                    run,
-                    claim: Some(claim.clone()),
-                    head: Head::from(&view),
-                    changes: vec![Change::new(
-                        Fact::StepPrepared {
-                            step: prepared.request.step,
-                            request: request.reference().clone(),
-                            adjudications: prepared
-                                .request
-                                .adjudications
-                                .iter()
-                                .map(|basis| basis.blocker)
-                                .collect(),
-                        },
-                        now,
-                    )],
-                    contents,
-                    steering: prepared.steering,
-                };
-                if let Some(compaction) = compaction {
-                    let CompactionCommit {
-                        mut checkpoint,
-                        baseline,
-                        ..
-                    } = *compaction;
-                    checkpoint.at = now;
-                    publication.changes.insert(0, checkpoint);
-                    publication.contents.push(baseline);
-                }
-                for notice in prepared.notifications {
-                    publication.changes.push(Change::new(
-                        Fact::Cell {
-                            event: maka_agent_facts::cells::CellEvent::NotificationConsumed {
-                                cell: notice.cell,
-                                notification: notice.id,
-                                step: prepared.request.step,
-                            },
-                        },
-                        now,
-                    ));
-                }
+                let admit =
+                    |run, attempt, req: &RequestSpec| ports.model_admission(run, attempt, req);
+                let (publication, prompt, launch) = PendingPublication::prepared_step(
+                    claim,
+                    view,
+                    live,
+                    Some(&admit),
+                    prepared,
+                    try_attempt,
+                    compaction,
+                    now,
+                )?;
                 match publication.submit(&self.store).await {
-                    Ok(_) | Err(StoreError::RevisionConflict { .. }) => {}
+                    Ok(_) => {
+                        live.prepared_prompt = prompt;
+                        if let Some(launch) = launch {
+                            let attempt = launch.attempt;
+                            live.work.insert(WorkKey::Model(attempt));
+                            let ports = ports.clone();
+                            let witness =
+                                ModelWitness::new(self.store.clone(), claim.clone(), attempt);
+                            work.push(
+                                async move {
+                                    Completion::Connected {
+                                        attempt,
+                                        result: ports
+                                            .start_model(run, attempt, launch.input, witness)
+                                            .await,
+                                    }
+                                }
+                                .boxed(),
+                            );
+                        }
+                    }
+                    Err(StoreError::RevisionConflict { .. }) => {}
                     Err(source)
                         if matches!(
                             source.underlying(),
@@ -1468,6 +2158,7 @@ impl Engine {
                 key,
                 control,
                 result,
+                prevalidated,
             } => {
                 live.work.remove(&WorkKey::Tool(key.clone()));
                 if retiring {
@@ -1484,8 +2175,154 @@ impl Engine {
                 }
                 let decision = match result {
                     Ok(value) => value,
-                    Err(error) => return self.port_failure(claim, &view, error, now).await,
+                    Err(error) => {
+                        let reason = port_error_blocker(error)?;
+                        return self
+                            .settle_decided_blocker(
+                                claim,
+                                ports,
+                                view,
+                                control,
+                                key.attempt,
+                                reason,
+                                now,
+                                cancellation,
+                                retirement,
+                            )
+                            .await;
+                    }
                 };
+                if let Some(prevalidated) = prevalidated {
+                    match prevalidated {
+                        Ok(PrevalidatedTool::Allowed)
+                            if !live.recovering_tools(&view)
+                                && !matches!(
+                                    reconcile::tool_incomplete(&view, key.attempt),
+                                    Ok(true)
+                                ) =>
+                        {
+                            if let Err(reason) = reconcile::tool_incomplete(&view, key.attempt) {
+                                return self
+                                    .settle_decided_blocker(
+                                        claim,
+                                        ports,
+                                        view,
+                                        control,
+                                        key.attempt,
+                                        *reason,
+                                        now,
+                                        cancellation,
+                                        retirement,
+                                    )
+                                    .await;
+                            }
+                            let mut tool = view.tools[&tool_key(&key)].clone();
+                            let publication = PendingPublication {
+                                run,
+                                claim: Some(claim.clone()),
+                                head: Head::from(&view),
+                                changes: vec![
+                                    Change::new(
+                                        Fact::ToolDecided {
+                                            tool: key.clone(),
+                                            decision: decision.decision.clone(),
+                                        },
+                                        now,
+                                    ),
+                                    Change::new(Fact::ToolAdmitted { tool: key.clone() }, now),
+                                ],
+                                contents: decision.contents,
+                                steering: None,
+                            };
+                            match publication.submit(&self.store).await {
+                                Ok(_) => {
+                                    live.looked_up.remove(&key);
+                                    tool.decision = Some(decision.decision);
+                                    tool.admitted = true;
+                                    live.work.insert(WorkKey::Dispatch(key.clone()));
+                                    let ports = ports.clone();
+                                    work.push(
+                                        async move {
+                                            Completion::Dispatched {
+                                                key,
+                                                result: ports.dispatch_tool(run, tool).await,
+                                            }
+                                        }
+                                        .boxed(),
+                                    );
+                                    return Ok(());
+                                }
+                                Err(StoreError::RevisionConflict { .. }) => {
+                                    // Pre-execution control/Stop fence tripped; re-read authoritative frontier.
+                                    return Ok(());
+                                }
+                                Err(source)
+                                    if matches!(
+                                        source.underlying(),
+                                        StoreError::CommitUnknown(_) | StoreError::OperationUnknown
+                                    ) =>
+                                {
+                                    return Err(RunError::PublicationUncertain {
+                                        publication: Box::new(publication),
+                                        source,
+                                    });
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                        Ok(PrevalidatedTool::Denied(rejection)) => {
+                            let display = decision.decision.display().clone();
+                            self.publish(
+                                Some(claim),
+                                &view,
+                                vec![Fact::ToolDecided {
+                                    tool: key,
+                                    decision: ToolDecision::Rejected { rejection, display },
+                                }],
+                                vec![],
+                                now,
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        Ok(PrevalidatedTool::Blocked(reason))
+                        | Ok(PrevalidatedTool::LookupBlocked(reason)) => {
+                            self.settle_decided_blocker(
+                                claim,
+                                ports,
+                                view,
+                                control,
+                                key.attempt,
+                                reason,
+                                now,
+                                cancellation,
+                                retirement,
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        Ok(PrevalidatedTool::Found) | Ok(PrevalidatedTool::Allowed) => {
+                            // Fall through to standalone ToolDecided so recovery or existing
+                            // tool-ordering rules run cleanly on the authoritative frontier.
+                        }
+                        Err(error) => {
+                            let reason = port_error_blocker(error)?;
+                            return self
+                                .settle_decided_blocker(
+                                    claim,
+                                    ports,
+                                    view,
+                                    control,
+                                    key.attempt,
+                                    reason,
+                                    now,
+                                    cancellation,
+                                    retirement,
+                                )
+                                .await;
+                        }
+                    }
+                }
                 self.publish(
                     Some(claim),
                     &view,
@@ -1596,7 +2433,10 @@ impl Engine {
                 };
                 match validation {
                     ToolValidation::Allowed => {
-                        match reconcile::tool_incomplete(&view, &key) {
+                        if live.recovering_tools(&view) {
+                            return Ok(());
+                        }
+                        match reconcile::tool_incomplete(&view, key.attempt) {
                             Ok(true) => return Ok(()),
                             Ok(false) => {}
                             Err(reason) => return self.block(claim, &view, *reason, now).await,
@@ -1694,7 +2534,7 @@ impl Engine {
                         if admitted {
                             live.looked_up.remove(&key);
                             tool.admitted = true;
-                            live.work.insert(WorkKey::Tool(key.clone()));
+                            live.work.insert(WorkKey::Dispatch(key.clone()));
                             let ports = ports.clone();
                             work.push(
                                 async move {
@@ -1732,7 +2572,7 @@ impl Engine {
                 }
             }
             Completion::Dispatched { key, result } => {
-                live.work.remove(&WorkKey::Tool(key.clone()));
+                live.work.remove(&WorkKey::Dispatch(key.clone()));
                 match result {
                     Ok(DispatchOutcome::Original(reply)) => {
                         let (reply, content) =
@@ -1756,12 +2596,7 @@ impl Engine {
                         .await?;
                         live.observed.insert(key);
                     }
-                    Ok(DispatchOutcome::Recorded { fact }) => {
-                        let original = self.store.fact(run, fact).await?.ok_or_else(|| {
-                            RunError::Internal(
-                                "tool worker acknowledged an absent original fact".into(),
-                            )
-                        })?;
+                    Ok(DispatchOutcome::Recorded { original }) => {
                         let matches = match &original.fact {
                             Fact::LocalToolReturned { tool, .. }
                             | Fact::HostToolResultRecorded { tool, .. }
@@ -1769,7 +2604,7 @@ impl Engine {
                             | Fact::OperationObserved { tool, .. } => tool == &key,
                             _ => false,
                         };
-                        if !matches {
+                        if original.run != run || !matches {
                             return Err(RunError::Internal(
                                 "tool worker acknowledged evidence for another original operation"
                                     .into(),
@@ -2173,22 +3008,8 @@ impl Engine {
         error: RunError,
         now: UnixMillis,
     ) -> Result<(), RunError> {
-        match error {
-            RunError::IsolationUnavailable(diagnostic) => {
-                self.block(
-                    claim,
-                    view,
-                    BlockerKind::CurrentAuthorityUnavailable {
-                        stage: AuthorityStage::BackendScope,
-                        diagnostic,
-                    },
-                    now,
-                )
-                .await
-            }
-            RunError::Blocked(reason) => self.block(claim, view, *reason, now).await,
-            error => Err(error),
-        }
+        let reason = port_error_blocker(error)?;
+        self.block(claim, view, reason, now).await
     }
 }
 

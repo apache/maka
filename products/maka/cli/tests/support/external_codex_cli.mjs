@@ -18,30 +18,23 @@
  */
 
 import net from 'node:net';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
-import { join, normalize } from 'node:path';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 
 const args = process.argv.slice(2);
-const managedAgent = join(process.env.HOME, '.maka', 'external-agents', 'antigravity', 'agent');
 const antigravity =
-  args.length === 7 &&
-  args.slice(0, 6).join(' ') ===
-    'acp --process-per-session --dangerously-skip-permissions --agent maka --add-dir' &&
-  normalize(args[6]) === managedAgent;
+  args.length === 3 &&
+  args.join(' ') === 'acp --process-per-session --dangerously-skip-permissions';
 if (!antigravity && args.join(' ') !== 'app-server --listen stdio://')
-  throw Error(
-    `Unexpected external agent invocation: ${JSON.stringify(args)} (profile ${managedAgent})`,
-  );
-if (antigravity) {
-  const profile = await readFile(join(managedAgent, '.agents', 'agents', 'maka.md'), 'utf8');
-  if (!profile.startsWith('---\nname: maka\n')) throw Error('Missing Maka agent definition');
-}
+  throw Error(`Unexpected external agent invocation: ${JSON.stringify(args)}`);
 // Model agy's shared front: the provider owns a worker and cwd for each session.
 if (antigravity && !process.env.FAKE_ACP_WORKER) {
+  if (realpathSync(process.cwd()) === realpathSync(process.env.TMPDIR))
+    throw Error('Expected the agy front not to start in its per-run temporary directory');
   const sessions = new Map();
   const send = (frame) => process.stdout.write(JSON.stringify(frame) + '\n');
   for await (const line of createInterface({ input: process.stdin })) {
@@ -67,6 +60,8 @@ if (antigravity && !process.env.FAKE_ACP_WORKER) {
     }
     let id = frame.params.sessionId;
     if (['session/new', 'session/resume'].includes(frame.method)) {
+      if (realpathSync(process.cwd()) !== realpathSync(frame.params.cwd))
+        throw Error('Expected the agy front to start in the session workspace');
       id ??= randomUUID();
       frame.params.sessionId = id;
       const worker = spawn(process.execPath, [process.argv[1], ...args], {
@@ -382,6 +377,13 @@ async function acp(id, method, params) {
       resumeRequest = id;
       return record('resume_pending', { job: 'ACP-handoff', thread });
     }
+    const resumeTitlesPath = join(process.env.HOME, 'acp-resume-title.json');
+    if (method === 'session/resume' && existsSync(resumeTitlesPath)) {
+      const updates = JSON.parse(await readFile(resumeTitlesPath, 'utf8'));
+      for (const update of updates) {
+        await event('session/update', { sessionId: thread, update });
+      }
+    }
     return reply(id, method === 'session/resume' ? {} : { sessionId: thread });
   }
   if (method === 'session/prompt' && params.sessionId === thread) {
@@ -399,6 +401,11 @@ async function acp(id, method, params) {
       job.label === 'ACP-child'
         ? 'MAKA_EXTERNAL_CASE {"label":"ACP-receipt"}'
         : `ACP checkpoint ${job.label}`;
+    if (Array.isArray(job.sessionInfoUpdates)) {
+      for (const update of job.sessionInfoUpdates) {
+        await event('session/update', { sessionId: thread, update });
+      }
+    }
     if (job.label !== 'ACP-followup') {
       await event('session/update', {
         sessionId: thread,

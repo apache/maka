@@ -407,6 +407,19 @@ export function ConnectionAdvanced(props: { settings: ModelSettingsOwner }) {
           />
         </SettingsSection>
       </If>
+      <If when={owner.supportsRequestCompression()}>
+        <SettingsSection>
+          <SettingsSwitch
+            label={tr('Compress HTTP requests (zstd)')}
+            checked={form().requestCompression}
+            disabled={disabled()}
+            onPress={inputAction(owner.toggleRequestCompression, {
+              ...owner.action(),
+              enabled: !form().requestCompression,
+            })}
+          />
+        </SettingsSection>
+      </If>
       <SettingsSection
         title={tr('Advanced request JSON')}
         note={tr('Merged into model requests. Use null to clear.')}
@@ -450,7 +463,7 @@ function ConnectionFooter(props: { owner: ModelSettingsOwner; note?: string }) {
       </If>
       <If when={form().baseline}>
         <SettingsButton
-          label={tr('Discard')}
+          label={tr('Discard changes')}
           accessibilityLabel={tr('Discard changes and reload')}
           tone="quiet"
           disabled={blocked(owner)}

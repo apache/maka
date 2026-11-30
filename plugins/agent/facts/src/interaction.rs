@@ -151,6 +151,15 @@ pub enum SystemPermissionGrant {
     ScreenRecording,
 }
 
+/// Effective in the resident Host, missing, or granted to a fresh process only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum HostPermissionState {
+    Missing,
+    Effective,
+    PendingHost,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClosureReason {

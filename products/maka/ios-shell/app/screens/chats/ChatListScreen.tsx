@@ -17,8 +17,21 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, safeAreaInsets, Scroll, signal, Text, View, token } from 'nsh';
-import { SegmentedControl, isAvailable } from 'nsh/mobile';
+import {
+  cleanup,
+  computed,
+  effect,
+  platform,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  Text,
+  View,
+  token,
+  untracked,
+  windowSize,
+} from 'nsh';
+import { SegmentedControl } from 'nsh-system-controls';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { AlertDialog, ContextMenu, Input, NavPage, Sheet } from 'nsh/base';
 import { hasAgentEndpoint } from '../../bridge';
@@ -45,7 +58,7 @@ import {
   needsAttentionSessions,
   pinnedSessions,
   recentSessions,
-  refreshAllSessions,
+  setCatalogBrowsing,
   retryFailedSessions,
   renameSession,
   sessionSearchQuery,
@@ -83,6 +96,7 @@ import {
 } from '../../ui';
 import { ConnectionProgress } from '../../ui/ConnectionProgress';
 import { ListSkeleton } from '../../ui/Skeleton';
+import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { NewChatSheet } from './NewChatSheet';
 
 const catalogEdge = 160;
@@ -113,6 +127,7 @@ function SessionRow(props: {
   onRequestRename: (item: ScopedSession) => void;
 }) {
   const s = () => props.item.session;
+  const workerRunning = () => s().activity === 'idle' && s().hasActiveChildren;
   const workspaceName = () => s().workspace?.path?.split('/').filter(Boolean).pop() || '';
   const showComputer = () => savedHosts().length > 1 && selectedScopeRootId() === 'all';
   const attribution = () =>
@@ -180,7 +195,7 @@ function SessionRow(props: {
           <If when={s().kind === 'room'}>
             <Icon name="users" color={token('muted-foreground')} size={14} />
           </If>
-          <If when={s().activity === 'working'}>
+          <If when={s().activity === 'working' || workerRunning()}>
             <ThinkingMark size={14} />
           </If>
           <If when={s().pinned && s().activity === 'idle'}>
@@ -231,8 +246,12 @@ function SessionRow(props: {
               {tr('Needs approval')}
             </Text>
           </If>
-          <If when={s().activity === 'working'}>
-            <ShimmerText text={tr('Running')} style={type.caption} surface="surface" />
+          <If when={s().activity === 'working' || workerRunning()}>
+            <ShimmerText
+              text={workerRunning() ? tr('Subagents') + ' · ' + tr('Running') : tr('Running')}
+              style={type.caption}
+              surface="surface"
+            />
           </If>
           <If when={s().kind === 'room' && s().activity === 'idle'}>
             <Text style={{ ...type.caption, color: token('primary') }}>{tr('Room')}</Text>
@@ -304,23 +323,45 @@ function SessionSection(props: {
   );
 }
 
-export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => void }) {
+export function ChatListScreen(props: {
+  onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
+}) {
   const insets = safeAreaInsets();
   const newChatOpen = signal(false);
+  const renameLayout = sheetInsets();
   const renamingItem = signal<ScopedSession | null>(null);
   const renameValue = signal('');
   const renamingBusy = signal(false);
 
   const category = signal(0);
-  const pagingScope = computed(() =>
+  const listScope = computed(() =>
     JSON.stringify([
       selectedScopeRootId(),
       showingArchivedSessions(),
       sessionSearchQuery(),
       category(),
+    ]),
+  );
+  const pagingScope = computed(() =>
+    JSON.stringify([
+      listScope(),
       connectedHosts().map(({ host, connection }) => [host.rootId, connection.generation]),
     ]),
   );
+  let selectionEpoch = 0;
+  effect(() => {
+    listScope();
+    selectionEpoch++;
+    untracked(() => setCatalogBrowsing(false));
+  });
+  cleanup(() => {
+    selectionEpoch++;
+    setCatalogBrowsing(false);
+  });
+  const openRow = (item: ScopedSession) => {
+    const epoch = selectionEpoch;
+    props.onOpenSession(item, () => selectionEpoch === epoch);
+  };
   let pagingDrag: string | undefined;
   let lastCatalogScroll: { scope: string; height: number; viewport: number; y: number } | undefined;
   const viewportHeight = signal(0);
@@ -414,6 +455,13 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
     renamingItem.set(item);
   };
 
+  const renameDirty = () => renameValue() !== renamingItem()?.session.title;
+  const canDismissRename = () => !renamingBusy() && !renameDirty();
+  const closeRename = async () => {
+    if (renamingBusy() || (renameDirty() && !(await confirmDiscard()))) return;
+    renamingItem.set(null);
+  };
+
   const submitRename = async () => {
     const item = renamingItem();
     if (!item || renamingBusy()) return;
@@ -497,6 +545,7 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
             pagingDrag = canLoadMoreSessions() ? pagingScope() : undefined;
           }}
           onScroll={({ offset, delta, size, contentSize }) => {
+            setCatalogBrowsing(offset.y > 1);
             const scope = pagingScope();
             const height = contentSize.height;
             const distance = height - size.height - offset.y;
@@ -656,7 +705,7 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
 
           <If when={hasRooms()}>
             <If
-              when={isAvailable}
+              when={platform.os === 'ios'}
               else={
                 <ScopePills
                   items={[
@@ -723,25 +772,25 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
           <SessionSection
             title={tr('Needs Attention')}
             items={inCategory(needsAttentionSessions())}
-            onOpen={props.onOpenSession}
+            onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
             title={tr('Running')}
             items={inCategory(workingSessions())}
-            onOpen={props.onOpenSession}
+            onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
             title={tr('Pinned')}
             items={inCategory(pinnedSessions())}
-            onOpen={props.onOpenSession}
+            onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
             title={showingArchivedSessions() ? tr('Archived') : tr('Recent')}
             items={inCategory(recentSessions())}
-            onOpen={props.onOpenSession}
+            onOpen={openRow}
             onRequestRename={openRename}
           />
 
@@ -858,77 +907,62 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
         <Sheet
           open={renamingItem() !== null}
           accessibilityLabel={tr('Rename conversation')}
-          detents={['medium']}
-          defaultDetent="medium"
-          grabber
-          closeOnSwipe
+          detents={[windowSize().height <= 430 ? 'large' : 'medium']}
+          closeOnSwipe={canDismissRename()}
+          closeOnEscape={canDismissRename()}
+          closeOnBackdropPress={canDismissRename()}
           onOpenChange={({ open }) => {
-            if (!open) renamingItem.set(null);
+            if (!open && canDismissRename()) renamingItem.set(null);
           }}
           backdropStyle={{ backgroundColor: token('scrim') }}
           popupStyle={{
+            ...renameLayout.extraGutters(),
+            ...renameLayout.keyboardBounds(),
             backgroundColor: token('grouped-bg'),
             borderTopLeftRadius: 20,
             borderTopRightRadius: 20,
             borderCurve: 'continuous',
             paddingTop: 4,
           }}
-          grabberStyle={{
-            width: 36,
-            height: 5,
-            borderRadius: 3,
-            alignSelf: 'center',
-            backgroundColor: token('tertiary-foreground'),
-            marginTop: 6,
-            marginBottom: 4,
-          }}
         >
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              paddingHorizontal: spacing.pageX,
-              paddingTop: 6,
-              paddingBottom: 14,
-            }}
+          <SheetHeader
+            title={tr('Rename conversation')}
+            action={tr('Cancel')}
+            disabled={renamingBusy()}
+            onPress={() => void closeRename()}
+          />
+          <Scroll
+            testID="rename-form"
+            style={{ flex: 1, minHeight: 0 }}
+            contentStyle={{ paddingBottom: renameLayout.bottomPadding() }}
+            keyboardShouldPersistTaps="handled"
           >
-            <Text style={{ ...type.headline, color: token('foreground') }}>
-              {tr('Rename conversation')}
-            </Text>
-            <View
-              role="button"
-              accessibilityLabel={tr('Cancel')}
-              onPress={() => renamingItem.set(null)}
-              style={{ minHeight: 36, paddingHorizontal: 8, justifyContent: 'center' }}
-            >
-              <Text style={{ ...type.bodyMedium, color: token('primary') }}>{tr('Cancel')}</Text>
-            </View>
-          </View>
-          <InsetGroup elevated>
-            <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
-              <Input
-                accessibilityLabel={tr('Conversation title')}
-                value={renameValue()}
-                placeholder={tr('Conversation title')}
-                onChange={({ value }) => renameValue.set(value)}
-                style={{
-                  minHeight: 40,
-                  ...type.body,
-                  color: token('foreground'),
-                  placeholderColor: token('muted-foreground'),
-                  backgroundColor: 'transparent',
-                }}
+            <InsetGroup elevated>
+              <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
+                <Input
+                  accessibilityLabel={tr('Conversation title')}
+                  value={renameValue()}
+                  placeholder={tr('Conversation title')}
+                  onChange={({ value }) => renameValue.set(value)}
+                  style={{
+                    minHeight: 44,
+                    ...type.body,
+                    color: token('foreground'),
+                    placeholderColor: token('muted-foreground'),
+                    backgroundColor: 'transparent',
+                  }}
+                />
+              </View>
+            </InsetGroup>
+            <View style={{ paddingHorizontal: spacing.pageX }}>
+              <ActionButton
+                title={tr('Save')}
+                variant="glassPrimary"
+                disabled={renamingBusy() || !renameValue().trim()}
+                onPress={() => void submitRename()}
               />
             </View>
-          </InsetGroup>
-          <View style={{ paddingHorizontal: spacing.pageX }}>
-            <ActionButton
-              title={tr('Save')}
-              disabled={renamingBusy() || !renameValue().trim()}
-              onPress={() => void submitRename()}
-            />
-          </View>
+          </Scroll>
         </Sheet>
       </View>
     </NavPage>

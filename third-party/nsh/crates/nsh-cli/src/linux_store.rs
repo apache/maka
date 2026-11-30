@@ -1,6 +1,7 @@
 //! Linux store delivery: the AppStream metainfo every Linux software
 //! centre reads, AppImage and Flatpak packages (`nsh package --target linux
-//! --format appimage|flatpak`), and the Flathub manifest `nsh publish linux`
+//! --format appimage|flatpak`; Debian and RPM packages are `linux_pkg.rs`),
+//! and the Flathub manifest `nsh publish linux`
 //! keeps in step with the app's release archive.
 //!
 //! Flathub takes no uploads: an app is a repository (`flathub/<id>`) whose
@@ -296,7 +297,7 @@ pub(crate) fn arch() -> &'static str {
 /// Installs the packaged directory `dir` under `prefix` the way Linux lays
 /// out apps: the directory in `lib/<id>`, the executable linked from `bin`,
 /// and the entry, icon and metainfo under `share`.
-fn install_prefix(dir: &Path, prefix: &Path, app: &LinuxApp<'_>) -> anyhow::Result<()> {
+pub(crate) fn install_prefix(dir: &Path, prefix: &Path, app: &LinuxApp<'_>) -> anyhow::Result<()> {
     let id = app.id;
     let lib = prefix.join("lib").join(id);
     copy_dir(dir, &lib)?;
@@ -528,7 +529,7 @@ fn archive_arch(archive: &Path, executable: &str) -> anyhow::Result<&'static str
 }
 
 /// The Flatpak name of an ELF header's machine (`e_machine`).
-fn elf_arch(header: &[u8; 20]) -> Option<&'static str> {
+pub(crate) fn elf_arch(header: &[u8; 20]) -> Option<&'static str> {
     if &header[..4] != b"\x7fELF" || header[5] != 1 {
         return None;
     }

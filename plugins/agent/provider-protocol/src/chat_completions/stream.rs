@@ -208,14 +208,17 @@ impl Stream {
                     if let Ok(error) = serde_json::from_value::<ErrorBody>(raw.clone()) {
                         let data =
                             serde_json::to_value(&error.error).expect("error fields are JSON");
-                        events.push(Event::ProviderError(ProviderError {
-                            message: Some(error.error.message),
-                            kind: data["type"].as_str().map(str::to_owned),
-                            code: data.get("code").cloned(),
-                            status: None,
-                            retryable: None,
-                            data,
-                        }));
+                        events.push(Event::ProviderError {
+                            usage: None,
+                            error: ProviderError {
+                                message: Some(error.error.message),
+                                kind: data["type"].as_str().map(str::to_owned),
+                                code: data.get("code").cloned(),
+                                status: None,
+                                retryable: None,
+                                data,
+                            },
+                        });
                     } else {
                         events.push(Event::Error(error));
                     }
@@ -377,7 +380,10 @@ impl Stream {
                 self.usage.as_ref().map(|(usage, _)| usage),
                 &self.namespace,
             ),
-            usage: self.usage.take().map(|(usage, raw)| usage.normalized(raw)),
+            usage: self
+                .usage
+                .take()
+                .map(|(usage, raw)| usage.normalized(raw, Some(reason))),
         }));
         Ok(events)
     }

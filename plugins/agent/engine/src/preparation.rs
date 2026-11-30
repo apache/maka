@@ -72,6 +72,7 @@ pub struct PromptSettings<'a> {
     pub tool_choice: maka_model::ToolChoiceMode,
 }
 
+pub use crate::history::canonical_prompt::PromptPrefixState;
 pub use crate::history::preparation_io::PreparationIo;
 
 pub struct PromptBuilder {
@@ -81,29 +82,91 @@ pub struct PromptBuilder {
     preparation: Arc<crate::history::preparation::RequestPreparation>,
 }
 impl PromptBuilder {
+    fn initial_staging_bytes() -> usize {
+        crate::history::capture_arena::CaptureArena::metadata_bytes()
+            + crate::history::preparation::RequestPreparation::metadata_bytes()
+            + crate::history::canonical_prompt::Builder::resident_bytes()
+            + PreparedPrompt::overlay_plan_bytes(true, true, 2)
+    }
+
     pub async fn new(
         io: PreparationIo,
         resources: maka_model::ModelPreparationResources,
         cancellation: &CancellationToken,
     ) -> Result<Self, RunError> {
-        let metadata = crate::history::capture_arena::CaptureArena::metadata_bytes()
-            + crate::history::preparation::RequestPreparation::metadata_bytes();
+        let metadata = Self::initial_staging_bytes();
         let staged = tokio::select! {biased;_=cancellation.cancelled()=>return Err(RunError::Cancelled),staged=resources.reserve_staging(metadata)=>staged?};
         let preparation = crate::history::preparation::RequestPreparation::new(staged);
-        let arena = crate::history::capture_arena::CaptureArena::new(io, None).await?;
+        use crate::history::capture_arena::CaptureArena;
+        let resident = CaptureArena::reserve_prefix(&preparation, &resources)?;
+        let arena = CaptureArena::new(io, resident).await?;
         let builder = crate::history::canonical_prompt::Builder::new(
             arena.clone(),
             resources.clone(),
             preparation.clone(),
             cancellation.clone(),
-        )
-        .await?;
+        )?;
         Ok(Self {
             builder,
             arena,
             resources,
             preparation,
         })
+    }
+    /// Try to hydrate a prompt builder from a cached prefix without blocking on
+    /// staging admission. Returning `Ok(None)` lets the caller release the optional
+    /// resident cache permit before falling back to ordinary preparation.
+    pub async fn try_from_prefix(
+        io: PreparationIo,
+        resources: maka_model::ModelPreparationResources,
+        cancellation: &CancellationToken,
+        prefix: &PromptPrefixState,
+    ) -> Result<Option<Self>, RunError> {
+        if cancellation.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
+        let metadata = Self::initial_staging_bytes();
+        let Some(staged) = resources.try_reserve_staging(metadata)? else {
+            return Ok(None);
+        };
+        let preparation = crate::history::preparation::RequestPreparation::new(staged);
+        use crate::history::capture_arena::CaptureArena;
+        let desired = prefix.bytes.len().saturating_add(256 * 1024);
+        let resident = CaptureArena::reserve_prefix_with_min(&preparation, &resources, desired)?;
+        let arena = CaptureArena::new(io, resident).await?;
+        let builder = match crate::history::canonical_prompt::Builder::from_prefix(
+            arena.clone(),
+            resources.clone(),
+            preparation.clone(),
+            cancellation.clone(),
+            prefix,
+        )
+        .await
+        {
+            Ok(builder) => builder,
+            Err(error) => {
+                let original = RunError::from(error);
+                return Err(match arena.close().await {
+                    Ok(()) => original,
+                    Err(close) => preparation_cleanup_error(original, close),
+                });
+            }
+        };
+        Ok(Some(Self {
+            builder,
+            arena,
+            resources,
+            preparation,
+        }))
+    }
+    pub async fn prefix_snapshot_bytes(&self) -> Option<usize> {
+        self.builder.prefix_snapshot_bytes().await
+    }
+    pub async fn snapshot_prefix(&self) -> Result<Option<PromptPrefixState>, RunError> {
+        Ok(self.builder.snapshot_prefix().await?)
+    }
+    pub fn has_media(&self) -> bool {
+        self.builder.has_media()
     }
     pub async fn append(&mut self, message: maka_model::prompt::Message) -> Result<(), RunError> {
         self.builder
@@ -135,7 +198,16 @@ impl PromptBuilder {
     }
 
     pub async fn finish(self) -> Result<PreparedPrompt, RunError> {
-        let captured = match self.builder.finish_captured().await {
+        self.finish_with_system(None)
+            .await
+            .map(|(prompt, _)| prompt)
+    }
+
+    async fn finish_with_system(
+        self,
+        system: Option<&maka_agent_facts::model::prompt_source::source::MessageRecipe>,
+    ) -> Result<(PreparedPrompt, Option<SharedSnapshot>), RunError> {
+        let (captured, layout) = match self.builder.finish_with_system(system).await {
             Ok(captured) => captured,
             Err(error) => {
                 let original = RunError::from(error);
@@ -145,13 +217,15 @@ impl PromptBuilder {
                 });
             }
         };
-        Ok(PreparedPrompt::from_canonical(
+        let snapshot = layout.map(|layout| SharedSnapshot::new(layout, self.arena.clone()));
+        let prompt = PreparedPrompt::from_canonical(
             captured.prompt,
             self.arena,
             self.resources,
             self.preparation,
             captured.resident_bytes,
-        ))
+        );
+        Ok((prompt, snapshot))
     }
 }
 
@@ -163,7 +237,41 @@ pub async fn prepare_prompt(
     purpose: ModelPurpose,
     instruction: Option<Arc<String>>,
 ) -> Result<PreparedPrompt, RunError> {
-    let mut prompt = builder.finish().await?;
+    let prompt = builder.finish().await?;
+    initialize_prompt(prompt, settings, cancellation, system, purpose, instruction).await
+}
+
+/// Initial and tool-continuation Chat requests keep their capture through publication
+/// and dispatch. Text-only requests can also publish their frozen bytes from it.
+pub async fn prepare_dispatch_prompt(
+    builder: PromptBuilder,
+    settings: &PromptSettings<'_>,
+    cancellation: &CancellationToken,
+    system: Arc<String>,
+) -> Result<(PreparedPrompt, Option<SharedSnapshot>), RunError> {
+    let recipe = (!builder.builder.has_media())
+        .then(|| crate::prepared_prompt::OwnedOverlay::system(system.clone()).recipe());
+    let (prompt, snapshot) = builder.finish_with_system(recipe.as_ref()).await?;
+    let prompt = initialize_prompt(
+        prompt,
+        settings,
+        cancellation,
+        Some(system),
+        ModelPurpose::Main,
+        None,
+    )
+    .await?;
+    Ok((prompt, snapshot))
+}
+
+async fn initialize_prompt(
+    mut prompt: PreparedPrompt,
+    settings: &PromptSettings<'_>,
+    cancellation: &CancellationToken,
+    system: Option<Arc<String>>,
+    purpose: ModelPurpose,
+    instruction: Option<Arc<String>>,
+) -> Result<PreparedPrompt, RunError> {
     let result = async {
         prompt
             .initialize_overlays(system, purpose == ModelPurpose::Summary, instruction)
@@ -355,7 +463,8 @@ pub fn prepare_request(
 mod snapshot;
 pub use crate::history::canonical_prompt::Layout as FrozenPromptLayout;
 pub use snapshot::{
-    ContentSource, FrozenPrompt, restore_prompt, restore_prompt_from, snapshot_prompt,
+    ContentSource, FrozenPrompt, SharedSnapshot, restore_prompt, restore_prompt_from,
+    snapshot_prompt,
 };
 mod media_source;
 pub use media_source::MediaSource;
@@ -737,10 +846,41 @@ async fn read_media(
 }
 
 pub fn route_identity(provider: &maka_model::ProviderConfig) -> Result<String, RunError> {
-    // Credential refresh must not change replay identity; the caller reauthorizes transport separately.
+    // Credential refresh and lossless HTTP content coding must not change replay
+    // identity; the caller reauthorizes and encodes transport separately.
     digest(
         &serde_json::json!({"adapter":provider.adapter,"kind":provider.kind,"model":provider.model,"baseUrl":provider.base_url,"headers":provider.headers,"imageInput":provider.image_input,"bodyOverlay":provider.body_overlay}),
     )
+}
+
+#[cfg(test)]
+mod route_identity_tests {
+    use super::route_identity;
+    use maka_model::{ProviderAuth, ProviderConfig, ProviderKind, RequestCompression};
+
+    #[test]
+    fn route_identity_is_invariant_across_http_request_compression() {
+        let mut plain = ProviderConfig {
+            adapter: Some("chatgpt-subscription".into()),
+            capabilities: Default::default(),
+            image_input: None,
+            network: Default::default(),
+            kind: ProviderKind::OpenaiResponses,
+            model: "gpt-5".into(),
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            auth: ProviderAuth::RequestHeaders(Default::default()),
+            headers: Default::default(),
+            body_overlay: None,
+            request_compression: RequestCompression::None,
+        };
+        let before = route_identity(&plain).unwrap();
+        plain.request_compression = RequestCompression::Zstd;
+        let after = route_identity(&plain).unwrap();
+        assert_eq!(
+            before, after,
+            "enabling default zstd on Codex must not break cold recovery of frozen requests"
+        );
+    }
 }
 
 mod cell_notification;

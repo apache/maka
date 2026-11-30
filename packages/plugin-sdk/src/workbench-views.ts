@@ -182,6 +182,7 @@ export interface QuickTextEditor {
 }
 
 export interface QuickToolInput {
+  openSystemPermissions(): void;
   editText(editor: QuickTextEditor): void;
   enter(entryId: string, query: string): void;
   query(): string;
@@ -306,7 +307,8 @@ export interface SettingsPageAction {
   disabled?: boolean;
 }
 
-export interface SettingsPageNavigation {
+export interface SettingsPageNavigation<Element = unknown> {
+  titleIcon?(): Element;
   title(): string;
   nested(): boolean;
   navigation(): string;
@@ -316,6 +318,9 @@ export interface SettingsPageNavigation {
   leave?(next: () => void): void;
   /** Returns a nested sub-page to its own root after `leave()` clears any unsaved draft. */
   returnToRoot?(): void;
+  /** Open the target's subpage and return its local row anchor, or null for a page target. */
+  revealTarget?(id: string): string | null;
+  recording?(): boolean;
   busy?(): boolean;
   /** The page renders the shared operation error itself instead of the Settings header. */
   ownsError?(): boolean;
@@ -323,8 +328,8 @@ export interface SettingsPageNavigation {
   action?(): SettingsPageAction | null;
 }
 
-export interface SettingsPageInput {
+export interface SettingsPageInput<Element = unknown> {
   readonly settings?: {
-    attach(navigation: SettingsPageNavigation): () => void;
+    attach(navigation: SettingsPageNavigation<Element>): () => void;
   };
 }

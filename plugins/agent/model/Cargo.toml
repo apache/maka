@@ -48,5 +48,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+zstd.workspace = true
 maka-mock-ai.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "test-util"] }

@@ -23,7 +23,6 @@ import {
   cleanup,
   computed,
   effect,
-  Image,
   type InputRef,
   inputAction,
   keymap,
@@ -58,7 +57,7 @@ import type { FileView, Host, Output } from './host';
 import { MermaidView } from './MermaidView';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
-import { ImageViewerButton, type OpenImageViewer } from './ImageViewer';
+import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from './ImageViewer';
 import { toast } from './toastStore';
 import { tr } from './locale';
 import { formatCount } from './numberFormat';
@@ -1521,16 +1520,15 @@ function FileImage(props: {
         <View
           style={{ height: Math.max(0, viewportHeight() - footerHeight() - 8), marginBottom: 8 }}
         >
-          <Image
-            src={props.view.uri}
-            onLoad={({ size: value }) => {
+          <PreviewImageCanvas
+            uri={props.view.uri}
+            title={tr('Captured workspace image')}
+            onLoad={(value) => {
               if (mounted) dimensions.set(value);
             }}
-            onError={(reason) => {
-              if (mounted) error.set(reason.message);
+            onError={(message) => {
+              if (mounted) error.set(message);
             }}
-            accessibilityLabel={tr('Captured workspace image')}
-            style={[{ flex: 1, minHeight: 0, width: '100%' }, { objectFit: 'contain' }]}
           />
         </View>
         <View

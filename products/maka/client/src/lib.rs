@@ -138,6 +138,7 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
                     | "deletePreset"
                     | "changeMemory"
                     | "reconcileMemories"
+                    | "extractMemories"
                     | "saveGitHubToken"
                     | "deleteGitHubToken"
             ))
@@ -405,6 +406,10 @@ impl Client {
             .catalogue()
             .describe(endpoint)?
             .clone())
+    }
+
+    pub async fn is_local_owner(&self) -> bool {
+        self.0.host.lock().await.is_local_owner()
     }
 
     pub async fn local_owner_control(
@@ -2050,6 +2055,7 @@ mod preset_settings_tests {
             "deletePreset",
             "changeMemory",
             "reconcileMemories",
+            "extractMemories",
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("client.sqlite");

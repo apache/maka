@@ -308,6 +308,37 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
+            "rememberConversation" => handler_rpc(&mut args, |owner, input, context| async move {
+                let request = decode(input)?;
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                owner
+                    .remember_conversation(
+                        request,
+                        operation,
+                        context.scope(),
+                        context
+                            .operation_scope()
+                            .ok_or("agent_mutation_required")?
+                            .clone(),
+                    )
+                    .await?
+                    .complete(&context)
+            }),
+            "extractMemories" => handler_rpc(&mut args, |owner, input, context| async move {
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                owner
+                    .extract_memories(
+                        decode(input)?,
+                        operation,
+                        context.scope(),
+                        context
+                            .operation_scope()
+                            .ok_or("agent_mutation_required")?
+                            .clone(),
+                    )
+                    .await?
+                    .complete(&context)
+            }),
             "createPreset" => handler_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
                 owner
@@ -568,6 +599,36 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
+            "hostPermissions" => json_rpc(&mut args, |owner, input, _context| async move {
+                let input: HostPermissionsRead = decode(input)?;
+                use maka_agent_facts::interaction::SystemPermissionGrant::{
+                    Accessibility, ScreenRecording,
+                };
+                use maka_computer_use::system_permission as os;
+                let state_domain = owner.data_source.state_domain.clone();
+                let snapshot = tokio::task::spawn_blocking(move || {
+                    let supported = os::supported();
+                    let (application, bundle) = os::application();
+                    let required = input
+                        .grants
+                        .as_deref()
+                        .unwrap_or(&[Accessibility, ScreenRecording]);
+                    let grants = os::states(required)?
+                        .into_iter()
+                        .map(|(grant, state)| HostGrantState { grant, state })
+                        .collect();
+                    Ok::<_, String>(HostPermissions {
+                        state_domain,
+                        supported,
+                        application,
+                        bundle_path: bundle.and_then(|p| p.into_os_string().into_string().ok()),
+                        grants,
+                    })
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                encode(snapshot)
+            }),
             "systemPermissionStatus" => json_rpc(&mut args, |owner, input, context| async move {
                 let input: InteractionRead = decode(input)?;
                 owner
@@ -728,7 +789,10 @@ impl Handler for Agent {
             "watchGoal" => json_rpc(&mut args, |owner, input, context| async move {
                 let input: GoalRead = decode(input)?;
                 let mut changes = owner.goal_changes();
-                let mut store_changes = owner.store.subscribe_changes();
+                let mut store_changes = owner
+                    .store
+                    .subscribe_session(&input.session_id)
+                    .map_err(|error| error.to_string())?;
                 let mut previous = None;
                 loop {
                     changes.borrow_and_update();
@@ -776,9 +840,6 @@ impl Handler for Agent {
                     }
                 }
             }),
-            "recap" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(owner.recap(decode(input)?, context.scope()).await?)
-            }),
             "askQuickQuestion" => json_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 let (progress, mut updates) = tokio::sync::watch::channel(String::new());
@@ -813,22 +874,6 @@ impl Handler for Agent {
                 encode(
                     owner
                         .predict_next_message(
-                            decode(input)?,
-                            context.scope(),
-                            operation,
-                            context
-                                .operation_scope()
-                                .ok_or("agent_mutation_required")?
-                                .clone(),
-                        )
-                        .await?,
-                )
-            }),
-            "generateRecap" => json_rpc(&mut args, |owner, input, context| async move {
-                let operation = context.operation().ok_or("agent_mutation_required")?;
-                encode(
-                    owner
-                        .generate_recap(
                             decode(input)?,
                             context.scope(),
                             operation,

@@ -20,7 +20,6 @@
 import {
   cleanup,
   effect,
-  Image,
   inputAction,
   keymap,
   Scroll,
@@ -42,6 +41,7 @@ import { RegionEmptyError } from '../../../../products/maka/workbench/app/Feedba
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
 import {
+  PreviewImageCanvas,
   ImageViewerButton,
   type OpenImageViewer,
 } from '../../../../products/maka/workbench/app/ImageViewer';
@@ -821,15 +821,15 @@ function OriginalImage(props: {
       >
         <Each of={[attempt()]} key={(n) => n}>
           {() => (
-            <Image
-              src={props.image.uri}
-              onLoad={(event) => {
-                if (mounted) size.set(event.size);
+            <PreviewImageCanvas
+              uri={props.image.uri}
+              title={tr('Original image')}
+              onLoad={(value) => {
+                if (mounted) size.set(value);
               }}
-              onError={(reason) => {
-                if (mounted) error.set(reason.message);
+              onError={(message) => {
+                if (mounted) error.set(message);
               }}
-              style={[{ flex: 1, minHeight: 0, width: '100%' }, { objectFit: 'contain' }]}
             />
           )}
         </Each>

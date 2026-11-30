@@ -69,6 +69,45 @@ pub(super) enum Execution {
     Prepared(IdleLease),
 }
 
+impl Execution {
+    fn prepare(
+        self,
+        log: &RootStore,
+        session: &str,
+    ) -> Result<(IdleLease, maka_event_log::root_store::DataWriter, IdleLease), Error> {
+        let pending = match self {
+            Self::Work {
+                custody,
+                session: selected,
+            } if selected == session => IdleLease(Some(
+                log.fork_work(custody.as_ref(), session)
+                    .map_err(admission_error)?,
+            )),
+            Self::Prepared(admission)
+                if admission.0.as_ref().expect("prepared lease").store().id() == session =>
+            {
+                admission
+            }
+            _ => return Err(Error::Admission(failed("Auxiliary work Session mismatch"))),
+        };
+        let custody = pending
+            .0
+            .as_ref()
+            .expect("auxiliary lease")
+            .store()
+            .work_custody()
+            .map_err(admission_error)?;
+        let data = log
+            .data_writer_for_work(custody.as_ref(), session)
+            .map_err(admission_error)?;
+        let retention = IdleLease(Some(
+            log.fork_work(custody.as_ref(), session)
+                .map_err(admission_error)?,
+        ));
+        Ok((pending, data, retention))
+    }
+}
+
 pub(super) enum Admission {
     Source {
         source: AuxiliarySource,
@@ -77,6 +116,8 @@ pub(super) enum Admission {
         execution: Execution,
     },
     Operation {
+        authorize_send: Option<maka_model::SendAuthorization>,
+        final_answer_only: bool,
         reference: Box<maka_plugin_core::operation::RecoveryRef>,
         attempt: Option<std::num::NonZeroU32>,
         scope: Box<maka_event_log::applications::operations::OperationDispatchScope>,
@@ -103,7 +144,7 @@ impl Auxiliary {
         &self,
         request: ModelRequest,
         cancellation: CancellationToken,
-        log: &RootStore,
+        log: &Arc<RootStore>,
         admission: Admission,
         quote: maka_agent_facts::pricing::Quote,
     ) -> Result<ModelGeneration, Error> {
@@ -114,7 +155,7 @@ impl Auxiliary {
         &self,
         request: ModelRequest,
         cancellation: CancellationToken,
-        log: &RootStore,
+        log: &Arc<RootStore>,
         admission: Admission,
         quote: maka_agent_facts::pricing::Quote,
         delta: impl Fn(&str) + std::marker::Send + Sync,
@@ -122,8 +163,19 @@ impl Auxiliary {
         if cancellation.is_cancelled() {
             return Err(Error::Model(ModelError::Cancelled));
         }
-        let (source, binding, purpose, execution, session, operation) = match admission {
+        let (
+            source,
+            binding,
+            purpose,
+            execution,
+            session,
+            operation,
+            authorize_send,
+            final_answer_only,
+        ) = match admission {
             Admission::Operation {
+                authorize_send,
+                final_answer_only,
                 reference,
                 attempt,
                 scope,
@@ -146,6 +198,8 @@ impl Auxiliary {
                     execution,
                     session_id,
                     Some((reference, scope)),
+                    authorize_send,
+                    final_answer_only,
                 )
             }
             Admission::Source {
@@ -163,36 +217,18 @@ impl Auxiliary {
                         )));
                     }
                 };
-                (source, binding, purpose, execution, session, None)
+                (
+                    source, binding, purpose, execution, session, None, None, false,
+                )
             }
         };
-        let lease = match execution {
-            Execution::Work {
-                custody,
-                session: selected,
-            } => {
-                if selected != session {
-                    return Err(Error::Admission(failed("Auxiliary work Session mismatch")));
-                }
-                log.fork_work(custody.as_ref(), &session)
-                    .map_err(admission_error)?
-            }
-            Execution::Prepared(mut admission) => {
-                let lease = admission.0.as_ref().expect("prepared auxiliary lease");
-                if lease.store().id() != session {
-                    return Err(Error::Admission(failed("Auxiliary work Session mismatch")));
-                }
-                admission.0.take().expect("prepared auxiliary lease")
-            }
+        let (mut pending, data, retention) = {
+            let log = Arc::clone(log);
+            let session = session.clone();
+            tokio::task::spawn_blocking(move || execution.prepare(&log, &session))
+                .await
+                .map_err(persistence)??
         };
-        // Preparation is pure. Until a provider starts this original lease may
-        // be released even when a durable admission write fails or is cancelled.
-        let mut pending = IdleLease(Some(lease));
-        let store = pending.0.as_ref().expect("auxiliary lease").store();
-        let custody = store.work_custody().map_err(admission_error)?;
-        let data = log
-            .data_writer_for_work(custody.as_ref(), &session)
-            .map_err(admission_error)?;
         let (journal, write) = UsageStore::new(data)
             .auxiliary(
                 AuxiliarySpec {
@@ -211,10 +247,6 @@ impl Auxiliary {
                 timestamp()?,
             )
             .map_err(usage_admission_error)?;
-        let retention = IdleLease(Some(
-            log.fork_work(custody.as_ref(), &session)
-                .map_err(admission_error)?,
-        ));
         let lease = pending.0.take().expect("auxiliary lease");
         let physical = if let Some((reference, dispatch)) = operation {
             // The pending owner releases an unstarted lease if lookup fails.
@@ -246,18 +278,23 @@ impl Auxiliary {
         let id = custody.journal().id();
         let model_id = request.provider.model.clone();
         let result = async {
-            let stream = self
-                .models
-                .stream(request, cancellation.clone())
-                .await
-                .map_err(|error| {
-                    if error.cleanup_unconfirmed() {
-                        custody.phase = ProviderPhase::Active;
-                    }
-                    Error::Model(error)
-                })?;
+            let stream = match authorize_send {
+                Some(check) => {
+                    self.models
+                        .stream_authorized(request, cancellation.clone(), check)
+                        .await
+                }
+                None => self.models.stream(request, cancellation.clone()).await,
+            }
+            .map_err(|error| {
+                if error.cleanup_unconfirmed() {
+                    custody.phase = ProviderPhase::Active;
+                }
+                Error::Model(error)
+            })?;
             custody.phase = ProviderPhase::Active;
-            let generation = receive(stream, &mut custody, model_id, delta).await?;
+            let generation =
+                receive(stream, &mut custody, model_id, final_answer_only, delta).await?;
             if generation.finish_reason == ModelFinishReason::ToolCalls {
                 return Err(failed("Auxiliary generation cannot finish with tool calls").into());
             }
@@ -384,14 +421,21 @@ async fn receive(
     mut stream: ModelStream,
     custody: &mut JournalCustody,
     model_id: String,
+    final_answer_only: bool,
     delta: impl Fn(&str) + std::marker::Send + Sync,
 ) -> Result<ModelGeneration, Error> {
     let observer = stream.cleanup_observer();
-    let journal = custody.journal();
+    let journal = &mut custody.journal;
+    journal.terminal_usage = Some(stream.terminal_usage());
     let result =
         async {
             let mut parts: Vec<(String, String)> = Vec::new();
             let mut finished = None;
+            let is_commentary = |options: Option<&serde_json::Value>| {
+                final_answer_only
+                    && options.and_then(maka_agent_facts::model::responses_message_phase)
+                        == Some("commentary")
+            };
             while let Some(event) = stream.next().await {
                 let maka_model::Emission {
                     event,
@@ -401,8 +445,8 @@ async fn receive(
                     ModelEvent::PartStarted {
                         id,
                         text_kind: TextKind::Text,
-                        ..
-                    } => {
+                        provider_options,
+                    } if !is_commentary(provider_options.as_ref()) => {
                         parts.push((id, String::new()));
                     }
                     ModelEvent::PartDelta { id, text, .. } => {
@@ -411,12 +455,19 @@ async fn receive(
                             delta(&text);
                         }
                     }
+                    ModelEvent::PartFinished {
+                        id,
+                        provider_options,
+                    } if is_commentary(provider_options.as_ref()) => {
+                        parts.retain(|(part, _)| part != &id);
+                    }
                     ModelEvent::Finished { reason, usage, .. } => {
                         journal.observe(usage.clone(), timestamp()?).await.map_err(|error| {
                         tracing::error!(stage = "auxiliary_model_observation_failed", %error,
                             request_id = %journal.id(), "Auxiliary model usage observation failed");
                         Error::Metadata(error)
                     })?;
+                        journal.terminal_usage = None;
                         finished = Some((reason, usage));
                     }
                     ModelEvent::ToolCall(_) | ModelEvent::ProviderToolResult { .. } => {

@@ -21,6 +21,7 @@
 //! belong to that connection and close before a replacement client is loaded.
 
 mod permissions;
+pub(crate) mod relaunch;
 
 use crate::{
     host::{self, Connection, Root},
@@ -49,23 +50,15 @@ use tokio::{
 };
 
 pub(crate) fn start(target: crate::Target) -> Result<(), String> {
-    use maka_host_runtime::application::host::Client as HostClient;
-    let root = host::Root::find(target.root, target.launcher)?;
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let first = runtime.block_on(async {
-        let host = HostClient::connect(&target.endpoint, Some(target.epoch)).await?;
-        Connection::admit(
-            host,
-            target.endpoint,
-            root.path(),
-            tokio::runtime::Handle::current(),
-        )
-        .await
-    })?;
+    let (first, root) =
+        runtime.block_on(host::connect_initial(target, runtime.handle().clone()))?;
     run(first, root, runtime)
 }
 
 pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String> {
+    relaunch::remember_executable();
+    let admitted_root = root.path().to_owned();
     let directory = first
         .config
         .data_dir
@@ -86,7 +79,22 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
     );
     let updater_exit = Arc::clone(&updater);
     let shell = shell.with_updater(updater);
-    let config = shell.attach(first.config.clone());
+    let windows = permission_requests(&first);
+    let reloading = first
+        .config
+        .context
+        .get::<UiReload>()
+        .expect("the admitted workbench owns its UI reload channel")
+        .take_requests();
+    refuse_reloads(reloading, runtime.handle());
+    let Connection {
+        bindings,
+        endpoint,
+        epoch,
+        config,
+    } = first;
+    let config = shell.attach(config);
+    let permission_storage = permissions::ParentStorage::from(&config);
     // Keyboard-only navigation also works when the pointer is outside the panel.
     let events = shell.events.clone();
     let flags_changed =
@@ -109,19 +117,13 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         )
     };
     carry_out(requests, &runtime);
-    let windows = permission_requests(&first);
-    refuse_reloads(
-        first
-            .config
-            .context
-            .get::<UiReload>()
-            .expect("the admitted workbench owns its UI reload channel")
-            .take_requests(),
-        runtime.handle(),
-    );
+    shell.enable_permission_restart(&bindings);
     let (quit, quitting) = watch::channel(false);
     let following = runtime.spawn(follow(
-        first,
+        bindings,
+        endpoint,
+        epoch,
+        permission_storage,
         root,
         shell,
         windows,
@@ -141,6 +143,18 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         &options.components,
         MainThreadMarker::new().expect("the desktop shell runs on AppKit's main thread"),
     );
+    nsh_platform_macos::on_external_quit(MainThreadMarker::new().unwrap(), move |pid| {
+        if let Some(sender) =
+            objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                .and_then(|app| app.bundleIdentifier())
+            && let Ok(shell) = std::env::current_exe().and_then(|p| p.canonicalize())
+            && let Some(marker) = crate::reopen_marker(&shell)
+            && let Err(error) =
+                crate::record_settings_reopen(&marker, &admitted_root, Some(&sender.to_string()))
+        {
+            eprintln!("maka-desktop-shell: saving permission restart: {error}");
+        }
+    });
     let result = run_app_with_config(config, options, move |is_active| {
         active.send_replace(is_active);
     });
@@ -210,8 +224,12 @@ async fn wait_while_updating(
     *quit.borrow()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn follow(
-    current: Connection,
+    bindings: maka_workbench::bindings::Bindings,
+    mut endpoint: std::path::PathBuf,
+    mut epoch: uuid::Uuid,
+    mut permission_storage: permissions::ParentStorage,
     root: Root,
     shell: Shell,
     mut windows: mpsc::UnboundedReceiver<SystemPermissionWindow>,
@@ -219,12 +237,6 @@ async fn follow(
     active_host: watch::Sender<(std::path::PathBuf, uuid::Uuid)>,
     mut updating: watch::Receiver<bool>,
 ) {
-    let Connection {
-        bindings,
-        mut endpoint,
-        mut epoch,
-        config: mut configuration,
-    } = current;
     let mut bindings = Some(bindings);
     let mut pause = Duration::from_secs(1);
     'connected: loop {
@@ -244,15 +256,26 @@ async fn follow(
                 request = windows.recv(), if accepting_windows => {
                     if let Some(request) = request {
                         let alive = alive.clone();
-                        let configuration = configuration.clone();
+                        let storage = permission_storage.clone();
+                        if let Some(guide) = request.guide.clone() {
+                            tokio::spawn(async move {
+                                guide.closed().await;
+                                with_running_view(move |_| {
+                                    permissions::close_guide(Some(guide.id))
+                                });
+                            });
+                        }
                         with_running_view(move |_| {
-                            if alive.load(Ordering::Acquire) { permissions::open(request, alive, &configuration); }
+                            if alive.load(Ordering::Acquire) { permissions::open(request, alive, &storage); }
                         });
                     } else { accepting_windows = false; }
                 }
             }
         }
         alive.store(false, Ordering::Release);
+        if let Some(current) = bindings.as_ref() {
+            current.close_permission_guide();
+        }
         if wait_while_updating(&mut updating, &mut quit).await {
             break 'connected;
         }
@@ -319,6 +342,7 @@ async fn follow(
                 break 'connected;
             }
         };
+        shell.enable_permission_restart(&next.bindings);
         windows = permission_requests(&next);
         let Connection {
             bindings: admitted,
@@ -339,8 +363,8 @@ async fn follow(
             .expect("the admitted workbench owns its UI reload channel")
             .take_requests();
         refuse_reloads(reloading, &tokio::runtime::Handle::current());
-        configuration = shell.attach(config);
-        let config = configuration.clone();
+        let config = shell.attach(config);
+        permission_storage = permissions::ParentStorage::from(&config);
         if !was_shown {
             let mut params = config.host.params();
             params.insert("startHidden".into(), JsonValue::Bool(true));
@@ -354,7 +378,9 @@ async fn follow(
         });
     }
     if let Some(bindings) = bindings {
-        if !*updating.borrow() {
+        if relaunch::RESTARTING.load(Ordering::Acquire) {
+            host::detach(bindings, &endpoint, epoch).await;
+        } else if !*updating.borrow() {
             host::quit(bindings).await;
         }
     }

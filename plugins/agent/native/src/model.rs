@@ -487,6 +487,7 @@ impl Source {
                     .body_overlay
                     .as_ref()
                     .map(|value| value.as_object().expect("validated overlay").clone()),
+                request_compression: model.request_compression,
             },
             options: model.provider_options,
             context: Some(request_context),
@@ -791,6 +792,7 @@ pub(crate) fn inference_outcome(
     match error {
         ModelError::Cancelled | ModelError::LocalAuthorization(_) => Outcome::Aborted,
         ModelError::Http { .. }
+        | ModelError::RequestEncodingRejected { .. }
         | ModelError::ContextOverflow { .. }
         | ModelError::ImageInputPayloadTooLarge { .. }
         | ModelError::ImageInputRejected { .. } => Outcome::Error,

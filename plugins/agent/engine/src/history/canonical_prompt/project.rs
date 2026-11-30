@@ -490,19 +490,6 @@ async fn decode_media(
     let end = append.with_writer(|w| Ok(w.position())).await?;
     Ok(start..end)
 }
-pub(super) async fn index_identifiers(
-    store: &Store,
-    identifiers: &dyn RecipeSource<IdentifiedText>,
-    budget: &Arc<dyn SourceBudget>,
-    cancel: &CancellationToken,
-) -> io::Result<List> {
-    let mut builder = IdentifierBuilder::new(store.clone(), identifiers.len()).await?;
-    let mut cursor = identifiers.open(0);
-    while let Some(value) = cursor.next().await? {
-        builder.push(value, budget, cancel).await?;
-    }
-    Ok(builder.list)
-}
 pub(in crate::history) struct IdentifierBuilder {
     store: Store,
     list: List,
@@ -541,11 +528,11 @@ impl IdentifierBuilder {
         self.used += 1;
         Ok(())
     }
-    pub(in crate::history) fn finish(self) -> Arc<dyn RecipeSource<IdentifiedText>> {
-        self.store.list(List {
+    pub(in crate::history) fn finish(self) -> List {
+        List {
             offset: self.list.offset,
             len: self.used,
-        })
+        }
     }
 }
 impl Decode for IdentifiedText {
@@ -860,10 +847,10 @@ async fn decoded_json(
 }
 
 /// The only cross-message replay state is an arena-backed hash set of MCP ids.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct McpSet {
-    buckets: List,
-    len: usize,
+    pub(super) buckets: List,
+    pub(super) len: usize,
 }
 impl McpSet {
     async fn head(&self, store: &Store, key: [u8; 32]) -> io::Result<(usize, u64)> {

@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
 import { cleanup, effect, host, signal, Storage } from 'nsh';
 import type { ApplicationHost } from 'maka/host';
 import {
@@ -131,32 +132,36 @@ export function ScopeSettings(props: {
   ];
   return (
     <SettingsBody>
-      <SettingsSection
-        title={tr('Search folders')}
-        note={tr('Search includes subfolders. Select a mounted volume or add a folder.')}
-      >
-        <Each of={choices()} key={(path: string) => path}>
-          {(entry) => (
-            <SettingsSwitch
-              label={entry() === '~' ? tr('Other personal files') : entry()}
-              status={status(entry())}
-              checked={settings.roots()?.includes(entry()) ?? false}
-              disabled={settings.roots() === null}
-              onPress={() => settings.toggle(entry())}
+      <SettingsAnchor id="search-folders">
+        <SettingsSection
+          title={tr('Search folders')}
+          note={tr('Search includes subfolders. Select a mounted volume or add a folder.')}
+        >
+          <Each of={choices()} key={(path: string) => path}>
+            {(entry) => (
+              <SettingsSwitch
+                label={entry() === '~' ? tr('Other personal files') : entry()}
+                status={status(entry())}
+                checked={settings.roots()?.includes(entry()) ?? false}
+                disabled={settings.roots() === null}
+                onPress={() => settings.toggle(entry())}
+              />
+            )}
+          </Each>
+          <SettingsAnchor id="add-a-search-folder">
+            <SettingsRow
+              label={tr('Add a search folder')}
+              trailing={
+                <SettingsButton
+                  label={tr('Choose…')}
+                  disabled={choosing() || settings.roots() === null}
+                  onPress={() => void choose()}
+                />
+              }
             />
-          )}
-        </Each>
-        <SettingsRow
-          label={tr('Add a search folder')}
-          trailing={
-            <SettingsButton
-              label={tr('Choose…')}
-              disabled={choosing() || settings.roots() === null}
-              onPress={() => void choose()}
-            />
-          }
-        />
-      </SettingsSection>
+          </SettingsAnchor>
+        </SettingsSection>
+      </SettingsAnchor>
       <If when={settings.failure() !== null}>
         <SettingsProblem
           message={renderText(

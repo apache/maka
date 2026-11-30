@@ -30,6 +30,8 @@ import {
   untracked,
   View,
   windowSize,
+  type InputRef,
+  type ViewRef,
   type Signal,
   type JSX,
 } from 'nsh';
@@ -56,7 +58,19 @@ import { controlsRight, ownTitleBar, PANEL_INSET, TITLE_BAR_HEIGHT, windowDrag }
 import { InlineCallout } from './Feedback';
 import { hasOpenModalSurface } from './ModalDialog';
 import { toast } from './toastStore';
-import { SettingsButton, settingsGutter, settingsInset } from './SettingsPage';
+import { SettingsAnchorProvider, type AnchorRequest } from './SettingsAnchor';
+import { filterSettings, type SearchDestination } from './settingsSearch';
+import {
+  SettingsSearch,
+  SettingsButton,
+  SettingsDraftFocusProvider,
+  SettingsWideProvider,
+  settingsColumnStyle,
+  settingsColumnWidth,
+  settingsGutter,
+  settingsInset,
+  settingsWideColumnWidth,
+} from './SettingsPage';
 import {
   C,
   compact,
@@ -71,7 +85,20 @@ import {
   textTooltip,
 } from './ui';
 
-type Registration = { key: string; value: SettingsPageNavigation };
+const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
+  general: 'settings',
+  connections: 'cpu',
+  subagents: 'children',
+  skills: 'book',
+  mcp: 'link',
+  'web-search': 'search',
+  network: 'globe',
+  'remote-access': 'inspector',
+  plugins: 'app',
+  marketplace: 'archive',
+  [quickToolsSettings]: 'command',
+};
+type Registration = { key: string; value: SettingsPageNavigation<JSX.Element> };
 type BackAction = { key: string | null; navigation: string | null };
 const matches = (item: UiContributionRef, route: SettingsRoute | null) =>
   route !== null && item.id === route.id && sameValue(item.instance.instance, route.instance);
@@ -101,7 +128,15 @@ export function ModelSettings(props: {
           sameValue(tool.instance.instance, item.instance.instance),
       );
   const pages = computed(() => {
-    const shown = runtime.settings().filter((item) => !quickTool(item));
+    const shown = runtime
+      .settings()
+      .filter(
+        (item) =>
+          !quickTool(item) &&
+          (item.id !== 'system-permissions' ||
+            !sameValue(item.instance.instance, props.context.instance) ||
+            (platform.os === 'macos' && platform.idiom !== 'terminal')),
+      );
     return [
       ...shown.filter((item) => item.id !== quickToolsSettings),
       ...shown.filter((item) => item.id === quickToolsSettings),
@@ -124,6 +159,7 @@ export function ModelSettings(props: {
   });
   // The page may hold the exit behind a prompt, so the request is checked again when it runs.
   const leave = (next: () => void) => {
+    if (hasOpenModalSurface()) return;
     const current = page();
     if (current?.leave) current.leave(next);
     else next();
@@ -142,9 +178,137 @@ export function ModelSettings(props: {
         operations.error.set('');
         operations.notice.set('');
       }
+      anchor.set(null);
+      pending.set(null);
       props.route.set({ instance: target.instance.instance, id: target.id });
     });
   };
+  const query = signal('');
+  const composing = signal(false);
+  const field = signal<InputRef | null>(null);
+  const cursor = signal(0);
+  const pending = signal<SearchDestination | null>(null);
+  const anchor = signal<AnchorRequest | null>(null);
+  const highlight = (id: string) => anchor.set({ id, finish: () => anchor.set(null) });
+  const resultNodes = new Map<string, ViewRef>();
+  const catalog = computed(() =>
+    pages().flatMap((item) => {
+      const title = contributionTitle(item);
+      const declared = item.declaration;
+      const names =
+        declared.kind === 'settings'
+          ? [
+              declared.title.fallback,
+              ...Object.values(declared.title.translations ?? {}).filter(
+                (name): name is string => typeof name === 'string',
+              ),
+            ]
+          : [];
+      const root = { page: item.key, id: null, title, group: '', keywords: [item.id, ...names] };
+      return [
+        root,
+        ...(runtime.settingsSearch?.(item) ?? []).map((child) => ({
+          ...child,
+          page: item.key,
+          group: child.group ?? title,
+          keywords: [...child.keywords, ...names],
+        })),
+      ];
+    }),
+  );
+  const results = computed(() => (query().trim() ? filterSettings(catalog(), query()) : []));
+  const resultKey = (row: SearchDestination) => JSON.stringify([row.page, row.id]);
+  const activeResult = () => results()[Math.min(cursor(), results().length - 1)];
+  const clearSearch = () => {
+    query.set('');
+    cursor.set(0);
+    field()?.blur();
+  };
+  const jump = (row: SearchDestination | undefined) => {
+    if (!row || busy() || composing() || hasOpenModalSurface()) return;
+    const from = contributed()?.key;
+    clearSearch();
+    leave(() => {
+      const target = pages().find((item) => item.key === row.page);
+      if (!alive || busy() || !target || contributed()?.key !== from) return;
+      anchor.set(null);
+      props.route.set({ instance: target.instance.instance, id: target.id });
+      pending.set(row);
+    });
+  };
+  effect(() => {
+    const row = pending();
+    const registration = navigation();
+    if (!row || contributed()?.key !== row.page || registration?.key !== row.page) return;
+    untracked(() => {
+      pending.set(null);
+      if (registration.value.nested()) registration.value.returnToRoot?.();
+      const id =
+        row.id === null
+          ? null
+          : registration.value.revealTarget
+            ? registration.value.revealTarget(row.id)
+            : row.id;
+      if (id) highlight(id);
+    });
+  });
+  effect(() => {
+    const node = field();
+    if (!node || composing() || hasOpenModalSurface() || page()?.recording?.()) return;
+    cleanup(keymap.bind('mod+f', () => node.focus(), { when: 'always' }));
+    const move = (delta: number) => {
+      cursor.set(Math.max(0, Math.min(results().length - 1, cursor() + delta)));
+      const row = activeResult();
+      if (row) resultNodes.get(resultKey(row))?.reveal({ vertical: 'nearest' });
+    };
+    for (const [key, delta] of [
+      ['up', -1],
+      ['down', 1],
+    ] as const)
+      cleanup(keymap.bind(key, () => move(delta), { within: node, when: 'always', repeat: true }));
+    cleanup(keymap.bind('escape', clearSearch, { within: node, when: 'always' }));
+  });
+  const searchBox = () => (
+    <View style={{ paddingHorizontal: 8, gap: 2 }}>
+      <SettingsSearch
+        label={tr('Search settings')}
+        composing={composing.set}
+        value={query()}
+        ref={(node) => field.set(node)}
+        change={(value) => {
+          cursor.set(0);
+          query.set(value);
+        }}
+        onSubmit={() => jump(activeResult())}
+      />
+      <If when={Boolean(query().trim())}>
+        <Scroll style={{ maxHeight: 180, flexShrink: 1 }}>
+          <Each of={results()} key={resultKey}>
+            {(row) => (
+              <Button
+                ref={(node) => {
+                  const key = resultKey(row());
+                  resultNodes.set(key, node);
+                  cleanup(() => resultNodes.delete(key));
+                }}
+                selected={activeResult() === row()}
+                selectedStyle={{ backgroundColor: C.raised }}
+                onPress={() => jump(row())}
+                style={{ padding: 6 }}
+              >
+                <Text style={{ color: C.text }}>
+                  {[row().group, row().title].filter(Boolean).join(' › ')}
+                </Text>
+              </Button>
+            )}
+          </Each>
+          <If when={!results().length}>
+            <Text style={{ color: C.muted }}>{tr('No matching settings')}</Text>
+          </If>
+        </Scroll>
+      </If>
+    </View>
+  );
   let seenNavigation = props.input.navigation?.() ?? 0;
   effect(() => {
     const next = props.input.navigation?.() ?? 0;
@@ -207,7 +371,7 @@ export function ModelSettings(props: {
       }),
     );
   });
-  const input = (contribution: UiContributionRef): SettingsPageInput => ({
+  const input = (contribution: UiContributionRef): SettingsPageInput<JSX.Element> => ({
     settings: {
       attach(value) {
         const registration = { key: contribution.key, value };
@@ -300,6 +464,10 @@ export function ModelSettings(props: {
           })}
           style={{
             ...controlStyle(),
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'flex-start',
+            gap: 8,
             ...(terminal
               ? { minHeight: 16, paddingHorizontal: 8, paddingVertical: 0, borderRadius: 0 }
               : { paddingHorizontal: rail() ? 8 : 12, paddingVertical: 6 }),
@@ -310,9 +478,16 @@ export function ModelSettings(props: {
           focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
+          <Icon
+            name={Object.hasOwn(sectionIcons, item().id) ? sectionIcons[item().id]! : 'settings'}
+            size={16}
+            color={contributed()?.key === item().key ? C.text : C.secondary}
+          />
           <Text
             style={[
               {
+                minWidth: 0,
+                flexShrink: 1,
                 ...captionTextStyle,
                 lineHeight: terminal ? 16 : 20,
                 fontWeight: contributed()?.key === item().key ? '500' : undefined,
@@ -358,12 +533,20 @@ export function ModelSettings(props: {
       </View>
     );
   };
-  const headerPaddingRight = () =>
-    terminal
-      ? 0
-      : rail()
-        ? Math.max(settingsGutter, controlsRight(true) - PANEL_INSET)
-        : settingsGutter;
+  const wide = signal(false);
+  const panelWidth = signal(0);
+  const columnMaxWidth = () => (wide() ? settingsWideColumnWidth : settingsColumnWidth);
+  // Keep the header centered on the same axis as the body while keeping long titles
+  // and trailing actions clear of Windows/Linux window controls at medium widths.
+  const headerPaddingRight = () => {
+    if (terminal) return 0;
+    if (!rail()) return settingsGutter;
+    const clearance = controlsRight(true) - PANEL_INSET;
+    if (clearance <= 0) return settingsGutter;
+    const width = panelWidth();
+    const sideMargin = width > 0 ? Math.max(0, (width - columnMaxWidth()) / 2) : 0;
+    return settingsGutter + Math.max(0, clearance - sideMargin - settingsGutter);
+  };
   return (
     <View
       style={{
@@ -384,6 +567,7 @@ export function ModelSettings(props: {
             }}
           >
             {narrowBackBar()}
+            {!terminal ? searchBox() : null}
             <View
               style={{
                 flexDirection: 'row',
@@ -398,6 +582,7 @@ export function ModelSettings(props: {
               {terminal ? backToApp(false) : null}
               {sectionButtons()}
             </View>
+            {terminal ? searchBox() : null}
           </View>
         }
       >
@@ -424,6 +609,7 @@ export function ModelSettings(props: {
           >
             {backToApp(true)}
           </View>
+          {searchBox()}
           <Scroll
             style={{ flex: 1, minHeight: 0 }}
             contentStyle={{
@@ -437,6 +623,9 @@ export function ModelSettings(props: {
         </View>
       </If>
       <View
+        onLayout={({ bounds: { size } }) => {
+          if (panelWidth() !== size.width) panelWidth.set(size.width);
+        }}
         style={{
           flex: 1,
           minWidth: 0,
@@ -450,58 +639,62 @@ export function ModelSettings(props: {
           overflow: 'hidden',
         }}
       >
-        <View
-          desktop={rail() ? windowDrag : undefined}
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 8,
-            minHeight: terminal ? 16 : rail() ? 56 : 48,
-            paddingLeft: settingsGutter + settingsInset,
-            paddingRight: headerPaddingRight(),
-          }}
-        >
-          <If when={page()?.nested() ?? false}>
-            <Button
-              disabled={busy()}
-              accessibilityLabel={page()?.backLabel?.() ?? tr('Back')}
-              tooltip={textTooltip(() => tr('Back'))}
-              onPress={inputAction(back, backAction())}
-              style={{
-                ...iconButton(),
-                marginLeft: terminal ? 0 : -8,
-              }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Icon name="back" color={C.secondary} />
-            </Button>
-          </If>
-          <Text
-            role="header"
-            style={[
-              {
-                flex: 1,
-                minWidth: 0,
-                color: C.text,
-                fontWeight: '600',
-                fontSize: 18,
-                lineHeight: terminal ? 16 : 24,
-              },
-              { numberOfLines: 1, textOverflow: 'ellipsis' },
-            ]}
+        <View desktop={rail() ? windowDrag : undefined}>
+          <View
+            style={{
+              width: '100%',
+              ...(terminal ? {} : { maxWidth: columnMaxWidth(), alignSelf: 'center' as const }),
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              minHeight: terminal ? 16 : rail() ? 56 : 48,
+              paddingLeft: settingsGutter + settingsInset,
+              paddingRight: headerPaddingRight(),
+            }}
           >
-            {title()}
-          </Text>
-          <If when={action()}>
-            <SettingsButton
-              label={action()!.label}
-              disabled={operations.busy() || busy() || action()!.disabled}
-              onPress={() => action()?.run()}
-            />
-          </If>
+            <If when={page()?.nested() ?? false}>
+              <Button
+                disabled={busy()}
+                accessibilityLabel={page()?.backLabel?.() ?? tr('Back')}
+                tooltip={textTooltip(() => tr('Back'))}
+                onPress={inputAction(back, backAction())}
+                style={{
+                  ...iconButton(),
+                  marginLeft: terminal ? 0 : -8,
+                }}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
+                focusStyle={quietFocusStyle()}
+                disabledStyle={controlDisabledStyle}
+              >
+                <Icon name="back" color={C.secondary} />
+              </Button>
+            </If>
+            {page()?.titleIcon?.()}
+            <Text
+              role="header"
+              style={[
+                {
+                  flex: 1,
+                  minWidth: 0,
+                  color: C.text,
+                  fontWeight: '600',
+                  fontSize: 18,
+                  lineHeight: terminal ? 16 : 24,
+                },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {title()}
+            </Text>
+            <If when={action()}>
+              <SettingsButton
+                label={action()!.label}
+                disabled={operations.busy() || busy() || action()!.disabled}
+                onPress={() => action()?.run()}
+              />
+            </If>
+          </View>
         </View>
         <If
           when={
@@ -511,8 +704,7 @@ export function ModelSettings(props: {
         >
           <View
             style={{
-              paddingLeft: settingsGutter + settingsInset,
-              paddingRight: settingsGutter,
+              ...settingsColumnStyle(wide()),
               paddingBottom: terminal ? 0 : 8,
             }}
           >
@@ -527,7 +719,15 @@ export function ModelSettings(props: {
         </If>
         <View style={{ flex: 1, minHeight: 0 }}>
           <Each of={contributed() ? [contributed()!] : []} key={(item) => item.key}>
-            {(item) => runtime.render(item(), { sessionId: null, input: input(item()) })}
+            {(item) => (
+              <SettingsWideProvider value={wide.set}>
+                <SettingsAnchorProvider value={() => anchor()}>
+                  <SettingsDraftFocusProvider value={{}}>
+                    {runtime.render(item(), { sessionId: null, input: input(item()) })}
+                  </SettingsDraftFocusProvider>
+                </SettingsAnchorProvider>
+              </SettingsWideProvider>
+            )}
           </Each>
         </View>
       </View>

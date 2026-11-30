@@ -49,14 +49,18 @@ pub(super) fn resolve(
 }
 
 fn subtract_budget(limit: u64, options: &Value) -> Result<u64, Error> {
-    let thinking = &options["anthropic"]["thinking"];
-    let fixed = if thinking["type"] == "enabled" {
-        thinking["budgetTokens"].as_u64().unwrap_or(0)
-    } else {
-        0
-    };
     limit
-        .checked_sub(fixed)
+        .checked_sub(fixed_thinking_tokens(options))
         .filter(|limit| *limit > 0)
         .ok_or(Error::InsufficientOutputBudget)
+}
+
+/// The Anthropic encoder adds this reserve to the requested reply tokens.
+pub fn fixed_thinking_tokens(options: &Value) -> u64 {
+    let thinking = &options["anthropic"]["thinking"];
+    if thinking["type"] == "enabled" {
+        thinking["budgetTokens"].as_u64().unwrap_or(1024)
+    } else {
+        0
+    }
 }

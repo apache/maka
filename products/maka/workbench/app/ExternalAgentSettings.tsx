@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { SettingsAnchor } from './SettingsAnchor';
+import { BrandIcon } from './BrandIcon';
 import { inputAction } from 'nsh';
 import type { AgentExternalRuntime } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
@@ -27,7 +29,6 @@ import {
   SettingsBody,
   SettingsButton,
   SettingsLede,
-  SettingsMonogram,
   SettingsProblem,
   SettingsSection,
   SettingsSwitch,
@@ -100,55 +101,59 @@ export function ExternalAgentSection(props: { owner: ExternalAgentSettingsOwner;
   return (
     <>
       <If when={filtered().length > 0}>
-        <SettingsSection
-          title={tr('External agents')}
-          trailing={
-            <If when={owner.runtimes().some((runtime) => runtime.enabled)}>
-              <SettingsButton
-                label={tr('Refresh')}
-                tone="quiet"
-                disabled={owner.disabled() || owner.checking()}
-                onPress={inputAction(owner.reload, owner.action())}
-              />
-            </If>
-          }
-        >
-          <Each of={filtered()} key={(runtime) => runtime.id}>
-            {(runtime) => (
-              <SettingsSwitch
-                label={runtime().name}
-                tone={runtime().enabled ? undefined : 'muted'}
-                leading={<SettingsMonogram name={runtime().name} muted={!runtime().enabled} />}
-                description={runtimeDescription(owner, runtime().id, runtime().enabled)}
-                status={
-                  runtime().enabled && owner.status(runtime().id)
-                    ? (attention(owner.status(runtime().id)!) ?? undefined)
-                    : undefined
-                }
-                detail={
-                  <>
-                    <If when={runtime().enabled && owner.checking() && !owner.status(runtime().id)}>
-                      <InlineSkeletonLine width={148} label={tr('Checking external agents…')} />
-                    </If>
-                    <If when={runtime().enabled && runtime().usageLimits}>
-                      <UsageLimits target={() => ({ kind: 'external', runtime: runtime().id })} />
-                    </If>
-                  </>
-                }
-                checked={runtime().enabled}
-                disabled={owner.disabled()}
-                onPress={
-                  runtime().enabled
-                    ? inputAction(owner.disable, { ...owner.action(), runtime: runtime().id })
-                    : inputAction(owner.requestEnable, {
-                        ...owner.action(),
-                        runtime: runtime().id,
-                      })
-                }
-              />
-            )}
-          </Each>
-        </SettingsSection>
+        <SettingsAnchor id="external-agents">
+          <SettingsSection
+            title={tr('External agents')}
+            trailing={
+              <If when={owner.runtimes().some((runtime) => runtime.enabled)}>
+                <SettingsButton
+                  label={tr('Refresh')}
+                  tone="quiet"
+                  disabled={owner.disabled() || owner.checking()}
+                  onPress={inputAction(owner.reload, owner.action())}
+                />
+              </If>
+            }
+          >
+            <Each of={filtered()} key={(runtime) => runtime.id}>
+              {(runtime) => (
+                <SettingsSwitch
+                  label={runtime().name}
+                  tone={runtime().enabled ? undefined : 'muted'}
+                  leading={<BrandIcon agent id={runtime().id} muted={!runtime().enabled} />}
+                  description={runtimeDescription(owner, runtime().id, runtime().enabled)}
+                  status={
+                    runtime().enabled && owner.status(runtime().id)
+                      ? (attention(owner.status(runtime().id)!) ?? undefined)
+                      : undefined
+                  }
+                  detail={
+                    <>
+                      <If
+                        when={runtime().enabled && owner.checking() && !owner.status(runtime().id)}
+                      >
+                        <InlineSkeletonLine width={148} label={tr('Checking external agents…')} />
+                      </If>
+                      <If when={runtime().enabled && runtime().usageLimits}>
+                        <UsageLimits target={() => ({ kind: 'external', runtime: runtime().id })} />
+                      </If>
+                    </>
+                  }
+                  checked={runtime().enabled}
+                  disabled={owner.disabled()}
+                  onPress={
+                    runtime().enabled
+                      ? inputAction(owner.disable, { ...owner.action(), runtime: runtime().id })
+                      : inputAction(owner.requestEnable, {
+                          ...owner.action(),
+                          runtime: runtime().id,
+                        })
+                  }
+                />
+              )}
+            </Each>
+          </SettingsSection>
+        </SettingsAnchor>
       </If>
       <If when={owner.loading() && !owner.basis()}>
         <SettingsSkeleton padded={false} rows={2} label={tr('Checking external agents…')} />
