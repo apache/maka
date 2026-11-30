@@ -67,6 +67,7 @@ import {
 } from '../../../products/maka/workbench/app/pluginSettingsState';
 import { createSettingsOperations } from '../../../products/maka/workbench/app/settingsOperations';
 import { tr } from '../../../products/maka/workbench/app/locale';
+import { providerVendorTitle } from '../../../products/maka/workbench/app/providerCatalog';
 import { providerLabel } from '../../../products/maka/workbench/app/settingsLabels';
 import { appearance, initializeAppearance } from '../../../products/maka/workbench/app/appearance';
 import {
@@ -168,7 +169,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     context,
     restored?.plugins,
   );
-  const externalAgents = createExternalAgentSettings(host, operations, active('connections'));
+  const externalAgents = createExternalAgentSettings(
+    host,
+    operations,
+    active('connections'),
+    () => {
+      if (connections.page() !== 'connections') connections.reset();
+    },
+  );
   const modelsOwner: PageOwner = {
     activate() {
       connections.activate();
@@ -474,6 +482,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               ),
               title: () => {
                 if (externalAgents.confirmation()) return externalAgents.title();
+                if (connections.signInConfirmation()) return tr('ChatGPT sign-in');
                 const editor = connections.editor();
                 const model = connections.model();
                 switch (connections.page()) {
@@ -484,7 +493,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                   case 'connection':
                     return (
                       editor?.baseline?.name ??
-                      providerLabel(editor?.provider.descriptor.label ?? '')
+                      (editor
+                        ? (providerVendorTitle(editor.provider.identity) ??
+                          providerLabel(editor.provider.descriptor.label))
+                        : '')
                     );
                   case 'advanced':
                     return tr('Advanced');
@@ -495,14 +507,19 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 }
               },
               action: () =>
-                connections.page() === 'connections' && !externalAgents.confirmation()
+                connections.page() === 'connections' &&
+                !connections.signInConfirmation() &&
+                !externalAgents.confirmation()
                   ? {
                       label: tr('Add connection'),
                       run: connections.newConnection,
-                      disabled: connections.loading(),
+                      disabled: connections.loading() || connections.openingProvider() !== null,
                     }
                   : null,
-              nested: () => connections.page() !== 'connections' || !!externalAgents.confirmation(),
+              nested: () =>
+                connections.page() !== 'connections' ||
+                !!connections.signInConfirmation() ||
+                !!externalAgents.confirmation(),
               navigation: modelsOwner.navigation,
               back: modelsOwner.back,
               returnToRoot: () => connections.reset(),

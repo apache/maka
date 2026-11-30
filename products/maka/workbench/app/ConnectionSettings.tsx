@@ -19,18 +19,20 @@
 
 import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
-import { computed, inputAction } from 'nsh';
+import { computed, inputAction, signal } from 'nsh';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import { settingsModelKey, type ModelSettingsOwner } from './settings';
 import { ConnectionAdvanced, ConnectionForm } from './ConnectionForm';
 import { ExternalAgentConfirmation, ExternalAgentSection } from './ExternalAgentSettings';
-import { ProviderPicker } from './ProviderPicker';
+import { CatalogProviderRow, ProviderPicker } from './ProviderPicker';
 import { ConnectionModel } from './ConnectionModel';
 import { SettingsSkeleton } from './Loading';
-import { tr } from './locale';
+import { currentLocale, tr } from './locale';
+import { popularCatalogEntries } from './providerCatalog';
 import { UsageLimits } from './UsageLimits';
 import {
   SettingsBody,
+  SettingsButton,
   SettingsConfirm,
   SettingsDiscard,
   SettingsLede,
@@ -39,7 +41,9 @@ import {
   SettingsSearch,
   SettingsSection,
   SettingsSelect,
+  SettingsSwitch,
 } from './SettingsPage';
+import { sameValue } from '../../../../plugins/shared/value';
 
 export function ConnectionSettings(props: {
   owner: ModelSettingsOwner;
@@ -51,20 +55,22 @@ export function ConnectionSettings(props: {
       when={!props.externalAgents?.confirmation()}
       else={<ExternalAgentConfirmation owner={props.externalAgents!} />}
     >
-      <If when={owner.page() === 'connections'}>
-        <ConnectionList owner={owner} externalAgents={props.externalAgents} />
-      </If>
-      <If when={owner.page() === 'providers'}>
-        <ProviderPicker owner={owner} />
-      </If>
-      <If when={owner.page() === 'connection' && owner.editor()}>
-        <ConnectionForm settings={owner} />
-      </If>
-      <If when={owner.page() === 'advanced' && owner.editor()}>
-        <ConnectionAdvanced settings={owner} />
-      </If>
-      <If when={owner.page() === 'model' && owner.editor() && owner.model()}>
-        <ConnectionModel settings={owner} />
+      <If when={!owner.signInConfirmation()} else={<SignInRiskConfirmation owner={owner} />}>
+        <If when={owner.page() === 'connections'}>
+          <ConnectionList owner={owner} externalAgents={props.externalAgents} />
+        </If>
+        <If when={owner.page() === 'providers'}>
+          <ProviderPicker owner={owner} externalAgents={props.externalAgents} />
+        </If>
+        <If when={owner.page() === 'connection' && owner.editor()}>
+          <ConnectionForm settings={owner} externalAgents={props.externalAgents} />
+        </If>
+        <If when={owner.page() === 'advanced' && owner.editor()}>
+          <ConnectionAdvanced settings={owner} />
+        </If>
+        <If when={owner.page() === 'model' && owner.editor() && owner.model()}>
+          <ConnectionModel settings={owner} />
+        </If>
       </If>
       <If when={owner.confirmation() && !owner.discardTarget()}>
         <Removal owner={owner} />
@@ -81,7 +87,11 @@ function ConnectionList(props: {
   externalAgents?: ExternalAgentSettingsOwner;
 }) {
   const owner = props.owner;
-  const unavailable = () => owner.busy() || !owner.pendingKnown() || owner.pending().length > 0;
+  const unavailable = () =>
+    owner.busy() ||
+    !owner.pendingKnown() ||
+    owner.pending().length > 0 ||
+    owner.openingProvider() !== null;
   const current = () => {
     const model = owner.defaultModel();
     return model?.kind === 'ready'
@@ -111,17 +121,36 @@ function ConnectionList(props: {
       <BrandIcon id={providerByModel().get(value) ?? ''} size={16} />
     </If>
   );
-  const empty = () =>
+  const noConnections = () =>
     !owner.loading() &&
-    !props.externalAgents?.loading() &&
     !owner.connectionsFailed() &&
     !owner.connections().length &&
-    !props.externalAgents?.runtimes().some((runtime) => runtime.enabled) &&
     !owner.connectionQuery().trim();
+  const empty = () =>
+    noConnections() &&
+    !props.externalAgents?.loading() &&
+    !props.externalAgents?.runtimes().some((r) => r.enabled);
+  const popular = computed(() =>
+    popularCatalogEntries(owner.providers(), currentLocale(), props.externalAgents?.runtimes()),
+  );
   return (
     <SettingsBody>
       <If when={empty()}>
         <SettingsLede>{tr('Add your first connection, then fetch or add a model.')}</SettingsLede>
+        <If when={popular().length > 0}>
+          <SettingsSection title={tr('Popular')}>
+            <Each of={popular()} key={(e) => e.id}>
+              {(e) => (
+                <CatalogProviderRow
+                  e={e()}
+                  opening={e().variants.some((v) => sameValue(v.identity, owner.openingProvider()))}
+                  disabled={unavailable()}
+                  onPress={inputAction(owner.chooseProvider, e().defaultProvider.identity)}
+                />
+              )}
+            </Each>
+          </SettingsSection>
+        </If>
       </If>
       <If when={owner.connections().length > 0}>
         <SettingsSection>
@@ -276,5 +305,47 @@ function Removal(props: { owner: ModelSettingsOwner }) {
       onConfirm={inputAction(owner.remove, owner.removalAction())}
       onCancel={inputAction(owner.cancelRemoval, owner.removalAction())}
     />
+  );
+}
+
+function SignInRiskConfirmation(props: { owner: ModelSettingsOwner }) {
+  const o = props.owner;
+  const dis = () => o.busy() || o.loading() || !o.pendingKnown() || o.pending().length > 0;
+  const ack = signal(false);
+  const submit = () =>
+    !o.editor()?.baseline || o.dirty() ? tr('Save and sign in') : tr('Sign in with ChatGPT');
+  const risk = tr(
+    'This uses personal subscription OAuth rather than the official API, which may trigger rate limits or account restrictions under provider terms. Use an API key for production or heavy workloads.',
+  );
+  return (
+    <SettingsBody
+      accessibilityLabel={tr('ChatGPT sign-in')}
+      footer={
+        <>
+          <SettingsButton
+            label={tr('Cancel')}
+            tone="quiet"
+            disabled={dis()}
+            onPress={inputAction(o.cancelSignIn, o.action())}
+          />
+          <SettingsButton
+            label={submit()}
+            tone="primary"
+            disabled={dis() || !ack()}
+            onPress={inputAction(o.confirmSignIn, o.action())}
+          />
+        </>
+      }
+    >
+      <SettingsLede>{risk}</SettingsLede>
+      <SettingsSection>
+        <SettingsSwitch
+          label={tr('I understand the account risk')}
+          checked={ack()}
+          disabled={dis()}
+          onPress={() => !dis() && ack.set(!ack())}
+        />
+      </SettingsSection>
+    </SettingsBody>
   );
 }

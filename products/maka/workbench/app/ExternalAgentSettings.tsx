@@ -81,31 +81,37 @@ function runtimeDescription(owner: ExternalAgentSettingsOwner, id: string, enabl
   return version || undefined;
 }
 
-export function ExternalAgentSection(props: { owner: ExternalAgentSettingsOwner; query: string }) {
+export function ExternalAgentSection(props: {
+  owner: ExternalAgentSettingsOwner;
+  query: string;
+  runtimeId?: string;
+}) {
   const owner = props.owner;
   const unavailable = () => {
     const state = owner.catalog()?.state;
     return owner.failure() ?? (state?.kind === 'unavailable' ? state.message : null);
   };
   const filtered = () => {
+    if (props.runtimeId) return owner.runtimes().filter((item) => item.id === props.runtimeId);
+    const enabled = owner.runtimes().filter((item) => item.enabled);
     const query = props.query.trim().toLowerCase();
     return query
-      ? owner
-          .runtimes()
-          .filter(
-            (item) =>
-              item.name.toLowerCase().includes(query) || item.id.toLowerCase().includes(query),
-          )
-      : owner.runtimes();
+      ? enabled.filter(
+          (item) =>
+            item.name.toLowerCase().includes(query) || item.id.toLowerCase().includes(query),
+        )
+      : enabled;
   };
   return (
     <>
       <If when={filtered().length > 0}>
-        <SettingsAnchor id="external-agents">
+        <SettingsAnchor
+          id={props.runtimeId ? `external-agent-${props.runtimeId}` : 'external-agents'}
+        >
           <SettingsSection
-            title={tr('External agents')}
+            title={props.runtimeId ? undefined : tr('External agents')}
             trailing={
-              <If when={owner.runtimes().some((runtime) => runtime.enabled)}>
+              <If when={!props.runtimeId && owner.runtimes().some((runtime) => runtime.enabled)}>
                 <SettingsButton
                   label={tr('Refresh')}
                   tone="quiet"
@@ -156,15 +162,19 @@ export function ExternalAgentSection(props: { owner: ExternalAgentSettingsOwner;
         </SettingsAnchor>
       </If>
       <If when={owner.loading() && !owner.basis()}>
-        <SettingsSkeleton padded={false} rows={2} label={tr('Checking external agents…')} />
+        <SettingsSkeleton
+          padded={false}
+          rows={props.runtimeId ? 1 : 2}
+          label={tr('Checking external agents…')}
+        />
       </If>
-      <If when={unavailable()}>
+      <If when={!props.runtimeId && unavailable()}>
         <SettingsProblem
           message={unavailable()!}
           retry={inputAction(owner.reload, owner.action())}
         />
       </If>
-      <If when={!owner.loading() && !owner.basis() && !unavailable()}>
+      <If when={!props.runtimeId && !owner.loading() && !owner.basis() && !unavailable()}>
         <SettingsProblem retry={inputAction(owner.reloadConflict, owner.action())} />
       </If>
     </>

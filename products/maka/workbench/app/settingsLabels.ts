@@ -26,6 +26,8 @@ export function providerLabel(label: string): string {
     case 'Responses':
     case 'Anthropic Messages':
       return tr(label);
+    case 'MiniMax 中国站':
+      return tr('{provider} (China)', { provider: 'MiniMax' });
     default:
       return label.endsWith(' (China)')
         ? tr('{provider} (China)', { provider: label.slice(0, -8) })

@@ -17,12 +17,35 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, inputAction, signal, Text, View } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  inputAction,
+  platform,
+  reduceMotion,
+  signal,
+  Text,
+  View,
+} from 'nsh';
+import { Tab, Tabs } from 'nsh/base';
 import type { CredentialStatus } from '../../../../packages/plugin-sdk/src/generated/runtime';
+import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import type { ModelSettingsOwner } from './settings';
 import { ConnectionLogin } from './ConnectionLogin';
+import { ExternalAgentSection } from './ExternalAgentSettings';
+import { InlineCallout } from './Feedback';
 import { useHost } from './host';
 import { tr } from './locale';
+import {
+  providerExternalRuntimeId,
+  providerIdentityKey,
+  providerIdentityKeyFromIdentity,
+  providerVendorMode,
+  providerVendorVariants,
+  requiresSubscriptionRiskAck,
+  variantOptionLabel,
+} from './providerCatalog';
 import {
   RowLine,
   SettingsBody,
@@ -31,17 +54,184 @@ import {
   SettingsRow,
   SettingsSearch,
   SettingsSection,
+  SettingsSelect,
   SettingsSwitch,
   SettingsSwitchControl,
   SettingsTextArea,
   settingsInset,
 } from './SettingsPage';
-import { C, captionTextStyle } from './ui';
+import { C, captionTextStyle, isDark, menuDetailTextStyle, quietFocusStyle, radius } from './ui';
 
 const blocked = (owner: ModelSettingsOwner) =>
-  owner.busy() || owner.loading() || !owner.pendingKnown() || owner.pending().length > 0;
+  owner.busy() ||
+  owner.loading() ||
+  owner.openingProvider() !== null ||
+  !owner.pendingKnown() ||
+  owner.pending().length > 0;
 
-export function ConnectionForm(props: { settings: ModelSettingsOwner }) {
+function VariantMethodSwitch(props: {
+  choices: Array<{ value: string; title: string }>;
+  value: string;
+  disabled: boolean;
+  onChange: (key: string) => void;
+}) {
+  if (platform.idiom === 'terminal')
+    return (
+      <SettingsSelect
+        label={tr('Connection method')}
+        value={props.value}
+        choices={props.choices}
+        disabled={props.disabled}
+        change={props.onChange}
+      />
+    );
+  const r6 = radius(6);
+  const bg = (sel: boolean, d: string, l: string) => (sel ? 'transparent' : isDark() ? d : l);
+  return (
+    <SettingsRow
+      label={tr('Connection method')}
+      trailing={
+        <Tabs
+          orientation="horizontal"
+          accessibilityLabel={tr('Connection method')}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            padding: 2,
+            gap: 2,
+            borderRadius: radius(8),
+            backgroundColor: isDark() ? C.surface : C.raised,
+            opacity: props.disabled ? 0.5 : 1,
+          }}
+          indicatorStyle={{
+            top: 2,
+            bottom: 2,
+            borderRadius: r6,
+            backgroundColor: isDark() ? C.pressed : C.background,
+          }}
+        >
+          <Each of={props.choices} key={(c) => c.value}>
+            {(c) => {
+              const sel = () => props.value === c().value;
+              return (
+                <Tab
+                  selected={sel()}
+                  disabled={props.disabled}
+                  onPress={() => !props.disabled && !sel() && props.onChange(c().value)}
+                  style={{
+                    minHeight: 24,
+                    paddingHorizontal: 10,
+                    borderRadius: r6,
+                    justifyContent: 'center',
+                    transitionProperty: 'background-color',
+                    transitionDuration: reduceMotion() ? 0 : 120,
+                  }}
+                  hoverStyle={{ backgroundColor: bg(sel(), C.raised, C.surface) }}
+                  activeStyle={{ backgroundColor: bg(sel(), C.raised, C.pressed), opacity: 0.72 }}
+                  focusVisibleStyle={quietFocusStyle()}
+                >
+                  <Text
+                    style={{
+                      ...menuDetailTextStyle,
+                      fontWeight: '500',
+                      color: sel() ? C.text : C.secondary,
+                      numberOfLines: 1,
+                    }}
+                  >
+                    {c().title}
+                  </Text>
+                </Tab>
+              );
+            }}
+          </Each>
+        </Tabs>
+      }
+    />
+  );
+}
+
+function createMethodState(o: ModelSettingsOwner, externalAgents?: ExternalAgentSettingsOwner) {
+  const form = () => o.editor()!;
+  const variants = computed(() =>
+    form().baseline ? [] : providerVendorVariants(form().provider.identity, o.providers()),
+  );
+  let cachedExt: { id: string; name: string } | null = null;
+  const ext = () => {
+    const id = !form().baseline ? providerExternalRuntimeId(form().provider.identity) : null;
+    if (!id) return null;
+    const found = externalAgents?.runtimes().find((r) => r.id === id) ?? null;
+    if (found) cachedExt = { id: found.id, name: found.name };
+    else if (cachedExt?.id === id && (externalAgents?.loading() || blocked(o))) return cachedExt;
+    return found;
+  };
+  const activeExt = () => (ext() && o.selectedExternal() === ext()!.id ? ext() : null);
+  const mode = () => providerVendorMode(form().provider.identity);
+  const choices = computed(() => {
+    if (form().baseline) return [];
+    const [e, key] = [ext(), providerIdentityKeyFromIdentity(form().provider.identity)];
+    const base =
+      mode() === 'method' && variants().length > 1
+        ? variants().map((v) => ({ value: providerIdentityKey(v), title: variantOptionLabel(v) }))
+        : e
+          ? [{ value: key, title: tr('API key') }]
+          : [];
+    return e ? [...base, { value: `external:${e.id}`, title: e.name }] : base;
+  });
+  const select = (key: string) => {
+    if (key.startsWith('external:')) return o.selectExternal(key.slice(9));
+    o.selectExternal(null);
+    const t = variants().find((item) => providerIdentityKey(item) === key);
+    if (t) void o.chooseProviderVariant(t.identity);
+  };
+  const value = () =>
+    activeExt()
+      ? `external:${activeExt()!.id}`
+      : providerIdentityKeyFromIdentity(form().provider.identity);
+  return { variants, mode, activeExt, choices, value, select };
+}
+export function ConnectionForm(props: {
+  settings: ModelSettingsOwner;
+  externalAgents?: ExternalAgentSettingsOwner;
+}) {
+  const m = createMethodState(props.settings, props.externalAgents);
+  const bar = () => (
+    <SettingsSection>
+      <VariantMethodSwitch
+        choices={m.choices()}
+        value={m.value()}
+        disabled={blocked(props.settings)}
+        onChange={m.select}
+      />
+    </SettingsSection>
+  );
+  return (
+    <If
+      when={m.activeExt()}
+      else={<ConnectionStandardForm settings={props.settings} methods={m} bar={bar} />}
+    >
+      <SettingsBody footerShown={false}>
+        {bar()}
+        <InlineCallout
+          tone="warning"
+          message={m.activeExt()!.name}
+          detail={tr(
+            'This agent runs in its native full-access mode. It can read and write files, run commands and access the network outside the Maka sandbox.',
+          )}
+        />
+        <ExternalAgentSection
+          owner={props.externalAgents!}
+          query=""
+          runtimeId={m.activeExt()!.id}
+        />
+      </SettingsBody>
+    </If>
+  );
+}
+function ConnectionStandardForm(props: {
+  settings: ModelSettingsOwner;
+  methods: ReturnType<typeof createMethodState>;
+  bar: () => ReturnType<typeof SettingsSection>;
+}) {
   const owner = props.settings;
   const form = () => owner.editor()!;
   const disabled = () => blocked(owner);
@@ -52,6 +242,8 @@ export function ConnectionForm(props: { settings: ModelSettingsOwner }) {
     form().provider.descriptor.authentication.some(
       (method) => method.id === 'api-key' && !method.interactive,
     );
+  const loginPrimaryCreate = () =>
+    !form().baseline && interactive() && !keyed() && !form().provider.descriptor.anonymous;
   const canDiscover = () =>
     !disabled() &&
     !owner.dirty() &&
@@ -62,7 +254,7 @@ export function ConnectionForm(props: { settings: ModelSettingsOwner }) {
     owner.defaultTarget()?.modelId === id;
   return (
     <SettingsBody
-      footerShown={!form().baseline || owner.dirty()}
+      footerShown={!loginPrimaryCreate() && (!form().baseline || owner.dirty())}
       footer={
         <ConnectionFooter
           owner={owner}
@@ -74,10 +266,38 @@ export function ConnectionForm(props: { settings: ModelSettingsOwner }) {
         />
       }
     >
+      <If when={props.methods.choices().length > 1}>{props.bar()}</If>
       <If when={interactive()}>
+        <If when={requiresSubscriptionRiskAck(form().provider.identity)}>
+          <InlineCallout
+            tone="warning"
+            message={tr('Account restriction risk')}
+            detail={tr(
+              'This uses personal subscription OAuth rather than the official API, which may trigger rate limits or account restrictions under provider terms. Use an API key for production or heavy workloads.',
+            )}
+          />
+        </If>
         <ConnectionLogin owner={owner} disabled={disabled()} />
       </If>
       <SettingsSection>
+        <If
+          when={
+            !form().baseline &&
+            props.methods.variants().length > 1 &&
+            props.methods.mode() === 'plan'
+          }
+        >
+          <SettingsSelect
+            label={tr('Endpoint & plan')}
+            value={providerIdentityKeyFromIdentity(form().provider.identity)}
+            choices={props.methods.variants().map((variant) => ({
+              value: providerIdentityKey(variant),
+              title: variantOptionLabel(variant),
+            }))}
+            disabled={disabled()}
+            change={props.methods.select}
+          />
+        </If>
         <If when={keyed()}>
           <SettingsInput
             label={tr('API key')}
