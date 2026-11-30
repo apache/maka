@@ -168,6 +168,7 @@ export function BotReply(props: {
                                 styles={{
                                   root: { ...bodyTextStyle, color: C.text },
                                   paragraph: bodyTextStyle,
+                                  link: { color: C.accentText, textDecorationColor: C.accentText },
                                   code: { color: C.accentHover, backgroundColor: C.card },
                                 }}
                               />
