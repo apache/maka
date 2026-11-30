@@ -38,6 +38,8 @@ pub(super) struct StepPromptPrefix {
     pub control_version: u64,
     pub source: maka_agent_engine::preparation::RequestSource,
     pub input_ref: ContentRef,
+    pub baseline: Option<ContentRef>,
+    pub covered_through: u64,
     pub target_digest: String,
     pub supports_vision: bool,
     pub language: maka_agent_facts::language::Language,
@@ -55,6 +57,7 @@ impl StepPromptPrefix {
         prompt_bytes: usize,
         source: &maka_agent_engine::preparation::RequestSource,
         input_ref: &ContentRef,
+        baseline: Option<&ContentRef>,
         target_digest: &str,
         system: Option<&maka_agent_facts::execution::SystemPrompt>,
         previous_checkpoint_id: Option<&str>,
@@ -76,6 +79,7 @@ impl StepPromptPrefix {
             .saturating_add(cut_bytes(&source.cut))
             .saturating_add(cut_bytes(&source.current))
             .saturating_add(input_ref.digest.capacity())
+            .saturating_add(baseline.map_or(0, |b| b.digest.capacity()))
             .saturating_add(target_digest.len())
             .saturating_add(system_bytes)
             .saturating_add(previous_checkpoint_id.map_or(0, str::len))
@@ -133,6 +137,20 @@ pub(in crate::owner) struct ReplayCache {
     pub(super) committed_chunks: Mutex<std::collections::HashSet<ChunkKey>>,
     pub(super) launch: Mutex<Option<Box<super::PreparedStepLaunch>>>,
     pub(super) responses_confirm: Mutex<Option<(StepId, String, Vec<String>)>>,
+    #[cfg(test)]
+    pub(super) prefix_stats: Mutex<PrefixReuseStats>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::owner) struct PrefixReuseStats {
+    pub prompt_hits: usize,
+    pub prompt_misses: usize,
+    pub wire_hits: usize,
+    pub wire_misses: usize,
+    pub last_prompt_start_after: Option<u64>,
+    pub last_prompt_covered_through: Option<u64>,
+    pub fast_launch_hits: usize,
 }
 
 #[derive(Default)]
@@ -201,6 +219,9 @@ fn fact_cache_bytes(fact: &RecordedFact) -> Option<usize> {
             request.digest.capacity()
                 + adjudications.capacity() * size_of::<maka_agent_facts::durable::BlockerId>()
         }
+        Fact::ProactiveSummaryPrepared { request, .. } => request.digest.capacity(),
+        Fact::ContextCompacted { baseline } => baseline.digest.capacity(),
+        Fact::ModelInterrupted { diagnostic, .. } => diagnostic.capacity(),
         Fact::ModelAttemptAdmitted { upstream, .. } => json_heap_bytes(upstream)?,
         Fact::ModelClosed {
             diagnostic,

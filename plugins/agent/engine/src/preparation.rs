@@ -96,6 +96,35 @@ impl PromptBuilder {
     ) -> Result<Self, RunError> {
         let metadata = Self::initial_staging_bytes();
         let staged = tokio::select! {biased;_=cancellation.cancelled()=>return Err(RunError::Cancelled),staged=resources.reserve_staging(metadata)=>staged?};
+        Self::from_staged(io, resources, cancellation, staged).await
+    }
+
+    /// Try to allocate a prompt builder without blocking on staging admission.
+    /// Optional prefix-seeding paths use this so tight staging budgets never block
+    /// or self-deadlock primary request preparation.
+    pub async fn try_new(
+        io: PreparationIo,
+        resources: maka_model::ModelPreparationResources,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Self>, RunError> {
+        if cancellation.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
+        let metadata = Self::initial_staging_bytes();
+        let Some(staged) = resources.try_reserve_staging(metadata)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            Self::from_staged(io, resources, cancellation, staged).await?,
+        ))
+    }
+
+    async fn from_staged(
+        io: PreparationIo,
+        resources: maka_model::ModelPreparationResources,
+        cancellation: &CancellationToken,
+        staged: maka_model::StagedPreparation,
+    ) -> Result<Self, RunError> {
         let preparation = crate::history::preparation::RequestPreparation::new(staged);
         use crate::history::capture_arena::CaptureArena;
         let resident = CaptureArena::reserve_prefix(&preparation, &resources)?;
