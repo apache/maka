@@ -2023,6 +2023,7 @@ pub(crate) fn append(
             artifacts,
         },
         steering,
+        crate::cells::CellApprovalValidation::Check,
     )
 }
 
@@ -2200,33 +2201,44 @@ pub(crate) fn append_cell_child_admission(
             }
         }
         for approval in &consumed {
-            match crate::interactions::consume_cell_approval_with_view(
+            match crate::interactions::check_cell_approval_with_view(
                 c,
                 run,
                 &view,
                 cell_view,
                 admission.operation,
                 *approval,
-            ) {
-                Ok(()) => {}
-                Err(StoreError::InvalidTransition(reason)) => {
+            )? {
+                crate::interactions::CellApprovalDecision::Authorized => {}
+                crate::interactions::CellApprovalDecision::Refused(reason) => {
                     return Ok((
                         crate::store::CellChildAdmissionOutcome::Rejected(reason),
                         false,
                     ));
                 }
-                Err(error) => return Err(error),
             }
         }
     }
-    let (commit, changed) =
-        commit_changes(c, run, view, admission_sequence, changes, material, None)?;
+    let (commit, changed) = commit_changes(
+        c,
+        run,
+        view,
+        admission_sequence,
+        changes,
+        material,
+        None,
+        crate::cells::CellApprovalValidation::AlreadyVerified,
+    )?;
     Ok((
         crate::store::CellChildAdmissionOutcome::Committed(commit),
         changed,
     ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Canonical commit helper threads precomputed batch material, optional steering consumption, and approval validation mode"
+)]
 fn commit_changes(
     c: &Connection,
     run: RunId,
@@ -2235,6 +2247,7 @@ fn commit_changes(
     changes: &[Change],
     material: AppendMaterial<'_>,
     steering: Option<&crate::queue::Consume>,
+    cell_approval_validation: crate::cells::CellApprovalValidation,
 ) -> Result<(Commit, bool), StoreError> {
     let AppendMaterial {
         contents,
@@ -2383,7 +2396,7 @@ fn commit_changes(
             fact: change.fact.clone(),
         };
         if matches!(&recorded.fact, Fact::Cell { .. }) {
-            crate::cells::validate_event(c, &view, &recorded, changes)?;
+            crate::cells::validate_event(c, &view, &recorded, changes, cell_approval_validation)?;
         }
         view.apply(&recorded)?;
         let precomputed = precomputed_facts

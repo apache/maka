@@ -355,11 +355,18 @@ pub(super) fn project(
     project_side_tables(c, session, run, id, event, None)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CellApprovalValidation {
+    Check,
+    AlreadyVerified,
+}
+
 pub(crate) fn validate_event(
     c: &Connection,
     run_view: &crate::fold::RunView,
     recorded: &RecordedFact,
     changes: &[Change],
+    approval_validation: CellApprovalValidation,
 ) -> Result<(), StoreError> {
     let Fact::Cell { event } = &recorded.fact else {
         return Ok(());
@@ -505,14 +512,16 @@ pub(crate) fn validate_event(
                 approval,
                 ..
             } => {
-                crate::interactions::consume_cell_approval_with_view(
-                    c,
-                    recorded.run,
-                    run_view,
-                    cell_view,
-                    *operation,
-                    *approval,
-                )?;
+                if matches!(approval_validation, CellApprovalValidation::Check) {
+                    crate::interactions::consume_cell_approval_with_view(
+                        c,
+                        recorded.run,
+                        run_view,
+                        cell_view,
+                        *operation,
+                        *approval,
+                    )?;
+                }
             }
             _ => {}
         }

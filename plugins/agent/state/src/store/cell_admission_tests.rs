@@ -1170,6 +1170,90 @@ async fn narrow_child_admission_enforces_stop_quarantine_finish_takeover_approva
             CellChildAdmissionOutcome::Rejected(_)
         ));
 
+        // Missing boundary_revision in session_control.configuration is an unverifiable
+        // storage/config error and MUST propagate as Err, never as business Rejected.
+        struct DropBoundaryRevision(String);
+        impl maka_event_log::writeback::Statement for DropBoundaryRevision {
+            type Value = ();
+            type Output = ();
+            fn execute(
+                self,
+                c: &rusqlite::Connection,
+            ) -> Result<maka_event_log::writeback::Prepared<()>, StoreError> {
+                let raw: String = c.query_row(
+                    "SELECT configuration FROM session_control WHERE id = ?",
+                    [&self.0],
+                    |r| r.get(0),
+                )?;
+                let mut config: serde_json::Value = serde_json::from_str(&raw)?;
+                config.as_object_mut().unwrap().remove("boundary_revision");
+                c.execute(
+                    "UPDATE session_control SET configuration = ? WHERE id = ?",
+                    rusqlite::params![serde_json::to_string(&config)?, &self.0],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::NONE,
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        reopened_store
+            .data
+            .write(DropBoundaryRevision(session.clone()))
+            .await
+            .unwrap();
+        let missing_boundary_err = reopened_store
+            .append_cell_child_admission(
+                &reopened_claim,
+                adm2.clone(),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: op2,
+                                display: Default::default(),
+                            },
+                        },
+                        UnixMillis(30),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildApprovalConsumed {
+                                cell,
+                                operation: op2,
+                                approval: appr2,
+                            },
+                        },
+                        UnixMillis(30),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: op2,
+                            },
+                        },
+                        UnixMillis(30),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .expect_err("missing boundary_revision must propagate as Err, not Rejected");
+        assert!(
+            matches!(
+                missing_boundary_err.underlying(),
+                StoreError::InvalidTransition(msg) if msg.contains("Session permission boundary missing")
+            ),
+            "expected missing permission boundary StoreError, got {missing_boundary_err:?}"
+        );
+
         // Corrupt approval record JSON in SQLite: storage/codec failures must propagate as Err
         // rather than masquerading as business Rejected (which would persist PolicyDenied).
         struct CorruptApprovalRecord(ApprovalId);

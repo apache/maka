@@ -363,8 +363,7 @@ impl RunAccess {
         self.driver_view(true).await
     }
 
-    pub(crate) fn check_owner_live(&self) -> Result<(), String> {
-        let owner = self.owner()?;
+    fn check_owner_live_ref(owner: &Owner) -> Result<(), String> {
         if owner
             .store
             .checkpoint_execution()
@@ -378,9 +377,14 @@ impl RunAccess {
         Ok(())
     }
 
+    pub(crate) fn check_owner_live(&self) -> Result<(), String> {
+        let owner = self.owner()?;
+        Self::check_owner_live_ref(&owner)
+    }
+
     async fn driver_view(&self, allow_stopped: bool) -> Result<RunView, String> {
         let owner = self.owner()?;
-        self.check_owner_live()?;
+        Self::check_owner_live_ref(&owner)?;
         owner
             .store
             .session_for_work_async(self.custody.as_ref(), &self.execution.session_id)

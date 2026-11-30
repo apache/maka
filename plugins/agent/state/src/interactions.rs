@@ -35,8 +35,9 @@ use std::sync::Arc;
 
 pub(crate) mod sql;
 pub(crate) use sql::{
-    consume, consume_cell_approval_with_view, consume_external_approval, validate_approval,
-    validate_approval_refusal, validate_cell_approval,
+    CellApprovalDecision, check_cell_approval_with_view, consume, consume_cell_approval_with_view,
+    consume_external_approval, validate_approval, validate_approval_refusal,
+    validate_cell_approval,
 };
 
 #[expect(

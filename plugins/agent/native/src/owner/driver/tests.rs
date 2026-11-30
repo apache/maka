@@ -4035,20 +4035,39 @@ mod source_recovery {
                 "owner.stop shutdown must prevent fresh ChildAdmitted commits: {facts:?}"
             );
             assert!(
+                !facts.iter().any(|entry| matches!(
+                    &entry.fact,
+                    Fact::Cell {
+                        event: CellEvent::ChildRejected {
+                            reason: maka_agent_facts::tool_call::RejectionKind::PolicyDenied,
+                            ..
+                        }
+                    }
+                )),
+                "owner shutdown must never record permanent PolicyDenied: {facts:?}"
+            );
+            assert!(
                 facts.iter().any(|entry| matches!(
                     &entry.fact,
                     Fact::Cell {
-                        event: CellEvent::ChildRejected { diagnostic, .. }
+                        event: CellEvent::ChildRejected {
+                            reason: maka_agent_facts::tool_call::RejectionKind::Cancelled,
+                            diagnostic,
+                            ..
+                        }
                     } if diagnostic.contains("agent_run_owner_closed")
                 )),
-                "expected ChildRejected(agent_run_owner_closed) in run history: {facts:?}"
+                "expected Cancelled rejection proving non-execution on owner shutdown: {facts:?}"
             );
 
             let cells = rig.cells.as_ref().unwrap();
             cells.coordinator.shutdown().await?;
             driver.workers.close();
             driver.workers.wait().await;
-            assert!(cells.original_cleanup_confirmed().await?);
+            assert!(
+                cells.original_cleanup_confirmed().await?,
+                "owner-closed cell with Cancelled child rejection must still confirm physical cleanup"
+            );
             assert!(driver.original_effects.settle_all(true).await?);
             rig.work_effects.as_ref().unwrap().settle().await?;
             rig.lease.take().unwrap().finish();
