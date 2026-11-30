@@ -116,7 +116,7 @@ impl Owner {
         let source = RootSourceMessage {
             message: DeliveredMessage {
                 origin,
-                message_id: format!("m_{key}"),
+                message_id: maka_operation_id::message_id(key),
                 submitted_content_digest: unprepared
                     .content_digest()
                     .map_err(|_| "agent_message_invalid")?,

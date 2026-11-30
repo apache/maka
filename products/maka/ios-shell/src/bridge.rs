@@ -145,7 +145,14 @@ struct Rpc {
     input: Value,
     subscription_id: Option<String>,
     progress_id: Option<String>,
-    prepare_room_post: Option<bool>,
+    prepare_message: Option<MessageKind>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MessageKind {
+    Agent,
+    Room,
 }
 
 #[derive(Deserialize)]
@@ -858,18 +865,17 @@ impl Bridge {
         let rpc: Rpc = decode(data)?;
         let deadline = is_chat_mutation(&rpc.endpoint, &rpc.method)
             .then(|| tokio::time::Instant::now() + self.chat_mutation_timeout);
-        let room_session = if rpc.prepare_room_post == Some(true) {
+        let message = if let Some(kind) = rpc.prepare_message {
             if rpc.endpoint != "agent" || rpc.method != "send" {
-                return Err("Room post preparation requires agent.send"
-                    .to_owned()
-                    .into());
+                return Err("Message preparation requires agent.send".to_owned().into());
             }
-            Some(
+            Some((
+                kind,
                 rpc.input["sessionId"]
                     .as_str()
-                    .ok_or_else(|| "Room session is required".to_owned())?
+                    .ok_or_else(|| "Message session is required".to_owned())?
                     .to_owned(),
-            )
+            ))
         } else {
             None
         };
@@ -918,22 +924,23 @@ impl Bridge {
                 .prepare_mutation(&rpc.endpoint, &rpc.method, rpc.input, attachments)
                 .await
                 .map_err(error)?;
-            if let Some(session) = room_session {
+            if let Some((kind, session)) = message {
                 let unavailable =
-                    || "Room post identity could not be delivered before confirmation".to_owned();
+                    || "Message identity could not be delivered before confirmation".to_owned();
                 let progress = progress.as_ref().ok_or_else(unavailable)?;
-                let message_id = maka_operation_id::room_post(
-                    session.as_str(),
-                    prepared.reference().get().as_bytes(),
-                )
-                .ok_or_else(|| "Invalid Room session ID".to_owned())?;
+                let reference = prepared.reference().get().as_bytes();
+                let message_id = match kind {
+                    MessageKind::Room => maka_operation_id::room_post(&session, reference),
+                    MessageKind::Agent => maka_operation_id::agent_message(&session, reference),
+                }
+                .ok_or_else(|| "Invalid message session ID".to_owned())?;
                 let sequence = progress
                     .emit(
                         self,
                         &root,
                         id,
                         json!({
-                            "kind":"room_post_prepared", "messageId":message_id,
+                            "kind":"message_prepared", "messageId":message_id,
                         }),
                         true,
                     )
@@ -2504,7 +2511,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn room_post_identity_reaches_the_ui_before_confirming_the_mutation() {
+    async fn message_identity_reaches_the_ui_before_confirm_even_if_the_receipt_is_lost() {
         let (_dir, host, _app, mut events) =
             progress_fixture(PROGRESS_ACK_STALL_TIMEOUT, CHAT_MUTATION_TIMEOUT);
         let bridge = &host.bridge;
@@ -2512,38 +2519,46 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (generation, session, _anchor) = progress_host(bridge, &listener, "root").await;
             let namespace = format!("ma_{}", "b".repeat(64));
-            bridge.channel.send("test.mutate", json!({
-                "rootId":"root","generation":generation,"endpoint":"agent","method":"send",
-                "progressId":"shared","prepareRoomPost":true,
-                "input":{"sessionId":format!("{namespace}_{}", "0".repeat(32)),"message":"hello"},
-            })).unwrap();
-            let (method, mut call) = open_rpc(&listener, session).await;
-            assert_eq!(method, "send");
-            let reference = json!({
-                "source":{"stateDomain":"a".repeat(64),"deployment":"00000000-0000-4000-8000-000000000001","revision":1},
-                "namespace":["00000000-0000-4000-8000-000000000002"],
-                "export":"agent","method":"send","operation":"00000000-0000-4000-8000-000000000003",
-                "fingerprint":"c".repeat(64),
-                "contract":{"name":"agent","version":1,"transport":"remote","digest":"d".repeat(64)},
-                "recovery":"journal_v1",
-            });
-            let prepared = maka_host_runtime::application::transport::Reply::Prepared {
-                reference: serde_json::from_value(reference.clone()).unwrap(),
-            };
-            send_frame(&mut call, prepared).await;
+            for room in [true, false] {
+                bridge.channel.send("test.mutate", json!({
+                    "rootId":"root","generation":generation,"endpoint":"agent","method":"send",
+                    "progressId":"shared","prepareMessage":if room {"room"} else {"agent"},
+                    "input":{"sessionId":format!("{namespace}_{}", "0".repeat(32)),"message":"hello"},
+                })).unwrap();
+                let (method, mut call) = open_rpc(&listener, session).await;
+                assert_eq!(method, "send");
+                let reference = json!({
+                    "source":{"stateDomain":"a".repeat(64),"deployment":"00000000-0000-4000-8000-000000000001","revision":1},
+                    "namespace":["00000000-0000-4000-8000-000000000002"],
+                    "export":"agent","method":"send","operation":"00000000-0000-4000-8000-000000000003",
+                    "fingerprint":"c".repeat(64),
+                    "contract":{"name":"agent","version":1,"transport":"remote","digest":"d".repeat(64)},
+                    "recovery":"journal_v1",
+                });
+                let prepared = maka_host_runtime::application::transport::Reply::Prepared {
+                    reference: serde_json::from_value(reference.clone()).unwrap(),
+                };
+                send_frame(&mut call, prepared).await;
 
-            let event = events.recv().await.unwrap();
-            assert_eq!(event["requiresObserver"], true);
-            assert_progress(&event, "root", generation, json!({
-                "kind":"room_post_prepared",
-                "messageId":format!("m_{namespace}_d890eb52ae2e14fd98c6e212a7a0f214"),
-            }));
-            assert!(tokio::time::timeout(Duration::from_millis(50), call.next()).await.is_err(),
-                "the Host could commit before the UI installed the message ID");
-            ack_progress(bridge, &event, event["sequence"].as_u64().unwrap());
-            assert_eq!(read_frame(&mut call).await["kind"], "confirm");
-            finish_mutation(&mut call, reference).await;
-            assert_eq!(events.recv().await.unwrap(), json!({"rootId":"root","reply":{"value":"done"}}));
+                let event = events.recv().await.unwrap();
+                assert_eq!(event["requiresObserver"], true);
+                assert_progress(&event, "root", generation, json!({
+                    "kind":"message_prepared",
+                    "messageId":format!("m_{namespace}_d890eb52ae2e14fd98c6e212a7a0f214{}", if room { "" } else { "_aa2c0a3f8a5be49f" }),
+                }));
+                assert!(tokio::time::timeout(Duration::from_millis(50), call.next()).await.is_err(),
+                    "the Host could commit before the UI installed the message ID");
+                ack_progress(bridge, &event, event["sequence"].as_u64().unwrap());
+                assert_eq!(read_frame(&mut call).await["kind"], "confirm");
+                if !room {
+                    drop(call);
+                    let reply = events.recv().await.unwrap();
+                    assert!(reply["error"].as_str().unwrap().contains("not acknowledged"), "{reply}");
+                    continue;
+                }
+                finish_mutation(&mut call, reference).await;
+                assert_eq!(events.recv().await.unwrap(), json!({"rootId":"root","reply":{"value":"done"}}));
+            }
         }).await.unwrap();
     }
 
@@ -2558,7 +2573,7 @@ mod tests {
             for room in [false, true] {
                 let start_send = || bridge.channel.send("test.mutate", json!({
                     "rootId":"root","generation":generation,"endpoint":"agent","method":"send",
-                    "progressId":"shared","prepareRoomPost":room,
+                    "progressId":"shared","prepareMessage":room.then_some("room"),
                     "input":{"sessionId":format!("ma_test_{}", "0".repeat(32)),"message":"Keep this"},
                 })).unwrap();
 
@@ -2567,7 +2582,7 @@ mod tests {
                 let reference = json!({"operation":Uuid::new_v4()});
                 if room {
                     send_frame(&mut call, json!({"kind":"prepared","reference":reference})).await;
-                    assert_eq!(events.recv().await.unwrap()["value"]["kind"], "room_post_prepared");
+                    assert_eq!(events.recv().await.unwrap()["value"]["kind"], "message_prepared");
                     // The UI never ACKs this Prepared event.
                 }
                 let reply = events.recv().await.unwrap();

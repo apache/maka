@@ -3369,14 +3369,13 @@ impl ComposerDockFixture {
         select_native_item(&mut self.app, item);
     }
 
-    async fn prepare_room_post(&mut self, message_id: &str) -> HostCall {
+    async fn prepare_message(&mut self, kind: &str, message_id: &str) -> HostCall {
         let (data, call) = fixture_recv(&mut self.calls).await;
         assert_eq!(data["method"], "send");
-        assert_eq!(data["input"]["delivery"], "steer");
-        assert_eq!(data["prepareRoomPost"], true);
+        assert_eq!(data["prepareMessage"], kind);
         assert!(call.sender().send("ios.mutationProgress", json!({
             "rootId":"root","generation":1,"progressId":data["progressId"],
-            "deliveryId":1,"sequence":1,"requiresObserver":true,"value":{"kind":"room_post_prepared","messageId":message_id}
+            "deliveryId":1,"sequence":1,"requiresObserver":true,"value":{"kind":"message_prepared","messageId":message_id}
         })).unwrap());
         assert!(self.app.settle());
         call
@@ -6031,7 +6030,7 @@ async fn room_shows_another_post_while_our_post_is_awaiting_receipt_and_history(
         .type_text("label:Message composer", "My Room post")
         .unwrap();
     fx.app.press("label:Send message").unwrap();
-    let receipt = fx.prepare_room_post("mine").await;
+    let receipt = fx.prepare_message("room", "mine").await;
     let mine = "text:My Room post";
     let other = "text:Another participant posted";
     fx.app.wait_for(mine).unwrap();
@@ -6080,7 +6079,7 @@ async fn room_hands_off_by_prepared_id_when_mixed_history_beats_the_receipt() {
         .type_text("label:Message composer", "Same words")
         .unwrap();
     fx.app.press("label:Send message").unwrap();
-    let receipt = fx.prepare_room_post("mine").await;
+    let receipt = fx.prepare_message("room", "mine").await;
     let shared_text = "text:Same words";
     let other = "text:Another participant posted";
     assert_eq!(fx.app.screen().count(shared_text).unwrap(), 1);
@@ -6235,24 +6234,36 @@ async fn retry_requires_proof_the_send_was_not_submitted() {
             .type_text("label:Message composer", "Keep the draft")
             .unwrap();
         fx.app.press("label:Send message").unwrap();
-        let (input, reply) = fx.call("send").await;
+        let (_, reply) = fx.call("send").await;
         reply.resolve(json!({"notSubmitted":"Timed out preparing the Host message"}));
         fx.app.wait_for("label:Retry").unwrap();
         assert!(!fx.app.screen().matches(DOCK_UNCONFIRMED).unwrap());
 
         fx.app.press("label:Retry").unwrap();
-        let reply = if room {
-            fx.prepare_room_post("mine").await
-        } else {
-            let (retry, reply) = fx.call("send").await;
-            assert_eq!(retry, input);
-            reply
-        };
+        let reply = fx
+            .prepare_message(if room { "room" } else { "agent" }, "mine")
+            .await;
         reply.reject("Host mutation result was not acknowledged: timed out");
         fx.app.wait_for(DOCK_UNCONFIRMED).unwrap();
         assert!(fx.app.screen().matches("label:Edit").unwrap());
         assert!(fx.app.screen().matches("label:Dismiss").unwrap());
         assert!(!fx.app.screen().matches("label:Retry").unwrap());
+        if !room {
+            let (probe, status) = fx.call("queueMessage").await;
+            assert_eq!(probe["messageId"], "mine");
+            status.resolve(missing_queued("unknown"));
+            fx.queue_item(json!({"revision":1,"entries":[
+                {"kind":"followup","messageId":"another","preview":"Keep the draft"}
+            ]}));
+            assert!(fx.app.settle());
+            assert!(fx.app.screen().matches(DOCK_UNCONFIRMED).unwrap());
+            fx.queue_item(json!({"revision":2,"entries":[
+                {"kind":"followup","messageId":"mine","preview":"Canonical message"}
+            ]}));
+            fx.app.wait_for("text:Canonical message").unwrap();
+            assert!(!fx.app.screen().matches(DOCK_UNCONFIRMED).unwrap());
+            continue;
+        }
         fx.app.press("label:Edit").unwrap();
         assert_eq!(
             fx.app
@@ -6262,6 +6273,36 @@ async fn retry_requires_proof_the_send_was_not_submitted() {
             Some("Keep the draft")
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_active_steer_receipt_hands_off_to_the_watch_then_history() {
+    let mut fx = ComposerDockFixture::start(dock_run(), dock_model(), empty_queue()).await;
+    fx.app
+        .type_text("label:Message composer", "Across the disconnect")
+        .unwrap();
+    fx.app.press("label:Send message").unwrap();
+    fx.prepare_message("agent", "m2")
+        .await
+        .reject("lost after Confirm");
+    fx.app.wait_for(DOCK_UNCONFIRMED).unwrap();
+    let (probe, reply) = fx.call("queueMessage").await;
+    assert_eq!(probe["messageId"], "m2");
+    reply.resolve(missing_queued("unknown"));
+    fx.queue_item(json!({"revision":1,"entries":[
+        {"kind":"steering","messageId":"m2","preview":"Across the disconnect"}
+    ]}));
+    fx.app.wait_for(DOCK_WAITING).unwrap();
+    assert!(!fx.app.screen().matches(DOCK_UNCONFIRMED).unwrap());
+    fx.history
+        .lock()
+        .unwrap()
+        .push(quote_history_row(2, "user", "Across the disconnect"));
+    fx.transcript_changed(2, "transcript_changed");
+    fx.app
+        .wait_for("id:chat-transcript >> text:Across the disconnect")
+        .unwrap();
+    assert!(!fx.app.screen().matches(DOCK_WAITING).unwrap());
 }
 
 fn workspace_host_state(revision: u64, name: &str) -> Value {
@@ -6278,6 +6319,43 @@ fn workspace_host_state(revision: u64, name: &str) -> Value {
         "active": connection,
         "connections": {"root-a": {"status": "connected", "connection": connection}}
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivered_idle_send_cannot_be_restored_while_awaiting_history() {
+    let mut fx = ComposerDockFixture::start(Value::Null, dock_model(), empty_queue()).await;
+    let text = "Idle receipt lost";
+    fx.app.type_text("label:Message composer", text).unwrap();
+    fx.app.press("label:Send message").unwrap();
+    let receipt = fx.prepare_message("agent", "m2").await;
+    let bubble = "id:chat-transcript >> text:Idle receipt lost";
+    fx.app.wait_for(bubble).unwrap();
+    receipt.reject("Confirm reply lost");
+    fx.app.wait_for("label:Edit").unwrap();
+    let (probe, status) = fx.call("queueMessage").await;
+    assert_eq!(probe["messageId"], "m2");
+    fx.hold_history
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    status.resolve(missing_queued("delivered"));
+    let (_, history) = fx.call("history").await;
+    fx.app
+        .wait_for_gone("label:Edit", Duration::from_secs(2))
+        .unwrap();
+    assert!(!fx.app.screen().matches("label:Retry").unwrap());
+    history.resolve(history_page(
+        2,
+        vec![quote_history_row(2, "user", "Canonical idle prompt")],
+        Value::Null,
+    ));
+    let canonical = "id:chat-transcript >> text:Canonical idle prompt";
+    fx.app.wait_for(canonical).unwrap();
+    assert_eq!(fx.app.screen().count(canonical).unwrap(), 1);
+    assert!(!fx.app.screen().matches(bubble).unwrap());
+    assert!(!fx.app.screen().matches(DOCK_UNCONFIRMED).unwrap());
+    assert!(
+        fx.calls.try_recv().is_err(),
+        "delivery verification submitted another call"
+    );
 }
 
 #[tokio::test]

@@ -792,7 +792,7 @@ function deliverDraft(
   draft: DraftContent,
   target: SendTarget,
   delivery: SendDelivery,
-  onRoomPostPrepared?: (messageId: string) => void,
+  onPrepared?: (messageId: string) => void,
 ) {
   return hostMutate<AgentSendResult>(
     'agent',
@@ -810,12 +810,12 @@ function deliverDraft(
     {
       rootId,
       generation,
-      ...(onRoomPostPrepared && {
-        prepareRoomPost: true,
+      ...(onPrepared && {
+        prepareMessage: room ? 'room' : 'agent',
         onProgress: ({ value }) => {
           const event = value as { kind: string; messageId?: string } | null;
-          if (event?.kind === 'room_post_prepared' && typeof event.messageId === 'string')
-            onRoomPostPrepared(event.messageId);
+          if (event?.kind === 'message_prepared' && typeof event.messageId === 'string')
+            onPrepared(event.messageId);
         },
       }),
     },
@@ -1031,6 +1031,7 @@ export function createConversationController(
       (send) =>
         send.state === 'sending' &&
         send.startsRun &&
+        !send.messageId &&
         send.generation === activeHostInfo(rootId)?.generation,
     ),
   );
@@ -1048,7 +1049,8 @@ export function createConversationController(
   const visibleRoomMessages = computed(() => roomMessages() ?? []);
   const unacknowledgedSteer = computed(() =>
     composerSends().find(
-      (send) => send.state === 'sending' && send.delivery === 'steer' && !send.startsRun,
+      (send) =>
+        send.state === 'sending' && !send.messageId && send.delivery === 'steer' && !send.startsRun,
     ),
   );
   const handedOff = computed(() => {
@@ -1063,6 +1065,7 @@ export function createConversationController(
       return (
         id !== undefined &&
         (delivered.has(id) ||
+          ((send.state === 'unknown' || send.state === 'sending') && queuedIds.has(id)) ||
           (send.state === 'queued' &&
             queuedIds.has(id) &&
             (send.generation !== generation || revision >= send.revision)))
@@ -1540,6 +1543,28 @@ export function createConversationController(
       return;
     batch(() => {
       queueSnapshot.set({ generation, value });
+      // A watched steer is authoritative even if Confirm's reply never arrives.
+      // Retain its local draft until delivery or cancellation is known.
+      const steering = new Set(
+        value.entries.filter((entry) => entry.kind === 'steering').map((entry) => entry.messageId),
+      );
+      if (steering.size)
+        updateSends((sends) =>
+          sends.map((send) =>
+            (send.state === 'unknown' || send.state === 'sending') &&
+            send.messageId &&
+            steering.has(send.messageId)
+              ? {
+                  ...send,
+                  generation,
+                  state: 'queued',
+                  startsRun: false,
+                  messageId: send.messageId,
+                  revision: value.revision,
+                }
+              : send,
+          ),
+        );
       observedSteering.update((previous) => {
         const delivered = previous.size ? transcriptMessageIds() : null;
         const next = new Map(previous);
@@ -1631,7 +1656,13 @@ export function createConversationController(
     if (landedSteering.size) forgetSteering(landedSteering);
     for (const send of local) {
       const id = sentMessageId(send);
-      if (id === undefined || send.state === 'failed' || present.has(id)) continue;
+      if (
+        id === undefined ||
+        send.state === 'sending' ||
+        send.state === 'failed' ||
+        present.has(id)
+      )
+        continue;
       if (
         send.state === 'queued' &&
         send.generation === generation &&
@@ -1688,6 +1719,12 @@ export function createConversationController(
               kind: 'delivered',
               historyThrough: send?.historyThrough ?? steering.get(id)?.historyThrough ?? 0,
             });
+            if (send?.state === 'unknown')
+              updateSends((sends) =>
+                sends.map((item) =>
+                  item === send ? { ...send, state: 'started', messageId: id } : item,
+                ),
+              );
             void loadHistory();
           } else if (result.reason === 'cancelled' || queue()?.revision === check.revision) {
             recoverDelivery(id, result.reason === 'cancelled');
@@ -1877,16 +1914,14 @@ export function createConversationController(
       if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
       if (runChanged()) return rejectChangedRun();
       if (!keep({ ...send, state: 'sending', startsRun })) return false;
-      const settle = (next: ComposerSend) =>
-        updateSends((sends) =>
-          sends.map((item) =>
-            item.id === send.id && item.state === 'sending' && item.generation === generation
-              ? next
-              : item,
-          ),
-        );
+      const settle = (next: ComposerSend) => {
+        const original = composerSends().find((item) => item.id === send.id);
+        if (original?.state !== 'sending' || original.generation !== generation) return false;
+        updateSends((sends) => sends.map((item) => (item === original ? next : item)));
+        return true;
+      };
       let result: AgentSendResult;
-      let preparedRoomPost: string | undefined;
+      let preparedMessageId: string | undefined;
       try {
         result = await deliverDraft(
           rootId,
@@ -1899,32 +1934,32 @@ export function createConversationController(
             expectedRunId,
           },
           delivery,
-          room
-            ? (messageId) => {
-                preparedRoomPost = messageId;
-                settle({ ...send, state: 'sending', startsRun, messageId });
-              }
-            : undefined,
+          (messageId) => {
+            preparedMessageId = messageId;
+            settle({ ...send, state: 'sending', startsRun, messageId });
+          },
         );
       } catch (cause) {
         console.warn('Could not confirm send result', cause);
         if (cause instanceof MutationNotSubmitted) {
-          settle({ ...send, state: 'failed', detail: tr('Could not send the message.') });
-          hapticNotification('error');
+          if (settle({ ...send, state: 'failed', detail: tr('Could not send the message.') }))
+            hapticNotification('error');
         } else {
-          settle({
-            ...send,
-            state: 'unknown',
-            detail: unconfirmedSend(),
-            messageId: preparedRoomPost,
-          });
-          hapticNotification('warning');
+          if (
+            settle({
+              ...send,
+              state: 'unknown',
+              detail: unconfirmedSend(),
+              messageId: preparedMessageId,
+            })
+          )
+            hapticNotification('warning');
         }
         return false;
       }
       if (result.kind === 'rejected' || result.kind === 'not_your_worker') {
-        settle({ ...send, state: 'failed', detail: sendRejection(result) });
-        hapticNotification('error');
+        if (settle({ ...send, state: 'failed', detail: sendRejection(result) }))
+          hapticNotification('error');
         return false;
       }
       const { messageId } = result;
