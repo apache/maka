@@ -3359,10 +3359,17 @@ mod tests {
         assert!(app.screen().matches("label:Working").unwrap());
         assert!(app.screen().shows("Waiting for you"));
 
-        // Every desktop row reserves the exact same title slot regardless of trailing state,
-        // and timestamps stay clear of both titles and desktopCaption() while sharing one right edge.
+        // Every project-grouped row reserves the exact same indented title slot regardless of
+        // trailing state, keeps readable width alongside #7242's project/nested indentation at
+        // 192pt, and keeps timestamps clear of both titles and desktopCaption() on one right edge.
+        let text_pinned_idle = bounds_of(&app, &format!("text:{title_caption}"));
         let text_59m_idle = bounds_of(&app, &format!("text:{title_59m}"));
+        let open_59m_idle = bounds_of(&app, &open_59m);
+        let open_bubble_idle = bounds_of(&app, "label:Open conversation Waiting helper task");
         let text_caption_idle = bounds_of(&app, "text:alpha-repo");
+        assert!(text_pinned_idle.origin.x < text_59m_idle.origin.x);
+        assert!(open_59m_idle.origin.x < open_bubble_idle.origin.x);
+        assert!(text_59m_idle.size.width.0 > 0.0);
         for selector in [
             format!("text:{title_11mo}"),
             "text:Unread release checklist review".into(),
@@ -3470,36 +3477,50 @@ mod tests {
             assert_no_overlap(&app, "text:Fresh quick check", expected);
         }
 
-        // Enlarged text scale keeps trailing timestamps clear of titles and captions without hover shift.
-        app.set_environment("large-text", |env| env.font_scale = 1.3)
-            .unwrap();
-        assert!(app.settle());
-        for (locale, expected) in locale_now {
-            app.send_host_event("locale", serde_json::json!(locale))
+        // Enlarged text scales (in-app 1.3x and OS accessibility 1.5x) keep trailing timestamps
+        // clear of titles and captions with zero hover shift.
+        for (name, scale) in [("large-text", 1.3_f32), ("os-accessibility-text", 1.5_f32)] {
+            app.set_environment(name, |env| env.font_scale = scale)
                 .unwrap();
-            app.wait_for(&format!("text:{expected}")).unwrap();
-            assert_no_overlap(&app, "text:Fresh quick check", expected);
+            assert!(app.settle());
+            for (locale, expected) in locale_now {
+                app.send_host_event("locale", serde_json::json!(locale))
+                    .unwrap();
+                app.wait_for(&format!("text:{expected}")).unwrap();
+                assert_no_overlap(&app, "text:Fresh quick check", expected);
+            }
+            let text_11mo_scaled = bounds_of(&app, &format!("text:{title_11mo}"));
+            assert!(text_11mo_scaled.size.width.0 > 0.0);
+            assert_no_overlap(&app, &format!("text:{title_11mo}"), "11mo");
+            assert_no_overlap(&app, "text:alpha-repo", "5m");
+            app.hover(&open_11mo).unwrap();
+            assert!(!app.screen().shows("11mo"));
+            assert_eq!(
+                bounds_of(&app, &format!("text:{title_11mo}")),
+                text_11mo_scaled
+            );
+            app.hover("label:New conversation").unwrap();
         }
-        let text_11mo_large = bounds_of(&app, &format!("text:{title_11mo}"));
-        assert_no_overlap(&app, &format!("text:{title_11mo}"), "11mo");
-        assert_no_overlap(&app, "text:alpha-repo", "5m");
-        app.hover(&open_11mo).unwrap();
-        assert!(!app.screen().shows("11mo"));
-        assert_eq!(
-            bounds_of(&app, &format!("text:{title_11mo}")),
-            text_11mo_large
-        );
-        app.hover("label:New conversation").unwrap();
         app.set_environment("default-text", |env| env.font_scale = 1.0)
             .unwrap();
         assert!(app.settle());
 
-        // Single shared clock ticks on minute boundaries, pauses in background, and catches up on active.
+        // Single shared clock ticks on minute boundaries in active and visible-unfocused
+        // (Inactive) windows, pauses in Background, and catches up on return.
         app.fast_forward(std::time::Duration::from_secs(60))
             .unwrap();
         app.wait_for("text:1m").unwrap();
         app.wait_for("text:6m").unwrap();
         app.wait_for("text:1h").unwrap();
+
+        app.set_environment("inactive", |env| {
+            env.lifecycle = nsh_core::platform::Lifecycle::Inactive;
+        })
+        .unwrap();
+        app.fast_forward(std::time::Duration::from_secs(60))
+            .unwrap();
+        app.wait_for("text:2m").unwrap();
+        app.wait_for("text:7m").unwrap();
 
         app.set_environment("background", |env| {
             env.lifecycle = nsh_core::platform::Lifecycle::Background;
@@ -3507,14 +3528,14 @@ mod tests {
         .unwrap();
         app.fast_forward(std::time::Duration::from_secs(300))
             .unwrap();
-        assert!(app.screen().shows("6m"));
-        assert!(!app.screen().shows("11m"));
+        assert!(app.screen().shows("7m"));
+        assert!(!app.screen().shows("12m"));
 
         app.set_environment("active", |env| {
             env.lifecycle = nsh_core::platform::Lifecycle::Active;
         })
         .unwrap();
-        app.wait_for("text:11m").unwrap();
+        app.wait_for("text:12m").unwrap();
     }
 }
 

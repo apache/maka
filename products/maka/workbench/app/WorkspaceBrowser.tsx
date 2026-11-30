@@ -346,10 +346,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   } | null>(null);
 
   const viewportHeight = signal(160);
-  // One shared minute-aligned clock for all desktop conversation rows, paused while inactive.
+  // One shared minute-aligned clock for all desktop conversation rows, paused only while backgrounded.
   const relativeTimeNow = signal(Date.now());
+  const clockVisible = computed(
+    () => platform.idiom !== 'terminal' && lifecycle() !== 'background',
+  );
   effect(() => {
-    if (platform.idiom === 'terminal' || lifecycle() !== 'active') return;
+    if (!clockVisible()) return;
     const now = Date.now();
     relativeTimeNow.set(now);
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1773,12 +1776,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               flex: 1,
                               minWidth: 0,
                               paddingLeft: inProject() && !nested() ? 8 + projectIndent : 8,
-                              // Reserve clearance ahead of the trailing timestamp lane (inset
-                              // 8pt from the row's right edge) at both default and enlarged text
-                              // scales so titles and captions never shift or collide with
-                              // timestamps across idle/hover/focus/selected states.
+                              // Reserve proportional clearance ahead of the trailing timestamp lane
+                              // (inset 8pt from the row's right edge) across both in-app and OS
+                              // accessibility text scales so titles and captions never shift or
+                              // collide with timestamps across idle/hover/focus/selected states.
                               paddingRight:
-                                platform.idiom === 'terminal' ? 8 : fontScale() > 1 ? 24 : 16,
+                                platform.idiom === 'terminal' || isBubble()
+                                  ? 8
+                                  : Math.max(16, Math.ceil(40 * fontScale()) - 24),
                               justifyContent: 'center',
                               borderRadius: radius(8),
                               backgroundColor:
@@ -1916,6 +1921,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               }
                             >
                               <View
+                                accessibilityElementsHidden
                                 style={[
                                   {
                                     position: 'absolute',
