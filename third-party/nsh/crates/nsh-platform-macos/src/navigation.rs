@@ -21,7 +21,8 @@
 //! the window's color, so a screen sliding over another hides it.
 //!
 //! Going back (Escape, Option+Left, Command+[, the mouse's back button;
-//! Escape in a focused text field or web view only leaves it) sends
+//! Escape in a focused text field or web view only leaves it unless its
+//! window opts into `closeOnEscape`) sends
 //! `onBackPress` (`BackRequest`) to the top screen when the app listens,
 //! then pops natively unless its `popOnBack` is false, then sends
 //! `onDismiss`, which removes the route in JS; until the app removes the
@@ -1520,11 +1521,13 @@ pub(crate) fn in_focus_scope(surface: &Surface, view: &NSView) -> bool {
 /// `onBackPress`): whether something took it. The mouse's back button
 /// calls it too.
 pub(crate) fn go_back(surface: &Rc<Surface>) -> bool {
+    let root = crate::input::event_root(surface);
+    go_back_in(surface, &root)
+}
+
+fn go_back_in(surface: &Rc<Surface>, root: &NshView) -> bool {
     match surface.nav.try_borrow_mut() {
-        Ok(mut nav) => {
-            let root = crate::input::event_root(surface);
-            crate::surface::quiet(|| nav.go_back(surface, &root))
-        }
+        Ok(mut nav) => crate::surface::quiet(|| nav.go_back(surface, root)),
         Err(_) => false,
     }
 }
@@ -1551,10 +1554,17 @@ fn focused_field(root: &NshView) -> bool {
         .is_some_and(|r| r.downcast_ref::<NSText>().is_some())
 }
 
+/// A focused field normally keeps Escape from navigating away from a form.
+/// Windows opting into `closeOnEscape` instead dismiss on the first unused
+/// Escape, with their inner modals/stacks taking priority over the window.
+pub(crate) fn escape_focused(surface: &Rc<Surface>, root: &NshView) -> bool {
+    crate::window::closes_on_escape(surface, root)
+        && (go_back_in(surface, root) || crate::window::escape(surface, root))
+}
+
 /// A key nothing in the window used: Escape, Option+Left and Command+[ go
-/// back. Whether it was taken. Escape in a focused text field or web view
-/// only leaves it (a desktop convention: it never navigates away from what
-/// is being typed); Option+Left and Command+[ still go back.
+/// back. Escape in a focused text field or web view only leaves it unless
+/// the window opts into `closeOnEscape`; the other back keys still go back.
 pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     const ESCAPE: u16 = 53;
     const LEFT: u16 = 123;
@@ -1571,9 +1581,8 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         || (mods == NSEventModifierFlags::Command && bracket());
     // A page's Escape reaches here only when the page let it go (WebKit
     // sends the keys a page does not use up the responder chain): it
-    // hands the keyboard back to the app, as a field's does, rather than
-    // closing the screen under a form being filled in. Option+Left and
-    // Command+[ a page does not use still go back.
+    // hands the keyboard back to the app unless closeOnEscape is enabled.
+    // Option+Left and Command+[ a page does not use still go back.
     if escape && crate::text_input::composing_focused(surface) {
         return true;
     }
@@ -1582,6 +1591,9 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     }
     let root = crate::input::event_root(surface);
     if escape && (focused_field(&root) || crate::native::web_focused(surface)) {
+        if escape_focused(surface, &root) {
+            return true;
+        }
         if let Some(window) = root.ns().window() {
             window.makeFirstResponder(Some(root.ns()));
         }
@@ -1589,7 +1601,7 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     }
     // In the window the key is in (the main one, a window of the app's
     // own): its modals and stacks, then its `closeOnEscape`.
-    (back && go_back(surface)) || (escape && crate::window::escape(surface))
+    (back && go_back_in(surface, &root)) || (escape && crate::window::escape(surface, &root))
 }
 
 /// A screen was pushed (`added`) or popped in `stack`.

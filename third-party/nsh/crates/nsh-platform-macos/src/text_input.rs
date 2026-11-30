@@ -1027,12 +1027,21 @@ impl Ctx {
                 }
                 return true;
             }
-            // Escape leaves the field (navigation leaves Escape alone while
-            // a field has the focus).
-            if let Some(surface) = self.surface.upgrade() {
-                disarm(&surface);
+            let surface = self.surface.upgrade();
+            if let Some(surface) = &surface {
+                disarm(surface);
             }
             self.key_press("Escape");
+            // AppKit consumes cancelOperation here instead of bubbling through
+            // NshView's navigation path. Resolve the editor's own window
+            // explicitly rather than mutating input's event_root.
+            if let Some(surface) = surface
+                && let Some(window) = text_view.window()
+                && let Some(root) = crate::window::root_in(&surface, &window)
+                && crate::navigation::escape_focused(&surface, &root)
+            {
+                return true;
+            }
             self.unfocus();
             return true;
         }

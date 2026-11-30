@@ -841,15 +841,19 @@ fn id_of(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
         .map(|(id, _)| *id)
 }
 
-/// The window an event of root `root` (`None`: the surface's) happened in,
-/// as a root node id.
-fn event_window(surface: &Surface) -> NodeId {
-    let root = crate::input::event_root(surface);
+/// The window of root view `root` as a root node id.
+fn window_id(surface: &Surface, root: &NshView) -> NodeId {
     if root.ns() == surface.root.ns() {
         ROOT_ID
     } else {
         root.id()
     }
+}
+
+/// The window an event of root `root` (`None`: the surface's) happened in,
+/// as a root node id.
+fn event_window(surface: &Surface) -> NodeId {
+    window_id(surface, &crate::input::event_root(surface))
 }
 
 // --- Commands -----------------------------------------------------------------------------
@@ -2328,10 +2332,18 @@ fn children(surface: &Surface, id: NodeId) -> Vec<NodeId> {
         .unwrap_or_default()
 }
 
-/// Escape reached window `id` with nothing in it taking it: with
+/// Whether `root`'s window opts into dismissal by an unused Escape.
+pub(crate) fn closes_on_escape(surface: &Surface, root: &NshView) -> bool {
+    with_held(surface, window_id(surface, root), |h| {
+        h.close_on_escape.get()
+    })
+    .unwrap_or(false)
+}
+
+/// Escape reached `root`'s window with nothing in it taking it: with
 /// `closeOnEscape` it closes. Whether it did.
-pub(crate) fn escape(surface: &Rc<Surface>) -> bool {
-    let id = event_window(surface);
+pub(crate) fn escape(surface: &Rc<Surface>, root: &NshView) -> bool {
+    let id = window_id(surface, root);
     if !with_held(surface, id, |h| h.close_on_escape.get()).unwrap_or(false) {
         return false;
     }

@@ -125,6 +125,8 @@ mod window_alert;
 #[cfg(target_os = "macos")]
 mod window_dialog;
 #[cfg(target_os = "macos")]
+mod window_escape;
+#[cfg(target_os = "macos")]
 mod window_focus;
 #[cfg(target_os = "macos")]
 mod window_frames;
@@ -146,6 +148,8 @@ fn main() {
         {
             if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
                 layout_animation_bench::run();
+            } else if std::env::var_os("NSH_WINDOW_ESCAPE_CHECK_ONLY").is_some() {
+                window_escape::run();
             } else if std::env::var_os("NSH_WINDOW_FOCUS_CHECK_ONLY").is_some() {
                 window_focus::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
@@ -352,6 +356,7 @@ fn main() {
                 // Last: they leave the app an accessory, never activated.
                 press_momentum::run();
                 window_focus::run();
+                window_escape::run();
                 momentum_bounce::run();
                 tap_feedback::run();
                 unbound_animation::run();
