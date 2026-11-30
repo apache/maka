@@ -1129,7 +1129,7 @@ async fn narrow_child_admission_enforces_stop_quarantine_finish_takeover_approva
         let stale_approval = reopened_store
             .append_cell_child_admission(
                 &reopened_claim,
-                adm2,
+                adm2.clone(),
                 vec![
                     Change::new(
                         Fact::Cell {
@@ -1169,6 +1169,80 @@ async fn narrow_child_admission_enforces_stop_quarantine_finish_takeover_approva
             stale_approval,
             CellChildAdmissionOutcome::Rejected(_)
         ));
+
+        // Corrupt approval record JSON in SQLite: storage/codec failures must propagate as Err
+        // rather than masquerading as business Rejected (which would persist PolicyDenied).
+        struct CorruptApprovalRecord(ApprovalId);
+        impl maka_event_log::writeback::Statement for CorruptApprovalRecord {
+            type Value = ();
+            type Output = ();
+            fn execute(
+                self,
+                c: &rusqlite::Connection,
+            ) -> Result<maka_event_log::writeback::Prepared<()>, StoreError> {
+                c.execute(
+                    "UPDATE agent_interaction_requests SET record_json = '{}' WHERE approval = ?",
+                    [self.0.to_string()],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::NONE,
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        reopened_store
+            .data
+            .write(CorruptApprovalRecord(appr2))
+            .await
+            .unwrap();
+        let err = reopened_store
+            .append_cell_child_admission(
+                &reopened_claim,
+                adm2,
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: op2,
+                                display: Default::default(),
+                            },
+                        },
+                        UnixMillis(30),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildApprovalConsumed {
+                                cell,
+                                operation: op2,
+                                approval: appr2,
+                            },
+                        },
+                        UnixMillis(30),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: op2,
+                            },
+                        },
+                        UnixMillis(30),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .expect_err("corrupt approval JSON must propagate as StoreError, not Rejected");
+        assert!(
+            matches!(err.underlying(), StoreError::Json(_)),
+            "expected StoreError::Json, got {err:?}"
+        );
         reopened_root.shutdown().await.unwrap();
     }
 }

@@ -363,7 +363,7 @@ impl RunAccess {
         self.driver_view(true).await
     }
 
-    async fn driver_view(&self, allow_stopped: bool) -> Result<RunView, String> {
+    pub(crate) fn check_owner_live(&self) -> Result<(), String> {
         let owner = self.owner()?;
         if owner
             .store
@@ -375,6 +375,12 @@ impl RunAccess {
         if owner.stop.is_cancelled() {
             return Err("agent_run_owner_closed".into());
         }
+        Ok(())
+    }
+
+    async fn driver_view(&self, allow_stopped: bool) -> Result<RunView, String> {
+        let owner = self.owner()?;
+        self.check_owner_live()?;
         owner
             .store
             .session_for_work_async(self.custody.as_ref(), &self.execution.session_id)

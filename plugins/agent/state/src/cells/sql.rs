@@ -597,7 +597,6 @@ pub(super) fn rebuild_session(c: &Connection, session: &str) -> Result<(), Store
         FROM agent_standalone_cell_events e JOIN contents c ON c.id=e.body_content_id WHERE e.session=?1
     ) ORDER BY position,source,tie")?;
     let mut rows = q.query([session])?;
-    let mut cells: BTreeMap<CellId, (Option<RunId>, CellView)> = BTreeMap::new();
     while let Some(r) = rows.next()? {
         let source: u32 = r.get(0)?;
         let bytes: Vec<u8> = r.get(1)?;
@@ -630,27 +629,16 @@ pub(super) fn rebuild_session(c: &Connection, session: &str) -> Result<(), Store
             let event: StandaloneEvent = serde_json::from_slice(&bytes)?;
             (event.id, None, event.event)
         };
-        match &event {
-            CellEvent::Started { .. } => {
-                let view = CellView::started(&event).map_err(transition_error)?;
-                if cells.insert(view.id, (run, view)).is_some() {
-                    return Err(StoreError::EventConflict);
-                }
-            }
+        let view = match &event {
+            CellEvent::Started { .. } => CellView::started(&event).map_err(transition_error)?,
             _ => {
-                let (cell_run, view) = cells
-                    .get_mut(&event.cell())
+                let mut v = read(c, session, event.cell())?
                     .ok_or_else(|| invalid("missing Cell start during rebuild"))?;
-                if *cell_run != run {
-                    return Err(StoreError::EventConflict);
-                }
-                view.apply(&event).map_err(transition_error)?;
+                v.apply(&event).map_err(transition_error)?;
+                v
             }
         };
-        project_side_tables(c, session, run, id, &event, None)?;
-    }
-    for (_, (run, view)) in cells {
-        persist_view(c, session, run, &view)?;
+        project(c, session, run, id, &event, &view)?;
     }
     drop(rows);
     drop(q);

@@ -3898,6 +3898,172 @@ mod source_recovery {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_close_rejects_cell_child_admission_without_stop_requested() {
+        use maka_agent_facts::cells::CellEvent;
+
+        struct OwnerCloseBoundaryTool {
+            entered_prepare: StdMutex<Option<oneshot::Sender<()>>>,
+            release_prepare: StdMutex<Option<oneshot::Receiver<()>>>,
+            effect_ran: Arc<AtomicBool>,
+        }
+        impl ToolPreparer for OwnerCloseBoundaryTool {
+            fn names(&self) -> Vec<String> {
+                vec!["owner_close_boundary".into()]
+            }
+            fn prepare(
+                &self,
+                _name: String,
+                _input: Value,
+                _context: ToolCallContext,
+                cancellation: CancellationToken,
+            ) -> PreparationFuture {
+                let entered = self.entered_prepare.lock().unwrap().take();
+                let release = self
+                    .release_prepare
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("one owner_close_boundary preparation");
+                let effect_ran = self.effect_ran.clone();
+                Box::pin(async move {
+                    if let Some(entered) = entered {
+                        let _ = entered.send(());
+                    }
+                    tokio::select! {
+                        res = release => res.map_err(|e| maka_agent_facts::tool_call::ToolRejection::PreparationFailed { message: e.to_string() })?,
+                        _ = cancellation.cancelled() => return Err(maka_agent_facts::tool_call::ToolRejection::PreparationFailed { message: "prepare cancelled".into() }),
+                    }
+                    Ok(PreparedEffect::new(move |_| {
+                        let effect_ran = effect_ran.clone();
+                        Box::pin(async move {
+                            effect_ran.store(true, Ordering::SeqCst);
+                            Ok(ToolSuccess::from(ToolOutput::Text("must not run".into())))
+                        })
+                    }))
+                })
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let effect_ran = Arc::new(AtomicBool::new(false));
+        let mut rig = Rig::new().expect("owned owner-close cell fixture");
+        rig.extra_tools.push(ToolRegistration {
+            definition: ToolDefinition {
+                name: "owner_close_boundary".into(),
+                description: "Pauses during preparation so owner.stop cancels before ChildAdmitted"
+                    .into(),
+                input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+                provider: None,
+                freeform: None,
+                output_schema: None,
+            },
+            nesting: ToolNesting::Nestable,
+            semantics: ToolSemantics::Parallel,
+            handler: ToolHandler::Prepared(Arc::new(OwnerCloseBoundaryTool {
+                entered_prepare: StdMutex::new(Some(entered_tx)),
+                release_prepare: StdMutex::new(Some(release_rx)),
+                effect_ran: effect_ran.clone(),
+            })),
+        });
+
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            let session = rig.start().await?;
+            rig.assemble(&session).await?;
+            let attempt = rig.attempt().await?;
+
+            let exec_input = json!({
+                "code": "await tools.owner_close_boundary({});",
+                "yield_time_ms": 30000
+            });
+            let (exec_key, exec_t1) = rig
+                .tool(attempt, "exec", "owner-close-exec", exec_input.clone())
+                .await?;
+            let driver = rig.driver.as_ref().unwrap();
+            let run = driver.access.execution().run_id;
+            let view = driver.state.frontier(run).await?;
+            let context = driver.context(&view, &exec_key)?;
+            let (exec, source) = rig
+                .cells
+                .as_ref()
+                .unwrap()
+                .prepare(
+                    context,
+                    "exec",
+                    &exec_input,
+                    driver.catalog.clone(),
+                    CancellationToken::new(),
+                    CancellationToken::new(),
+                )
+                .await?;
+            let exec_released = Arc::new(AtomicBool::new(false));
+            rig.begin(
+                exec,
+                exec_t1,
+                exec_key.clone(),
+                source,
+                driver.original_effects.clone(),
+                exec_released.clone(),
+            )?;
+
+            // Wait until ChildPrepared is committed, then begin owner shutdown by cancelling
+            // owner.stop WITHOUT writing StopRequested or revoking the driver claim.
+            entered_rx.await?;
+            rig.driver.as_ref().unwrap().owner.stop.cancel();
+            let view_before_admit = rig.driver.as_ref().unwrap().state.frontier(run).await?;
+            assert!(
+                !view_before_admit.stopped && view_before_admit.terminal.is_none(),
+                "owner.stop shutdown begins before any durable StopRequested"
+            );
+
+            release_tx.send(()).map_err(|_| "prepare gate dropped")?;
+            rig.complete().await?;
+
+            assert!(
+                !effect_ran.load(Ordering::SeqCst),
+                "prepared child effect must not execute once owner.stop is cancelled"
+            );
+            let driver = rig.driver.as_ref().unwrap();
+            let facts = driver.state.history(run, 0, 256).await?;
+            assert!(
+                !facts.iter().any(|entry| matches!(
+                    &entry.fact,
+                    Fact::Cell {
+                        event: CellEvent::ChildAdmitted { .. }
+                    }
+                )),
+                "owner.stop shutdown must prevent fresh ChildAdmitted commits: {facts:?}"
+            );
+            assert!(
+                facts.iter().any(|entry| matches!(
+                    &entry.fact,
+                    Fact::Cell {
+                        event: CellEvent::ChildRejected { diagnostic, .. }
+                    } if diagnostic.contains("agent_run_owner_closed")
+                )),
+                "expected ChildRejected(agent_run_owner_closed) in run history: {facts:?}"
+            );
+
+            let cells = rig.cells.as_ref().unwrap();
+            cells.coordinator.shutdown().await?;
+            driver.workers.close();
+            driver.workers.wait().await;
+            assert!(cells.original_cleanup_confirmed().await?);
+            assert!(driver.original_effects.settle_all(true).await?);
+            rig.work_effects.as_ref().unwrap().settle().await?;
+            rig.lease.take().unwrap().finish();
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await;
+        let cleanup = rig.finish().await;
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "owner close cell child admission test failed: {result:?}; {cleanup:?}"
+        );
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn source_consumed_while_authority_probe_is_busy_is_retried_after_retirement() {
         let mut rig = Rig::new().expect("owned source recovery fixture");
         let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
@@ -9290,7 +9456,7 @@ async fn failed_background_summary_is_prepared_again_on_the_next_step() {
             &session,
             Budget {
                 tokens: None,
-                retries: 0,
+                retries: 1,
                 deadline: None,
             },
             false,
@@ -9482,7 +9648,7 @@ async fn deterministic_422_background_summary_defers_in_soft_window_and_runs_for
             &session,
             Budget {
                 tokens: None,
-                retries: 1,
+                retries: 0,
                 deadline: None,
             },
             false,

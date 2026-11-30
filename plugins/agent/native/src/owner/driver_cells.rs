@@ -1849,6 +1849,9 @@ impl NativeCellPort {
             if self.admission_closed.is_cancelled() || !self.run.cleanup.confirmed() {
                 return Err(ToolError::Failed("Cell admission is stopped".into()));
             }
+            if let Err(reason) = self.run.access.check_owner_live() {
+                return Err(ToolError::Failed(reason));
+            }
             match self
                 .run
                 .state

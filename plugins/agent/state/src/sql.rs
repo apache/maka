@@ -2126,13 +2126,17 @@ pub(crate) fn append_cell_child_admission(
             false,
         ));
     }
-    if let Err(error) = view.check_effect_admission() {
-        return Ok((
-            crate::store::CellChildAdmissionOutcome::Rejected(format!(
-                "Cell admission is quarantined: {error}"
-            )),
-            false,
-        ));
+    match view.check_effect_admission() {
+        Ok(()) => {}
+        Err(StoreError::InvalidTransition(reason)) => {
+            return Ok((
+                crate::store::CellChildAdmissionOutcome::Rejected(format!(
+                    "Cell admission is quarantined: {reason}"
+                )),
+                false,
+            ));
+        }
+        Err(error) => return Err(error),
     }
     let cell_view = view
         .cells
@@ -2196,7 +2200,7 @@ pub(crate) fn append_cell_child_admission(
             }
         }
         for approval in &consumed {
-            if let Err(error) = crate::interactions::consume_cell_approval_with_view(
+            match crate::interactions::consume_cell_approval_with_view(
                 c,
                 run,
                 &view,
@@ -2204,10 +2208,14 @@ pub(crate) fn append_cell_child_admission(
                 admission.operation,
                 *approval,
             ) {
-                return Ok((
-                    crate::store::CellChildAdmissionOutcome::Rejected(error.to_string()),
-                    false,
-                ));
+                Ok(()) => {}
+                Err(StoreError::InvalidTransition(reason)) => {
+                    return Ok((
+                        crate::store::CellChildAdmissionOutcome::Rejected(reason),
+                        false,
+                    ));
+                }
+                Err(error) => return Err(error),
             }
         }
     }
