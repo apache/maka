@@ -1582,6 +1582,12 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     }
     let root = crate::input::event_root(surface);
     if escape && (focused_field(&root) || crate::native::web_focused(surface)) {
+        // If the window is set to close on Escape, close it now instead of
+        // only moving focus away from the text field (which would require a
+        // second Escape to actually dismiss the window).
+        if crate::window::escape(surface) {
+            return true;
+        }
         if let Some(window) = root.ns().window() {
             window.makeFirstResponder(Some(root.ns()));
         }

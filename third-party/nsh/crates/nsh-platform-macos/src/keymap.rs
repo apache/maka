@@ -162,9 +162,10 @@ fn matched(surface: &Rc<Surface>, event: &NSEvent, fallback: bool) -> bool {
             if is_copy {
                 return crate::text::copy(surface);
             }
+            // Leave Escape to the window's close-on-escape policy,
+            // even when focus is in a text field (e.g. the Quick Tools popup).
             if keystroke.key == Key::Escape && m == Modifiers::default() {
-                crate::text::clear(surface);
-                return true;
+                return false;
             }
             crate::text::clear(surface);
         }
