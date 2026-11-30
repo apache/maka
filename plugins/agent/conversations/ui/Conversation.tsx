@@ -1405,7 +1405,7 @@ export function Conversation(props: ConversationProps) {
   });
   type DisplayEntry =
     | TrajectoryEntry
-    | { kind: 'summary'; key: string; turnKey: string }
+    | { kind: 'summary'; key: string; turnKey: string; followedByReply?: boolean }
     | { kind: 'sources'; key: string; sources: AnswerSource[]; citationRowIds?: string[] }
     | { kind: 'process'; key: string; group: ProcessGroup }
     | {
@@ -1564,13 +1564,17 @@ export function Conversation(props: ConversationProps) {
         // A Turn the Bot started because a worker finished carries that worker as the
         // origin of its opening message; the reply can then link to the worker's record.
         const worker = sent ? reportedWorker(section.rowsById.values(), openTurn) : undefined;
-        if (sent)
+        if (sent) {
+          const previous = result.at(-1);
+          if (previous?.kind === 'summary' && previous.turnKey === openTurn)
+            previous.followedByReply = true;
           result.push({
             kind: 'bot',
             key: `bot/${openTurn}`,
             turnId: openTurn,
             ...(worker !== undefined ? { worker } : {}),
           });
+        }
         // Silence is valid and gets no marker; a Turn that neither sent nor slept would
         // look the same, so say so.
         const turn = section.turns.get(openTurn);
@@ -5350,6 +5354,10 @@ export function Conversation(props: ConversationProps) {
               <TurnSummary
                 turn={turn}
                 state={turnState(initial.turnKey)}
+                followedByReply={(() => {
+                  const current = entry();
+                  return current.kind === 'summary' && current.followedByReply;
+                })()}
                 groups={groups}
                 row={currentRow}
                 expanded={() => turnExpanded(turn())}
