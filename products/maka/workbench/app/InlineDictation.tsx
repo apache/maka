@@ -89,6 +89,14 @@ function controller(id: string, open: () => Recording) {
   const levels = signal(Array<number>(28).fill(0));
   const seconds = signal(0);
   const error = signal('');
+  const permission = signal<'request' | 'settings' | null>(null);
+  const authorizing = signal(false);
+  const refreshPermission = () => {
+    const status = host.dictationMicrophoneStatus();
+    permission.set(
+      status === 'granted' ? null : status === 'notDetermined' ? 'request' : 'settings',
+    );
+  };
   let view: Attachment | null = null;
   let recorder: Recording | null = null;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -106,6 +114,7 @@ function controller(id: string, open: () => Recording) {
     recorder = null;
     pendingText.set('');
     error.set('');
+    permission.set(null);
     phase.set('idle');
     sessions.delete(id);
   };
@@ -116,6 +125,32 @@ function controller(id: string, open: () => Recording) {
     seconds,
     error,
     cancel,
+    permission,
+    authorizing,
+    dismissPermission() {
+      permission.set(null);
+      view?.editor()?.focus();
+    },
+    async authorize() {
+      const original = view;
+      if (!original || !permission() || authorizing()) return;
+      original.editor()?.focus();
+      authorizing.set(true);
+      try {
+        await host.authorizeDictationMicrophone();
+        if (view === original && permission()) refreshPermission();
+      } catch (reason) {
+        if (view === original) original.error(reason);
+      } finally {
+        authorizing.set(false);
+      }
+    },
+    startFromComposer() {
+      if (!view || phase() !== 'idle' || view.editor()?.composing() || authorizing()) return;
+      refreshPermission();
+      if (permission()) view.editor()?.focus();
+      else void api.start();
+    },
     attach(next: Attachment) {
       view = next;
     },
@@ -179,6 +214,18 @@ function controller(id: string, open: () => Recording) {
       } catch (reason) {
         if (recorder === native) {
           cancel();
+          const key = reason instanceof Error ? reason.message : reason;
+          if (
+            view &&
+            !view.quickLauncher &&
+            key === 'dictation.error.microphone_permission_denied'
+          ) {
+            refreshPermission();
+            if (permission()) {
+              view.editor()?.focus();
+              return;
+            }
+          }
           view?.error(localizeDictationError(reason));
         }
       }

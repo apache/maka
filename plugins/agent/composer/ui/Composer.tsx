@@ -36,7 +36,11 @@ import {
   StagedAttachments,
 } from '../../../../products/maka/workbench/app/Attachments';
 import { ComposerDetails } from '../../../../products/maka/workbench/app/ComposerDetails';
-import { ComposerShelf, ComposerShelfRow } from '../../../../products/maka/workbench/app/Feedback';
+import {
+  ComposerShelf,
+  ComposerShelfRow,
+  InlineCallout,
+} from '../../../../products/maka/workbench/app/Feedback';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { SessionPermissionsSelect } from '../../../../products/maka/workbench/app/SessionPermissionsSelect';
 import type { AgentExecution } from '../../../../packages/plugin-sdk/src/generated/runtime.js';
@@ -634,6 +638,23 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         </View>
       </If>
       {props.request}
+      <If when={dictationPreferences.enabled() && !!dictation()?.permission()}>
+        <InlineCallout
+          tone="info"
+          message={
+            dictation()!.permission() === 'request'
+              ? tr('dictation.permission.required')
+              : tr('dictation.error.microphone_permission_denied')
+          }
+          action={{
+            label:
+              dictation()!.permission() === 'request' ? tr('Allow') : tr('Open System Settings'),
+            disabled: dictation()!.authorizing(),
+            onPress: () => void dictation()?.authorize(),
+          }}
+          onDismiss={() => dictation()?.dismissPermission()}
+        />
+      </If>
       <View style={{ flexShrink: 0 }}>
         <If when={props.session() === null && shelfStatus() !== null}>
           <ComposerShelf inset={24}>
@@ -1134,7 +1155,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                       completion.composing() ||
                       (pending() ? pending()!.sending() : !props.session()?.editable())
                     }
-                    onPress={() => void dictation()?.start()}
+                    onPress={() => dictation()?.startFromComposer()}
                     style={{
                       ...composerIconSlot,
                       borderRadius: composerIconSlot.height / 2,

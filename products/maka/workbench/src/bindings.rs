@@ -544,6 +544,35 @@ impl ApplicationHost {
         format!("dictation.{}.", self.owner.client.source().state_domain)
     }
 
+    pub fn dictation_microphone_status(&self) -> String {
+        permission_settings::dictation_microphone_status().into()
+    }
+
+    pub async fn authorize_dictation_microphone(this: Instance<Self>) -> Result<(), String> {
+        let (owner, closed) = this.with(|host| {
+            let closed = match &host.client {
+                ApplicationClient::Ui(services) => services.closed.clone(),
+                _ => host.owner.stopping.clone(),
+            };
+            (host.owner.clone(), closed)
+        });
+        drop(this);
+        execute(owner.clone(), async move {
+            let action = match permission_settings::dictation_microphone_status() {
+                "granted" => return Ok(()),
+                "notDetermined" => "request",
+                _ => "open",
+            };
+            permission_settings::while_open(
+                &closed,
+                &owner.stopping,
+                permission_settings::desktop_action(action, "microphone"),
+            )
+            .await
+        })
+        .await
+    }
+
     pub fn dictation_microphones(&self) -> Vec<serde_json::Value> {
         dictation::microphones()
     }

@@ -219,6 +219,17 @@ void maka_record_stop(const char *path, void *context, Sample done) {
 
 static void recordSpeech(NSURL *file, NSWindow *window, NSString *key, NSString *device, void *context,
                          Completion done) {
+    // The composer authorizes separately. A changed grant must never start a new system
+    // prompt (or capture audio after a pending prompt) on its recording path.
+    if (window) {
+        [pending removeObject:file.path];
+        if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
+            done(context, NULL, "dictation.error.microphone_permission_denied");
+            return;
+        }
+        showRecorder(file, key, device, context, done);
+        return;
+    }
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
                              completionHandler:^(BOOL allowed) {
                                  dispatch_async(dispatch_get_main_queue(), ^{
@@ -229,10 +240,6 @@ static void recordSpeech(NSURL *file, NSWindow *window, NSString *key, NSString 
                                      [pending removeObject:file.path];
                                      if (!allowed) {
                                          done(context, NULL, "dictation.error.microphone_permission_denied");
-                                         return;
-                                     }
-                                     if (window && (!window.visible || window.attachedSheet)) {
-                                         done(context, NULL, NULL);
                                          return;
                                      }
                                      showRecorder(file, key, device, context, done);

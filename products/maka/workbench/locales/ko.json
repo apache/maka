@@ -2935,6 +2935,7 @@
   "dictation.error.app_bundle_required": "받아쓰기를 사용하려면 Maka.app에서 여세요.",
   "dictation.error.chat_window_required": "먼저 채팅 창을 여세요.",
   "dictation.error.macos_required": "받아쓰기에는 macOS가 필요합니다.",
+  "dictation.permission.required": "메시지를 받아쓰려면 마이크 접근을 허용하세요.",
   "dictation.error.microphone_permission_denied": "시스템 설정에서 Maka의 마이크 접근을 허용하세요.",
   "dictation.error.microphone_start_failed": "마이크를 시작할 수 없습니다.",
   "dictation.error.model_connection_required": "먼저 설정에서 DeepSeek 모델 연결을 선택하세요.",

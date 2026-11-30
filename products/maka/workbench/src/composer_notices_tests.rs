@@ -26,12 +26,30 @@ use nsh_core::{
 use nsh_testing::Headless;
 
 #[nsh_core::element::class]
-struct NoticesHost;
+struct NoticesHost {
+    mic: std::cell::Cell<&'static str>,
+}
 #[nsh_core::element::class]
 impl NoticesHost {
     #[getter]
     pub fn system_locale(&self) -> String {
         "en".into()
+    }
+
+    pub fn dictation_microphone_status(&self) -> String {
+        self.mic.get().into()
+    }
+
+    pub fn authorize_dictation_microphone(&self) {
+        self.mic.set(if self.mic.get() == "notDetermined" {
+            "denied"
+        } else {
+            "granted"
+        });
+    }
+
+    pub fn message_dictation(&self) -> Result<(), String> {
+        Err("Reached the fixture recorder".into())
     }
 
     pub fn dictation_storage_prefix(&self) -> String {
@@ -41,7 +59,11 @@ impl NoticesHost {
 
 fn start(idiom: Idiom) -> Headless {
     let mut registry = crate::bindings::ui_registry();
-    registry.value("host", || Instance::new(NoticesHost));
+    registry.value("host", || {
+        Instance::new(NoticesHost {
+            mic: std::cell::Cell::new("notDetermined"),
+        })
+    });
     let sets = vec![nsh_base::registry(), registry];
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: std::path::Path::new("tests/fixtures/composer-notices.tsx")
@@ -209,4 +231,37 @@ fn compact_composer_renders_owned_blocks_immediately_without_duplicating_workspa
     app.press_key("f5").unwrap();
     app.submit("label:Ask Maka").unwrap();
     app.wait_for("text:submissions:1").unwrap();
+}
+
+#[test]
+fn microphone_permission_keeps_composer_editable_and_sendable() {
+    let mut app = start(Idiom::Desktop);
+    app.wait_for("label:Send message").unwrap();
+    app.press_key("f9").unwrap();
+    app.type_text("label:Message composer", " draft").unwrap();
+    app.press_key("mod+left").unwrap();
+    app.press_key("right").unwrap();
+    app.press("label:Dictate a message").unwrap();
+    app.wait_for("label:Allow").unwrap();
+    assert!(app.screen().enabled("label:Send message").unwrap());
+    app.press("label:Allow").unwrap();
+    app.wait_for("label:Open System Settings").unwrap();
+    // No click to refocus the editor after the permission action.
+    app.press_key("x").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:submissions:1").unwrap();
+    app.wait_for("text:hxello world draft").unwrap();
+    app.press("label:Open System Settings").unwrap();
+    assert!(!app.screen().matches("label:Open System Settings").unwrap());
+    assert!(app.screen().enabled("label:Dictate a message").unwrap());
+    let reached_recorder = |app: &Headless| {
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.contains("Reached the fixture recorder"))
+    };
+    assert!(!reached_recorder(&app));
+    app.press("label:Dictate a message").unwrap();
+    assert!(app.settle());
+    assert!(reached_recorder(&app));
 }

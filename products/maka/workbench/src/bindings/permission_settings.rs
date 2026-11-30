@@ -113,21 +113,27 @@ pub(super) fn desktop_grant(grant: &str) -> Result<bool, String> {
     }
 }
 
+pub(super) fn dictation_microphone_status() -> &'static str {
+    #[cfg(target_os = "macos")]
+    // SAFETY: this argument-free AVFoundation preflight only observes the calling process.
+    unsafe {
+        microphone_state(maka_microphone_status())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "unknown"
+    }
+}
+
 pub(super) fn desktop() -> Result<Value, String> {
     #[cfg(target_os = "macos")]
     {
         let (application, path) = desktop_app();
         // SAFETY: these argument-free preflight calls only observe the calling process.
-        let (mic, screen, ax) = unsafe {
-            (
-                maka_microphone_status(),
-                CGPreflightScreenCaptureAccess(),
-                AXIsProcessTrusted(),
-            )
-        };
+        let (screen, ax) = unsafe { (CGPreflightScreenCaptureAccess(), AXIsProcessTrusted()) };
         Ok(
             json!({"supported":true,"application":application,"canReveal":path.is_some(),"bundlePath":path,
-            "microphone": microphone_state(mic), "screen_recording": screen, "accessibility": ax}),
+            "microphone": dictation_microphone_status(), "screen_recording": screen, "accessibility": ax}),
         )
     }
     #[cfg(not(target_os = "macos"))]

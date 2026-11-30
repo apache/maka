@@ -2935,6 +2935,7 @@
   "dictation.error.app_bundle_required": "Open Maka.app to use dictation.",
   "dictation.error.chat_window_required": "Open the chat window first.",
   "dictation.error.macos_required": "Dictation requires macOS.",
+  "dictation.permission.required": "Allow microphone access to dictate a message.",
   "dictation.error.microphone_permission_denied": "Allow microphone access for Maka in System Settings.",
   "dictation.error.microphone_start_failed": "Could not start the microphone.",
   "dictation.error.model_connection_required": "Choose a DeepSeek model connection in Settings first.",

@@ -24,6 +24,7 @@ import type {
   ComposerSession,
 } from '../../../../../packages/plugin-sdk/src/composer-view.js';
 import { Composer } from '../../../../../plugins/agent/composer/ui/Composer';
+import { dictationPreferences } from '../../app/dictationPreferences';
 import { CompactComposer } from '../../../../../plugins/agent/conversations/ui/CompactComposer';
 import { createAttachmentDraft } from '../../app/attachmentDraft';
 import { InlineCallout } from '../../app/Feedback';
@@ -43,6 +44,7 @@ function Fixture() {
     message: 'The workspace for this task is unavailable.',
   });
   const submissions = signal(0);
+  const sent = signal('');
 
   let pushIntake: ((value: unknown) => void) | null = null;
   let endIntake: (() => void) | null = null;
@@ -125,7 +127,10 @@ function Fixture() {
     }),
     refreshModel: unexpected,
     previewImage: unexpected,
-    submit: () => submissions.set(submissions() + 1),
+    submit: (event) => {
+      sent.set(event.text);
+      submissions.set(submissions() + 1);
+    },
     sendRendered: () => submissions.set(submissions() + 1),
     stop: unexpected,
     permissions: {
@@ -199,6 +204,10 @@ function Fixture() {
   cleanup(
     keymap.bind(
       {
+        f9: () => {
+          overrideBlock.set(null);
+          dictationPreferences.enabled.set(true);
+        },
         f1: () => {
           clearAttachments();
           recovering.set(false);
@@ -303,6 +312,7 @@ function Fixture() {
   return (
     <View style={{ flex: 1, minHeight: 0, padding: 12 }}>
       <Text>{`submissions:${submissions()}`}</Text>
+      <Text>{sent()}</Text>
       <If
         when={surface() === 'main'}
         else={
