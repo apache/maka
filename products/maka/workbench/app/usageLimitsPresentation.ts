@@ -116,14 +116,9 @@ export function describeRelativeReset(resetsAtSeconds: number, nowMs: number): R
     return { kind: 'days', days: 1, hours: 0 };
   }
   const totalHours = Math.round(diff / HOUR_SECONDS);
-  return {
-    kind: 'days',
-    days: Math.floor(totalHours / 24),
-    hours: totalHours % 24,
-  };
+  return { kind: 'days', days: Math.floor(totalHours / 24), hours: totalHours % 24 };
 }
 
-/** True when at least one window has an active relative countdown within the 7-day horizon. */
 export function needsCountdownTick(limits: readonly UsageLimit[], nowMs: number): boolean {
   return limits.some((limit) => {
     if (limit.kind !== 'window' || limit.resetsAt == null) return false;
@@ -139,37 +134,20 @@ export function compactGroupHeading(
   periodText: string,
 ): string | null {
   if (!groupHeading) return null;
-  if (singletonGroup && groupHeading.toLowerCase() === periodText.toLowerCase()) return null;
-  return groupHeading;
+  return singletonGroup && groupHeading.toLowerCase() === periodText.toLowerCase()
+    ? null
+    : groupHeading;
 }
 
 export type UsageRowLayout =
+  | { kind: 'summary'; key: string; limit: Extract<UsageLimit, { kind: 'balance' | 'unlimited' }> }
   | {
-      kind: 'summary';
+      kind: 'metric';
       key: string;
-      limit: Extract<UsageLimit, { kind: 'balance' | 'unlimited' }>;
-    }
-  | {
-      kind: 'window';
-      key: string;
-      limit: Extract<UsageLimit, { kind: 'window' }>;
-      paired: boolean;
-      /** First row of a grouped label (null on continuation or unpaired rows). */
-      groupHeading: string | null;
-      singletonGroup: boolean;
-      inlineGroup: boolean;
-      labelSpan: 1 | 2;
-    }
-  | {
-      kind: 'disabled';
-      key: string;
-      limit: Extract<UsageLimit, { kind: 'disabled' }>;
+      limit: Extract<UsageLimit, { kind: 'window' | 'disabled' }>;
       paired: boolean;
       groupHeading: string | null;
       singletonGroup: boolean;
-      inlineGroup: boolean;
-      labelSpan: 1 | 2;
-      disabledSpan: number;
     };
 
 export interface UsageTableLayout {
@@ -222,38 +200,14 @@ export function describeUsageLayout(
   let hasResetColumn = false;
   let previousGroup: string | null = null;
   let groupStartIndex = -1;
-
-  type DraftRow =
-    | {
-        kind: 'summary';
-        key: string;
-        limit: Extract<UsageLimit, { kind: 'balance' | 'unlimited' }>;
-      }
-    | {
-        kind: 'window';
-        key: string;
-        limit: Extract<UsageLimit, { kind: 'window' }>;
-        paired: boolean;
-        groupHeading: string | null;
-        singletonGroup: boolean;
-      }
-    | {
-        kind: 'disabled';
-        key: string;
-        limit: Extract<UsageLimit, { kind: 'disabled' }>;
-        paired: boolean;
-        groupHeading: string | null;
-        singletonGroup: boolean;
-      };
-
-  const drafts: DraftRow[] = [];
+  const rows: UsageRowLayout[] = [];
 
   for (let index = 0; index < limits.length; index++) {
     const limit = limits[index]!;
     if (limit.kind === 'balance' || limit.kind === 'unlimited') {
       previousGroup = null;
       groupStartIndex = -1;
-      drafts.push({ kind: 'summary', key: `${index}:${limit.kind}`, limit });
+      rows.push({ kind: 'summary', key: `${index}:${limit.kind}`, limit });
       continue;
     }
     if (limit.kind === 'window') {
@@ -265,36 +219,20 @@ export function describeUsageLayout(
     if (paired) hasPeriodColumn = true;
     const isNewGroup = paired && previousGroup !== label;
     if (paired && !isNewGroup && groupStartIndex >= 0) {
-      const starter = drafts[groupStartIndex]!;
-      if (starter.kind !== 'summary') starter.singletonGroup = false;
+      const starter = rows[groupStartIndex]!;
+      if (starter.kind === 'metric') starter.singletonGroup = false;
     }
     const groupHeading = isNewGroup ? label : null;
     previousGroup = paired ? label : null;
-    if (isNewGroup) {
-      groupStartIndex = drafts.length;
-    } else if (!paired) {
-      groupStartIndex = -1;
-    }
-    const key = `${index}:${limit.kind}:${paired ? (groupHeading ? 'g' : 'c') : 's'}`;
-    if (limit.kind === 'window') {
-      drafts.push({
-        kind: 'window',
-        key,
-        limit,
-        paired,
-        groupHeading,
-        singletonGroup: isNewGroup,
-      });
-    } else {
-      drafts.push({
-        kind: 'disabled',
-        key,
-        limit,
-        paired,
-        groupHeading,
-        singletonGroup: isNewGroup,
-      });
-    }
+    groupStartIndex = isNewGroup ? rows.length : paired ? groupStartIndex : -1;
+    rows.push({
+      kind: 'metric',
+      key: `${index}:${limit.kind}:${paired ? (groupHeading ? 'g' : 'c') : 's'}`,
+      limit,
+      paired,
+      groupHeading,
+      singletonGroup: isNewGroup,
+    });
   }
 
   const groupedInline = mode !== 'compact' && hasPeriodColumn;
@@ -303,17 +241,6 @@ export function describeUsageLayout(
     1,
     (hasWindow ? (mode === 'terminal' ? 1 : 2) : 0) + (hasResetColumn ? 1 : 0),
   );
-
-  const rows: UsageRowLayout[] = drafts.map((draft) => {
-    if (draft.kind === 'summary') return draft;
-    const inlineGroup = groupedInline && draft.paired;
-    const labelSpan: 1 | 2 = !inlineGroup && groupedInline ? 2 : 1;
-    if (draft.kind === 'window') {
-      return { ...draft, inlineGroup, labelSpan };
-    }
-    return { ...draft, inlineGroup, labelSpan, disabledSpan };
-  });
-
   return {
     mode,
     hasWindow,
