@@ -2410,6 +2410,11 @@ export function createConversationUi(
     if (side === null) handle()?.focus();
     return true;
   };
+  const openRooms = async () => {
+    const current = overlay();
+    if ((await shell()?.openRooms?.()) && current?.kind === 'sessions')
+      closeOverlay(current.instance);
+  };
   const openRecalled = async (instance: number, origin: string | null, target: RecallTarget) => {
     if (!alive || overlay()?.instance !== instance || selected() !== origin) return false;
     const opened = await switchSession(
@@ -3595,6 +3600,7 @@ export function createConversationUi(
                       >
                         <WorkspaceBrowser
                           {...browserProps}
+                          openRooms={shell()?.openRooms && openRooms}
                           close={() => closeOverlay(current.instance)}
                         />
                       </View>

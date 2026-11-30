@@ -39,6 +39,8 @@ export interface ConversationShell {
   connectionLost(): boolean;
   openSession(sessionId: string | null): Promise<boolean>;
   openSettings(model?: ModelSelection, page?: string): void;
+  /** Present where the workbench has Rooms: switches to them, resolving whether it did. */
+  openRooms?(): Promise<boolean>;
   sidebarShown(): boolean;
   sidebarHover?(inside: boolean): void;
   sidebarDocked(): boolean;

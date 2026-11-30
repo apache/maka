@@ -64,6 +64,30 @@ async fn reply_at(desktop: &Desktop, position: nsh_terminal::Point<nsh_terminal:
     desktop.press_at(menu.center());
 }
 
+pub(super) async fn desktop_narrow_session_browser_opens_rooms() {
+    let fixture = Fixture::open().await;
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(640),
+            nsh_terminal::DevicePixels(480),
+        ),
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    desktop.press("Expand session browser").await;
+    desktop.press("More features").await;
+    desktop.press("Rooms").await;
+    desktop
+        .until("Rooms did not open from the narrow session browser", || {
+            desktop.controls("New room").first().copied()
+        })
+        .await;
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     let mut fixture = Fixture::open_with_configuration(
         Options {
