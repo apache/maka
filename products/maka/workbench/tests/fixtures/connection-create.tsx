@@ -42,8 +42,8 @@ type StoredConnection = {
 const PROVIDERS = {
   openai: {
     identity: {
-      packageId: 'maka.openai',
-      entryId: 'maka.openai',
+      packageId: 'maka.providers',
+      entryId: 'maka.providers',
       scope: 'profile',
       name: 'openai',
     },
@@ -79,6 +79,40 @@ const PROVIDERS = {
       configurationSchema: { properties: {} },
       configurationDefaults: {},
       authentication: [],
+    },
+  },
+  opencode: {
+    identity: {
+      packageId: 'maka.providers',
+      entryId: 'maka.providers',
+      scope: 'profile',
+      name: 'opencode',
+    },
+    descriptor: {
+      label: 'OpenCode',
+      anonymous: true,
+      customEndpoint: false,
+      discovery: false,
+      configurationSchema: { properties: {} },
+      configurationDefaults: {},
+      authentication: [],
+    },
+  },
+  opencodeGo: {
+    identity: {
+      packageId: 'maka.providers',
+      entryId: 'maka.providers',
+      scope: 'profile',
+      name: 'opencode-go',
+    },
+    descriptor: {
+      label: 'OpenCode Go',
+      anonymous: false,
+      customEndpoint: false,
+      discovery: false,
+      configurationSchema: { properties: {} },
+      configurationDefaults: {},
+      authentication: [{ id: 'api-key', interactive: false, label: 'API key' }],
     },
   },
 };

@@ -755,12 +755,14 @@ export function ConnectionAdvanced(props: { settings: ModelSettingsOwner }) {
           label={tr('Connection name')}
           value={form().name}
           change={(text) => owner.edit('name', text)}
+          onSubmit={submit}
           disabled={disabled()}
         />
         <SettingsInput
           label={tr('Connection ID')}
           value={form().slug}
           change={(text) => owner.edit('slug', text)}
+          onSubmit={submit}
           disabled={disabled()}
           readonly={!!form().baseline}
         />

@@ -846,12 +846,10 @@ export function SettingsInput(props: {
     },
   );
   let input: InputRef | undefined;
-  let hadValue = false;
   effect(() => {
     const masked = Boolean(props.masked);
-    const value = props.value;
-    if (!masked || props.disabled || (hadValue && !value)) revealed.set(false);
-    hadValue = value.length > 0;
+    if (!masked) focused.set(false);
+    if (!masked || props.disabled || (!props.value && !focused())) revealed.set(false);
   });
   const isMasked = () => Boolean(props.masked) && !revealed();
   const toggleLabel = () =>
