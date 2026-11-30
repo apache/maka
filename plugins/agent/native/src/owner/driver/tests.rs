@@ -11211,12 +11211,13 @@ mod replaced_antigravity_cell_recovery {
     async fn setup_replaced_run_with_files(
         rig: &mut Rig,
         with_workspace_tools: bool,
+        runtime: &str,
     ) -> Result<Seed, Box<dyn Error + Send + Sync>> {
         let session = if with_workspace_tools {
             let base = rig.directory.path().to_path_buf();
             let boot =
                 model_recovery::bootstrap_with(&base, "http://127.0.0.1:1/v1".into(), |config| {
-                    config["external"] = json!({"runtimes": {"antigravity": true}});
+                    config["external"] = json!({"runtimes": {(runtime): true}});
                     config["permissions"]["requestPermissions"] = json!(false);
                     config["tools"] = json!([{
                         "name": "Write",
@@ -11255,7 +11256,7 @@ mod replaced_antigravity_cell_recovery {
                 .to_owned()
         } else {
             rig.start_configured(None, |config| {
-                config["external"] = json!({"runtimes": {"antigravity": true}});
+                config["external"] = json!({"runtimes": {(runtime): true}});
             })
             .await?
         };
@@ -11270,7 +11271,7 @@ mod replaced_antigravity_cell_recovery {
         let selection = Selection {
             executor: "external".into(),
             settings: Settings {
-                runtime: Some("antigravity".into()),
+                runtime: Some(runtime.into()),
                 ..Settings::default()
             },
         };
@@ -11472,7 +11473,7 @@ mod replaced_antigravity_cell_recovery {
     }
 
     async fn setup_replaced_run(rig: &mut Rig) -> Result<Seed, Box<dyn Error + Send + Sync>> {
-        setup_replaced_run_with_files(rig, false).await
+        setup_replaced_run_with_files(rig, false, "antigravity").await
     }
 
     async fn gone_vm_binding(
@@ -11560,6 +11561,152 @@ mod replaced_antigravity_cell_recovery {
             }
             physical.changed().await?;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_retires_only_after_original_cleanup() {
+        let mut rig = Rig::new().unwrap();
+        let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+            let seed = setup_replaced_run_with_files(&mut rig, false, "codex").await?;
+            let queued = call(rig.client.as_ref().unwrap(), "agent", "send", json!({
+                "sessionId": seed.session, "message": "queued successor", "delivery": "queue",
+                "backend": {"kind":"executor", "selection":{"executor":"external","settings":{"runtime":"codex"}}}
+            })).await?;
+            assert_eq!(queued["kind"], "queued", "{queued}");
+            let stop = FactId::new();
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            seed.owner
+                .durable
+                .append(
+                    &seed.claim,
+                    (&head).into(),
+                    vec![
+                        Change::new(
+                            Fact::Blocked {
+                                blocker: BlockerId::new(),
+                                reason: BlockerKind::CurrentAuthorityUnavailable {
+                                    stage: AuthorityStage::BackendScope,
+                                    diagnostic: "invalid execution input: agent_executor_changed"
+                                        .into(),
+                                },
+                            },
+                            at(),
+                        ),
+                        Change {
+                            id: stop,
+                            at: at(),
+                            fact: Fact::StopRequested {
+                                requester: StopRequester::User,
+                                diagnostic: "user_requested_stop".into(),
+                            },
+                        },
+                        Change::new(Fact::StopAssessed { request: stop }, at()),
+                    ],
+                    vec![],
+                )
+                .await?;
+            drop(seed.claim);
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            assert!(head.terminal.is_none(), "original effect is still admitted");
+            let claim = seed.owner.durable.claim(seed.run).await?;
+            let (changes, blob) = close_external_parent(seed.task, seed.key)?;
+            seed.owner
+                .durable
+                .append(&claim, (&head).into(), changes, vec![blob])
+                .await?;
+            drop(claim);
+            let run = seed.run;
+            let session = seed.session;
+            let deployment = seed.spec.owner.deployment;
+            let gateway = rig.store.as_ref().unwrap().load_application(deployment).await?.unwrap().source().input.instances["client"].key;
+            drop(seed.owner);
+            let base = rig.directory.path().to_path_buf();
+            assert!(rig.finish().await.is_empty());
+            let directory = std::mem::replace(&mut rig.directory, TestDirectory::Borrowed(base.clone()));
+            rig = Rig::new()?;
+            rig.directory = directory;
+            rig.attach_host(model_recovery::root(&base, false).await?, deployment, gateway, false, None).await?;
+            let client = rig.client.as_ref().unwrap();
+            let _ = call(client, "agent", "execution", json!({"sessionId":session,"runId":run})).await?;
+            let owner = rig.captured.lock().unwrap().clone().unwrap();
+            let mut changes = owner.durable.subscribe()?;
+            loop {
+                changes.borrow_and_update();
+                let head = owner.durable.frontier(run).await?;
+                if head.terminal.is_some() {
+                    assert_eq!(head.terminal, Some(Terminal::Cancelled));
+                    assert!(!head.blocks_followup());
+                    break;
+                }
+                changes.changed().await?;
+            }
+            let history = owner.durable.history(run, 0, 128).await?;
+            assert!(history.iter().any(|item| item.id == stop));
+            assert_eq!(history.iter().filter(|item| matches!(item.fact, Fact::RunTerminated { .. })).count(), 1);
+            let next = loop {
+                changes.borrow_and_update();
+                let latest = owner.durable.latest_run(session.clone()).await?.unwrap();
+                if latest != run { break latest; }
+                changes.changed().await?;
+            };
+            let next_view = owner.durable.frontier(next).await?;
+            assert!(matches!(&next_view.spec.trigger, Trigger::Message { message_id } if queued["messageId"].as_str() == Some(message_id.as_str())));
+            let stopped = call(client, "agent", "stop", json!({"sessionId":session,"runId":run})).await?;
+            assert_eq!(stopped["requested"], true);
+            owner.wake_run(run).await?;
+            assert_eq!(owner.durable.latest_run(session.clone()).await?, Some(next));
+            assert_eq!(owner.durable.frontier(next).await?.stop_request, next_view.stop_request);
+            assert_eq!(owner.durable.history(run, 0, 128).await?.len(), history.len());
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        }))
+        .catch_unwind()
+        .await;
+        let cleanup = rig.finish().await;
+        assert!(matches!(&outcome, Ok(Ok(Ok(())))), "{outcome:?}");
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_retires_cleaned_codex_on_executor_change() -> TestResult<()> {
+        let mut rig = Rig::new()?;
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            let seed = setup_replaced_run_with_files(&mut rig, false, "codex").await?;
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            let (changes, content) = close_external_parent(seed.task, seed.key)?;
+            seed.owner
+                .durable
+                .append(&seed.claim, (&head).into(), changes, vec![content])
+                .await?;
+            drop(seed.claim);
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            assert!(head.waiting_for_authority() && head.terminal.is_none());
+            let mut changes = seed.owner.durable.subscribe()?;
+            let stopped = call(
+                rig.client.as_ref().unwrap(),
+                "agent",
+                "stop",
+                json!({"sessionId": seed.session, "runId": seed.run}),
+            )
+            .await?;
+            assert_eq!(stopped["requested"], true);
+            loop {
+                changes.borrow_and_update();
+                let head = seed.owner.durable.frontier(seed.run).await?;
+                if head.terminal.is_some() {
+                    assert_eq!(head.terminal, Some(Terminal::Cancelled));
+                    break;
+                }
+                changes.changed().await?;
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await;
+        let cleanup = rig.finish().await;
+        result??;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11942,7 +12089,7 @@ mod replaced_antigravity_cell_recovery {
     async fn recovers_unconfirmed_child_cleanup_on_interrupted_cell() {
         let mut rig = Rig::new().unwrap();
         let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
-            let seed = setup_replaced_run_with_files(&mut rig, true).await?;
+            let seed = setup_replaced_run_with_files(&mut rig, true, "antigravity").await?;
             let child_op = Uuid::new_v4();
             let child_args = json!({"path": "recovered.txt", "content": "confirmed via journal"});
             let child_input = ContentBlob::json(&child_args)?;

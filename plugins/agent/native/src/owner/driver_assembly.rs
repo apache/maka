@@ -454,7 +454,9 @@ impl Owner {
                             Ok(backend) => backend,
                             Err(error @ crate::executor::RestoreError::Changed)
                                 if accepted.selection.executor == "external"
-                                    && accepted.selection.settings.runtime.as_deref() == Some("antigravity") => {
+                                    && (accepted.selection.settings.runtime.as_deref() == Some("antigravity")
+                                        || (view.stopped && view.external.as_ref().is_some_and(|task|
+                                            task.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed))) => {
                                 preflight_stage = None;
                                 if let Some(cells) = cells.as_deref() {
                                     use maka_agent_engine::ports::CellPorts;
