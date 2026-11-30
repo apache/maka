@@ -138,10 +138,13 @@ pub(crate) fn output_limit_exhausted(view: &RunView) -> bool {
     view.output_limit_continuations > MAX_OUTPUT_LIMIT_CONTINUATIONS
 }
 
-pub(crate) fn tool_incomplete(view: &RunView, key: &ToolKey) -> Result<bool, Box<BlockerKind>> {
+pub(crate) fn tool_incomplete(
+    view: &RunView,
+    attempt: ModelAttemptId,
+) -> Result<bool, Box<BlockerKind>> {
     let closed = view
         .attempts
-        .get(&key.attempt)
+        .get(&attempt)
         .and_then(|attempt| attempt.closed.as_ref())
         .filter(|closed| {
             closed.diagnostic.is_none()
@@ -1320,7 +1323,7 @@ fn next_action(
                         .is_some_and(|attempt| attempt.step == request.step)
             })
         }) {
-            match tool_incomplete(view, &tool.key) {
+            match tool_incomplete(view, tool.key.attempt) {
                 Ok(true) => {
                     return Action::Reject(
                         tool.key.clone(),

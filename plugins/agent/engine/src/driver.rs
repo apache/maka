@@ -541,6 +541,19 @@ struct ReadyDecidedTool {
     prepared: PreparedDecision,
 }
 
+fn port_error_blocker(error: RunError) -> Result<BlockerKind, RunError> {
+    match error {
+        RunError::IsolationUnavailable(diagnostic) => {
+            Ok(BlockerKind::CurrentAuthorityUnavailable {
+                stage: AuthorityStage::BackendScope,
+                diagnostic,
+            })
+        }
+        RunError::Blocked(reason) => Ok(*reason),
+        error => Err(error),
+    }
+}
+
 fn batchable_decided_scope(completion: &Completion) -> Option<(ModelAttemptId, u64)> {
     match completion {
         Completion::Decided {
@@ -1856,14 +1869,11 @@ impl Engine {
             return Ok(());
         }
 
-        let Some(first) = batch.first() else {
-            return Ok(());
-        };
         let recovering = live.recovering_tools(&view);
         let incomplete = if recovering {
             false
         } else {
-            match reconcile::tool_incomplete(&view, &first.key) {
+            match reconcile::tool_incomplete(&view, attempt) {
                 Ok(incomplete) => incomplete,
                 Err(reason) => {
                     return self
@@ -2165,16 +2175,46 @@ impl Engine {
                 }
                 let decision = match result {
                     Ok(value) => value,
-                    Err(error) => return self.port_failure(claim, &view, error, now).await,
+                    Err(error) => {
+                        let reason = port_error_blocker(error)?;
+                        return self
+                            .settle_decided_blocker(
+                                claim,
+                                ports,
+                                view,
+                                control,
+                                key.attempt,
+                                reason,
+                                now,
+                                cancellation,
+                                retirement,
+                            )
+                            .await;
+                    }
                 };
                 if let Some(prevalidated) = prevalidated {
                     match prevalidated {
                         Ok(PrevalidatedTool::Allowed)
                             if !live.recovering_tools(&view)
-                                && !matches!(reconcile::tool_incomplete(&view, &key), Ok(true)) =>
+                                && !matches!(
+                                    reconcile::tool_incomplete(&view, key.attempt),
+                                    Ok(true)
+                                ) =>
                         {
-                            if let Err(reason) = reconcile::tool_incomplete(&view, &key) {
-                                return self.block(claim, &view, *reason, now).await;
+                            if let Err(reason) = reconcile::tool_incomplete(&view, key.attempt) {
+                                return self
+                                    .settle_decided_blocker(
+                                        claim,
+                                        ports,
+                                        view,
+                                        control,
+                                        key.attempt,
+                                        *reason,
+                                        now,
+                                        cancellation,
+                                        retirement,
+                                    )
+                                    .await;
                             }
                             let mut tool = view.tools[&tool_key(&key)].clone();
                             let publication = PendingPublication {
@@ -2266,7 +2306,20 @@ impl Engine {
                             // tool-ordering rules run cleanly on the authoritative frontier.
                         }
                         Err(error) => {
-                            return self.port_failure(claim, &view, error, now).await;
+                            let reason = port_error_blocker(error)?;
+                            return self
+                                .settle_decided_blocker(
+                                    claim,
+                                    ports,
+                                    view,
+                                    control,
+                                    key.attempt,
+                                    reason,
+                                    now,
+                                    cancellation,
+                                    retirement,
+                                )
+                                .await;
                         }
                     }
                 }
@@ -2383,7 +2436,7 @@ impl Engine {
                         if live.recovering_tools(&view) {
                             return Ok(());
                         }
-                        match reconcile::tool_incomplete(&view, &key) {
+                        match reconcile::tool_incomplete(&view, key.attempt) {
                             Ok(true) => return Ok(()),
                             Ok(false) => {}
                             Err(reason) => return self.block(claim, &view, *reason, now).await,
@@ -2955,22 +3008,8 @@ impl Engine {
         error: RunError,
         now: UnixMillis,
     ) -> Result<(), RunError> {
-        match error {
-            RunError::IsolationUnavailable(diagnostic) => {
-                self.block(
-                    claim,
-                    view,
-                    BlockerKind::CurrentAuthorityUnavailable {
-                        stage: AuthorityStage::BackendScope,
-                        diagnostic,
-                    },
-                    now,
-                )
-                .await
-            }
-            RunError::Blocked(reason) => self.block(claim, view, *reason, now).await,
-            error => Err(error),
-        }
+        let reason = port_error_blocker(error)?;
+        self.block(claim, view, reason, now).await
     }
 }
 

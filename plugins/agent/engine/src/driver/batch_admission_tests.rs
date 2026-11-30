@@ -65,6 +65,7 @@ type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 #[derive(Clone)]
 enum MockPrevalidateOutcome {
     Blocked(Box<BlockerKind>),
+    ErrBlocked(Box<BlockerKind>),
     Denied(ToolRejection),
 }
 
@@ -72,6 +73,7 @@ enum MockPrevalidateOutcome {
 struct ToolBehavior {
     semantics: Option<ToolSemantics>,
     approval: Option<ApprovalId>,
+    decide_blocked: Option<Box<BlockerKind>>,
     prevalidate_gate: Option<Arc<Notify>>,
     on_prevalidate_start: Option<Arc<Notify>>,
     on_prevalidate_finish: Option<Arc<Notify>>,
@@ -297,6 +299,18 @@ impl DriverPorts for MockDirectPorts {
                 .get(&tool.key.call)
                 .cloned()
                 .unwrap_or_default();
+            if let Some(reason) = behavior.decide_blocked {
+                if let Some(started) = &behavior.on_prevalidate_start {
+                    started.notify_one();
+                }
+                if let Some(gate) = &behavior.prevalidate_gate {
+                    gate.notified().await;
+                }
+                if let Some(finish) = &behavior.on_prevalidate_finish {
+                    finish.notify_one();
+                }
+                return Err(RunError::Blocked(reason));
+            }
             let input =
                 ContentBlob::json(tool.call.input.as_json().unwrap_or(&serde_json::json!({})))?;
             Ok(PreparedDecision {
@@ -341,13 +355,16 @@ impl DriverPorts for MockDirectPorts {
             if let Some(finish) = &behavior.on_prevalidate_finish {
                 finish.notify_one();
             }
-            Ok(Some(match behavior.prevalidate_outcome {
-                None => PrevalidatedTool::Allowed,
-                Some(MockPrevalidateOutcome::Blocked(reason)) => PrevalidatedTool::Blocked(*reason),
-                Some(MockPrevalidateOutcome::Denied(rejection)) => {
-                    PrevalidatedTool::Denied(rejection)
+            match behavior.prevalidate_outcome {
+                None => Ok(Some(PrevalidatedTool::Allowed)),
+                Some(MockPrevalidateOutcome::Blocked(reason)) => {
+                    Ok(Some(PrevalidatedTool::Blocked(*reason)))
                 }
-            }))
+                Some(MockPrevalidateOutcome::ErrBlocked(reason)) => Err(RunError::Blocked(reason)),
+                Some(MockPrevalidateOutcome::Denied(rejection)) => {
+                    Ok(Some(PrevalidatedTool::Denied(rejection)))
+                }
+            }
         })
     }
     fn validate_tool<'a>(
@@ -1610,148 +1627,168 @@ async fn run_level_blocker_non_control_revision_conflict_still_blocks_following_
 -> TestResult<()> {
     use std::sync::atomic::AtomicBool;
 
-    // Attempt starts with unconfirmed cleanup so we can inject ModelCleanupObserved(Confirmed)
-    // right between B's frontier read and B's Fact::Blocked write (non-control RevisionConflict).
-    let (_temp, root, store, claim, attempt, witness) =
-        setup_attempt_with_tools(&["0-a", "1-b", "2-c"], true, None).await?;
-    let run = claim.run();
-    let cancel = CancellationToken::new();
-    let gate_a = Arc::new(Notify::new());
-    let gate_b = Arc::new(Notify::new());
-    let gate_c = Arc::new(Notify::new());
-    let started_a = Arc::new(Notify::new());
-    let started_b = Arc::new(Notify::new());
-    let started_c = Arc::new(Notify::new());
-    let b_finished = Arc::new(Notify::new());
-    let b_ready_flag = Arc::new(AtomicBool::new(false));
-    let conflict_injected = Arc::new(AtomicBool::new(false));
+    enum BlockerShape {
+        PrevalidateOk,
+        PrevalidateErr,
+        DecideErr,
+    }
 
-    let mut behaviors = BTreeMap::new();
-    behaviors.insert(
-        "0-a".into(),
-        ToolBehavior {
-            on_prevalidate_start: Some(started_a.clone()),
-            prevalidate_gate: Some(gate_a.clone()),
-            on_prevalidate_finish: Some(gate_b.clone()),
-            ..Default::default()
-        },
-    );
-    behaviors.insert(
-        "1-b".into(),
-        ToolBehavior {
+    for shape in [
+        BlockerShape::PrevalidateOk,
+        BlockerShape::PrevalidateErr,
+        BlockerShape::DecideErr,
+    ] {
+        // Attempt starts with unconfirmed cleanup so we can inject ModelCleanupObserved(Confirmed)
+        // right between B's frontier read and B's Fact::Blocked write (non-control RevisionConflict).
+        let (_temp, root, store, claim, attempt, witness) =
+            setup_attempt_with_tools(&["0-a", "1-b", "2-c"], true, None).await?;
+        let run = claim.run();
+        let cancel = CancellationToken::new();
+        let gate_a = Arc::new(Notify::new());
+        let gate_b = Arc::new(Notify::new());
+        let gate_c = Arc::new(Notify::new());
+        let started_a = Arc::new(Notify::new());
+        let started_b = Arc::new(Notify::new());
+        let started_c = Arc::new(Notify::new());
+        let b_finished = Arc::new(Notify::new());
+        let b_ready_flag = Arc::new(AtomicBool::new(false));
+        let conflict_injected = Arc::new(AtomicBool::new(false));
+
+        let reason = Box::new(BlockerKind::CurrentAuthorityUnavailable {
+            stage: AuthorityStage::ToolBindings,
+            diagnostic: "authority unavailable".into(),
+        });
+        let mut b_behavior = ToolBehavior {
             on_prevalidate_start: Some(started_b.clone()),
             prevalidate_gate: Some(gate_b.clone()),
             on_prevalidate_finish: Some(b_finished.clone()),
-            prevalidate_outcome: Some(MockPrevalidateOutcome::Blocked(Box::new(
-                BlockerKind::CurrentAuthorityUnavailable {
-                    stage: AuthorityStage::ToolBindings,
-                    diagnostic: "authority unavailable".into(),
-                },
-            ))),
             ..Default::default()
-        },
-    );
-    behaviors.insert(
-        "2-c".into(),
-        ToolBehavior {
-            on_prevalidate_start: Some(started_c.clone()),
-            prevalidate_gate: Some(gate_c.clone()),
-            ..Default::default()
-        },
-    );
-
-    let mock_ports = MockDirectPorts::new(behaviors, 0, cancel.clone());
-    let b_ready_for_hook = b_ready_flag.clone();
-    let conflict_for_hook = conflict_injected.clone();
-    let witness_for_hook = witness.clone();
-    let post_b_now_calls = AtomicUsize::new(0);
-    *mock_ports.on_now.lock().unwrap() = Some(Box::new(move || {
-        if !b_ready_for_hook.load(Ordering::SeqCst) {
-            return;
-        }
-        // Call 1 after B finishes prevalidation is complete_decided_batch([0-a]);
-        // Call 2 is complete(1-b) right after store.frontier(run) and before try_block.
-        if post_b_now_calls.fetch_add(1, Ordering::SeqCst) == 1 {
-            let proof =
-                witness_for_hook.prepare_cleanup(OperationCleanup::Confirmed, UnixMillis(60));
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(proof.record())
-                    .unwrap();
-            });
-            conflict_for_hook.store(true, Ordering::SeqCst);
-        }
-    }));
-    let ports = Arc::new(mock_ports);
-    let b_ready_for_trigger = b_ready_flag.clone();
-    let trigger = tokio::spawn(async move {
-        started_a.notified().await;
-        started_b.notified().await;
-        started_c.notified().await;
-        gate_a.notify_one();
-        b_finished.notified().await;
-        b_ready_for_trigger.store(true, Ordering::SeqCst);
-        gate_c.notify_one();
-    });
-
-    let res = AssertUnwindSafe(async {
-        let exit = tokio::time::timeout(
-            Duration::from_secs(10),
-            Engine::new(store.clone()).drive(claim, ports.clone(), cancel),
-        )
-        .await??;
-        trigger.await?;
-        assert!(
-            conflict_injected.load(Ordering::SeqCst),
-            "expected non-control RevisionConflict to be injected right before B's blocker write"
-        );
-        assert!(
-            matches!(exit, DriverExit::Blocked { .. }),
-            "expected Run to park on CurrentAuthorityUnavailable blocker after retry, got {exit:?}"
-        );
-        let dispatched_names: BTreeSet<String> = ports
-            .dispatched()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        assert_eq!(
-            dispatched_names,
-            BTreeSet::from(["0-a".to_string()]),
-            "2-c must not dispatch even when 1-b hits a non-control RevisionConflict"
-        );
-        let history = store.history(run, 0, 200).await?;
-        let admitted_calls: BTreeSet<String> = history
-            .iter()
-            .filter_map(|f| match &f.fact {
-                Fact::ToolAdmitted { tool } => Some(tool.call.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            admitted_calls,
-            BTreeSet::from(["0-a".to_string()]),
-            "2-c must have zero ToolAdmitted after 1-b resolves its RevisionConflict"
-        );
-        let view = store.frontier(run).await?;
-        let c_key = ToolKey {
-            attempt,
-            call: "2-c".into(),
         };
-        assert!(!view.tools[&tool_key(&c_key)].admitted);
-        assert!(
-            view.blockers
-                .values()
-                .any(|b| matches!(&b.reason, BlockerKind::CurrentAuthorityUnavailable { .. }))
+        match shape {
+            BlockerShape::PrevalidateOk => {
+                b_behavior.prevalidate_outcome = Some(MockPrevalidateOutcome::Blocked(reason));
+            }
+            BlockerShape::PrevalidateErr => {
+                b_behavior.prevalidate_outcome = Some(MockPrevalidateOutcome::ErrBlocked(reason));
+            }
+            BlockerShape::DecideErr => {
+                b_behavior.decide_blocked = Some(reason);
+            }
+        }
+
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert(
+            "0-a".into(),
+            ToolBehavior {
+                on_prevalidate_start: Some(started_a.clone()),
+                prevalidate_gate: Some(gate_a.clone()),
+                on_prevalidate_finish: Some(gate_b.clone()),
+                ..Default::default()
+            },
         );
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-    })
-    .catch_unwind()
-    .await;
-    drop((store, witness));
-    root.close().await?;
-    match res {
-        Ok(r) => r?,
-        Err(p) => std::panic::resume_unwind(p),
+        behaviors.insert("1-b".into(), b_behavior);
+        behaviors.insert(
+            "2-c".into(),
+            ToolBehavior {
+                on_prevalidate_start: Some(started_c.clone()),
+                prevalidate_gate: Some(gate_c.clone()),
+                ..Default::default()
+            },
+        );
+
+        let mock_ports = MockDirectPorts::new(behaviors, 0, cancel.clone());
+        let b_ready_for_hook = b_ready_flag.clone();
+        let conflict_for_hook = conflict_injected.clone();
+        let witness_for_hook = witness.clone();
+        let post_b_now_calls = AtomicUsize::new(0);
+        *mock_ports.on_now.lock().unwrap() = Some(Box::new(move || {
+            if !b_ready_for_hook.load(Ordering::SeqCst) {
+                return;
+            }
+            // Call 1 after B finishes is complete_decided_batch([0-a]);
+            // Call 2 is complete(1-b) right after store.frontier(run) and before try_block.
+            if post_b_now_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                let proof =
+                    witness_for_hook.prepare_cleanup(OperationCleanup::Confirmed, UnixMillis(60));
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(proof.record())
+                        .unwrap();
+                });
+                conflict_for_hook.store(true, Ordering::SeqCst);
+            }
+        }));
+        let ports = Arc::new(mock_ports);
+        let b_ready_for_trigger = b_ready_flag.clone();
+        let trigger = tokio::spawn(async move {
+            started_a.notified().await;
+            started_b.notified().await;
+            started_c.notified().await;
+            gate_a.notify_one();
+            b_finished.notified().await;
+            b_ready_for_trigger.store(true, Ordering::SeqCst);
+            gate_c.notify_one();
+        });
+
+        let res = AssertUnwindSafe(async {
+            let exit = tokio::time::timeout(
+                Duration::from_secs(10),
+                Engine::new(store.clone()).drive(claim, ports.clone(), cancel),
+            )
+            .await??;
+            trigger.await?;
+            assert!(
+                conflict_injected.load(Ordering::SeqCst),
+                "expected non-control RevisionConflict to be injected right before B's blocker write"
+            );
+            assert!(
+                matches!(exit, DriverExit::Blocked { .. }),
+                "expected Run to park on CurrentAuthorityUnavailable blocker after retry, got {exit:?}"
+            );
+            let dispatched_names: BTreeSet<String> = ports
+                .dispatched()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(
+                dispatched_names,
+                BTreeSet::from(["0-a".to_string()]),
+                "2-c must not dispatch even when 1-b hits a non-control RevisionConflict"
+            );
+            let history = store.history(run, 0, 200).await?;
+            let admitted_calls: BTreeSet<String> = history
+                .iter()
+                .filter_map(|f| match &f.fact {
+                    Fact::ToolAdmitted { tool } => Some(tool.call.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                admitted_calls,
+                BTreeSet::from(["0-a".to_string()]),
+                "2-c must have zero ToolAdmitted after 1-b resolves its RevisionConflict"
+            );
+            let view = store.frontier(run).await?;
+            let c_key = ToolKey {
+                attempt,
+                call: "2-c".into(),
+            };
+            assert!(!view.tools[&tool_key(&c_key)].admitted);
+            assert!(
+                view.blockers
+                    .values()
+                    .any(|b| matches!(&b.reason, BlockerKind::CurrentAuthorityUnavailable { .. }))
+            );
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        drop((store, witness));
+        root.close().await?;
+        match res {
+            Ok(r) => r?,
+            Err(p) => std::panic::resume_unwind(p),
+        }
     }
     Ok(())
 }
