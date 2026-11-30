@@ -1555,11 +1555,8 @@ export function createConversationController(
             send.messageId &&
             steering.has(send.messageId)
               ? {
-                  id: send.id,
+                  ...send,
                   generation,
-                  historyThrough: send.historyThrough,
-                  draft: send.draft,
-                  delivery: send.delivery,
                   state: 'queued',
                   startsRun: false,
                   messageId: send.messageId,
@@ -1722,6 +1719,12 @@ export function createConversationController(
               kind: 'delivered',
               historyThrough: send?.historyThrough ?? steering.get(id)?.historyThrough ?? 0,
             });
+            if (send?.state === 'unknown')
+              updateSends((sends) =>
+                sends.map((item) =>
+                  item === send ? { ...send, state: 'started', messageId: id } : item,
+                ),
+              );
             void loadHistory();
           } else if (result.reason === 'cancelled' || queue()?.revision === check.revision) {
             recoverDelivery(id, result.reason === 'cancelled');
@@ -1911,14 +1914,12 @@ export function createConversationController(
       if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
       if (runChanged()) return rejectChangedRun();
       if (!keep({ ...send, state: 'sending', startsRun })) return false;
-      const settle = (next: ComposerSend) =>
-        updateSends((sends) =>
-          sends.map((item) =>
-            item.id === send.id && item.state === 'sending' && item.generation === generation
-              ? next
-              : item,
-          ),
-        );
+      const settle = (next: ComposerSend) => {
+        const original = composerSends().find((item) => item.id === send.id);
+        if (original?.state !== 'sending' || original.generation !== generation) return false;
+        updateSends((sends) => sends.map((item) => (item === original ? next : item)));
+        return true;
+      };
       let result: AgentSendResult;
       let preparedMessageId: string | undefined;
       try {
@@ -1941,22 +1942,24 @@ export function createConversationController(
       } catch (cause) {
         console.warn('Could not confirm send result', cause);
         if (cause instanceof MutationNotSubmitted) {
-          settle({ ...send, state: 'failed', detail: tr('Could not send the message.') });
-          hapticNotification('error');
+          if (settle({ ...send, state: 'failed', detail: tr('Could not send the message.') }))
+            hapticNotification('error');
         } else {
-          settle({
-            ...send,
-            state: 'unknown',
-            detail: unconfirmedSend(),
-            messageId: preparedMessageId,
-          });
-          hapticNotification('warning');
+          if (
+            settle({
+              ...send,
+              state: 'unknown',
+              detail: unconfirmedSend(),
+              messageId: preparedMessageId,
+            })
+          )
+            hapticNotification('warning');
         }
         return false;
       }
       if (result.kind === 'rejected' || result.kind === 'not_your_worker') {
-        settle({ ...send, state: 'failed', detail: sendRejection(result) });
-        hapticNotification('error');
+        if (settle({ ...send, state: 'failed', detail: sendRejection(result) }))
+          hapticNotification('error');
         return false;
       }
       const { messageId } = result;
@@ -2003,7 +2006,7 @@ export function createConversationController(
   };
   const editPendingSend = (id: number) => {
     const send = failedSend(id);
-    if (!send || (send.state === 'unknown' && !isRoom()) || sending()) return false;
+    if (!send || sending()) return false;
     const current = draft();
     const quotes = [...current.quotes];
     for (const quote of send.draft.quotes) {

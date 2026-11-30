@@ -240,7 +240,8 @@ export function ComposerPendingDock(props: {
   effect(() => {
     const next =
       ctrl.steeringMessages().length +
-      ctrl.pendingSends().filter((send) => !('detail' in send)).length;
+      ctrl.pendingSends().filter((send) => send.state !== 'unknown' && send.state !== 'failed')
+        .length;
     if (next < pillCount && !reduceMotion())
       LayoutAnimation.configureNext(
         LayoutAnimation.create(motion.fast, 'easeInEaseOut', 'opacity'),
@@ -272,7 +273,7 @@ export function ComposerPendingDock(props: {
               {(send) => {
                 const failure = () => {
                   const item = send();
-                  return 'detail' in item ? item : null;
+                  return item.state === 'unknown' || item.state === 'failed' ? item : null;
                 };
                 return (
                   <View style={{ gap: 4 }}>
@@ -314,15 +315,14 @@ export function ComposerPendingDock(props: {
                             </View>
                           </View>
                           <View style={actions}>
-                            <If when={send().state === 'failed' || ctrl.isRoom()}>
-                              <DockAction
-                                label={tr('Edit')}
-                                disabled={ctrl.sending()}
-                                onPress={() => {
-                                  if (ctrl.editPendingSend(send().id)) props.focusComposer();
-                                }}
-                              />
-                            </If>
+                            <DockAction
+                              label={tr('Edit')}
+                              disabled={ctrl.sending()}
+                              onPress={() => {
+                                if (ctrl.editPendingSend(send().id)) props.focusComposer();
+                              }}
+                            />
+
                             <If when={send().state === 'failed'}>
                               <DockAction
                                 label={tr('Retry')}

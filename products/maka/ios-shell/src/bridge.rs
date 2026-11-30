@@ -931,14 +931,7 @@ impl Bridge {
                 let reference = prepared.reference().get().as_bytes();
                 let message_id = match kind {
                     MessageKind::Room => maka_operation_id::room_post(&session, reference),
-                    MessageKind::Agent => {
-                        maka_operation_id::operation(&session, reference).map(|operation| {
-                            format!(
-                                "m_{}",
-                                maka_operation_id::agent_send_key(&operation, &session)
-                            )
-                        })
-                    }
+                    MessageKind::Agent => maka_operation_id::agent_message(&session, reference),
                 }
                 .ok_or_else(|| "Invalid message session ID".to_owned())?;
                 let sequence = progress

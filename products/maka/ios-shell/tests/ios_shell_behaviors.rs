@@ -5913,8 +5913,7 @@ async fn stopped_steer_with_interrupted_verification_is_recoverable_and_can_be_r
     fx.queue_item(drained);
     let (rechecked, reply) = fx.call("queueMessage").await;
     assert_eq!(rechecked, probe);
-    reply.resolve(missing_queued("cancelled"));
-    fx.app.wait_for("label:Retry").unwrap();
+    reply.resolve(missing_queued("unknown"));
     fx.app.press("label:Edit").unwrap();
     fx.app
         .wait_for("label:Remove quote: An earlier answer")
@@ -6161,7 +6160,7 @@ async fn stopped_steer_recovers_when_the_conflicting_revision_cannot_be_loaded()
         .reject("Host queue query timed out");
 
     fx.app.wait_for(DOCK_UNCONFIRMED).unwrap();
-    assert!(!fx.app.screen().matches("label:Edit").unwrap());
+    assert!(fx.app.screen().matches("label:Edit").unwrap());
     assert!(fx.app.screen().matches("label:Dismiss").unwrap());
     assert!(!fx.app.screen().matches("label:Retry").unwrap());
     assert!(!fx.app.screen().matches(DOCK_WAITING).unwrap());
@@ -6182,9 +6181,14 @@ async fn stopped_steer_recovers_when_the_conflicting_revision_cannot_be_loaded()
     let (rechecked, reply) = fx.call("queueMessage").await;
     assert_eq!(rechecked, probe);
     reply.resolve(missing_queued("unknown"));
-    assert!(fx.app.settle());
-    assert!(!fx.app.screen().matches("label:Edit").unwrap());
-    assert!(fx.app.screen().matches(DOCK_UNCONFIRMED).unwrap());
+    fx.app.press("label:Edit").unwrap();
+    assert_eq!(
+        fx.app
+            .screen()
+            .input_text("label:Message composer")
+            .unwrap(),
+        Some("Keep these words")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6241,7 +6245,7 @@ async fn retry_requires_proof_the_send_was_not_submitted() {
             .await;
         reply.reject("Host mutation result was not acknowledged: timed out");
         fx.app.wait_for(DOCK_UNCONFIRMED).unwrap();
-        assert_eq!(fx.app.screen().matches("label:Edit").unwrap(), room);
+        assert!(fx.app.screen().matches("label:Edit").unwrap());
         assert!(fx.app.screen().matches("label:Dismiss").unwrap());
         assert!(!fx.app.screen().matches("label:Retry").unwrap());
         if !room {
@@ -6315,6 +6319,43 @@ fn workspace_host_state(revision: u64, name: &str) -> Value {
         "active": connection,
         "connections": {"root-a": {"status": "connected", "connection": connection}}
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivered_idle_send_cannot_be_restored_while_awaiting_history() {
+    let mut fx = ComposerDockFixture::start(Value::Null, dock_model(), empty_queue()).await;
+    let text = "Idle receipt lost";
+    fx.app.type_text("label:Message composer", text).unwrap();
+    fx.app.press("label:Send message").unwrap();
+    let receipt = fx.prepare_message("agent", "m2").await;
+    let bubble = "id:chat-transcript >> text:Idle receipt lost";
+    fx.app.wait_for(bubble).unwrap();
+    receipt.reject("Confirm reply lost");
+    fx.app.wait_for("label:Edit").unwrap();
+    let (probe, status) = fx.call("queueMessage").await;
+    assert_eq!(probe["messageId"], "m2");
+    fx.hold_history
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    status.resolve(missing_queued("delivered"));
+    let (_, history) = fx.call("history").await;
+    fx.app
+        .wait_for_gone("label:Edit", Duration::from_secs(2))
+        .unwrap();
+    assert!(!fx.app.screen().matches("label:Retry").unwrap());
+    history.resolve(history_page(
+        2,
+        vec![quote_history_row(2, "user", "Canonical idle prompt")],
+        Value::Null,
+    ));
+    let canonical = "id:chat-transcript >> text:Canonical idle prompt";
+    fx.app.wait_for(canonical).unwrap();
+    assert_eq!(fx.app.screen().count(canonical).unwrap(), 1);
+    assert!(!fx.app.screen().matches(bubble).unwrap());
+    assert!(!fx.app.screen().matches(DOCK_UNCONFIRMED).unwrap());
+    assert!(
+        fx.calls.try_recv().is_err(),
+        "delivery verification submitted another call"
+    );
 }
 
 #[tokio::test]
