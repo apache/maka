@@ -251,22 +251,41 @@ export async function stageDesktopBundle(
     }
     await copyFile(shell, executable, constants.COPYFILE_FICLONE);
     await chmod(executable, 0o755);
-    const entitlements = join(stage, '..', `.maka-jit-${process.pid}-${Date.now()}.entitlements`);
-    await writeFile(entitlements, jitEntitlementsPlist(), 'utf8');
+    const signingFiles = await mkdtemp(join(dirname(stage), '.maka-entitlements-'));
     try {
+      const jit = join(signingFiles, 'jit.plist');
+      const desktop = join(signingFiles, 'desktop.plist');
+      await writeFile(jit, jitEntitlementsPlist());
+      await writeFile(desktop, jitEntitlementsPlist({ microphone: true }));
       for (const extra of executables) {
         const target = join(contents, 'MacOS', basename(extra));
         await copyFile(extra, target, constants.COPYFILE_FICLONE);
         await chmod(target, 0o755);
         signMachO(target, `${app.id}.${basename(extra)}`, {
-          entitlements: basename(extra) === 'maka' ? entitlements : undefined,
+          entitlements: basename(extra) === 'maka' ? jit : undefined,
         });
       }
       await stageHostBundle(join(dirname(shell), 'maka-host-shell'), contents, localizations);
       await chmod(stage, 0o755);
-      signBundle(stage, app.id, { entitlements });
+      signBundle(stage, app.id, { entitlements: desktop });
+      if (developerId(process.env.MAKA_CODESIGN_IDENTITY)) {
+        const signed = execFileSync('/usr/bin/codesign', [
+          '-d',
+          '--entitlements',
+          '-',
+          '--xml',
+          executable,
+        ]);
+        const json = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], {
+          input: signed,
+          encoding: 'utf8',
+        });
+        if (JSON.parse(json)['com.apple.security.device.audio-input'] !== true) {
+          throw new Error('Signed desktop shell requires audio input');
+        }
+      }
     } finally {
-      await rm(entitlements, { force: true });
+      await rm(signingFiles, { recursive: true, force: true });
     }
     await rm(destination, { recursive: true, force: true });
     await rename(stage, destination);
@@ -310,7 +329,7 @@ async function stageHostBundle(hostShell, contents, localizations) {
   signBundle(dirname(host), hostApp.id);
 }
 
-function jitEntitlementsPlist() {
+function jitEntitlementsPlist({ microphone = false } = {}) {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -318,16 +337,19 @@ function jitEntitlementsPlist() {
     '<dict>',
     '  <key>com.apple.security.cs.allow-jit</key>',
     '  <true/>',
+    ...(microphone ? ['  <key>com.apple.security.device.audio-input</key>', '  <true/>'] : []),
     '</dict>',
     '</plist>',
     '',
   ].join('\n');
 }
 
+const developerId = (identity) => /Developer ID/u.test(identity ?? '');
+
 function codesignArgs(identity, id, { entitlements } = {}) {
   // Real Developer ID signatures need hardened runtime and a secure timestamp for notarization;
   // V8 on Apple Silicon needs MAP_JIT (allow-jit) under hardened runtime.
-  const hardened = identity !== '-' && /Developer ID/u.test(identity);
+  const hardened = developerId(identity);
   return [
     '--force',
     '--sign',

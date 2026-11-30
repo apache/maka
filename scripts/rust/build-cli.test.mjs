@@ -495,3 +495,56 @@ test('linuxSystemLibraryRustflags appends host system library dirs only to final
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: `-C link-arg=-L/usr/lib64 -C link-arg=-L/usr/lib ${shlib}`,
   });
 });
+
+test('hardened desktop signing grants audio input only to the desktop shell', {
+  skip: process.platform !== 'darwin',
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'maka-microphone-signature-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await repository(root);
+  const names = ['maka-desktop-shell', 'maka-host-shell', 'maka', 'maka-python-worker'];
+  const binary = await readFile('/usr/bin/true');
+  for (const name of names) await writeFile(join(root, name), binary);
+  const destination = join(root, 'Maka.app');
+  const identity = 'Developer ID Application: Test';
+  const execute = childProcess.execFileSync;
+  const previous = process.env.MAKA_CODESIGN_IDENTITY;
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (previous === undefined) delete process.env.MAKA_CODESIGN_IDENTITY;
+    else process.env.MAKA_CODESIGN_IDENTITY = previous;
+  });
+  // Exercise release signing with a real Mach-O and no signing key or timestamp service.
+  t.mock.method(childProcess, 'execFileSync', (command, args, options) => {
+    if (command === '/usr/bin/codesign' && args.includes(identity)) {
+      assert.ok(args.includes('runtime') && args.includes('--timestamp'));
+      args = args.map((arg) =>
+        arg === identity ? '-' : arg === '--timestamp' ? '--timestamp=none' : arg,
+      );
+    }
+    return execute(command, args, options);
+  });
+  syncBuiltinESMExports();
+  process.env.MAKA_CODESIGN_IDENTITY = identity;
+  const executables = names.slice(2).map((name) => join(root, name));
+  await stageDesktopBundle(root, join(root, names[0]), destination, [], { executables });
+  const macos = join(destination, 'Contents/MacOS');
+  const rights = (path) => {
+    const input = execute('/usr/bin/codesign', ['-d', '--entitlements', '-', '--xml', path], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return input.length
+      ? JSON.parse(execute('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], { input }))
+      : {};
+  };
+  const jit = 'com.apple.security.cs.allow-jit';
+  const audio = 'com.apple.security.device.audio-input';
+  assert.deepEqual(rights(join(macos, names[0])), { [jit]: true, [audio]: true });
+  assert.deepEqual(rights(join(macos, 'maka')), { [jit]: true });
+  assert.deepEqual(rights(join(macos, 'maka-python-worker')), {});
+  assert.deepEqual(
+    rights(join(destination, 'Contents/Helpers/Maka Host.app/Contents/MacOS/maka-host-shell')),
+    {},
+  );
+});
