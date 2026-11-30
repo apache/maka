@@ -73,16 +73,14 @@ impl Driver<'_> {
                     self.request.task_id.to_string(),
                 ));
                 // No replay cursor: retained history must not become this task's output.
-                self.replay = true;
                 let result = self
                     .rpc(
                         &mut connection,
                         acp::ResumeSessionRequest::new(session_id.clone(), &private_cwd),
                         Some(Duration::from_secs(30)),
                     )
-                    .await;
-                self.replay = false;
-                (session_id, result?.config_options)
+                    .await?;
+                (session_id, result.config_options)
             }
             State::Running { .. } => {
                 return Err(Error::Continuity("previous prompt outcome is unknown"));
@@ -114,15 +112,11 @@ impl Driver<'_> {
             live.session_id.clone(),
             self.request.task_id.to_string(),
         ));
-        self.replay = true;
-        let configured = self
-            .configure_v2(
-                live,
-                journal.record.v2_defaults.as_deref().unwrap_or_default(),
-            )
-            .await;
-        self.replay = false;
-        configured?;
+        self.configure_v2(
+            live,
+            journal.record.v2_defaults.as_deref().unwrap_or_default(),
+        )
+        .await?;
         // Discard idle/state updates from configuration before admitting this prompt.
         self.v2 = Some(Projection::new(
             live.session_id.clone(),
@@ -143,11 +137,11 @@ impl Driver<'_> {
                 },
             )
             .await?;
-        if let Some(title) = self.setup_title.take() {
+        if let Some(title) = self.phase.enter_live() {
             self.v2
                 .as_mut()
                 .unwrap()
-                .emit_title(Some(&title), self.context.output.as_ref())
+                .emit_normalized_title(title, self.context.output.as_ref())
                 .await?;
         }
         let deadline = None;

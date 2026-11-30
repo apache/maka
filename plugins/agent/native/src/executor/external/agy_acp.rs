@@ -176,7 +176,7 @@ impl Protocol<'_> {
     async fn converse(mut self, io: &mut Pipe) -> Result<Outcome, Error> {
         let instructions = turn_instructions(self.request["instructions"].as_str());
         let setup = self.prepare(io, &instructions).await;
-        let (session, blocks, model, system_prompt_append) = match setup {
+        let (session, blocks, model, system_prompt_append, setup_title) = match setup {
             Ok(setup) => setup,
             Err(
                 error @ (Error::Cancelled
@@ -220,12 +220,8 @@ impl Protocol<'_> {
         {
             turn.event(event, self.output.as_ref()).await?;
         }
-        if let Some(event) = io
-            .setup_title
-            .take()
-            .filter(|e| e["params"]["sessionId"] == session)
-        {
-            turn.event(event, self.output.as_ref()).await?;
+        if let Some(title) = setup_title {
+            turn.emit_setup_title(title, self.output.as_ref()).await?;
         }
         let outcome = turn
             .observe(io, self.output.as_ref(), &self.bridge)
@@ -247,7 +243,7 @@ impl Protocol<'_> {
         &mut self,
         io: &mut Pipe,
         instructions: &str,
-    ) -> Result<(String, Vec<Value>, Option<String>, bool), Error> {
+    ) -> Result<(String, Vec<Value>, Option<String>, bool, Option<String>), Error> {
         let initialized = io.request("initialize", initialize_params()).await?;
         if initialized["protocolVersion"] != 1
             || initialized.pointer("/agentCapabilities/mcpCapabilities/http")
@@ -267,7 +263,13 @@ impl Protocol<'_> {
             self.journal.native_session(),
             system_prompt.as_deref(),
         );
-        let opened = io.request(method, params).await?;
+        let mut setup_title = None;
+        let expected_session = self.journal.native_session().map(str::to_owned);
+        let opened = io
+            .request_with(method, params, |event| {
+                capture_setup_title(&mut setup_title, expected_session.as_deref(), event);
+            })
+            .await?;
         let session = match self.journal.native_session() {
             Some(previous) => opened["sessionId"].as_str().unwrap_or(previous),
             None => string(&opened, "/sessionId")?,
@@ -279,11 +281,12 @@ impl Protocol<'_> {
                 "agy ACP did not discover Maka's MCP tools".into(),
             ));
         }
-        let model = select_model(io, &session, opened, self.request).await?;
+        let model = select_model(io, &session, opened, self.request, &mut setup_title).await?;
         let message = string(self.request, "/message")?;
         let blocks = prompt_blocks(message, &self.request["images"]).await?;
         self.bridge.admit()?;
-        Ok((session, blocks, model, system_prompt_append))
+        let setup_title = setup_title.and_then(|(id, title)| (id == session).then_some(title));
+        Ok((session, blocks, model, system_prompt_append, setup_title))
     }
 }
 
@@ -374,6 +377,7 @@ async fn select_model(
     session: &str,
     mut config: Value,
     request: &Value,
+    setup_title: &mut Option<(String, String)>,
 ) -> Result<Option<String>, Error> {
     let mut model_id = active_model(&config);
     if let Some(model) = request["model"]
@@ -387,9 +391,10 @@ async fn select_model(
         let (id, _) = config_value(&config, "model")
             .ok_or_else(|| Error::Invalid("agy ACP did not advertise model selection".into()))?;
         config = io
-            .request(
+            .request_with(
                 "session/set_config_option",
                 json!({"sessionId":session,"configId":id,"value":model}),
+                |event| capture_setup_title(setup_title, Some(session), event),
             )
             .await?;
         model_id = active_model(&config).or(model_id);
@@ -416,9 +421,10 @@ async fn select_model(
         })?;
         if current != level {
             let updated = io
-                .request(
+                .request_with(
                     "session/set_config_option",
                     json!({"sessionId":session,"configId":id,"value":level}),
+                    |event| capture_setup_title(setup_title, Some(session), event),
                 )
                 .await?;
             model_id = active_model(&updated).or(model_id);
@@ -478,6 +484,17 @@ impl Turn {
             prompt_id,
             host_calls: Default::default(),
         }
+    }
+
+    async fn emit_setup_title(
+        &mut self,
+        title: String,
+        output: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        if self.session_title {
+            self.projection.emit_normalized_title(title, output).await?;
+        }
+        Ok(())
     }
 
     async fn observe(
@@ -729,12 +746,32 @@ fn usage(result: &Value) -> Option<TurnUsage> {
     })
 }
 
-pub(super) fn is_valid_session_title_update(event: &Value) -> bool {
-    event
+fn capture_setup_title(
+    slot: &mut Option<(String, String)>,
+    expected_session: Option<&str>,
+    event: &Value,
+) {
+    if event["method"] != "session/update"
+        || event
+            .pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
+            != Some("session_info_update")
+    {
+        return;
+    }
+    let Some(session_id) = event.pointer("/params/sessionId").and_then(Value::as_str) else {
+        return;
+    };
+    if expected_session.is_some_and(|expected| expected != session_id) {
+        return;
+    }
+    if let Some(title) = event
         .pointer("/params/update/title")
         .and_then(Value::as_str)
         .and_then(maka_session_title::normalize)
-        .is_some()
+    {
+        *slot = Some((session_id.to_owned(), title));
+    }
 }
 
 pub(super) async fn replay(
@@ -782,23 +819,19 @@ pub(super) async fn replay(
         if let Some(current) = active_model(&event["result"]) {
             model = Some(current);
         }
-        if event["method"] == "session/update" && event["params"]["sessionId"] == session {
-            match event
+        if session_title {
+            capture_setup_title(&mut setup_title, Some(session), &event);
+        }
+        if context
+            && event["method"] == "session/update"
+            && event["params"]["sessionId"] == session
+            && event
                 .pointer("/params/update/sessionUpdate")
                 .and_then(Value::as_str)
-            {
-                Some("usage_update") if context => {
-                    setup_usage = Some(event);
-                    continue;
-                }
-                Some("session_info_update")
-                    if session_title && is_valid_session_title_update(&event) =>
-                {
-                    setup_title = Some(event);
-                    continue;
-                }
-                _ => {}
-            }
+                == Some("usage_update")
+        {
+            setup_usage = Some(event);
+            continue;
         }
         if is_response(&event, prompt_id - 1) && event.get("result").is_some() {
             break;
@@ -809,8 +842,8 @@ pub(super) async fn replay(
     if let Some(event) = setup_usage {
         turn.event(event, output).await?;
     }
-    if let Some(event) = setup_title {
-        turn.event(event, output).await?;
+    if let Some((_, title)) = setup_title {
+        turn.emit_setup_title(title, output).await?;
     }
     loop {
         let event = stream.required().await?;

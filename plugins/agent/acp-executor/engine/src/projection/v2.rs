@@ -89,13 +89,20 @@ impl Projection {
     pub(crate) fn last_body_message_id(&self) -> Option<String> {
         self.last_body.clone()
     }
-    pub(crate) async fn emit_title(
+    pub(crate) async fn emit_normalized_title(
         &mut self,
-        raw: Option<&str>,
+        title: String,
         sink: &dyn OutputSink,
     ) -> Result<(), Error> {
-        super::emit_title(&mut self.last_title, raw, sink).await?;
+        super::emit_normalized_title(&mut self.last_title, title, sink).await?;
         Ok(())
+    }
+
+    async fn emit_title(&mut self, raw: Option<&str>, sink: &dyn OutputSink) -> Result<(), Error> {
+        let Some(title) = raw.and_then(maka_session_title::normalize) else {
+            return Ok(());
+        };
+        self.emit_normalized_title(title, sink).await
     }
 
     async fn observation(&self, text: String, sink: &dyn OutputSink) -> Result<(), Error> {
@@ -120,11 +127,7 @@ impl Projection {
         &mut self,
         notification: acp::UpdateSessionNotification,
         sink: &dyn OutputSink,
-        replay: bool,
     ) -> Result<(), Error> {
-        if replay {
-            return Ok(());
-        }
         match notification.update {
             acp::SessionUpdate::AgentMessageChunk(chunk) => {
                 self.message(
@@ -335,7 +338,6 @@ mod tests {
                 serde_json::from_value(serde_json::json!({"sessionId":"s", "update":value}))
                     .unwrap(),
                 sink,
-                false,
             )
             .await
             .unwrap();
@@ -373,29 +375,5 @@ mod tests {
         assert!(!projection.completed());
         projection.accept("user".into()).unwrap();
         assert!(projection.completed());
-    }
-
-    #[tokio::test]
-    async fn session_info_update_skips_replay_and_emits_live() {
-        let sink = Sink::default();
-        let mut projection = Projection::new("s".into(), "turn".into());
-        let replay = serde_json::from_value(serde_json::json!({
-            "sessionId": "s",
-            "update": {"sessionUpdate": "session_info_update", "title": "Replayed"}
-        }))
-        .unwrap();
-        projection.update(replay, &sink, true).await.unwrap();
-        update(
-            &mut projection,
-            &sink,
-            serde_json::json!({"sessionUpdate":"session_info_update","title":"  Live\tTitle  "}),
-        )
-        .await;
-        assert_eq!(
-            *sink.0.lock().unwrap(),
-            vec![Output::SessionTitle {
-                title: "Live Title".into()
-            }]
-        );
     }
 }

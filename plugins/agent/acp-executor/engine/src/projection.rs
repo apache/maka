@@ -75,12 +75,23 @@ impl Projection {
         self.last_body.clone()
     }
 
+    pub async fn emit_normalized_title(
+        &mut self,
+        title: String,
+        sink: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        emit_normalized_title(&mut self.last_title, title, sink).await
+    }
+
     pub(crate) async fn emit_title(
         &mut self,
         raw: Option<&str>,
         sink: &dyn OutputSink,
     ) -> Result<(), Error> {
-        emit_title(&mut self.last_title, raw, sink).await
+        let Some(title) = raw.and_then(maka_session_title::normalize) else {
+            return Ok(());
+        };
+        self.emit_normalized_title(title, sink).await
     }
 
     async fn text(
@@ -368,14 +379,11 @@ fn tool_text(content: Vec<acp::ToolCallContent>) -> Result<String, Error> {
     Ok(text)
 }
 
-pub(crate) async fn emit_title(
+pub(crate) async fn emit_normalized_title(
     last: &mut Option<String>,
-    raw: Option<&str>,
+    title: String,
     sink: &dyn OutputSink,
 ) -> Result<(), Error> {
-    let Some(title) = raw.and_then(maka_session_title::normalize) else {
-        return Ok(());
-    };
     if last.as_deref() == Some(title.as_str()) {
         return Ok(());
     }

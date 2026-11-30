@@ -86,21 +86,25 @@ impl Driver<'_> {
             Event::Stderr(_) => {}
             Event::Initialized(_) => return Err(Error::Invalid("duplicate ACP initialization")),
             Event::V1Update(update) => {
-                if self.replay {
-                    if Some(update.session_id.to_string()).as_deref() != self.session() {
-                        return Err(Error::Invalid("replayed update belongs to another session"));
+                let projection = self.projection.as_mut().ok_or(Error::Invalid(
+                    "session update before session establishment",
+                ))?;
+                match &mut self.phase {
+                    ObservationPhase::Setup { .. } => {
+                        if update.session_id.to_string() != projection.session_id() {
+                            return Err(Error::Invalid(
+                                "replayed update belongs to another session",
+                            ));
+                        }
+                        if let acp::SessionUpdate::SessionInfoUpdate(info) = &update.update {
+                            self.phase.capture_title(info.title.value());
+                        }
                     }
-                    if let acp::SessionUpdate::SessionInfoUpdate(info) = &update.update {
-                        capture_setup_title(&mut self.setup_title, info.title.value());
+                    ObservationPhase::Live => {
+                        projection
+                            .update(*update, self.context.output.as_ref())
+                            .await?;
                     }
-                } else {
-                    self.projection
-                        .as_mut()
-                        .ok_or(Error::Invalid(
-                            "session update before session establishment",
-                        ))?
-                        .update(*update, self.context.output.as_ref())
-                        .await?;
                 }
             }
             Event::V2Update(update) => {
@@ -108,25 +112,23 @@ impl Driver<'_> {
                     "session update before session establishment",
                 ))?;
                 if root_update(&projection.session_id, &mut connection.children, &update)? {
-                    if self.replay
-                        && let SessionUpdate::SessionInfoUpdate(info) = &update.update
-                    {
-                        capture_setup_title(&mut self.setup_title, info.title.value());
+                    match &mut self.phase {
+                        ObservationPhase::Setup { .. } => {
+                            if let SessionUpdate::SessionInfoUpdate(info) = &update.update {
+                                self.phase.capture_title(info.title.value());
+                            }
+                        }
+                        ObservationPhase::Live => {
+                            projection
+                                .update(*update, self.context.output.as_ref())
+                                .await?;
+                        }
                     }
-                    projection
-                        .update(*update, self.context.output.as_ref(), self.replay)
-                        .await?;
                 }
             }
             _ => return Err(Error::Invalid("unexpected callback in ACP observation")),
         }
         Ok(())
-    }
-}
-
-fn capture_setup_title(slot: &mut Option<String>, raw: Option<&String>) {
-    if let Some(title) = raw.and_then(|title| maka_session_title::normalize(title)) {
-        *slot = Some(title);
     }
 }
 
@@ -236,5 +238,66 @@ mod tests {
         assert!(!route("grandchild", idle()).unwrap());
         assert!(route("stranger", idle()).is_err());
         assert!(route("root", idle()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn setup_phase_buffers_latest_valid_title_and_dedups_after_entering_live() {
+        use maka_agent_facts::executor::Output;
+        use maka_agent_ports::executor::{self, OutputSink};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<Output>>);
+        impl OutputSink for Sink {
+            fn emit(
+                &self,
+                output: Output,
+            ) -> futures_util::future::BoxFuture<'_, Result<(), executor::Error>> {
+                Box::pin(async move {
+                    self.0.lock().unwrap().push(output);
+                    Ok(())
+                })
+            }
+        }
+
+        let mut phase = ObservationPhase::Setup {
+            pending_title: None,
+        };
+        let initial = "  Setup\tTitle  ".to_owned();
+        let blank = "   ".to_owned();
+        phase.capture_title(Some(&initial));
+        phase.capture_title(None);
+        phase.capture_title(Some(&blank));
+
+        let title = phase.enter_live().unwrap();
+        assert_eq!(title, "Setup Title");
+        assert!(phase.enter_live().is_none());
+
+        let sink = Sink::default();
+        let mut v2 = v2::Projection::new("s".into(), "turn".into());
+        v2.emit_normalized_title(title, &sink).await.unwrap();
+        for update in [
+            serde_json::json!({"sessionUpdate":"session_info_update","title":"Setup Title"}),
+            serde_json::json!({"sessionUpdate":"session_info_update","title":"  Refined\tTitle "}),
+        ] {
+            v2.update(
+                serde_json::from_value(serde_json::json!({"sessionId":"s","update":update}))
+                    .unwrap(),
+                &sink,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            vec![
+                Output::SessionTitle {
+                    title: "Setup Title".into(),
+                },
+                Output::SessionTitle {
+                    title: "Refined Title".into(),
+                },
+            ]
+        );
     }
 }

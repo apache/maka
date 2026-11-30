@@ -118,8 +118,10 @@ impl Output {
                 tool_call_id, text, ..
             } => (Some(tool_call_id), Some(text)),
             Self::SessionTitle { title } => {
-                session_title(title)?;
-                (None, None)
+                if title.trim().is_empty() {
+                    return Err("invalid executor session title");
+                }
+                (None, Some(title))
             }
             Self::ContextUsage(_) | Self::TurnUsage { .. } => (None, None),
         };
@@ -140,29 +142,23 @@ fn opaque(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn session_title(value: &str) -> Result<(), &'static str> {
-    opaque(value).map_err(|_| "invalid executor session title")?;
-    if value.trim().is_empty() || value.chars().count() > 256 {
-        return Err("invalid executor session title");
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn session_title_output_validates_bounds() {
-        assert!(
-            Output::SessionTitle {
-                title: "Fix ACP title sync".into()
-            }
-            .validate()
-            .is_ok()
-        );
-        let oversized = "a".repeat(257);
-        for invalid in ["", "   ", "line1\nline2", "nul\0byte", oversized.as_str()] {
+    fn session_title_output_rejects_empty_and_nul() {
+        let long = "a".repeat(257);
+        for valid in ["Fix ACP title sync", "line1\nline2", long.as_str()] {
+            assert!(
+                Output::SessionTitle {
+                    title: valid.into()
+                }
+                .validate()
+                .is_ok()
+            );
+        }
+        for invalid in ["", "   ", "nul\0byte"] {
             assert!(
                 Output::SessionTitle {
                     title: invalid.into()

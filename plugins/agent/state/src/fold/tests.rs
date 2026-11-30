@@ -425,14 +425,6 @@ fn replay_continues_after_an_external_tool_was_rejected_before_execution() {
             task,
             index: 0,
             model_time_ms: None,
-            output: Output::SessionTitle {
-                title: "Folded ACP Title".into(),
-            },
-        },
-        Fact::ExternalTaskObserved {
-            task,
-            index: 1,
-            model_time_ms: None,
             output: Output::MessageEnd {
                 message_id: "response".into(),
             },
@@ -455,12 +447,6 @@ fn replay_continues_after_an_external_tool_was_rejected_before_execution() {
         apply(&mut view, fact);
     }
     assert_eq!(view.terminal, Some(Terminal::Cancelled));
-    assert_eq!(
-        view.external
-            .as_ref()
-            .and_then(|task| task.session_title.as_deref()),
-        Some("Folded ACP Title")
-    );
 }
 
 #[test]
