@@ -2845,14 +2845,40 @@ mod tests {
     }
 
     #[test]
+    fn launcher_arrows_recall_history_after_the_first_result_and_restore_the_draft() {
+        let mut app = fixture("quick-settings.tsx");
+        app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();
+        app.press_key("f8").unwrap();
+        let input = "label:Search tools or ask Maka";
+        app.type_text(input, "Alpha").unwrap();
+        assert!(app.screen().selected("label:Open Alpha One Alpha").unwrap());
+        app.press_key("down").unwrap();
+        assert!(app.screen().selected("label:Open Alpha Two Alpha").unwrap());
+        app.press_key("up").unwrap();
+        assert!(app.screen().selected("label:Open Alpha One Alpha").unwrap());
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("Alpha"));
+
+        app.press_key("up").unwrap();
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("remembered"));
+        app.wait_for("text:No matches.").unwrap();
+        app.press_key("up").unwrap();
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("older"));
+        app.press_key("down").unwrap();
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("remembered"));
+        app.press_key("down").unwrap();
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("Alpha"));
+        app.press_key("down").unwrap();
+        assert!(app.screen().selected("label:Open Alpha Two Alpha").unwrap());
+        app.press_key("x").unwrap();
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("Alphax"));
+    }
+
+    #[test]
     fn launcher_filters_selected_actions_and_restores_the_query() {
         let mut app = fixture("quick-settings.tsx");
         app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();
         app.press_key("f8").unwrap();
         app.wait_for("label:Search tools or ask Maka").unwrap();
-        app.press_key("up").unwrap();
-        app.wait_for("text:remembered").unwrap();
-        app.press_key("down").unwrap();
         app.type_text("label:Search tools or ask Maka", "Alpha")
             .unwrap();
         app.press_key("down").unwrap();

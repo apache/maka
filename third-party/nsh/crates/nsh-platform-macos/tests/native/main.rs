@@ -87,6 +87,8 @@ mod nested_bounce;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
 #[cfg(target_os = "macos")]
+mod popup_keymap;
+#[cfg(target_os = "macos")]
 mod presenting;
 #[cfg(target_os = "macos")]
 mod press_momentum;
@@ -148,6 +150,8 @@ fn main() {
         {
             if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
                 layout_animation_bench::run();
+            } else if std::env::var_os("NSH_POPUP_KEYMAP_CHECK_ONLY").is_some() {
+                popup_keymap::run();
             } else if std::env::var_os("NSH_WINDOW_ESCAPE_CHECK_ONLY").is_some() {
                 window_escape::run();
             } else if std::env::var_os("NSH_WINDOW_FOCUS_CHECK_ONLY").is_some() {
@@ -353,6 +357,7 @@ fn main() {
                 selection_keys::run();
                 nested_bounce::run();
                 nested_run_loop::run();
+                popup_keymap::run();
                 // Last: they leave the app an accessory, never activated.
                 press_momentum::run();
                 window_focus::run();
