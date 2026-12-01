@@ -11213,11 +11213,20 @@ mod replaced_antigravity_cell_recovery {
         with_workspace_tools: bool,
         runtime: &str,
     ) -> Result<Seed, Box<dyn Error + Send + Sync>> {
+        setup_run_with_runtimes(rig, with_workspace_tools, runtime, runtime).await
+    }
+
+    async fn setup_run_with_runtimes(
+        rig: &mut Rig,
+        with_workspace_tools: bool,
+        runtime: &str,
+        enabled: &str,
+    ) -> Result<Seed, Box<dyn Error + Send + Sync>> {
         let session = if with_workspace_tools {
             let base = rig.directory.path().to_path_buf();
             let boot =
                 model_recovery::bootstrap_with(&base, "http://127.0.0.1:1/v1".into(), |config| {
-                    config["external"] = json!({"runtimes": {(runtime): true}});
+                    config["external"] = json!({"runtimes": {(enabled): true}});
                     config["permissions"]["requestPermissions"] = json!(false);
                     config["tools"] = json!([{
                         "name": "Write",
@@ -11256,7 +11265,7 @@ mod replaced_antigravity_cell_recovery {
                 .to_owned()
         } else {
             rig.start_configured(None, |config| {
-                config["external"] = json!({"runtimes": {(runtime): true}});
+                config["external"] = json!({"runtimes": {(enabled): true}});
             })
             .await?
         };
@@ -11573,6 +11582,18 @@ mod replaced_antigravity_cell_recovery {
                 "backend": {"kind":"executor", "selection":{"executor":"external","settings":{"runtime":"codex"}}}
             })).await?;
             assert_eq!(queued["kind"], "queued", "{queued}");
+            // Recreate the persisted pending request from before the activation changed.
+            let queue = seed.owner.durable.queue();
+            let pending = queue.read(seed.session.clone()).await?;
+            let mut previous = pending.entries[0].request.clone();
+            let current_backend = previous.spec.backend.clone();
+            let BackendSpec::Executor { descriptor, .. } = &seed.spec.backend else { unreachable!() };
+            let old = ContentBlob::new(seed.owner.durable.content(seed.run, descriptor.clone()).await?);
+            previous.spec.backend = seed.spec.backend.clone();
+            queue.execute(seed.session.clone(), maka_agent_state::queue::QueueCommand {
+                id: FactId::new(), at: at(), expected_revision: pending.revision,
+                edit: maka_agent_state::queue::QueueEdit::Update { request: Box::new(previous.clone()) },
+            }, vec![old]).await?;
             let stop = FactId::new();
             let head = seed.owner.durable.frontier(seed.run).await?;
             seed.owner
@@ -11652,6 +11673,9 @@ mod replaced_antigravity_cell_recovery {
             };
             let next_view = owner.durable.frontier(next).await?;
             assert!(matches!(&next_view.spec.trigger, Trigger::Message { message_id } if queued["messageId"].as_str() == Some(message_id.as_str())));
+            assert_eq!(next_view.spec.backend, current_backend);
+            assert_eq!(next_view.spec.permission_basis, previous.spec.permission_basis);
+            assert_eq!(next_view.spec.workspace, previous.spec.workspace);
             let stopped = call(client, "agent", "stop", json!({"sessionId":session,"runId":run})).await?;
             assert_eq!(stopped["requested"], true);
             owner.wake_run(run).await?;
@@ -11700,6 +11724,71 @@ mod replaced_antigravity_cell_recovery {
                 }
                 changes.changed().await?;
             }
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await;
+        let cleanup = rig.finish().await;
+        result??;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_without_runtime_waits_for_original_effect() -> TestResult<()> {
+        stopped_without_authority(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_without_workspace_waits_for_original_effect() -> TestResult<()> {
+        stopped_without_authority(true).await
+    }
+
+    async fn stopped_without_authority(remove_workspace: bool) -> TestResult<()> {
+        let mut rig = Rig::new()?;
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            let seed = setup_run_with_runtimes(&mut rig, false, "codex", "antigravity").await?;
+            if remove_workspace {
+                let workspace = rig.directory.path().join("workspace");
+                std::fs::rename(&workspace, workspace.with_file_name("moved"))?;
+            }
+            drop(seed.claim);
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            let stage = if remove_workspace { AuthorityStage::WorkspaceScope } else { AuthorityStage::BackendScope };
+            assert!(head.blockers.values().any(|b| matches!(&b.reason, BlockerKind::CurrentAuthorityUnavailable { stage: blocked, .. } if *blocked == stage)), "{:?}", head.blockers);
+            assert!(!head.stopped && head.terminal.is_none());
+            let stopped = call(
+                rig.client.as_ref().unwrap(),
+                "agent",
+                "stop",
+                json!({"sessionId":seed.session,"runId":seed.run}),
+            )
+            .await?;
+            assert_eq!(stopped["requested"], true);
+            let (mut effects, blob) = close_external_parent(seed.task, seed.key)?;
+            let cleanup = effects.pop().unwrap();
+            seed.owner
+                .durable
+                .observe(seed.run, vec![cleanup], vec![])
+                .await?;
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            assert!(
+                seed.owner
+                    .durable
+                    .frontier(seed.run)
+                    .await?
+                    .terminal
+                    .is_none()
+            );
+            seed.owner
+                .durable
+                .observe(seed.run, effects, vec![blob])
+                .await?;
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            assert_eq!(
+                seed.owner.durable.frontier(seed.run).await?.terminal,
+                Some(Terminal::Cancelled)
+            );
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
         .await;
