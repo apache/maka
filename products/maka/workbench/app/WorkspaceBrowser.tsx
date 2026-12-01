@@ -59,6 +59,8 @@ import {
 } from './ui';
 import { Icon } from './Icon';
 import type { Browsing, BrowserProject, BrowserScope, BrowserWorkspace } from './browsing';
+import { ProjectMenuItems } from './ProjectActions';
+import type { SidebarProjectRemoveTarget } from './projectRegistration';
 import { SessionActions } from './SessionActions';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 import { Automations } from './Automations';
@@ -121,6 +123,12 @@ export type WorkspaceBrowserProps = {
   addProject?(): void;
   /** Whether a project registration or native folder dialog is currently in flight. */
   addingProject?(): boolean;
+  /** Renames a registered sidebar project. */
+  renameProject?(project: BrowserProject): void;
+  /** Removes a sidebar project or workspace group (archiving its active conversations). */
+  removeProject?(target: SidebarProjectRemoveTarget): void;
+  /** Whether a sidebar project action (rename/remove/restore) is currently in flight. */
+  projectActionBusy?(): boolean;
   /** Open the persistent Bot; absent when the Bot mode is not offered. */
   openBot?(expectedSessionId: string | null): void;
   /** The Bot Session, listed only through its own entry. */
@@ -323,6 +331,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const choosingWorkspace = signal(false);
   const automationsOpen = signal(false);
   const moreFeaturesOpen = signal(false);
+  const projectMenusOpen = signal(0);
   const addingProject = () => Boolean(props.addingProject?.());
   let holdingHover = false;
   const syncHoverHold = (active: boolean) => {
@@ -332,7 +341,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
   };
   const setMoreFeaturesOpen = (open: boolean) => moreFeaturesOpen.set(open);
-  effect(() => syncHoverHold(moreFeaturesOpen() || addingProject()));
+  effect(() =>
+    syncHoverHold(
+      moreFeaturesOpen() ||
+        addingProject() ||
+        Boolean(props.projectActionBusy?.()) ||
+        projectMenusOpen() > 0,
+    ),
+  );
   const sortByTime = () =>
     platform.idiom !== 'terminal' &&
     browser.filter() === 'all' &&
@@ -1306,7 +1322,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     <View style={{ flexDirection: 'row', height: 32 }}>
                       <Button
                         accessibilityLabel={tr('Add project')}
-                        disabled={!props.addProject || addingProject() || props.connectionLost()}
+                        disabled={
+                          !props.addProject ||
+                          addingProject() ||
+                          Boolean(props.projectActionBusy?.()) ||
+                          props.connectionLost()
+                        }
                         onPress={props.addProject ? inputAction(props.addProject, null) : undefined}
                         style={{
                           flex: 1,
@@ -1406,7 +1427,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       tooltip={textTooltip(() =>
                         addingProject() ? tr('Adding project…') : tr('Add project'),
                       )}
-                      disabled={!props.addProject || addingProject() || props.connectionLost()}
+                      disabled={
+                        !props.addProject ||
+                        addingProject() ||
+                        Boolean(props.projectActionBusy?.()) ||
+                        props.connectionLost()
+                      }
                       onPress={props.addProject ? inputAction(props.addProject, null) : undefined}
                       style={{
                         width: 32,
@@ -1507,7 +1533,49 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   !pinned && rowIds()[rowIds().indexOf(key()) - 1] === 'section:projects';
                 const projectRow = () => !pinned && showProjectsSection();
                 const groupHeight = pinned ? 28 : 32;
-                return (
+                const canCreate = () => workspace() !== null && browser.filter() === 'all';
+                const canRename = () =>
+                  projectRow() &&
+                  Boolean(props.renameProject) &&
+                  group().project !== null &&
+                  !group().project!.archived;
+                const removeTarget = (): SidebarProjectRemoveTarget | null => {
+                  const current = group();
+                  if (current.project !== null) {
+                    return {
+                      kind: 'project',
+                      key: current.key,
+                      name: current.name,
+                      project: current.project,
+                      knownSessionCount: current.sessions.length,
+                      maybeMore: browser.hasMore(),
+                    };
+                  }
+                  const seed = current.sessions[0];
+                  if (current.key.startsWith('path:') && current.path !== null && seed) {
+                    return {
+                      kind: 'path',
+                      key: current.key,
+                      name: current.name,
+                      path: current.path,
+                      seedSessionId: seed,
+                      knownSessionCount: current.sessions.length,
+                      maybeMore: browser.hasMore(),
+                    };
+                  }
+                  return null;
+                };
+                const canRemove = () =>
+                  projectRow() && Boolean(props.removeProject) && removeTarget() !== null;
+                const hasMenu = () => projectRow() && (canCreate() || canRename() || canRemove());
+                let menuOpen = false;
+                const setMenuOpen = (next: boolean) => {
+                  if (menuOpen === next) return;
+                  menuOpen = next;
+                  projectMenusOpen.set(Math.max(0, projectMenusOpen() + (next ? 1 : -1)));
+                };
+                cleanup(() => setMenuOpen(false));
+                const row = (
                   <View
                     style={{
                       flexDirection: 'row',
@@ -1561,7 +1629,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       </Text>
                       <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
                     </Button>
-                    <If when={workspace() !== null && browser.filter() === 'all'}>
+                    <If when={canCreate()}>
                       <Button
                         accessibilityLabel={tr('New conversation in {name}', {
                           name: group().name,
@@ -1590,6 +1658,49 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       </Button>
                     </If>
                   </View>
+                );
+                if (pinned) return row;
+                return (
+                  <ContextMenu
+                    disabled={
+                      !hasMenu() ||
+                      props.switching() ||
+                      props.connectionLost() ||
+                      Boolean(props.projectActionBusy?.())
+                    }
+                    offset={4}
+                    margin={8}
+                    popupStyle={floatingStyle()}
+                    onOpenChange={({ open }) => setMenuOpen(open)}
+                    trigger={row}
+                  >
+                    <ProjectMenuItems
+                      name={group().name}
+                      canCreate={canCreate()}
+                      canRename={canRename()}
+                      canRemove={canRemove()}
+                      removeConfirms={
+                        group().sessions.length > 0 || browser.hasMore() || group().project === null
+                      }
+                      onCreate={() => {
+                        const target = workspace();
+                        if (!target) return;
+                        createWorkspace({
+                          workspace: target,
+                          origin: props.selected(),
+                          label: group().project?.path ?? group().name,
+                        });
+                      }}
+                      onRename={() => {
+                        const project = group().project;
+                        if (project && !project.archived) props.renameProject?.(project);
+                      }}
+                      onRemove={() => {
+                        const target = removeTarget();
+                        if (target) props.removeProject?.(target);
+                      }}
+                    />
+                  </ContextMenu>
                 );
               }
               const session = () => sessionsById().get(key());

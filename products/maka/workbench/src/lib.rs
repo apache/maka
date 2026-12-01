@@ -3104,6 +3104,84 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_project_context_menu_renames_and_removes_projects() {
+        let mut app = headless_fixture(
+            "tests/fixtures/sidebar-project-menu.tsx",
+            Size::new(px(800.0), px(560.0)),
+            true,
+        );
+        let status =
+            |app: &mut nsh_testing::Headless, renames: usize, archives: usize, archived: usize| {
+                app.wait_for(&format!(
+                    "text:renames:{renames} archives:{archives} archivedSessions:{archived}"
+                ))
+                .unwrap();
+            };
+
+        app.wait_for("label:Collapse Alpha").unwrap();
+        app.wait_for("label:Collapse Beta").unwrap();
+        app.wait_for("label:Collapse worktree").unwrap();
+        app.wait_for("text:Pinned alpha").unwrap();
+        status(&mut app, 0, 0, 0);
+
+        // 1. Empty registered project removes immediately without confirmation dialog.
+        app.right_click("label:Collapse Beta").unwrap();
+        app.wait_for("label:Rename project Beta").unwrap();
+        app.wait_for("label:Remove project Beta").unwrap();
+        app.press("label:Remove project Beta").unwrap();
+        status(&mut app, 0, 1, 0);
+        assert!(!app.screen().matches("label:Collapse Beta").unwrap());
+
+        // 2. Rename a registered project via context menu + ProjectRenameDialog.
+        app.right_click("label:Collapse Alpha").unwrap();
+        app.wait_for("label:Rename project Alpha").unwrap();
+        app.press("label:Rename project Alpha").unwrap();
+        app.wait_for("text:Rename project").unwrap();
+        app.type_text("label:Project name", " Prime").unwrap();
+        app.press("label:Save project name").unwrap();
+        app.wait_for("label:Collapse Alpha Prime").unwrap();
+        status(&mut app, 1, 1, 0);
+
+        // 3. Remove registered project with active root + child conversations (excluding pinned).
+        app.right_click("label:Collapse Alpha Prime").unwrap();
+        app.wait_for("label:Remove project Alpha Prime").unwrap();
+        app.press("label:Remove project Alpha Prime").unwrap();
+        app.wait_for("text:Remove “Alpha Prime” from sidebar?")
+            .unwrap();
+        app.wait_for("text:This archives the project and 2 active conversations. Files on disk are not deleted, and you can restore them later.").unwrap();
+        app.press("label:Confirm remove project").unwrap();
+        status(&mut app, 1, 2, 2);
+        assert!(!app.screen().matches("label:Collapse Alpha Prime").unwrap());
+        // Pinned conversation stays intact in Pinned section.
+        app.wait_for("text:Pinned alpha").unwrap();
+
+        // Unloaded project: group must not expose Remove as a loose path group.
+        app.right_click("label:Collapse unloaded").unwrap();
+        assert!(
+            !app.screen()
+                .matches("label:Remove project unloaded")
+                .unwrap()
+        );
+        app.press_key("escape").unwrap();
+
+        // 4. Unregistered path group has no Rename action and archives its folder conversations.
+        app.right_click("label:Collapse worktree").unwrap();
+        app.wait_for("label:Remove project worktree").unwrap();
+        assert!(
+            !app.screen()
+                .matches("label:Rename project worktree")
+                .unwrap()
+        );
+        app.press("label:Remove project worktree").unwrap();
+        app.wait_for("text:Remove “worktree” from sidebar?")
+            .unwrap();
+        app.wait_for("text:This archives 1 active conversation in this folder so it no longer appears in the sidebar. Files on disk are not deleted, and you can restore conversations from Archived.").unwrap();
+        app.press("label:Confirm remove project").unwrap();
+        status(&mut app, 1, 2, 3);
+        assert!(!app.screen().matches("label:Collapse worktree").unwrap());
+    }
+
+    #[test]
     fn sidebar_add_project_empty_state_alignment_and_restore_flow() {
         let mut app = headless_fixture(
             "tests/fixtures/sidebar-add-project.tsx",
