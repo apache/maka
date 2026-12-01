@@ -605,11 +605,18 @@ impl TaskOwner {
                 .into();
                 fchmod(&resource_fd, Mode::RWXU)?;
                 evidence::check_directory(&resource_fd, true)?;
-                mkdirat(&resource_fd, "owner", Mode::RWXU)?;
-                let path = namespace.join(&name);
-                for child in ["workspace", "baseline", "home", "tmp", "launch", "inputs"] {
-                    std::fs::create_dir_all(path.join(child))?;
+                for child in [
+                    "workspace",
+                    "baseline",
+                    "home",
+                    "tmp",
+                    "owner",
+                    "launch",
+                    "inputs",
+                ] {
+                    mkdirat(&resource_fd, child, Mode::RWXU)?;
                 }
+                let path = namespace.join(&name);
                 for directory in INITIAL_HOME_DIRECTORIES {
                     std::fs::create_dir_all(path.join("home").join(directory))?;
                 }
@@ -701,6 +708,7 @@ impl TaskOwner {
             let stderr = tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .open(resource.join("owner/snapshot.stderr"))
                 .await?;
             let status = run_sandboxed_helper(
@@ -1669,6 +1677,69 @@ mod tests {
             std::fs::metadata(&fresh)?.permissions().mode() & 0o777,
             0o700
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepare_live_creates_private_task_directories_and_seals_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        if !os::SUPPORTED {
+            return Ok(());
+        }
+        struct RemoveDir(PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let state = temp.path().join("state");
+        std::fs::create_dir(&source)?;
+        std::fs::create_dir(&state)?;
+        let owner = TaskOwner::prepare_live(
+            &source,
+            &state,
+            &std::env::current_exe()?,
+            CancellationToken::new(),
+        )
+        .await?;
+        let descriptor = owner.descriptor();
+        let _cleanup = RemoveDir(descriptor.resource_ref.clone());
+
+        assert_eq!(
+            std::fs::metadata(&descriptor.resource_ref)?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        for child in [
+            "workspace",
+            "baseline",
+            "home",
+            "tmp",
+            "owner",
+            "launch",
+            "inputs",
+        ] {
+            assert_eq!(
+                std::fs::metadata(descriptor.resource_ref.join(child))?
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "directory {child} should be created with private 0700 permissions"
+            );
+        }
+
+        owner.into_no_launch_seal().record().await?;
+        assert!(matches!(
+            cleanup_evidence(&descriptor).await?,
+            Some(CleanupEvidence::NeverLaunched { snapshot: None })
+        ));
         Ok(())
     }
 }
