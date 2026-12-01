@@ -4094,3 +4094,6 @@ mod preset_settings_tests;
 
 #[cfg(test)]
 mod spec_view_tests;
+
+#[cfg(test)]
+mod usage_limits_tests;

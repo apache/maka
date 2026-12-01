@@ -119,11 +119,17 @@ export function describeRelativeReset(resetsAtSeconds: number, nowMs: number): R
   return { kind: 'days', days: Math.floor(totalHours / 24), hours: totalHours % 24 };
 }
 
-export function needsCountdownTick(limits: readonly UsageLimit[], nowMs: number): boolean {
+export function needsUsageClockTick(
+  limits: readonly UsageLimit[],
+  nowMs: number,
+  options?: { includePace?: boolean },
+): boolean {
+  const includePace = options?.includePace ?? false;
   return limits.some((limit) => {
     if (limit.kind !== 'window' || limit.resetsAt == null) return false;
     const diff = limit.resetsAt - nowMs / 1000;
-    return diff > 0 && diff <= WEEK_SECONDS;
+    if (diff > 0 && diff <= WEEK_SECONDS) return true;
+    return includePace && paceRemainingPercent(limit.period, limit.resetsAt, nowMs) !== null;
   });
 }
 

@@ -30,7 +30,7 @@ import {
   formatUsageBalance,
   HOUR_SECONDS,
   MINUTE_SECONDS,
-  needsCountdownTick,
+  needsUsageClockTick,
   paceRemainingPercent,
   remainingShare,
   USAGE_BAR_MAX_WIDTH,
@@ -69,9 +69,11 @@ let sharedMinuteClock: ReturnType<typeof createMinuteClock> | undefined;
 let minuteClockSubscribers = 0;
 let minuteClockTimer: ReturnType<typeof setInterval> | undefined;
 
-function useMinuteClock(limits: () => UsageLimit[]) {
+function useMinuteClock(limits: () => UsageLimit[], includePace: boolean) {
   const clock = (sharedMinuteClock ??= createMinuteClock());
-  const ticking = computed(() => needsCountdownTick(limits(), Math.max(clock(), Date.now())));
+  const ticking = computed(() =>
+    needsUsageClockTick(limits(), Math.max(clock(), Date.now()), { includePace }),
+  );
   effect(() => {
     if (lifecycle() !== 'active') return;
     const now = Date.now();
@@ -371,7 +373,7 @@ export function UsageLimitsList(props: {
   const terminal = platform.idiom === 'terminal';
   const mode = (): UsageLayoutMode =>
     terminal ? 'terminal' : props.layout === 'compact' ? 'compact' : 'table';
-  const clock = useMinuteClock(props.limits);
+  const clock = useMinuteClock(props.limits, !terminal);
   const layout = computed(() => describeUsageLayout(props.limits(), mode()));
   const columnGap = () => (mode() === 'terminal' ? 16 : mode() === 'compact' ? 8 : 12);
 

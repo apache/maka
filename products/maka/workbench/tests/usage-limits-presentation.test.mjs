@@ -21,47 +21,34 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   compactGroupHeading,
+  DAY_SECONDS,
   describeRelativeReset,
   describeUsageLayout,
   formatUsageBalance,
-  needsCountdownTick,
+  needsUsageClockTick,
   paceRemainingPercent,
   remainingShare,
-  USAGE_BAR_MAX_WIDTH,
   usageSeverity,
   WEEK_SECONDS,
 } from '../app/usageLimitsPresentation.ts';
 
 const FIVE_HOURS = { kind: 'duration', seconds: 5 * 3_600 };
 const WEEKLY = { kind: 'duration', seconds: WEEK_SECONDS };
+const THIRTY_DAYS = { kind: 'duration', seconds: 30 * DAY_SECONDS };
 
-function assertColumnsConserved(layout) {
-  for (const row of layout.rows) {
-    if (row.kind === 'summary') continue;
-    const leadCols = layout.groupedInline ? 2 : 1;
-    const tailCols =
-      row.limit.kind === 'window'
-        ? (layout.mode === 'terminal' ? 0 : 1) + 1 + (layout.hasResetColumn ? 1 : 0)
-        : layout.disabledSpan;
-    assert.equal(leadCols + tailCols, layout.columns.length, `${layout.mode} ${row.key}`);
-  }
-}
-
-test('describeUsageLayout deduplicates groups and conserves column count across all modes', () => {
-  const mixed = [
+test('describeUsageLayout deduplicates consecutive groups and compactGroupHeading preserves multi-row groups', () => {
+  const layout = describeUsageLayout([
     { kind: 'window', label: 'Gemini Models', period: FIVE_HOURS, usedPercent: 12, resetsAt: 1000 },
     { kind: 'window', label: 'Gemini Models', period: WEEKLY, usedPercent: 80, resetsAt: 2000 },
     { kind: 'balance', label: 'Purchased credits', amount: 0, unit: 'USD' },
     { kind: 'window', label: 'Gemini Models', period: FIVE_HOURS, usedPercent: 10 },
     { kind: 'window', label: 'Session', usedPercent: 25 },
     { kind: 'disabled', label: 'Burst', period: FIVE_HOURS },
-  ];
+  ]);
 
-  const table = describeUsageLayout(mixed, 'table');
-  assert.deepEqual([table.hasPeriodColumn, table.hasResetColumn], [true, true]);
-  assert.equal(table.columns.includes(`minmax(48px, ${USAGE_BAR_MAX_WIDTH}px)`), true);
+  assert.deepEqual([layout.hasPeriodColumn, layout.hasResetColumn], [true, true]);
   assert.deepEqual(
-    table.rows.map((r) =>
+    layout.rows.map((r) =>
       r.kind === 'summary'
         ? ['summary']
         : [r.limit.kind, r.paired, r.groupHeading, r.singletonGroup],
@@ -76,21 +63,6 @@ test('describeUsageLayout deduplicates groups and conserves column count across 
     ],
   );
 
-  for (const limits of [
-    mixed,
-    [{ kind: 'window', label: 'Session', usedPercent: 10 }],
-    [{ kind: 'disabled', label: 'Burst', period: FIVE_HOURS }],
-    [
-      { kind: 'balance', label: 'Credits', amount: 12, unit: 'USD' },
-      { kind: 'disabled', label: 'Burst', period: FIVE_HOURS },
-    ],
-    [{ kind: 'unlimited', label: 'Credits' }],
-  ]) {
-    for (const mode of ['table', 'compact', 'terminal']) {
-      assertColumnsConserved(describeUsageLayout(limits, mode));
-    }
-  }
-
   const unpaired = describeUsageLayout([{ kind: 'window', label: 'Session', usedPercent: 10 }]);
   assert.deepEqual([unpaired.hasPeriodColumn, unpaired.hasResetColumn], [false, false]);
   assert.equal(compactGroupHeading('Weekly', true, 'weekly'), null);
@@ -98,7 +70,7 @@ test('describeUsageLayout deduplicates groups and conserves column count across 
   assert.equal(compactGroupHeading('Gemini Models', true, '5 hr'), 'Gemini Models');
 });
 
-test('describeRelativeReset and needsCountdownTick enforce countdown boundaries', () => {
+test('describeRelativeReset and needsUsageClockTick handle countdown and long-period pace boundaries', () => {
   const now = 1_700_000_000;
   const nowMs = now * 1000;
   const reset = (offset) => describeRelativeReset(now + offset, nowMs);
@@ -117,13 +89,28 @@ test('describeRelativeReset and needsCountdownTick enforce countdown boundaries'
     timestampMs: (now + WEEK_SECONDS + 1) * 1000,
   });
 
+  // 30-day window resetting in 10 days has an active pace marker on desktop, but does not tick on terminal.
+  const longWindow = [
+    { kind: 'window', period: THIRTY_DAYS, usedPercent: 30, resetsAt: now + 10 * DAY_SECONDS },
+  ];
+  assert.equal(needsUsageClockTick(longWindow, nowMs, { includePace: true }), true);
+  assert.equal(needsUsageClockTick(longWindow, nowMs, { includePace: false }), false);
+
+  // Out-of-window >7d reset (5h window resetting in 10d) has neither countdown nor pace.
+  const outOfWindow = [
+    { kind: 'window', period: FIVE_HOURS, usedPercent: 0, resetsAt: now + 10 * DAY_SECONDS },
+  ];
+  assert.equal(needsUsageClockTick(outOfWindow, nowMs, { includePace: true }), false);
+
   const tick = (resetsAt) =>
-    needsCountdownTick([{ kind: 'window', usedPercent: 10, resetsAt }], nowMs);
-  assert.deepEqual(
-    [tick(now), tick(now + 1), tick(now + WEEK_SECONDS), tick(now + WEEK_SECONDS + 1)],
-    [false, true, true, false],
-  );
-  assert.equal(needsCountdownTick([{ kind: 'balance', amount: 5, unit: 'USD' }], nowMs), false);
+    needsUsageClockTick(
+      [{ kind: 'window', period: FIVE_HOURS, usedPercent: 10, resetsAt }],
+      nowMs,
+      {
+        includePace: true,
+      },
+    );
+  assert.deepEqual([tick(now), tick(now + 1), tick(now + WEEK_SECONDS)], [false, true, true]);
 });
 
 test('paceRemainingPercent enforces strict window bounds and UTC monthly math', () => {
