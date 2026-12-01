@@ -295,7 +295,7 @@ impl ToolCatalog {
             .ok_or_else(|| {
                 unsupported(
                     "wait",
-                    vec!["Codex cell is still running but wait is not declared".into()],
+                    vec!["Code Mode cell is still running but wait is not declared".into()],
                 )
             })?;
         cache

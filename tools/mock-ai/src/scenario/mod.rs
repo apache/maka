@@ -2438,14 +2438,19 @@ impl ScenarioEngine {
         .await
     }
 
-    fn observe_codex_cell<'a>(
+    fn observe_code_cell<'a>(
         &self,
         session: &Session,
         catalog: Option<&ToolCatalog>,
         receipts: &mut Vec<ReceiptInput<'a>>,
         history: Option<u64>,
     ) -> Result<Option<ScenarioEvaluation>, ScenarioError> {
-        fn running(result: &Value) -> Option<&str> {
+        enum RunningCell<'b> {
+            Codex(&'b str),
+            Maka(String),
+        }
+
+        fn running_codex_cell(result: &Value) -> Option<&str> {
             let head = result
                 .as_str()
                 .or_else(|| result.as_array()?.first()?["text"].as_str())?
@@ -2454,6 +2459,56 @@ impl ScenarioEngine {
             head.strip_prefix("Script running with cell ID ")
                 .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
         }
+
+        fn running_maka_header(value: &Value) -> Option<String> {
+            if value["kind"] == "maka.archived_tool_result" {
+                let status = &value["cellStatus"];
+                return (status["state"] == "running")
+                    .then(|| status["cell_id"].as_str())
+                    .flatten()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+            }
+            (value["state"] == "running")
+                .then(|| value["cell_id"].as_str())
+                .flatten()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        }
+
+        fn running_maka_cell(result: &Value) -> Option<String> {
+            match result {
+                Value::String(text) => {
+                    let first = text.lines().next()?.trim();
+                    if !first.starts_with('{') {
+                        return None;
+                    }
+                    let header: Value = serde_json::from_str(first).ok()?;
+                    running_maka_header(&header)
+                }
+                Value::Array(items) => {
+                    let first = items.first()?;
+                    matches!(
+                        first["type"].as_str(),
+                        Some("text" | "input_text" | "output_text")
+                    )
+                    .then(|| first.get("text"))
+                    .flatten()
+                    .and_then(running_maka_cell)
+                }
+                Value::Object(_) => running_maka_header(result).or_else(|| {
+                    matches!(
+                        result["type"].as_str(),
+                        Some("text" | "input_text" | "output_text")
+                    )
+                    .then(|| result.get("text"))
+                    .flatten()
+                    .and_then(running_maka_cell)
+                }),
+                _ => None,
+            }
+        }
+
         let mut data = session.inner.lock().unwrap();
         let mut next_poll = None;
         let mut kept = 0;
@@ -2463,7 +2518,9 @@ impl ScenarioEngine {
                 .call_id
                 .strip_prefix("wait_")
                 .and_then(|id| id.split_once('_'));
-            let cell = running(receipt.result);
+            let cell = running_codex_cell(receipt.result)
+                .map(RunningCell::Codex)
+                .or_else(|| running_maka_cell(receipt.result).map(RunningCell::Maka));
             if alias.is_some() || cell.is_some() {
                 let origin = alias.map_or(receipt.call_id, |(_, origin)| origin);
                 let &(revision, slot) = data
@@ -2474,11 +2531,23 @@ impl ScenarioEngine {
                 let publication = &mut data.decisions[revision.0 - 1];
                 let fail = || ScenarioError::UnexpectedReceipt {
                     call_id: receipt.call_id.into(),
-                    reason: "invalid Codex cell observation".into(),
+                    reason: "invalid Code Mode cell observation".into(),
                 };
-                if !matches!(&publication.decision.recipe.kind, PlanKind::Tools(bindings) if bindings[slot].is_codex_code())
-                {
+                let PlanKind::Tools(bindings) = &publication.decision.recipe.kind else {
                     return Err(fail());
+                };
+                let binding = &bindings[slot];
+                if !binding.is_code_mode() {
+                    return Err(fail());
+                }
+                if let Some(ref running) = cell {
+                    let dialect_ok = match running {
+                        RunningCell::Codex(_) => binding.is_codex_code(),
+                        RunningCell::Maka(_) => !binding.is_codex_code(),
+                    };
+                    if !dialect_ok {
+                        return Err(fail());
+                    }
                 }
                 let poll = if let Some((serial, _)) = alias {
                     serial
@@ -2491,7 +2560,11 @@ impl ScenarioEngine {
                 } else {
                     0
                 };
-                if let Some(id) = cell {
+                if let Some(running) = cell {
+                    let id = match &running {
+                        RunningCell::Codex(id) => *id,
+                        RunningCell::Maka(id) => id.as_str(),
+                    };
                     let tracked = publication.cell.get_or_insert_with(|| CellObservation {
                         id: id.into(),
                         polls: 0,
@@ -2500,7 +2573,9 @@ impl ScenarioEngine {
                         return Err(fail());
                     }
                     if current {
-                        next_poll = Some(poll.checked_add(1).ok_or_else(fail)?);
+                        let next = poll.checked_add(1).ok_or_else(fail)?;
+                        next_poll =
+                            Some(next_poll.map_or(next, |existing: u32| existing.max(next)));
                     }
                     continue;
                 }
@@ -2619,12 +2694,8 @@ impl ScenarioEngine {
         if receipts.is_empty() {
             return Ok(vec![]);
         }
-        if request
-            .registered_harness
-            .as_deref()
-            .is_some_and(|h| h.starts_with("codex-app-server-codemode-"))
-        {
-            self.observe_codex_cell(&session, None, &mut receipts, None)?;
+        if supports_code_cell_wait(request.registered_harness.as_deref()) {
+            self.observe_code_cell(&session, None, &mut receipts, None)?;
         }
         let receipts = prepare_receipts(receipts)?;
         loop {
@@ -2679,12 +2750,9 @@ impl ScenarioEngine {
         let catalog = ToolCatalog::from_request(request);
         let mut input = ScenarioRequest::new(&catalog, request.protocol);
         let (mut receipts, checkpoint) = wire_evidence(request)?;
-        if request
-            .registered_harness
-            .as_deref()
-            .is_some_and(|h| h.starts_with("codex-app-server-codemode-"))
+        if supports_code_cell_wait(request.registered_harness.as_deref())
             && let Some(wait) =
-                self.observe_codex_cell(session, Some(&catalog), &mut receipts, history)?
+                self.observe_code_cell(session, Some(&catalog), &mut receipts, history)?
         {
             return Ok(wait);
         }
@@ -2809,6 +2877,19 @@ fn client_summary_receipt<'a>(
 }
 
 type WireEvidence<'a> = (Vec<ReceiptInput<'a>>, Option<CheckpointReceipt<'a>>);
+
+fn supports_code_cell_wait(harness: Option<&str>) -> bool {
+    harness.is_some_and(|h| {
+        h.starts_with("codex-app-server-codemode-")
+            || ["maka-codemode", "maka-host-codemode", "maka-acp-codemode"]
+                .iter()
+                .any(|family| {
+                    h == *family
+                        || h.strip_prefix(family)
+                            .is_some_and(|suffix| suffix.starts_with('-'))
+                })
+    })
+}
 
 fn wire_evidence<'a>(request: &'a NormalizedRequest) -> Result<WireEvidence<'a>, ScenarioError> {
     let mut receipts = Vec::new();
@@ -3052,6 +3133,332 @@ mod tests {
             .unwrap();
         assert!(calls(&done.plan).is_empty());
         assert_eq!(done.confirmed_call_ids, std::slice::from_ref(&exec.id));
+    }
+
+    #[tokio::test]
+    async fn maka_yielded_cell_is_observed_with_wait_until_completed() {
+        let engine = engine(
+            spec()
+                .with_step("read", read("a.txt", "alpha"))
+                .with_step("done", final_answer()),
+        );
+        let request = |messages: Value| {
+            let mut req = normalize(
+                Protocol::OpenaiChatCompletions,
+                Transport::Http,
+                json!({
+                    "messages": messages,
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "exec",
+                                "description": "JavaScript Code Mode. Call tools.Read({ path }) and emit with text(...).",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"code": {"type": "string"}},
+                                    "required": ["code"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        },
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "wait",
+                                "description": "Observe a cell_id returned by running exec/wait.",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {
+                                        "cell_id": {"type": "string"},
+                                        "yield_time_ms": {"type": "integer"}
+                                    },
+                                    "required": ["cell_id"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        }
+                    ]
+                }),
+            );
+            req.registered_harness = Some("maka-host-codemode".into());
+            req
+        };
+        let first = engine
+            .evaluate_normalized("session-a", &request(json!([])))
+            .await
+            .unwrap();
+        let exec = calls(&first.plan)[0];
+        assert_eq!(exec.name, "exec");
+
+        let running = json!({
+            "role": "tool",
+            "tool_call_id": exec.id,
+            "content": json!({"state": "running", "cell_id": "cell-uuid-1"}).to_string()
+        });
+        let wait1_eval = engine
+            .evaluate_normalized("session-a", &request(json!([running])))
+            .await
+            .unwrap();
+        let poll1 = calls(&wait1_eval.plan)[0];
+        assert_eq!(poll1.name, "wait");
+        assert_eq!(poll1.id, format!("wait_1_{}", exec.id));
+        assert_eq!(poll1.arguments["cell_id"], "cell-uuid-1");
+        assert_eq!(poll1.arguments["yield_time_ms"], 30000);
+        assert!(wait1_eval.confirmed_call_ids.is_empty());
+
+        let running_poll1 = json!({
+            "role": "tool",
+            "tool_call_id": poll1.id,
+            "content": json!({"state": "running", "cell_id": "cell-uuid-1"}).to_string()
+        });
+        let wait2_eval = engine
+            .evaluate_normalized("session-a", &request(json!([running, running_poll1])))
+            .await
+            .unwrap();
+        let poll2 = calls(&wait2_eval.plan)[0];
+        assert_eq!(poll2.name, "wait");
+        assert_eq!(poll2.id, format!("wait_2_{}", exec.id));
+        assert_eq!(poll2.arguments["cell_id"], "cell-uuid-1");
+        assert!(wait2_eval.confirmed_call_ids.is_empty());
+
+        let mismatch_cell = json!({
+            "role": "tool",
+            "tool_call_id": poll2.id,
+            "content": json!({"state": "running", "cell_id": "cell-uuid-other"}).to_string()
+        });
+        assert!(
+            engine
+                .evaluate_normalized(
+                    "session-a",
+                    &request(json!([running, running_poll1, mismatch_cell]))
+                )
+                .await
+                .is_err()
+        );
+
+        let codex_format = json!({
+            "role": "tool",
+            "tool_call_id": poll2.id,
+            "content": "Script running with cell ID 7\nWall time 0.1 seconds\nOutput:\n"
+        });
+        assert!(
+            engine
+                .evaluate_normalized(
+                    "session-a",
+                    &request(json!([running, running_poll1, codex_format]))
+                )
+                .await
+                .is_err()
+        );
+
+        let interrupted = json!({
+            "role": "tool",
+            "tool_call_id": poll2.id,
+            "is_error": true,
+            "content": json!({"state": "interrupted", "cell_id": "cell-uuid-1", "diagnostic": "killed", "heap": "expired", "bindings": "invalid"}).to_string()
+        });
+        assert!(
+            engine
+                .evaluate_normalized(
+                    "session-a",
+                    &request(json!([running, running_poll1, interrupted]))
+                )
+                .await
+                .is_err()
+        );
+
+        let header = json!({
+            "state": "completed",
+            "cell_id": "cell-uuid-1",
+            "result": {"ok": true, "value": null, "toolCalls": [{"index": 1, "name": "Read"}]}
+        });
+        let slots =
+            json!([{"slot": 0, "result": {"kind": "completed", "value": {"content": "alpha\n"}}}]);
+        let completed = json!({
+            "role": "tool",
+            "tool_call_id": poll2.id,
+            "content": format!("{header}\n{slots}")
+        });
+        let done = engine
+            .evaluate_normalized(
+                "session-a",
+                &request(json!([running, running_poll1, completed])),
+            )
+            .await
+            .unwrap();
+        assert!(calls(&done.plan).is_empty());
+        assert_eq!(done.confirmed_call_ids, std::slice::from_ref(&exec.id));
+    }
+
+    #[tokio::test]
+    async fn maka_yielded_cell_handles_anthropic_blocks_and_archived_running() {
+        // Sub-case A: Anthropic Messages content block array
+        let engine_anth = engine(
+            spec()
+                .with_step("read", read("a.txt", "alpha"))
+                .with_step("done", final_answer()),
+        );
+        let request_anth = |blocks: Vec<Value>| {
+            let mut req = normalize(
+                Protocol::AnthropicMessages,
+                Transport::Http,
+                json!({
+                    "messages": [{"role": "user", "content": blocks}],
+                    "tools": [
+                        {
+                            "name": "exec",
+                            "description": "JavaScript Code Mode. Call tools.Read({ path }) and emit with text(...).",
+                            "input_schema": {
+                                "type": "object",
+                                "properties": {"code": {"type": "string"}},
+                                "required": ["code"]
+                            }
+                        },
+                        {
+                            "name": "wait",
+                            "description": "Observe a cell_id returned by running exec/wait.",
+                            "input_schema": {
+                                "type": "object",
+                                "properties": {
+                                    "cell_id": {"type": "string"},
+                                    "yield_time_ms": {"type": "integer"}
+                                },
+                                "required": ["cell_id"],
+                                "additionalProperties": false
+                            }
+                        }
+                    ]
+                }),
+            );
+            req.registered_harness = Some("maka-host-codemode-anthropic".into());
+            req
+        };
+        let first_a = engine_anth
+            .evaluate_normalized(
+                "session-a",
+                &request_anth(vec![json!({"type": "text", "text": "go"})]),
+            )
+            .await
+            .unwrap();
+        let exec_a = calls(&first_a.plan)[0];
+        let running_a = json!({
+            "type": "tool_result",
+            "tool_use_id": exec_a.id,
+            "content": [{"type": "text", "text": json!({"state": "running", "cell_id": "anth-1"}).to_string()}]
+        });
+        let wait_a = engine_anth
+            .evaluate_normalized("session-a", &request_anth(vec![running_a.clone()]))
+            .await
+            .unwrap();
+        let poll_a = calls(&wait_a.plan)[0];
+        assert_eq!(poll_a.name, "wait");
+        assert_eq!(poll_a.arguments["cell_id"], "anth-1");
+        assert!(wait_a.confirmed_call_ids.is_empty());
+        let completed_a = json!({
+            "type": "tool_result",
+            "tool_use_id": poll_a.id,
+            "content": [
+                {"type": "text", "text": json!({"state": "completed", "cell_id": "anth-1", "result": {"ok": true, "value": null, "toolCalls": [{"index": 1, "name": "Read"}]}}).to_string()},
+                {"type": "text", "text": json!([{"slot": 0, "result": {"kind": "completed", "value": {"content": "alpha\n"}}}]).to_string()}
+            ]
+        });
+        let done_a = engine_anth
+            .evaluate_normalized("session-a", &request_anth(vec![running_a, completed_a]))
+            .await
+            .unwrap();
+        assert!(calls(&done_a.plan).is_empty());
+        assert_eq!(done_a.confirmed_call_ids, std::slice::from_ref(&exec_a.id));
+
+        // Sub-case B: OpenAI Responses WS incremental delta with maka.archived_tool_result running status
+        let engine_resp = engine(
+            spec()
+                .with_step("read", read("a.txt", "alpha"))
+                .with_step("done", final_answer()),
+        );
+        let request_resp = |input: Value| {
+            let mut req = normalize(
+                Protocol::OpenaiResponsesWs,
+                Transport::WebSocket {
+                    connection_id: 1,
+                    turn_on_connection: 0,
+                },
+                json!({
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "exec",
+                            "description": "Python Code Mode. Call tools.Read(path=...) and emit with text(...).",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"code": {"type": "string"}},
+                                "required": ["code"]
+                            }
+                        },
+                        {
+                            "type": "function",
+                            "name": "wait",
+                            "description": "Observe a cell_id returned by running exec/wait.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "cell_id": {"type": "string"},
+                                    "yield_time_ms": {"type": "integer"}
+                                },
+                                "required": ["cell_id"],
+                                "additionalProperties": false
+                            }
+                        }
+                    ],
+                    "input": input
+                }),
+            );
+            req.registered_harness = Some("maka-host-codemode-python-responses-ws".into());
+            req
+        };
+        let first_b = engine_resp
+            .evaluate_normalized("session-a", &request_resp(json!([])))
+            .await
+            .unwrap();
+        let exec_b = calls(&first_b.plan)[0];
+        let running_b = json!({
+            "type": "function_call_output",
+            "call_id": exec_b.id,
+            "output": json!({
+                "kind": "maka.archived_tool_result",
+                "resourceRef": "archive:test-1",
+                "toolName": "exec",
+                "cellStatus": {"state": "running", "cell_id": "py-arch-1"},
+                "page": {"content": format!("{}\nlogs", json!({"state": "running", "cell_id": "py-arch-1"}))}
+            }).to_string()
+        });
+        let wait_b = engine_resp
+            .evaluate_normalized("session-a", &request_resp(json!([running_b])))
+            .await
+            .unwrap();
+        let poll_b = calls(&wait_b.plan)[0];
+        assert_eq!(poll_b.name, "wait");
+        assert_eq!(poll_b.arguments["cell_id"], "py-arch-1");
+        assert!(wait_b.confirmed_call_ids.is_empty());
+
+        let header_b = json!({
+            "state": "completed",
+            "cell_id": "py-arch-1",
+            "result": {"ok": true, "value": null, "toolCalls": [{"index": 1, "name": "Read"}]}
+        });
+        let slots_b =
+            json!([{"slot": 0, "result": {"kind": "completed", "value": {"content": "alpha\n"}}}]);
+        let completed_delta_b = json!({
+            "type": "function_call_output",
+            "call_id": poll_b.id,
+            "output": format!("{header_b}\n{slots_b}")
+        });
+        let done_b = engine_resp
+            .evaluate_normalized("session-a", &request_resp(json!([completed_delta_b])))
+            .await
+            .unwrap();
+        assert!(calls(&done_b.plan).is_empty());
+        assert_eq!(done_b.confirmed_call_ids, std::slice::from_ref(&exec_b.id));
     }
 
     #[tokio::test]
