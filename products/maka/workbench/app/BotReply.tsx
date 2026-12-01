@@ -19,6 +19,7 @@
 
 import { cleanup, Clipboard, computed, platform, signal, Text, View } from 'nsh';
 import { Button, ContextMenu, MenuItem, TextView } from 'nsh/base';
+import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
@@ -166,7 +167,12 @@ export function BotReply(props: {
                                       )
                                     : undefined
                                 }
+                                codeBlockActions={codeBlockActions()}
+                                renderCodeBlockAction={(action) => (
+                                  <CodeBlockAction action={action} />
+                                )}
                                 styles={{
+                                  ...codeBlockStyles(C.text, 8),
                                   root: { ...chatBodyTextStyle(), color: C.text },
                                   paragraph: chatBodyTextStyle(),
                                   link: { color: C.accentText, textDecorationColor: C.accentText },
@@ -175,7 +181,11 @@ export function BotReply(props: {
                               />
                             }
                           >
-                            <MenuItem onSelect={() => void Clipboard.writeText(message().text)}>
+                            <MenuItem
+                              onSelect={() =>
+                                void Clipboard.writeText(menuText() || message().text)
+                              }
+                            >
                               <Text>{tr('Copy message')}</Text>
                             </MenuItem>
                             <If when={!!props.quote && !!menuText().trim()}>
@@ -216,14 +226,7 @@ export function BotReply(props: {
                   </Button>
                 </If>
               </View>
-              <If
-                when={props.metrics}
-                else={
-                  <View style={{ alignSelf: 'flex-start' }}>
-                    <LocalMessageCopy text={() => message().text} />
-                  </View>
-                }
-              >
+              <If when={props.metrics}>
                 <View
                   class="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
                   style={{ marginLeft: compactCopyInset }}
