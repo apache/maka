@@ -257,8 +257,9 @@ function App(
       assistant.set(null);
       launcherOpened.set(false);
     });
-  const closeLauncher = async (): Promise<boolean> => {
+  const closeLauncher = async (expectedSessionId?: string): Promise<boolean> => {
     const pane = assistant();
+    if (expectedSessionId !== undefined && pane?.id() !== expectedSessionId) return true;
     if (pane) {
       if (blocked()) return false;
       try {
@@ -268,6 +269,7 @@ function App(
         console.warn('Could not close the quick launcher conversation:', reason);
         return false;
       }
+      if (expectedSessionId !== undefined && assistant()?.id() !== expectedSessionId) return true;
     }
     launcherClosed();
     return true;
@@ -278,18 +280,22 @@ function App(
   const openElsewhere = (id: string) =>
     sideFor(id) !== undefined || assistant()?.id() === id || sideCard()?.pane()?.id() === id;
   const { flushSessionDraft, sessionRemoved, sessionChanged } = createPaneSessionCoordinator(() => [
-    { sessionId: selected, handle: session, close: () => openSession(null) },
+    {
+      sessionId: selected,
+      handle: session,
+      close: (expected) => openSession(null, expected),
+    },
     ...sides().map((pane) => ({
       sessionId: pane.id,
       handle: pane.handle,
-      close: () => openSide(pane, null),
+      close: (expected: string) => openSide(pane, null, expected),
     })),
     ...(sideCard()?.pane()
       ? [
           {
             sessionId: sideCard()!.pane()!.id,
             handle: sideCard()!.pane()!.handle,
-            close: closeSideCard,
+            close: (expected: string) => closeSideCard(expected),
           },
         ]
       : []),
@@ -298,14 +304,16 @@ function App(
           {
             sessionId: assistant()!.id,
             handle: assistant()!.handle,
-            close: closeLauncher,
+            close: (expected: string) => closeLauncher(expected),
           },
         ]
       : []),
+    ...(roomWorkspace()?.agentPane ? [roomWorkspace()!.agentPane!()] : []),
   ]);
-  const closeSideCard = async (): Promise<boolean> => {
+  const closeSideCard = async (expectedSessionId?: string): Promise<boolean> => {
     const card = sideCard();
     if (card === null) return true;
+    if (expectedSessionId !== undefined && card.pane()?.id() !== expectedSessionId) return true;
     try {
       const owner = card.pane()?.handle();
       if (owner && !(await owner.leave())) return false;
@@ -313,6 +321,8 @@ function App(
       console.warn('Could not close the side question:', reason);
       return false;
     }
+    if (expectedSessionId !== undefined && sideCard()?.pane()?.id() !== expectedSessionId)
+      return true;
     if (sideCard() === card) sideCard.set(null);
     return true;
   };
@@ -422,12 +432,19 @@ function App(
     const card = sideCard();
     if (card !== null && card.parent !== selected()) void closeSideCard();
   });
-  const openSide = async (pane: SidePane, id: string | null): Promise<boolean> => {
+  const openSide = async (
+    pane: SidePane,
+    id: string | null,
+    expectedCurrent?: string,
+  ): Promise<boolean> => {
+    if (expectedCurrent !== undefined && pane.id() !== expectedCurrent) return true;
     if (!alive || blocked() || !(await releaseAssistant(id))) return false;
     const original = pane.id();
+    if (expectedCurrent !== undefined && original !== expectedCurrent) return true;
     const owner = pane.handle();
     try {
       if (id !== original && owner && !(await owner.leave())) return false;
+      if (expectedCurrent !== undefined && pane.id() !== expectedCurrent) return true;
       const index = sides().indexOf(pane);
       if (
         !alive ||
@@ -457,7 +474,8 @@ function App(
       pendingRoom.set({ id, resolve });
     });
   };
-  const openSession = async (id: string | null): Promise<boolean> => {
+  const openSession = async (id: string | null, expectedCurrent?: string): Promise<boolean> => {
+    if (expectedCurrent !== undefined && selected() !== expectedCurrent) return true;
     if (id !== null) {
       if ((await session()?.kind(id)) === 'room') {
         const generation = ++navigationGeneration;
@@ -478,11 +496,13 @@ function App(
     const from = id === null ? undefined : sideFor(id);
     if (from && !(await openSide(from, null))) return false;
     if (id !== null && sideCard()?.pane()?.id() === id && !(await closeSideCard())) return false;
-    const generation = ++navigationGeneration;
     const original = selected();
+    if (expectedCurrent !== undefined && original !== expectedCurrent) return true;
+    const generation = ++navigationGeneration;
     const owner = session();
     try {
       if (id !== original && owner && !(await owner.leave())) return false;
+      if (expectedCurrent !== undefined && selected() !== expectedCurrent) return true;
       if (
         !alive ||
         blocked() ||
@@ -882,6 +902,9 @@ function App(
             },
             openSettings: () => shell.openSettings(),
             modeSwitch,
+            flushSessionDraft,
+            sessionRemoved,
+            sessionChanged,
             attach: (handle) => {
               if (roomWorkspace() !== handle) roomWorkspace.set(handle);
             },

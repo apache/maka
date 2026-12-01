@@ -271,6 +271,12 @@ export interface RoomWorkspaceHandle {
   title(): string;
   open(sessionId: string): Promise<boolean>;
   flush(): Promise<void>;
+  /** Agent conversation currently inspected beside the room, if any. */
+  agentPane?(): {
+    sessionId(): string | null;
+    handle(): Pick<ConversationSessionHandle, 'flushDraft' | 'refreshSession'> | null;
+    close(expectedSessionId: string): Promise<boolean>;
+  };
 }
 
 export interface RoomWorkspaceInput<Element = unknown> {
@@ -285,6 +291,9 @@ export interface RoomWorkspaceInput<Element = unknown> {
   openSettings(): void;
   modeSwitch(): Element;
   attach(handle: RoomWorkspaceHandle): void;
+  flushSessionDraft?(sessionId: string): Promise<boolean>;
+  sessionRemoved?(sessionId: string): Promise<boolean>;
+  sessionChanged?(sessionId: string): Promise<void>;
 }
 
 export const roomWorkspaceView = defineUiViewContract<RoomWorkspaceInput>(

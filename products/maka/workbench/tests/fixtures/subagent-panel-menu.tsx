@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { effect, mount, signal, Text, untracked, View, windowSize } from 'nsh';
+import { mount, signal, Text, View, windowSize } from 'nsh';
 import type { AgentSession } from '../../../../../packages/plugin-sdk/src/index.js';
 import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
@@ -56,9 +56,6 @@ function Fixture() {
   const activeAction = signal<{ session: SessionActionTarget; action: SessionMenuAction } | null>(
     null,
   );
-  effect(() => {
-    if (!visible() && untracked(activeAction) !== null) activeAction.set(null);
-  });
 
   const host = {
     query: async () => ({ revision: 'rev-1', sessions: [], after: null }),

@@ -1218,12 +1218,14 @@ export function createConversationUi(
     else open({ kind: 'workspaces', sessionId });
   };
   const removeSelected = async (sessionId: string) => {
-    if (pendingCreated() === sessionId) {
-      updatePending({ target: null });
+    if (alive) {
+      if (pendingCreated() === sessionId) {
+        updatePending({ target: null });
+      }
+      const scope = browsing.scope();
+      if (scope.kind === 'workspace' && scope.sessionId === sessionId)
+        browsing.setScope({ kind: 'all' });
     }
-    const scope = browsing.scope();
-    if (scope.kind === 'workspace' && scope.sessionId === sessionId)
-      browsing.setScope({ kind: 'all' });
     const surface = shell();
     if (surface?.sessionRemoved) {
       if (!(await surface.sessionRemoved(sessionId)))
@@ -1554,21 +1556,27 @@ export function createConversationUi(
       throw new UiError('This conversation action is no longer current.');
     const source = { sessionId: origin, instance: overlay()?.instance ?? null };
     const result = await performSessionAction(control, action);
+    if (result.kind === 'removed') {
+      await removeSelected(result.sessionId);
+      if (alive) await browsing.refresh();
+      return false;
+    }
+    if (result.kind === 'updated') {
+      if (shell()?.sessionChanged) await shell()!.sessionChanged!(result.session.id);
+      else if (alive && handle()?.sessionId === result.session.id) await handle()!.refresh();
+      if (alive) await browsing.refresh();
+      return false;
+    }
     if (!alive) return false;
-    let opened = false;
-    if (result.kind === 'removed') await removeSelected(result.sessionId);
-    else if (result.kind === 'forked') {
-      if (prefill !== undefined) prefills.set(result.session.id, prefill);
-      opened = await switchSession(result.session.id, source);
-      if (!opened) prefills.delete(result.session.id);
-      else
-        forkNotice.set({
-          id: result.session.id,
-          source: action.session.id,
-          title: action.session.title || tr('Untitled conversation'),
-        });
-    } else if (shell()?.sessionChanged) await shell()!.sessionChanged!(result.session.id);
-    else if (handle()?.sessionId === result.session.id) await handle()!.refresh();
+    if (prefill !== undefined) prefills.set(result.session.id, prefill);
+    const opened = await switchSession(result.session.id, source);
+    if (!opened) prefills.delete(result.session.id);
+    else
+      forkNotice.set({
+        id: result.session.id,
+        source: action.session.id,
+        title: action.session.title || tr('Untitled conversation'),
+      });
     await browsing.refresh();
     return opened;
   };

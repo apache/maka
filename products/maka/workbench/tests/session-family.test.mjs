@@ -128,8 +128,9 @@ test('createPaneSessionCoordinator routes draft flush, deletion close, and metad
           events.push(`refresh:main:${id}`);
         },
       }),
-      async close() {
-        events.push('close:main');
+      async close(expected) {
+        events.push(`close:main:${expected}`);
+        if (mainId !== expected) return true;
         mainId = null;
         return true;
       },
@@ -147,8 +148,9 @@ test('createPaneSessionCoordinator routes draft flush, deletion close, and metad
                 events.push(`refresh:side:${id}`);
               },
             }),
-            async close() {
-              events.push(`close:side:${sideId}`);
+            async close(expected) {
+              events.push(`close:side:${expected}`);
+              if (sideId !== expected) return true;
               sideId = null;
               return true;
             },
@@ -175,8 +177,31 @@ test('createPaneSessionCoordinator routes draft flush, deletion close, and metad
   assert.equal(sideId, null);
   assert.deepEqual(events.slice(2), ['flush:side:s-child-a', 'close:side:s-child-a']);
 
-  // If the side pane already switched to B before removal completes, A's removal leaves B open.
-  sideId = 's-child-b';
-  assert.equal(await coordinator.sessionRemoved('s-child-a'), true);
-  assert.equal(sideId, 's-child-b');
+  // If the pane navigates from A to B while an async close is awaiting flush/leave,
+  // passing expectedSessionId to close() keeps B open instead of clearing it.
+  let releaseFlush;
+  const asyncEvents = [];
+  let asyncMain = 's-child-a';
+  const asyncCoordinator = createPaneSessionCoordinator(() => [
+    {
+      sessionId: () => asyncMain,
+      handle: () => null,
+      async close(expected) {
+        await new Promise((resolve) => {
+          releaseFlush = resolve;
+        });
+        asyncEvents.push(`commit:${asyncMain}:expected=${expected}`);
+        if (asyncMain !== expected) return true;
+        asyncMain = null;
+        return true;
+      },
+    },
+  ]);
+  const removing = asyncCoordinator.sessionRemoved('s-child-a');
+  await Promise.resolve();
+  asyncMain = 's-child-b';
+  releaseFlush();
+  assert.equal(await removing, true);
+  assert.equal(asyncMain, 's-child-b');
+  assert.deepEqual(asyncEvents, ['commit:s-child-b:expected=s-child-a']);
 });

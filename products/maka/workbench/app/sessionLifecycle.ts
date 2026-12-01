@@ -120,7 +120,7 @@ export async function performSessionAction(
 export type SessionPaneSlot = {
   sessionId(): string | null;
   handle(): Pick<ConversationSessionHandle, 'flushDraft' | 'refreshSession'> | null;
-  close(): Promise<boolean>;
+  close(expectedSessionId: string): Promise<boolean>;
 };
 
 /**
@@ -140,7 +140,7 @@ export function createPaneSessionCoordinator(panes: () => readonly SessionPaneSl
     async sessionRemoved(id: string): Promise<boolean> {
       let ok = true;
       for (const pane of matching(id)) {
-        if (!(await pane.close())) ok = false;
+        if (!(await pane.close(id))) ok = false;
       }
       return ok;
     },
