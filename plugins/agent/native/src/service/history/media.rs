@@ -64,9 +64,6 @@ pub(crate) async fn attachment_is_image(
         )
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(record) = &descriptor {
-        material_access(owner, scope, &input.session_id, &record.artifact.id).await?;
-    }
     authorize(owner, scope, &input.session_id).await?;
     Ok(descriptor.is_some_and(|record| supported_image(&record.artifact)))
 }
