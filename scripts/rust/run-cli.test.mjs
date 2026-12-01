@@ -122,7 +122,7 @@ for (const argv of [
   ['--timeout-ms', '5000', 'desktop'],
   ['--timeout-ms', '5000'],
 ]) {
-  test(`macOS development stages the desktop shell before starting Maka: ${argv.join(' ')}`, async (t) => {
+  test(`desktop development stages the current macOS shell before starting Maka: ${argv.join(' ')}`, async (t) => {
     const execute = childProcess.execFileSync;
     const previousIdentity = process.env.MAKA_CODESIGN_IDENTITY;
     delete process.env.MAKA_CODESIGN_IDENTITY;
