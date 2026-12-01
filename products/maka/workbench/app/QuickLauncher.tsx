@@ -624,9 +624,12 @@ export function Launcher(props: {
   const navigate = (direction: -1 | 1) => {
     cancelVoice();
     const index = selected();
-    const next = props.scope()
-      ? null
-      : historyAtSelection(props.history(), index, cursor, query(), direction);
+    // Prefer navigating the result list; only fall back to input history
+    // when there are no rows to move through (e.g. an empty result set).
+    const next =
+      props.scope() || rows().length
+        ? null
+        : historyAtSelection(props.history(), index, cursor, query(), direction);
     if (next) {
       cursor = next;
       selection.set(null);
@@ -805,13 +808,6 @@ export function Launcher(props: {
   };
   effect(() => {
     if (props.page() || menuOpen() || confirm() || composing()) return;
-    const options = { when: 'notEditing', repeat: true } as const;
-    const move = (direction: -1 | 1) => {
-      navigate(direction);
-      refocus();
-    };
-    cleanup(keymap.bind('up', () => move(-1), options));
-    cleanup(keymap.bind('down', () => move(1), options));
     cleanup(keymap.bind('enter', activate, { when: 'notEditing' }));
   });
   effect(() => {
@@ -841,9 +837,13 @@ export function Launcher(props: {
       }
       return;
     }
-    const options = { when: 'always', within: node } as const;
-    cleanup(keymap.bind('up', () => navigate(-1), { ...options, repeat: true }));
-    cleanup(keymap.bind('down', () => navigate(1), { ...options, repeat: true }));
+    const options = { when: 'always' } as const;
+    const move = (direction: -1 | 1) => {
+      navigate(direction);
+      refocus();
+    };
+    cleanup(keymap.bind('up', () => move(-1), { ...options, repeat: true }));
+    cleanup(keymap.bind('down', () => move(1), { ...options, repeat: true }));
     cleanup(
       keymap.bind(
         'mod+enter',
@@ -851,7 +851,7 @@ export function Launcher(props: {
           if (!props.scope() && query().trim())
             conversationCommands()?.askQuestion?.(query().trim());
         },
-        options,
+        { when: 'always', within: node },
       ),
     );
     cleanup(
@@ -861,7 +861,7 @@ export function Launcher(props: {
           const tool = rows()[selected()]?.tool;
           if (tool) openSettings(tool);
         },
-        options,
+        { when: 'always', within: node },
       ),
     );
   });
