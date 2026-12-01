@@ -279,11 +279,26 @@ function App(
     id !== null && assistant()?.id() === id ? closeLauncher() : Promise.resolve(true);
   const openElsewhere = (id: string) =>
     sideFor(id) !== undefined || assistant()?.id() === id || sideCard()?.pane()?.id() === id;
+  const clearMainSession = async (expected: string): Promise<boolean> => {
+    if (selected() !== expected) return true;
+    if (!alive || blocked()) return false;
+    const owner = session();
+    try {
+      if (owner && !(await owner.leave())) return false;
+      if (selected() !== expected) return true;
+      if (!alive || blocked()) return false;
+      selected.set(null);
+      return true;
+    } catch (reason) {
+      console.warn('Could not clear the removed conversation:', reason);
+      return false;
+    }
+  };
   const { flushSessionDraft, sessionRemoved, sessionChanged } = createPaneSessionCoordinator(() => [
     {
       sessionId: selected,
       handle: session,
-      close: (expected) => openSession(null, expected),
+      close: (expected) => clearMainSession(expected),
     },
     ...sides().map((pane) => ({
       sessionId: pane.id,
@@ -496,13 +511,11 @@ function App(
     const from = id === null ? undefined : sideFor(id);
     if (from && !(await openSide(from, null))) return false;
     if (id !== null && sideCard()?.pane()?.id() === id && !(await closeSideCard())) return false;
-    const original = selected();
-    if (expectedCurrent !== undefined && original !== expectedCurrent) return true;
     const generation = ++navigationGeneration;
+    const original = selected();
     const owner = session();
     try {
       if (id !== original && owner && !(await owner.leave())) return false;
-      if (expectedCurrent !== undefined && selected() !== expectedCurrent) return true;
       if (
         !alive ||
         blocked() ||
