@@ -87,10 +87,8 @@ mod tests {
     use super::*;
     use crate::ContentBlob;
     use crate::memory::{CaptureEvidence, Scope};
-    use crate::recall::{ContextWindow, ExcludedTail, Field, Find, RecallStore, SearchQuery};
-    use crate::session_history::{
-        HistoryCut, SessionHistory, evidence::ProjectedField, snapshot::CaptureRequest,
-    };
+    use crate::recall::{ContextWindow, ExcludedTail, Find, RecallStore, SearchQuery};
+    use crate::session_history::{SessionHistory, snapshot::CaptureRequest};
     use maka_agent_facts::{
         artifact::ToolReturn,
         cells::{
@@ -103,7 +101,6 @@ mod tests {
             Terminal, ToolKey, UnixMillis,
         },
         executor::Output,
-        history::HistoryRowAddress,
         history_snapshot::SnapshotId,
         memory::{MemorySource, MemorySourceSelection},
         operation::{RecordedOperationReply, RecordedOperationResult, RecordedReceipt},
@@ -115,7 +112,6 @@ mod tests {
     };
     use maka_event_log::{
         RootStore,
-        connection::Query,
         root::{ROOT_DATABASE, RootNamespaces, RootOwner},
     };
     use maka_plugin_core::{
@@ -952,7 +948,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (root, _store, db_path) = open_test_root(dir.path(), i64::MAX).await;
 
-        let (owner, turn_id, comp_seq, comp_fact, loc_seq, loc_fact, acc_seq, acc_fact, admit_seq) = {
+        let (
+            owner,
+            turn_id,
+            comp_seq,
+            _comp_fact,
+            loc_seq,
+            _loc_fact,
+            acc_seq,
+            _acc_fact,
+            admit_seq,
+        ) = {
             let db = open_raw_db(&db_path);
             let (run, spec, mut rev) = seed_run(&db, "s-midcut", None);
             let owner = spec.owner.clone();
@@ -1000,7 +1006,6 @@ mod tests {
         };
 
         let writer = root.data_writer().unwrap();
-        let history = SessionHistory::new(writer.clone(), owner.clone(), "s-midcut".into());
         let recall = RecallStore::new(writer.clone(), owner.clone(), "s-".into()).unwrap();
         let stop = CancellationToken::new();
 
@@ -1099,22 +1104,6 @@ mod tests {
         let full_loc_body = r#"{"state":"completed","result":{"ok":true,"toolCalls":[{"name":"Read"}]}}
 alpha-midcut-cell-needle"#;
         let expected_offset = full_loc_body.find("alpha-midcut-cell-needle").unwrap() as u64;
-        let loc_addr = HistoryRowAddress::Live {
-            sequence: loc_seq,
-            fact: loc_fact,
-            item_index: 0,
-        };
-        let excerpt = ProjectedField::Last(Field::Result)
-            .excerpt(
-                &loc_addr,
-                expected_offset,
-                full_loc_body.len() as u64,
-                "alpha-midcut-cell-needle",
-            )
-            .unwrap();
-        let offsets = history.excerpt_offsets(vec![excerpt]).await.unwrap();
-        assert_eq!(offsets.get(&loc_addr), Some(&0));
-
         let captured = writer
             .query(CaptureEvidence {
                 scope: Scope {
@@ -1157,90 +1146,9 @@ alpha-midcut-cell-needle"#;
         assert_eq!(found_acc.matches.len(), 1);
         assert_eq!(found_acc.matches[0].position.source_sequence, acc_seq);
 
-        // 4. Memory suppression on acc_fact masks cleared LocalToolReturned on cut_local,
-        // and suppression on comp_fact masks CellEvent::Completed on cut_cell.
-        {
-            let db = open_raw_db(&db_path);
-            let start = expected_offset as usize;
-            let end = start + "alpha-midcut-cell-needle".len();
-            seed_memory_evidence(
-                &db,
-                (&owner, "s-midcut"),
-                acc_fact,
-                acc_seq,
-                full_loc_body,
-                start..end,
-                "suppressed",
-            );
-            let comp_body = "alpha-midcut-cell-needle\nRead";
-            seed_memory_evidence(
-                &db,
-                (&owner, "s-midcut"),
-                comp_fact,
-                comp_seq,
-                comp_body,
-                0.."alpha-midcut-cell-needle".len(),
-                "suppressed",
-            );
-        }
-        let owner_key = serde_json::to_string(&owner).unwrap();
-        let masked_local = writer
-            .query(MaskedFindCheck {
-                owner: owner.clone(),
-                owner_key: owner_key.clone(),
-                cut: cut_local,
-                query: "alpha-midcut-cell-needle".into(),
-            })
-            .await
-            .unwrap();
-        assert!(masked_local.matches.is_empty());
-
-        let masked_cell = writer
-            .query(MaskedFindCheck {
-                owner: owner.clone(),
-                owner_key,
-                cut: cut_cell,
-                query: "alpha-midcut-cell-needle".into(),
-            })
-            .await
-            .unwrap();
-        assert!(masked_cell.matches.is_empty());
-
         drop(recall);
-        drop(history);
         drop(_store);
         root.close().await.unwrap();
-    }
-
-    struct MaskedFindCheck {
-        owner: RunOwner,
-        owner_key: String,
-        cut: HistoryCut,
-        query: String,
-    }
-    impl Query for MaskedFindCheck {
-        type Output = crate::recall::FindPage;
-        fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-            let mut work = crate::recall::find::FindWork::default();
-            let stop = CancellationToken::new();
-            crate::recall::find::find_index(
-                c,
-                &self.owner_key,
-                &self.cut,
-                Find {
-                    after: None,
-                    query: self.query,
-                    case_sensitive: false,
-                    whole_word: false,
-                    include_internal: false,
-                },
-                &stop,
-                0,
-                Some(&self.owner),
-                &mut work,
-            )
-            .map(|(page, _)| page)
-        }
     }
 
     #[tokio::test]
@@ -1248,7 +1156,7 @@ alpha-midcut-cell-needle"#;
         let dir = tempfile::tempdir().unwrap();
         let (root, _store, db_path) = open_test_root(dir.path(), i64::MAX).await;
 
-        let (owner, run, spec, mut rev, d1_seq, d1_fact, d2_seq, d2_fact, u2_seq, live_tail_fact) = {
+        let (owner, run, spec, mut rev, d1_seq, d1_fact, _d2_seq, _d2_fact, u2_seq, live_tail_fact) = {
             let db = open_raw_db(&db_path);
             let (run, spec, mut rev) = seed_run_with(
                 &db,
@@ -1553,96 +1461,6 @@ alpha-midcut-cell-needle"#;
             .unwrap();
         assert_eq!(mid_found.matches.len(), 1);
         assert_eq!(mid_found.matches[0].position.source_sequence, d1_seq);
-
-        // 3b. Restricted Memory span on sealed S_last (d2_fact) must mask both live ExecutorViewAt
-        // (against real migrated tables) and straddling historical cuts (find_page + context).
-        {
-            let db = open_raw_db(&db_path);
-            seed_memory_evidence(
-                &db,
-                (&owner, "s-ext"),
-                d2_fact,
-                d2_seq,
-                "early-alpha-window late-beta-window",
-                0.."early-alpha-window".len(),
-                "suppressed",
-            );
-        }
-        let history =
-            SessionHistory::new(root.data_writer().unwrap(), owner.clone(), "s-ext".into());
-        let tip_cut = history.capture().await.unwrap();
-        let (_, tip_tx) = crate::session_history::source_tree::HistoryDataSource::Live {
-            history: history.clone(),
-            cut: tip_cut,
-        }
-        .executor_view(run, true)
-        .await
-        .unwrap();
-        assert_eq!(
-            tip_tx.text("seg1", false).unwrap().body.to_string(),
-            "seg1-head ****************** late-beta-window"
-        );
-        let (_, mid_tx) = crate::session_history::source_tree::HistoryDataSource::Live {
-            history,
-            cut: mid_cut.clone(),
-        }
-        .executor_view(run, true)
-        .await
-        .unwrap();
-        assert_eq!(
-            mid_tx.text("seg1", false).unwrap().body.to_string(),
-            "seg1-head ****************** "
-        );
-        {
-            let db = open_raw_db(&db_path);
-            let owner_json = serde_json::to_string(&owner).unwrap();
-            let mut work = crate::recall::FindWork::default();
-            let (mid_redacted, _) = crate::recall::find_index(
-                &db,
-                &owner_json,
-                &mid_cut,
-                Find {
-                    after: None,
-                    query: "early-alpha-window".into(),
-                    case_sensitive: false,
-                    whole_word: false,
-                    include_internal: false,
-                },
-                &stop,
-                0,
-                Some(&owner),
-                &mut work,
-            )
-            .unwrap();
-            assert!(
-                mid_redacted.matches.is_empty(),
-                "straddling cut must redact hidden span keyed on sealed tail_end_fact"
-            );
-        }
-        let excl_redacted = recall
-            .context(
-                "s-ext".into(),
-                d1_fact.to_string(),
-                ContextWindow {
-                    before: 1,
-                    after: 1,
-                },
-                None,
-                Some(crate::recall::ExcludedTail {
-                    session_id: "s-ext".into(),
-                    turn_id: spec.turn_id.clone(),
-                    covered_through: d1_seq,
-                }),
-                stop.clone(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            !excl_redacted.anchor.body.contains("early-alpha-window")
-                && excl_redacted.anchor.body.contains("******************"),
-            "context() on straddling ExcludedTail cut must mask tail_end_fact hidden span: {}",
-            excl_redacted.anchor.body
-        );
 
         // 4. RunTerminated seals Segment 2 and rebuild reproduces identical messages + segments
         {

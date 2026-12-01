@@ -38,7 +38,6 @@ pub(super) struct RenderedExcerpt {
     pub offset: u64,
     pub total: u64,
     pub text: String,
-    pub indexed_field: Option<ProjectedField>,
 }
 
 pub(super) struct Selected {
@@ -46,91 +45,7 @@ pub(super) struct Selected {
     pub item: SourceItem,
     pub row: projection::Row,
 }
-impl Selected {
-    pub(super) fn indexed_field(
-        &self,
-        field: SourceField,
-        format: SourceFormat,
-    ) -> Option<ProjectedField> {
-        use maka_agent_state::recall::Field;
-        let SourceItem::Canonical(item) = &self.item else {
-            return None;
-        };
-        use maka_agent_facts::{cells::CellEvent, external_effects::ExternalEffectEvent};
-        let last_text = match &item.recorded.fact {
-            Fact::LocalToolReturned { .. }
-            | Fact::Cell {
-                event: CellEvent::LocalChildReturned { .. } | CellEvent::ChildResultRecorded { .. },
-            }
-            | Fact::HostToolResultRecorded { .. }
-            | Fact::ToolResultAccepted { .. }
-            | Fact::ExternalEffect {
-                event: ExternalEffectEvent::Returned { .. },
-            } => Some(SourceField::Result),
-            Fact::Cell {
-                event: CellEvent::Started { .. },
-            } => Some(SourceField::Body),
-            _ => None,
-        };
-        let index = match field {
-            SourceField::Body => Field::Body,
-            SourceField::Result => Field::Result,
-            SourceField::Arguments => Field::Arguments,
-            SourceField::Receipt => Field::Receipt,
-            _ => return None,
-        };
-        if format == SourceFormat::Text
-            && matches!(field, SourceField::Arguments | SourceField::Result)
-            && self.row.fields.iter().any(|(kind, value)| {
-                *kind == field && matches!(value, projection::Field::Json(Value::String(_)))
-            })
-        {
-            Some(ProjectedField::json_value(index, true))
-        } else if format == SourceFormat::Text && last_text == Some(field) {
-            Some(ProjectedField::Last(index))
-        } else {
-            Some(ProjectedField::Complete(index))
-        }
-    }
-
-    pub(super) fn goal_objective_offset(&self) -> Option<u64> {
-        let maka_agent_facts::message::MessageOrigin::Goal { objective, .. } =
-            self.row.chunk.origin.as_ref()?
-        else {
-            return None;
-        };
-        let projection::Body::Text(body) = &self.row.body else {
-            return None;
-        };
-        // Goal::reserve places the objective between the first newline and a blank line
-        // in every locale. Verify its bytes against the whole row before paging.
-        let mut bytes = body.chunks().flat_map(str::bytes);
-        let offset = bytes.position(|b| b == b'\n')? + 1;
-        objective
-            .bytes()
-            .chain(*b"\n\n")
-            .all(|b| bytes.next() == Some(b))
-            .then_some(offset as u64)
-    }
-
-    pub(super) fn conversation_prose(&self) -> bool {
-        if self.row.chunk.role == wire::Role::User {
-            return true;
-        }
-        matches!(&self.item, SourceItem::Canonical(item) if matches!(item.recorded.fact,
-            Fact::ModelObserved {part: ModelPart::Text { text_kind: TextKind::Text, .. }, ..}
-            | Fact::ExternalTaskObserved { output: maka_agent_facts::executor::Output::OutputDelta { .. }, .. }
-        ))
-    }
-}
 type ToolScope = (Vec<RunId>, Option<SnapshotId>, String);
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Reader {
-    #[default]
-    Original,
-    ModelTool,
-    Conversation,
-}
 #[derive(Default)]
 pub(super) struct Cache {
     key: Option<(
@@ -147,7 +62,6 @@ pub(super) struct Cache {
     completed: std::collections::BTreeMap<RunId, Option<CompletedWork>>,
     folded_work: std::collections::BTreeMap<RunId, wire::FoldedWork>,
     pub chat: bool,
-    pub reader: Reader,
 }
 impl Cache {
     pub(super) fn executor_thinking(&self, address: &wire::HistoryRowAddress) -> Option<&TextBody> {
@@ -257,7 +171,7 @@ async fn project_item(
                 cache.executor = None;
                 if let BackendSpec::Executor { selection, .. } = &source.spec.backend {
                     let (view, transcript) = data
-                        .executor_view(source.run, cache.reader == Reader::ModelTool)
+                        .executor_view(source.run)
                         .await
                         .map_err(|error| error.to_string())?;
                     timing.executor_usage = view
@@ -306,7 +220,6 @@ async fn project_item(
                         .as_ref()
                         .is_some_and(|timing| timing.finished.is_some()),
                 },
-                cache.reader != Reader::Original,
                 stop,
             )
             .await?
@@ -387,13 +300,6 @@ async fn project_item(
     ) = (&data, &item)
     {
         media::describe_imported(snapshot, *message_ordinal, &mut row, stop).await?;
-    }
-    // Material titles can reveal the original attachment filename.
-    if cache.reader != Reader::Original
-        && let Some(call) = row.chunk.tool.as_mut().and_then(|tool| tool.call.as_mut())
-        && call.presentation.as_deref() == Some(crate::tools::title::RECALL_MATERIAL_PRESENTATION)
-    {
-        call.title = None;
     }
     row.chunk.order = order;
     Ok(Selected { data, item, row })
@@ -1175,7 +1081,6 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
             chunk,
             visible: true,
             continuation: None,
-            evidence_text: projection::EvidenceText::Unmapped,
             body: projection::Body::Empty,
             fields: Vec::new(),
         },
@@ -1638,22 +1543,8 @@ pub(crate) async fn source(
         }
     };
     let mut cache = Cache::default();
-    if scope.identity.agent().is_some() {
-        cache.reader = Reader::ModelTool;
-    }
     let selected = selected(&tree, &address, &mut cache, &scope.cancellation).await?;
-    if scope.identity.agent().is_some()
-        && input.field == SourceField::Original
-        && let (data::DataSource::Snapshot(snapshot), SourceItem::Imported { message, .. }) =
-            (&selected.data, &selected.item)
-        && snapshot
-            .restricted_original(message)
-            .await
-            .map_err(|e| e.to_string())?
-    {
-        return Err("Restricted memory source".into());
-    }
-    let (mut source, indexed_field) = source_value(
+    let source = source_value(
         &selected,
         input.field,
         input.path,
@@ -1661,55 +1552,6 @@ pub(crate) async fn source(
         &scope.cancellation,
     )
     .await?;
-    if scope.identity.agent().is_some() {
-        let mut positions = std::collections::BTreeSet::from([address.clone()]);
-        if let Some(tool) = &source.tool {
-            positions.extend(tool_positions(tool).cloned());
-        }
-        let rows = restrictions(owner, scope, &tree, positions.into_iter().collect()).await?;
-        if let Some(tool) = &mut source.tool {
-            filter_tool(tool, &rows);
-        }
-        if let Some(spans) = rows.get(&address) {
-            mask_goal_objective(&mut source.origin, selected.goal_objective_offset(), spans);
-        }
-        let origin = selected.row.field_origin(source.field);
-        match field_access(&rows, &address, origin) {
-            FieldAccess::Hidden => return Err("Restricted memory source".into()),
-            FieldAccess::Open => {}
-            FieldAccess::Restricted(spans) => {
-                if source.path.as_ref().is_some_and(|path| !path.is_empty()) {
-                    return Err("Restricted memory source".into());
-                }
-                let start = if source.role == wire::SourceRole::User
-                    && source.field == SourceField::Body
-                {
-                    Some(0)
-                } else if let Some(start) = selected.row.evidence_text.source_offset(source.field) {
-                    Some(start)
-                } else if let Some(field) =
-                    indexed_field.or_else(|| selected.indexed_field(source.field, source.format))
-                    && let Some(excerpt) =
-                        field.excerpt(&address, source.offset, source.total_bytes, &source.text)
-                {
-                    history
-                        .excerpt_offsets(vec![excerpt])
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .get(&address)
-                        .copied()
-                } else {
-                    None
-                };
-                let start = start.ok_or("Restricted memory source")?;
-                maka_agent_state::memory::recall::mask(
-                    &mut source.text,
-                    start + source.offset,
-                    spans,
-                );
-            }
-        }
-    }
     let file_path = match &selected.item {
         SourceItem::Canonical(item) => {
             let original = selected
@@ -1740,9 +1582,7 @@ pub(crate) async fn snapshot_source(
         .await
         .map_err(|error| error.to_string())?;
     let selected = selected(&tree, &address, &mut Cache::default(), stop).await?;
-    source_value(&selected, field, path, position, stop)
-        .await
-        .map(|(source, _)| source)
+    source_value(&selected, field, path, position, stop).await
 }
 async fn source_value(
     selected: &Selected,
@@ -1750,7 +1590,7 @@ async fn source_value(
     path: Option<Vec<SourceSegment>>,
     position: SourcePosition,
     stop: &tokio_util::sync::CancellationToken,
-) -> Result<(wire::HistorySource, Option<ProjectedField>), String> {
+) -> Result<wire::HistorySource, String> {
     let row = &selected.row;
     let value = &row
         .fields
@@ -1763,7 +1603,6 @@ async fn source_value(
         offset,
         total: total_bytes,
         text,
-        indexed_field,
     } = stream::field_excerpt(
         &selected.data,
         &selected.item,
@@ -1800,7 +1639,7 @@ async fn source_value(
         text,
         tool: row.chunk.tool.clone(),
     };
-    Ok((source, indexed_field))
+    Ok(source)
 }
 pub(crate) async fn prompt(
     owner: &Owner,
@@ -1820,9 +1659,7 @@ pub(crate) async fn prompt(
     )
     .await?;
     let result = if selected.row.chunk.role == wire::Role::User {
-        let RenderedExcerpt {
-            offset, mut text, ..
-        } = display(
+        let RenderedExcerpt { offset, text, .. } = display(
             &selected,
             wire::HistoryView::Text,
             SourcePosition::Start,
@@ -1830,12 +1667,7 @@ pub(crate) async fn prompt(
             &scope.cancellation,
         )
         .await?;
-        if scope.identity.agent().is_some() {
-            let rows = restrictions(owner, scope, &tree, vec![input.position.clone()]).await?;
-            if let Some(spans) = rows.get(&input.position) {
-                maka_agent_state::memory::recall::mask(&mut text, offset, spans);
-            }
-        }
+        let _ = offset;
         Some(ui::HistoryPrompt {
             position: input.position,
             text,
@@ -1950,7 +1782,6 @@ pub(super) fn finish(
         offset,
         total,
         text: String::from_utf8(bytes).map_err(|_| "agent_cursor_invalid")?,
-        indexed_field: None,
     })
 }
 pub(super) struct Window {

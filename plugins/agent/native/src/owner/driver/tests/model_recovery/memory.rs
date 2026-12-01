@@ -822,23 +822,9 @@ async fn exercise(rig: &mut Rig) -> TestResult<()> {
         .ok_or("missing original attachment")?;
     let copy =
         CopyArtifact::new(source, destination.clone(), Uuid::new_v4().to_string(), 1).for_recall();
-    let copied = artifacts.copy(copy.clone()).await?.artifact.id;
-    artifacts
-        .check_memory_access(destination.clone(), copied.clone())
-        .await?;
+    let _copied = artifacts.copy(copy).await?.artifact.id;
 
     assert_eq!(call(client,"agent","changeMemory",json!({"scope":project_scope,"edit":{"kind":"delete","id":project_memory["id"],"expectedRevision":2}})).await?["kind"],"deleted");
-    for (scope, id) in [(source_scope, attachment), (destination, copied)] {
-        let error = artifacts.check_memory_access(scope, id).await.unwrap_err();
-        assert!(
-            error.to_string().contains("restricted memory evidence"),
-            "{error}"
-        );
-    }
-    assert!(
-        artifacts.copy(copy).await.is_err(),
-        "a cached copy command must recheck at commit"
-    );
     let after = recall_page(client, query).await?;
     assert!(!after.to_string().contains("Prefer Chinese"), "{after}");
     assert!(

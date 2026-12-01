@@ -1381,7 +1381,6 @@ impl Rig {
         })?;
         let step = StepId::new();
         let request = ContentBlob::json(&RequestSpec {
-            memory_replay: maka_agent_facts::memory::MemoryReplay::Shared,
             schema_version: SCHEMA_VERSION,
             step,
             composition: RequestComposition {
@@ -6577,7 +6576,6 @@ mod model_recovery {
                             .await?,
                     )?;
                     let material = CompactedContext {
-                        memory_replay: sum.request.memory_replay,
                         summary_origin: None,
                         source_capture: sum.request.source_capture.clone(),
                         checkpoint: ContextCheckpoint {
@@ -6978,7 +6976,6 @@ mod model_recovery {
                     .await?,
             )?;
             let baseline = ContentBlob::json(&CompactedContext {
-                memory_replay: sum.request.memory_replay,
                 summary_origin: None,
                 source_capture: sum.request.source_capture.clone(),
                 checkpoint: ContextCheckpoint {
@@ -7548,7 +7545,6 @@ mod model_recovery {
                     .await?,
             )?;
             let material = CompactedContext {
-                memory_replay: sum.request.memory_replay,
                 summary_origin: None,
                 source_capture: sum.request.source_capture.clone(),
                 checkpoint: ContextCheckpoint {
@@ -7854,7 +7850,6 @@ mod model_recovery {
                     .await?,
             )?;
             let material = CompactedContext {
-                memory_replay: sum.request.memory_replay,
                 summary_origin: None,
                 source_capture: sum.request.source_capture.clone(),
                 checkpoint: ContextCheckpoint {
@@ -8100,7 +8095,6 @@ mod model_recovery {
                     .await?,
             )?;
             let material = CompactedContext {
-                memory_replay: sum.request.memory_replay,
                 summary_origin: None,
                 source_capture: sum.request.source_capture.clone(),
                 checkpoint: ContextCheckpoint {
@@ -8539,7 +8533,6 @@ mod model_recovery {
                     .await?,
             )?;
             let material = CompactedContext {
-                memory_replay: sum.request.memory_replay,
                 summary_origin: None,
                 source_capture: sum.request.source_capture.clone(),
                 checkpoint: ContextCheckpoint {
@@ -11305,13 +11298,9 @@ async fn a_run_that_did_not_fail_reports_no_failure_reason() {
             vec![],
         )
         .await?;
-        let result = owner
-            .run_result(&session, run, &Terminal::Cancelled, true)
-            .await;
+        let result = owner.run_result(&session, run, &Terminal::Cancelled).await;
         assert_eq!(result.failure, None);
-        let failed = owner
-            .run_result(&session, run, &Terminal::Failed, true)
-            .await;
+        let failed = owner.run_result(&session, run, &Terminal::Failed).await;
         assert_eq!(failed.failure, None);
         Ok(())
     }
@@ -11489,9 +11478,7 @@ async fn run_result_extracts_last_message_and_failure_without_tail_rolloff_narra
         drop(claim2);
 
         // Delayed lookup of run1 (after run2 in the same session) still returns exact head excerpt + failure.
-        let r1 = owner
-            .run_result(&session, run1, &Terminal::Failed, true)
-            .await;
+        let r1 = owner.run_result(&session, run1, &Terminal::Failed).await;
         let reply = r1.reply.as_deref().expect("reply present");
         assert!(
             reply.starts_with("BEGIN_MARKER\n"),
@@ -11508,9 +11495,7 @@ async fn run_result_extracts_last_message_and_failure_without_tail_rolloff_narra
         );
         assert_eq!(r1.failure.as_deref(), Some("HTTP 400 bad request"));
 
-        let r2 = owner
-            .run_result(&session, run2, &Terminal::Failed, true)
-            .await;
+        let r2 = owner.run_result(&session, run2, &Terminal::Failed).await;
         assert_eq!(r2.reply.as_deref(), Some("Line one\nLine two"));
         assert_eq!(r2.failure.as_deref(), Some("usage limit reached"));
         let history = owner
@@ -11561,21 +11546,6 @@ async fn run_result_extracts_last_message_and_failure_without_tail_rolloff_narra
             ]
         );
 
-        tool_history::suppress_history_quotes(&rig, &session, &[(sequence, 0, "BEGIN_MARKER")])
-            .await?;
-        let model = owner
-            .run_result(&session, run1, &Terminal::Failed, true)
-            .await;
-        assert!(
-            model
-                .reply
-                .as_deref()
-                .is_some_and(|text| text.starts_with("************\nx"))
-        );
-        let user = owner
-            .run_result(&session, run1, &Terminal::Failed, false)
-            .await;
-        assert_eq!(user.reply, r1.reply);
         Ok(())
     }
     .await;
@@ -11826,7 +11796,6 @@ async fn compacted_history_checks_the_producing_requests_original_cut() {
             (capture.current.digest.clone(), false),
         ] {
             let baseline = ContentBlob::json(&CompactedContext {
-                memory_replay: maka_agent_facts::memory::MemoryReplay::Shared,
                 summary_origin: None,
                 source_capture: summary.source_capture.clone(),
                 checkpoint: ContextCheckpoint {
@@ -11848,51 +11817,7 @@ async fn compacted_history_checks_the_producing_requests_original_cut() {
                 )
                 .await;
             if accepted {
-                let fact = published?.facts.last().unwrap().id;
-                let history = driver
-                    .state
-                    .session_history(driver.owner.run_owner(), session.clone());
-                let cut = history.capture().await?;
-                let sequence = history
-                    .fact_sequence(&cut, run, fact)
-                    .await?
-                    .ok_or("missing compaction")?;
-                let position = maka_agent_ports::session::history::HistoryRowAddress::Live {
-                    sequence,
-                    fact,
-                    item_index: 0,
-                };
-                tool_history::suppress_history_quotes(
-                    &rig,
-                    &session,
-                    &[(sequence, 13, "original")],
-                )
-                .await?;
-                let reader = driver.owner.services.request_with_work(
-                    maka_capabilities::call::Identity::Agent {
-                        execution: driver.access.execution().clone(),
-                        operation_id: None,
-                    },
-                    CancellationToken::new(),
-                    driver.access.custody().clone(),
-                )?;
-                let transcript = driver
-                    .owner
-                    .session_read_tool(
-                        serde_json::from_value(json!({"sessionId":session,
-                    "row":{"through":cut.through_sequence,"position":position}}))?,
-                        reader.scope(),
-                    )
-                    .await?;
-                assert!(
-                    serde_json::to_value(transcript)?["transcript"]["items"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|row| row["role"] == "compaction"
-                            && row["text"] == "Continue the ******** task.")
-                );
-                reader.finish().await?;
+                published?;
                 let view = driver.state.frontier(run).await?;
                 model
                     .prepare_step(
@@ -12966,7 +12891,6 @@ async fn setup_superseded_compaction_run(rig: &mut Rig) -> TestResult<Superseded
             .await?,
     )?;
     let baseline_1 = ContentBlob::json(&CompactedContext {
-        memory_replay: s1_request.memory_replay,
         summary_origin: None,
         source_capture: s1_request.source_capture.clone(),
         checkpoint: ContextCheckpoint {
@@ -13097,7 +13021,6 @@ async fn setup_superseded_compaction_run(rig: &mut Rig) -> TestResult<Superseded
             .await?,
     )?;
     let baseline_2 = ContentBlob::json(&CompactedContext {
-        memory_replay: s2_prepared.request.memory_replay,
         summary_origin: None,
         source_capture: s2_prepared.request.source_capture.clone(),
         checkpoint: ContextCheckpoint {
@@ -13423,7 +13346,6 @@ async fn compaction_resumes_with_steering_indexed_at_its_original_delivery() {
                 .await?,
         )?;
         let baseline = ContentBlob::json(&CompactedContext {
-            memory_replay: maka_agent_facts::memory::MemoryReplay::Run(run),
             summary_origin: None,
             source_capture: summary.source_capture,
             checkpoint: ContextCheckpoint {

@@ -41,7 +41,6 @@ maka-agent-ports.workspace = true
 maka-external-agent.workspace = true
 maka-tool-catalog.workspace = true
 maka-capabilities.workspace = true
-maka-files-native.workspace = true
 maka-workspace-api.workspace = true
 maka-workspace-support.workspace = true
 maka-skills-api.workspace = true
@@ -98,6 +97,7 @@ maka-mock-ai.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
 maka-packages.workspace = true
+maka-files-native.workspace = true
 maka-processes-native.workspace = true
 rusqlite = { workspace = true, features = ["functions"] }
 maka-settings-native.workspace = true

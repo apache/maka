@@ -22,50 +22,21 @@ use std::cmp::Ordering;
 const ORIGINAL: &str = "CROSS JOIN agent_namespaces ns ON ns.id=d.namespace_id
  LEFT JOIN agent_session_history h ON h.sequence=d.sequence
  AND h.namespace_id=d.namespace_id AND h.run=d.run";
-// The Recall index also serves original history. Only shareable checkpoints may
-// contribute an anchor or adjacent text to a different model conversation.
-const SHARED_CONTEXT: &str = r#"CASE WHEN d.role='"compaction"' THEN EXISTS (
- SELECT 1 FROM contents b WHERE b.content_sha256=d.references_json->>'$[1].digest' AND
- (maka_content_text(b.payload,b.encoding)->>'memoryReplay'='shared' OR NOT EXISTS (
-  SELECT 1 FROM agent_memory_tool_inputs i
-  WHERE i.run=coalesce(maka_content_text(b.payload,b.encoding)->>'$.memoryReplay.run',maka_content_text(b.payload,b.encoding)->>'$.summaryOrigin.run',d.run)
- ))) ELSE 1 END"#;
-const COLUMNS: &str = concat!(
-    "d.message,d.sequence,d.ordinal,d.run,d.turn,d.at,d.role,d.body,d.attachments,d.references_json,d.fields_json,d.origin_json,
- (SELECT json_group_array(json_array(start,end)) FROM (",
-    crate::memory::recall::restricted_spans_sql!(
-        "SELECT s.start,s.end FROM",
-        "s.namespace=ns.owner AND s.fact=h.fact_id AND s.ordinal=d.ordinal",
-    ),
-    ")),
- EXISTS(SELECT 1 FROM agent_memory_recall_outputs r WHERE r.owner=ns.owner AND r.fact=h.fact_id),
- h.fact_id,d.body_ref_sequence,d.body_ref_start,d.body_ref_end,d.namespace_id"
-);
+const COLUMNS: &str = "d.message,d.sequence,d.ordinal,d.run,d.turn,d.at,d.role,d.body,d.attachments,d.references_json,d.fields_json,d.origin_json,h.fact_id,d.body_ref_sequence,d.body_ref_start,d.body_ref_end,d.namespace_id";
 pub(super) fn read_message(c: &Connection, row: &rusqlite::Row<'_>) -> Result<Message, StoreError> {
     let get = |i| -> Result<String, StoreError> { Ok(row.get(i)?) };
     let sequence = unsigned(row.get(1)?)?;
     let fields: Vec<FieldSpan> = serde_json::from_str(&get(10)?)?;
     let mut body: String = row.get(7)?;
-    let mut attachments = serde_json::from_str(&get(8)?)?;
-    if row.get::<_, bool>(13)? {
-        body.clear();
-        attachments = vec![];
-    } else {
-        if let Some(ref_seq) = row.get::<_, Option<i64>>(15)? {
-            let ref_start: Option<i64> = row.get(16)?;
-            let ref_end: Option<i64> = row.get(17)?;
-            let ns_id: crate::namespace::NamespaceId = row.get(18)?;
-            body = index::resolve_body_ref(c, ns_id, sequence, ref_seq, ref_start, ref_end)?;
-        }
-        if let spans = row.get::<_, String>(12)?
-            && spans != "[]"
-        {
-            crate::memory::recall::mask(&mut body, 0, &serde_json::from_str::<Vec<_>>(&spans)?);
-            attachments = vec![];
-        }
+    let attachments = serde_json::from_str(&get(8)?)?;
+    if let Some(ref_seq) = row.get::<_, Option<i64>>(13)? {
+        let ref_start: Option<i64> = row.get(14)?;
+        let ref_end: Option<i64> = row.get(15)?;
+        let ns_id: crate::namespace::NamespaceId = row.get(16)?;
+        body = index::resolve_body_ref(c, ns_id, sequence, ref_seq, ref_start, ref_end)?;
     }
     Ok(Message {
-        fact: serde_json::from_value(serde_json::Value::String(get(14)?))?,
+        fact: serde_json::from_value(serde_json::Value::String(get(12)?))?,
         message_id: get(0)?,
         position: RowPosition {
             source_sequence: sequence,
@@ -88,7 +59,6 @@ pub(super) fn read_message(c: &Connection, row: &rusqlite::Row<'_>) -> Result<Me
 
 fn unsealed_message_from_header(
     c: &Connection,
-    owner: &str,
     ns_id: crate::namespace::NamespaceId,
     header: &index::ExternalSegmentHeader,
     since: Option<u64>,
@@ -100,32 +70,9 @@ fn unsealed_message_from_header(
         return Ok(None);
     }
     let fact_str = header.fact.to_string();
-    let tail_end_fact_str = header.tail_end_fact.to_string();
-    let (spans_json, recall_redacted): (String, bool) = c.query_row(
-        concat!(
-            "SELECT (SELECT json_group_array(json_array(start,end)) FROM (",
-            crate::memory::recall::restricted_spans_sql!(
-                "SELECT s.start,s.end FROM",
-                "s.namespace=?1 AND s.fact IN (?2, ?3) AND s.ordinal=0",
-            ),
-            ")), EXISTS(SELECT 1 FROM agent_memory_recall_outputs r WHERE r.owner=?1 AND r.fact IN (?2, ?3))"
-        ),
-        params![owner, fact_str, tail_end_fact_str],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let restrictions: Vec<(u64, u64)> = if !recall_redacted && spans_json != "[]" {
-        serde_json::from_str(&spans_json)?
-    } else {
-        Vec::new()
-    };
-    let Some(mut delta) =
-        index::hydrate_external_segment(c, ns_id, header, since, until, &restrictions)?
-    else {
+    let Some(delta) = index::hydrate_external_segment(c, ns_id, header, since, until)? else {
         return Ok(None);
     };
-    if recall_redacted {
-        delta.body.clear();
-    }
     let end = delta.body.len();
     Ok(Some(Message {
         fact: delta.fact,
@@ -297,7 +244,7 @@ pub(super) fn context(
     let Some(ns_id) = crate::namespace::find_id(c, &owner, &session)? else {
         return Err(invalid("Recall anchor not visible in this exact cut").into());
     };
-    let mut statement=c.prepare_cached(&format!("SELECT {COLUMNS} FROM agent_recall_messages d {ORIGINAL} WHERE d.namespace_id=? AND d.message=? AND {SHARED_CONTEXT} AND d.sequence<=? AND NOT(ns.session=COALESCE(?,'') AND d.turn=COALESCE(?,'') AND d.sequence>COALESCE(?,0))"))?;
+    let mut statement=c.prepare_cached(&format!("SELECT {COLUMNS} FROM agent_recall_messages d {ORIGINAL} WHERE d.namespace_id=? AND d.message=? AND d.sequence<=? AND NOT(ns.session=COALESCE(?,'') AND d.turn=COALESCE(?,'') AND d.sequence>COALESCE(?,0))"))?;
     let mut rows = statement.query(params![
         ns_id,
         anchor,
@@ -322,7 +269,7 @@ pub(super) fn context(
             .into_iter()
             .find(|seg| seg.fact.to_string() == anchor)
             .ok_or_else(|| invalid("Recall anchor not visible in this exact cut"))?;
-            unsealed_message_from_header(c, &owner, ns_id, &found, None, None)?
+            unsealed_message_from_header(c, ns_id, &found, None, None)?
                 .ok_or_else(|| invalid("Recall anchor not visible in this exact cut"))?
         }
     };
@@ -372,7 +319,7 @@ fn neighbors(
         } else {
             (">", "ASC")
         };
-        let mut statement=c.prepare_cached(&format!("SELECT {COLUMNS} FROM agent_recall_messages d {ORIGINAL} WHERE d.namespace_id=? AND d.turn=? AND {SHARED_CONTEXT} AND d.sequence<=? AND (d.sequence,d.ordinal){comparison}(?,?) AND NOT(ns.session=COALESCE(?,'') AND d.turn=COALESCE(?,'') AND d.sequence>COALESCE(?,0)) ORDER BY d.sequence {order},d.ordinal {order} LIMIT ?"))?;
+        let mut statement=c.prepare_cached(&format!("SELECT {COLUMNS} FROM agent_recall_messages d {ORIGINAL} WHERE d.namespace_id=? AND d.turn=? AND d.sequence<=? AND (d.sequence,d.ordinal){comparison}(?,?) AND NOT(ns.session=COALESCE(?,'') AND d.turn=COALESCE(?,'') AND d.sequence>COALESCE(?,0)) ORDER BY d.sequence {order},d.ordinal {order} LIMIT ?"))?;
         let cap = size
             .checked_add(1)
             .ok_or_else(|| invalid("Recall context limit overflow"))?;
@@ -403,12 +350,11 @@ fn neighbors(
         for seg in unsealed_in_turn {
             let key = (seg.sequence, 0);
             if key < anchor_key {
-                if let Some(msg) = unsealed_message_from_header(c, &owner, ns_id, &seg, None, None)?
-                {
+                if let Some(msg) = unsealed_message_from_header(c, ns_id, &seg, None, None)? {
                     sides[0].push(msg);
                 }
             } else if key > anchor_key
-                && let Some(msg) = unsealed_message_from_header(c, &owner, ns_id, &seg, None, None)?
+                && let Some(msg) = unsealed_message_from_header(c, ns_id, &seg, None, None)?
             {
                 sides[1].push(msg);
             }
@@ -870,9 +816,9 @@ fn search_inner(
         while let Some(row) = rows.next()? {
             check(&stop)?;
             count += 1;
-            let ns_id: crate::namespace::NamespaceId = row.get(18)?;
-            let session: String = row.get(19)?;
-            cursor = row.get(20)?;
+            let ns_id: crate::namespace::NamespaceId = row.get(16)?;
+            let session: String = row.get(17)?;
+            cursor = row.get(18)?;
             let cut = if is_fixed {
                 let Some(cut) = cuts.get(&session) else {
                     continue;
@@ -887,7 +833,7 @@ fn search_inner(
             if unsigned(row.get(1)?)? > cut.through_sequence {
                 continue;
             }
-            let needs_settlement_check: bool = row.get(21)?;
+            let needs_settlement_check: bool = row.get(19)?;
             let mut message = read_message(c, row)?;
             if message.fields.iter().all(|f| f.internal) {
                 continue;
@@ -897,27 +843,18 @@ fn search_inner(
             {
                 continue;
             }
-            if has_time_window
-                && !row.get::<_, bool>(13)?
-                && let Some(task_str) = row.get::<_, Option<String>>(22)?
-            {
-                let start_at = unsigned(row.get::<_, i64>(27)?)?;
+            if has_time_window && let Some(task_str) = row.get::<_, Option<String>>(20)? {
+                let start_at = unsigned(row.get::<_, i64>(25)?)?;
                 let straddles = query.since.is_some_and(|s| start_at < s)
                     || query.until.is_some_and(|u| message.timestamp > u);
                 if straddles {
                     let span = index::SealedSegmentSpan {
                         run: message.run,
                         task: crate::sql::identity(task_str)?,
-                        message_id: row.get::<_, String>(23)?,
-                        is_thinking: row.get::<_, bool>(24)?,
-                        tail_start_sequence: unsigned(row.get::<_, i64>(25)?)?,
-                        tail_end_sequence: unsigned(row.get::<_, i64>(26)?)?,
-                    };
-                    let spans_json: String = row.get(12)?;
-                    let restrictions: Vec<(u64, u64)> = if spans_json != "[]" {
-                        serde_json::from_str(&spans_json)?
-                    } else {
-                        Vec::new()
+                        message_id: row.get::<_, String>(21)?,
+                        is_thinking: row.get::<_, bool>(22)?,
+                        tail_start_sequence: unsigned(row.get::<_, i64>(23)?)?,
+                        tail_end_sequence: unsigned(row.get::<_, i64>(24)?)?,
                     };
                     let Some((sliced_body, sliced_ts)) = index::slice_sealed_external_segment(
                         c,
@@ -925,7 +862,6 @@ fn search_inner(
                         &span,
                         query.since,
                         query.until,
-                        &restrictions,
                     )?
                     else {
                         continue;
@@ -1016,14 +952,9 @@ fn search_inner(
                     if seg.turn_id != excl.turn_id || seg.is_thinking {
                         continue;
                     }
-                    if let Some(message) = unsealed_message_from_header(
-                        c,
-                        &owner,
-                        excl_ns_id,
-                        &seg,
-                        query.since,
-                        query.until,
-                    )? {
+                    if let Some(message) =
+                        unsealed_message_from_header(c, excl_ns_id, &seg, query.since, query.until)?
+                    {
                         consider_candidate(
                             excl.session_id.clone(),
                             message,
@@ -1142,7 +1073,7 @@ fn search_inner(
                     continue;
                 }
                 if let Some(message) =
-                    unsealed_message_from_header(c, &owner, ns_id, &seg, query.since, query.until)?
+                    unsealed_message_from_header(c, ns_id, &seg, query.since, query.until)?
                 {
                     consider_candidate(session.clone(), message, &query, &mut ranked, &stop)?;
                 }

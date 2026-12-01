@@ -52,10 +52,6 @@ impl Recall {
             owner: self.owner.clone(),
             session: input.session_id.clone(),
         };
-        artifacts
-            .check_memory_access(source_scope.clone(), input.artifact_id.clone())
-            .await
-            .map_err(|error| preparation(error.to_string()))?;
         let source = artifacts
             .copy_source(source_scope, input.artifact_id.clone())
             .await
@@ -162,8 +158,6 @@ impl Recall {
         self.worker(&call, async move {
             recall.check(&scope).await?;
             let source_scope = SessionScope { owner: recall.owner.clone(), session: input.session_id };
-            let guard=maka_agent_state::memory::recall::MaterialAccess {scope:source_scope.clone(),artifact:input.artifact_id.clone()};
-            recall.data(&scope)?.query(guard.clone()).await.map_err(failed)?;
             let output = artifacts.with_content(source_scope, input.artifact_id,
                 move |record, source| -> Result<ToolSuccess, ToolError> {
                     if record != &expected.artifact { return Err(failed("Original attachment changed")); }
@@ -193,7 +187,6 @@ impl Recall {
                 },
             ).await.map_err(failed)?.ok_or_else(|| failed("Original attachment unavailable"))??;
             recall.check(&scope).await?;
-            recall.data(&scope)?.query(guard).await.map_err(failed)?;
             Ok(output)
         }).await
     }

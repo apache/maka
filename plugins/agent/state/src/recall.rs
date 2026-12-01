@@ -46,8 +46,6 @@ pub(crate) use query::{checked_source_cut, checked_source_range};
 pub(crate) mod terms;
 pub use find::{Find, FindPage, Found, Landmark};
 pub(crate) use index::migrate_external_effect_observations;
-#[cfg(test)]
-pub(crate) use index::{index_fact, index_fact_v55};
 
 pub(crate) fn number(n: u64) -> Result<i64, StoreError> {
     i64::try_from(n).map_err(|_| invalid("Recall value exceeds SQLite range"))
@@ -613,29 +611,6 @@ pub fn ensure_owner_caught_up<'a>(
     Box::pin(ensure_owner_caught_up_cancellable(data, owner, None))
 }
 
-#[inline(never)]
-pub fn ensure_owner_caught_up_if_hidden_spans<'a>(
-    data: &'a DataWriter,
-    owner: &'a RunOwner,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StoreError>> + Send + 'a>> {
-    Box::pin(async move {
-        let needs = data
-            .query(NeedsCatchUpOwnerIfHiddenSpans(owner.clone()))
-            .await?;
-        if !needs {
-            return Ok(());
-        }
-        loop {
-            let has_more = data.write(CatchUpOwner(owner.clone())).await?;
-            if !has_more {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        Ok(())
-    })
-}
-
 struct NeedsCatchUpSession(RunOwner, String, Option<u64>);
 impl Query for NeedsCatchUpSession {
     type Output = bool;
@@ -649,18 +624,6 @@ struct NeedsCatchUpOwner(RunOwner);
 impl Query for NeedsCatchUpOwner {
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<bool, StoreError> {
-        let owner = serde_json::to_string(&self.0)?;
-        index::needs_catch_up_owner(c, &owner)
-    }
-}
-
-struct NeedsCatchUpOwnerIfHiddenSpans(RunOwner);
-impl Query for NeedsCatchUpOwnerIfHiddenSpans {
-    type Output = bool;
-    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
-        if !index::has_hidden_spans(c)? {
-            return Ok(false);
-        }
         let owner = serde_json::to_string(&self.0)?;
         index::needs_catch_up_owner(c, &owner)
     }

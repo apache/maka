@@ -172,12 +172,6 @@ impl DriverModel {
         let main_input = self.frozen_input(&reader, view.run, &main).await?;
         let attempt = self.state.model_attempt(origin.run, origin.attempt).await?;
         let summary = reader.request(origin.run, attempt.step).await?;
-        if !reader
-            .can_replay_memory(summary.memory_replay, origin.run, view.run)
-            .await?
-        {
-            return Err(RunError::CompactionMismatch);
-        }
         let summary_input = self.frozen_input(&reader, origin.run, &summary).await?;
         let prompt = self
             .restore_frozen(&reader, view.run, &main, &main_input)
@@ -285,12 +279,6 @@ impl DriverModel {
             || preparation::route_identity(&model.provider)? != frozen.route_identity
         {
             return Err(unsupported("adopted-main-route-changed"));
-        }
-        if !reader
-            .can_replay_memory(compacted.memory_replay, producer, view.run)
-            .await?
-        {
-            return Err(RunError::CompactionMismatch);
         }
         if let Some(native) = &compacted.native {
             let main_context: RequestContextEvidence =
@@ -635,22 +623,6 @@ impl DriverModel {
         }))
     }
 
-    pub(super) async fn checkpoint_available(
-        &self,
-        reader: &HistorySource<'_>,
-        run: RunId,
-        reference: &ContentRef,
-    ) -> Result<bool, RunError> {
-        // A later Run can rebuild from filtered history instead of an opaque summary.
-        let context: CompactedContext = reader.decode(run, reference).await?;
-        reader
-            .can_replay_memory(
-                context.memory_replay,
-                context.summary_origin.map_or(run, |o| o.run),
-                self.execution.run_id,
-            )
-            .await
-    }
     pub(super) async fn append_compacted(
         &self,
         reader: &HistorySource<'_>,
@@ -674,18 +646,6 @@ impl DriverModel {
         language: Language,
         messages: &mut preparation::PromptBuilder,
     ) -> Result<RequestSource, RunError> {
-        if !reader
-            .can_replay_memory(
-                body.memory_replay,
-                body.summary_origin.map_or(run, |o| o.run),
-                self.execution.run_id,
-            )
-            .await?
-        {
-            return Err(unsupported(
-                "checkpoint contains memory admitted only to its original Run",
-            ));
-        }
         if matches!(
             &body.checkpoint.summary,
             CheckpointContent::CodexNative { .. }

@@ -76,19 +76,7 @@ impl Owner {
             .map_err(|e| e.to_string())?
             .session_history(spec.owner.clone(), spec.session_id.clone());
         let admitted = history.run_source(run).await.map_err(|e| e.to_string())?;
-        let spans = history
-            .fact_body_restrictions(vec![admitted.admission.id])
-            .await
-            .map_err(|e| e.to_string())?;
-        let spans = spans.into_values().next().unwrap_or_default();
-        let mut instruction = original.clone();
-        if !spans.is_empty() {
-            let displayed = &source.message.content;
-            if displayed.display_text.as_ref().unwrap_or(&displayed.text) != original {
-                return Err("agent_memory_command_visibility_changed".into());
-            }
-            stored::recall::mask(&mut instruction, 0, &spans);
-        }
+        let instruction = original.clone();
         let (intent, organize_instruction) = match request.mode {
             ConversationMemoryMode::Remember => {
                 (MemoryExtractionIntent::Remember { instruction }, None)
@@ -117,7 +105,6 @@ impl Owner {
             },
             writer,
             Some(workflow::ConversationCommand {
-                material: stored::extraction::Material::new(admitted.admission.id, 0, spans),
                 model,
                 organize_instruction,
             }),

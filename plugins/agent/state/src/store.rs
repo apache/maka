@@ -439,7 +439,6 @@ pub struct LiveAuthority<T> {
     pub verified_spec: Option<(RunSpec, ContentRef)>,
     pub session: Option<maka_event_log::sessions::SessionRecord<T>>,
     pub provider_tool: Option<(Option<crate::fold::Attempt>, Option<crate::fold::Tool>)>,
-    pub memory_reads: Option<Result<crate::memory::reads::ReadAuthority, String>>,
 }
 
 impl Store {
@@ -770,7 +769,6 @@ impl Store {
         expected_spec: Option<ContentRef>,
         session_id: String,
         provider_tool: Option<ProviderToolLookup>,
-        check_memory_reads: bool,
         verify_owned: Option<ContentRef>,
     ) -> Result<LiveAuthority<T>, StoreError> {
         if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
@@ -783,7 +781,6 @@ impl Store {
                 expected_spec,
                 session_id,
                 provider_tool,
-                check_memory_reads,
                 verify_owned,
                 _session: std::marker::PhantomData,
             })
@@ -883,23 +880,7 @@ impl Store {
         offset: u64,
         limit: u32,
     ) -> Result<Option<RunObservation>, StoreError> {
-        self.work_for_reader(run, offset, limit, false).await
-    }
-    pub async fn work_for_reader(
-        &self,
-        run: RunId,
-        offset: u64,
-        limit: u32,
-        model_read: bool,
-    ) -> Result<Option<RunObservation>, StoreError> {
-        self.data
-            .query(ReadWork {
-                run,
-                offset,
-                limit,
-                model_read,
-            })
-            .await
+        self.data.query(ReadWork { run, offset, limit }).await
     }
     pub async fn admit(&self, admission: Admission) -> Result<Commit, StoreError> {
         self.data.write(Admit(admission)).await
@@ -1865,7 +1846,6 @@ impl Query for ReadLatest {
     }
 }
 struct ReadWork {
-    model_read: bool,
     run: RunId,
     offset: u64,
     limit: u32,
@@ -1873,7 +1853,7 @@ struct ReadWork {
 impl Query for ReadWork {
     type Output = Option<RunObservation>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        sql::work(c, self.run, self.offset, self.limit, self.model_read)
+        sql::work(c, self.run, self.offset, self.limit)
     }
 }
 
@@ -1910,7 +1890,6 @@ struct CheckLiveAuthority<T> {
     expected_spec: Option<ContentRef>,
     session_id: String,
     provider_tool: Option<ProviderToolLookup>,
-    check_memory_reads: bool,
     verify_owned: Option<ContentRef>,
     _session: std::marker::PhantomData<fn() -> T>,
 }
@@ -1937,15 +1916,6 @@ impl<T: serde::de::DeserializeOwned + Send + 'static> Query for CheckLiveAuthori
             )?),
             None => None,
         };
-        let memory_reads = if self.check_memory_reads {
-            match crate::memory::reads::check_reads(c, run) {
-                Ok(reads) => Some(Ok(reads)),
-                Err(StoreError::InvalidTransition(message)) => Some(Err(message)),
-                Err(error) => return Err(error),
-            }
-        } else {
-            None
-        };
         if let Some(owned) = &self.verify_owned {
             sql::verify_owned_content(c, run, owned)?;
         }
@@ -1953,7 +1923,6 @@ impl<T: serde::de::DeserializeOwned + Send + 'static> Query for CheckLiveAuthori
             verified_spec,
             session,
             provider_tool,
-            memory_reads,
         })
     }
 }

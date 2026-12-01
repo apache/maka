@@ -98,20 +98,18 @@ pub(super) fn read(
         }
     }
     if finished.is_none() {
-        let failure = if let Some((at, id, reference)) = source_failure {
+        let failure = if let Some((at, _id, reference)) = source_failure {
             let protocol: ModelFailureProtocol = metadata(c, source, run, &reference)?;
             let text = protocol.failure.to_string();
-            let sources = related_diagnostics(c, id, &text)?;
-            Some((at, Outcome::Error, Some(text), sources))
-        } else if let Some((sequence, at, id, diagnostic)) = interruption {
+            Some((at, Outcome::Error, Some(text)))
+        } else if let Some((sequence, at, _id, diagnostic)) = interruption {
             let outcome = if end.stop.is_some_and(|stop| stop < sequence) {
                 Outcome::Aborted
             } else {
                 Outcome::Error
             };
-            Some((at, outcome, Some(diagnostic), vec![id]))
+            Some((at, outcome, Some(diagnostic)))
         } else if let Some(RecordedFact {
-            id,
             at,
             fact:
                 Fact::RunTerminated {
@@ -126,14 +124,13 @@ pub(super) fn read(
             } else {
                 Outcome::Unknown
             };
-            Some((*at, outcome, diagnostic.clone(), vec![*id]))
+            Some((*at, outcome, diagnostic.clone()))
         } else {
             None
         };
-        finished = failure.map(|(at, outcome, diagnostic, facts)| {
-            let (diagnostic, evidence) = diagnostic_preview(diagnostic.as_deref(), facts);
+        finished = failure.map(|(at, outcome, diagnostic)| {
+            let diagnostic = diagnostic_preview(diagnostic.as_deref());
             ModelRequestTraceFinished {
-                evidence,
                 at,
                 outcome,
                 usage: ModelUsage::default(),

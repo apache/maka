@@ -71,12 +71,11 @@ impl FrozenMaterializer {
                     .require_execution(&self.access.execution().session_id)
                     .await
                     .map_err(RunError::InvalidInput)?;
-                let (current, authority) = self
+                let (current, _authority) = self
                     .access
                     .live_authority_fast(
                         false,
                         None,
-                        true,
                         Some(self.access.spec().tool_selection.clone()),
                     )
                     .await?;
@@ -118,16 +117,12 @@ impl FrozenMaterializer {
                     ||recovery.contract!=original_recovery_contract(&binding,&model.provider,&self.surface.tools,self.frozen.operation){
                     return Err(unsupported("current-frozen-model-dispatch-contract"));
                 }
-                let reads = authority
-                    .memory_reads
-                    .ok_or_else(|| crate::owner::driver::source_authority_changed("missing memory read check"))?;
                 self.access
-                    .authorize_request_memory_with_reads(
+                    .authorize_request_memory(
                         &self.request,
                         &model,
                         &self.budget,
                         self.memory.as_deref(),
-                        reads,
                     )
                     .await
             }=>result,

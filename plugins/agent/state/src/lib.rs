@@ -490,6 +490,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    maka_event_log::migration::Migration {
+        version: 71,
+        description: "remove memory hidden-span, archive taint, and cross-run replay restriction schema",
+        sql: include_str!("../migrations/0071_remove_memory_read_walls.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {
@@ -667,25 +674,70 @@ mod migration_tests {
                     .unwrap();
                 assert!(exists, "migration 63 must add {col} to contents");
             }
-            for view in [
-                "agent_history_tool_metadata_source",
-                "agent_memory_cell_accept_source",
-                "agent_memory_cell_code_source",
-                "agent_memory_cell_event_source",
-                "agent_memory_cell_publication_source",
-                "agent_memory_cell_return_source",
-                "agent_memory_failed_terminations",
-                "agent_memory_imported_tool_source",
-                "agent_memory_operation_field_source",
-                "agent_memory_recall_call_source",
-                "agent_memory_selected_readers",
-                "agent_memory_selection_readers",
-                "agent_memory_termination_receipts",
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM agent_history_tool_metadata_source",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "migration 64 view must query cleanly");
+            for (kind, name) in [
+                ("table", "agent_memory_cell_candidates"),
+                ("table", "agent_memory_cell_observations"),
+                ("table", "agent_memory_cell_events"),
+                ("table", "agent_memory_run_restrictions"),
+                ("table", "agent_memory_shared_fields"),
+                ("table", "agent_memory_recall_attachments"),
+                ("table", "agent_memory_recall_calls"),
+                ("table", "agent_memory_imported_tools"),
+                ("table", "agent_memory_snapshot_outputs"),
+                ("table", "agent_memory_indexed_snapshots"),
+                ("table", "agent_memory_read_aliases"),
+                ("table", "agent_memory_history_boundary"),
+                ("table", "agent_memory_legacy_recap_history"),
+                ("table", "agent_memory_tool_inputs"),
+                ("view", "agent_memory_hidden_spans"),
+                ("view", "agent_memory_operation_field_source"),
+                ("view", "agent_memory_failed_terminations"),
+                ("view", "agent_memory_termination_receipts"),
+                ("view", "agent_memory_recall_outputs"),
+                ("index", "agent_memory_interruption_attempt"),
+                ("trigger", "agent_memory_recall_call_insert"),
+                ("trigger", "agent_memory_snapshot_index"),
             ] {
-                let count: i64 = db
-                    .query_row(&format!("SELECT COUNT(*) FROM {view}"), [], |r| r.get(0))
+                let exists: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2)",
+                        [kind, name],
+                        |r| r.get(0),
+                    )
                     .unwrap();
-                assert_eq!(count, 0, "migration 64 view {view} must query cleanly");
+                assert!(!exists, "migration 71 must drop {kind} {name}");
+            }
+            for (kind, name) in [
+                ("table", "agent_memories"),
+                ("table", "agent_memory_versions"),
+                ("table", "agent_memory_evidence"),
+                ("table", "agent_memory_scopes"),
+                ("table", "agent_memory_matches"),
+                ("table", "agent_memory_relations"),
+                ("table", "agent_memory_search"),
+                ("table", "agent_memory_recall_keys"),
+                ("table", "agent_memory_recall_terms"),
+                ("view", "agent_memory_recall_current"),
+                ("trigger", "agent_memory_recall_version"),
+                ("trigger", "agent_memory_recall_change"),
+                ("trigger", "agent_memory_run_insert"),
+            ] {
+                let exists: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2)",
+                        [kind, name],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(exists, "migration 71 must preserve core {kind} {name}");
             }
         }
     }
@@ -873,16 +925,20 @@ mod migration_tests {
             &spec.session_id,
         )
         .unwrap();
-        let failed_rows: i64 = db
+        let decoded_term: String = db
             .query_row(
-                "SELECT COUNT(*) FROM agent_memory_failed_terminations WHERE run=?",
+                "SELECT maka_content_text(c.payload, c.encoding)
+                 FROM agent_session_history h
+                 JOIN agent_facts f ON f.sequence = h.sequence
+                 JOIN contents c ON c.id = f.body_content_id
+                 WHERE h.run=? AND h.kind='run_terminated'",
                 [run.to_string()],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(
-            failed_rows, 1,
-            "v64 view must decode compressed termination fact"
+        assert!(
+            decoded_term.contains("failure-diagnostic-"),
+            "maka_content_text must decode compressed termination fact"
         );
 
         // Pre-v63 blob must actually be recompressed in place by RootStore's background
@@ -1192,7 +1248,6 @@ mod migration_tests {
         let make_req_blob = |step: StepId| {
             let empty_ref = empty_blob.reference().clone();
             crate::ContentBlob::json(&maka_agent_facts::durable::RequestSpec {
-                memory_replay: Default::default(),
                 schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
                 step,
                 composition: maka_agent_facts::composition::RequestComposition {
@@ -2636,7 +2691,6 @@ mod migration_tests {
             .unwrap();
         let empty_ref = empty_blob.reference().clone();
         let req_blob = crate::ContentBlob::json(&maka_agent_facts::durable::RequestSpec {
-            memory_replay: Default::default(),
             schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
             step: step_id,
             composition: maka_agent_facts::composition::RequestComposition {
