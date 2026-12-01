@@ -11710,6 +11710,60 @@ mod replaced_antigravity_cell_recovery {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_with_late_cleanup_during_preflight() -> TestResult<()> {
+        let mut rig = Rig::new()?;
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            let seed = setup_replaced_run_with_files(&mut rig, false, "codex").await?;
+            let owner = &seed.owner;
+            let client = rig.client.as_ref().unwrap();
+            let run = seed.run;
+            let original = owner.durable.frontier(run).await?;
+            owner.durable.append(&seed.claim, (&original).into(), vec![Change::new(Fact::Blocked { blocker: BlockerId::new(), reason: BlockerKind::CurrentAuthorityUnavailable { stage: AuthorityStage::BackendScope, diagnostic: "invalid execution input: agent_executor_changed".into() } },at())],vec![]).await?;
+            // Hold the business claim across the gap between the frontier read
+            // and capability preflight in drive_local.
+            let stale = owner.durable.frontier(run).await?;
+            let stopped = call(client, "agent", "stop", json!({"sessionId":seed.session, "runId":run})).await?;
+            assert_eq!(stopped["requested"], true);
+            let queued = call(client, "agent", "send", json!({"sessionId":seed.session, "message":"queued after stop", "delivery":"queue", "backend":{"kind":"executor", "selection":{"executor":"external","settings":{"runtime":"codex"}}}})).await?;
+            assert_eq!(queued["kind"], "queued");
+            let (mut changes, blob) = close_external_parent(seed.task, seed.key)?;
+            let task_cleanup = changes.pop().unwrap();
+            owner.durable.observe(run, vec![task_cleanup], vec![]).await?;
+            owner.wake_run(run).await?;
+            let pending = owner.durable.frontier(run).await?;
+            assert!(pending.has_unsettled_recovery() && pending.terminal.is_none());
+            owner.durable.observe(run, changes, vec![blob]).await?;
+            let (exit, cleanup) = owner.run_with_capabilities(stale, seed.claim.clone(), CancellationToken::new()).await;
+            assert_eq!(cleanup, OperationCleanup::Confirmed);
+            assert!(matches!(exit?, maka_agent_engine::DriverExit::Terminal { terminal: Terminal::Cancelled, .. }));
+            drop(seed.claim);
+            let mut notice = owner.durable.subscribe()?;
+            let next = loop {
+                notice.borrow_and_update();
+                let latest = owner.durable.latest_run(seed.session.clone()).await?.unwrap();
+                if latest != run { break latest; }
+                notice.changed().await?;
+            };
+            assert_eq!(owner.durable.frontier(run).await?.terminal,Some(Terminal::Cancelled));
+            let next_view = owner.durable.frontier(next).await?;
+            assert!(matches!(&next_view.spec.trigger, Trigger::Message {message_id} if Some(message_id.as_str()) == queued["messageId"].as_str()));
+            owner.durable.observe(run,vec![Change::new(Fact::ExternalTaskClosed{task:seed.task,outcome:Terminal::Failed,diagnostic:None,final_message:None},at())],vec![]).await?;
+            owner.wake_run(run).await?;
+            let again = call(client, "agent", "stop", json!({"sessionId":seed.session, "runId":run})).await?;
+            assert_eq!(again["requested"], true);
+            assert_eq!(owner.durable.latest_run(seed.session.clone()).await?,Some(next));
+            assert_eq!(owner.durable.frontier(next).await?.stop_request,next_view.stop_request);
+            let history = owner.durable.history(run,0,128).await?;
+            assert_eq!(history.iter().filter(|f| matches!(f.fact, Fact::RunTerminated{..})).count(),1);
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        }).await;
+        let cleanup = rig.finish().await;
+        result??;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retires_gone_cell_via_queue_and_keeps_live_vm_blocked() {
         let mut rig = Rig::new().unwrap();
         let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
