@@ -921,7 +921,8 @@ fn project_with_encoding(
                         ));
                     }
                     crate::artifacts::pin_request_with_encoding(c, request, &after, encoded)?;
-                    if old.request.message_id != request.message_id
+                    if old.request.enqueue_memory_epoch != request.enqueue_memory_epoch
+                        || old.request.message_id != request.message_id
                         || old.request.spec.owner != request.spec.owner
                         || old.request.spec.turn_id != request.spec.turn_id
                         || before.message.origin != after.message.origin

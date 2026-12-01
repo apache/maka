@@ -68,8 +68,12 @@ pub(super) fn parse_json<T: serde::de::DeserializeOwned>(response: &str) -> serd
     serde_json::from_str(json)
 }
 
-fn proposal_prompt(intent: &MemoryExtractionIntent, sources: &[Source], older: bool) -> String {
-    serde_json::json!({"intent":intent, "sources":sources.iter().map(|s|s.text.as_str()).collect::<Vec<_>>(), "olderSourceLookup":older}).to_string()
+fn proposal_prompt<'a>(
+    intent: &MemoryExtractionIntent,
+    sources: impl IntoIterator<Item = &'a str>,
+    older: bool,
+) -> String {
+    serde_json::json!({"intent":intent, "sources":sources.into_iter().collect::<Vec<_>>(), "olderSourceLookup":older}).to_string()
 }
 
 pub(super) fn proposal_window(
@@ -108,10 +112,15 @@ pub(super) fn proposal_budget(
             content: PROPOSAL.to_owned(),
             provider_options: None,
         },
-        maka_model::prompt::Message::user(proposal_prompt(intent, &[], true)),
+        maka_model::prompt::Message::user(proposal_prompt(intent, [], true)),
     ]);
     (
-        usize::try_from(window.saturating_sub(overhead).saturating_mul(3)).unwrap_or(usize::MAX),
+        usize::try_from(
+            window
+                .saturating_sub(overhead)
+                .saturating_mul(maka_agent_facts::context::measure::ESTIMATED_TEXT_BYTES_PER_TOKEN),
+        )
+        .unwrap_or(usize::MAX),
         reason,
     )
 }
@@ -263,10 +272,7 @@ impl Generation<'_> {
             }
             more |= !rows.excluded_sequences.is_empty();
             for source in rows.sources {
-                let size = serde_json::to_string(&source.text)
-                    .map_err(|e| e.to_string())?
-                    .len()
-                    + 1;
+                let size = source.proposal_bytes();
                 if size > source_bytes - bytes {
                     if organize {
                         return Err(oversized.into());
@@ -296,7 +302,7 @@ impl Generation<'_> {
                 authority,
                 ExtractionStage::Proposal,
                 PROPOSAL,
-                proposal_prompt(&input.intent, &sources, more),
+                proposal_prompt(&input.intent, sources.iter().map(|s| s.text.as_str()), more),
                 valid_proposal,
             )
             .await?;
@@ -318,10 +324,7 @@ impl Generation<'_> {
                     if !seen.contains(&source.position())
                         && source.text.to_lowercase().contains(&needle)
                     {
-                        let size = serde_json::to_string(&source.text)
-                            .map_err(|e| e.to_string())?
-                            .len()
-                            + 1;
+                        let size = source.proposal_bytes();
                         if size > source_bytes - located_bytes {
                             skipped = true;
                             continue;
@@ -347,7 +350,11 @@ impl Generation<'_> {
                     authority,
                     ExtractionStage::LocatedProposal,
                     PROPOSAL,
-                    proposal_prompt(&input.intent, &sources, false),
+                    proposal_prompt(
+                        &input.intent,
+                        sources.iter().map(|s| s.text.as_str()),
+                        false,
+                    ),
                     valid_proposal,
                 )
                 .await?;
@@ -394,6 +401,38 @@ mod tests {
                 metadata: Default::default(),
             },
             evidence: None,
+        }
+    }
+
+    #[test]
+    fn automatic_proposal_budget_fits_the_serialized_prompt_at_the_boundary() {
+        use maka_agent_facts::context::measure::{estimate, json_bytes};
+        use maka_model::prompt::Message;
+
+        let intent = MemoryExtractionIntent::Organize;
+        for window in [2048, 8192, 128000] {
+            let cap = window.min(workflow::AUTOMATIC_INPUT_TOKENS);
+            let (budget, _) =
+                proposal_budget(&intent, window, Some(workflow::AUTOMATIC_INPUT_TOKENS));
+            let escaped = r#"用户说 "keep C:\logs""#;
+            let other = "a".repeat(budget - (json_bytes(escaped) as usize + 1) - 3);
+            assert_eq!(
+                json_bytes(escaped) as usize + json_bytes(&other) as usize + 2,
+                budget
+            );
+            for older in [true, false] {
+                let measured = |extra: &str| {
+                    estimate(&[
+                        Message::System {
+                            content: PROPOSAL.into(),
+                            provider_options: None,
+                        },
+                        Message::user(proposal_prompt(&intent, [escaped, extra], older)),
+                    ])
+                };
+                assert!(measured(&other) <= cap);
+                assert!(measured(&(other.clone() + "123456789")) > cap);
+            }
         }
     }
 

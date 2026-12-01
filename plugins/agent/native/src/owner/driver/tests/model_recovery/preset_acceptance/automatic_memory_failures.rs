@@ -19,7 +19,7 @@
 
 use super::*;
 
-async fn fixture(rig: &mut Rig, provider: &Provider) -> TestResult<(Boot, String)> {
+async fn fixture(rig: &mut Rig, provider: &Provider) -> TestResult<(Boot, String, Value)> {
     let base = rig.directory.path().to_owned();
     let boot = bootstrap_with(&base, provider.server.base_url(), |cfg| {
         cfg["tools"] = json!([{"name":"RequestMemoryExtraction","description":"Request extraction after completion",
@@ -45,7 +45,7 @@ async fn fixture(rig: &mut Rig, provider: &Provider) -> TestResult<(Boot, String
     )
     .await?;
     assert_eq!(enabled["enabled"], true);
-    Ok((boot, session))
+    Ok((boot, session, model))
 }
 
 async fn master_policy(client: &HostClient, enabled: bool) -> TestResult<()> {
@@ -118,7 +118,7 @@ async fn receipt(client: &HostClient, session: &str, after: u64) -> TestResult<V
 async fn queued_edits_need_the_same_grant_at_enqueue_and_final_edit() -> TestResult<()> {
     let mut rig = Rig::new()?;
     let mut provider = Provider::start().await?;
-    let (_, session) = fixture(&mut rig, &provider).await?;
+    let (_, session, _) = fixture(&mut rig, &provider).await?;
     let client = rig.client.as_ref().unwrap();
     let query = json!({"sessionId":session});
     let enqueue = |text: &str| {
@@ -233,7 +233,7 @@ async fn queued_edits_need_the_same_grant_at_enqueue_and_final_edit() -> TestRes
 async fn project_identity_change_requires_a_new_automatic_memory_grant() -> TestResult<()> {
     let mut rig = Rig::new()?;
     let mut provider = Provider::start().await?;
-    let (_, session) = fixture(&mut rig, &provider).await?;
+    let (_, session, _) = fixture(&mut rig, &provider).await?;
     let client = rig.client.as_ref().unwrap();
     mark(
         client,
@@ -255,7 +255,6 @@ async fn project_identity_change_requires_a_new_automatic_memory_grant() -> Test
     )
     .await?;
     let (_, proposal) = provider.next().await?;
-    proposal.stall().await;
     assert!(
         tokio::process::Command::new("git")
             .args(["init", "-q"])
@@ -267,7 +266,7 @@ async fn project_identity_change_requires_a_new_automatic_memory_grant() -> Test
     let changed = call(client, "agent", "automaticMemory", query).await?;
     assert_eq!(changed["enabled"], false, "{changed}");
     assert!(changed["receipts"].as_array().unwrap().contains(&settled));
-    tokio::time::timeout(Duration::from_secs(10), proposal.wait_closed()).await?;
+    proposal.reply_text(r#"{"candidates":[]}"#);
     let skipped = receipt(
         client,
         &session,
@@ -293,7 +292,7 @@ async fn project_identity_change_requires_a_new_automatic_memory_grant() -> Test
 async fn automatic_memory_settles_an_oversized_source_once_and_continues() -> TestResult<()> {
     let mut rig = Rig::new()?;
     let mut provider = Provider::start().await?;
-    let (_, session) = fixture(&mut rig, &provider).await?;
+    let (_, session, _) = fixture(&mut rig, &provider).await?;
     let client = rig.client.as_ref().unwrap();
     let oversized = "I always choose annotated designs. ".repeat(1_000);
     mark(client, &mut provider, &session, &oversized).await?;
@@ -332,7 +331,7 @@ async fn automatic_memory_settles_an_oversized_source_once_and_continues() -> Te
 async fn automatic_memory_splits_large_messages_into_contiguous_claims() -> TestResult<()> {
     let mut rig = Rig::new()?;
     let mut provider = Provider::start().await?;
-    let (_, session) = fixture(&mut rig, &provider).await?;
+    let (_, session, _) = fixture(&mut rig, &provider).await?;
     let client = rig.client.as_ref().unwrap();
     let first = "First discussion. ".repeat(310);
     let second = "Second discussion. ".repeat(310);
@@ -382,10 +381,42 @@ async fn automatic_memory_splits_large_messages_into_contiguous_claims() -> Test
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_automatic_memory_session_allows_another_to_finish() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let mut provider = Provider::start().await?;
+    let (_, first, model) = fixture(&mut rig, &provider).await?;
+    let client = rig.client.as_ref().unwrap();
+    let second = create(client, rig.directory.path(), &model, None).await?;
+    let second = second["id"].as_str().unwrap();
+    call(
+        client,
+        "agent",
+        "setAutomaticMemory",
+        json!({"sessionId":second,"enabled":true}),
+    )
+    .await?;
+
+    mark(client, &mut provider, &first, "First session preference.").await?;
+    let (_, held) = provider.next().await?;
+    mark(client, &mut provider, second, "Second session preference.").await?;
+    let (request, reply) = provider.next().await?;
+    assert!(request.to_string().contains("Second session preference."));
+    reply.reply_text(r#"{"candidates":[]}"#);
+    let other = receipt(client, second, 0).await?;
+    assert_eq!(other["outcome"]["kind"], "empty");
+    held.reply_text(r#"{"candidates":[]}"#);
+    let original = receipt(client, &first, 0).await?;
+    assert_eq!(original["outcome"]["kind"], "empty");
+    assert_ne!(original["operationId"], other["operationId"]);
+    assert!(rig.finish().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn master_memory_regrant_does_not_authorize_an_inflight_auto_attempt() -> TestResult<()> {
     let mut rig = Rig::new()?;
     let mut provider = Provider::start().await?;
-    let (_, session) = fixture(&mut rig, &provider).await?;
+    let (_, session, _) = fixture(&mut rig, &provider).await?;
     let client = rig.client.as_ref().unwrap();
     let fact = "I prefer UI designs with generous whitespace.";
     mark(client, &mut provider, &session, fact).await?;
@@ -408,6 +439,35 @@ async fn master_memory_regrant_does_not_authorize_an_inflight_auto_attempt() -> 
     )
     .await?;
     assert_eq!(page["records"], json!([]));
+    master_policy(client, false).await?;
+    let disabled = "This message belongs to the disabled interval.";
+    let sent = call(
+        client,
+        "agent",
+        "send",
+        json!({"sessionId":session,"message":disabled}),
+    )
+    .await?;
+    provider.next().await?.1.reply_text("Done.");
+    quiescent_message(client, &session, &sent["messageId"]).await?;
+    master_policy(client, true).await?;
+    let after = "This message belongs to the renewed interval.";
+    mark(client, &mut provider, &session, after).await?;
+    let (request, reply) = provider.next().await?;
+    let prompt: Value = serde_json::from_str(
+        request["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap(),
+    )?;
+    assert_eq!(prompt["sources"], json!([after]));
+    reply.reply_text(r#"{"candidates":[]}"#);
+    let renewed = receipt(
+        client,
+        &session,
+        skipped["throughSequence"].as_u64().unwrap(),
+    )
+    .await?;
+    assert_eq!(renewed["outcome"]["kind"], "empty");
     assert!(rig.finish().await.is_empty());
     Ok(())
 }
@@ -433,7 +493,7 @@ async fn automatic_memory_reopens_an_interrupted_claim_with_its_original_identit
 {
     let mut rig = Rig::new()?;
     let mut provider = Provider::start().await?;
-    let (boot, session) = fixture(&mut rig, &provider).await?;
+    let (boot, session, _) = fixture(&mut rig, &provider).await?;
     mark(
         rig.client.as_ref().unwrap(),
         &mut provider,
@@ -474,7 +534,7 @@ async fn automatic_memory_reopens_an_interrupted_claim_with_its_original_identit
 async fn recovery_skips_the_last_interrupted_claim_after_revocation() -> TestResult<()> {
     let mut rig = Rig::new()?;
     let mut provider = Provider::start().await?;
-    let (boot, session) = fixture(&mut rig, &provider).await?;
+    let (boot, session, _) = fixture(&mut rig, &provider).await?;
     mark(
         rig.client.as_ref().unwrap(),
         &mut provider,

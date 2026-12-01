@@ -353,12 +353,12 @@ impl Owner {
                 }
                 let mut request = entry.request.clone();
                 request.spec.automatic_memory_epoch = self
-                    .capture_automatic_memory_epoch(
+                    .edited_automatic_memory_epoch(
                         &input.session_id,
                         &configuration,
-                        Some(request.id.clone()),
+                        request.enqueue_memory_epoch,
                     )
-                    .await;
+                    .await?;
                 let (message, required_tools) = match self
                     .prepare_skills(
                         source.unprepared_content.clone(),

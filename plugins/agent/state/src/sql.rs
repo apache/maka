@@ -2439,7 +2439,7 @@ fn commit_changes(
             {
                 crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
                 if view.spec.automatic_memory_epoch.is_some() {
-                    crate::memory::automatic::terminate(c, run, terminal, sequence)?;
+                    crate::memory::automatic::terminate(c, run, terminal, sequence, recorded.at.0)?;
                 }
             }
             _ => {}

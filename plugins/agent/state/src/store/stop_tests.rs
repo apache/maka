@@ -314,6 +314,7 @@ fn prepare_message(
     let request = PreparedRequest {
         id: RequestId(format!("request-{message}")),
         message_id: message.into(),
+        enqueue_memory_epoch: spec.automatic_memory_epoch,
         spec,
         source: source.reference().clone(),
         resources: resources.reference().clone(),
@@ -1052,6 +1053,7 @@ async fn cold_v53_upgrade_rebuilds_queue_projections_before_contents_encoding() 
     let req_att = PreparedRequest {
         id: RequestId("req-att".into()),
         message_id: "msg-att".into(),
+        enqueue_memory_epoch: att_spec.automatic_memory_epoch,
         spec: att_spec,
         source: src_att.reference().clone(),
         resources: empty_resources.reference().clone(),
@@ -2410,7 +2412,7 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
     }
 
     let directory = tempfile::tempdir().unwrap();
-    let (root, store) = open_through(directory.path(), true, 70).await;
+    let (root, store) = open_through(directory.path(), true, 71).await;
     let (mut spec, contents) = spec();
     spec.memory_admission = MemoryAdmission::Disabled;
     let owner = spec.owner.clone();
@@ -2447,6 +2449,7 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
         grant: Some(("fixture-project".into(), basis)),
     };
     let ready = || Ready {
+        now: 2000,
         owner: owner.clone(),
     };
     let mark = |run| Mark {
@@ -2508,16 +2511,58 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
     let mut plan = data.query(ready()).await.unwrap().unwrap();
     let pending_tail = plan.through.unwrap();
     plan.limit_to_first_source();
+    // Exercise the same statement on both sides of an optimistic rollback.
+    let replay_operation = {
+        use maka_event_log::{connection::Query, writeback::Statement};
+        let db = rusqlite::Connection::open(
+            directory
+                .path()
+                .join("root")
+                .join(maka_event_log::root::ROOT_DATABASE),
+        )
+        .unwrap();
+        db.execute_batch("SAVEPOINT optimistic").unwrap();
+        let operation = plan.execute(&db).unwrap().value.unwrap().operation;
+        db.execute_batch("ROLLBACK TO optimistic").unwrap();
+        db.execute("UPDATE session_control SET configuration=json_set(configuration,'$.boundary_revision',1) WHERE id=?1", [&session]).unwrap();
+        assert!(
+            plan.fit(first_source.unwrap(), 8192, false)
+                .execute(&db)
+                .unwrap()
+                .is_none()
+        );
+        db.execute_batch("ROLLBACK TO optimistic; RELEASE optimistic")
+            .unwrap();
+        operation
+    };
     let prefix = data.write(plan).await.unwrap().unwrap();
+    assert_eq!(prefix.operation, replay_operation);
     assert_eq!(Some(prefix.cut.through_sequence), first_source);
     assert!(prefix.cut.through_sequence < pending_tail);
     assert_eq!(prefix.after, enabled.settled_through);
     data.write(Finish {
         work: prefix.clone(),
-        outcome: FinishOutcome::Failed("model configuration unavailable".into()),
+        outcome: FinishOutcome::Failed {
+            reason: "model configuration unavailable".into(),
+            retry_at: 2000,
+        },
     })
     .await
     .unwrap();
+    drop((data, store));
+    root.close().await.unwrap();
+    let (root, store) = open(directory.path(), false).await;
+    let data = root.data_writer().unwrap();
+    let early = data
+        .query(Ready {
+            owner: owner.clone(),
+            now: 1999,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(early.retry_at, 2000);
+    assert!(data.write(early).await.unwrap().is_none());
     let retry = data
         .write(data.query(ready()).await.unwrap().unwrap())
         .await
@@ -2527,7 +2572,10 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
     assert_eq!(retry.operation, prefix.operation);
     data.write(Finish {
         work: retry,
-        outcome: FinishOutcome::Failed("model configuration unavailable".into()),
+        outcome: FinishOutcome::Failed {
+            reason: "model configuration unavailable".into(),
+            retry_at: 2000,
+        },
     })
     .await
     .unwrap();
@@ -2556,7 +2604,10 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
     assert_eq!(claim_before_restart.operation, first.operation);
     data.write(Finish {
         work: claim_before_restart,
-        outcome: FinishOutcome::Failed("interrupted".into()),
+        outcome: FinishOutcome::Failed {
+            reason: "interrupted".into(),
+            retry_at: 2000,
+        },
     })
     .await
     .unwrap();
@@ -2572,7 +2623,10 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
         !data
             .write(Finish {
                 work: first,
-                outcome: FinishOutcome::Failed("stale attempt".into())
+                outcome: FinishOutcome::Failed {
+                    reason: "stale attempt".into(),
+                    retry_at: 2000
+                }
             })
             .await
             .unwrap()
@@ -2580,7 +2634,10 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
     assert!(
         data.write(Finish {
             work: retry.clone(),
-            outcome: FinishOutcome::Failed("extraction budget exhausted".into())
+            outcome: FinishOutcome::Failed {
+                reason: "extraction budget exhausted".into(),
+                retry_at: 2000
+            }
         })
         .await
         .unwrap()
@@ -2661,7 +2718,7 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
         Ok(())
     };
     // The paired grant still names the old boundary. Its rejection must roll back
-    // both the Host edit and the skipped receipt for the in-flight claim.
+    // both the Host edit and the proposed replacement grant.
     assert!(
         root.write_session_metadata_with(
             &session,
@@ -2678,6 +2735,12 @@ async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finit
         .await
         .unwrap();
     assert!(data.query(Check { work: next.clone() }).await.is_err());
+    data.write(Finish {
+        work: next.clone(),
+        outcome: FinishOutcome::Skipped("session permission changed".into()),
+    })
+    .await
+    .unwrap();
     let revoked = data.query(status()).await.unwrap().0;
     assert!(!revoked.enabled);
     assert_eq!(revoked.settled_through, next.cut.through_sequence);

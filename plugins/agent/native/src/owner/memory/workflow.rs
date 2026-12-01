@@ -90,19 +90,16 @@ impl ExtractionAuthority {
         self.project
             .verify_location(&self.guard.source.location)
             .await?;
-        let _permit = if let Some(work) = &self.automatic {
-            let authority = self
+        if let Some(work) = &self.automatic {
+            let (enabled, epoch) = self
                 .config
-                .memory_authority()
+                .memory_state()
                 .await
                 .map_err(|e| e.to_string())?;
-            if !authority.enabled || authority.epoch != work.master_epoch {
+            if !enabled || epoch != work.master_epoch {
                 return Err("agent_memory_extraction_policy_changed".into());
             }
-            Some(authority)
-        } else {
-            None
-        };
+        }
         self.writer
             .query(ProviderGuard {
                 extraction: self.guard.clone(),
@@ -255,12 +252,12 @@ impl Owner {
                 execution,
                 observed,
             } => {
-                let authority = self
+                let (enabled, epoch) = self
                     .configuration
-                    .memory_authority()
+                    .memory_state()
                     .await
                     .map_err(|e| e.to_string())?;
-                if !authority.enabled || authority.epoch != work.master_epoch {
+                if !enabled || epoch != work.master_epoch {
                     return Err("agent_memory_extraction_policy_changed".into());
                 }
                 writer

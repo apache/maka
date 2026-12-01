@@ -806,6 +806,18 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     remaining, 0,
                     "unexpected automatic memory triggers in {rel}"
                 );
+                let idle_deadlines: u64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM agent_memory_automatic_sessions
+                     WHERE pending_through IS NULL AND retry_at != 0",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    idle_deadlines, 0,
+                    "idle automatic memory has a retry deadline in {rel}"
+                );
             }
             if has_runs > 0 && versions.contains(&70) {
                 let mismatches: i64 = conn.query_row(
@@ -2858,7 +2870,14 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 json!({"sessionId":automatic.session_id}), Attachments::new(),
             ).await;
             assert_eq!(revoked["enabled"], false, "{revoked}");
-            assert!(revoked["epoch"].as_u64().unwrap() > grant["epoch"].as_u64().unwrap());
+            assert!(revoked["pendingThrough"].is_null(), "{revoked}");
+            assert_eq!(revoked["receipts"], grant["receipts"]);
+            let rebound = call(
+                &client, "agent", "setAutomaticMemory",
+                json!({"sessionId":automatic.session_id,"enabled":true}), Attachments::new(),
+            ).await;
+            assert_eq!(rebound["enabled"], true, "{rebound}");
+            assert!(rebound["epoch"].as_u64().unwrap() > grant["epoch"].as_u64().unwrap());
         }
 
         host.quit(&mut client).await.expect("Host quit");

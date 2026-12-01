@@ -120,13 +120,15 @@ pub struct AutomaticSource {
 impl AutomaticSource {
     fn permits(&self, admitted: &RunSpec, queued: Option<&QueueEntry>, kind: &str) -> bool {
         use maka_agent_facts::memory::MemoryAdmission::{Disabled, Enabled};
-        let Some(queued) = queued.map(|entry| &entry.request.spec) else {
+        let Some(entry) = queued else {
             return false;
         };
+        let queued = &entry.request.spec;
         // A steering message freezes its own grant, even when its ordinary host Run predates it.
         let ordinary = matches!(admitted.memory_admission, Enabled | Disabled);
         ordinary
             && (kind == "step_prepared" || admitted.automatic_memory_epoch == Some(self.epoch))
+            && entry.request.enqueue_memory_epoch == Some(self.epoch)
             && queued.automatic_memory_epoch == Some(self.epoch)
             && admitted.permission_basis == self.permission_basis
             && queued.permission_basis == self.permission_basis
@@ -358,6 +360,12 @@ pub struct Source {
 }
 
 impl Source {
+    /// Escaped JSON string and its array separator in the proposal prompt.
+    pub fn proposal_bytes(&self) -> usize {
+        usize::try_from(maka_agent_facts::context::measure::json_bytes(&self.text))
+            .unwrap_or(usize::MAX)
+            .saturating_add(1)
+    }
     pub fn position(&self) -> (u64, u64) {
         (self.sequence, self.ordinal)
     }
@@ -459,6 +467,7 @@ mod tests {
             request: PreparedRequest {
                 id: RequestId("request".into()),
                 message_id: "message".into(),
+                enqueue_memory_epoch: admitted.automatic_memory_epoch,
                 spec: admitted.clone(),
                 source: admitted.input.clone(),
                 resources: admitted.input.clone(),
@@ -479,6 +488,9 @@ mod tests {
         assert!(!authorization.permits(&admitted, Some(&entry), "step_prepared"));
         assert!(!authorization.permits(&admitted, Some(&entry), "run_admitted"));
         entry.request.spec.automatic_memory_epoch = Some(2);
+        entry.request.enqueue_memory_epoch = None;
+        assert!(!authorization.permits(&admitted, Some(&entry), "run_admitted"));
+        entry.request.enqueue_memory_epoch = Some(2);
         entry.request.spec.permission_basis.binding.permission_epoch += 1;
         assert!(!authorization.permits(&admitted, Some(&entry), "run_admitted"));
     }

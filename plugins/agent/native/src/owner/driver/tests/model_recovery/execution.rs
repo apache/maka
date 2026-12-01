@@ -164,6 +164,7 @@ async fn exercise(rig: &mut Rig, expire: bool, recovery: bool) -> TestResult<()>
             let queued_request = PreparedRequest {
                 id: RequestId(Uuid::new_v4().to_string()),
                 message_id: source.message.message_id.clone(),
+                enqueue_memory_epoch: queue_spec.automatic_memory_epoch,
                 spec: queue_spec,
                 source: source_blob.reference().clone(),
                 resources: resources.reference().clone(),

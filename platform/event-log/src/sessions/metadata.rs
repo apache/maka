@@ -17,7 +17,6 @@
  * under the License.
  */
 
-use super::authority::{self, AuthorityChange};
 use super::{
     MAX_SAFE_INTEGER, SessionRecord, advance_catalog, invalid, read, validate_id, validate_time,
 };
@@ -83,9 +82,6 @@ pub(crate) fn apply_archived<T: DeserializeOwned>(
         if connection.execute("UPDATE session_control SET archived=?, revision=revision+1, updated_at=? WHERE id=? AND revision<?", params![archived, record.updated_at as i64, id, MAX_SAFE_INTEGER as i64])? != 1 {
             return Err(invalid("session revision exhausted"));
         }
-        if archived {
-            authority::revoke(connection, AuthorityChange::SessionUnavailable(id))?;
-        }
         advance_catalog(connection)?;
     }
     Ok((outcome, changed))
@@ -94,14 +90,16 @@ pub(crate) fn apply_archived<T: DeserializeOwned>(
 pub(crate) struct MetadataChange<T> {
     pub(crate) previous: SessionRecord<serde_json::Value>,
     pub(crate) record: SessionRecord<T>,
-    configuration: Option<serde_json::Value>,
+    configuration: Option<String>,
 }
 impl<T> MetadataChange<T> {
     pub(crate) fn requires_work_fence(&self) -> Result<bool, StoreError> {
         let next = self
             .configuration
             .as_ref()
-            .unwrap_or(&self.previous.configuration);
+            .map(|value| serde_json::from_str(value))
+            .transpose()?;
+        let next = next.as_ref().unwrap_or(&self.previous.configuration);
         let old_basis = self
             .previous
             .workspace_binding
@@ -139,7 +137,10 @@ impl<T> MetadataChange<T> {
             return Err(invalid("prepared Session metadata changed"));
         }
         if let Some(configuration) = &self.configuration {
-            crate::workspace_bindings::require_current_reference(connection, configuration)?;
+            crate::workspace_bindings::require_current_reference(
+                connection,
+                &serde_json::from_str(configuration)?,
+            )?;
         }
         Ok(())
     }
@@ -150,13 +151,14 @@ impl<T> MetadataChange<T> {
     ) -> Result<(&SessionRecord<T>, bool), StoreError> {
         let changed = self.configuration.is_some();
         if let Some(configuration) = &self.configuration {
-            replace_configuration(
-                connection,
-                &self.record.id,
-                self.record.revision,
-                &self.previous.configuration,
-                configuration,
-            )?;
+            if connection.execute(
+                "UPDATE session_control SET configuration=?,revision=? WHERE id=?",
+                params![configuration, self.record.revision as i64, &self.record.id],
+            )? != 1
+            {
+                return Err(StoreError::SessionNotFound);
+            }
+            advance_catalog(connection)?;
         }
         Ok((&self.record, changed))
     }
@@ -167,31 +169,6 @@ impl<T> MetadataChange<T> {
         let (_, changed) = self.apply_ref(connection)?;
         Ok((self.record, changed))
     }
-}
-
-pub(crate) fn replace_configuration(
-    connection: &rusqlite::Connection,
-    session: &str,
-    revision: u64,
-    previous: &serde_json::Value,
-    current: &serde_json::Value,
-) -> Result<(), StoreError> {
-    if connection.execute(
-        "UPDATE session_control SET configuration=?,revision=? WHERE id=?",
-        params![serde_json::to_string(current)?, revision as i64, session],
-    )? != 1
-    {
-        return Err(StoreError::SessionNotFound);
-    }
-    authority::revoke(
-        connection,
-        AuthorityChange::Configuration {
-            session,
-            previous,
-            current,
-        },
-    )?;
-    advance_catalog(connection)
 }
 
 pub(crate) fn preview_metadata<T, F>(
@@ -246,7 +223,7 @@ where
     Ok(MetadataChange {
         previous,
         record,
-        configuration: Some(value),
+        configuration: Some(encoded),
     })
 }
 

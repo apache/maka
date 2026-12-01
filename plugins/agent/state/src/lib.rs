@@ -501,8 +501,7 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         72,
         "durable automatic memory coverage and requests",
         include_str!("../migrations/0072_automatic_memory.sql"),
-    )
-    .with_configure(memory::automatic::revocation::configure),
+    ),
 ];
 
 fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {

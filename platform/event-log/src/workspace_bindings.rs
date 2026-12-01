@@ -420,11 +420,5 @@ pub(crate) fn replace(
     require_headroom(connection, id, permission, metadata)?;
     let (workspace, digest) = canonical(workspace)?;
     connection.execute("UPDATE workspace_bindings SET workspace_json=?,selection_digest=?,permission_epoch=?,metadata_epoch=? WHERE id=?", params![workspace, digest, permission as i64, metadata as i64, id.to_string()])?;
-    if permission_changed {
-        crate::sessions::authority::revoke(
-            connection,
-            crate::sessions::authority::AuthorityChange::WorkspaceBinding(id),
-        )?;
-    }
     Ok(())
 }

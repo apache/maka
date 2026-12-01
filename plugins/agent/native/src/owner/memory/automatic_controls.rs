@@ -42,54 +42,77 @@ impl Owner {
         &self,
         session: &str,
         configuration: &ResolvedConfiguration,
-        edited_request: Option<maka_agent_state::queue::RequestId>,
-    ) -> Option<u64> {
-        match self
-            .automatic_memory_epoch(session, configuration, edited_request)
-            .await
-        {
-            Ok(epoch) => epoch,
-            Err(error) => {
-                tracing::warn!(%session, %error, "Automatic memory authorization unavailable at message capture");
-                None
-            }
+        grant: Option<automatic::Grant>,
+        master_epoch: u64,
+        captured_project: Option<&str>,
+    ) -> Result<Option<u64>, String> {
+        let Some(grant) = grant else {
+            return Ok(None);
+        };
+        if configuration.permission_basis() != grant.basis {
+            return Ok(None);
         }
+        let matches = match captured_project {
+            Some(location) => location == grant.project,
+            None => {
+                self.project_memory_scope(session, configuration)
+                    .await?
+                    .location
+                    == grant.project
+            }
+        };
+        if !matches {
+            return Ok(None);
+        }
+        if grant.master_epoch == master_epoch {
+            return Ok(Some(grant.epoch));
+        }
+        let writer = self.store.data_writer().map_err(|e| e.to_string())?;
+        writer
+            .write(automatic::Renew {
+                owner: self.run_owner(),
+                session: session.into(),
+                grant,
+                master_epoch,
+            })
+            .await
+            .map_err(|e| e.to_string())
     }
 
-    async fn automatic_memory_epoch(
+    pub(in crate::owner) async fn edited_automatic_memory_epoch(
         &self,
         session: &str,
         configuration: &ResolvedConfiguration,
-        edited_request: Option<maka_agent_state::queue::RequestId>,
+        enqueue_epoch: Option<u64>,
     ) -> Result<Option<u64>, String> {
-        if self.store.checkpoint_execution().is_some() {
+        let Some(original) = enqueue_epoch else {
+            return Ok(None);
+        };
+        let (policy, master_epoch) = self
+            .configuration
+            .runtime_policy_with_memory_epoch()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !policy.policy.memory.enabled || self.store.checkpoint_execution().is_some() {
             return Ok(None);
         }
         let writer = self.store.data_writer().map_err(|e| e.to_string())?;
-        let Some((epoch, master_epoch, project)) = writer
-            .query(automatic::Enabled {
+        let (room, grant) = writer
+            .query(automatic::SendState {
                 owner: self.run_owner(),
                 session: session.into(),
-                edited_request,
             })
             .await
-            .map_err(|e| e.to_string())?
-        else {
-            return Ok(None);
-        };
-        let location = self
-            .project_memory_scope(session, configuration)
-            .await?
-            .location;
-        let authority = self
-            .configuration
-            .memory_authority()
-            .await
             .map_err(|e| e.to_string())?;
-        Ok(
-            (authority.enabled && authority.epoch == master_epoch && location == project)
-                .then_some(epoch),
-        )
+        if room
+            || !grant
+                .as_ref()
+                .is_some_and(|g| g.epoch == original && g.master_epoch == master_epoch)
+        {
+            return Ok(None);
+        }
+        self.capture_automatic_memory_epoch(session, configuration, grant, master_epoch, None)
+            .await
     }
 
     pub(crate) async fn automatic_memory(
@@ -100,9 +123,9 @@ impl Owner {
         management(scope)?;
         let session = self.scoped_session(scope, &input.session_id).await?;
         let writer = self.extraction_writer(scope).await?;
-        let authority = self
+        let (enabled, epoch) = self
             .configuration
-            .memory_authority()
+            .memory_state()
             .await
             .map_err(|e| e.to_string())?;
         let (mut status, project) = writer
@@ -110,11 +133,14 @@ impl Owner {
                 owner: self.run_owner(),
                 session: input.session_id.clone(),
                 before_sequence: input.before_sequence,
-                master_epoch: authority.epoch,
+                master_epoch: epoch,
             })
             .await
             .map_err(|e| e.to_string())?;
-        drop(authority);
+        status.enabled &= enabled;
+        if !status.enabled {
+            status.pending_through = None;
+        }
         if status.enabled {
             status.enabled = self.store.checkpoint_execution().is_none()
                 && match self

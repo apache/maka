@@ -284,7 +284,7 @@
       },
       "plugins/agent/state/migrations/0072_automatic_memory.sql": {
         "version": 72,
-        "sha384": "521dcf0aed46bc22080cc502670b52872a7fb525f48efce507d7b85d149a86d0e6bf65f18c7bd16bc0d2175fac3a7829"
+        "sha384": "560d4a9b7119ecdd29181459003403e49b9e84ff474a86a2d0df8438824a00727096aa03c7ac2fa32fd5a9841834b4fb"
       }
     },
     "checkpoint-repository": {

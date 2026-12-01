@@ -366,7 +366,7 @@ mod tests {
     impl Statement for SeedBinding {
         type Value = ();
         type Output = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             let changed = c.execute(
                 "INSERT OR IGNORE INTO workspace_bindings(id,owner_scope,selection_digest,workspace_json,permission_epoch,metadata_epoch) VALUES(?,'scope','digest','{}',?,0)",
                 params![self.0.id.to_string(), self.0.permission_epoch as i64],
@@ -1128,6 +1128,7 @@ mod tests {
             work.push(
                 data.write(
                     data.query(Ready {
+                        now: 2000,
                         owner: basis.owner.clone(),
                     })
                     .await
@@ -1152,9 +1153,25 @@ mod tests {
             root.remove_session_family("removed", revision).await.unwrap(),
             RemoveFamilyResult::Accepted(plan) if plan.remove == ["removed"]
         ));
+        let retiring = data.query(status("removed")).await.unwrap().0;
+        assert!(!retiring.enabled);
+        assert_eq!(retiring.pending_through, None);
+        assert!(
+            data.query(Check {
+                work: removed.clone()
+            })
+            .await
+            .is_err()
+        );
+        assert!(
+            data.write(Finish {
+                work: removed.clone(),
+                outcome: FinishOutcome::Skipped("session retired".into()),
+            })
+            .await
+            .unwrap()
+        );
         let revoked = data.query(status("removed")).await.unwrap().0;
-        assert!(!revoked.enabled);
-        assert_eq!(revoked.pending_through, None);
         assert_eq!(revoked.receipts[0].operation_id, Some(removed.operation));
         assert!(matches!(
             &revoked.receipts[0].outcome,

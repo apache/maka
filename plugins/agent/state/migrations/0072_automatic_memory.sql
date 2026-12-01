@@ -32,6 +32,7 @@ CREATE TABLE agent_memory_automatic_sessions (
     work_operation TEXT,
     work_route TEXT CHECK(json_valid(work_route)),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    retry_at INTEGER NOT NULL DEFAULT 0 CHECK(retry_at >= 0),
     claimed INTEGER NOT NULL DEFAULT 0 CHECK(claimed IN (0,1)),
     CHECK((pending_through IS NULL) = (pending_route IS NULL)),
     CHECK((work_through IS NULL) = (work_digest IS NULL)),
@@ -41,13 +42,9 @@ CREATE TABLE agent_memory_automatic_sessions (
     PRIMARY KEY(owner,session)
 ) WITHOUT ROWID;
 CREATE INDEX agent_memory_automatic_session_owner ON agent_memory_automatic_sessions(session);
-CREATE INDEX agent_memory_automatic_ready ON agent_memory_automatic_sessions(owner,pending_through,session)
+CREATE INDEX agent_memory_automatic_ready ON agent_memory_automatic_sessions(owner,retry_at,pending_through,session)
     WHERE enabled=1 AND pending_through IS NOT NULL AND claimed=0;
 CREATE INDEX agent_memory_automatic_claimed ON agent_memory_automatic_sessions(owner,session) WHERE claimed=1;
-
-CREATE INDEX agent_memory_automatic_enabled_binding
-    ON agent_memory_automatic_sessions(json_extract(permission_basis,'$.binding.id'))
-    WHERE enabled=1;
 
 CREATE TABLE agent_memory_automatic_marks (
     run TEXT PRIMARY KEY REFERENCES agent_run_specs(run) ON DELETE CASCADE,

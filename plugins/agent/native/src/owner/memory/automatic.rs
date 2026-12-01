@@ -18,11 +18,15 @@
  */
 
 use super::*;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use maka_agent_facts::durable::UnixMillis;
 use maka_event_log::{CommitTopic, StoreError, root_store::DataWriter};
 use stored::automatic::{
-    Check, Claim, Finish, FinishOutcome, InterruptedClaims, Ready, Work, WorkCommit,
+    Check, Claim, Finish, FinishOutcome, InterruptedClaims, MAX_ACTIVE_CLAIMS, Ready, SkipPending,
+    Work, WorkCommit,
 };
+
+type AutomaticRoute = (crate::model::AcceptedModel, ExecutionIdentity);
 
 const COALESCE: Duration = Duration::from_millis(250);
 const RECHECK: Duration = Duration::from_secs(1);
@@ -58,11 +62,12 @@ impl Owner {
                 _ = tokio::time::sleep(RECHECK) => {},
             }
         }
+        let mut tasks = FuturesUnordered::<tokio::task::JoinHandle<Result<(), String>>>::new();
         let mut recover = true;
         while !self.stop.is_cancelled() {
-            if recover {
+            if recover && tasks.is_empty() {
                 match self.recover_automatic_memory(&writer).await {
-                    Ok(_) => recover = false,
+                    Ok(()) => recover = false,
                     Err(error) => {
                         tracing::warn!(%error, "Automatic memory recovery failed");
                         tokio::select! {
@@ -72,47 +77,72 @@ impl Owner {
                     }
                 }
             }
-            completed.borrow_and_update();
-            let ready = writer
-                .query(Ready {
-                    owner: owner.clone(),
-                })
-                .await;
-            let result = match ready {
-                Ok(None) => {
-                    tokio::select! {
-                        _ = self.stop.cancelled() => return,
-                        change = completed.changed() => if change.is_err() { return; },
+            let available = !recover && tasks.len() < MAX_ACTIVE_CLAIMS;
+            let mut delay = None;
+            if available {
+                completed.borrow_and_update();
+                match writer
+                    .query(Ready {
+                        now: now(),
+                        owner: owner.clone(),
+                    })
+                    .await
+                {
+                    Ok(Some(plan)) => {
+                        let remaining = plan.retry_at.saturating_sub(now());
+                        if remaining == 0 {
+                            match self.claim_automatic_memory(&writer, plan).await {
+                                Ok(Some((work, route))) => {
+                                    let Some(producer) = self.producer().await else {
+                                        return;
+                                    };
+                                    let owner = self.clone();
+                                    let writer = writer.clone();
+                                    tasks.push(self.workers.spawn(async move {
+                                        owner.process_automatic_memory(writer, work, route).await
+                                    }));
+                                    drop(producer);
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    tracing::warn!(%error, "Automatic memory claim failed");
+                                    recover = true;
+                                    tokio::select! {
+                                        _ = self.stop.cancelled() => return,
+                                        _ = tokio::time::sleep(RECHECK) => {},
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        delay = Some(Duration::from_millis(remaining));
                     }
-                    tokio::select! {
-                        _ = self.stop.cancelled() => return,
-                        _ = tokio::time::sleep(COALESCE) => continue,
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "Automatic memory queue unavailable");
+                        delay = Some(RECHECK);
                     }
                 }
-                Ok(Some(plan)) => {
-                    let Some(producer) = self.producer().await else {
-                        return;
-                    };
-                    let authority = self.clone();
-                    let data = writer.clone();
-                    let task = self
-                        .workers
-                        .spawn(async move { authority.process_automatic_memory(data, plan).await });
-                    drop(producer);
-                    task.await
-                        .map_err(|error| error.to_string())
-                        .and_then(|result| result)
+            }
+            tokio::select! {
+                _ = self.stop.cancelled() => return,
+                Some(result) = tasks.next(), if !tasks.is_empty() => {
+                    if let Err(error) = result.map_err(|e| e.to_string()).and_then(|r| r) {
+                        tracing::warn!(%error, "Automatic memory worker could not settle work");
+                        // Recover only after every live worker has settled its own claim.
+                        recover = true;
+                    }
                 }
-                Err(error) => Err(error.to_string()),
-            };
-            if let Err(error) = result {
-                tracing::warn!(%error, "Automatic memory worker could not settle work");
-                // The dispatcher owns a single claim and can recover it before admitting another.
-                recover = true;
-                tokio::select! {
-                    _ = self.stop.cancelled() => return,
-                    _ = tokio::time::sleep(RECHECK) => {},
+                change = completed.changed(), if available => {
+                    if change.is_err() { return; }
+                    if tasks.is_empty() {
+                        tokio::select! {
+                            _ = self.stop.cancelled() => return,
+                            _ = tokio::time::sleep(COALESCE) => {},
+                        }
+                    }
                 }
+                _ = async { if let Some(duration) = delay { tokio::time::sleep(duration).await } }, if delay.is_some() => {}
             }
         }
     }
@@ -133,21 +163,36 @@ impl Owner {
         Ok(())
     }
 
+    async fn claim_automatic_memory(
+        self: &Arc<Self>,
+        writer: &DataWriter,
+        mut plan: Claim,
+    ) -> Result<Option<(Work, Result<AutomaticRoute, FinishOutcome>)>, String> {
+        let route = self.prepare_automatic_claim(writer, &mut plan).await;
+        match route {
+            Err(FinishOutcome::Skipped(reason)) => {
+                writer
+                    .write(SkipPending { plan, reason })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(None);
+            }
+            Err(FinishOutcome::Failed { .. }) => plan.limit_to_first_source(),
+            _ => {}
+        }
+        Ok(writer
+            .write(plan)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|work| (work, route)))
+    }
+
     async fn process_automatic_memory(
         self: &Arc<Self>,
         writer: DataWriter,
-        mut plan: Claim,
+        work: Work,
+        route: Result<AutomaticRoute, FinishOutcome>,
     ) -> Result<(), String> {
-        if self.stop.is_cancelled() {
-            return Ok(());
-        }
-        let route = self.prepare_automatic_claim(&writer, &mut plan).await;
-        if matches!(route, Err(FinishOutcome::Failed(_))) {
-            plan.limit_to_first_source();
-        }
-        let Some(work) = writer.write(plan).await.map_err(|e| e.to_string())? else {
-            return Ok(());
-        };
         let work = Arc::new(work);
         let result = match route {
             Ok(route) => self.extract_automatic_memory(&writer, &work, route).await,
@@ -173,6 +218,14 @@ impl Owner {
         plan: &mut Claim,
     ) -> Result<(crate::model::AcceptedModel, ExecutionIdentity), FinishOutcome> {
         let session = &plan.session;
+        let (enabled, epoch) = self
+            .configuration
+            .memory_state()
+            .await
+            .map_err(infrastructure_failure)?;
+        if !enabled || epoch != plan.master_epoch {
+            return Err(policy_changed());
+        }
         let route = self.automatic_model(writer, session, plan.run).await?;
         let Some(through) = plan.through else {
             return Ok(route);
@@ -222,19 +275,15 @@ impl Owner {
             .has_bot_history(session)
             .await
             .map_err(infrastructure_failure)?;
-        let authority = self
-            .configuration
-            .memory_authority()
-            .await
-            .map_err(infrastructure_failure)?;
-        if !authority.enabled || authority.epoch != plan.master_epoch {
-            return Err(policy_changed());
-        }
         plan.through = Some(
             writer
                 .query(plan.fit(through, source_bytes, ordinary_steering))
                 .await
-                .map_err(infrastructure_failure)?,
+                .map_err(|error| {
+                    tracing::warn!(session, %error, "Automatic memory range could not be read");
+                    infrastructure_failure(error)
+                })?
+                .ok_or_else(workspace_changed)?,
         );
         Ok(route)
     }
@@ -264,26 +313,13 @@ impl Owner {
                 request.scope(),
             );
             let revoked = async {
-                // Filesystem changes such as an external git init do not emit a Host notification.
-                let mut filesystem =
-                    tokio::time::interval_at(tokio::time::Instant::now() + RECHECK, RECHECK);
-                filesystem.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    tokio::select! {
-                        changed = changes.changed() => {
-                            if let Err(error) = changed {
-                                return infrastructure_failure(error);
-                            }
-                            changes.borrow_and_update();
-                            if let Err(outcome) = self.check_automatic_claim(writer, work).await {
-                                return outcome;
-                            }
-                        }
-                        _ = filesystem.tick() => {
-                            if let Err(error) = project.verify_location(&work.project).await {
-                                return classify_extraction_failure(&error);
-                            }
-                        }
+                    if let Err(error) = changes.changed().await {
+                        return infrastructure_failure(error);
+                    }
+                    changes.borrow_and_update();
+                    if let Err(outcome) = self.check_automatic_claim(writer, work).await {
+                        return outcome;
                     }
                 }
             };
@@ -296,6 +332,15 @@ impl Owner {
                     Err(outcome)
                 }
             }?;
+            let extraction = tokio::task::spawn_blocking(move || {
+                maka_event_log::writeback::Statement::prepare(extraction)
+            })
+            .await
+            .map_err(infrastructure_failure)?
+            .map_err(|error| match error {
+                StoreError::InvalidTransition(_) => workspace_changed(),
+                error => infrastructure_failure(error),
+            })?;
             let authority = self
                 .configuration
                 .memory_authority()
@@ -442,12 +487,12 @@ impl Owner {
         writer: &DataWriter,
         work: &Work,
     ) -> Result<(), FinishOutcome> {
-        let authority = self
+        let (enabled, epoch) = self
             .configuration
-            .memory_authority()
+            .memory_state()
             .await
             .map_err(infrastructure_failure)?;
-        if !authority.enabled || authority.epoch != work.master_epoch {
+        if !enabled || epoch != work.master_epoch {
             return Err(policy_changed());
         }
         match writer.query(Check { work: work.clone() }).await {
@@ -508,7 +553,10 @@ fn classify_extraction_failure(error: &str) -> FinishOutcome {
 }
 
 fn failed(reason: &'static str) -> FinishOutcome {
-    FinishOutcome::Failed(reason.into())
+    FinishOutcome::Failed {
+        reason: reason.into(),
+        retry_at: now().saturating_add(RECHECK.as_millis() as u64),
+    }
 }
 
 fn infrastructure_failure<T>(_: T) -> FinishOutcome {

@@ -48,13 +48,20 @@ impl ConfigurationStore {
             .configuration_policy_gate()
             .read_owned()
             .await;
-        self.transaction(TransactionMode::Deferred, move |connection| {
-            let (enabled, epoch) = connection
-                .prepare_cached("SELECT document->>'$.policy.memory.enabled', memory_epoch FROM runtime_policy WHERE singleton=1")?
-                .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional()?
+        let (enabled, epoch) = self.memory_state().await?;
+        Ok(MemoryAuthority {
+            enabled,
+            epoch,
+            _guard: guard,
+        })
+    }
+
+    pub async fn memory_state(&self) -> Result<(bool, u64)> {
+        self.transaction(TransactionMode::Deferred, |connection| {
+            let (enabled, epoch) = connection.prepare_cached("SELECT document->>'$.policy.memory.enabled', memory_epoch FROM runtime_policy WHERE singleton=1")?
+                .query_row([], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
                 .unwrap_or_else(|| (RuntimePolicy::default().memory.enabled, 0));
-            Ok(MemoryAuthority { enabled, epoch: crate::database::unsigned(epoch)?, _guard: guard })
+            Ok((enabled, crate::database::unsigned(epoch)?))
         }).await
     }
 
@@ -126,6 +133,12 @@ impl ConfigurationStore {
     /// Reads the root policy without materializing defaults into persistence.
     pub async fn runtime_policy(&self) -> Result<RuntimePolicySnapshot> {
         self.transaction(TransactionMode::Deferred, read).await
+    }
+
+    /// Capture the policy and the last Memory toggle in one SQLite snapshot.
+    pub async fn runtime_policy_with_memory_epoch(&self) -> Result<(RuntimePolicySnapshot, u64)> {
+        self.transaction(TransactionMode::Deferred, read_with_epoch)
+            .await
     }
 
     /// Replaces chat defaults in the same root-owned transaction as its CAS.
@@ -242,16 +255,24 @@ pub(crate) fn write(connection: &Connection, snapshot: &RuntimePolicySnapshot) -
 }
 
 pub(crate) fn read(connection: &Connection) -> Result<RuntimePolicySnapshot> {
-    let document: Option<String> = connection
-        .prepare_cached("SELECT document FROM runtime_policy WHERE singleton = 1")?
-        .query_row(rusqlite::params![], |row| row.get(0))
+    read_with_epoch(connection).map(|(snapshot, _)| snapshot)
+}
+
+fn read_with_epoch(connection: &Connection) -> Result<(RuntimePolicySnapshot, u64)> {
+    let stored: Option<(String, i64)> = connection
+        .prepare_cached("SELECT document,memory_epoch FROM runtime_policy WHERE singleton=1")?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
-    let Some(document) = document else {
-        return Ok(RuntimePolicySnapshot {
-            revision: 0,
-            policy: RuntimePolicy::default(),
-        });
+    let Some((document, epoch)) = stored else {
+        return Ok((
+            RuntimePolicySnapshot {
+                revision: 0,
+                policy: RuntimePolicy::default(),
+            },
+            0,
+        ));
     };
-    let value = serde_json::from_str(&document)?;
-    decode_canonical_snapshot(value).map_err(|_| ConfigError::UnsupportedDatabase)
+    let snapshot = decode_canonical_snapshot(serde_json::from_str(&document)?)
+        .map_err(|_| ConfigError::UnsupportedDatabase)?;
+    Ok((snapshot, crate::database::unsigned(epoch)?))
 }
