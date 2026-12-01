@@ -10620,6 +10620,190 @@ mod model_recovery {
             "Child fixture cleanup did not settle"
         );
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_run_session_reuses_prompt_and_wire_prefix() -> TestResult<()> {
+        use maka_agent_engine::{ports::Preparation, preparation::RequestSource};
+        use maka_agent_facts::durable::Terminal;
+        use maka_model::prompt::WireFormat;
+
+        let mut rig = Rig::new()?;
+        rig.model_overrides = json!({"llama3.2":{"apiProtocol":"openai-chat-completions"}});
+        let session = rig.start().await?;
+        rig.assemble(&session).await?;
+        let outcome = AssertUnwindSafe(async {
+            // Run 1: execute a tool round and terminate cleanly so Run 2 sees through_sequence > 0.
+            let (_, run1_attempt1, _) = rig
+                .record_model_request_for(Preparation::Initial, PrepareStepFor::Dispatch)
+                .await?;
+            let run1_output = "RUN1_HISTORICAL_OUTPUT_LINE\n".repeat(300);
+            record_accepted_local_tool(&rig, run1_attempt1, "run1-call", &run1_output).await?;
+            let (_, run1_attempt2, _) = rig
+                .record_model_request_for(
+                    Preparation::ToolContinuation {
+                        attempt: run1_attempt1,
+                    },
+                    PrepareStepFor::Dispatch,
+                )
+                .await?;
+            rig.finish_model_request(run1_attempt2, Some("Run 1 done."))
+                .await?;
+            rig.append(
+                vec![Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                }],
+                vec![],
+            )
+            .await?;
+
+            let run1_driver = rig.driver.take().ok_or("run1 driver missing")?;
+            let owner = rig
+                .captured
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("captured owner missing")?;
+            let state = run1_driver.state.clone();
+            let run1_id = run1_driver.access.execution().run_id;
+            let run1_view = state.frontier(run1_id).await?;
+            let lease = rig.lease.as_ref().ok_or("session lease missing")?;
+            let model1 = run1_driver.model()?;
+            let source = model1.source.clone();
+            let catalog = run1_driver.catalog.clone();
+
+            // Admit and claim Run 2 in the SAME session (later message with through_sequence > 0).
+            let run2_input = ContentBlob::json(&RunInput::Message {
+                content: "Second user message in the same session".to_string().into(),
+                request_fingerprint: None,
+                source_messages: vec![],
+            })?;
+            let mut run2_spec = run1_view.spec.clone();
+            run2_spec.turn_id = Uuid::new_v4().to_string();
+            run2_spec.trigger = Trigger::Message {
+                message_id: Uuid::new_v4().to_string(),
+            };
+            run2_spec.input = run2_input.reference().clone();
+            let admission2 = Admission::new(run2_spec, at(), vec![run2_input]);
+            let run2_id = admission2.run();
+            state.admit(admission2).await?;
+            let view2_init = state.frontier(run2_id).await?;
+            let claim2 = state.claim(run2_id).await?;
+            let access2 = owner.run_access(Arc::new(view2_init.spec.clone()), claim2, lease)?;
+            let workers2 = TaskTracker::new();
+            let cleanup2 = Evidence::default();
+            let cells2 = RunCells::new(
+                owner.clone(),
+                access2.clone(),
+                owner.code_executor.clone(),
+                workers2.clone(),
+                cleanup2.clone(),
+            )?;
+            let model2 = DriverModel {
+                memory: None,
+                state: state.clone(),
+                history: state.session_history(
+                    view2_init.spec.owner.clone(),
+                    view2_init.spec.session_id.clone(),
+                ),
+                log: Arc::new(lease.store()),
+                source,
+                executor: owner.credentials.executor.clone(),
+                resources: owner.services.model_preparation_resources(),
+                execution: access2.execution().clone(),
+                cancellation: CancellationToken::new(),
+                cleanup: cleanup2.clone(),
+                workers: workers2.clone(),
+                original_cleanup: Default::default(),
+                conversation: Default::default(),
+                replay_cache: Default::default(),
+                preview: tokio::sync::watch::channel(None).0,
+            };
+            let driver2 = Arc::new(NativeDriver::new(
+                owner.clone(),
+                state.clone(),
+                access2,
+                catalog,
+                owner.mcp_projects.base.clone(),
+                NativeBackend::Model {
+                    model: model2,
+                    cells: Some(cells2),
+                },
+                CancellationToken::new(),
+                cleanup2,
+                workers2,
+            ));
+            rig.driver = Some(driver2);
+            drop(run1_driver);
+
+            let driver = rig.driver.as_ref().unwrap();
+            let model = driver.model()?;
+
+            // Run 2 Step 1 (cold): projects Run 1 (through_sequence > 0) and seeds prompt + wire prefixes.
+            let (step2_1, attempt2_1, _) = rig
+                .record_model_request_for(Preparation::Initial, PrepareStepFor::Dispatch)
+                .await?;
+            let req2_1 = driver.state.request(run2_id, step2_1.step).await?;
+            let capture2_1: RequestSource = serde_json::from_slice(
+                &driver.state.content(run2_id, req2_1.source_capture).await?,
+            )?;
+            assert!(
+                capture2_1.cut.through_sequence > 0,
+                "Run 2 must have non-empty prior session history cut"
+            );
+            let s1 = model.prefix_reuse_stats();
+            assert_eq!(s1.prompt_misses, 1);
+            assert_eq!(s1.prompt_hits, 0);
+            record_accepted_local_tool(&rig, attempt2_1, "run2-call-1", "RUN2_ROUND_1_OK").await?;
+
+            // Run 2 Step 2 (warm): MUST hit BOTH prompt and wire prefix caches with through_sequence > 0
+            // and produce byte-identical ChatCompletions wire output to a cold rebuild.
+            let view2_step2 = driver.state.frontier(run2_id).await?;
+            let mode2_2 = Preparation::ToolContinuation {
+                attempt: attempt2_1,
+            };
+            let hot2_2 = model
+                .prepare_step(
+                    &view2_step2,
+                    mode2_2.clone(),
+                    driver,
+                    PrepareStepFor::Dispatch,
+                )
+                .await?;
+            let s2 = model.prefix_reuse_stats();
+            assert_eq!(
+                s2.prompt_hits, 1,
+                "Run 2 Step 2 must reuse prompt prefix when through_sequence > 0"
+            );
+            assert_eq!(s2.prompt_misses, 1);
+            assert_eq!(
+                s2.wire_hits, 1,
+                "Run 2 Step 2 must also reuse frozen wire prefix when through_sequence > 0"
+            );
+            // Independent cold history projection with cleared prefix caches must match hot output.
+            assert_hot_request_matches_cold_oracle(&rig, &view2_step2, mode2_2, &hot2_2).await?;
+            let (_, items2_2) =
+                commit_hot_and_assert_wire_matches_cold(&rig, hot2_2, WireFormat::ChatCompletions)
+                    .await?;
+            let joined2_2 = items2_2
+                .iter()
+                .map(|b| String::from_utf8_lossy(b))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined2_2.contains("RUN1_HISTORICAL_OUTPUT_LINE"));
+            assert!(joined2_2.contains("RUN2_ROUND_1_OK"));
+
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = rig.finish().await;
+        assert!(cleanup.is_empty(), "cleanup: {cleanup:?}");
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

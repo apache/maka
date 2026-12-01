@@ -1939,8 +1939,7 @@ impl DriverModel {
                     && view.terminal.is_none()
                     && view.cells.is_empty()
                     && view.external.is_none()
-                    && view.replans.is_empty()
-                    && source_evidence.cut.through_sequence == 0;
+                    && view.replans.is_empty();
                 let target_digest = prompt_prefix_eligible
                     .then(|| {
                         maka_agent_engine::digest(&(
