@@ -63,6 +63,7 @@ use maka_plugin_core::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -178,6 +179,8 @@ struct CapsuleManifest {
     migrations: BTreeMap<String, Vec<i64>>,
     #[serde(default)]
     host_peer_id: Option<String>,
+    #[serde(default)]
+    legacy_paired_peer_id: Option<String>,
     #[serde(default)]
     host_pairing_invite: bool,
     #[serde(default)]
@@ -1677,13 +1680,25 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
         assert_eq!(script["kind"], "committed", "{script}");
         let script_task_id = script["taskId"].as_str().unwrap().to_owned();
         wait_successful_script_check(&client, &script_task_id).await;
+        let publication = client.publication().await.unwrap();
+        let legacy_grant = format!(
+            "application.owner:{}",
+            hex::encode(Sha256::digest(serde_json::to_vec(&(
+                &publication.source, &publication.configuration,
+            )).unwrap()))
+        );
         host.quit(&mut client).await.expect("Host quit");
         // Only the persisted cursor can satisfy the first check after upgrading.
         tokio::fs::remove_file(seed).await.unwrap();
 
         let execution_authority = Some(execution_compat::produce(capsule_dir).await);
         let host_peer_id = format!("compat-peer-{nonce}");
+        let legacy_paired_peer_id = maka_remote_pairing::DeviceIdentity::generate()
+            .unwrap().public_key().to_string();
         let settings = open_compat_settings(&dirs.root).await;
+        settings.grant_host_peer_access(
+            PeerId::new(legacy_paired_peer_id.clone()).unwrap(), legacy_grant,
+        ).await.unwrap();
         settings
             .grant_host_peer_access(
                 PeerId::new(host_peer_id.clone()).unwrap(),
@@ -1732,6 +1747,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             execution_authority,
             migrations,
             host_peer_id: Some(host_peer_id),
+            legacy_paired_peer_id: Some(legacy_paired_peer_id),
             host_pairing_invite: true,
             project_mcp_trusted: true,
             remote_relay_configured: true,
@@ -1877,7 +1893,12 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     let mut host = Host::spawn_with(bin, &dirs.root, &dirs.home, &dirs.workspace)
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
     let outcome = AssertUnwindSafe(async {
-        let (mut client, _) = host.ready().await.expect("Host ready");
+        let (mut client, address) = host.ready().await.expect("Host ready");
+        if let Some(peer) = &manifest.legacy_paired_peer_id {
+            let devices = Client::list_peer_access(&address, client.epoch()).await.unwrap();
+            assert!(devices.iter().any(|device| &device.peer_id == peer),
+                "previously paired device is missing after cold upgrade");
+        }
 
         verify_queued_after_upgrade(&queued_before);
         let found = call(

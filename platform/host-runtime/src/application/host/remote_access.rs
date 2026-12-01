@@ -237,7 +237,7 @@ impl Host {
             .map_err(|error| error.to_string())?;
         let at = u64::try_from(at.unix_timestamp_nanos() / 1_000_000)
             .map_err(|_| "clock precedes Unix epoch")?;
-        let grant = self.access_grant.lock().unwrap().clone();
+        let grant = self.peer_grant.lock().unwrap().clone();
         let peer_id = peer.as_str().to_owned();
         if !store
             .record_host_peer_activity(peer, grant, timestamp)
@@ -289,7 +289,7 @@ impl Host {
         let now = now()?;
         let invite_state = match invite_id {
             Some(invite_id) => {
-                let grant = self.access_grant.lock().unwrap().clone();
+                let grant = self.peer_grant.lock().unwrap().clone();
                 Some(
                     self.access
                         .host_peer_pairing_invite_state(invite_id, grant, now)

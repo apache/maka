@@ -30,7 +30,7 @@ use maka_event_log::{
 };
 use maka_host_runtime::{
     DirectoryRootSpec,
-    application::host::{Host, Options},
+    application::host::{Host, Options, migrate_host_peer_grants},
 };
 pub(crate) use publication::{LivePublication, prepare_live_publication};
 use serde::{Deserialize, Serialize};
@@ -246,7 +246,8 @@ async fn prepare(
     }
     // Recover a frozen operation before considering the executing bundle. The
     // updater uses prepare_saved too, so applying a replacement cannot recurse.
-    let (loaded, _) = prepare_saved(store, Roots::Saved).await?;
+    let (loaded, selection) = prepare_saved(store, Roots::Saved).await?;
+    migrate_peer_grants(store, &loaded, &selection).await?;
     let root = store.owned_root()?.canonical_path().to_owned();
     let outcome = update::synchronize_loaded_deployment(store, true, Some(&loaded))
         .await
@@ -268,6 +269,17 @@ async fn prepare(
     };
     let selection = publication::synchronize(store, &loaded).await?;
     Ok((loaded, selection))
+}
+
+async fn migrate_peer_grants(
+    store: &RootStore,
+    loaded: &LoadedDeployment,
+    selection: &Selection,
+) -> Result<(), HostError> {
+    let access = maka_config::ConfigurationStore::for_root(store.owned_root()?).await?;
+    let result = migrate_host_peer_grants(&access, loaded, selection).await;
+    access.close().await?;
+    result.map_err(Into::into)
 }
 
 // Explicit update recovery must finish only its frozen target, without starting
@@ -317,6 +329,7 @@ async fn prepare_saved(
                 .load_application_at(&reference)
                 .await?
                 .ok_or("prepared Host update source missing")?;
+            migrate_peer_grants(store, &previous, &selection).await?;
             selection = launch_update(&previous, &frozen, &record.configuration)?.0;
         } else if let Some(current) = &current {
             publication::refresh_from_plan(&mut selection, current.plan())?;
@@ -538,7 +551,8 @@ async fn replace_workspace_locations(
     store: &RootStore,
     roots: Vec<DirectoryRootSpec>,
 ) -> Result<(), HostError> {
-    let (loaded, _) = prepare_saved(store, Roots::Configured(Some(roots.clone()))).await?;
+    let (loaded, selection) = prepare_saved(store, Roots::Configured(Some(roots.clone()))).await?;
+    migrate_peer_grants(store, &loaded, &selection).await?;
     apply_launch_configuration(store, loaded.source().reference.deployment, Some(roots)).await?;
     Ok(())
 }

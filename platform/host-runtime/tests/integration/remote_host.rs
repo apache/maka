@@ -27,6 +27,7 @@ use maka_host_runtime::{
         host::{
             AuthenticatedPeerStream, Channel, Client, Configuration, Host, LifecycleMode,
             LocalCall, OpenChannel, Options, PeerId, PeerPairingOptions, VERSION,
+            migrate_host_peer_grants,
             protocol::{Opening, Request, Response, SessionControl},
             websocket::{self, WebSocketListener},
         },
@@ -37,6 +38,7 @@ use maka_host_runtime::{
 };
 use maka_packages::Package;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -132,6 +134,123 @@ async fn logs_host_with_store() -> (tempfile::TempDir, Arc<Host>, Configuration,
     .unwrap();
 
     (dir, host, configuration, store)
+}
+
+#[tokio::test]
+async fn paired_devices_survive_revision_change_but_not_provider_replacement() {
+    let (_dir, host, configuration, store) = logs_host_with_store().await;
+    let root = store.owned_root().unwrap();
+    let source = host.source().clone();
+    let peer = PeerId::new("paired-device".into()).unwrap();
+    host.grant_peer_access(peer.clone()).await.unwrap();
+
+    let next = store
+        .load_application(source.deployment)
+        .await
+        .unwrap()
+        .unwrap();
+    let legacy_peer = PeerId::new("legacy-device".into()).unwrap();
+    let settings = maka_config::ConfigurationStore::for_root(root.clone())
+        .await
+        .unwrap();
+    let legacy_grant = format!(
+        "application.owner:{}",
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&(&source, &configuration)).unwrap()
+        ))
+    );
+    settings
+        .grant_host_peer_access(legacy_peer.clone(), legacy_grant)
+        .await
+        .unwrap();
+    let stale_peer = PeerId::new("stale-device".into()).unwrap();
+    settings
+        .grant_host_peer_access(
+            stale_peer.clone(),
+            format!("application.owner:{}", "0".repeat(64)),
+        )
+        .await
+        .unwrap();
+    migrate_host_peer_grants(&settings, &next, &configuration)
+        .await
+        .unwrap();
+    settings.close().await.unwrap();
+
+    let (next, packages, _, _) = next.into_parts();
+    let next = store
+        .commit_application(
+            source.deployment,
+            source.revision,
+            next.input,
+            next.remote_exports,
+            packages,
+        )
+        .await
+        .unwrap();
+    assert_ne!(source.revision, next.revision);
+    host.shutdown().await.unwrap();
+    drop((host, store));
+
+    let store = Arc::new(
+        RootStore::open(root.clone(), ROOT_MIGRATIONS)
+            .await
+            .unwrap(),
+    );
+    let host = Host::open(
+        store.clone(),
+        next.deployment,
+        Default::default(),
+        None,
+        configuration.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(host.has_peer_access(&peer).await.unwrap());
+    assert!(host.has_peer_access(&legacy_peer).await.unwrap());
+    assert!(!host.has_peer_access(&stale_peer).await.unwrap());
+    let devices = host.list_peer_access().await.unwrap();
+    assert_eq!(
+        devices
+            .iter()
+            .map(|device| device.peer_id.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([peer.as_str(), legacy_peer.as_str()]),
+    );
+
+    let loaded = store
+        .load_application(next.deployment)
+        .await
+        .unwrap()
+        .unwrap();
+    let (loaded, packages, _, _) = loaded.into_parts();
+    let mut input = serde_json::to_value(loaded.input).unwrap();
+    input["instances"]["logs"]["key"] = json!(Uuid::new_v4());
+    store
+        .commit_application(
+            next.deployment,
+            next.revision,
+            serde_json::from_value(input).unwrap(),
+            loaded.remote_exports,
+            packages,
+        )
+        .await
+        .unwrap();
+    host.shutdown().await.unwrap();
+    drop((host, store));
+
+    let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+    let host = Host::open(
+        store,
+        next.deployment,
+        Default::default(),
+        None,
+        configuration,
+    )
+    .await
+    .unwrap();
+    assert!(!host.has_peer_access(&peer).await.unwrap());
+    assert!(host.list_peer_access().await.unwrap().is_empty());
+    host.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -613,7 +732,7 @@ async fn narrowing_publication_fences_old_peers_and_leaves_idempotent_configure_
     );
 
     owner
-        .configure(source, configuration, narrowed)
+        .configure(source.clone(), configuration.clone(), narrowed.clone())
         .await
         .unwrap();
     fresh.refresh().await.unwrap();
@@ -621,6 +740,15 @@ async fn narrowing_publication_fences_old_peers_and_leaves_idempotent_configure_
         revoked.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
+
+    owner
+        .configure(source, narrowed, configuration)
+        .await
+        .unwrap();
+    assert!(
+        !host.has_peer_access(&other).await.unwrap(),
+        "reverting a publication must not restore old authorizations"
+    );
 
     drop((old, duplicate, other_anchor));
     fresh.close().await.unwrap();

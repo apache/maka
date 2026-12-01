@@ -162,6 +162,21 @@ impl Endpoints {
             })
             .collect()
     }
+    pub(crate) fn routes(&self) -> impl Iterator<Item = (&str, (&InstanceId, &str))> {
+        self.entries.iter().map(|(name, entry)| {
+            let (provider, export) = match entry {
+                Entry::Ready(endpoint) => (
+                    endpoint.binding.provider().instance(),
+                    endpoint.binding.export(),
+                ),
+                Entry::Unavailable(description) => {
+                    (&description.provider, description.export.as_str())
+                }
+            };
+            (name.as_str(), (provider, export))
+        })
+    }
+
     pub(super) fn descriptions(&self) -> BTreeMap<String, Description> {
         self.entries
             .iter()

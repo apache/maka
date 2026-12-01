@@ -42,6 +42,20 @@ impl PeerId {
 }
 
 impl ConfigurationStore {
+    pub async fn migrate_host_peer_grants(&self, old: String, current: String) -> Result<()> {
+        self.transaction(TransactionMode::Immediate, move |tx| {
+            tx.prepare_cached("UPDATE host_peer_access SET host_grant = ? WHERE host_grant = ?")?
+                .execute(params![current, old])?;
+            // Never adopt a grant that was already invalid at migration.
+            tx.prepare_cached(
+                "DELETE FROM host_peer_access WHERE host_grant GLOB 'application.owner:*'",
+            )?
+            .execute([])?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn grant_host_peer_access(&self, peer: PeerId, host_grant: String) -> Result<()> {
         self.transaction(TransactionMode::Immediate, move |tx| {
             tx.prepare_cached(
@@ -248,8 +262,13 @@ impl ConfigurationStore {
         .await
     }
 
-    pub async fn prune_host_peer_pairing_invites(&self, current_grant: String) -> Result<()> {
+    pub async fn reconcile_host_peer_grants(&self, current_grant: String) -> Result<()> {
         self.transaction(TransactionMode::Immediate, move |tx| {
+            // Do not revive an authorization if the publication later reverts.
+            tx.execute(
+                "DELETE FROM host_peer_access WHERE host_grant GLOB 'host.peer.v1:*' AND host_grant <> ?",
+                [&current_grant],
+            )?;
             tx.execute(
                 "DELETE FROM host_peer_pairing_invites WHERE host_grant <> ?",
                 [current_grant],
