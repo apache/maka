@@ -39,6 +39,7 @@ type Attachment = {
 };
 type Phase = 'idle' | 'starting' | 'recording' | 'paused' | 'upload' | 'retry' | 'insert';
 const sessions = new Map<string, ReturnType<typeof controller>>();
+const authorizing = signal(false);
 
 const NATIVE_DICTATION_ERROR_KEYS = {
   'dictation.error.selected_microphone_unavailable':
@@ -90,7 +91,6 @@ function controller(id: string, open: () => Recording) {
   const seconds = signal(0);
   const error = signal('');
   const permission = signal<'request' | 'settings' | null>(null);
-  const authorizing = signal(false);
   const refreshPermission = () => {
     const status = host.dictationMicrophoneStatus();
     permission.set(
@@ -141,16 +141,20 @@ function controller(id: string, open: () => Recording) {
         await host.authorizeDictationMicrophone();
         if (view === original && permission()) refreshPermission();
       } catch (reason) {
-        if (view === original && permission()) original.error(reason);
+        if (view === original && permission()) {
+          const key = reason instanceof Error ? reason.message : reason;
+          if (key === 'dictation.error.app_bundle_required') permission.set(null);
+          original.error(localizeDictationError(reason));
+        }
       } finally {
         authorizing.set(false);
       }
     },
     startFromComposer() {
-      if (!view || phase() !== 'idle' || view.editor()?.composing() || authorizing()) return;
+      if (!view || phase() !== 'idle' || view.editor()?.composing()) return;
       refreshPermission();
       if (permission()) view.editor()?.focus();
-      else void api.start();
+      else if (!authorizing()) void api.start();
     },
     attach(next: Attachment) {
       view = next;

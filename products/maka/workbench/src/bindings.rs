@@ -569,6 +569,13 @@ impl ApplicationHost {
                 permission_settings::desktop_action(action, "microphone"),
             )
             .await
+            .map_err(|error| {
+                if error == "Missing microphone usage description" {
+                    "dictation.error.app_bundle_required".into()
+                } else {
+                    error
+                }
+            })
         })
         .await
     }

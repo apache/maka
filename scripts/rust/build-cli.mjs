@@ -269,13 +269,11 @@ export async function stageDesktopBundle(
       await chmod(stage, 0o755);
       signBundle(stage, app.id, { entitlements: desktop });
       if (developerId(process.env.MAKA_CODESIGN_IDENTITY)) {
-        const signed = execFileSync('/usr/bin/codesign', [
-          '-d',
-          '--entitlements',
-          '-',
-          '--xml',
-          executable,
-        ]);
+        const signed = execFileSync(
+          '/usr/bin/codesign',
+          ['-d', '--entitlements', '-', '--xml', executable],
+          { stdio: ['ignore', 'pipe', 'pipe'] },
+        );
         const json = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], {
           input: signed,
           encoding: 'utf8',

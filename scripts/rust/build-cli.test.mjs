@@ -75,6 +75,8 @@ async function repository(root) {
 
 function mockCodesign(t) {
   const execute = childProcess.execFileSync;
+  const previous = process.env.MAKA_CODESIGN_IDENTITY;
+  delete process.env.MAKA_CODESIGN_IDENTITY;
   t.mock.method(childProcess, 'execFileSync', (command, args, options) =>
     command === '/usr/bin/codesign' ? Buffer.alloc(0) : execute(command, args, options),
   );
@@ -82,6 +84,8 @@ function mockCodesign(t) {
   t.after(() => {
     t.mock.restoreAll();
     syncBuiltinESMExports();
+    if (previous === undefined) delete process.env.MAKA_CODESIGN_IDENTITY;
+    else process.env.MAKA_CODESIGN_IDENTITY = previous;
   });
 }
 

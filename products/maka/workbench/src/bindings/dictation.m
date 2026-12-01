@@ -217,19 +217,8 @@ void maka_record_stop(const char *path, void *context, Sample done) {
     });
 }
 
-static void recordSpeech(NSURL *file, NSWindow *window, NSString *key, NSString *device, void *context,
+static void recordSpeech(NSURL *file, NSString *key, NSString *device, void *context,
                          Completion done) {
-    // The composer authorizes separately. A changed grant must never start a new system
-    // prompt (or capture audio after a pending prompt) on its recording path.
-    if (window) {
-        [pending removeObject:file.path];
-        if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
-            done(context, NULL, "dictation.error.microphone_permission_denied");
-            return;
-        }
-        showRecorder(file, key, device, context, done);
-        return;
-    }
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
                              completionHandler:^(BOOL allowed) {
                                  dispatch_async(dispatch_get_main_queue(), ^{
@@ -276,8 +265,8 @@ void maka_record_message(const char *path, const char *uid, bool modelConnection
         }
         // The launcher owns cancellation through its popup lifetime. It may still be
         // opening when the hotkey starts capture, and must leave the foreground app alone.
-        NSWindow *window = quickLauncher ? nil : dictationWindow();
         if (!quickLauncher) {
+            NSWindow *window = dictationWindow();
             if (!window.visible || window.sheetParent || window.attachedSheet) {
                 done(context, NULL, "dictation.error.chat_window_required");
                 return;
@@ -296,8 +285,18 @@ void maka_record_message(const char *path, const char *uid, bool modelConnection
             return;
         }
         if (stored.length) {
+            if (!quickLauncher) {
+                // The composer authorizes separately. A changed grant must never start a new system
+                // prompt (or capture audio after a pending prompt) on its recording path.
+                if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
+                    done(context, NULL, "dictation.error.microphone_permission_denied");
+                    return;
+                }
+                showRecorder(file, stored, device, context, done);
+                return;
+            }
             [pending addObject:file.path];
-            recordSpeech(file, window, stored, device, context, done);
+            recordSpeech(file, stored, device, context, done);
             return;
         }
         done(context, NULL, "dictation.error.model_connection_required");

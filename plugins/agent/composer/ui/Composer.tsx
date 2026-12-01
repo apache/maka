@@ -109,7 +109,12 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
   }
   effect(() => {
     const target = dictation();
-    if (!dictationPreferences.enabled() && target && target.phase() !== 'idle') target.cancel();
+    if (
+      !dictationPreferences.enabled() &&
+      target &&
+      (target.phase() !== 'idle' || target.permission() !== null)
+    )
+      target.cancel();
   });
   const listening = () => !!dictation() && dictation()!.phase() !== 'idle';
   const predictionEditor = signal<{ owner: ComposerSession; node: ComposerEditor } | null>(null);
@@ -544,26 +549,14 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       onDismiss: state.dismissPermission,
     };
   };
-  const statuses = [shelfStatus, microphoneStatus];
-  const hasShelfRows = () => statuses.some((read) => read() !== null);
-  const shelfRows = (detailsFollow: boolean) => (
-    <Each of={statuses.filter((read) => read() !== null)} key={(read) => statuses.indexOf(read)}>
-      {(item) => {
-        const read = item();
-        return (
-          <ComposerShelfRow
-            tone={read()!.tone}
-            message={read()!.message}
-            detail={read()!.detail}
-            action={read()!.action}
-            secondaryAction={read()!.secondaryAction}
-            onDismiss={read()!.onDismiss}
-            divided={detailsFollow || (read === shelfStatus && !!microphoneStatus())}
-          />
-        );
-      }}
-    </Each>
-  );
+  const shelfStatuses = (): readonly ComposerShelfStatus[] => {
+    const rows: ComposerShelfStatus[] = [];
+    const primary = shelfStatus();
+    if (primary) rows.push(primary);
+    const mic = microphoneStatus();
+    if (mic) rows.push(mic);
+    return rows;
+  };
 
   return (
     <View
@@ -683,8 +676,22 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       </If>
       {props.request}
       <View style={{ flexShrink: 0 }}>
-        <If when={props.session() === null && hasShelfRows()}>
-          <ComposerShelf inset={24}>{shelfRows(false)}</ComposerShelf>
+        <If when={props.session() === null && shelfStatuses().length > 0}>
+          <ComposerShelf inset={24}>
+            <Each of={shelfStatuses()} key="index">
+              {(item, index) => (
+                <ComposerShelfRow
+                  tone={item().tone}
+                  message={item().message}
+                  detail={item().detail}
+                  action={item().action}
+                  secondaryAction={item().secondaryAction}
+                  onDismiss={item().onDismiss}
+                  divided={index() + 1 < shelfStatuses().length}
+                />
+              )}
+            </Each>
+          </ComposerShelf>
         </If>
         <Each of={props.session() ? [props.session()!] : []} key={(session) => session.sessionId}>
           {(session) => {
@@ -692,7 +699,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
             return (
               <View>
                 <ProjectMcp owner={owner.projectMcp} />
-                <ComposerDetails session={owner} hasStatus={hasShelfRows} statusRows={shelfRows} />
+                <ComposerDetails session={owner} statuses={shelfStatuses} />
               </View>
             );
           }}
