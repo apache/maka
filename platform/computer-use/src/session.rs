@@ -1254,16 +1254,17 @@ impl Session {
             invocation,
         )
         .await?;
-        // A macOS observation always captures the window image.
-        #[cfg(target_os = "macos")]
-        tokio::task::spawn_blocking(|| {
-            crate::macos::tcc::require(crate::macos::tcc::Grant::ScreenRecording)
-        })
-        .await
-        .map_err(failed)??;
         let ax = !matches!(kind, ObservationKind::Screenshot);
         let screenshot = !matches!(kind, ObservationKind::Ax);
-        let capture_image = screenshot || cfg!(target_os = "macos");
+        let capture_image = screenshot;
+        #[cfg(target_os = "macos")]
+        if screenshot {
+            tokio::task::spawn_blocking(|| {
+                crate::macos::tcc::require(crate::macos::tcc::Grant::ScreenRecording)
+            })
+            .await
+            .map_err(failed)??;
+        }
         // Clear old authority before attempting observation; failure cannot leave
         // a misleading older capture active under a newer model observation.
         let target = self.targets.get_mut(handle).unwrap();
@@ -1294,7 +1295,7 @@ impl Session {
             .prepare_page_frame(handle, &window, cancellation)
             .await?;
         #[cfg(target_os = "macos")]
-        let frozen_result = if window.is_on_screen {
+        let frozen_result = if capture_image && window.is_on_screen {
             Some(
                 Driver::capture_prepared_window(
                     &self.native,
@@ -1307,8 +1308,9 @@ impl Session {
                 .await?,
             )
         } else {
-            // Original off-screen capture uses a separate WindowServer SPI.
-            // Preserve the existing route until its exact native contract is known.
+            let _ = prepared_capture;
+            // AX-only observations skip ScreenCaptureKit; off-screen captures use
+            // a separate WindowServer SPI via the native tool path.
             None
         };
         #[cfg(not(target_os = "macos"))]
@@ -1427,7 +1429,8 @@ impl Session {
         if snapshot.pid != window.pid.unwrap() || snapshot.window_id != window.window_id {
             return Err(failed("observation target changed"));
         }
-        if (matches!(kind, ObservationKind::Screenshot) || cfg!(target_os = "macos"))
+        if (matches!(kind, ObservationKind::Screenshot)
+            || (cfg!(target_os = "macos") && screenshot))
             && image.is_none()
         {
             return Err(failed("screenshot_unavailable: provider returned no image"));

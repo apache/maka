@@ -22,7 +22,9 @@
 //! On macOS these are Accessibility and Screen Recording, which belong to
 //! the application responsible for the Host. Other platforms need none.
 
-use crate::protocol::{Command, Handle, NativeComputerCall, NativeComputerMethod};
+use crate::protocol::{
+    Command, Handle, NativeComputerCall, NativeComputerMethod, ObservationKind,
+};
 use maka_agent_facts::interaction::SystemPermissionGrant;
 
 #[cfg(target_os = "macos")]
@@ -42,9 +44,9 @@ pub fn register_application(bundle: &std::path::Path) -> Result<(), String> {
 pub fn required(command: &Command) -> &'static [SystemPermissionGrant] {
     use SystemPermissionGrant::{Accessibility, ScreenRecording};
     match command {
-        Command::GetApp { .. }
-        | Command::Observe {
+        Command::Observe {
             handle: Handle::App(_),
+            kind: ObservationKind::Screenshot | ObservationKind::Both,
             ..
         }
         | Command::NativeComputer {
@@ -62,7 +64,13 @@ pub fn required(command: &Command) -> &'static [SystemPermissionGrant] {
                     ..
                 },
         } => &[],
-        Command::NativeComputer {
+        Command::GetApp { .. }
+        | Command::Observe {
+            handle: Handle::App(_),
+            kind: ObservationKind::Ax,
+            ..
+        }
+        | Command::NativeComputer {
             call: NativeComputerCall::Invoke { .. },
         }
         | Command::Action {
@@ -201,6 +209,33 @@ mod tests {
         assert_eq!(
             required(&Command::GetApp {
                 target: AppReference::Name("Notes".into())
+            }),
+            &[SystemPermissionGrant::Accessibility],
+        );
+        assert_eq!(
+            required(&Command::Observe {
+                handle: Handle::App("app_1".into()),
+                kind: ObservationKind::Ax,
+                options: Default::default(),
+            }),
+            &[SystemPermissionGrant::Accessibility],
+        );
+        assert_eq!(
+            required(&Command::Observe {
+                handle: Handle::App("app_1".into()),
+                kind: ObservationKind::Screenshot,
+                options: Default::default(),
+            }),
+            &[
+                SystemPermissionGrant::Accessibility,
+                SystemPermissionGrant::ScreenRecording
+            ],
+        );
+        assert_eq!(
+            required(&Command::Observe {
+                handle: Handle::App("app_1".into()),
+                kind: ObservationKind::Both,
+                options: Default::default(),
             }),
             &[
                 SystemPermissionGrant::Accessibility,
