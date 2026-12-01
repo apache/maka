@@ -1259,6 +1259,12 @@ export function Conversation(props: ConversationProps) {
             askAbout(latestOf(positions), combined);
             return true;
           },
+          canAskDraftQuotes: () => {
+            const currentQuotes = quotes();
+            if (currentQuotes.length === 0) return false;
+            const hasQuoteAnchor = currentQuotes.some((quote) => positionOfQuote(quote) !== null);
+            return hasQuoteAnchor || latestRowPosition() !== null;
+          },
           askDraftQuotes: () => {
             const currentQuotes = quotes();
             if (currentQuotes.length === 0) return;
@@ -3511,17 +3517,18 @@ export function Conversation(props: ConversationProps) {
     props.focusComposer();
     return true;
   };
-  const setQuoteNote = (index: number, note: string | null) => {
-    if (!draftReady() || savingFailed()) return;
+  const setQuoteNote = (index: number, note: string | null): boolean => {
+    if (!draftReady() || savingFailed()) return false;
     const current = quotes();
     const updated = updateDraftQuoteNote(current, index, note, restoringQuotes);
     if (!updated) {
       notice.set(tr('Too many quotes'));
-      return;
+      return false;
     }
-    if (updated === current) return;
+    if (updated === current) return true;
     quotes.set(updated);
     changeDraft(draft());
+    return true;
   };
   // Save edits held while a send was being reserved.
   const releaseHeld = () => {
@@ -4892,6 +4899,7 @@ export function Conversation(props: ConversationProps) {
     focusedQuote,
     focusQuote: (index) => focusedQuote.set(index),
     askSideWithQuotes: sideActions ? () => sideActions.askDraftQuotes() : undefined,
+    canAskSideWithQuotes: sideActions ? () => sideActions.canAskDraftQuotes() : undefined,
     addDraftQuotes,
     attachments,
     previewImage: props.previewImage,

@@ -89,7 +89,7 @@ function Fixture() {
     sessionId: 'session-1',
     quotes: () => [],
     removeQuote: () => {},
-    setQuoteNote: () => {},
+    setQuoteNote: () => true,
     connected: () => true,
     draft,
     changeDraft: (text) => draft.set(text),

@@ -158,7 +158,7 @@ function CompletionComposer(props: { prediction?: boolean; switchBackend?: boole
   const owner: ComposerSession<JSX.Element> = {
     quotes: () => [],
     removeQuote: () => {},
-    setQuoteNote: () => {},
+    setQuoteNote: () => true,
     sessionId: 'original-session',
     connected: () => true,
     draft,

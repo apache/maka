@@ -44,7 +44,7 @@ function DraftQuoteItem(props: {
   focused(): boolean;
   onRequestFocus(): void;
   onClearFocus(): void;
-  onNoteChange(note: string | null): void;
+  onNoteChange(note: string | null): boolean;
   onRemove(): void;
   focusEditor(): void;
   send?(): void;
@@ -53,6 +53,12 @@ function DraftQuoteItem(props: {
   const open = signal(Boolean(props.quote().note));
   const localNote = signal(props.quote().note ?? '');
   const inputFocused = signal(false);
+  const syncRejected = (rejectedValue?: string) => {
+    const accepted = props.quote().note ?? '';
+    // Step through the rejected text so controlled <Input> prop diffing emits a write back to accepted.
+    if (rejectedValue !== undefined && rejectedValue !== accepted) localNote.set(rejectedValue);
+    localNote.set(accepted);
+  };
 
   // Sync external draft updates (e.g. restoreSend / retract) when not actively typing.
   effect(() => {
@@ -80,12 +86,18 @@ function DraftQuoteItem(props: {
     queueMicrotask(() => inputRef?.focus());
   };
 
-  const leaveComment = () => {
-    if (!localNote().trim()) {
-      localNote.set('');
-      props.onNoteChange(null);
-      open.set(false);
+  const clearIfBlank = () => {
+    if (localNote().trim()) return;
+    if (props.onNoteChange(null) === false) {
+      syncRejected();
+      return;
     }
+    localNote.set('');
+    open.set(false);
+  };
+
+  const leaveComment = () => {
+    clearIfBlank();
     props.onClearFocus();
     props.focusEditor();
   };
@@ -142,16 +154,16 @@ function DraftQuoteItem(props: {
             }}
             onBlur={() => {
               inputFocused.set(false);
-              if (!localNote().trim()) {
-                localNote.set('');
-                props.onNoteChange(null);
-                open.set(false);
-              }
+              clearIfBlank();
               if (props.focused()) props.onClearFocus();
             }}
             onChange={({ value }) => {
+              const accepted = props.onNoteChange(value.trim() ? value : null);
+              if (accepted === false) {
+                syncRejected(value);
+                return;
+              }
               localNote.set(value);
-              props.onNoteChange(value.trim() ? value : null);
             }}
             onSubmit={() => {
               leaveComment();
@@ -216,6 +228,7 @@ export function DraftQuotes(props: {
     | 'focusedQuote'
     | 'focusQuote'
     | 'askSideWithQuotes'
+    | 'canAskSideWithQuotes'
   >;
   focusEditor(): void;
   send?(): void;
@@ -256,7 +269,12 @@ export function DraftQuotes(props: {
             </Each>
           </View>
         </Scroll>
-        <If when={props.owner.askSideWithQuotes !== undefined}>
+        <If
+          when={
+            props.owner.askSideWithQuotes !== undefined &&
+            (props.owner.canAskSideWithQuotes?.() ?? true)
+          }
+        >
           <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
             <Button
               accessibilityLabel={tr('Ask beside')}

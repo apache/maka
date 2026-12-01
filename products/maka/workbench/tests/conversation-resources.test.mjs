@@ -75,7 +75,7 @@ const hooks = registerHooks({
 });
 const { createResources } = await import(new URL('resources.ts', resourceRoot));
 const { createMessageSelection } = await import(new URL('messageSelection.ts', appRoot));
-const { signal } = await import(`data:text/javascript,${encodeURIComponent(native.nsh)}`);
+const { effect, signal } = await import(`data:text/javascript,${encodeURIComponent(native.nsh)}`);
 hooks.deregister();
 
 function setup(t, openLink = async () => null) {
@@ -395,34 +395,75 @@ test('review navigation preserves workspace file:// anchors, history back/forwar
   ]);
 });
 
-test('messageSelection keeps floating toolbar alive across mouse-down selection clear and dismisses on scroll', async () => {
+test('messageSelection keeps floating toolbar atomically mounted across mouse-down selection clear and dismisses on scroll', async () => {
+  const scope = [];
+  globalThis.resourceScope = scope;
   const cleanups = [];
   const selection = createMessageSelection((fn) => cleanups.push(fn));
   const bounds = { origin: { x: 100, y: 200 }, size: { width: 120, height: 20 } };
 
+  // Observe floating() synchronously like <If when={target() !== null}> and mount/unmount a button.
+  const observed = [];
+  const delivered = [];
+  let mountedButton = null;
+  let mounts = 0;
+  let unmounts = 0;
+  effect(() => {
+    const target = selection.floating();
+    observed.push(target?.text ?? null);
+    if (target && mountedButton === null) {
+      mounts += 1;
+      mountedButton = {
+        id: mounts,
+        handlers: selection.bindPress((passage) => {
+          delivered.push({ id: mounts, passage });
+        }),
+      };
+    } else if (!target && mountedButton !== null) {
+      unmounts += 1;
+      mountedButton = null;
+    }
+  });
+
   // While dragging, floating toolbar stays hidden.
   selection.set('Selected text', 'markdown', { pageBounds: bounds, dragging: true });
   assert.equal(selection.floating(), null);
+  assert.equal(mountedButton, null);
 
-  // Settled selection exposes floating target.
+  // Settled selection exposes floating target and mounts button #1.
   selection.set('Selected text', 'markdown', { pageBounds: bounds, dragging: false });
   assert.deepEqual(selection.floating(), { text: 'Selected text', pageBounds: bounds });
+  const pressedButton = mountedButton;
+  assert.equal(pressedButton?.id, 1);
 
-  let delivered = null;
-  const press = selection.bindPress((passage) => {
-    delivered = passage;
-  });
-
-  // Native mouse-down on toolbar clears text selection immediately before onPressDown fires.
+  observed.length = 0;
+  // Native mouse-down on macOS clears text selection immediately before dispatching onPressDown
+  // to the hit-tested button. The transition must not flash null or remount the button.
   selection.set('', 'markdown');
-  assert.notEqual(selection.floating(), null, 'toolbar must stay mounted in the same turn');
-  press.onPressDown();
+  assert.deepEqual(observed, [], 'live -> justCleared must not emit an intermediate null');
+  assert.equal(mountedButton, pressedButton, 'button instance must stay mounted across clear');
+  assert.equal(mounts, 1);
+  assert.equal(unmounts, 0);
+
+  pressedButton.handlers.onPressDown();
   await new Promise((r) => setTimeout(r, 10));
-  assert.notEqual(selection.floating(), null, 'held toolbar must stay mounted until mouse-up');
-  press.onPressUp();
-  press.onPress();
-  assert.equal(delivered, 'Selected text');
+  assert.equal(mountedButton, pressedButton, 'same button stays mounted while held');
+  assert.equal(unmounts, 0);
+
+  pressedButton.handlers.onPressUp();
+  pressedButton.handlers.onPress();
+  assert.deepEqual(delivered, [{ id: 1, passage: 'Selected text' }]);
   assert.equal(selection.floating(), null);
+  assert.equal(unmounts, 1);
+
+  // Clicking away without pressing a toolbar button clears on the next turn.
+  selection.set('Click away', 'markdown', { pageBounds: bounds, dragging: false });
+  assert.equal(mountedButton?.id, 2);
+  selection.set('', 'markdown');
+  assert.equal(mountedButton?.id, 2);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(selection.floating(), null);
+  assert.equal(mountedButton, null);
 
   // Scrolling dismisses stale floating bar immediately.
   selection.set('Another passage', 'markdown', { pageBounds: bounds, dragging: false });
@@ -430,6 +471,7 @@ test('messageSelection keeps floating toolbar alive across mouse-down selection 
   selection.dismissFloating();
   assert.equal(selection.floating(), null);
 
+  for (const fn of scope.toReversed()) fn();
   for (const fn of cleanups) fn();
 });
 

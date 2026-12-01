@@ -53,6 +53,7 @@ export type MessageSelection = {
 };
 
 type FloatingTarget = { text: string; pageBounds: Bounds };
+type FloatingPhase = 'live' | 'justCleared' | 'pressHeld';
 
 export function createMessageSelection(
   registerCleanup: (fn: () => void) => void = cleanup,
@@ -64,84 +65,101 @@ export function createMessageSelection(
     dragging: boolean;
   } | null>(null);
   const menuPassage = signal<string | null>(null);
-  const menuOpen = signal(false);
-  const floatingDismissed = signal(false);
-  // Keep a floating toolbar target mounted across the mouse-down turn where
-  // native selection clears before the toolbar button receives onPressDown/onPress.
-  const justClearedFloating = signal<FloatingTarget | null>(null);
-  const pressHeldFloating = signal<FloatingTarget | null>(null);
+  // Single signal for floating toolbar visibility so live -> justCleared -> pressHeld
+  // handovers never emit an intermediate null that would unmount the pressed button.
+  const floatingTarget = signal<FloatingTarget | null>(null);
+  let floatingPhase: FloatingPhase | null = null;
+  let floatingDismissed = false;
   let menuOpenCount = 0;
+  let pressOwner: symbol | null = null;
   const areas = new Map<string, ViewRef>();
   // A button mouse-down clears text selection immediately before firing
   // `onPressDown` in the same event turn. Hold that just-cleared text only
   // until the end of the turn so a real click-away clears immediately.
   let justCleared: string | null = null;
   let clearTimer: ReturnType<typeof setTimeout> | null = null;
-  const dropJustCleared = () => {
-    justCleared = null;
-    justClearedFloating.set(null);
+
+  const cancelClearTimer = () => {
     if (clearTimer !== null) {
       clearTimeout(clearTimer);
       clearTimer = null;
     }
   };
+  const dropJustCleared = () => {
+    justCleared = null;
+    cancelClearTimer();
+    if (floatingPhase === 'justCleared') {
+      floatingPhase = null;
+      floatingTarget.set(null);
+    }
+  };
+  const syncFloatingFromLive = () => {
+    const current = live();
+    if (
+      menuOpenCount === 0 &&
+      !floatingDismissed &&
+      current &&
+      !current.dragging &&
+      current.pageBounds
+    ) {
+      floatingPhase = 'live';
+      floatingTarget.set({ text: current.text, pageBounds: current.pageBounds });
+      return;
+    }
+    floatingPhase = null;
+    floatingTarget.set(null);
+  };
+
   registerCleanup(() => {
-    dropJustCleared();
-    pressHeldFloating.set(null);
+    justCleared = null;
+    cancelClearTimer();
+    floatingPhase = null;
+    floatingTarget.set(null);
+    pressOwner = null;
     menuOpenCount = 0;
     areas.clear();
   });
 
-  const activeFloating = (): FloatingTarget | null => {
-    if (menuOpen() || floatingDismissed()) return null;
-    const current = live();
-    if (current && !current.dragging && current.pageBounds) {
-      return { text: current.text, pageBounds: current.pageBounds };
-    }
-    return pressHeldFloating() ?? justClearedFloating();
-  };
-
   const captureForPress = () => {
-    const value =
-      menuPassage() ??
-      live()?.text ??
-      pressHeldFloating()?.text ??
-      justClearedFloating()?.text ??
-      justCleared;
+    const value = menuPassage() ?? live()?.text ?? floatingTarget()?.text ?? justCleared;
     dropJustCleared();
     return value;
   };
 
   return {
     current: () => menuPassage() ?? live()?.text ?? null,
-    floating: activeFloating,
+    floating: () => floatingTarget(),
     set(text: string, source: string, meta?: SelectionMeta) {
       if (text.trim()) {
-        dropJustCleared();
-        pressHeldFloating.set(null);
-        floatingDismissed.set(false);
-        live.set({
+        justCleared = null;
+        cancelClearTimer();
+        pressOwner = null;
+        floatingDismissed = false;
+        const next = {
           source,
           text,
           pageBounds: meta?.pageBounds,
           dragging: meta?.dragging ?? false,
-        });
+        };
+        live.set(next);
+        syncFloatingFromLive();
         return;
       }
       const current = live();
       if (current !== null && current.source === source) {
-        const prevFloating =
-          !menuOpen() && !floatingDismissed() && !current.dragging && current.pageBounds
-            ? { text: current.text, pageBounds: current.pageBounds }
-            : null;
         live.set(null);
         justCleared = current.text;
-        justClearedFloating.set(prevFloating);
-        if (clearTimer !== null) clearTimeout(clearTimer);
+        // Keep floatingTarget untouched when transitioning from live to justCleared
+        // so the toolbar overlay and its pressed button stay mounted atomically.
+        if (floatingPhase === 'live') floatingPhase = 'justCleared';
+        cancelClearTimer();
         clearTimer = setTimeout(() => {
           clearTimer = null;
           justCleared = null;
-          justClearedFloating.set(null);
+          if (floatingPhase === 'justCleared') {
+            floatingPhase = null;
+            floatingTarget.set(null);
+          }
         }, 0);
       }
     },
@@ -153,41 +171,51 @@ export function createMessageSelection(
     holdForMenu(open: boolean) {
       if (open) {
         menuOpenCount += 1;
-        menuOpen.set(true);
-        pressHeldFloating.set(null);
         menuPassage.set(live()?.text ?? justCleared);
-        dropJustCleared();
+        justCleared = null;
+        cancelClearTimer();
+        pressOwner = null;
+        floatingPhase = null;
+        floatingTarget.set(null);
         return;
       }
       menuOpenCount = Math.max(0, menuOpenCount - 1);
       if (menuOpenCount === 0) {
-        menuOpen.set(false);
         menuPassage.set(null);
+        if (floatingPhase === null) syncFloatingFromLive();
       }
     },
     dismissFloating() {
-      floatingDismissed.set(true);
-      justClearedFloating.set(null);
-      pressHeldFloating.set(null);
+      floatingDismissed = true;
+      pressOwner = null;
+      floatingPhase = null;
+      floatingTarget.set(null);
     },
     clear() {
       const source = live()?.source;
-      dropJustCleared();
-      pressHeldFloating.set(null);
-      floatingDismissed.set(false);
+      justCleared = null;
+      cancelClearTimer();
+      pressOwner = null;
+      floatingDismissed = false;
+      floatingPhase = null;
+      floatingTarget.set(null);
       menuPassage.set(null);
       live.set(null);
       if (source) areas.get(source)?.clearSelection?.();
     },
     bindPress(run) {
+      const token = Symbol('press');
       let captured: string | null | undefined;
       let releaseTimer: ReturnType<typeof setTimeout> | null = null;
       const reset = () => {
         captured = undefined;
-        pressHeldFloating.set(null);
         if (releaseTimer !== null) {
           clearTimeout(releaseTimer);
           releaseTimer = null;
+        }
+        if (pressOwner === token) {
+          pressOwner = null;
+          if (floatingPhase === 'pressHeld') syncFloatingFromLive();
         }
       };
       registerCleanup(reset);
@@ -197,8 +225,10 @@ export function createMessageSelection(
             clearTimeout(releaseTimer);
             releaseTimer = null;
           }
-          const held = activeFloating();
-          if (held) pressHeldFloating.set(held);
+          if (floatingTarget() !== null) {
+            floatingPhase = 'pressHeld';
+            pressOwner = token;
+          }
           captured = captureForPress();
         },
         onPressUp() {
@@ -206,7 +236,10 @@ export function createMessageSelection(
           releaseTimer = setTimeout(() => {
             releaseTimer = null;
             captured = undefined;
-            pressHeldFloating.set(null);
+            if (pressOwner === token) {
+              pressOwner = null;
+              if (floatingPhase === 'pressHeld') syncFloatingFromLive();
+            }
           }, 0);
         },
         onPress() {

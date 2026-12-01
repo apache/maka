@@ -4044,6 +4044,7 @@ function projectComposerSession(
     focusedQuote: owner.focusedQuote,
     focusQuote: owner.focusQuote,
     askSideWithQuotes: owner.askSideWithQuotes,
+    canAskSideWithQuotes: owner.canAskSideWithQuotes,
     previewImage: owner.previewImage,
     editable: owner.editable,
     loading: owner.loading,
