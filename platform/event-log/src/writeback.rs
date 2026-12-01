@@ -50,7 +50,14 @@ pub trait Statement: Send + Sized + 'static {
     fn prepare(self) -> Result<Self, StoreError> {
         Ok(self)
     }
-    fn execute(self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError>;
+    fn execute(&self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError>;
+    /// Whether this statement can safely run in a no-SAVEPOINT optimistic multi-request
+    /// batch (rolled back and re-executed once with SAVEPOINT isolation if a peer hits
+    /// an isolated rejection). Override to false only for rare statements with
+    /// unavoidable pre-COMMIT non-SQLite side effects.
+    fn allows_optimistic_batch(&self) -> bool {
+        true
+    }
     /// Optional deterministic derived-index finalization executed inside the
     /// same outer SQLite transaction after all per-request savepoints release
     /// and before `COMMIT`. Any error aborts the entire transaction atomically.
@@ -160,8 +167,14 @@ pub struct Prepared<T> {
 enum State<S: Statement> {
     Waiting(S),
     Writing,
-    Prepared(Prepared<S::Value>),
-    Rejected { error: StoreError, isolated: bool },
+    Prepared {
+        statement: S,
+        prepared: Prepared<S::Value>,
+    },
+    Rejected {
+        error: StoreError,
+        isolated: bool,
+    },
 }
 pub(crate) struct Pending<S: Statement> {
     state: State<S>,
@@ -210,6 +223,13 @@ impl<S: Statement> Pending<S> {
     }
 }
 impl<S: Statement> ErasedRequest for Pending<S> {
+    fn allows_optimistic_batch(&self) -> bool {
+        match &self.state {
+            State::Waiting(statement) => statement.allows_optimistic_batch(),
+            State::Rejected { .. } => true,
+            _ => false,
+        }
+    }
     fn prepare(&mut self, connection: &Connection) -> Result<bool, StoreError> {
         if matches!(self.state, State::Rejected { .. }) {
             return Ok(false);
@@ -217,10 +237,33 @@ impl<S: Statement> ErasedRequest for Pending<S> {
         let State::Waiting(statement) = std::mem::replace(&mut self.state, State::Writing) else {
             unreachable!("durable statement is prepared once")
         };
-        let prepared = statement.execute(connection)?;
-        let changed = prepared.changed;
-        self.state = State::Prepared(prepared);
-        Ok(changed)
+        match statement.execute(connection) {
+            Ok(prepared) => {
+                let changed = prepared.changed;
+                self.state = State::Prepared {
+                    statement,
+                    prepared,
+                };
+                Ok(changed)
+            }
+            Err(error) => {
+                self.state = State::Waiting(statement);
+                Err(error)
+            }
+        }
+    }
+    fn reset_optimistic(&mut self) {
+        if matches!(self.state, State::Prepared { .. }) {
+            let State::Prepared {
+                statement,
+                prepared,
+            } = std::mem::replace(&mut self.state, State::Writing)
+            else {
+                unreachable!()
+            };
+            drop(prepared);
+            self.state = State::Waiting(statement);
+        }
     }
     fn isolated_rejection(&self, error: &StoreError) -> bool {
         S::isolated_rejection(error)
@@ -229,7 +272,7 @@ impl<S: Statement> ErasedRequest for Pending<S> {
         self.state = State::Rejected { error, isolated };
     }
     fn finalize_batch(&mut self, connection: &Connection) -> Result<(), StoreError> {
-        if let State::Prepared(prepared) = &mut self.state {
+        if let State::Prepared { prepared, .. } = &mut self.state {
             S::finalize_batch(&mut prepared.value, connection)?;
         }
         Ok(())
@@ -243,9 +286,25 @@ impl<S: Statement> ErasedRequest for Pending<S> {
             {
                 Err(error)
             }
-            State::Prepared(prepared) if transaction.is_ok() => {
+            State::Prepared {
+                statement,
+                prepared,
+            } if transaction.is_ok() => {
                 prepared.notification.publish(&self.commits);
-                Ok(S::committed(prepared.value))
+                let output = S::committed(prepared.value);
+                drop(statement);
+                Ok(output)
+            }
+            State::Prepared {
+                statement,
+                prepared,
+            } => {
+                drop(prepared);
+                drop(statement);
+                Err(transaction
+                    .as_ref()
+                    .expect_err("unprepared durable receipt")
+                    .error())
             }
             _ => Err(transaction
                 .as_ref()
@@ -264,15 +323,23 @@ impl<S: Statement> ErasedRequest for Pending<S> {
 // remain owned by their original statement through the transaction boundary.
 pub(crate) struct Request(Box<dyn ErasedRequest>);
 trait ErasedRequest: Send {
+    fn allows_optimistic_batch(&self) -> bool;
     fn prepare(&mut self, connection: &Connection) -> Result<bool, StoreError>;
+    fn reset_optimistic(&mut self);
     fn isolated_rejection(&self, error: &StoreError) -> bool;
     fn reject(&mut self, error: StoreError, isolated: bool);
     fn finalize_batch(&mut self, connection: &Connection) -> Result<(), StoreError>;
     fn finish(self: Box<Self>, transaction: &Result<(), Aborted>);
 }
 impl Request {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.0.allows_optimistic_batch()
+    }
     fn prepare(&mut self, connection: &Connection) -> Result<bool, StoreError> {
         self.0.prepare(connection)
+    }
+    fn reset_optimistic(&mut self) {
+        self.0.reset_optimistic();
     }
     fn isolated_rejection(&self, error: &StoreError) -> bool {
         self.0.isolated_rejection(error)
@@ -331,12 +398,73 @@ fn exec_cached(connection: &Connection, sql: &str) -> Result<(), rusqlite::Error
     Ok(())
 }
 
+enum OptimisticOutcome {
+    Ready(bool),
+    NeedsIsolatedRetry(StoreError),
+}
+
 fn transaction(
     connection: &Connection,
     requests: &mut [Request],
     validate: &(impl Fn() -> Result<(), StoreError> + Sync),
 ) -> Result<bool, Aborted> {
     validate().map_err(Aborted::rejected)?;
+    let optimistic = requests.len() > 1 && requests.iter().all(Request::allows_optimistic_batch);
+    if optimistic {
+        exec_cached(connection, "BEGIN IMMEDIATE").map_err(|error| Aborted {
+            cause: Arc::new(error.into()),
+            unknown: false,
+            reusable: connection.is_autocommit() && validate().is_ok(),
+        })?;
+        let prepared = panic::catch_unwind(AssertUnwindSafe(|| {
+            prepare_optimistic(connection, requests, validate)
+        }));
+        match prepared {
+            Ok(Ok(OptimisticOutcome::Ready(true))) => {
+                return match exec_cached(connection, "COMMIT") {
+                    Ok(()) => Ok(true),
+                    Err(error) => Err(abort(
+                        connection,
+                        StoreError::CommitUnknown(error),
+                        true,
+                        validate,
+                    )),
+                };
+            }
+            Ok(Ok(OptimisticOutcome::Ready(false))) => {
+                return rollback(connection)
+                    .map(|()| false)
+                    .map_err(|error| Aborted {
+                        cause: Arc::new(error.into()),
+                        unknown: true,
+                        reusable: false,
+                    });
+            }
+            Ok(Ok(OptimisticOutcome::NeedsIsolatedRetry(cause))) => {
+                rollback(connection).map_err(|cleanup| Aborted {
+                    cause: Arc::new(StoreError::RollbackFailed {
+                        cause: Arc::new(cause),
+                        cleanup,
+                    }),
+                    unknown: true,
+                    reusable: false,
+                })?;
+                for request in requests.iter_mut() {
+                    request.reset_optimistic();
+                }
+                validate().map_err(Aborted::rejected)?;
+            }
+            Ok(Err(error)) => return Err(abort(connection, error, false, validate)),
+            Err(_) => {
+                return Err(abort(
+                    connection,
+                    StoreError::OperationUnknown,
+                    true,
+                    validate,
+                ));
+            }
+        }
+    }
     exec_cached(connection, "BEGIN IMMEDIATE").map_err(|error| Aborted {
         cause: Arc::new(error.into()),
         unknown: false,
@@ -373,6 +501,30 @@ fn transaction(
             validate,
         )),
     }
+}
+
+fn prepare_optimistic(
+    connection: &Connection,
+    requests: &mut [Request],
+    validate: &(impl Fn() -> Result<(), StoreError> + Sync),
+) -> Result<OptimisticOutcome, StoreError> {
+    let mut changed = false;
+    for request in requests.iter_mut() {
+        match request.prepare(connection) {
+            Ok(written) => changed |= written,
+            Err(error) if request.isolated_rejection(&error) => {
+                return Ok(OptimisticOutcome::NeedsIsolatedRetry(error));
+            }
+            Err(cause) => return Err(cause),
+        }
+    }
+    if changed {
+        for request in requests.iter_mut() {
+            request.finalize_batch(connection)?;
+        }
+    }
+    validate()?;
+    Ok(OptimisticOutcome::Ready(changed))
 }
 
 fn rollback(connection: &Connection) -> Result<(), rusqlite::Error> {
@@ -460,14 +612,18 @@ mod tests {
         type Value = (&'static str, bool, Arc<Mutex<Vec<String>>>);
         type Output = &'static str;
 
-        fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        fn allows_optimistic_batch(&self) -> bool {
+            false
+        }
+
+        fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
             self.log.lock().unwrap().push(format!("exec:{}", self.id));
             c.execute("INSERT INTO items(name) VALUES(?)", [self.id])?;
             if self.fail_prepare {
                 return Err(StoreError::EventConflict);
             }
             Ok(Prepared {
-                value: (self.id, self.fail_finalize, self.log),
+                value: (self.id, self.fail_finalize, self.log.clone()),
                 changed: true,
                 notification: Notification::NONE,
             })
@@ -592,5 +748,260 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
         assert_eq!(fts_count, 0);
+    }
+
+    struct OptimisticStep {
+        id: &'static str,
+        optimistic: bool,
+        fail_kind: Option<&'static str>, // "isolated" | "fatal" | "prepare"
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Statement for OptimisticStep {
+        type Value = (&'static str, Arc<Mutex<Vec<String>>>);
+        type Output = &'static str;
+
+        fn prepare(self) -> Result<Self, StoreError> {
+            if self.fail_kind == Some("prepare") {
+                return Err(StoreError::InvalidTransition("prepare fail".into()));
+            }
+            Ok(self)
+        }
+
+        fn allows_optimistic_batch(&self) -> bool {
+            self.optimistic
+        }
+
+        fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+            self.log.lock().unwrap().push(format!("exec:{}", self.id));
+            c.execute("INSERT INTO items(name) VALUES(?)", [self.id])?;
+            match self.fail_kind {
+                Some("isolated") => return Err(StoreError::EventConflict),
+                Some("fatal") => return Err(StoreError::InvalidTransition("fatal boom".into())),
+                _ => {}
+            }
+            Ok(Prepared {
+                value: (self.id, self.log.clone()),
+                changed: true,
+                notification: Notification::NONE,
+            })
+        }
+
+        fn finalize_batch(value: &mut Self::Value, c: &Connection) -> Result<(), StoreError> {
+            value.1.lock().unwrap().push(format!("fin:{}", value.0));
+            c.execute("INSERT INTO fts_items(name) VALUES(?)", [value.0])?;
+            Ok(())
+        }
+
+        fn committed(value: Self::Value) -> Self::Output {
+            value.0
+        }
+
+        fn isolated_rejection(error: &StoreError) -> bool {
+            matches!(error, StoreError::EventConflict)
+        }
+    }
+
+    fn make_opt_req(
+        step: OptimisticStep,
+    ) -> (Request, oneshot::Receiver<Result<&'static str, StoreError>>) {
+        let (tx, rx) = oneshot::channel();
+        let req = Pending::new(
+            step,
+            crate::commits::CommitHub::new().notice(),
+            tx,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .prepare()
+        .into_request();
+        (req, rx)
+    }
+
+    fn install_savepoint_counter(c: &mut Connection) -> Arc<AtomicU64> {
+        let savepoints = Arc::new(AtomicU64::new(0));
+        let counter = savepoints.clone();
+        c.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+            if matches!(ctx.action, rusqlite::hooks::AuthAction::Savepoint { .. }) {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            rusqlite::hooks::Authorization::Allow
+        }))
+        .unwrap();
+        savepoints
+    }
+
+    #[test]
+    fn optimistic_batch_commits_without_savepoints_and_retries_isolated_rejections() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE items(name TEXT); CREATE TABLE fts_items(name TEXT);")
+            .unwrap();
+        let savepoints = install_savepoint_counter(&mut c);
+        let (changed, _) = watch::channel(());
+
+        // 1. Conflict-free batch: runs purely optimistically with zero SAVEPOINTs.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (r1, rx1) = make_opt_req(OptimisticStep {
+            id: "a",
+            optimistic: true,
+            fail_kind: None,
+            log: log.clone(),
+        });
+        let (r2, rx2) = make_opt_req(OptimisticStep {
+            id: "b",
+            optimistic: true,
+            fail_kind: None,
+            log: log.clone(),
+        });
+        let (reusable, finish) = commit(&mut c, vec![r1, r2], &|| Ok(()), &changed);
+        finish();
+        assert!(reusable);
+        assert_eq!(rx1.blocking_recv().unwrap().unwrap(), "a");
+        assert_eq!(rx2.blocking_recv().unwrap().unwrap(), "b");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["exec:a", "exec:b", "fin:a", "fin:b"]
+        );
+        assert_eq!(savepoints.load(Ordering::Relaxed), 0);
+
+        // 2. Batch with an isolated rejection: rolls back optimistic attempt, retries with
+        //    SAVEPOINT isolation, commits healthy peers exactly once, and rejects only the bad one.
+        c.execute_batch("DELETE FROM items; DELETE FROM fts_items;")
+            .unwrap();
+        savepoints.store(0, Ordering::Relaxed);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (r1, rx1) = make_opt_req(OptimisticStep {
+            id: "a",
+            optimistic: true,
+            fail_kind: None,
+            log: log.clone(),
+        });
+        let (r2, rx2) = make_opt_req(OptimisticStep {
+            id: "b",
+            optimistic: true,
+            fail_kind: Some("isolated"),
+            log: log.clone(),
+        });
+        let (r3, rx3) = make_opt_req(OptimisticStep {
+            id: "c",
+            optimistic: true,
+            fail_kind: None,
+            log: log.clone(),
+        });
+        let (reusable, finish) = commit(&mut c, vec![r1, r2, r3], &|| Ok(()), &changed);
+        finish();
+        assert!(reusable);
+        assert_eq!(rx1.blocking_recv().unwrap().unwrap(), "a");
+        assert!(matches!(
+            rx2.blocking_recv().unwrap(),
+            Err(StoreError::EventConflict)
+        ));
+        assert_eq!(rx3.blocking_recv().unwrap().unwrap(), "c");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "exec:a", "exec:b", "exec:a", "exec:b", "exec:c", "fin:a", "fin:c"
+            ]
+        );
+        assert!(savepoints.load(Ordering::Relaxed) > 0);
+        let items: Vec<String> = c
+            .prepare("SELECT name FROM items ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(items, vec!["a", "c"]);
+        let fts: Vec<String> = c
+            .prepare("SELECT name FROM fts_items ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(fts, vec!["a", "c"]);
+    }
+
+    #[test]
+    fn optimistic_batch_aborts_without_retry_on_fatal_error_and_handles_prepare_reject_and_mixed() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE items(name TEXT); CREATE TABLE fts_items(name TEXT);")
+            .unwrap();
+        let savepoints = install_savepoint_counter(&mut c);
+        let (changed, _) = watch::channel(());
+
+        // 1. Fatal (non-isolated) error aborts outer transaction immediately without retrying.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (r1, rx1) = make_opt_req(OptimisticStep {
+            id: "a",
+            optimistic: true,
+            fail_kind: None,
+            log: log.clone(),
+        });
+        let (r2, rx2) = make_opt_req(OptimisticStep {
+            id: "b",
+            optimistic: true,
+            fail_kind: Some("fatal"),
+            log: log.clone(),
+        });
+        let (reusable, finish) = commit(&mut c, vec![r1, r2], &|| Ok(()), &changed);
+        finish();
+        assert!(reusable);
+        assert!(rx1.blocking_recv().unwrap().is_err());
+        assert!(rx2.blocking_recv().unwrap().is_err());
+        assert_eq!(*log.lock().unwrap(), vec!["exec:a", "exec:b"]);
+        assert_eq!(savepoints.load(Ordering::Relaxed), 0);
+        let count: i64 = c
+            .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // 2. Pre-rejected prepare() failure does not disable optimistic execution for healthy peers.
+        savepoints.store(0, Ordering::Relaxed);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (r1, rx1) = make_opt_req(OptimisticStep {
+            id: "bad-prep",
+            optimistic: false,
+            fail_kind: Some("prepare"),
+            log: log.clone(),
+        });
+        let (r2, rx2) = make_opt_req(OptimisticStep {
+            id: "ok",
+            optimistic: true,
+            fail_kind: None,
+            log: log.clone(),
+        });
+        let (reusable, finish) = commit(&mut c, vec![r1, r2], &|| Ok(()), &changed);
+        finish();
+        assert!(reusable);
+        assert!(rx1.blocking_recv().unwrap().is_err());
+        assert_eq!(rx2.blocking_recv().unwrap().unwrap(), "ok");
+        assert_eq!(*log.lock().unwrap(), vec!["exec:ok", "fin:ok"]);
+        assert_eq!(savepoints.load(Ordering::Relaxed), 0);
+
+        // 3. Mixed batch with a non-optimistic statement goes straight to SAVEPOINT path.
+        savepoints.store(0, Ordering::Relaxed);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (r1, rx1) = make_opt_req(OptimisticStep {
+            id: "a",
+            optimistic: true,
+            fail_kind: None,
+            log: log.clone(),
+        });
+        let (r2, rx2) = make_opt_req(OptimisticStep {
+            id: "b",
+            optimistic: false,
+            fail_kind: None,
+            log: log.clone(),
+        });
+        let (reusable, finish) = commit(&mut c, vec![r1, r2], &|| Ok(()), &changed);
+        finish();
+        assert!(reusable);
+        assert_eq!(rx1.blocking_recv().unwrap().unwrap(), "a");
+        assert_eq!(rx2.blocking_recv().unwrap().unwrap(), "b");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["exec:a", "exec:b", "fin:a", "fin:b"]
+        );
+        assert!(savepoints.load(Ordering::Relaxed) > 0);
     }
 }

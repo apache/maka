@@ -239,7 +239,7 @@ pub(super) fn validate_complete(c: &Connection, snapshot: SnapshotId) -> Result<
 impl Statement for Backfill {
     type Value = Option<u64>;
     type Output = Option<u64>;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         navigation::check(&self.stop)?;
         read::Header(self.snapshot.clone()).execute(c)?;
         let after = self.after.map(bind_u64).transpose()?;

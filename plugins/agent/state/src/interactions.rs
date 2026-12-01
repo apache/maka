@@ -180,7 +180,7 @@ impl InteractionsStore {
         result: F,
     ) -> Result<DataChange, StoreError>
     where
-        F: FnOnce(AnswerSettlement) -> Result<serde_json::Value, StoreError> + Send + 'static,
+        F: Fn(AnswerSettlement) -> Result<serde_json::Value, StoreError> + Send + 'static,
     {
         let answer = Answer(session.to_owned(), request.to_owned(), outcome);
         self.data.prepare_result(move |_| {
@@ -238,15 +238,15 @@ struct Establish {
 impl Statement for Establish {
     type Value = InteractionRecord;
     type Output = InteractionRecord;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.claim.with_current(&self.data, || {
             let (value, changed) = sql::establish(
                 c,
                 self.claim.run(),
                 self.head,
-                self.record,
-                self.approval,
-                self.contents,
+                self.record.clone(),
+                self.approval.clone(),
+                self.contents.clone(),
             )?;
             let session = value.execution.session_id.clone();
             Ok(prepared(value, changed, session))
@@ -268,23 +268,23 @@ struct AnswerResult<F> {
 }
 impl<F> Statement for AnswerResult<F>
 where
-    F: FnOnce(AnswerSettlement) -> Result<serde_json::Value, StoreError> + Send + 'static,
+    F: Fn(AnswerSettlement) -> Result<serde_json::Value, StoreError> + Send + 'static,
 {
     type Value = serde_json::Value;
     type Output = ();
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![self.guard.clone()]
     }
-    fn execute(self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let Answer(session, request, outcome) = self.answer;
+    fn execute(&self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let Answer(session, request, outcome) = &self.answer;
         let (value, changed) = sql::fenced_answer(
             connection,
-            &session,
-            &request,
-            outcome,
+            session,
+            request,
+            outcome.clone(),
             self.caller.as_ref(),
         )?;
-        let prepared = answer_prepared(value, changed, session);
+        let prepared = answer_prepared(value, changed, session.clone());
         Ok(Prepared {
             value: (self.result)(prepared.value)?,
             changed: prepared.changed,
@@ -299,8 +299,8 @@ where
 impl Statement for Answer {
     type Value = InteractionRecord;
     type Output = InteractionRecord;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let (value, changed) = sql::answer(c, &self.0, &self.1, self.2)?;
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let (value, changed) = sql::answer(c, &self.0, &self.1, self.2.clone())?;
         let session = value.execution.session_id.clone();
         Ok(answer_prepared(value, changed, session))
     }
@@ -399,9 +399,9 @@ struct Rebuild(String);
 impl Statement for Rebuild {
     type Value = u64;
     type Output = u64;
-    fn execute(self, c: &Connection) -> Result<Prepared<u64>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<u64>, StoreError> {
         let revision = sql::rebuild(c, &self.0)?;
-        Ok(prepared(revision, true, self.0))
+        Ok(prepared(revision, true, self.0.clone()))
     }
     fn committed(value: u64) -> u64 {
         value

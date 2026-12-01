@@ -152,7 +152,7 @@ impl WriteRelink {
 impl Statement for WriteRelink {
     type Value = std::result::Result<ProjectRelink, ProjectError>;
     type Output = Self::Value;
-    fn execute(self, connection: &rusqlite::Connection) -> Result<Prepared<Self::Value>> {
+    fn execute(&self, connection: &rusqlite::Connection) -> Result<Prepared<Self::Value>> {
         let Self {
             id,
             owner_scope,
@@ -161,7 +161,9 @@ impl Statement for WriteRelink {
             selected_workspace,
             guard,
         } = self;
-        let Some(project) = read(connection, &id)? else {
+        let now = *now;
+        let selected_workspace = selected_workspace.clone();
+        let Some(project) = read(connection, id)? else {
             return Ok(Prepared {
                 value: Err(ProjectError::NotFound),
                 changed: false,
@@ -197,7 +199,7 @@ impl Statement for WriteRelink {
             connection,
             &project,
             conflict.as_ref(),
-            &owner_scope,
+            owner_scope,
             selected_workspace,
         )?;
         connection.execute(
@@ -242,7 +244,7 @@ impl Statement for WriteRelink {
         let notification = if updated_bindings == 0 {
             Notification::NONE
         } else {
-            Notification::metadata_scope(owner_scope).with_activation(permission_changed)
+            Notification::metadata_scope(owner_scope.clone()).with_activation(permission_changed)
         };
         Ok(Prepared {
             value: Ok(ProjectRelink {

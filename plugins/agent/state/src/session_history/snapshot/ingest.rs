@@ -133,7 +133,7 @@ struct Ingest {
 impl Statement for Ingest {
     type Value = (SnapshotId, ContentRef);
     type Output = Self::Value;
-    fn execute(mut self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let owner = serde_json::to_string(&self.target.owner)?;
         let key = content_digest(&serde_json::to_vec(&(
             "maka.snapshot-import.v1",
@@ -149,7 +149,7 @@ impl Statement for Ingest {
                 notification: Notification::NONE,
             });
         }
-        let inventory = wire::install(c, &key, &mut self.staged)?;
+        let inventory = wire::install(c, &key, &self.staged)?;
         let manifest: Manifest = decode(c, &key, &inventory.manifest)?;
         manifest.validate().map_err(invalid)?;
         if manifest.objects != inventory.objects

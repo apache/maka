@@ -399,7 +399,7 @@ impl Statement for PublishProfile {
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![self.prepared.body.clone()]
     }
-    fn execute(self, connection: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, connection: &Connection) -> Result<Prepared<()>, StoreError> {
         self.publish(connection).map_err(|cause| match cause {
             cause @ (StoreError::RevisionConflict { .. } | StoreError::InvalidTransition(_)) => {
                 StoreError::CompletionUnresolved {
@@ -416,8 +416,8 @@ impl Statement for PublishProfile {
     }
 }
 impl PublishProfile {
-    fn publish(self, connection: &Connection) -> Result<Prepared<()>, StoreError> {
-        let prepared = self.prepared;
+    fn publish(&self, connection: &Connection) -> Result<Prepared<()>, StoreError> {
+        let prepared = &self.prepared;
         let actual = &prepared.actual;
         let current =
             EventLog::read_plugin_data_in_transaction(connection, &actual.namespace, &actual.key)?;

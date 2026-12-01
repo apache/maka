@@ -295,16 +295,16 @@ impl Statement for CreateRoom {
     type Value = ();
     type Output = ();
 
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         let changed = c.execute(
             "INSERT INTO agent_rooms(owner,session) VALUES(?,?) ON CONFLICT(owner,session) DO NOTHING",
-            params![owner, self.session],
+            params![owner, &self.session],
         )? > 0;
         Ok(Prepared {
             value: (),
             changed,
-            notification: Notification::METADATA.with_sessions([self.session]),
+            notification: Notification::METADATA.with_sessions([self.session.clone()]),
         })
     }
 
@@ -324,7 +324,7 @@ impl Statement for PostStatement {
     type Value = RoomMessage;
     type Output = RoomMessage;
 
-    fn execute(self, c: &Connection) -> Result<Prepared<RoomMessage>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<RoomMessage>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         let Post {
             session,
@@ -335,7 +335,7 @@ impl Statement for PostStatement {
             reply_to,
             mentions,
             deliveries,
-        } = self.post;
+        } = self.post.clone();
         let mut message = RoomMessage {
             id,
             sequence: 0,
@@ -434,7 +434,7 @@ impl Statement for SetTopicStatement {
     type Value = String;
     type Output = String;
 
-    fn execute(self, c: &Connection) -> Result<Prepared<String>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<String>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         ensure_room_writable(c, &owner, &self.session)?;
         let topic = self.topic.trim().to_owned();
@@ -443,13 +443,13 @@ impl Statement for SetTopicStatement {
         }
         let changed = c.execute(
             "UPDATE agent_rooms SET topic=? WHERE owner=? AND session=? AND topic<>?",
-            params![topic, owner, self.session, topic],
+            params![topic, owner, &self.session, topic],
         )? > 0;
         Ok(Prepared {
             value: topic,
             changed,
             notification: if changed {
-                Notification::METADATA.with_sessions([self.session])
+                Notification::METADATA.with_sessions([self.session.clone()])
             } else {
                 Notification::NONE
             },
@@ -476,16 +476,16 @@ impl Statement for AddMembersStatement {
     type Value = Vec<String>;
     type Output = Vec<String>;
 
-    fn execute(self, c: &Connection) -> Result<Prepared<Vec<String>>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Vec<String>>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         ensure_room_writable(c, &owner, &self.session)?;
         let mut added = Vec::new();
         let mut changed = false;
-        for member in self.member_sessions {
-            if member == self.session {
+        for member in &self.member_sessions {
+            if member == &self.session {
                 return Err(invalid("Cannot add a Room to itself as a member"));
             }
-            if exists(c, &owner, &member)? {
+            if exists(c, &owner, member)? {
                 return Err(invalid(
                     "Room members must be Agent conversations, not Rooms",
                 ));
@@ -500,18 +500,18 @@ impl Statement for AddMembersStatement {
             }
             let n = c.execute(
                 "INSERT OR IGNORE INTO agent_room_members(owner,session,member_session,added_at) VALUES(?,?,?,?)",
-                params![owner, self.session, member, self.at.0],
+                params![owner, &self.session, member, self.at.0],
             )?;
             if n > 0 {
                 changed = true;
-                added.push(member);
+                added.push(member.clone());
             }
         }
         Ok(Prepared {
             value: added,
             changed,
             notification: if changed {
-                Notification::METADATA.with_sessions([self.session])
+                Notification::METADATA.with_sessions([self.session.clone()])
             } else {
                 Notification::NONE
             },
@@ -537,17 +537,17 @@ impl Statement for RemoveMembersStatement {
     type Value = Vec<String>;
     type Output = Vec<String>;
 
-    fn execute(self, c: &Connection) -> Result<Prepared<Vec<String>>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Vec<String>>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         ensure_room_writable(c, &owner, &self.session)?;
         let mut removed = Vec::new();
-        for member in self.member_sessions {
+        for member in &self.member_sessions {
             if c.execute(
                 "DELETE FROM agent_room_members WHERE owner=? AND session=? AND member_session=?",
-                params![owner, self.session, member],
+                params![owner, &self.session, member],
             )? > 0
             {
-                removed.push(member);
+                removed.push(member.clone());
             }
         }
         let changed = !removed.is_empty();
@@ -555,7 +555,7 @@ impl Statement for RemoveMembersStatement {
             value: removed,
             changed,
             notification: if changed {
-                Notification::METADATA.with_sessions([self.session])
+                Notification::METADATA.with_sessions([self.session.clone()])
             } else {
                 Notification::NONE
             },
@@ -585,7 +585,7 @@ impl Statement for ReactStatement {
     type Value = bool;
     type Output = bool;
 
-    fn execute(self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         ensure_room_writable(c, &owner, &self.session)?;
         let emoji = self.emoji.trim();
@@ -601,20 +601,20 @@ impl Statement for ReactStatement {
         let actor_key = self.actor.storage_key();
         let present: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_room_reactions WHERE owner=? AND session=? AND message=? AND actor=? AND emoji=?)",
-            params![owner, self.session, self.message_id, actor_key, emoji],
+            params![owner, &self.session, &self.message_id, actor_key, emoji],
             |row| row.get(0),
         )?;
         let should_add = self.add.unwrap_or(!present);
         let (changed, now_present) = if should_add {
             let n = c.execute(
                 "INSERT OR IGNORE INTO agent_room_reactions(owner,session,message,actor,emoji,at) VALUES(?,?,?,?,?,?)",
-                params![owner, self.session, self.message_id, actor_key, emoji, self.at.0],
+                params![owner, &self.session, &self.message_id, actor_key, emoji, self.at.0],
             )?;
             (n > 0, true)
         } else {
             let n = c.execute(
                 "DELETE FROM agent_room_reactions WHERE owner=? AND session=? AND message=? AND actor=? AND emoji=?",
-                params![owner, self.session, self.message_id, actor_key, emoji],
+                params![owner, &self.session, &self.message_id, actor_key, emoji],
             )?;
             (n > 0, false)
         };
@@ -622,7 +622,7 @@ impl Statement for ReactStatement {
             value: now_present,
             changed,
             notification: if changed {
-                Notification::METADATA.with_sessions([self.session])
+                Notification::METADATA.with_sessions([self.session.clone()])
             } else {
                 Notification::NONE
             },
@@ -650,7 +650,7 @@ impl Statement for PinStatement {
     type Value = bool;
     type Output = bool;
 
-    fn execute(self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         ensure_room_writable(c, &owner, &self.session)?;
         let Some(existing) = get_raw(c, &owner, &self.session, &self.message_id)? else {
@@ -662,19 +662,19 @@ impl Statement for PinStatement {
         let changed = if self.pinned {
             c.execute(
                 "INSERT OR IGNORE INTO agent_room_pins(owner,session,message,pinned_at) VALUES(?,?,?,?)",
-                params![owner, self.session, self.message_id, self.at.0],
+                params![owner, &self.session, &self.message_id, self.at.0],
             )? > 0
         } else {
             c.execute(
                 "DELETE FROM agent_room_pins WHERE owner=? AND session=? AND message=?",
-                params![owner, self.session, self.message_id],
+                params![owner, &self.session, &self.message_id],
             )? > 0
         };
         Ok(Prepared {
             value: self.pinned,
             changed,
             notification: if changed {
-                Notification::METADATA.with_sessions([self.session])
+                Notification::METADATA.with_sessions([self.session.clone()])
             } else {
                 Notification::NONE
             },
@@ -703,7 +703,7 @@ impl Statement for EditMessageStatement {
     type Value = RoomMessage;
     type Output = RoomMessage;
 
-    fn execute(self, c: &Connection) -> Result<Prepared<RoomMessage>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<RoomMessage>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         ensure_room_writable(c, &owner, &self.session)?;
         let Some(mut existing) = get_raw(c, &owner, &self.session, &self.message_id)? else {
@@ -727,7 +727,7 @@ impl Statement for EditMessageStatement {
             return Err(invalid("Edited Room message cannot be empty"));
         }
         let edited_at = unsigned(self.at.0)?;
-        existing.content.text = self.text;
+        existing.content.text = self.text.clone();
         existing.content.display_text = None;
         existing.edited_at = Some(edited_at);
         c.execute(
@@ -736,8 +736,8 @@ impl Statement for EditMessageStatement {
                 serde_json::to_string(&existing)?,
                 self.at.0,
                 owner,
-                self.session,
-                self.message_id,
+                &self.session,
+                &self.message_id,
             ],
         )?;
         enrich_messages(
@@ -749,7 +749,7 @@ impl Statement for EditMessageStatement {
         Ok(Prepared {
             value: existing,
             changed: true,
-            notification: Notification::METADATA.with_sessions([self.session]),
+            notification: Notification::METADATA.with_sessions([self.session.clone()]),
         })
     }
 
@@ -774,7 +774,7 @@ impl Statement for DeleteMessageStatement {
     type Value = RoomMessage;
     type Output = RoomMessage;
 
-    fn execute(self, c: &Connection) -> Result<Prepared<RoomMessage>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<RoomMessage>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         ensure_room_writable(c, &owner, &self.session)?;
         let Some(mut existing) = get_raw(c, &owner, &self.session, &self.message_id)? else {
@@ -824,7 +824,7 @@ impl Statement for DeleteMessageStatement {
         Ok(Prepared {
             value: existing,
             changed: true,
-            notification: Notification::METADATA.with_sessions([self.session]),
+            notification: Notification::METADATA.with_sessions([self.session.clone()]),
         })
     }
 

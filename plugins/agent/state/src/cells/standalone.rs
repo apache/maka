@@ -163,7 +163,7 @@ struct AppendStandalone {
 impl Statement for AppendStandalone {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         if self.batch.events.is_empty() {
             return Err(invalid("empty standalone Cell batch"));
         }
@@ -300,7 +300,7 @@ pub(super) struct RebuildSession(pub String);
 impl Statement for RebuildSession {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         sql::rebuild_session(c, &self.0)?;
         Ok(Prepared {
             value: (),

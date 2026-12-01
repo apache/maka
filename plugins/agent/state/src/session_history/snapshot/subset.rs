@@ -650,7 +650,7 @@ struct CaptureFork {
 impl Statement for CaptureFork {
     type Value = (Receipt, ContentRef);
     type Output = Self::Value;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         if let Some(original) = original(c, &self.history, self.id, &self.position)? {
             return Ok(Prepared {
                 value: original,
@@ -664,22 +664,25 @@ impl Statement for CaptureFork {
         } else {
             fork::validate_current(c, &self.history, &self.guard_cut)?;
         }
-        let (parent, source, footer) = match self.selected {
+        let (parent, source, footer) = match &self.selected {
             Selected::Live(cut) => {
-                let source = super::super::sql::latest(c, &self.history, &cut)?
+                let source = super::super::sql::latest(c, &self.history, cut)?
                     .map_or(ForkSnapshotSource::Empty, |run| {
                         ForkSnapshotSource::Canonical { run: run.run }
                     });
                 let prepared = capture::Capture(
                     self.history.clone(),
-                    CaptureRequest { id: self.id, cut },
+                    CaptureRequest {
+                        id: self.id,
+                        cut: cut.clone(),
+                    },
                     None,
                 )
                 .execute(c)?;
                 (None, source, prepared.value)
             }
             Selected::Snapshot { parent, cut, .. } => {
-                read::authorize(c, &parent)?;
+                read::authorize(c, parent)?;
                 let (owner, session) = match &parent.access {
                     Access::Captured { owner, session }
                     | Access::Adopted { owner, session, .. }
@@ -690,9 +693,9 @@ impl Statement for CaptureFork {
                         "subset creator is not its actual parent Snapshot scope",
                     ));
                 }
-                let (source, footer) = match &cut {
+                let (source, footer) = match cut {
                     SelectionCut::Canonical { cut } => {
-                        (latest(c, &parent, cut)?, copy(c, &parent, self.id, cut)?)
+                        (latest(c, parent, cut)?, copy(c, parent, self.id, cut)?)
                     }
                     SelectionCut::Imported { through_message } => (
                         if through_message.is_some() {
@@ -700,7 +703,7 @@ impl Statement for CaptureFork {
                         } else {
                             ForkSnapshotSource::Empty
                         },
-                        imported::copy(c, &parent, self.id, *through_message)?,
+                        imported::copy(c, parent, self.id, *through_message)?,
                     ),
                 };
                 c.execute(
@@ -708,7 +711,7 @@ impl Statement for CaptureFork {
                     params![
                         self.id.to_string(),
                         serde_json::to_string(&self.history.owner)?,
-                        self.history.session,
+                        &self.history.session,
                         "{}",
                         content_id(c, &footer)?
                     ],
@@ -716,8 +719,8 @@ impl Statement for CaptureFork {
                 (
                     Some(Parent {
                         id: parent.id,
-                        manifest: parent.manifest,
-                        cut,
+                        manifest: parent.manifest.clone(),
+                        cut: cut.clone(),
                     }),
                     source,
                     footer,
@@ -727,9 +730,9 @@ impl Statement for CaptureFork {
         let receipt = Receipt {
             kind: ReceiptKind::ForkSnapshot,
             id: self.id,
-            position: self.position,
+            position: self.position.clone(),
             parent,
-            guard_cut: self.guard_cut,
+            guard_cut: self.guard_cut.clone(),
             baseline: self.baseline,
             source,
         };

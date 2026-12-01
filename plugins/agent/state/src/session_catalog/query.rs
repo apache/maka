@@ -873,7 +873,7 @@ mod tests {
     impl Statement for SeedSessions {
         type Output = ();
         type Value = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             for i in 1..=self.0 {
                 let id = format!("sess-{i:02}");
                 let ts = 1_000 + i;
@@ -1014,7 +1014,7 @@ mod tests {
     impl Statement for SeedBranches {
         type Output = ();
         type Value = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             use maka_agent_facts::session::{BranchOrigin, ForkPosition, Lineage};
             for (session, parent, side) in [
                 ("sess-02", "sess-01", true),
@@ -1071,7 +1071,7 @@ mod tests {
     impl Statement for SeedPending {
         type Output = ();
         type Value = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             let run = Uuid::now_v7().to_string();
             c.execute(
                 "INSERT OR IGNORE INTO contents(id,content_sha256,payload) VALUES(9001,'seed-pending',CAST('{}' AS BLOB))",
@@ -1112,7 +1112,7 @@ mod tests {
     impl Statement for ClearPending {
         type Output = ();
         type Value = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             c.execute(
                 "DELETE FROM agent_interaction_pending WHERE session=?1",
                 [self.session],
@@ -1270,7 +1270,7 @@ mod tests {
     impl Statement for SeedChildHierarchy {
         type Output = ();
         type Value = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             // sess-01: root; sess-02: unpinned child; sess-03: pinned child; sess-04: second unpinned child.
             c.execute(
                 "UPDATE session_control SET configuration=?1 WHERE id='sess-02'",
@@ -1317,7 +1317,7 @@ mod tests {
     impl Statement for SetLive {
         type Output = ();
         type Value = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             c.execute(
                 "UPDATE agent_catalog_runs SET live=?1 WHERE session=?2",
                 rusqlite::params![self.live, self.session],
@@ -1338,7 +1338,7 @@ mod tests {
     impl Statement for RemoveSession {
         type Output = ();
         type Value = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             c.execute(
                 "INSERT INTO session_retirements(session_id,remove_session,completed) VALUES(?1,1,0)",
                 [self.0],
@@ -1359,7 +1359,7 @@ mod tests {
     impl Statement for ArchiveSession {
         type Output = ();
         type Value = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             c.execute(
                 "UPDATE session_control SET archived=1 WHERE id=?1",
                 [self.0],
@@ -1380,7 +1380,7 @@ mod tests {
     impl Statement for SetConfig {
         type Output = ();
         type Value = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             c.execute(
                 "UPDATE session_control SET configuration=?2 WHERE id=?1",
                 rusqlite::params![self.0, self.1],

@@ -270,6 +270,18 @@ impl LiveOperations {
         entries.insert(state.key.clone(), LiveEntry::Active(Arc::downgrade(state)));
         Ok(())
     }
+    fn unregister_uncommitted(&self, state: &Arc<DispatchState>) {
+        let identity = Arc::as_ptr(state);
+        let status = state.status.lock().unwrap();
+        if status.handler != HandlerStart::AwaitingCommit {
+            return;
+        }
+        let mut entries = self.0.lock().unwrap();
+        if matches!(entries.get(&state.key), Some(LiveEntry::Active(entry)) if std::ptr::eq(entry.as_ptr(), identity))
+        {
+            entries.remove(&state.key);
+        }
+    }
     fn returned(
         &self,
         reference: &RecoveryRef,
@@ -901,7 +913,7 @@ impl EventLog {
                     outcome,
                     preencoded: None,
                     cleanup,
-                    custody,
+                    _custody: custody,
                     dispatch: claim.dispatch.clone(),
                 },
                 self.commits.notice(),
@@ -941,7 +953,7 @@ impl EventLog {
                     reference: claim.reference.clone(),
                     cleanup,
                     authority: CleanupAuthority::Claim {
-                        custody,
+                        _custody: custody,
                         dispatch: claim.dispatch.clone(),
                     },
                 },
@@ -1024,8 +1036,22 @@ enum PreparedDispatch {
         reference: RecoveryRef,
         owner: Arc<RootOwner>,
         dispatch: Arc<DispatchState>,
+        registered: bool,
     },
     Existing(OperationObservation),
+}
+impl Drop for PreparedDispatch {
+    fn drop(&mut self) {
+        if let Self::New {
+            dispatch,
+            registered,
+            ..
+        } = self
+            && *registered
+        {
+            dispatch.live.unregister_uncommitted(dispatch);
+        }
+    }
 }
 
 #[expect(
@@ -1034,11 +1060,11 @@ enum PreparedDispatch {
 )]
 fn execute_dispatch(
     connection: &Connection,
-    request: OperationRequest<RecoveryContract>,
+    request: &OperationRequest<RecoveryContract>,
     reference: RecoveryRef,
-    contract_json: Arc<str>,
+    contract_json: &str,
     request_json: &str,
-    encoded_request: Option<(Vec<u8>, i64)>,
+    encoded_request: Option<&(Vec<u8>, i64)>,
     owner: Arc<RootOwner>,
     dispatch: Arc<DispatchState>,
 ) -> Result<(PreparedDispatch, bool), StoreError> {
@@ -1069,7 +1095,7 @@ fn execute_dispatch(
             ])?;
     }
     let (req_bytes, req_enc) = match encoded_request {
-        Some((payload, encoding)) => (std::borrow::Cow::Owned(payload), encoding),
+        Some((payload, encoding)) => (std::borrow::Cow::Borrowed(payload.as_slice()), *encoding),
         None => {
             let enc = crate::content::encode(request_json.as_bytes())?;
             (enc.payload, enc.encoding)
@@ -1099,26 +1125,29 @@ fn execute_dispatch(
             reference,
             owner,
             dispatch,
+            registered: true,
         },
         true,
     ))
 }
 
-fn finish_dispatch(prepared: PreparedDispatch) -> Dispatch {
-    match prepared {
+fn finish_dispatch(mut prepared: PreparedDispatch) -> Dispatch {
+    match &mut prepared {
         PreparedDispatch::New {
             reference,
             owner,
             dispatch,
+            registered,
         } => {
+            *registered = false;
             dispatch.status.lock().unwrap().handler = HandlerStart::Pending;
             Dispatch::New(DispatchClaim {
-                reference,
-                owner: Arc::downgrade(&owner),
-                dispatch,
+                reference: reference.clone(),
+                owner: Arc::downgrade(owner),
+                dispatch: dispatch.clone(),
             })
         }
-        PreparedDispatch::Existing(observation) => Dispatch::Existing(observation),
+        PreparedDispatch::Existing(observation) => Dispatch::Existing(observation.clone()),
     }
 }
 
@@ -1132,27 +1161,18 @@ impl crate::writeback::Statement for WriteDispatch {
         Ok(self)
     }
     fn execute(
-        self,
+        &self,
         connection: &Connection,
     ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
-        let Self {
-            request,
-            reference,
-            contract_json,
-            request_json,
-            encoded_request,
-            owner,
-            dispatch,
-        } = self;
         let (prepared, changed) = execute_dispatch(
             connection,
-            request,
-            reference,
-            contract_json,
-            &request_json,
-            encoded_request,
-            owner,
-            dispatch,
+            &self.request,
+            self.reference.clone(),
+            &self.contract_json,
+            &self.request_json,
+            self.encoded_request.as_ref(),
+            self.owner.clone(),
+            self.dispatch.clone(),
         )?;
         Ok(crate::writeback::Prepared {
             value: DispatchValue(prepared),
@@ -1210,51 +1230,35 @@ impl crate::writeback::Statement for WriteIntentAndDispatch {
         Ok(self)
     }
     fn execute(
-        self,
+        &self,
         connection: &Connection,
     ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
-        let Self {
-            domain,
-            caller,
-            consumer,
-            recovery,
-            encoded_reference,
-            encoded_recovery,
-            preencoded_intent,
-            request,
-            reference,
-            contract_json,
-            request_json,
-            encoded_request,
-            owner,
-            dispatch,
-        } = self;
         let (intent, intent_changed) = super::intents::execute_intent(
             connection,
-            &domain,
-            caller,
-            consumer,
-            reference.clone(),
-            recovery,
-            &encoded_reference,
-            &encoded_recovery,
-            preencoded_intent,
+            &self.domain,
+            self.caller.clone(),
+            self.consumer.clone(),
+            self.reference.clone(),
+            self.recovery.clone(),
+            &self.encoded_reference,
+            &self.encoded_recovery,
+            self.preencoded_intent.as_ref(),
         )?;
         let (prepared_dispatch, dispatch_changed) = execute_dispatch(
             connection,
-            request,
-            reference,
-            contract_json,
-            &request_json,
-            encoded_request,
-            owner.clone(),
-            dispatch,
+            &self.request,
+            self.reference.clone(),
+            &self.contract_json,
+            &self.request_json,
+            self.encoded_request.as_ref(),
+            self.owner.clone(),
+            self.dispatch.clone(),
         )?;
         let changed = intent_changed || dispatch_changed;
         Ok(crate::writeback::Prepared {
             value: IntentAndDispatchValue {
                 intent,
-                intent_owner: owner,
+                intent_owner: self.owner.clone(),
                 dispatch: prepared_dispatch,
             },
             changed,
@@ -1314,12 +1318,12 @@ impl StatementCompletion {
             }
         }
     }
-    pub(crate) fn returned(self, result: OperationResult) -> WriteOutcome {
+    pub(crate) fn returned(&self, result: OperationResult) -> WriteOutcome {
         WriteOutcome {
-            reference: self.reference,
+            reference: self.reference.clone(),
             outcome: OperationOutcome::Returned { result },
             preencoded: None,
-            authority: OutcomeAuthority::Claim(self.dispatch),
+            authority: OutcomeAuthority::Claim(self.dispatch.clone()),
         }
     }
 }
@@ -1349,7 +1353,7 @@ fn preencode_outcome(outcome: &OperationOutcome) -> Result<Option<PreencodedRetu
 fn encode_stored_outcome(
     connection: &Connection,
     outcome: &OperationOutcome,
-    preencoded: Option<PreencodedReturned>,
+    preencoded: Option<&PreencodedReturned>,
 ) -> Result<(StoredOutcome, Option<i64>), StoreError> {
     match outcome {
         OperationOutcome::Unresolved => unreachable!("checked update"),
@@ -1377,7 +1381,7 @@ fn encode_stored_outcome(
 fn store_returned_content(
     connection: &Connection,
     result: &OperationResult,
-    preencoded: Option<PreencodedReturned>,
+    preencoded: Option<&PreencodedReturned>,
 ) -> Result<i64, StoreError> {
     if let Some(pre) = preencoded {
         crate::content::put_encoded(
@@ -1421,27 +1425,32 @@ impl crate::writeback::Statement for WriteOutcome {
         self.preencoded = preencode_outcome(&self.outcome)?;
         Ok(self)
     }
+    fn allows_optimistic_batch(&self) -> bool {
+        // Provider authority calls live.returned() which closes dispatch admission
+        // in memory before COMMIT and cannot be rolled back on peer conflict.
+        matches!(self.authority, OutcomeAuthority::Claim(_))
+    }
     fn execute(
-        self,
+        &self,
         connection: &Connection,
     ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
         let mut observation = read(connection, &self.reference)?
             .ok_or_else(|| invalid("original dispatch missing"))?
             .observation;
         let changed = advance_outcome(&observation.outcome, &self.outcome)?;
-        let dispatch = match self.authority {
-            OutcomeAuthority::Claim(dispatch) => Some(dispatch),
+        let dispatch = match &self.authority {
+            OutcomeAuthority::Claim(dispatch) => Some(dispatch.clone()),
             OutcomeAuthority::Provider(live) => {
                 live.returned(&self.reference, &observation.outcome)?
             }
         };
         if changed {
             let (stored, value) =
-                encode_stored_outcome(connection, &self.outcome, self.preencoded)?;
+                encode_stored_outcome(connection, &self.outcome, self.preencoded.as_ref())?;
             connection
                 .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=? WHERE deployment=? AND namespace=? AND operation=?")?
                 .execute(params![serde_json::to_string(&stored)?, value, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
-            observation.outcome = self.outcome;
+            observation.outcome = self.outcome.clone();
         }
         Ok(crate::writeback::Prepared {
             value: OutcomeValue {
@@ -1495,47 +1504,47 @@ pub(crate) struct WriteCleanup {
 }
 enum CleanupAuthority {
     Claim {
-        custody: CleanupCustody,
+        // Retained on self inside writeback::State::Prepared until Pending::finish
+        // drops the statement after COMMIT (and kept intact across optimistic retry).
+        _custody: CleanupCustody,
         dispatch: Arc<DispatchState>,
     },
     Provider(Arc<LiveOperations>),
 }
 pub(crate) struct CleanupValue {
     observation: OperationObservation,
-    _custody: CleanupCustody,
     _dispatch: Option<Arc<DispatchState>>,
 }
 impl crate::writeback::Statement for WriteCleanup {
     type Value = CleanupValue;
     type Output = OperationObservation;
     fn execute(
-        self,
+        &self,
         connection: &Connection,
     ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
         let mut observation = read(connection, &self.reference)?
             .ok_or_else(|| invalid("original dispatch missing"))?
             .observation;
         let changed = advance_cleanup(&observation.cleanup, &self.cleanup)?;
-        let (custody, dispatch) = match self.authority {
-            CleanupAuthority::Claim { custody, dispatch } => (custody, Some(dispatch)),
+        let dispatch = match &self.authority {
+            CleanupAuthority::Claim { dispatch, .. } => Some(dispatch.clone()),
             CleanupAuthority::Provider(live) => {
                 live.cleanup(
                     &self.reference,
                     matches!(self.cleanup, OperationCleanup::Confirmed),
                 )?;
-                (CleanupCustody(None), None)
+                None
             }
         };
         if changed {
             connection
                 .prepare_cached("UPDATE application_operations SET cleanup_json=? WHERE deployment=? AND namespace=? AND operation=?")?
                 .execute(params![serde_json::to_string(&self.cleanup)?, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
-            observation.cleanup = self.cleanup;
+            observation.cleanup = self.cleanup.clone();
         }
         Ok(crate::writeback::Prepared {
             value: CleanupValue {
                 observation,
-                _custody: custody,
                 _dispatch: dispatch,
             },
             changed,
@@ -1558,7 +1567,9 @@ pub(crate) struct WriteOutcomeAndCleanup {
     outcome: OperationOutcome,
     preencoded: Option<PreencodedReturned>,
     cleanup: OperationCleanup,
-    custody: CleanupCustody,
+    // Retained on self inside writeback::State::Prepared until Pending::finish
+    // drops the statement after COMMIT (and kept intact across optimistic retry).
+    _custody: CleanupCustody,
     dispatch: Arc<DispatchState>,
 }
 impl crate::writeback::Statement for WriteOutcomeAndCleanup {
@@ -1573,7 +1584,7 @@ impl crate::writeback::Statement for WriteOutcomeAndCleanup {
         Ok(self)
     }
     fn execute(
-        self,
+        &self,
         connection: &Connection,
     ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
         let mut observation = read(connection, &self.reference)?
@@ -1583,7 +1594,7 @@ impl crate::writeback::Statement for WriteOutcomeAndCleanup {
         let cleanup_changed = advance_cleanup(&observation.cleanup, &self.cleanup)?;
         if outcome_changed {
             let (stored, value) =
-                encode_stored_outcome(connection, &self.outcome, self.preencoded)?;
+                encode_stored_outcome(connection, &self.outcome, self.preencoded.as_ref())?;
             if cleanup_changed {
                 connection
                     .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=?, cleanup_json=? WHERE deployment=? AND namespace=? AND operation=?")?
@@ -1595,7 +1606,7 @@ impl crate::writeback::Statement for WriteOutcomeAndCleanup {
                         serde_json::to_string(&self.reference.namespace)?,
                         self.reference.operation.to_string(),
                     ])?;
-                observation.cleanup = self.cleanup;
+                observation.cleanup = self.cleanup.clone();
             } else {
                 connection
                     .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=? WHERE deployment=? AND namespace=? AND operation=?")?
@@ -1607,7 +1618,7 @@ impl crate::writeback::Statement for WriteOutcomeAndCleanup {
                         self.reference.operation.to_string(),
                     ])?;
             }
-            observation.outcome = self.outcome;
+            observation.outcome = self.outcome.clone();
         } else if cleanup_changed {
             connection
                 .prepare_cached("UPDATE application_operations SET cleanup_json=? WHERE deployment=? AND namespace=? AND operation=?")?
@@ -1617,13 +1628,12 @@ impl crate::writeback::Statement for WriteOutcomeAndCleanup {
                     serde_json::to_string(&self.reference.namespace)?,
                     self.reference.operation.to_string(),
                 ])?;
-            observation.cleanup = self.cleanup;
+            observation.cleanup = self.cleanup.clone();
         }
         Ok(crate::writeback::Prepared {
             value: CleanupValue {
                 observation,
-                _custody: self.custody,
-                _dispatch: Some(self.dispatch),
+                _dispatch: Some(self.dispatch.clone()),
             },
             changed: outcome_changed || cleanup_changed,
             notification: crate::writeback::Notification::METADATA,

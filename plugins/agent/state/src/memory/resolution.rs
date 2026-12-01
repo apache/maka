@@ -613,19 +613,19 @@ impl Statement for ExtractionCommit {
         (self.verify_project)()?;
         Ok(self)
     }
-    fn execute(mut self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.guard.check_scope(c)?;
         if self.revoked() {
             return Ok(Self::retryable());
         }
-        match self.plan.take() {
+        match &self.plan {
             Some(plan)
                 if plan.writes.len() == self.grants.len()
                     && plan.scope.namespace == self.guard.destination.namespace
                     && plan.scope.location == self.guard.destination.location
                     && self.guard.destination_revision == Some(plan.snapshot.revision) =>
             {
-                plan.execute_authorized(c, Some(&self))
+                plan.execute_authorized(c, Some(self))
             }
             None if self.grants.is_empty() => Ok(Prepared {
                 value: MemoryBatchResult::Committed {
@@ -648,7 +648,7 @@ impl Statement for ExtractionCommit {
 impl Statement for Commit {
     type Value = MemoryBatchResult;
     type Output = MemoryBatchResult;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.execute_authorized(c, None)
     }
     fn committed(value: Self::Value) -> Self::Output {
@@ -660,7 +660,7 @@ impl Statement for Commit {
 }
 impl Commit {
     fn execute_authorized(
-        self,
+        &self,
         c: &Connection,
         extraction: Option<&ExtractionCommit>,
     ) -> Result<Prepared<MemoryBatchResult>, StoreError> {
@@ -1336,7 +1336,7 @@ pub struct SingleCommit(pub Commit);
 impl Statement for SingleCommit {
     type Value = MemoryResult;
     type Output = MemoryResult;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let result = self.0.execute(c)?;
         let value = match result.value {
             MemoryBatchResult::Retryable { reason } => MemoryResult::Retryable { reason },

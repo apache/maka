@@ -70,7 +70,7 @@ struct SeedSession(String, maka_sandbox::workspace::PermissionBasis);
 impl Statement for SeedSession {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         let binding = self.1.binding;
         c.execute(
             "INSERT OR IGNORE INTO workspace_bindings(id,owner_scope,selection_digest,workspace_json,permission_epoch,metadata_epoch) VALUES(?,'scope','digest','{}',?,0)",
@@ -105,7 +105,7 @@ struct BumpPermissionEpoch(Uuid);
 impl Statement for BumpPermissionEpoch {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         c.execute(
             "UPDATE workspace_bindings SET permission_epoch = permission_epoch + 1 WHERE id=?",
             [self.0.to_string()],
@@ -1176,7 +1176,7 @@ async fn narrow_child_admission_enforces_stop_quarantine_finish_takeover_approva
             type Value = ();
             type Output = ();
             fn execute(
-                self,
+                &self,
                 c: &rusqlite::Connection,
             ) -> Result<maka_event_log::writeback::Prepared<()>, StoreError> {
                 let raw: String = c.query_row(
@@ -1260,7 +1260,7 @@ async fn narrow_child_admission_enforces_stop_quarantine_finish_takeover_approva
             type Value = ();
             type Output = ();
             fn execute(
-                self,
+                &self,
                 c: &rusqlite::Connection,
             ) -> Result<maka_event_log::writeback::Prepared<()>, StoreError> {
                 c.execute(
