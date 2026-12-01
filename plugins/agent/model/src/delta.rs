@@ -22,6 +22,29 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::OwnedSemaphorePermit;
 
+const DELTA_JSON_LIMIT: usize = 8 * 1024;
+
+/// Returns true iff JSON-encoding `text` as a quoted string exceeds 8 KiB.
+pub(crate) fn tool_input_exceeds_limit(text: &str) -> bool {
+    // Even if every byte were an ASCII control character (6 JSON bytes),
+    // strings up to (8192 - 2) / 6 = 1365 bytes cannot exceed the limit.
+    if text.len() <= (DELTA_JSON_LIMIT - 2) / 6 {
+        return false;
+    }
+    let mut encoded = 2usize;
+    for &byte in text.as_bytes() {
+        encoded += match byte {
+            b'"' | b'\\' | 0x08 | b'\t' | b'\n' | 0x0c | b'\r' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+        if encoded > DELTA_JSON_LIMIT {
+            return true;
+        }
+    }
+    false
+}
+
 /// Bound individual journal observations independently of provider chunk sizes.
 /// Splitting is linear and retains provider metadata once, on the first chunk.
 pub(crate) enum DeltaKind {

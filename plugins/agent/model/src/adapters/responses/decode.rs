@@ -119,27 +119,47 @@ impl Decoder {
         self.push_with_terminal_usage(value, |_| {})
     }
 
+    pub fn push_str_with_terminal_usage(
+        &mut self,
+        frame: &str,
+        observe_terminal_usage: impl FnOnce(ModelUsage),
+    ) -> Result<Vec<ModelEvent>> {
+        if !frame.contains("\"compaction\"")
+            && let Some(events) = self.inner.try_push_delta_str(frame)?
+        {
+            self.observed_output = self.inner.observed_output || self.compaction.is_some();
+            self.replay_safe = self.inner.replay_safe && self.compaction.is_none();
+            return Ok(events
+                .into_iter()
+                .map(|event| self.project(event))
+                .collect());
+        }
+        let value: Value = serde_json::from_str(frame)
+            .map_err(|_| super::Error::Invalid("invalid Responses JSON".into()))?;
+        self.push_with_terminal_usage(value, observe_terminal_usage)
+    }
+
     pub fn push_with_terminal_usage(
         &mut self,
         mut value: Value,
         observe_terminal_usage: impl FnOnce(ModelUsage),
     ) -> Result<Vec<ModelEvent>> {
-        let event_type = value["type"].as_str().unwrap_or_default().to_owned();
+        let is_done = value["type"].as_str() == Some("response.output_item.done");
+        let is_completed = value["type"].as_str() == Some("response.completed");
+        let is_incomplete = value["type"].as_str() == Some("response.incomplete");
+        let is_added = value["type"].as_str() == Some("response.output_item.added");
         if value["item"]["type"] == "compaction" {
             if !self.native_compaction {
                 return Err(super::Error::Invalid(
                     "unexpected native compaction output".into(),
                 ));
             }
-            if event_type == "response.output_item.done" {
+            if is_done {
                 self.accept_compaction(value["item"].take(), false)?;
             }
             return Ok(vec![]);
         }
-        if matches!(
-            event_type.as_str(),
-            "response.completed" | "response.incomplete"
-        ) {
+        if is_completed || is_incomplete {
             if let Some(items) = value
                 .get_mut("response")
                 .and_then(|response| response.get_mut("output"))
@@ -161,7 +181,7 @@ impl Decoder {
                 items.retain(|item| item["type"] != "compaction");
             }
             if self.native_compaction
-                && (event_type != "response.completed"
+                && (!is_completed
                     || self.compaction.is_none()
                     || value["response"]["id"].as_str().is_none_or(str::is_empty))
             {
@@ -170,7 +190,7 @@ impl Decoder {
                 ));
             }
         }
-        let live_item = event_type == "response.output_item.added"
+        let live_item = is_added
             && !matches!(
                 value["item"]["status"].as_str(),
                 Some("completed" | "failed" | "incomplete")

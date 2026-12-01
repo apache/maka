@@ -272,7 +272,7 @@ pub struct AttemptWriter {
     item_acceptance: bool,
     builder: StepBuilder,
     identities: Vec<PartIdentity>,
-    input_starts: Vec<(String, SystemTime)>,
+    input_starts: Vec<(String, String, SystemTime)>,
     recorded: HashMap<u64, PartReceipt>,
     revision: u64,
     depends_on: u64,
@@ -379,7 +379,11 @@ impl AttemptWriter {
             });
         }
         if let Some(id) = input_started {
-            self.input_starts.push((id, observed_at));
+            let message_id = tool_use_id(
+                self.binding.execution.run_id,
+                &format!("{}:{id}", self.binding.attempt_id),
+            );
+            self.input_starts.push((id, message_id, observed_at));
         }
         let mut observations = Vec::new();
         let mut emitted_part = false;
@@ -455,7 +459,7 @@ impl AttemptWriter {
             && let ModelPart::ToolCall { call } = part.as_ref()
         {
             let id = call.id.clone();
-            self.input_starts.retain(|(pending, _)| pending != &id);
+            self.input_starts.retain(|(pending, _, _)| pending != &id);
             self.builder.tool_inputs.remove(&id);
         }
         self.fenced(receipt.sequence);
@@ -471,14 +475,11 @@ impl AttemptWriter {
     fn tool_inputs(&self) -> Vec<ToolInputView> {
         self.input_starts
             .iter()
-            .filter_map(|(id, started_at)| {
+            .filter_map(|(id, message_id, started_at)| {
                 let input = self.builder.tool_inputs.get(id)?;
                 Some(ToolInputView {
                     id: id.clone(),
-                    message_id: tool_use_id(
-                        self.binding.execution.run_id,
-                        &format!("{}:{id}", self.binding.attempt_id),
-                    ),
+                    message_id: message_id.clone(),
                     started_at: *started_at,
                     name: input.name.clone(),
                     provider_executed: input.provider_executed,

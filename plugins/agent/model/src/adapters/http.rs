@@ -625,6 +625,75 @@ async fn dispatch(
     Err(cause)
 }
 
+const COALESCE_DELTA_BYTES: usize = 4 * 1024;
+
+fn try_coalesce_delta(
+    pending: &mut Option<maka_agent_facts::model::ModelEvent>,
+    next: maka_agent_facts::model::ModelEvent,
+) -> Option<maka_agent_facts::model::ModelEvent> {
+    use maka_agent_facts::model::ModelEvent;
+    match (pending.as_mut(), &next) {
+        (
+            Some(ModelEvent::ToolInputDelta {
+                id: prev_id,
+                text: prev_text,
+            }),
+            ModelEvent::ToolInputDelta { id, text },
+        ) if prev_id == id && prev_text.len() + text.len() <= COALESCE_DELTA_BYTES => {
+            prev_text.push_str(text);
+            return None;
+        }
+        (
+            Some(ModelEvent::PartDelta {
+                id: prev_id,
+                text: prev_text,
+                provider_options: None,
+            }),
+            ModelEvent::PartDelta {
+                id,
+                text,
+                provider_options: None,
+            },
+        ) if prev_id == id && prev_text.len() + text.len() <= COALESCE_DELTA_BYTES => {
+            prev_text.push_str(text);
+            return None;
+        }
+        _ => {}
+    }
+    let is_coalescable = matches!(
+        &next,
+        ModelEvent::ToolInputDelta { .. }
+            | ModelEvent::PartDelta {
+                provider_options: None,
+                ..
+            }
+    );
+    if is_coalescable {
+        pending.replace(next)
+    } else {
+        Some(next)
+    }
+}
+
+async fn emit_one(
+    event: maka_agent_facts::model::ModelEvent,
+    context: &Context,
+    shared: &Shared,
+) -> Result<(), ModelError> {
+    let size = budget::reservation(&event, OUTPUT_WINDOW)?;
+    let reservation = tokio::select! {
+        biased;
+        _ = context.cancellation.cancelled() => return Err(ModelError::Cancelled),
+        result = shared.output.clone().acquire_many_owned(size) => result.map_err(|_| ModelError::Cancelled)?,
+    };
+    tokio::select! {
+        biased;
+        _ = context.cancellation.cancelled() => return Err(ModelError::Cancelled),
+        result = context.events.emit(Emission { event, reservation: Some(Arc::new(reservation)) }) => result?,
+    }
+    Ok(())
+}
+
 async fn emit(
     decoder: &Decoder,
     mut decoded: Vec<Event>,
@@ -636,23 +705,39 @@ async fn emit(
         context.events.observe_terminal_usage(usage);
     }
     decoder.resolve(&mut decoded, &context.cancellation).await?;
+    let mut pending = None;
     for event in decoded {
-        if let Some(event) = events.push(event)? {
-            let size = budget::reservation(&event, OUTPUT_WINDOW)?;
-            let reservation = tokio::select! {
-                biased;
-                _ = context.cancellation.cancelled() => return Err(ModelError::Cancelled),
-                result = shared.output.clone().acquire_many_owned(size) => result.map_err(|_| ModelError::Cancelled)?,
-            };
-            tokio::select! {
-                biased;
-                _ = context.cancellation.cancelled() => return Err(ModelError::Cancelled),
-                result = context.events.emit(Emission { event, reservation: Some(Arc::new(reservation)) }) => result?,
+        let translated = match events.push(event) {
+            Ok(Some(event)) => event,
+            Ok(None) => continue,
+            Err(error) => {
+                if let Some(buffered) = pending.take() {
+                    emit_one(buffered, context, shared).await?;
+                }
+                return Err(error);
             }
+        };
+        if let Some(ready) = try_coalesce_delta(&mut pending, translated) {
+            if let Some(buffered) = pending.take()
+                && !matches!(
+                    &ready,
+                    maka_agent_facts::model::ModelEvent::ToolInputDelta { .. }
+                        | maka_agent_facts::model::ModelEvent::PartDelta {
+                            provider_options: None,
+                            ..
+                        }
+                )
+            {
+                emit_one(buffered, context, shared).await?;
+            }
+            emit_one(ready, context, shared).await?;
         }
         if events.finished {
             break;
         }
+    }
+    if let Some(buffered) = pending.take() {
+        emit_one(buffered, context, shared).await?;
     }
     Ok(())
 }

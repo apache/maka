@@ -299,7 +299,7 @@ impl ModelStream {
                 Ok(Some(Emission {
                     event: ModelEvent::ToolInputDelta { id, text },
                     reservation,
-                })) if !text.is_empty() => {
+                })) if delta::tool_input_exceeds_limit(&text) => {
                     self.pending_delta = Some(delta::PendingDelta::new(
                         id,
                         text,

@@ -120,15 +120,53 @@ async fn request_http(
         Err(ModelError::Cancelled)
     }
 }
-async fn emit(
+const COALESCE_DELTA_BYTES: usize = 4 * 1024;
+
+fn push_coalesced_event(
+    out: &mut Vec<maka_agent_facts::model::ModelEvent>,
+    next: maka_agent_facts::model::ModelEvent,
+) {
+    use maka_agent_facts::model::ModelEvent;
+    match (out.last_mut(), &next) {
+        (
+            Some(ModelEvent::ToolInputDelta {
+                id: prev_id,
+                text: prev_text,
+            }),
+            ModelEvent::ToolInputDelta { id, text },
+        ) if prev_id == id && prev_text.len() + text.len() <= COALESCE_DELTA_BYTES => {
+            prev_text.push_str(text);
+            return;
+        }
+        (
+            Some(ModelEvent::PartDelta {
+                id: prev_id,
+                text: prev_text,
+                provider_options: None,
+            }),
+            ModelEvent::PartDelta {
+                id,
+                text,
+                provider_options: None,
+            },
+        ) if prev_id == id && prev_text.len() + text.len() <= COALESCE_DELTA_BYTES => {
+            prev_text.push_str(text);
+            return;
+        }
+        _ => {}
+    }
+    out.push(next);
+}
+
+async fn emit_str(
     decoder: &mut Decoder,
-    value: Value,
+    frame: &str,
     quota_scope: QuotaScope,
     sender: &Arc<dyn Events>,
     cancellation: &CancellationToken,
 ) -> Result<(), ModelError> {
     for event in decoder
-        .push_with_terminal_usage(value, |usage| sender.observe_terminal_usage(usage))
+        .push_str_with_terminal_usage(frame, |usage| sender.observe_terminal_usage(usage))
         .map_err(|error| failure(error, quota_scope))?
     {
         tokio::select! {
@@ -215,10 +253,7 @@ async fn run(
                     })?
                 {
                     sender.progress();
-                    let value = serde_json::from_str(&frame).map_err(|_| {
-                        ModelError::Adapter("invalid Responses WebSocket JSON".into())
-                    })?;
-                    emit(&mut decoder, value, quota_scope, &sender, &cancellation).await?;
+                    emit_str(&mut decoder, &frame, quota_scope, &sender, &cancellation).await?;
                 }
                 return decoder.end().map_err(|error| failure(error, quota_scope));
             }
@@ -390,17 +425,38 @@ async fn read_response(
             other => ModelError::Adapter(other.to_string()),
         })?
     {
-        for byte in chunk {
-            if let Some(value) = sse
-                .push(byte)
-                .map_err(|error| failure(error.into(), quota_scope))?
-            {
-                received_event = true;
-                emit(decoder, value, quota_scope, sender, cancellation).await?;
-                if decoder.finished() {
-                    return Ok(());
+        let mut batch = Vec::new();
+        let mut decode_err: Option<ModelError> = None;
+        sse.push_each_raw(&chunk, |record| {
+            received_event = true;
+            match decoder.push_str_with_terminal_usage(record, |usage| {
+                sender.observe_terminal_usage(usage);
+            }) {
+                Ok(events) => {
+                    for event in events {
+                        push_coalesced_event(&mut batch, event);
+                    }
+                    Ok(!decoder.finished())
+                }
+                Err(error) => {
+                    decode_err = Some(failure(error, quota_scope));
+                    Ok(false)
                 }
             }
+        })
+        .map_err(|error| failure(error.into(), quota_scope))?;
+        for event in batch {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(ModelError::Cancelled),
+                result = sender.emit(event.into()) => result?,
+            }
+        }
+        if let Some(error) = decode_err {
+            return Err(error);
+        }
+        if decoder.finished() {
+            return Ok(());
         }
     }
     if content_type.is_none() && !received_event {
