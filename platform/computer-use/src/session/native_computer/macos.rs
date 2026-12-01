@@ -409,6 +409,7 @@ impl Session {
                     invocation.session(),
                     cancellation,
                     language,
+                    invocation,
                 )
                 .await?;
             }

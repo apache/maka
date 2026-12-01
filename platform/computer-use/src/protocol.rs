@@ -110,7 +110,6 @@ pub enum Command {
     NativeComputer {
         call: NativeComputerCall,
     },
-    Documentation,
     ReadDocumentation {
         name: String,
     },

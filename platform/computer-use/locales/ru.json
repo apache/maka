@@ -114,6 +114,7 @@
     "closed": "\nЭтот REPL закрыт. Вызовите cua_reset и привяжите цели заново. Отправленный ввод уже мог сработать.",
     "inactive": "Сессия Computer Use неактивна. Вызовите cua_reset и привяжите цели заново.",
     "javascript_error": "Ошибка JavaScript в Cua: {message}",
+    "more_topics": "Дополнительные темы через {call}: {topics}",
     "partial_observations": "\nНаблюдения, выведенные до сбоя (действия уже могли завершиться):\n",
     "reset": "REPL Computer Use сброшен. Привяжите цели заново."
   }

@@ -114,6 +114,7 @@
     "closed": "\n此 REPL 已关闭。请调用 cua_reset 并重新绑定目标。已派发的输入可能已经生效。",
     "inactive": "Computer Use 会话已失效。请调用 cua_reset 并重新绑定目标。",
     "javascript_error": "Cua JavaScript 错误：{message}",
+    "more_topics": "更多主题请调用 {call}：{topics}",
     "partial_observations": "\n失败前输出的观察（操作可能已经完成）：\n",
     "reset": "Computer Use REPL 已重置。请重新绑定目标。"
   }

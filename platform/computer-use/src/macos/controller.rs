@@ -1017,6 +1017,121 @@ impl Window {
             _ => Err(unexpected()),
         }
     }
+
+    pub(crate) async fn attach_focus(
+        &self,
+        epoch: NativeEpochId,
+        authority: Arc<dyn crate::NativeMonitorAuthority>,
+    ) -> Result<Arc<super::focus::Resource>, ToolError> {
+        self.controller.attach_focus(epoch, authority).await
+    }
+
+    pub(crate) async fn element_click(
+        &self,
+        input: super::page_scroll::element_click::ElementInput,
+        cancellation: CancellationToken,
+        focus: Arc<super::focus::Resource>,
+        cursor: crate::cursor::Spec,
+        native: Arc<tokio::sync::Mutex<crate::driver::Driver>>,
+    ) -> Result<(), ToolError> {
+        run_element_click(
+            self.controller.clone(),
+            self.slot,
+            input,
+            cancellation,
+            focus,
+            cursor,
+            native,
+        )
+        .await
+    }
+}
+
+async fn run_element_click(
+    controller: Controller,
+    slot: u64,
+    input: super::page_scroll::element_click::ElementInput,
+    cancellation: CancellationToken,
+    focus: Arc<super::focus::Resource>,
+    cursor: crate::cursor::Spec,
+    native: Arc<tokio::sync::Mutex<crate::driver::Driver>>,
+) -> Result<(), ToolError> {
+    let task = tokio::spawn(async move {
+        let mut step = match controller
+            .request(Command::BeginElementClick {
+                slot,
+                input,
+                cancellation: cancellation.clone(),
+                focus: focus.clone(),
+            })
+            .await?
+        {
+            Response::ElementClick(step) => step,
+            _ => return Err(unexpected()),
+        };
+        let token = match &step {
+            ElementClickStep::NeedQuery { token, .. } | ElementClickStep::Ready { token, .. } => {
+                *token
+            }
+        };
+        let mut mutation_started = false;
+        let result: Result<(), ToolError> = async {
+            loop {
+                match step {
+                    ElementClickStep::NeedQuery { token: current, query, mutation_started: started } => {
+                        if current != token { return Err(unexpected()); }
+                        mutation_started |= started;
+                        super::mouse::check_admission(&focus, &cancellation)?;
+                        let pending = { native.lock().await.cursors.mac_metadata(query) };
+                        let observation = pending.await?;
+                        step = match controller.request(Command::AdvanceElementClick { token, observation }).await? {
+                            Response::ElementClick(step) => step,
+                            _ => return Err(unexpected()),
+                        };
+                    }
+                    ElementClickStep::Ready { token: current, point, window_id, mutation_started: started } => {
+                        if current != token { return Err(unexpected()); }
+                        mutation_started |= started;
+                        super::mouse::check_admission(&focus, &cancellation)?;
+                        if cursor.enabled && let Some(point) = point {
+                            let pending = { native.lock().await.cursors.update(
+                                &cursor, Some(point), cursor_overlay::CursorAction::Click, Some(u64::from(window_id)),
+                            ) };
+                            let state = pending.await?;
+                            if !state.visible || state.renderer_pid.is_none() || state.requested_position != Some(point) {
+                                return Err(failed("native cursor renderer did not acknowledge the element click position"));
+                            }
+                        }
+                        return controller.request(Command::FinishElementClick { token }).await.and_then(unit);
+                    }
+                }
+            }
+        }.await;
+        let result = result.map_err(|error| {
+            if mutation_started
+                && !matches!(
+                    error,
+                    ToolError::CleanupUnconfirmed(_) | ToolError::OutcomeUnknown(_)
+                )
+            {
+                super::mouse::unknown(error)
+            } else {
+                error
+            }
+        });
+        match controller
+            .retire(Command::CancelElementClick { token })
+            .await
+        {
+            Ok(()) => result,
+            Err(cleanup) => Err(cleanup_error(match result {
+                Ok(()) => format!("native element click retirement: {cleanup}"),
+                Err(error) => format!("{error}; native element click retirement: {cleanup}"),
+            })),
+        }
+    });
+    task.await
+        .map_err(|error| cleanup_error(format!("native element click custodian failed: {error}")))?
 }
 
 impl Application {
@@ -1028,85 +1143,16 @@ impl Application {
         cursor: crate::cursor::Spec,
         native: Arc<tokio::sync::Mutex<crate::driver::Driver>>,
     ) -> Result<(), ToolError> {
-        let application = self.clone();
-        let task = tokio::spawn(async move {
-            let mut step = match application
-                .controller
-                .request(Command::BeginElementClick {
-                    slot: application.slot,
-                    input,
-                    cancellation: cancellation.clone(),
-                    focus: focus.clone(),
-                })
-                .await?
-            {
-                Response::ElementClick(step) => step,
-                _ => return Err(unexpected()),
-            };
-            let token = match &step {
-                ElementClickStep::NeedQuery { token, .. }
-                | ElementClickStep::Ready { token, .. } => *token,
-            };
-            let mut mutation_started = false;
-            let result: Result<(), ToolError> = async {
-                loop {
-                    match step {
-                        ElementClickStep::NeedQuery { token: current, query, mutation_started: started } => {
-                            if current != token { return Err(unexpected()); }
-                            mutation_started |= started;
-                            super::mouse::check_admission(&focus, &cancellation)?;
-                            let pending = { native.lock().await.cursors.mac_metadata(query) };
-                            let observation = pending.await?;
-                            step = match application.controller.request(Command::AdvanceElementClick { token, observation }).await? {
-                                Response::ElementClick(step) => step,
-                                _ => return Err(unexpected()),
-                            };
-                        }
-                        ElementClickStep::Ready { token: current, point, window_id, mutation_started: started } => {
-                            if current != token { return Err(unexpected()); }
-                            mutation_started |= started;
-                            super::mouse::check_admission(&focus, &cancellation)?;
-                            if cursor.enabled && let Some(point) = point {
-                                let pending = { native.lock().await.cursors.update(
-                                    &cursor, Some(point), cursor_overlay::CursorAction::Click, Some(u64::from(window_id)),
-                                ) };
-                                let state = pending.await?;
-                                if !state.visible || state.renderer_pid.is_none() || state.requested_position != Some(point) {
-                                    return Err(failed("native cursor renderer did not acknowledge the element click position"));
-                                }
-                            }
-                            return application.controller.request(Command::FinishElementClick { token }).await.and_then(unit);
-                        }
-                    }
-                }
-            }.await;
-            let result = result.map_err(|error| {
-                if mutation_started
-                    && !matches!(
-                        error,
-                        ToolError::CleanupUnconfirmed(_) | ToolError::OutcomeUnknown(_)
-                    )
-                {
-                    super::mouse::unknown(error)
-                } else {
-                    error
-                }
-            });
-            match application
-                .controller
-                .retire(Command::CancelElementClick { token })
-                .await
-            {
-                Ok(()) => result,
-                Err(cleanup) => Err(cleanup_error(match result {
-                    Ok(()) => format!("native element click retirement: {cleanup}"),
-                    Err(error) => format!("{error}; native element click retirement: {cleanup}"),
-                })),
-            }
-        });
-        task.await.map_err(|error| {
-            cleanup_error(format!("native element click custodian failed: {error}"))
-        })?
+        run_element_click(
+            self.controller.clone(),
+            self.slot,
+            input,
+            cancellation,
+            focus,
+            cursor,
+            native,
+        )
+        .await
     }
 
     pub(crate) async fn coordinate_click(
@@ -1547,6 +1593,19 @@ impl Slot {
         match self {
             Self::Application(application) => Ok(application),
             Self::Window(_) => Err(failed("native AX window slot is not an application")),
+        }
+    }
+
+    fn element_click_target(&self) -> Result<(NativeEpochId, &Target), ToolError> {
+        match self {
+            Self::Window(window) => Ok((window.epoch, &window.target)),
+            Self::Application(application) => {
+                let target = application
+                    .observed
+                    .as_ref()
+                    .ok_or_else(|| super::server_error("AX tree unexpectedly missing."))?;
+                Ok((application.epoch, target))
+            }
         }
     }
 }
@@ -2071,16 +2130,11 @@ impl WorkerState {
         focus: Arc<super::focus::Resource>,
     ) -> Result<Response, ToolError> {
         let token = ResolveId(self.token()?);
-        let application = self
+        let (epoch, target) = self
             .slots
             .get(&slot)
-            .ok_or_else(|| failed("native AX application handle has retired"))?
-            .application()?;
-        let epoch = application.epoch;
-        let target = application
-            .observed
-            .as_ref()
-            .ok_or_else(|| super::server_error("AX tree unexpectedly missing."))?;
+            .ok_or_else(|| failed("native AX target handle has retired"))?
+            .element_click_target()?;
         let mut preparation = super::page_scroll::element_click::PendingClick::new(
             self.pid,
             self.generation.clone(),

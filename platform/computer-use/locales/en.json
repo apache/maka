@@ -114,6 +114,7 @@
     "closed": "\nThis REPL is closed. Call cua_reset and rebind targets. Dispatched input may already have taken effect.",
     "inactive": "Computer Use session is inactive. Call cua_reset and rebind targets.",
     "javascript_error": "Cua JavaScript error: {message}",
+    "more_topics": "More topics via {call}: {topics}",
     "partial_observations": "\nObservations emitted before failure (actions may already have completed):\n",
     "reset": "Computer Use REPL reset. Bind targets again."
   }
