@@ -244,16 +244,20 @@ pub(super) async fn synchronize(
     }
     let mut selection: Selection = serde_json::from_value(record.configuration.clone())?;
     let changes = refresh_from_plan(&mut selection, loaded.plan())?;
-    if !changes.is_empty()
-        && !store
+    if !changes.is_empty() {
+        let source = &loaded.source().reference;
+        let previous = serde_json::from_value(record.configuration.clone())?;
+        super::migrate_host_peer_grants(store, source, &previous).await?;
+        if !store
             .compare_and_set_application_launch_configuration(
-                loaded.source().reference.clone(),
+                source.clone(),
                 record.configuration,
                 serde_json::to_value(&selection)?,
             )
             .await?
-    {
-        return Err("public Host source or publication changed during startup".into());
+        {
+            return Err("public Host source or publication changed during startup".into());
+        }
     }
     Ok(selection)
 }
