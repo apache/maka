@@ -14003,12 +14003,22 @@ mod replaced_antigravity_cell_recovery {
     async fn setup_replaced_run_with_files(
         rig: &mut Rig,
         with_workspace_tools: bool,
+        runtime: &str,
+    ) -> Result<Seed, Box<dyn Error + Send + Sync>> {
+        setup_run_with_runtimes(rig, with_workspace_tools, runtime, runtime).await
+    }
+
+    async fn setup_run_with_runtimes(
+        rig: &mut Rig,
+        with_workspace_tools: bool,
+        runtime: &str,
+        enabled: &str,
     ) -> Result<Seed, Box<dyn Error + Send + Sync>> {
         let session = if with_workspace_tools {
             let base = rig.directory.path().to_path_buf();
             let boot =
                 model_recovery::bootstrap_with(&base, "http://127.0.0.1:1/v1".into(), |config| {
-                    config["external"] = json!({"runtimes": {"antigravity": true}});
+                    config["external"] = json!({"runtimes": {(enabled): true}});
                     config["permissions"]["requestPermissions"] = json!(false);
                     config["tools"] = json!([{
                         "name": "Write",
@@ -14047,7 +14057,7 @@ mod replaced_antigravity_cell_recovery {
                 .to_owned()
         } else {
             rig.start_configured(None, |config| {
-                config["external"] = json!({"runtimes": {"antigravity": true}});
+                config["external"] = json!({"runtimes": {(enabled): true}});
             })
             .await?
         };
@@ -14062,7 +14072,7 @@ mod replaced_antigravity_cell_recovery {
         let selection = Selection {
             executor: "external".into(),
             settings: Settings {
-                runtime: Some("antigravity".into()),
+                runtime: Some(runtime.into()),
                 ..Settings::default()
             },
         };
@@ -14264,7 +14274,7 @@ mod replaced_antigravity_cell_recovery {
     }
 
     async fn setup_replaced_run(rig: &mut Rig) -> Result<Seed, Box<dyn Error + Send + Sync>> {
-        setup_replaced_run_with_files(rig, false).await
+        setup_replaced_run_with_files(rig, false, "antigravity").await
     }
 
     async fn gone_vm_binding(
@@ -14352,6 +14362,339 @@ mod replaced_antigravity_cell_recovery {
             }
             physical.changed().await?;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_retires_only_after_original_cleanup() {
+        let mut rig = Rig::new().unwrap();
+        let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+            let seed = setup_replaced_run_with_files(&mut rig, false, "codex").await?;
+            let queued = call(rig.client.as_ref().unwrap(), "agent", "send", json!({
+                "sessionId": seed.session, "message": "queued successor", "delivery": "queue",
+                "backend": {"kind":"executor", "selection":{"executor":"external","settings":{"runtime":"codex"}}}
+            })).await?;
+            assert_eq!(queued["kind"], "queued", "{queued}");
+            // Recreate the persisted pending request from before the activation changed.
+            let queue = seed.owner.durable.queue();
+            let pending = queue.read(seed.session.clone()).await?;
+            let mut previous = pending.entries[0].request.clone();
+            let current_backend = previous.spec.backend.clone();
+            let BackendSpec::Executor { descriptor, .. } = &seed.spec.backend else { unreachable!() };
+            let old = ContentBlob::new(seed.owner.durable.content(seed.run, descriptor.clone()).await?);
+            previous.spec.backend = seed.spec.backend.clone();
+            queue.execute(seed.session.clone(), maka_agent_state::queue::QueueCommand {
+                id: FactId::new(), at: at(), expected_revision: pending.revision,
+                edit: maka_agent_state::queue::QueueEdit::Update { request: Box::new(previous.clone()) },
+            }, vec![old]).await?;
+            let stop = FactId::new();
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            seed.owner
+                .durable
+                .append(
+                    &seed.claim,
+                    (&head).into(),
+                    vec![
+                        Change::new(
+                            Fact::Blocked {
+                                blocker: BlockerId::new(),
+                                reason: BlockerKind::CurrentAuthorityUnavailable {
+                                    stage: AuthorityStage::BackendScope,
+                                    diagnostic: "invalid execution input: agent_executor_changed"
+                                        .into(),
+                                },
+                            },
+                            at(),
+                        ),
+                        Change {
+                            id: stop,
+                            at: at(),
+                            fact: Fact::StopRequested {
+                                requester: StopRequester::User,
+                                diagnostic: "user_requested_stop".into(),
+                            },
+                        },
+                        Change::new(Fact::StopAssessed { request: stop }, at()),
+                    ],
+                    vec![],
+                )
+                .await?;
+            drop(seed.claim);
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            assert!(head.terminal.is_none(), "original effect is still admitted");
+            let claim = seed.owner.durable.claim(seed.run).await?;
+            let (changes, blob) = close_external_parent(seed.task, seed.key)?;
+            seed.owner
+                .durable
+                .append(&claim, (&head).into(), changes, vec![blob])
+                .await?;
+            drop(claim);
+            let run = seed.run;
+            let session = seed.session;
+            let deployment = seed.spec.owner.deployment;
+            let gateway = rig.store.as_ref().unwrap().load_application(deployment).await?.unwrap().source().input.instances["client"].key;
+            drop(seed.owner);
+            let base = rig.directory.path().to_path_buf();
+            assert!(rig.finish().await.is_empty());
+            let directory = std::mem::replace(&mut rig.directory, TestDirectory::Borrowed(base.clone()));
+            rig = Rig::new()?;
+            rig.directory = directory;
+            rig.attach_host(model_recovery::root(&base, false).await?, deployment, gateway, false, None).await?;
+            let client = rig.client.as_ref().unwrap();
+            let _ = call(client, "agent", "execution", json!({"sessionId":session,"runId":run})).await?;
+            let owner = rig.captured.lock().unwrap().clone().unwrap();
+            let mut changes = owner.durable.subscribe()?;
+            loop {
+                changes.borrow_and_update();
+                let head = owner.durable.frontier(run).await?;
+                if head.terminal.is_some() {
+                    assert_eq!(head.terminal, Some(Terminal::Cancelled));
+                    assert!(!head.blocks_followup());
+                    break;
+                }
+                changes.changed().await?;
+            }
+            let history = owner.durable.history(run, 0, 128).await?;
+            assert!(history.iter().any(|item| item.id == stop));
+            assert_eq!(history.iter().filter(|item| matches!(item.fact, Fact::RunTerminated { .. })).count(), 1);
+            let next = loop {
+                changes.borrow_and_update();
+                let latest = owner.durable.latest_run(session.clone()).await?.unwrap();
+                if latest != run { break latest; }
+                changes.changed().await?;
+            };
+            let next_view = owner.durable.frontier(next).await?;
+            assert!(matches!(&next_view.spec.trigger, Trigger::Message { message_id } if queued["messageId"].as_str() == Some(message_id.as_str())));
+            assert_eq!(next_view.spec.backend, current_backend);
+            assert_eq!(next_view.spec.permission_basis, previous.spec.permission_basis);
+            assert_eq!(next_view.spec.workspace, previous.spec.workspace);
+            let stopped = call(client, "agent", "stop", json!({"sessionId":session,"runId":run})).await?;
+            assert_eq!(stopped["requested"], true);
+            owner.wake_run(run).await?;
+            assert_eq!(owner.durable.latest_run(session.clone()).await?, Some(next));
+            assert_eq!(owner.durable.frontier(next).await?.stop_request, next_view.stop_request);
+            assert_eq!(owner.durable.history(run, 0, 128).await?.len(), history.len());
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        }))
+        .catch_unwind()
+        .await;
+        let cleanup = rig.finish().await;
+        assert!(matches!(&outcome, Ok(Ok(Ok(())))), "{outcome:?}");
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changed_external_executor_retires_cleaned_task_without_user_stop() -> TestResult<()> {
+        for runtime in ["antigravity", "codex", "claude"] {
+            let mut rig = Rig::new()?;
+            let result = tokio::time::timeout(Duration::from_secs(60), async {
+                let seed = setup_replaced_run_with_files(&mut rig, false, runtime).await?;
+                let head = seed.owner.durable.frontier(seed.run).await?;
+                assert!(!head.stopped);
+                let (changes, content) = close_external_parent(seed.task, seed.key)?;
+                seed.owner
+                    .durable
+                    .append(&seed.claim, (&head).into(), changes, vec![content])
+                    .await?;
+                drop(seed.claim);
+                drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+                let head = seed.owner.durable.frontier(seed.run).await?;
+                assert_eq!(head.terminal, Some(Terminal::Cancelled), "{runtime}");
+                let history = seed.owner.durable.history(seed.run, 0, 128).await?;
+                assert!(
+                    history.iter().any(|record| matches!(
+                        record.fact,
+                        Fact::StopRequested {
+                            requester: StopRequester::Internal,
+                            ..
+                        }
+                    )),
+                    "{runtime}"
+                );
+                Ok::<_, Box<dyn Error + Send + Sync>>(())
+            })
+            .await;
+            let cleanup = rig.finish().await;
+            result??;
+            assert!(cleanup.is_empty(), "{cleanup:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_without_runtime_waits_for_original_effect() -> TestResult<()> {
+        stopped_without_authority(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_without_workspace_waits_for_original_effect() -> TestResult<()> {
+        stopped_without_authority(true).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_first_authority_loss_waits_for_unsettled_effect() -> TestResult<()> {
+        let mut rig = Rig::new()?;
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            let seed = setup_run_with_runtimes(&mut rig, false, "codex", "antigravity").await?;
+            let (mut effects, blob) = close_external_parent(seed.task, seed.key)?;
+            let cleanup = effects.pop().unwrap();
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            seed.owner
+                .durable
+                .append(
+                    &seed.claim,
+                    (&head).into(),
+                    vec![
+                        Change::new(
+                            Fact::StopRequested {
+                                requester: StopRequester::User,
+                                diagnostic: "user_requested_stop".into(),
+                            },
+                            at(),
+                        ),
+                        cleanup,
+                    ],
+                    vec![],
+                )
+                .await?;
+            drop(seed.claim);
+            // First portless drive sees no prior CurrentAuthorityUnavailable blocker yet;
+            // it must still wait for the unsettled external effect instead of failing.
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            let mid = seed.owner.durable.frontier(seed.run).await?;
+            assert!(mid.terminal.is_none(), "{:?}", mid.terminal);
+            assert!(
+                !mid.blockers
+                    .values()
+                    .any(|b| matches!(b.reason, BlockerKind::ExternalEffectUnknown { .. })),
+                "{:?}",
+                mid.blockers
+            );
+            seed.owner
+                .durable
+                .observe(seed.run, effects, vec![blob])
+                .await?;
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            assert_eq!(
+                seed.owner.durable.frontier(seed.run).await?.terminal,
+                Some(Terminal::Cancelled)
+            );
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await;
+        let cleanup = rig.finish().await;
+        result??;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        Ok(())
+    }
+
+    async fn stopped_without_authority(remove_workspace: bool) -> TestResult<()> {
+        let mut rig = Rig::new()?;
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            let seed = setup_run_with_runtimes(&mut rig, false, "codex", "antigravity").await?;
+            if remove_workspace {
+                let workspace = rig.directory.path().join("workspace");
+                std::fs::rename(&workspace, workspace.with_file_name("moved"))?;
+            }
+            drop(seed.claim);
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            let stage = if remove_workspace { AuthorityStage::WorkspaceScope } else { AuthorityStage::BackendScope };
+            assert!(head.blockers.values().any(|b| matches!(&b.reason, BlockerKind::CurrentAuthorityUnavailable { stage: blocked, .. } if *blocked == stage)), "{:?}", head.blockers);
+            assert!(!head.stopped && head.terminal.is_none());
+            let stopped = call(
+                rig.client.as_ref().unwrap(),
+                "agent",
+                "stop",
+                json!({"sessionId":seed.session,"runId":seed.run}),
+            )
+            .await?;
+            assert_eq!(stopped["requested"], true);
+            let (mut effects, blob) = close_external_parent(seed.task, seed.key)?;
+            let cleanup = effects.pop().unwrap();
+            seed.owner
+                .durable
+                .observe(seed.run, vec![cleanup], vec![])
+                .await?;
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            assert!(
+                seed.owner
+                    .durable
+                    .frontier(seed.run)
+                    .await?
+                    .terminal
+                    .is_none()
+            );
+            seed.owner
+                .durable
+                .observe(seed.run, effects, vec![blob])
+                .await?;
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            assert_eq!(
+                seed.owner.durable.frontier(seed.run).await?.terminal,
+                Some(Terminal::Cancelled)
+            );
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await;
+        let cleanup = rig.finish().await;
+        result??;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_with_late_cleanup_during_preflight() -> TestResult<()> {
+        let mut rig = Rig::new()?;
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            let seed = setup_replaced_run_with_files(&mut rig, false, "codex").await?;
+            let owner = &seed.owner;
+            let client = rig.client.as_ref().unwrap();
+            let run = seed.run;
+            let original = owner.durable.frontier(run).await?;
+            owner.durable.append(&seed.claim, (&original).into(), vec![Change::new(Fact::Blocked { blocker: BlockerId::new(), reason: BlockerKind::CurrentAuthorityUnavailable { stage: AuthorityStage::BackendScope, diagnostic: "invalid execution input: agent_executor_changed".into() } },at())],vec![]).await?;
+            // Hold the business claim across the gap between the frontier read
+            // and capability preflight in drive_local.
+            let stale = owner.durable.frontier(run).await?;
+            let stopped = call(client, "agent", "stop", json!({"sessionId":seed.session, "runId":run})).await?;
+            assert_eq!(stopped["requested"], true);
+            let queued = call(client, "agent", "send", json!({"sessionId":seed.session, "message":"queued after stop", "delivery":"queue", "backend":{"kind":"executor", "selection":{"executor":"external","settings":{"runtime":"codex"}}}})).await?;
+            assert_eq!(queued["kind"], "queued");
+            let (mut changes, blob) = close_external_parent(seed.task, seed.key)?;
+            let task_cleanup = changes.pop().unwrap();
+            owner.durable.observe(run, vec![task_cleanup], vec![]).await?;
+            owner.wake_run(run).await?;
+            let pending = owner.durable.frontier(run).await?;
+            assert!(pending.has_unsettled_recovery() && pending.terminal.is_none());
+            owner.durable.observe(run, changes, vec![blob]).await?;
+            let (exit, cleanup) = owner.run_with_capabilities(stale, seed.claim.clone(), CancellationToken::new()).await;
+            assert_eq!(cleanup, OperationCleanup::Confirmed);
+            assert!(matches!(exit?, maka_agent_engine::DriverExit::Terminal { terminal: Terminal::Cancelled, .. }));
+            drop(seed.claim);
+            let mut notice = owner.durable.subscribe()?;
+            let next = loop {
+                notice.borrow_and_update();
+                let latest = owner.durable.latest_run(seed.session.clone()).await?.unwrap();
+                if latest != run { break latest; }
+                notice.changed().await?;
+            };
+            assert_eq!(owner.durable.frontier(run).await?.terminal,Some(Terminal::Cancelled));
+            let next_view = owner.durable.frontier(next).await?;
+            assert!(matches!(&next_view.spec.trigger, Trigger::Message {message_id} if Some(message_id.as_str()) == queued["messageId"].as_str()));
+            owner.durable.observe(run,vec![Change::new(Fact::ExternalTaskClosed{task:seed.task,outcome:Terminal::Failed,diagnostic:None,final_message:None},at())],vec![]).await?;
+            owner.wake_run(run).await?;
+            let again = call(client, "agent", "stop", json!({"sessionId":seed.session, "runId":run})).await?;
+            assert_eq!(again["requested"], true);
+            assert_eq!(owner.durable.latest_run(seed.session.clone()).await?,Some(next));
+            assert_eq!(owner.durable.frontier(next).await?.stop_request,next_view.stop_request);
+            let history = owner.durable.history(run,0,128).await?;
+            assert_eq!(history.iter().filter(|f| matches!(f.fact, Fact::RunTerminated{..})).count(),1);
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        }).await;
+        let cleanup = rig.finish().await;
+        result??;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14734,7 +15077,7 @@ mod replaced_antigravity_cell_recovery {
     async fn recovers_unconfirmed_child_cleanup_on_interrupted_cell() {
         let mut rig = Rig::new().unwrap();
         let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
-            let seed = setup_replaced_run_with_files(&mut rig, true).await?;
+            let seed = setup_replaced_run_with_files(&mut rig, true, "antigravity").await?;
             let child_op = Uuid::new_v4();
             let child_args = json!({"path": "recovered.txt", "content": "confirmed via journal"});
             let child_input = ContentBlob::json(&child_args)?;

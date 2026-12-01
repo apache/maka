@@ -452,8 +452,7 @@ impl Owner {
                         let mut backend = match self.executors.restore(accepted) {
                             Ok(backend) => backend,
                             Err(error @ crate::executor::RestoreError::Changed)
-                                if accepted.selection.executor == "external"
-                                    && accepted.selection.settings.runtime.as_deref() == Some("antigravity") => {
+                                if accepted.selection.executor == "external" => {
                                 preflight_stage = None;
                                 if let Some(cells) = cells.as_deref() {
                                     use maka_agent_engine::ports::CellPorts;
