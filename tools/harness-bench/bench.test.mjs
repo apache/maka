@@ -286,6 +286,24 @@ test('long-compaction adopts the returned checkpoint and reduces request context
   await assertCleanServer(results);
 });
 
+test('run and stress fail fast before creating output when a requested harness is unavailable', async t => {
+  const dir = await scratch(t);
+  const bin = join(dir, 'bin');
+  await mkdir(bin);
+  const env = { ...process.env, PATH: [bin, '/usr/bin', '/bin'].join(delimiter) };
+  for (const args of [
+    ['run', '--scenario', 'smoke-edit', '--harnesses', 'pi,ref-agent', '--mock-bin', mockBinary, '--output', join(dir, 'run-out')],
+    ['stress', '--suite', 'deep-grind', '--harnesses', 'pi,ref-agent', '--mock-bin', mockBinary, '--output', join(dir, 'stress-out')],
+  ]) {
+    const outDir = args[args.length - 1];
+    const { stderr } = await invoke(args, { env, expectedCode: 1 });
+    assert.match(stderr, /Preflight failed: 1\/2 requested harness\(es\) unavailable/);
+    assert.match(stderr, /- pi:.*could not locate pi/);
+    assert.match(stderr, /--allow-unavailable/);
+    await assert.rejects(readdir(outDir), { code: 'ENOENT' });
+  }
+});
+
 test('matrix rotates candidates and distinguishes an unavailable compatible adapter from an unsupported track', async t => {
   const dir = await scratch(t);
   const output = join(dir, 'output');
@@ -294,7 +312,7 @@ test('matrix rotates candidates and distinguishes an unavailable compatible adap
   await symlink('/bin/ps', join(bin, 'ps'));
   const { stdout } = await invoke([
     'matrix', '--scenarios', 'smoke-edit,mcp-smoke-edit', '--harnesses', 'pi,ref-agent',
-    '--runs', '2', '--mock-bin', mockBinary, '--output', output,
+    '--runs', '2', '--allow-unavailable', '--mock-bin', mockBinary, '--output', output,
   ], { env: { ...process.env, PATH: [bin, '/usr/bin', '/bin'].join(delimiter) }, expectedCode: 1 });
   assert.match(stdout, /\| mcp-smoke-edit \| sharedMcp \| pi \| N\/A \(unsupported track\) \|/);
   const report = await readFile(join(output, 'matrix-report.md'), 'utf8');
@@ -672,7 +690,7 @@ test('cliff breaks a tie on time at the highest passing stage, not a quick failu
 
 test('cliff-ramp continues passing harnesses and stops at the first failed stage', async t => {
   const bin = await scratch(t);
-  const { output } = await runStress(t, 'cliff-ramp', ['--steps', '1,2'], {
+  const { output } = await runStress(t, 'cliff-ramp', ['--steps', '1,2', '--allow-unavailable'], {
     harnesses: 'pi,ref-agent', env: { ...process.env, PATH: [bin, '/usr/bin', '/bin'].join(delimiter) }, expectedCode: 1,
   });
   const [ref, pi] = await readJson(join(output, 'leaderboard.json'));

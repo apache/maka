@@ -55,12 +55,12 @@ const usage = [
   '      [--lanes <n>] [--latency-profile instant|frontier] [--chunk-chars 4] [--wire-poison]',
   '      [--max-cluster-rss-gib <GiB>] [--timeout-ms <ms>]',
   '  The cliff RSS cap defaults to 16 GiB (32 elsewhere). Chaos timeout defaults to 90000 ms (120000 elsewhere).',
-  '  All commands that run lanes accept --mock-bin <path> and --output <directory>.',
+  '  All commands that run lanes accept --mock-bin <path>, --output <directory>, and --allow-unavailable.',
 ].join('\n');
 
 const string = { type: 'string' };
 const boolean = { type: 'boolean' };
-const sharedOptions = { output: string, 'mock-bin': string, lanes: string, 'max-cluster-rss-gib': string };
+const sharedOptions = { output: string, 'mock-bin': string, lanes: string, 'max-cluster-rss-gib': string, 'allow-unavailable': boolean };
 const commandOptions = {
   preflight: { harnesses: string, json: boolean },
   run: {
@@ -802,6 +802,7 @@ async function main(args, signal) {
     latencyProfile: values['latency-profile'] ?? 'instant',
     providerDialect: values['provider-dialect'],
     mockBin: values['mock-bin'],
+    allowUnavailable: values['allow-unavailable'] ?? false,
   };
   if (options.resumeAfterKill && options.sigkillAfterMs === undefined) {
     throw new Error('--resume-after-kill requires --sigkill-after-ms');
@@ -813,6 +814,16 @@ async function main(args, signal) {
       probeMockAiVersion(mockBinary), probeAllAdapters({ repoRoot, filter: adapters.map(adapter => adapter.id) }),
       exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot }),
     ]);
+    const unavailable = probes.filter(probe => !probe.available);
+    if (!options.allowUnavailable && unavailable.length > 0) {
+      const details = unavailable
+        .map(probe => `  - ${probe.id}: ${probe.reason ?? 'unavailable'}${probe.installHint ? ` (${probe.installHint})` : ''}`)
+        .join('\n');
+      throw new Error(
+        `Preflight failed: ${unavailable.length}/${probes.length} requested harness(es) unavailable:\n${details}\n`
+        + 'Pass --allow-unavailable to run anyway and record unavailable harnesses as failures.',
+      );
+    }
     return {
       gitHead: git.stdout.trim(),
       mockBinary, mockVersion,
@@ -824,12 +835,14 @@ async function main(args, signal) {
 
   if (isStress) {
     const config = stressConfig(values);
-    return withOutput(values.output, async output => stress({ config, adapters, provenance: await provenance(), output, options, signal }));
+    const resolved = await provenance();
+    return withOutput(values.output, async output => stress({ config, adapters, provenance: resolved, output, options, signal }));
   }
   if (command === 'matrix') {
     const names = values.scenarios === undefined ? builtIns : csv(values.scenarios, 'scenarios');
     const scenarios = await Promise.all(names.map(scenarioConfig));
-    return withOutput(values.output, async output => matrix({ scenarios, adapters, provenance: await provenance(), output, options, signal }));
+    const resolved = await provenance();
+    return withOutput(values.output, async output => matrix({ scenarios, adapters, provenance: resolved, output, options, signal }));
   }
 
   const scenario = await scenarioConfig(values.scenario ?? (calibrate ? 'smoke-edit' : undefined));
@@ -838,8 +851,9 @@ async function main(args, signal) {
       throw new Error(adapter.id + ' does not support track ' + scenario.source.track);
     }
   }
+  const resolved = await provenance();
   return withOutput(values.output, async output => {
-    const result = await benchmark({ scenario, adapters, provenance: await provenance(), output, options, signal, calibrate });
+    const result = await benchmark({ scenario, adapters, provenance: resolved, output, options, signal, calibrate });
     console.log(overview(adapters.map(adapter => overviewRow(
       scenario.source.scenario, scenario.source.track, adapter.id,
       result.summary.find(row => row.harness === adapter.id),
