@@ -453,8 +453,9 @@ export function Launcher(props: {
       }),
   );
   const input = signal<InputRef | undefined>(undefined);
+  const syncedValue = signal<string | null>(null);
   const refocus = () => input()?.focus();
-  // Entering or leaving a tool redraws the bar around the query, which takes the keyboard away.
+  // A tool can be entered from a result row while the query does not have focus.
   effect(() => {
     props.scope();
     untracked(refocus);
@@ -899,9 +900,7 @@ export function Launcher(props: {
     <View style={frameStyle()}>
       <If
         when={props.page() === null}
-        else={
-          <QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />
-        }
+        else={<QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />}
       >
         <View style={quickBarStyle}>
           <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
@@ -923,60 +922,61 @@ export function Launcher(props: {
               </Text>
             </View>
           </If>
-          {/* A new field per tool: a field keeps the placeholder it was made with. */}
-          <Each of={[props.scope()?.key ?? '']} key={(key: string) => key}>
-            {() => (
-              <Input
-                ref={input.set}
-                onLayout={() => {
-                  if (!returningFromSettings) return;
-                  returningFromSettings = false;
-                  popup.focus();
-                  refocus();
-                }}
-                submitBehavior="submit"
-                autoFocus
-                accessibilityLabel={placeholder()}
-                placeholder={placeholder()}
-                value={query()}
-                onSelectionChange={({ start, end }) => voiceRange.set({ start, end })}
-                onCompositionChange={(event) => {
-                  composing.set(event.composing);
-                  if (event.composing) cancelVoice();
-                }}
-                onChange={({ value }) => {
-                  if (value !== query()) cancelVoice();
-                  if (menuOpen()) setMenu(false);
-                  cursor = { index: -1, draft: '', text: '' };
-                  failure.set(null);
-                  if (!props.scope()) {
-                    const prefix = /^\s*(\S+)\s([\s\S]*)$/u.exec(value);
-                    if (prefix) {
-                      const word = prefix[1]!.toLowerCase();
-                      const searchable = entries().filter(({ entry }) => !entry.run);
-                      const row =
-                        searchable.find((row) => row.alias === word) ??
-                        searchable.find(
-                          (row) => entryMatch(word, undefined, row.entry.keywords) !== null,
-                        );
-                      if (row) {
-                        props.enter(row.item, prefix[2]!);
-                        return;
-                      }
+          <Input
+            ref={input.set}
+            onLayout={() => {
+              if (!returningFromSettings) return;
+              returningFromSettings = false;
+              popup.focus();
+              refocus();
+            }}
+            submitBehavior="submit"
+            autoFocus
+            accessibilityLabel={placeholder()}
+            placeholder={placeholder()}
+            value={syncedValue() ?? query()}
+            onSelectionChange={({ start, end }) => voiceRange.set({ start, end })}
+            onCompositionChange={(event) => {
+              composing.set(event.composing);
+              if (event.composing) cancelVoice();
+            }}
+            onChange={({ value }) => {
+              if (value !== query()) cancelVoice();
+              if (menuOpen()) setMenu(false);
+              cursor = { index: -1, draft: '', text: '' };
+              failure.set(null);
+              if (!props.scope()) {
+                const prefix = /^\s*(\S+)\s([\s\S]*)$/u.exec(value);
+                if (prefix) {
+                  const word = prefix[1]!.toLowerCase();
+                  const searchable = entries().filter(({ entry }) => !entry.run);
+                  const row =
+                    searchable.find((row) => row.alias === word) ??
+                    searchable.find(
+                      (row) => entryMatch(word, undefined, row.entry.keywords) !== null,
+                    );
+                  if (row) {
+                    const rest = prefix[2]!;
+                    if (rest === query()) {
+                      // Reusing the native field leaves `value` on screen if `query` stays equal.
+                      syncedValue.set(value);
+                      syncedValue.set(null);
                     }
+                    props.enter(row.item, rest);
+                    return;
                   }
-                  selection.set(null);
-                  query.set(value);
-                }}
-                onSubmit={() => {
-                  if (confirm() || composing()) return;
-                  if (voice.phase() !== 'idle') useVoice();
-                  else activate();
-                }}
-                style={{ ...quickInputStyle(), flex: 1, minWidth: 0, marginTop: 8 }}
-              />
-            )}
-          </Each>
+                }
+              }
+              selection.set(null);
+              query.set(value);
+            }}
+            onSubmit={() => {
+              if (confirm() || composing()) return;
+              if (voice.phase() !== 'idle') useVoice();
+              else activate();
+            }}
+            style={{ ...quickInputStyle(), flex: 1, minWidth: 0, marginTop: 8 }}
+          />
           <If when={voiceAvailable()}>
             <Button
               accessibilityLabel={voiceLabel()}
@@ -1166,7 +1166,8 @@ export function Launcher(props: {
                     }}
                     onCompositionChange={({ composing }) => actionComposing.set(composing)}
                     onSubmit={() => {
-                      if (!actionComposing()) selectAction(visibleActions()[activeAction()]?.action);
+                      if (!actionComposing())
+                        selectAction(visibleActions()[activeAction()]?.action);
                     }}
                     style={{
                       ...inputTextStyle,

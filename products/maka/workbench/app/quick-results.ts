@@ -121,6 +121,7 @@ export type RowSelection = { key: string; index: number } | null;
 export function selectedRowIndex(rows: readonly { key: string }[], selection: RowSelection) {
   if (!rows.length) return -1;
   if (!selection) return 0;
+  if (rows[selection.index]?.key === selection.key) return selection.index;
   const current = rows.findIndex((row) => row.key === selection.key);
   return current >= 0 ? current : Math.min(selection.index, rows.length - 1);
 }
