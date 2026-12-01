@@ -432,7 +432,7 @@ impl Computer {
             || matches!(
                 command,
                 maka_computer_use::protocol::Command::ListWindows { .. }
-                    | maka_computer_use::protocol::Command::Documentation
+                    | maka_computer_use::protocol::Command::ReadDocumentation { .. }
             ) {
             None
         } else {

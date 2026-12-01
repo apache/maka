@@ -41,7 +41,10 @@ impl ToolExecutor for ReplFixture {
                 .expect("fixture calls mutex poisoned")
                 .push(input.clone());
             Ok(match input["method"].as_str() {
-                Some("documentation") => json!("Authored user-tab context fixture"),
+                Some("readDocumentation") => {
+                    let name = input["name"].as_str().unwrap_or_default();
+                    json!(format!("doc:{name}"))
+                }
                 Some("getBrowser") => json!({"id":"fixture","apiProfile":{"user":true}}),
                 Some("getApp") => json!({
                     "kind":"app",
@@ -100,7 +103,13 @@ async fn get_tab_context_keeps_document_bytes_and_never_binds_the_user_tab() {
         .collect();
     assert_eq!(
         actual,
-        ["getBrowser", "documentation", "browserUserGetTabContext"],
+        [
+            "getBrowser",
+            "readDocumentation",
+            "readDocumentation",
+            "readDocumentation",
+            "browserUserGetTabContext",
+        ],
         "context must not claim, focus, bind or observe a user tab"
     );
 }
@@ -120,7 +129,7 @@ async fn app_bring_to_front_uses_only_the_bound_window() {
             .into(),
             Arc::new(ReplFixture(calls.clone())),
             CancellationToken::new(),
-            cell,
+            cell.clone(),
             Duration::from_secs(5),
         )
         .await
@@ -131,8 +140,22 @@ async fn app_bring_to_front_uses_only_the_bound_window() {
         calls.as_slice(),
         [
             json!({"method":"getApp","target":{"windowId":17}}),
-            json!({"method":"documentation"}),
+            json!({"method":"readDocumentation","name":"core"}),
+            json!({"method":"readDocumentation","name":"actions"}),
             json!({"method":"action","handle":{"kind":"app","id":"bound-window"},"action":{"kind":"bringToFront"}}),
         ]
+    );
+    let emitted: Vec<String> = cell
+        .take_output()
+        .into_iter()
+        .filter_map(|item| match item {
+            maka_code_runtime::CellOutput::Text { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        emitted,
+        ["Owned window", "doc:core", "doc:actions"],
+        "observation state must be emitted before progressive documentation topics"
     );
 }

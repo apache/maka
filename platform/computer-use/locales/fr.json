@@ -114,6 +114,7 @@
     "closed": "\nCe REPL est fermé. Appelez cua_reset et liez à nouveau les cibles. Les saisies déjà envoyées ont peut-être déjà pris effet.",
     "inactive": "La session Computer Use est inactive. Appelez cua_reset et liez à nouveau les cibles.",
     "javascript_error": "Erreur JavaScript Cua : {message}",
+    "more_topics": "Autres sujets via {call} : {topics}",
     "partial_observations": "\nObservations émises avant l'échec (certaines actions ont peut-être déjà abouti) :\n",
     "reset": "REPL Computer Use réinitialisé. Liez à nouveau les cibles."
   }

@@ -25,12 +25,8 @@ fn main() {
             "locales/docs",
             "api",
             "i18n_docs.rs",
-            &["<!-- named-browser-documents -->"],
-            &[
-                "<!-- named-browser-documents -->",
-                "<!-- browser-document:",
-                "<!-- /browser-document -->",
-            ],
+            &["<!-- doc: core -->"],
+            &["<!-- doc:", "<!-- /doc -->"],
         );
     }
 }

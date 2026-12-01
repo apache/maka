@@ -107,7 +107,7 @@ export function installation(
     'computer',
     'evaluate',
     'cua_repl',
-    'Execute JavaScript in a persistent, session-owned Computer Use REPL, independent of Code Mode. Start with await cua.getState() or const app = await cua.getApp(...); discovery and observation methods emit state and API docs automatically. Emit custom values with nodeRepl.write(value) or nodeRepl.emitImage(image) (exec helpers like text() are not defined here). Variables and targets persist within this Host process; no Node, filesystem, or arbitrary network APIs. Cancellation, timeout, or heap exhaustion requires cua_reset and target rebinding.',
+    'Execute JavaScript in a persistent, session-owned Computer Use REPL, independent of Code Mode. Start with await cua.getState() or const app = await cua.getApp(...); discovery and selection methods emit state and API docs automatically; observation methods emit state automatically. Emit custom values with nodeRepl.write(value) or nodeRepl.emitImage(image) (exec helpers like text() are not defined here). Variables and targets persist within this Host process; no Node, filesystem, or arbitrary network APIs. Cancellation, timeout, or heap exhaustion requires cua_reset and target rebinding.',
     'computer',
   );
   add(

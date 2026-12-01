@@ -353,29 +353,26 @@ impl Target {
     pub(crate) fn handles(action: &Action) -> bool {
         matches!(
             action,
-            Action::SetValue { .. }
-                | Action::SelectText { .. }
-                | Action::Secondary { .. }
-                | Action::Click {
-                    target: Position::Element(_),
-                    ..
-                }
+            Action::SetValue { .. } | Action::SelectText { .. } | Action::Secondary { .. }
         )
     }
-    fn element(&self, index: u64) -> Result<AXUIElementRef, ToolError> {
+    pub(in crate::macos) fn retained_element(
+        &self,
+        index: u64,
+    ) -> Result<RetainedElement, ToolError> {
         self.verify()?;
-        let element = self
+        let retained = self
             .elements
             .get(&index)
-            .ok_or_else(|| failed("stale_element: read getAXState first"))?
-            .as_ptr() as AXUIElementRef;
+            .ok_or_else(|| failed("stale_element: read getAXState first"))?;
+        let element = retained.as_ptr() as AXUIElementRef;
         if unsafe { element_window_id(element) }.is_none()
             && unsafe { in_application_menu(self.pid, element) }
         {
             if unsafe { copy_bool_attr(element, "AXEnabled") } == Some(false) {
                 return Err(failed("element is disabled"));
             }
-            return Ok(element);
+            return Ok(retained.clone());
         }
         // SAFETY: `elements` retains this AX object through the whole operation.
         let facts = gather_background_facts(self.pid, self.window_id, Some(element as usize));
@@ -395,7 +392,11 @@ impl Target {
         if unsafe { copy_bool_attr(element, "AXEnabled") } == Some(false) {
             return Err(failed("element is disabled"));
         }
-        Ok(element)
+        Ok(retained.clone())
+    }
+    fn element(&self, index: u64) -> Result<AXUIElementRef, ToolError> {
+        self.retained_element(index)?;
+        Ok(self.elements[&index].as_ptr() as AXUIElementRef)
     }
     pub(crate) fn action(
         &mut self,
@@ -424,51 +425,6 @@ impl Target {
         // target and ancestry; the Session serializes actions and retirement.
         unsafe {
             match action {
-                Action::Click {
-                    target: Position::Element(index),
-                    options,
-                } => {
-                    if options.click_count.unwrap_or(1) != 1 {
-                        return Err(failed(
-                            "native semantic clicks support one click; use screenshot coordinates for multiple clicks",
-                        ));
-                    }
-                    let element = self.element(index)?;
-                    if let Some(focus) = focus {
-                        self.prepare_native_menu(element)?;
-                        check_cancelled(cancellation)?;
-                        focus.enforce(self.focus_window())?;
-                    } else {
-                        self.prepare_menu(element, cancellation)?;
-                    }
-                    let actions = copy_action_names(element);
-                    let action = match options.mouse_button.unwrap_or(MouseButton::Left) {
-                        MouseButton::Left => "AXPress",
-                        MouseButton::Right => "AXShowMenu",
-                        MouseButton::Middle => {
-                            return Err(failed("native semantic middle click unavailable"));
-                        }
-                    };
-                    if actions.iter().any(|a| a == action) {
-                        if cancellation.is_cancelled() {
-                            return Err(failed(
-                                "Computer Use cancelled before accessibility input dispatch",
-                            ));
-                        }
-                        check(perform_action(element, action))?;
-                    } else if action == "AXPress" && is_attribute_settable(element, "AXFocused") {
-                        if cancellation.is_cancelled() {
-                            return Err(failed(
-                                "Computer Use cancelled before accessibility input dispatch",
-                            ));
-                        }
-                        check(set_bool_attr_true(element, "AXFocused"))?;
-                    } else {
-                        return Err(failed(
-                            "element has no requested click action; use its screenshot geometry",
-                        ));
-                    }
-                }
                 Action::Secondary { index, action } => {
                     let element = self.element(index)?;
                     if let Some(focus) = focus {
@@ -516,7 +472,11 @@ impl Target {
                             focus.enforce(self.focus_window())?;
                         }
                         check(set_string_attr(element, "AXValue", &value))?;
-                        if copy_string_attr(element, "AXValue").as_deref() != Some(&value) {
+                        let secure = copy_string_attr(element, "AXSubrole").as_deref()
+                            == Some("AXSecureTextField");
+                        if !secure
+                            && copy_string_attr(element, "AXValue").as_deref() != Some(&value)
+                        {
                             return Err(failed("AX value read-back did not match"));
                         }
                     }

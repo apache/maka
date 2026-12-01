@@ -631,14 +631,36 @@ const playwrightFor = (handle, identity) => {
   return Object.freeze(playwrightTarget);
 };
 
-let reference;
-const documentation = async () => {
-  const text = await invoke('documentation');
-  if (reference !== text) {
-    reference = text;
-    write(text);
+const shownTopics = new Set();
+const showTopics = async (topics) => {
+  const emitted = [];
+  for (const name of topics) {
+    if (shownTopics.has(name)) continue;
+    shownTopics.add(name);
+    try {
+      const text = await invoke('readDocumentation', { name });
+      write(text);
+      emitted.push(text);
+    } catch (error) {
+      shownTopics.delete(name);
+      throw error;
+    }
   }
-  return text;
+  return emitted.join('\n\n');
+};
+const observationTopics = (method) => {
+  switch (method) {
+    case 'listApps':
+    case 'listWindows':
+      return ['core', 'actions'];
+    case 'listBrowsers':
+    case 'listTabs':
+      return ['core', 'actions', 'browser'];
+    case 'cursorState':
+      return ['core', 'permissions'];
+    default:
+      return ['core'];
+  }
 };
 const observation = async (method, options = {}) => {
   const observed = await invoke(method, { options });
@@ -648,9 +670,9 @@ const observation = async (method, options = {}) => {
       : method === 'getState'
         ? decodeBrowserState(observed)
         : observed;
-  await documentation();
   if (options.emit !== false) write(value);
   else if (value?.errors?.length) write({ errors: value.errors });
+  await showTopics(observationTopics(method));
   return value;
 };
 const nativeDirection = (value) => {
@@ -694,7 +716,6 @@ const nativeClickOptions = (options) => {
 const bind = async (method, args, document = true) => {
   const result = await invoke(method, args);
   if (result === null) return undefined;
-  if (document) await documentation();
   const handle = result.handle;
   const observe = async (kind, options = {}, retainUnavailable = false) => {
     const value = await invoke('observe', { handle, kind, options });
@@ -1101,6 +1122,8 @@ const bind = async (method, args, document = true) => {
   }
   if (result.kind === 'tab') target.capabilities = tabCapabilities(result, handle);
   if (result.state !== undefined) write(result.state);
+  if (document)
+    await showTopics(result.kind === 'app' ? ['core', 'actions'] : ['core', 'actions', 'browser']);
   return Object.freeze(target);
 };
 Object.defineProperty(globalThis, 'nodeRepl', {
@@ -1195,7 +1218,7 @@ const browserObject = (result) =>
   Object.freeze({
     browserId: result.id,
     capabilities: browserCapabilities(result),
-    documentation: () => invoke('documentation'),
+    documentation: () => invoke('readDocumentation', { name: 'browser' }),
     release: () => invoke('browserRelease', { browserId: result.id }).then(() => undefined),
     nameSession: async (name) => {
       const trimmed = name.trim();
@@ -1683,12 +1706,12 @@ const rawNativeComputer = (() => {
     ? {
         // Reuse the existing Host audio permission, recording and completion path.
         start_audio_recording: async (options = {}) => {
-          await documentation();
           await invoke('startAudioRecording', { options });
+          await showTopics(['core', 'audio']);
         },
         stop_audio_recording: async () => {
-          await documentation();
           const result = await invoke('stopAudioRecording');
+          await showTopics(['core', 'audio']);
           const content = audio(result.data_url);
           return {
             filepath: result.filepath,
@@ -1757,7 +1780,7 @@ Object.defineProperty(globalThis, 'cua', {
         }
         browser = await browsers.getForUrl(normalized);
       } else browser = await browsers.getDefault();
-      await documentation();
+      await showTopics(['core', 'actions', 'browser']);
       return browser;
     },
     getTab: (reference, options = {}) => bind('getTab', { reference, options }),
@@ -1776,9 +1799,15 @@ Object.defineProperty(globalThis, 'cua', {
         options: { ...(options?.visible === undefined ? {} : { visible: options.visible }) },
       });
     },
+    sleep: async (ms) => {
+      if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0)
+        throw new ErrorClass('sleep requires a finite non-negative number of milliseconds');
+      await sleep(Math.trunc(ms));
+    },
     rewriteDocumentation: async () => {
-      reference = undefined;
-      return documentation();
+      const topics = shownTopics.size > 0 ? [...shownTopics] : ['core'];
+      shownTopics.clear();
+      return showTopics(topics);
     },
   }),
 });

@@ -114,6 +114,7 @@
     "closed": "\nこの REPL は閉じられました。cua_reset を呼び出してターゲットを再バインドしてください。送信済みの入力はすでに反映されている可能性があります。",
     "inactive": "Computer Use セッションは無効になっています。cua_reset を呼び出してターゲットを再バインドしてください。",
     "javascript_error": "Cua JavaScript エラー: {message}",
+    "more_topics": "その他のトピックは {call} で参照できます: {topics}",
     "partial_observations": "\n失敗前に出力された観察結果（操作はすでに完了している可能性があります）:\n",
     "reset": "Computer Use REPL がリセットされました。ターゲットを再度バインドしてください。"
   }

@@ -203,9 +203,10 @@ async fn serve(
             "maka:repl/bootstrap",
             format!(
                 r#"(() => {{
-        const [call, emit] = (() => {{
+        const [call, emit, sleep] = (() => {{
             const opTool = Deno.core.ops.op_maka_tool;
             const opEmit = Deno.core.ops.op_maka_emit;
+            const opSleep = Deno.core.ops.op_maka_sleep;
             const stringify = JSON.stringify;
             const ErrorClass = Error;
             for (const name of ["Deno", "console", "Atomics", "SharedArrayBuffer", "WebAssembly", "__bootstrap"])
@@ -217,6 +218,7 @@ async fn serve(
                     return opTool(name, json);
                 }},
                 opEmit,
+                opSleep,
             ];
         }})();
         {{
@@ -290,6 +292,7 @@ async fn serve(
         let interrupted = CancellationToken::new();
         let interrupt = interrupted.clone();
         let budget = request.context.timeout_budget(request.timeout);
+        runtime.op_state().borrow_mut().put(budget.clone());
         let timeout = budget.clone();
         let monitor = host.spawn(async move {
             tokio::select! {
@@ -377,6 +380,10 @@ async fn serve(
         // This closes the VM producer, including queued operations that have
         // not obtained Host execution custody. Accepted effects retain the
         // Host's original Run cancellation source and their exact futures.
+        runtime
+            .op_state()
+            .borrow_mut()
+            .try_take::<maka_code_runtime::CellTimeoutBudget>();
         scope.cancel();
         finished.cancel();
         monitor
