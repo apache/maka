@@ -3286,12 +3286,17 @@ export function Conversation(props: ConversationProps) {
     const entry = displayEntry(id);
     return entry?.kind === 'row' ? entry.key : null;
   };
-  const navigateTurn = async (item: TurnNavigationItem, mode: 'select' | 'scrub' = 'select') => {
+  const navigateTurn = async (
+    item: TurnNavigationItem,
+    mode: 'select' | 'scrub' = 'select',
+    chapter?: string,
+  ) => {
     if (!alive) return;
     const key = loadedAnchorKey(item);
     if (mode === 'scrub' && (reading() !== 'chat' || key === null)) return;
     cancelNavigation();
-    if (key !== null) {
+    turnToc.cancelPendingJump();
+    if (key !== null && !chapter) {
       if (reading() === 'trajectory') jumpTrajectoryTurn(item.turnKey);
       else showAnchor(key, mode === 'select');
       return;
@@ -3318,7 +3323,8 @@ export function Conversation(props: ConversationProps) {
       )
         return;
       if (navigation() !== target) return;
-      if (reading() === 'trajectory') jumpTrajectoryTurn(item.turnKey);
+      if (chapter) turnToc.jumpTo(chapter, item.turnKey);
+      else if (reading() === 'trajectory') jumpTrajectoryTurn(item.turnKey);
       else {
         const key = loadedAnchorKey(item);
         if (key !== null) showAnchor(key, true);
@@ -5241,6 +5247,9 @@ export function Conversation(props: ConversationProps) {
   // The desktop rail's width, kept on both sides so the reading column stays centered.
   // Only while the rail shows: until then the column lines up with the composer's.
   const railInset = () => (platform.idiom !== 'terminal' && railShown() ? railWidth() + 8 : 0);
+  // Landmark text is immutable at its history fence. Share in-flight lookups
+  // when a reader revisits a mark while moving along the rail.
+  const promptPreviews = new Map<string, Promise<string>>();
   const rail = () => (
     <TurnNavigation
       sections={leftTurnRail() && turnToc.mode().kind !== 'docked' ? sections : undefined}
@@ -5260,12 +5269,19 @@ export function Conversation(props: ConversationProps) {
         const row = historyRows().userRows.get(historyRowKey(position));
         if (row) return row.text;
         if (item.anchor.kind !== 'landmark') return item.label;
-        const prompt = await host.query('agent', 'historyPrompt', {
-          sessionId,
-          through: item.anchor.through,
-          position,
-        });
-        return prompt?.text ?? item.label;
+        const cacheKey = JSON.stringify([item.anchor.through, position]);
+        let preview = promptPreviews.get(cacheKey);
+        if (!preview) {
+          preview = host
+            .query('agent', 'historyPrompt', { sessionId, through: item.anchor.through, position })
+            .then((prompt) => prompt?.text ?? item.label);
+          if (promptPreviews.size >= 32) promptPreviews.delete(promptPreviews.keys().next().value!);
+          promptPreviews.set(cacheKey, preview);
+          void preview.catch(() => {
+            if (promptPreviews.get(cacheKey) === preview) promptPreviews.delete(cacheKey);
+          });
+        }
+        return preview;
       }}
       navigate={(item, mode) => {
         void navigateTurn(item, mode).catch(report);
@@ -5328,7 +5344,15 @@ export function Conversation(props: ConversationProps) {
   });
   const sections = {
     items: turnToc.itemsForTurn,
-    select: (key: string, id: string) => turnToc.jumpTo(id, key),
+    active: (key: string) => (turnToc.turnKey() === key ? turnToc.activeId() : null),
+    select: (key: string, id: string) => {
+      // The Bot outbox spans history pages; its synthetic row exists only on the
+      // page containing this turn. Hold the full part/block ID across the load.
+      if (botView() === 'bot' && !displayKeys().includes('bot/' + key)) {
+        const anchor = navigationItems().find((item) => item.turnKey === key);
+        if (anchor) void navigateTurn(anchor, 'select', id).catch(report);
+      } else turnToc.jumpTo(id, key);
+    },
   };
   const inlineSections = (rowId: string) => {
     if (!leftTurnRail() || props.compact || turnToc.mode().kind === 'docked') return false;

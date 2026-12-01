@@ -176,9 +176,6 @@ export function createTurnToc(opts: {
   const bump = (sig: Signal<number>) => sig.set(sig() + 1);
 
   const setViewedTurn = (next: string | null) => {
-    if (next !== null && pendingJump && pendingJump.turnKey !== next) {
-      pendingJump = null;
-    }
     if (next !== viewedTurn()) {
       viewedTurn.set(next);
     }
@@ -260,7 +257,7 @@ export function createTurnToc(opts: {
   };
 
   const needsOverlapMeasure = (): boolean => {
-    if (!opts.enabled() || mode().kind === 'hidden') return false;
+    if (!opts.enabled()) return false;
     const turns = visibleTurnKeys();
     return turns.length > 1 && turns.some(turnHasHeadings);
   };
@@ -438,7 +435,7 @@ export function createTurnToc(opts: {
   let lastEntries: readonly TurnTocEntry[] = [];
   const items = computed<readonly TurnTocEntry[]>(() => {
     const key = viewedTurn();
-    const entries = key && mode().kind !== 'hidden' ? itemsForTurn(key) : [];
+    const entries = key ? itemsForTurn(key) : [];
     if (sameEntries(lastEntries, entries)) return lastEntries;
     lastEntries = entries;
     return entries;
@@ -471,7 +468,7 @@ export function createTurnToc(opts: {
 
   const activeId = computed<string | null>(() => {
     visibleRev();
-    if (!shown()) return null;
+    if (!opts.enabled()) return null;
     const list = items();
     if (list.length === 0) return null;
     const turnKey = viewedTurn();
@@ -641,7 +638,7 @@ export function createTurnToc(opts: {
 
   const reconcileViewedTurn = () => {
     const turns = visibleTurnKeys();
-    if (!opts.enabled() || mode().kind === 'hidden' || turns.length === 0) {
+    if (!opts.enabled() || turns.length === 0) {
       measureEpoch += 1;
       setViewedTurn(null);
       return;

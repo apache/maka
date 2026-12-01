@@ -172,7 +172,9 @@ function TocHeadingList(props: {
           return (
             <Button
               ref={
-                props.firstRef && item().id === props.items()[0]?.id ? props.firstRef : undefined
+                props.firstRef && item().id === (props.active() ?? props.items()[0]?.id)
+                  ? props.firstRef
+                  : undefined
               }
               accessibilityLabel={tr('Jump to section: {title}', { title: item().title })}
               selected={isActive()}
@@ -248,6 +250,7 @@ function TocHeadingList(props: {
 }
 
 export type TurnSections = {
+  active(turnKey: string): string | null;
   items(turnKey: string): readonly TocHeadingItem[];
   select(turnKey: string, id: string): void;
 };
@@ -264,7 +267,7 @@ export function SectionList(props: {
       turnKey={props.turnKey}
       items={items}
       firstRef={props.firstRef}
-      active={() => null}
+      active={() => props.sections.active(props.turnKey())}
       baseLevel={() => items().reduce((level, item) => Math.min(level, item.level), 6)}
       width={() => 236}
       availableHeight={() => windowSize().height * 0.65}

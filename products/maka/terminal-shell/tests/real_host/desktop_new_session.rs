@@ -3477,6 +3477,70 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     fixture.finish().await;
 }
 
+async fn desktop_markdown_toc_loads_an_older_bot_reply() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let bot = mutate(&client, "openBot", json!({})).await;
+    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let backend = json!({"kind":"model", "connectionId":fixture.selection["connectionId"], "modelId":fixture.selection["modelId"]});
+    for n in 1..=5 {
+        let prompt = if n == 4 {
+            format!("Long turn\n{}", "Fill the history page.\n".repeat(4000))
+        } else {
+            format!("Bot turn {n}")
+        };
+        mutate(
+            &client,
+            "send",
+            json!({"sessionId":fixture.session, "backend":backend, "message":prompt}),
+        )
+        .await;
+        if n == 1 {
+            let texts = ["First marker", "Second marker"].map(|marker| json!({"text":format!("# Summary\n\n<details><summary>{marker}</summary>Target.</details>\n\n{}", "Detailed release notes.\n\n".repeat(40))}));
+            fixture
+                .next_request()
+                .await
+                .tool_call(
+                    "SendUser",
+                    json!({"messageId":"two-replies", "messages":texts}),
+                )
+                .await;
+        }
+        fixture
+            .next_request()
+            .await
+            .tool_call("sleep", json!({}))
+            .await;
+        fixture.idle(&client, &fixture.session).await;
+    }
+    let tail = client.query("agent","history",json!({"sessionId":fixture.session,"view":"chat","position":{"kind":"tail"},"includeThinking":true})).await.unwrap();
+    assert!(tail["before"].is_object());
+    assert!(
+        !tail["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["text"] == "Bot turn 1")
+    );
+    let desktop = Desktop::open(&fixture, &fixture.address).await;
+    let first = desktop.control("Jump to turn: Bot turn 1").await;
+    desktop.hover_at(first.center());
+    let mut entries = desktop
+        .until(
+            "both outbox headings should be available before loading the turn",
+            || {
+                let rows = desktop.controls("Jump to section: Summary");
+                (rows.len() == 2).then_some(rows)
+            },
+        )
+        .await;
+    entries.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+    desktop.press_at(entries[1].center());
+    desktop.wait_for_toc_landing("▸ Second marker").await;
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
     use nsh_terminal::ScrollWheelEvent;
 
@@ -4080,6 +4144,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_workspace_stage_inspector_worktrees_and_fullscreen_review",
     "desktop_renders_provider_citation_markers_as_clean_inline_chips",
     "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings",
+    "desktop_markdown_toc_loads_an_older_bot_reply",
     "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline",
 ];
 
@@ -4157,6 +4222,9 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings" => {
             runtime.block_on(desktop_markdown_toc_follows_active_turn_and_jumps_to_headings())
+        }
+        "desktop_markdown_toc_loads_an_older_bot_reply" => {
+            runtime.block_on(desktop_markdown_toc_loads_an_older_bot_reply())
         }
         "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline" => {
             runtime.block_on(desktop_markdown_toc_tracks_multi_row_turns_and_long_outline())

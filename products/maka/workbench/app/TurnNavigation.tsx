@@ -58,13 +58,8 @@ export const railWidth = () =>
   platform.idiom === 'terminal' ? 24 : pixelTerminal() ? markPitch() : 36;
 const markerScale = [1, 20 / 26, 14 / 26, 10 / 26];
 
-function TurnMark(props: {
-  active: boolean;
-  busy: boolean;
-  distance: number;
-  interacting: boolean;
-}) {
-  const active = () => props.active && !props.interacting;
+function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
+  const active = () => props.active;
   if (platform.idiom === 'terminal')
     return (
       <Text
@@ -131,9 +126,11 @@ function TurnMark(props: {
               width: 26,
               height: 2,
               backgroundColor: props.distance === 0 || active() ? C.text : C.secondary,
-              opacity: props.distance === 0 ? 1 : active() ? 0.6 : 0.4,
+              opacity: active() || props.distance === 0 ? 1 : 0.4,
               transformOrigin: 'left',
-              transform: [{ scaleX: markerScale[props.distance] ?? 6 / 26 }],
+              transform: [
+                { scaleX: Math.max(markerScale[props.distance] ?? 0, active() ? 14 / 26 : 6 / 26) },
+              ],
             }}
           />
         }
@@ -197,14 +194,16 @@ function NavigationMark(props: {
   active: boolean;
   busy: boolean;
   distance: number;
-  interacting: boolean;
   select(item: TurnNavigationItem): void;
   hover(key: string | null): void;
+  owner(): string | null;
+  own(key: string | null): void;
   sections?: TurnSections;
   reply?(item: TurnNavigationItem): string | undefined;
   preview?(item: TurnNavigationItem): Promise<string>;
 }) {
-  const opened = signal(false);
+  const tooltipOpen = signal(false);
+  const opened = () => (props.sections ? props.owner() === props.item().turnKey : tooltipOpen());
   const previewText = signal('');
   const reply = computed(() =>
     opened() ? props.reply?.(props.item())?.replace(/\s+/g, ' ').trim().slice(0, 140) : undefined,
@@ -233,7 +232,8 @@ function NavigationMark(props: {
   const close = () => {
     keep();
     firstHeading = undefined;
-    opened.set(false);
+    if (props.owner() === props.item().turnKey) props.own(null);
+    tooltipOpen.set(false);
     keyboard = false;
   };
   const popup = signal<ViewRef | null>(null);
@@ -251,11 +251,14 @@ function NavigationMark(props: {
   });
   const showPreview = () => {
     keep();
-    opened.set(true);
+    props.own(props.item().turnKey);
   };
+  effect(() => {
+    if (!opened()) keyboard = false;
+  });
   const leave = () => {
     keep();
-    if (!keyboard) timer = setTimeout(close, 220);
+    if (opened() && !keyboard) timer = setTimeout(close, 220);
   };
   cleanup(keep);
   const content = () => (
@@ -279,7 +282,7 @@ function NavigationMark(props: {
       delay={150}
       offset={8}
       margin={16}
-      onOpenChange={({ open }) => opened.set(open)}
+      onOpenChange={({ open }) => tooltipOpen.set(open)}
       style={{
         ...richTooltipStyle(),
         width: cardWidth(),
@@ -314,26 +317,25 @@ function NavigationMark(props: {
       }}
       focusVisibleStyle={{ backgroundColor: C.cardRaised }}
     >
-      <TurnMark
-        active={props.active}
-        busy={props.busy}
-        distance={props.distance}
-        interacting={props.interacting}
-      />
+      <TurnMark active={props.active} busy={props.busy} distance={props.distance} />
     </Button>
   );
   return (
     <View
       onKeyDown={(event) => {
-        if (event.key === 'ArrowRight' && props.sections?.items(props.item().turnKey).length) {
+        if (event.key === 'ArrowRight' && props.sections) {
           keyboard = true;
           showPreview();
-          firstHeading?.focus();
+          if (props.sections.items(props.item().turnKey).length) firstHeading?.focus();
+          else popup()?.focus();
         }
       }}
       onMouseEnter={() => {
         props.hover(props.item().turnKey);
-        if (props.sections) showPreview();
+        if (props.sections) {
+          keep();
+          timer = setTimeout(showPreview, 180);
+        }
       }}
       onMouseLeave={() => {
         props.hover(null);
@@ -360,7 +362,11 @@ function NavigationMark(props: {
           <View
             onMouseEnter={keep}
             onMouseLeave={leave}
-            ref={(node) => popup.set(node)}
+            focusable={!!props.sections && !props.sections.items(props.item().turnKey).length}
+            ref={(node) => {
+              popup.set(node);
+              if (keyboard && !props.sections?.items(props.item().turnKey).length) node.focus();
+            }}
             style={{ gap: 6 }}
           >
             {content()}
@@ -368,7 +374,9 @@ function NavigationMark(props: {
               <SectionList
                 turnKey={() => props.item().turnKey}
                 sections={props.sections!}
-                close={close}
+                close={() => {
+                  if (keyboard || !props.sections?.active(props.item().turnKey)) close();
+                }}
                 firstRef={(node) => {
                   firstHeading = node;
                   if (keyboard) node.focus();
@@ -396,6 +404,7 @@ export function TurnNavigation(props: {
 }) {
   const height = signal(0);
   const edgeFade = signal({ top: 0, bottom: 0 });
+  const previewOwner = signal<string | null>(null);
   const hovered = signal<string | null>(null);
   const scrubbed = signal<string | null>(null);
   let offset = 0;
@@ -504,13 +513,14 @@ export function TurnNavigation(props: {
           {(item, index) => (
             <NavigationMark
               item={item}
+              owner={previewOwner}
+              own={(key) => previewOwner.set(key)}
               active={(props.visible?.().has(item().turnKey) ?? false) || activeIndex() === index()}
               busy={props.busy() === item().turnKey}
               sections={props.sections}
               reply={props.reply}
               preview={props.preview}
               distance={hoveredIndex() < 0 ? Infinity : Math.abs(hoveredIndex() - index())}
-              interacting={hoveredIndex() >= 0}
               hover={(key) => hovered.set(key)}
               select={(item) => props.navigate(item, 'select')}
             />
