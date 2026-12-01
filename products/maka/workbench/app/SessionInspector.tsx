@@ -77,6 +77,8 @@ function countPatchLines(patch: string): { added: number; deleted: number } {
   return { added, deleted };
 }
 
+const linkRowHeight = 24;
+
 export function SessionInspector(props: {
   sessionId: string;
   workspacePath?: string;
@@ -300,7 +302,7 @@ export function SessionInspector(props: {
               <Text style={sectionTitleStyle()}>{tr('Session links')}</Text>
               <View style={{ position: 'relative' }}>
                 <Scroll
-                  style={{ maxHeight: 120, flexShrink: 0 }}
+                  style={{ maxHeight: 3 * linkRowHeight, flexShrink: 0 }}
                   onLayout={({ bounds }) => linkViewportHeight.set(bounds.size.height)}
                   onScroll={({ offset }) => linkScrollY.set(offset.y)}
                 >
@@ -311,6 +313,8 @@ export function SessionInspector(props: {
                         cleanup(() => {
                           ref = undefined;
                         });
+                        const hovered = signal(false);
+                        const focused = signal(false);
                         const name = () => link().label || tr(link().kind);
                         const copy = async () => {
                           try {
@@ -327,7 +331,17 @@ export function SessionInspector(props: {
                           }
                         };
                         return (
-                          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                          <View
+                            onMouseEnter={() => hovered.set(true)}
+                            onMouseLeave={() => hovered.set(false)}
+                            onFocusIn={() => focused.set(true)}
+                            onFocusOut={() => focused.set(false)}
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              height: linkRowHeight,
+                            }}
+                          >
                             <Button
                               ref={(node) => {
                                 ref = node;
@@ -350,40 +364,45 @@ export function SessionInspector(props: {
                                 ...menuRowStyle(),
                                 flex: 1,
                                 minWidth: 0,
-                                paddingVertical: 4,
+                                minHeight: linkRowHeight,
+                                paddingVertical: 0,
+                                alignItems: 'baseline',
                               }}
                               hoverStyle={menuRowHoverStyle()}
                               focusStyle={quietFocusStyle()}
                             >
-                              <View style={{ flex: 1, minWidth: 0 }}>
-                                <Text
-                                  style={[
-                                    { ...captionTextStyle, color: C.accentText },
-                                    {
-                                      numberOfLines: 1,
-                                      textOverflow: 'ellipsis',
-                                    },
-                                  ]}
-                                >
-                                  {name()}
-                                </Text>
-
-                                <Text
-                                  style={[
-                                    { fontSize: 12, lineHeight: 16, color: C.strongText },
-                                    { numberOfLines: 1, textOverflow: 'ellipsis-middle' },
-                                  ]}
-                                >
-                                  {tr(link().kind)}
-                                </Text>
-                              </View>
+                              <Text
+                                style={[
+                                  {
+                                    ...captionTextStyle,
+                                    flex: 1,
+                                    minWidth: 0,
+                                    color: C.accentText,
+                                  },
+                                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                ]}
+                              >
+                                {name()}
+                              </Text>
+                              <Text
+                                style={{
+                                  fontSize: 12,
+                                  lineHeight: 16,
+                                  flexShrink: 0,
+                                  color: C.strongText,
+                                }}
+                              >
+                                {tr(link().kind)}
+                              </Text>
                             </Button>
-                            <IconButton
-                              compact
-                              label={tr('Copy link') + ' · ' + name()}
-                              icon="copy"
-                              onPress={copy}
-                            />
+                            <View style={{ opacity: hovered() || focused() ? 1 : 0 }}>
+                              <IconButton
+                                compact
+                                label={tr('Copy link') + ' · ' + name()}
+                                icon="copy"
+                                onPress={copy}
+                              />
+                            </View>
                           </View>
                         );
                       }}
@@ -397,7 +416,7 @@ export function SessionInspector(props: {
                       bottom: 0,
                       left: 0,
                       right: 0,
-                      height: 12,
+                      height: 6,
                       pointerEvents: 'none',
                       backgroundImage: `linear-gradient(180deg, ${panelColor()}00 0%, ${panelColor()} 100%)`,
                     }}
