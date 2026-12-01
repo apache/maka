@@ -624,12 +624,9 @@ export function Launcher(props: {
   const navigate = (direction: -1 | 1) => {
     cancelVoice();
     const index = selected();
-    // Prefer navigating the result list; only fall back to input history
-    // when there are no rows to move through (e.g. an empty result set).
-    const next =
-      props.scope() || rows().length
-        ? null
-        : historyAtSelection(props.history(), index, cursor, query(), direction);
+    const next = props.scope()
+      ? null
+      : historyAtSelection(props.history(), index, cursor, query(), direction);
     if (next) {
       cursor = next;
       selection.set(null);
@@ -899,9 +896,7 @@ export function Launcher(props: {
     <View style={frameStyle()}>
       <If
         when={props.page() === null}
-        else={
-          <QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />
-        }
+        else={<QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />}
       >
         <View style={quickBarStyle}>
           <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
@@ -1166,7 +1161,8 @@ export function Launcher(props: {
                     }}
                     onCompositionChange={({ composing }) => actionComposing.set(composing)}
                     onSubmit={() => {
-                      if (!actionComposing()) selectAction(visibleActions()[activeAction()]?.action);
+                      if (!actionComposing())
+                        selectAction(visibleActions()[activeAction()]?.action);
                     }}
                     style={{
                       ...inputTextStyle,
