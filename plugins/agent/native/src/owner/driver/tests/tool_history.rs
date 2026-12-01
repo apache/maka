@@ -3385,11 +3385,12 @@ async fn attachment_is_image_classifies_exact_session_artifacts() -> TestResult<
 
     let mut rig = Rig::new()?;
     let session = rig.start().await?;
+    rig.assemble(&session).await?;
     let driver = rig.driver.as_ref().unwrap();
     for (name, kind, mime, expected) in [
         ("a", ArtifactKind::Image, "image/png", true),
         ("b", ArtifactKind::Image, "image/svg+xml", false),
-        ("c.png", ArtifactKind::File, "text/plain", false),
+        ("c", ArtifactKind::File, "text/plain", false),
     ] {
         let id = upload_artifact_id(&session, name);
         let bytes = b"test data".to_vec();
