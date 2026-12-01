@@ -2874,6 +2874,54 @@ mod tests {
     }
 
     #[test]
+    fn launcher_keeps_the_search_field_and_updates_its_hint_when_switching_tools() {
+        use std::{
+            collections::HashMap,
+            sync::{Arc, Mutex},
+        };
+
+        let mut app = fixture("quick-settings.tsx");
+        app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();
+        let hints = Arc::new(Mutex::new(HashMap::new()));
+        let seen = hints.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let nsh_core::MountItem::Input { id, config } = item {
+                    seen.lock().unwrap().insert(*id, config.placeholder.clone());
+                }
+            }
+        });
+        app.press_key("f8").unwrap();
+        let home = "label:Search tools or ask Maka";
+        let input = app.screen().id(home).unwrap();
+        for tool in ["Alpha", "Beta"] {
+            app.press_key("mod+a").unwrap();
+            app.press_key("backspace").unwrap();
+            app.type_text(home, tool).unwrap();
+            app.press_key("down").unwrap();
+            let row = format!("label:Open {tool} Two {tool}");
+            assert!(app.screen().selected(&row).unwrap());
+            app.press_key("enter").unwrap();
+            let hint = format!("Search {tool} Two");
+            let entered = format!("label:{hint}");
+            app.wait_for(&entered).unwrap();
+            assert_eq!(app.screen().id(&entered).unwrap(), input);
+            assert_eq!(hints.lock().unwrap().get(&input), Some(&hint));
+            assert_eq!(app.screen().input_text(&entered).unwrap(), Some(""));
+            app.press_key("x").unwrap();
+            assert_eq!(app.screen().input_text(&entered).unwrap(), Some("x"));
+            app.press_key("escape").unwrap();
+            assert_eq!(app.screen().id(home).unwrap(), input);
+            assert_eq!(
+                hints.lock().unwrap().get(&input).map(String::as_str),
+                Some("Search tools or ask Maka")
+            );
+            assert_eq!(app.screen().input_text(home).unwrap(), Some(tool));
+            assert!(app.screen().selected(&row).unwrap());
+        }
+    }
+
+    #[test]
     fn launcher_filters_selected_actions_and_restores_the_query() {
         let mut app = fixture("quick-settings.tsx");
         app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();

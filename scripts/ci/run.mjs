@@ -628,10 +628,10 @@ export function executor(
       await run(join(target, 'ci/maka-bridge'), ['--version']);
       await nextest(id);
     } else if (id === 'macos-nsh') {
-      await runSuites(['unit', 'menu', 'shader-resize', 'undo'], async (stage) => {
+      await runSuites(['unit', 'menu', 'shader-resize', 'focus', 'undo'], async (stage) => {
         if (stage === 'unit')
           await nextest(id, false, filter, ['--no-tests=fail', '-j', '1', ...extra]);
-        else if (stage === 'menu' || stage === 'shader-resize')
+        else if (stage === 'menu' || stage === 'shader-resize' || stage === 'focus')
           await cargo(
             [
               'test',
@@ -652,7 +652,9 @@ export function executor(
                 ...suiteEnv(id),
                 ...(stage === 'menu'
                   ? { NSH_MENU_LABELS_CHECK_ONLY: '1' }
-                  : { NSH_SHADER_CONTENT_CHECK_ONLY: 'resize' }),
+                  : stage === 'shader-resize'
+                    ? { NSH_SHADER_CONTENT_CHECK_ONLY: 'resize' }
+                    : { NSH_INPUT_QUEUE_CHECK_ONLY: '1' }),
               },
             },
           );

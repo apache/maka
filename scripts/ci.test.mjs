@@ -494,7 +494,11 @@ test('non-archived native regressions fail empty selections and GTK runs under X
       run: async (exe, args, { env }) => {
         calls.push({ exe, args });
         if (args.includes('native') && args.includes('--ignored'))
-          appKitModes.push([env.NSH_MENU_LABELS_CHECK_ONLY, env.NSH_SHADER_CONTENT_CHECK_ONLY]);
+          appKitModes.push([
+            env.NSH_MENU_LABELS_CHECK_ONLY,
+            env.NSH_SHADER_CONTENT_CHECK_ONLY,
+            env.NSH_INPUT_QUEUE_CHECK_ONLY,
+          ]);
         return args[0] === 'metadata' ? JSON.stringify({ target_directory: nativeTarget }) : '';
       },
     },
@@ -515,8 +519,9 @@ test('non-archived native regressions fail empty selections and GTK runs under X
   assert(calls.some(({ args }) => args.includes('native-pixels')));
   assert(calls.some(({ args }) => args.includes('terminal_native') && !args.includes('--lib')));
   assert.deepEqual(appKitModes, [
-    ['1', undefined],
-    [undefined, 'resize'],
+    ['1', undefined, undefined],
+    [undefined, 'resize', undefined],
+    [undefined, undefined, '1'],
   ]);
   const macUnits = calls.find(
     ({ args }) => args.includes('nextest') && args.includes('nsh-platform-macos'),

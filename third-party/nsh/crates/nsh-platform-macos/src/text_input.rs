@@ -3854,31 +3854,27 @@ fn auto_focus(surface: &Rc<Surface>, input: &Rc<InputState>) {
     let mut frames = 0;
     surface.add_draw_callback(move |surface, _| {
         frames += 1;
-        let Some(input) = weak.upgrade() else {
-            return false;
-        };
-        if !input.focus_pending.get() {
-            return false;
-        }
-        let blocked = input
-            .cx
-            .get()
-            .is_some_and(|(_, view, _)| view.ns().window().is_some() && !view.can_reach());
-        if blocked {
-            input.focus_pending.set(false);
-            return false;
-        }
-        let editor = input.editor.borrow().clone();
-        if editor.responder().window().is_none() {
-            // Not on screen yet; an input never shown stops trying.
-            if frames >= 120 {
-                input.focus_pending.set(false);
-                return false;
+        if let Some(input) = weak.upgrade()
+            && input.focus_pending.get()
+        {
+            let blocked = input
+                .cx
+                .get()
+                .is_some_and(|(_, view, _)| view.ns().window().is_some() && !view.can_reach());
+            let editor = input.editor.borrow().clone();
+            let mounted = editor.responder().window().is_some();
+            if !blocked && !mounted && frames < 120 {
+                return true;
             }
-            return true;
+            input.focus_pending.set(false);
+            if !blocked && mounted {
+                input.focus_editor(Some(surface), false);
+            }
         }
-        input.focus_pending.set(false);
-        input.focus_editor(Some(surface), false);
+        // Finishing or abandoning autofocus must also release keys held by its fence.
+        if !has_pending_auto_focus(surface) {
+            engine_caught_up(surface);
+        }
         false
     });
 }
@@ -5162,7 +5158,10 @@ pub(crate) fn hold_nsevent(surface: &Rc<Surface>, event: &NSEvent) -> bool {
 }
 
 fn replay_nsevent(surface: &Rc<Surface>, event: &NSEvent) {
-    let Some(window) = surface.root.ns().window() else {
+    let Some(window) = event
+        .window(surface.mtm)
+        .filter(|window| crate::window::root_in(surface, window).is_some())
+    else {
         return;
     };
     with_replaying(surface, || {
