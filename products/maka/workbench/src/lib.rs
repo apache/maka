@@ -4078,6 +4078,123 @@ mod tests {
         app.submit("label:Connection ID").unwrap();
         app.wait_for("text:stats:3:1:1").unwrap();
     }
+
+    #[test]
+    fn usage_limits_layouts_popover_and_settings_below() {
+        let mut app = headless_fixture_in(
+            "tests/fixtures/usage-limits.tsx",
+            Size::new(px(640.0), px(480.0)),
+            true,
+            nsh_core::platform::Idiom::Desktop,
+        );
+        let bounds = |app: &nsh_testing::Headless, sel: &str| {
+            app.screen().layout(sel).unwrap().unwrap().bounds
+        };
+        let near = |a: Points, b: Points, tol: f32| (a.0 - b.0).abs() <= tol;
+        app.wait_for("text:Gemini Models").unwrap();
+
+        let (group, five_h, pct_88, reset_2h) = (
+            bounds(&app, "text:Gemini Models"),
+            bounds(&app, "text:5 hr >> nth=0"),
+            bounds(&app, "text:88%"),
+            bounds(&app, "text:2h"),
+        );
+        assert!(near(group.origin.y, reset_2h.origin.y, 1.5));
+        assert!(
+            group.origin.x < five_h.origin.x
+                && five_h.origin.x < pct_88.origin.x
+                && pct_88.origin.x < reset_2h.origin.x
+        );
+        assert!(near(
+            bounds(&app, "text:Weekly").origin.x,
+            five_h.origin.x,
+            1.5
+        ));
+        assert!(near(
+            bounds(&app, "text:Disabled").right(),
+            reset_2h.right(),
+            2.0
+        ));
+        assert!(near(
+            bounds(&app, "text:-$12.5").right(),
+            reset_2h.right(),
+            2.0
+        ));
+
+        // SettingsRow / SettingsSwitch: top-aligned leading, flush no-leading Switch, click-through & preserved controls.
+        let provider = bounds(&app, "text:Provider");
+        assert!(near(
+            bounds(&app, "label:Brand mark").center().y,
+            provider.center().y,
+            12.0
+        ));
+        assert!(near(group.origin.x, provider.origin.x, 1.5));
+        let plain_x = bounds(&app, "text:Plain row").origin.x;
+        assert!(near(
+            bounds(&app, "text:Plain switch").origin.x,
+            plain_x,
+            1.5
+        ));
+        assert!(near(
+            bounds(&app, "text:Plain credits").origin.x,
+            plain_x,
+            1.5
+        ));
+
+        app.hover("text:2h").unwrap();
+        app.wait_for("text:/^Resets /").unwrap();
+        app.press("text:2h").unwrap();
+        app.press("text:/6k.*10k tokens/").unwrap();
+        app.wait_for("text:Presses: 2").unwrap();
+
+        let switch_id = app.screen().id("role:switch[Agent]").unwrap();
+        let expanded_switch = bounds(&app, "id:agent-switch-row");
+        app.press("role:switch[Agent]").unwrap();
+        assert_eq!(app.screen().id("role:switch[Agent]").unwrap(), switch_id);
+        assert!(bounds(&app, "id:agent-switch-row").size.height < expanded_switch.size.height);
+
+        // Real 12-row ComposerUsageLimits in 480px viewport fits inside available room above trigger.
+        app.press("role:button[Popover]").unwrap();
+        app.wait_for("text:7d 30%").unwrap();
+        let trigger = bounds(&app, "text:7d 30%");
+        app.press("text:7d 30%").unwrap();
+        app.wait_for("text:Model Group 1").unwrap();
+        assert!(bounds(&app, "text:Antigravity").origin.y.0 >= 0.0);
+        assert!(bounds(&app, "text:Model Group 1").bottom().0 < trigger.origin.y.0);
+        assert!(
+            app.screen()
+                .layout("text:Model Group 6")
+                .unwrap()
+                .unwrap()
+                .clipped
+        );
+
+        // 80-column terminal: single-line rows, quantity, disabled, long-label truncation, and balance.
+        let mut tui = headless_fixture_in(
+            "tests/fixtures/usage-limits.tsx",
+            Size::new(px(640.0), px(480.0)),
+            true,
+            nsh_core::platform::Idiom::Terminal,
+        );
+        tui.wait_for("text:88%").unwrap();
+        assert!(
+            !tui.screen()
+                .layout("text:/6k.*10k tokens/")
+                .unwrap()
+                .unwrap()
+                .clipped
+        );
+        assert!(
+            !tui.screen()
+                .layout("text:Disabled")
+                .unwrap()
+                .unwrap()
+                .clipped
+        );
+        assert!(bounds(&tui, "text:Purchased credits").size.width.0 >= 100.0);
+        let t_long = tui.screen().layout("text:23h 59m").unwrap().unwrap();
+        assert!(!t_long.clipped && t_long.bounds.right().0 <= 640.0);
+    }
 }
 
 #[cfg(test)]

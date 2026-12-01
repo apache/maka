@@ -203,7 +203,7 @@ function ConnectionList(props: {
                     item().enabled && item().enabledModelCount === 0 ? tr('No models') : undefined
                   }
                   leading={<BrandIcon id={item().provider.name} muted={!item().enabled} />}
-                  detail={
+                  below={
                     <If when={item().enabled && item().usageLimits}>
                       <UsageLimits
                         target={() => ({
