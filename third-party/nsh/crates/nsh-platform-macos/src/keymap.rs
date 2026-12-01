@@ -130,7 +130,7 @@ fn matched(surface: &Rc<Surface>, event: &NSEvent, fallback: bool) -> bool {
     if crate::window::blocked(surface, own.then_some(&root)) {
         return false;
     }
-    crate::input::enter(surface, own.then_some(root));
+    crate::input::enter(surface, own.then(|| root.clone()));
     if composing(&window) {
         return false;
     }
@@ -169,7 +169,7 @@ fn matched(surface: &Rc<Surface>, event: &NSEvent, fallback: bool) -> bool {
             crate::text::clear(surface);
         }
     }
-    let path = crate::input::focus_path(surface);
+    let path = crate::input::focus_path_in(surface, &root, &window);
     let mut focus = KeyFocus::default();
     focus.editing = editing;
     focus.control = control;
@@ -185,11 +185,14 @@ fn matched(surface: &Rc<Surface>, event: &NSEvent, fallback: bool) -> bool {
         |id| path.contains(&id),
     );
     if let Some(id) = found.fired() {
-        surface.event(
-            ROOT_ID,
-            EventKind::KeyCommand,
-            EventPayload::Value(PayloadValue::Number(id as f64)),
-        );
+        surface.control(|c| {
+            c.set_focus_path(path);
+            c.dispatch_event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(id as f64)),
+            );
+        });
         if keystroke.key != Key::Escape && found.consumed() {
             crate::text_input::arm(surface);
         }

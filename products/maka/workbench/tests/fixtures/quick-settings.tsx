@@ -110,7 +110,7 @@ function Fixture() {
               page={route}
               selection={selection}
               scope={() => null}
-              history={() => ['remembered']}
+              history={() => ['older', 'remembered']}
               remember={() => {}}
               listenOnOpen={signal(null)}
               failure={signal(null)}

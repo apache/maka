@@ -1226,7 +1226,14 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &NSEvent, down: bool) -> bool {
     if down {
         surface.control(|c| c.set_input_modality(InputModality::Keyboard));
     }
-    surface.control(|control| control.set_focus_path(focus_path(surface)));
+    let path = event
+        .window(surface.mtm)
+        .and_then(|window| {
+            crate::window::root_in(surface, &window)
+                .map(|root| focus_path_in(surface, &root, &window))
+        })
+        .unwrap_or_else(|| focus_path(surface));
+    surface.control(|control| control.set_focus_path(path));
     if let Some(view) = control_activation_target(surface, event) {
         if down && !event.isARepeat() {
             activate(surface, view.id(), view.state().events, "keyboard");
@@ -1338,19 +1345,28 @@ pub(crate) fn focus_path(surface: &Surface) -> Vec<NodeId> {
         // A terminal surface is embedded in a hidden AppKit window.
         surface.root.clone()
     } else {
-        let Some(root) = crate::window::app_key_window(surface.mtm)
-            .and_then(|window| crate::window::root_in(surface, &window))
-        else {
+        let Some(root) = crate::window::key_window_root(surface) else {
             return Vec::new();
         };
         root
     };
-    let root = root.ns();
-    let Some(window) = root.window() else {
+    let Some(window) = root.ns().window() else {
         return Vec::new();
     };
+    focus_path_in(surface, &root, &window)
+}
+
+/// AppKit keyboard focus path inside `root` / `window`, used when an event
+/// already identifies its window (such as a non-activating popup while the app
+/// is inactive).
+pub(crate) fn focus_path_in(
+    surface: &Surface,
+    root: &NshView,
+    window: &objc2_app_kit::NSWindow,
+) -> Vec<NodeId> {
+    let root = root.ns();
     // AppKit can host its shared field editor outside the input's own subtree.
-    let mut view = if let Some(input) = crate::text_input::focused_input_view(surface, &window) {
+    let mut view = if let Some(input) = crate::text_input::focused_input_view(surface, window) {
         input.ns().retain()
     } else {
         let Some(view) = window
