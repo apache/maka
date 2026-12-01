@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import type { AgentAttachmentImageRead } from '../../../../packages/plugin-sdk/src/generated/runtime.ts';
 import type { TextViewBlock, TextViewDocument, TextViewInline } from 'nsh/base';
 
 export type DocumentTarget = { target: string; label: string; kind: 'Web page' | 'Image' | 'File' };
@@ -39,7 +40,7 @@ function describeTarget(
   image: boolean,
 ): DocumentTarget {
   const web = /^https?:\/\/([^/?#]*)([^?#]*)/i.exec(target);
-  const path = web ? web[2] : target.replace(/#L\d+.*$|:\d+(?::\d+)?$/, '');
+  const path = web ? web[2] : target.split(/[?#]/, 1)[0].replace(/:\d+(?::\d+)?$/, '');
   const filename = path.split(/[\\/]/).pop() ?? '';
   const kind =
     image || /\.(?:png|jpe?g|gif|svg|webp|avif|bmp|tiff?|ico|heic)$/i.test(filename)
@@ -91,4 +92,40 @@ export function recentLinks(mentions: SessionLink[]): SessionLink[] {
     if (!links.has(mention.key)) links.set(mention.key, mention);
   }
   return [...links.values()];
+}
+
+export function accessibleLinkNames(links: readonly SessionLink[]): Map<string, string> {
+  const names = new Map<string, string>();
+  const counts = new Map<string, number>();
+  for (const link of links) {
+    const web = /^https?:\/\/[^/?#]+(\/[^?#]*)?/i.exec(link.target);
+    if (!web) continue;
+    const name = [link.label, web[1]?.replace(/^\/+|\/+$/g, '')].filter(Boolean).join(' · ');
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+    names.set(link.key, name);
+  }
+  const ordinals = new Map<string, number>();
+  for (const [key, name] of names) {
+    if (counts.get(name)! < 2) continue;
+    const ordinal = (ordinals.get(name) ?? 0) + 1;
+    ordinals.set(name, ordinal);
+    names.set(key, name + ' · ' + ordinal);
+  }
+  return names;
+}
+
+export function verifiedAttachmentImage(
+  target: string,
+  sessionId: string,
+  read: (request: AgentAttachmentImageRead) => Promise<{ mimeType: string }>,
+): Promise<boolean> | undefined {
+  const match = /^(?:attachment:|maka:\/\/runtime\/attachments\/)([A-Za-z0-9_-]+)$/.exec(target);
+  if (!match) return;
+  return read({ sessionId, source: { kind: 'artifact', id: match[1] }, offset: 0 }).then(
+    (page) => page.mimeType.startsWith('image/'),
+    (reason) => {
+      if (/agent_image_source_invalid|agent_image_unavailable/.test(String(reason))) return false;
+      throw reason;
+    },
+  );
 }

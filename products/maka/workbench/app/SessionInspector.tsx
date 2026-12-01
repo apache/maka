@@ -18,7 +18,7 @@
  */
 
 import { formatCount } from './numberFormat';
-import { Clipboard, cleanup, effect, Scroll, signal, Text, untracked, View } from 'nsh';
+import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
 import { Button, Popover } from 'nsh/base';
 
 import type {
@@ -28,7 +28,7 @@ import type {
 import { type AnswerSource, AnswerSourceList } from './AnswerSources';
 import { toast } from './toastStore';
 import { useHost } from './host';
-import type { SessionLink } from './sessionLinks';
+import { accessibleLinkNames, verifiedAttachmentImage, type SessionLink } from './sessionLinks';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText, errorText, renderText } from './text';
@@ -100,6 +100,7 @@ export function SessionInspector(props: {
   openPullRequest?(target: Omit<WorkspacePullRequestTarget, 'sessionId'>): void;
 }) {
   const host = useHost();
+  const accessibleNames = computed(() => accessibleLinkNames(props.links()));
   const revisions = signal<GitRevisions | null>(null);
   const diffStats = signal<{ files: number; added: number; deleted: number } | null>(null);
   const changesError = createText();
@@ -315,7 +316,29 @@ export function SessionInspector(props: {
                         });
                         const hovered = signal(false);
                         const focused = signal(false);
-                        const name = () => link().label || tr(link().kind);
+                        const verifiedImage = signal(false);
+                        const probe =
+                          link().kind === 'File' &&
+                          verifiedAttachmentImage(link().target, link().sessionId, (request) =>
+                            host.query('agent', 'attachmentImage', request),
+                          );
+                        if (probe) {
+                          let mounted = true;
+                          cleanup(() => {
+                            mounted = false;
+                          });
+                          void probe.then(
+                            (image) => {
+                              if (mounted) verifiedImage.set(image);
+                            },
+                            (reason) => {
+                              console.warn('Could not identify session link attachment', reason);
+                            },
+                          );
+                        }
+                        const kind = () => (verifiedImage() ? 'Image' : link().kind);
+                        const name = () => link().label || tr(kind());
+                        const accessibleName = () => accessibleNames().get(link().key) || name();
                         const copy = async () => {
                           try {
                             await Clipboard.writeText(link().target);
@@ -347,7 +370,7 @@ export function SessionInspector(props: {
                                 ref = node;
                               }}
                               role="link"
-                              accessibilityLabel={name() + ', ' + tr(link().kind)}
+                              accessibilityLabel={accessibleName() + ', ' + tr(kind())}
                               tooltip={textTooltip(() => link().target)}
                               onPress={() =>
                                 void props.openSessionLink(
@@ -392,13 +415,14 @@ export function SessionInspector(props: {
                                   color: C.strongText,
                                 }}
                               >
-                                {tr(link().kind)}
+                                {tr(kind())}
                               </Text>
                             </Button>
                             <View style={{ opacity: hovered() || focused() ? 1 : 0 }}>
                               <IconButton
                                 compact
-                                label={tr('Copy link') + ' · ' + name()}
+                                label={tr('Copy link') + ' · ' + accessibleName()}
+                                tooltip={tr('Copy link')}
                                 icon="copy"
                                 onPress={copy}
                               />

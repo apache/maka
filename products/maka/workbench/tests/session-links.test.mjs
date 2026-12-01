@@ -19,7 +19,12 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { documentTargets, recentLinks } from '../app/sessionLinks.ts';
+import {
+  accessibleLinkNames,
+  documentTargets,
+  recentLinks,
+  verifiedAttachmentImage,
+} from '../app/sessionLinks.ts';
 
 test('collects links and image targets in document order, excluding code', () => {
   const link = (url) => ({ type: 'link', url, content: [{ type: 'text', text: 'Read more' }] });
@@ -63,4 +68,66 @@ test('derives concise names and types while retaining the verbatim destination',
       { target, label, kind },
     ]);
   }
+});
+
+function bareLink(target) {
+  return documentTargets({
+    blocks: [
+      {
+        type: 'paragraph',
+        content: [{ type: 'link', url: target, content: [{ type: 'text', text: target }] }],
+      },
+    ],
+  })[0];
+}
+
+test('gives same-host destinations separate spoken names without reading query secrets', () => {
+  const targets = [
+    'https://example.org/guide?token=secret',
+    'https://example.org/guide#section',
+    'https://example.org/help',
+  ];
+  const names = accessibleLinkNames(
+    targets.map((target) => ({ ...bareLink(target), key: target })),
+  );
+  assert.deepEqual(
+    [...names.values()],
+    ['example.org · guide · 1', 'example.org · guide · 2', 'example.org · help'],
+  );
+});
+
+test('ordinary attachment links use source-scoped image metadata', async () => {
+  for (const target of ['attachment:abc', 'maka://runtime/attachments/abc']) {
+    const link = bareLink(target);
+    const probe = (read) => verifiedAttachmentImage(link.target, 'sender', read);
+    assert.equal(
+      await probe(async (request) => {
+        assert.deepEqual(request, {
+          sessionId: 'sender',
+          source: { kind: 'artifact', id: 'abc' },
+          offset: 0,
+        });
+        return { mimeType: 'image/png' };
+      }),
+      true,
+    );
+    assert.equal(
+      await probe(async () => {
+        throw new Error('agent_image_source_invalid');
+      }),
+      false,
+    );
+    assert.equal(await probe(async () => ({ mimeType: 'application/pdf' })), false);
+  }
+});
+
+test('classifies the filename before query, fragment or line anchor and retains the full target', () => {
+  for (const target of [
+    'screens/first capture.PNG?size=2',
+    'screens/first capture.PNG#thumbnail',
+    'screens/first capture.PNG#l12-l18',
+  ]) {
+    assert.deepEqual(bareLink(target), { target, label: 'first capture.PNG', kind: 'Image' });
+  }
+  assert.equal(bareLink('notes.txt?image=preview.png').kind, 'File');
 });
