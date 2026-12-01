@@ -878,16 +878,8 @@ impl Session {
                 handle: Handle::App(handle),
                 action,
             } => {
-                self.action(
-                    &handle,
-                    action,
-                    session,
-                    cancellation,
-                    language,
-                    #[cfg(target_os = "windows")]
-                    invocation,
-                )
-                .await
+                self.action(&handle, action, session, cancellation, language, invocation)
+                    .await
             }
             Command::Action {
                 handle: Handle::Tab(_),
@@ -1814,8 +1806,10 @@ impl Session {
         session: &str,
         cancellation: &CancellationToken,
         language: Language,
-        #[cfg(target_os = "windows")] invocation: &crate::InvocationContext<'_>,
+        invocation: &crate::InvocationContext<'_>,
     ) -> Result<Value, ToolError> {
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = invocation;
         let action = match action {
             Action::LinuxClick { input } => {
                 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
@@ -1981,6 +1975,42 @@ impl Session {
                 self.targets.get_mut(handle).unwrap().invalidate_capture();
                 return result.map(|result| result.structured_content.unwrap_or(Value::Null));
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Action::Click {
+            target: Position::Element(index),
+            options,
+        } = &action
+            && let Some(macos) = self.targets.get(handle).unwrap().macos.clone()
+        {
+            let count = options.click_count.unwrap_or(1);
+            if !(1..=3).contains(&count) {
+                return Err(failed("clickCount must be between 1 and 3"));
+            }
+            let index = i64::try_from(*index).map_err(|_| failed("element index out of range"))?;
+            let button = options.mouse_button.unwrap_or(MouseButton::Left);
+            let always_simulate =
+                crate::macos::page_scroll::element_click::configured_simulation()?;
+            let authority = invocation
+                .native_monitor_authority()
+                .ok_or_else(|| failed("native input requires its current Host monitor lease"))?;
+            let focus = macos.attach_focus(self.epoch, authority).await?;
+            let result = macos
+                .element_click(
+                    crate::macos::page_scroll::element_click::ElementInput {
+                        index,
+                        count: i64::from(count),
+                        button,
+                        always_simulate,
+                    },
+                    cancellation.clone(),
+                    focus,
+                    self.owner.cursor(),
+                    self.native.clone(),
+                )
+                .await;
+            self.targets.get_mut(handle).unwrap().invalidate_capture();
+            return result.map(|()| Value::Null);
         }
         let cursor_requested = matches!(action, Action::MoveCursor { .. });
         let point = if cursor_requested

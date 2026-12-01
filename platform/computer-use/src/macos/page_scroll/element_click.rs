@@ -134,12 +134,15 @@ impl PendingClick {
         generation: String,
         bundle: Option<String>,
         target: &Target,
-        mut input: ElementInput,
+        input: ElementInput,
         focus: Arc<Resource>,
         cancellation: CancellationToken,
     ) -> Result<Box<Self>, ToolError> {
         check_admission(&focus, &cancellation)?;
         target.verify()?;
+        if target.elements.is_empty() {
+            return Err(failed("stale_element: read getAXState first"));
+        }
         let element = u64::try_from(input.index)
             .ok()
             .and_then(|index| target.elements.get(&index))
@@ -147,10 +150,6 @@ impl PendingClick {
             .ok_or_else(|| {
                 crate::macos::server_error(format_args!("{} is an invalid element ID", input.index))
             })?;
-        // The indexed native caller has a two-case click type.
-        if !matches!(input.button, MouseButton::Right) {
-            input.button = MouseButton::Left;
-        }
         let permit = focus.input_permit()?;
         Ok(Box::new(Self {
             pid,
@@ -257,16 +256,26 @@ impl PendingClick {
         }
         let actions = target::action_names(&self.element).unwrap_or_default();
         self.check()?;
-        let action = if actions.iter().any(|value| value == "AXPick") {
-            Some("AXPick")
-        } else if actions.iter().any(|value| value == "AXPress") {
-            Some("AXPress")
-        } else {
-            None
+        let action = match self.input.button {
+            MouseButton::Left if self.input.count == 1 => {
+                if actions.iter().any(|value| value == "AXPick") {
+                    Some("AXPick")
+                } else if actions.iter().any(|value| value == "AXPress") {
+                    Some("AXPress")
+                } else {
+                    None
+                }
+            }
+            MouseButton::Right if self.input.count == 1 => {
+                if actions.iter().any(|value| value == "AXShowMenu") {
+                    Some("AXShowMenu")
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
         if !self.input.always_simulate
-            && self.input.count < 2
-            && matches!(self.input.button, MouseButton::Left)
             && let Some(action) = action
         {
             let physical = if inside_web_view(&self.element, self.bundle.as_deref(), &mut guard)? {
