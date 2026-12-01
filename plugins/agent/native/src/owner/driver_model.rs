@@ -35,7 +35,7 @@ use maka_agent_facts::{
     durable::*,
     execution::SystemPrompt,
     input::RunInput,
-    model::{ModelPart, prompt::Message},
+    model::prompt::Message,
 };
 use maka_agent_state::{ContentBlob, Store, fold::RunView, session_history::SessionHistory};
 use maka_event_log::SessionStore;
@@ -753,77 +753,75 @@ impl DriverModel {
         };
         let definitions: Vec<_> = definitions.into_iter().map(Arc::new).collect();
         let queue = self.state.queue();
-        let (cut, notifications, prefetched_step, prefetched_memory_reads, prefetched_calibration) =
-            if !summary
-                && view.run == self.execution.run_id
-                && !matches!(input.as_ref(), RunInput::Continuation { .. })
-                && view.replans.is_empty()
+        let (cut, notifications, prefetched_step, prefetched_calibration) = if !summary
+            && view.run == self.execution.run_id
+            && !matches!(input.as_ref(), RunInput::Continuation { .. })
+            && view.replans.is_empty()
+        {
+            let candidate_prefix = if preflight.is_none()
+                && !matches!(mode, Preparation::Prefix { .. })
+                && view.terminal.is_none()
+                && view.cells.is_empty()
+                && view.external.is_none()
             {
-                let candidate_prefix = if preflight.is_none()
-                    && !matches!(mode, Preparation::Prefix { .. })
-                    && view.terminal.is_none()
-                    && view.cells.is_empty()
-                    && view.external.is_none()
-                {
-                    self.replay_cache
-                        .prompt_prefix
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .and_then(|cached| cached.take())
-                } else {
-                    None
-                };
-                let prev_check = candidate_prefix.as_ref().and_then(|(prev, _)| {
-                    (prev.run == view.run
-                        && prev.control_version == view.control_version
-                        && prev.input_ref == view.spec.input
-                        && prev.baseline == view.baseline
-                        && prev.source.current_revision <= view.revision)
-                        .then(|| (prev.source.current.clone(), prev.source.current_revision))
-                });
-                let history = self
-                    .state
-                    .session_history(view.spec.owner.clone(), view.spec.session_id.clone());
-                let snapshot = history
-                    .prepare_step_snapshot(view.run, view.revision, prev_check)
-                    .await?;
-                let prefetched = PrefetchedMainStep {
-                    current: snapshot.current,
-                    cut: snapshot.cut,
-                    has_risk_adjudication: snapshot.has_risk_adjudication,
-                    prev_prefix: candidate_prefix,
-                    prev_cut_matches: snapshot.prev_cut_matches,
-                    delta_after: snapshot.delta_after,
-                    delta_facts: snapshot.delta_facts.into_iter().map(Arc::new).collect(),
-                };
-                (
-                    Some(snapshot.steering),
-                    snapshot.notifications,
-                    Some(prefetched),
-                    Some(snapshot.has_memory_reads),
-                    snapshot.calibration,
-                )
+                self.replay_cache
+                    .prompt_prefix
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .and_then(|cached| cached.take())
             } else {
-                let cut = if summary {
-                    None
-                } else {
-                    Some(
-                        queue
-                            .steering(view.spec.session_id.clone(), view.run)
-                            .await?,
-                    )
-                };
-                let notifications = if summary {
-                    Vec::new()
-                } else {
-                    self.state
-                        .cells()
-                        .notifications(view.run, None, 128)
-                        .await?
-                };
-                (cut, notifications, None, None, None)
+                None
             };
+            let prev_check = candidate_prefix.as_ref().and_then(|(prev, _)| {
+                (prev.run == view.run
+                    && prev.control_version == view.control_version
+                    && prev.input_ref == view.spec.input
+                    && prev.baseline == view.baseline
+                    && prev.source.current_revision <= view.revision)
+                    .then(|| (prev.source.current.clone(), prev.source.current_revision))
+            });
+            let history = self
+                .state
+                .session_history(view.spec.owner.clone(), view.spec.session_id.clone());
+            let snapshot = history
+                .prepare_step_snapshot(view.run, view.revision, prev_check)
+                .await?;
+            let prefetched = PrefetchedMainStep {
+                current: snapshot.current,
+                cut: snapshot.cut,
+                has_risk_adjudication: snapshot.has_risk_adjudication,
+                prev_prefix: candidate_prefix,
+                prev_cut_matches: snapshot.prev_cut_matches,
+                delta_after: snapshot.delta_after,
+                delta_facts: snapshot.delta_facts.into_iter().map(Arc::new).collect(),
+            };
+            (
+                Some(snapshot.steering),
+                snapshot.notifications,
+                Some(prefetched),
+                snapshot.calibration,
+            )
+        } else {
+            let cut = if summary {
+                None
+            } else {
+                Some(
+                    queue
+                        .steering(view.spec.session_id.clone(), view.run)
+                        .await?,
+                )
+            };
+            let notifications = if summary {
+                Vec::new()
+            } else {
+                self.state
+                    .cells()
+                    .notifications(view.run, None, 128)
+                    .await?
+            };
+            (cut, notifications, None, None)
+        };
         let prefix_attempt = match &mode {
             Preparation::Prefix { attempt, .. }
                 if !view.model_steered(*attempt)
@@ -1382,14 +1380,6 @@ impl DriverModel {
                 max_output_tokens: request.request.max_output_tokens,
             };
             let spec = RequestSpec {
-                memory_replay: if match prefetched_memory_reads {
-                    Some(has_reads) => has_reads,
-                    None => self.history.has_memory_reads(view.run).await?,
-                } {
-                    maka_agent_facts::memory::MemoryReplay::Run(view.run)
-                } else {
-                    maka_agent_facts::memory::MemoryReplay::Shared
-                },
                 schema_version: SCHEMA_VERSION,
                 step: StepId::new(),
                 composition,
@@ -1949,8 +1939,7 @@ impl DriverModel {
                     && view.terminal.is_none()
                     && view.cells.is_empty()
                     && view.external.is_none()
-                    && view.replans.is_empty()
-                    && source_evidence.cut.through_sequence == 0;
+                    && view.replans.is_empty();
                 let target_digest = prompt_prefix_eligible
                     .then(|| {
                         maka_agent_engine::digest(&(
@@ -3116,15 +3105,7 @@ impl DriverModel {
                                 }
                                 Fact::StepPrepared { step, .. } => {
                                     let request = reader.request(item.recorded.run, *step).await?;
-                                    if !request.adjudications.is_empty()
-                                        && reader
-                                            .can_replay_memory(
-                                                request.memory_replay,
-                                                item.recorded.run,
-                                                self.execution.run_id,
-                                            )
-                                            .await?
-                                    {
+                                    if !request.adjudications.is_empty() {
                                         base = Some(Base::Request {
                                             sequence: item.sequence,
                                             run: item.recorded.run,
@@ -3134,12 +3115,6 @@ impl DriverModel {
                                     }
                                 }
                                 Fact::ContextCompacted { baseline } => {
-                                    if !self
-                                        .checkpoint_available(reader, item.recorded.run, baseline)
-                                        .await?
-                                    {
-                                        continue;
-                                    }
                                     base = Some(Base::Compacted {
                                         id: item.recorded.id,
                                         run: item.recorded.run,
@@ -3400,25 +3375,11 @@ impl DriverModel {
                         match fact.fact {
                             Fact::StepPrepared { step, .. } => {
                                 let request = reader.request(prior.run, step).await?;
-                                if !request.adjudications.is_empty()
-                                    && reader
-                                        .can_replay_memory(
-                                            request.memory_replay,
-                                            prior.run,
-                                            self.execution.run_id,
-                                        )
-                                        .await?
-                                {
+                                if !request.adjudications.is_empty() {
                                     base = Some(Base::Request { after, request });
                                 }
                             }
                             Fact::ContextCompacted { baseline } => {
-                                if !self
-                                    .checkpoint_available(reader, prior.run, &baseline)
-                                    .await?
-                                {
-                                    continue;
-                                }
                                 base = Some(Base::Compacted {
                                     id: fact.id,
                                     baseline,
@@ -3627,21 +3588,6 @@ impl DriverModel {
         prefetched: Option<(u64, &'a [Arc<RecordedFact>])>,
     ) -> BoxFuture<'a, Result<TailReplayOutcome, RunError>> {
         Box::pin(async move {
-            #[derive(Deserialize, Default)]
-            struct Readers {
-                #[serde(default)]
-                services: Vec<crate::tools::ServiceSelection>,
-            }
-            let aliases = if view.run != self.execution.run_id {
-                let frozen: Readers = reader.decode(view.run, &view.spec.tool_selection).await?;
-                frozen
-                    .services
-                    .into_iter()
-                    .filter_map(crate::tools::ServiceSelection::history_alias)
-                    .collect()
-            } else {
-                Default::default()
-            };
             let recorded = self
                 .recorded_inputs_from(
                     reader,
@@ -3649,7 +3595,6 @@ impl DriverModel {
                     covered_through,
                     recorded_after,
                     base_recorded,
-                    &aliases,
                     prefetched,
                 )
                 .await?;
@@ -3664,7 +3609,6 @@ impl DriverModel {
                 messages,
                 recorded,
                 failure_note,
-                aliases,
             )
             .with_prefix_state(last_emitted_attempt, allowed_attempts);
             let mut after = start_after;
@@ -3675,31 +3619,9 @@ impl DriverModel {
                 if page.is_empty() {
                     break;
                 }
-                let restricted = if view.run != self.execution.run_id {
-                    let results = page
-                        .iter()
-                        .filter(|f| {
-                            matches!(
-                                f.fact,
-                                Fact::ToolResultAccepted { .. }
-                                    | Fact::ModelObserved {
-                                        part: ModelPart::ToolCall { .. }
-                                            | ModelPart::ToolResult { .. },
-                                        ..
-                                    }
-                            )
-                        })
-                        .map(|f| f.id)
-                        .collect();
-                    self.history
-                        .archive_restrictions(results, reader.as_snapshot())
-                        .await?
-                } else {
-                    Default::default()
-                };
                 for fact in &page {
                     after = fact.revision;
-                    if let Some(work) = replay.apply(fact, restricted.get(&fact.id).copied())? {
+                    if let Some(work) = replay.apply(fact)? {
                         work.await?;
                     }
                 }

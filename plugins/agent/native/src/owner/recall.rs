@@ -201,15 +201,7 @@ impl Recall {
         } else {
             None
         };
-        let binding = project
-            .as_ref()
-            .map(|(scope, _)| scope)
-            .unwrap_or(&personal)
-            .clone();
         let data = self.data(call).map_err(|e| e.to_string())?;
-        maka_agent_state::recall::ensure_owner_caught_up_if_hidden_spans(&data, &self.owner)
-            .await
-            .map_err(|e| e.to_string())?;
         let mut page = data
             .query(maka_agent_state::memory::recall::SearchFacts {
                 personal,
@@ -222,22 +214,6 @@ impl Recall {
             })
             .await
             .map_err(|e| e.to_string())?;
-        if call.identity.agent().is_some() {
-            let facts = page
-                .facts
-                .iter()
-                .map(|f| crate::contract::LoadedMemory {
-                    scope: match f.scope {
-                        MemoryScope::Personal => "personal".into(),
-                        MemoryScope::Project { .. } => binding.location.clone(),
-                    },
-                    id: f.id.clone(),
-                    assertion: f.assertion,
-                    revision: f.revision,
-                })
-                .collect();
-            owner.record_memory_reads(call, binding, facts).await?;
-        }
         if let Some(reason) = project_gap {
             page.gaps.push(reason);
         }

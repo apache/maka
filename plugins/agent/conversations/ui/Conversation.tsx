@@ -225,6 +225,7 @@ import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
 import { sameValue } from '../../../shared/value';
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import {
+  botOutlineSources,
   botTurnReply,
   quoteBotMessage,
   reportedImageSession,
@@ -245,7 +246,7 @@ import {
   MessageRow,
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
-import { MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
+import { InlineSections, MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
 import { createTurnToc } from '../../../../products/maka/workbench/app/turnToc';
 import { compactTranscriptSize } from '../../../../products/maka/workbench/app/QuickBar';
 import { FinalActions } from '../../../../products/maka/workbench/app/FinalActions';
@@ -297,6 +298,7 @@ import type {
   TurnPresentation,
 } from '../../../../products/maka/workbench/app/processGroups';
 import {
+  leftTurnRail,
   railWidth,
   ReturnToLatest,
   TurnNavigation,
@@ -3284,12 +3286,17 @@ export function Conversation(props: ConversationProps) {
     const entry = displayEntry(id);
     return entry?.kind === 'row' ? entry.key : null;
   };
-  const navigateTurn = async (item: TurnNavigationItem, mode: 'select' | 'scrub' = 'select') => {
+  const navigateTurn = async (
+    item: TurnNavigationItem,
+    mode: 'select' | 'scrub' = 'select',
+    chapter?: string,
+  ) => {
     if (!alive) return;
     const key = loadedAnchorKey(item);
     if (mode === 'scrub' && (reading() !== 'chat' || key === null)) return;
     cancelNavigation();
-    if (key !== null) {
+    turnToc.cancelPendingJump();
+    if (key !== null && !chapter) {
       if (reading() === 'trajectory') jumpTrajectoryTurn(item.turnKey);
       else showAnchor(key, mode === 'select');
       return;
@@ -3316,7 +3323,8 @@ export function Conversation(props: ConversationProps) {
       )
         return;
       if (navigation() !== target) return;
-      if (reading() === 'trajectory') jumpTrajectoryTurn(item.turnKey);
+      if (chapter) turnToc.jumpTo(chapter, item.turnKey);
+      else if (reading() === 'trajectory') jumpTrajectoryTurn(item.turnKey);
       else {
         const key = loadedAnchorKey(item);
         if (key !== null) showAnchor(key, true);
@@ -5239,8 +5247,12 @@ export function Conversation(props: ConversationProps) {
   // The desktop rail's width, kept on both sides so the reading column stays centered.
   // Only while the rail shows: until then the column lines up with the composer's.
   const railInset = () => (platform.idiom !== 'terminal' && railShown() ? railWidth() + 8 : 0);
+  // Landmark text is immutable at its history fence. Share in-flight lookups
+  // when a reader revisits a mark while moving along the rail.
+  const promptPreviews = new Map<string, Promise<string>>();
   const rail = () => (
     <TurnNavigation
+      sections={leftTurnRail() && turnToc.mode().kind !== 'docked' ? sections : undefined}
       items={navigationItems}
       active={visibleTurn}
       visible={visibleTurns}
@@ -5257,12 +5269,19 @@ export function Conversation(props: ConversationProps) {
         const row = historyRows().userRows.get(historyRowKey(position));
         if (row) return row.text;
         if (item.anchor.kind !== 'landmark') return item.label;
-        const prompt = await host.query('agent', 'historyPrompt', {
-          sessionId,
-          through: item.anchor.through,
-          position,
-        });
-        return prompt?.text ?? item.label;
+        const cacheKey = JSON.stringify([item.anchor.through, position]);
+        let preview = promptPreviews.get(cacheKey);
+        if (!preview) {
+          preview = host
+            .query('agent', 'historyPrompt', { sessionId, through: item.anchor.through, position })
+            .then((prompt) => prompt?.text ?? item.label);
+          if (promptPreviews.size >= 32) promptPreviews.delete(promptPreviews.keys().next().value!);
+          promptPreviews.set(cacheKey, preview);
+          void preview.catch(() => {
+            if (promptPreviews.get(cacheKey) === preview) promptPreviews.delete(cacheKey);
+          });
+        }
+        return preview;
       }}
       navigate={(item, mode) => {
         void navigateTurn(item, mode).catch(report);
@@ -5276,6 +5295,7 @@ export function Conversation(props: ConversationProps) {
     listWidth: historyWidth,
     viewportHeight: () => readingSize().height,
     railInset,
+    leftRailInset: () => (leftTurnRail() ? railInset() : 0),
     atBottom: () => !historyBelow(),
     isTerminal: () => platform.idiom === 'terminal',
     rowTurnKey: entryTurn,
@@ -5291,11 +5311,7 @@ export function Conversation(props: ConversationProps) {
     rowOutputSources: (rowKey) => {
       if (rowKey.startsWith('bot/')) {
         const turnKey = rowKey.slice(4);
-        return bot.forTurn(turnKey).map((message) => ({
-          keyPrefix: `${message.sequence}:`,
-          text: message.text,
-          streaming: false,
-        }));
+        return botOutlineSources(bot.forTurn(turnKey));
       }
       if (rowStates.get(rowKey)?.sourceMode()) return [];
       const row = currentRow(rowKey);
@@ -5326,6 +5342,25 @@ export function Conversation(props: ConversationProps) {
       });
     },
   });
+  const sections = {
+    items: turnToc.itemsForTurn,
+    active: (key: string) => (turnToc.turnKey() === key ? turnToc.activeId() : null),
+    select: (key: string, id: string) => {
+      // The Bot outbox spans history pages; its synthetic row exists only on the
+      // page containing this turn. Hold the full part/block ID across the load.
+      if (botView() === 'bot' && !displayKeys().includes('bot/' + key)) {
+        const anchor = navigationItems().find((item) => item.turnKey === key);
+        if (anchor) void navigateTurn(anchor, 'select', id).catch(report);
+      } else turnToc.jumpTo(id, key);
+    },
+  };
+  const inlineSections = (rowId: string) => {
+    if (!leftTurnRail() || props.compact || turnToc.mode().kind === 'docked') return false;
+    const key = entryTurn(rowId);
+    if (!key || (railShown() && navigationItems().some((item) => item.turnKey === key)))
+      return false;
+    return sections.items(key)[0]?.rowKey === rowId;
+  };
   const transcriptSize = props.compact ? compactTranscriptSize() : undefined;
   const entryRow = (key: () => string) => (
     <Each of={[key()]} key={(id: string) => id}>
@@ -5864,6 +5899,9 @@ export function Conversation(props: ConversationProps) {
               tocRow?.onHeight(bounds.size.height);
             }}
           >
+            <If when={inlineSections(rowId)}>
+              <InlineSections turnKey={() => entryTurn(rowId)!} sections={sections} />
+            </If>
             {body}
           </View>
         );
@@ -6123,7 +6161,13 @@ export function Conversation(props: ConversationProps) {
           </If>
           <View
             onLayout={({ bounds }) => historyWidth.set(bounds.size.width)}
-            style={{ flex: 1, minHeight: 0, flexDirection: 'row', paddingRight: railInset() }}
+            style={{
+              flex: 1,
+              minHeight: 0,
+              flexDirection: 'row',
+              paddingLeft: leftTurnRail() ? railInset() : 0,
+              paddingRight: leftTurnRail() ? 0 : railInset(),
+            }}
           >
             <List
               ref={list}
@@ -6204,10 +6248,11 @@ export function Conversation(props: ConversationProps) {
                   : {}
               }
               // The list spans the margins too, so the wheel scrolls it anywhere
-              // beside the reading column; the matching left inset keeps that
+              // beside the reading column; the opposite content inset keeps that
               // column centered in the window.
               contentStyle={{
-                paddingLeft: railInset(),
+                paddingLeft: leftTurnRail() ? 0 : railInset(),
+                paddingRight: leftTurnRail() ? railInset() : 0,
                 paddingBottom: platform.idiom === 'terminal' ? 0 : 16,
               }}
               style={{ flex: 1, minHeight: 0 }}
@@ -6281,10 +6326,15 @@ export function Conversation(props: ConversationProps) {
             <If when={platform.idiom !== 'terminal' && historyBelow()}>
               <HistoryEdgeFade inset={railInset} bottom />
             </If>
-            <If when={turnToc.shown()}>
+            <If when={turnToc.shown() && (!leftTurnRail() || turnToc.mode().kind === 'docked')}>
               <View
                 style={[
-                  { position: 'absolute', top: 0, bottom: 0, left: 0 },
+                  {
+                    position: 'absolute',
+                    top: 0,
+                    bottom: 0,
+                    left: 0,
+                  },
                   { pointerEvents: 'box-none', flexDirection: 'row' },
                 ]}
               >
@@ -6302,7 +6352,12 @@ export function Conversation(props: ConversationProps) {
                 style={[
                   platform.idiom === 'terminal'
                     ? { width: railWidth() }
-                    : { position: 'absolute', top: 0, bottom: 0, right: 8 },
+                    : {
+                        position: 'absolute',
+                        top: 0,
+                        bottom: 0,
+                        ...(leftTurnRail() ? { left: 8 } : { right: 8 }),
+                      },
                   { pointerEvents: 'box-none', flexDirection: 'row' },
                 ]}
               >

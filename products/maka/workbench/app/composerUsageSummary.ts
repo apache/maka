@@ -17,53 +17,55 @@
  * under the License.
  */
 
-import type { UsageResult } from './usageLimitsReading.ts';
-
-export type UsageLimitEntry = Extract<UsageResult, { kind: 'ready' }>['limits'][number];
-type UsageLimitPeriod = Extract<UsageLimitEntry, { kind: 'window' }>['period'];
-export type UsageTone = 'normal' | 'warning' | 'danger';
+import {
+  DAY_SECONDS,
+  formatUsageBalance,
+  HOUR_SECONDS,
+  MINUTE_SECONDS,
+  remainingShare,
+  type UsageLimit,
+  type UsagePeriod,
+  type UsageTone,
+  usageSeverity,
+} from './usageLimitsPresentation.ts';
 
 export type ComposerUsageSummary =
   | {
       kind: 'window';
-      limit: Extract<UsageLimitEntry, { kind: 'window' }>;
+      limit: Extract<UsageLimit, { kind: 'window' }>;
       shortWindow: string;
       remainingPercent: number;
       tone: UsageTone;
     }
   | {
       kind: 'balance';
-      limit: Extract<UsageLimitEntry, { kind: 'balance' }>;
+      limit: Extract<UsageLimit, { kind: 'balance' }>;
       text: string;
       compactText: string;
     };
 
 export function remainingPercent(usedPercent: number): number {
-  return Math.max(0, Math.min(100, Math.round(100 - usedPercent)));
+  return Math.round(remainingShare(usedPercent));
 }
 
-export function usageSeverity(usedPercent: number): UsageTone {
-  return usedPercent >= 95 ? 'danger' : usedPercent >= 80 ? 'warning' : 'normal';
-}
-
-export function shortUsagePeriod(period: UsageLimitPeriod | undefined): string {
+export function shortUsagePeriod(period: UsagePeriod | null | undefined): string {
   if (!period) return '';
   if (period.kind === 'monthly') return '1m';
   const seconds = period.seconds;
   if (seconds <= 0) return '';
-  if (seconds % 86400 === 0) return `${seconds / 86400}d`;
-  if (seconds % 3600 === 0) return `${seconds / 3600}h`;
-  if (seconds % 60 === 0) return `${seconds / 60}m`;
+  if (seconds % DAY_SECONDS === 0) return `${seconds / DAY_SECONDS}d`;
+  if (seconds % HOUR_SECONDS === 0) return `${seconds / HOUR_SECONDS}h`;
+  if (seconds % MINUTE_SECONDS === 0) return `${seconds / MINUTE_SECONDS}m`;
   return `${seconds}s`;
 }
 
 export function summarizeComposerUsage(
-  limits: readonly UsageLimitEntry[],
-  formatNumber: (value: number) => string = (value) => String(Math.round(value * 100) / 100),
+  limits: readonly UsageLimit[],
+  formatNumber?: (value: number) => string,
   model: string | null = null,
 ): ComposerUsageSummary | null {
   const all = limits.filter(
-    (entry): entry is Extract<UsageLimitEntry, { kind: 'window' }> => entry.kind === 'window',
+    (entry): entry is Extract<UsageLimit, { kind: 'window' }> => entry.kind === 'window',
   );
   const applicable = all.filter(
     (entry) =>
@@ -86,26 +88,17 @@ export function summarizeComposerUsage(
     };
   }
   const balance = limits.find(
-    (entry): entry is Extract<UsageLimitEntry, { kind: 'balance' }> => entry.kind === 'balance',
+    (entry): entry is Extract<UsageLimit, { kind: 'balance' }> => entry.kind === 'balance',
   );
   if (balance) {
-    const formatted = formatNumber(balance.amount);
-    const unit = balance.unit?.trim() ?? '';
-    const text =
-      unit === '$' || unit === '€' || unit === '£' || unit === '¥'
-        ? `${unit}${formatted}`
-        : [formatted, unit].filter(Boolean).join(' ');
-    const compactText = formatCompactBalance(balance.amount, unit, formatNumber);
+    const text = formatUsageBalance(balance.amount, balance.unit, formatNumber);
+    const compactText = formatCompactBalance(balance.amount, balance.unit, formatNumber);
     return { kind: 'balance', limit: balance, text, compactText };
   }
   return null;
 }
 
 const COMPACT_CURRENCY_SYMBOLS: Record<string, string> = {
-  $: '$',
-  '€': '€',
-  '£': '£',
-  '¥': '¥',
   USD: '$',
   EUR: '€',
   GBP: '£',
@@ -116,20 +109,14 @@ const COMPACT_CURRENCY_SYMBOLS: Record<string, string> = {
 
 function formatCompactBalance(
   amount: number,
-  unit: string | undefined,
-  formatNumber: (value: number) => string = (value) => String(Math.round(value * 100) / 100),
+  unit: string | null | undefined,
+  formatNumber?: (value: number) => string,
 ): string {
   const trimmed = unit?.trim() ?? '';
   const value = Math.abs(amount) >= 10 ? Math.sign(amount) * Math.round(Math.abs(amount)) : amount;
-  const formatted = formatNumber(value);
-  const symbol =
-    COMPACT_CURRENCY_SYMBOLS[trimmed.toUpperCase()] ?? COMPACT_CURRENCY_SYMBOLS[trimmed];
-  if (symbol) {
-    const absFormatted = formatNumber(Math.abs(value));
-    if (formatted.endsWith(absFormatted) && formatted.length > absFormatted.length) {
-      return `${formatted.slice(0, formatted.length - absFormatted.length)}${symbol}${absFormatted}`;
-    }
-    return `${symbol}${formatted}`;
-  }
-  return [formatted, trimmed].filter(Boolean).join(' ');
+  return formatUsageBalance(
+    value,
+    COMPACT_CURRENCY_SYMBOLS[trimmed.toUpperCase()] ?? trimmed,
+    formatNumber,
+  );
 }

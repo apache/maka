@@ -467,7 +467,7 @@ mod tests {
         const PREPARE_OFF_THREAD: bool = true;
 
         fn execute(
-            self,
+            &self,
             connection: &Connection,
         ) -> Result<crate::writeback::Prepared<i64>, StoreError> {
             connection.execute("INSERT INTO items(v) VALUES(?1)", [self.0])?;

@@ -509,7 +509,7 @@ pub struct ChangeSessionWorkspace {
     #[schemars(length(min = 1))]
     pub path: String,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionWorkspaceChanged")]
 pub enum SessionWorkspaceChanged {
@@ -681,7 +681,7 @@ pub struct SelectBackend {
     pub session_id: String,
     pub backend: BackendPreference,
 }
-#[derive(Serialize, JsonSchema, Deserialize)]
+#[derive(Clone, Copy, Serialize, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "AgentRejection")]
 pub enum Rejection {

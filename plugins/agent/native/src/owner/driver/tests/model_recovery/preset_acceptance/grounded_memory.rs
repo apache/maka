@@ -72,32 +72,7 @@ async fn grounded_conversation_returns_the_committed_memory() -> TestResult<()> 
             .iter()
             .any(|t| t["function"]["name"] == "RememberConversation")
     );
-    // Retire a cited portion of the initiating message while its first model reply
-    // is in flight. The same text occurs in both the evidence and the directive.
-    let owner = rig.captured.lock().unwrap().clone().unwrap();
-    let history = owner.durable.session_history(owner.run_owner(), id.into());
-    let current = history.latest(&history.capture().await?).await?.unwrap();
-    let start = command.find(hidden).unwrap();
-    let reference = call(
-        client,
-        "agent",
-        "memorySource",
-        json!({
-            "sessionId":id, "sequence":current.admission_sequence, "itemIndex":0,
-            "start":start, "end":start + hidden.len(), "quote":hidden
-        }),
-    )
-    .await?;
     let personal = json!({"kind":"personal"});
-    let retired = call(client, "agent", "reconcileMemories", json!({
-        "scope":personal, "writes":[{"edit":{"kind":"create","body":hidden}, "evidence":reference}]
-    })).await?;
-    let saved = &retired["results"][0];
-    assert_eq!(saved["kind"], "created", "{retired}");
-    let deleted = call(client, "agent", "changeMemory", json!({
-        "scope":personal, "edit":{"kind":"delete","id":saved["id"], "expectedRevision":saved["revision"]}
-    })).await?;
-    assert_eq!(deleted["kind"], "deleted");
     reply.send_plan(tool_response(
         "RememberConversation",
         json!({"scope":"personal"}),
@@ -106,7 +81,6 @@ async fn grounded_conversation_returns_the_committed_memory() -> TestResult<()> 
     let messages = proposal["messages"].as_array().unwrap();
     let prompt: Value =
         serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap())?;
-    assert!(!prompt.to_string().contains(hidden), "{prompt}");
     let sources = prompt["sources"]
         .as_array()
         .ok_or_else(|| format!("expected frozen evidence proposal: {prompt}"))?;
@@ -119,7 +93,6 @@ async fn grounded_conversation_returns_the_committed_memory() -> TestResult<()> 
     reply.reply_text(format!("```json\n{candidates}\n```"));
     let (audit, reply) = provider.next().await?;
     assert!(text_messages(&audit).contains(fact));
-    assert!(!text_messages(&audit).contains(hidden));
     reply.reply_text(r#"{"verdicts":["requested"]}"#);
     let (result, reply) = provider.next().await?;
     assert!(

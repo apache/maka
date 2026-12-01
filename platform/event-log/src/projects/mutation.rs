@@ -247,7 +247,7 @@ impl WriteRegistration {
 impl Statement for WriteRegistration {
     type Value = std::result::Result<ProjectRecord, ProjectError>;
     type Output = Self::Value;
-    fn execute(self, connection: &rusqlite::Connection) -> Result<Prepared<Self::Value>> {
+    fn execute(&self, connection: &rusqlite::Connection) -> Result<Prepared<Self::Value>> {
         let Self {
             registration,
             prefer,
@@ -255,6 +255,8 @@ impl Statement for WriteRegistration {
             guard,
             new_id,
         } = self;
+        let prefer = *prefer;
+        let now = *now;
         let existing: Option<String> = connection
             .query_row(
                 "SELECT id FROM projects WHERE identity = ?",
@@ -263,7 +265,7 @@ impl Statement for WriteRegistration {
             )
             .optional()?;
         let actual = if matches!(
-            &guard,
+            guard,
             RegistrationGuard::Observed(_) | RegistrationGuard::ObservedAvailable(_)
         ) {
             match &existing {
@@ -275,11 +277,11 @@ impl Statement for WriteRegistration {
         };
         match guard {
             RegistrationGuard::Observed(expected) => {
-                if actual != expected {
+                if &actual != expected {
                     return rejected(ProjectError::Changed);
                 }
             }
-            RegistrationGuard::ObservedAvailable(expected) => match (&expected, &actual) {
+            RegistrationGuard::ObservedAvailable(expected) => match (expected, &actual) {
                 (None, None) => {}
                 (Some(exp), Some(act)) if act.id == exp.id && act.identity == exp.identity => {
                     if act.archived_at.is_some() {
@@ -375,7 +377,7 @@ impl WriteMutation {
 impl Statement for WriteMutation {
     type Value = std::result::Result<ProjectRecord, ProjectError>;
     type Output = Self::Value;
-    fn execute(self, connection: &rusqlite::Connection) -> Result<Prepared<Self::Value>> {
+    fn execute(&self, connection: &rusqlite::Connection) -> Result<Prepared<Self::Value>> {
         let Some(record) = read(connection, &self.id)? else {
             return rejected(ProjectError::NotFound);
         };
@@ -386,7 +388,7 @@ impl Statement for WriteMutation {
         {
             return rejected(ProjectError::Changed);
         }
-        match self.mutation {
+        match &self.mutation {
             ProjectMutation::Rename(name) => {
                 connection.execute(
                     "UPDATE projects SET name = ? WHERE id = ?",
@@ -430,7 +432,7 @@ struct WriteSelection {
 impl Statement for WriteSelection {
     type Value = std::result::Result<ProjectRecord, ProjectError>;
     type Output = Self::Value;
-    fn execute(self, connection: &rusqlite::Connection) -> Result<Prepared<Self::Value>> {
+    fn execute(&self, connection: &rusqlite::Connection) -> Result<Prepared<Self::Value>> {
         let id = self.id.to_string();
         let Some(record) = read(connection, &id)? else {
             return rejected(ProjectError::NotFound);

@@ -320,7 +320,6 @@ impl QueueStore {
         message: String,
         cursor: Option<(RunId, u64)>,
         limit: u32,
-        model_read: bool,
     ) -> Result<(MessageResolution, Option<crate::store::RunObservation>), StoreError> {
         self.data
             .query(MessageWork {
@@ -328,7 +327,6 @@ impl QueueStore {
                 message,
                 cursor,
                 limit,
-                model_read,
             })
             .await
     }
@@ -426,7 +424,7 @@ struct RecoverUndeliveredSteering {
 impl Statement for RecoverUndeliveredSteering {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         let sessions =
             sql::recover_undelivered_steering(c, &self.owner, self.session.as_deref(), self.at)?;
         Ok(Prepared {
@@ -455,43 +453,23 @@ pub struct PreparedEnqueue {
     pub work_fence: Option<Arc<SessionWorkFence>>,
 }
 impl PreparedEnqueue {
-    /// An independent append has no client-observed queue revision. Use the
-    /// committed head without relaxing the captured original Run/Stop fence.
-    pub fn use_current_revision(&mut self, c: &Connection) -> Result<(), StoreError> {
-        self.command.expected_revision = sql::revision(c, &self.session)?;
-        Ok(())
-    }
-
-    /// Execute a Room delivery inside the RoomPost transaction, refreshing target queue/Run
-    /// heads (or falling back to Followup if the target Run just completed) so concurrent
-    /// Room steering never drops deliveries due to a sub-millisecond Run step advancement.
-    pub fn execute_for_room(mut self, c: &Connection) -> Result<Prepared<QueueCommit>, StoreError> {
-        if self.followup.is_none() && matches!(self.command.edit, QueueEdit::Enqueue { .. }) {
-            sql::refresh_room_enqueue(c, &self.session, &mut self.command)?;
-        }
-        self.execute(c)
-    }
-}
-
-impl Statement for PreparedEnqueue {
-    type Value = QueueCommit;
-    type Output = QueueCommit;
-    fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
-        vec![Arc::new((self.contents.clone(), self.work_fence.clone()))]
-    }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let at = self.command.at;
+    fn execute_with_command(
+        &self,
+        c: &Connection,
+        command: QueueCommand,
+    ) -> Result<Prepared<QueueCommit>, StoreError> {
+        let at = command.at;
         let (value, changed) = sql::write(
             c,
             &self.session,
-            self.command,
-            self.contents,
+            command,
+            self.contents.clone(),
             self.followup.as_ref(),
         )?;
         let mut notification = Notification::NONE;
         if changed {
             notification = Notification::METADATA
-                .with_sessions([self.session])
+                .with_sessions([self.session.clone()])
                 .with_topic(CommitTopic::Queue);
         }
         if changed && let Some(Followup::Interrupt { run, stop }) = self.followup {
@@ -517,6 +495,40 @@ impl Statement for PreparedEnqueue {
             notification,
         })
     }
+
+    /// An independent append has no client-observed queue revision. Execute
+    /// against the committed head without relaxing the captured Run/Stop fence
+    /// or mutating `self` (so optimistic rollback + retry recomputes cleanly).
+    pub fn execute_with_current_revision(
+        &self,
+        c: &Connection,
+    ) -> Result<Prepared<QueueCommit>, StoreError> {
+        let mut command = self.command.clone();
+        command.expected_revision = sql::revision(c, &self.session)?;
+        self.execute_with_command(c, command)
+    }
+
+    /// Execute a Room delivery inside the RoomPost transaction, refreshing target queue/Run
+    /// heads (or falling back to Followup if the target Run just completed) so concurrent
+    /// Room steering never drops deliveries due to a sub-millisecond Run step advancement.
+    pub fn execute_for_room(&self, c: &Connection) -> Result<Prepared<QueueCommit>, StoreError> {
+        let mut command = self.command.clone();
+        if self.followup.is_none() && matches!(command.edit, QueueEdit::Enqueue { .. }) {
+            sql::refresh_room_enqueue(c, &self.session, &mut command)?;
+        }
+        self.execute_with_command(c, command)
+    }
+}
+
+impl Statement for PreparedEnqueue {
+    type Value = QueueCommit;
+    type Output = QueueCommit;
+    fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
+        vec![Arc::new((self.contents.clone(), self.work_fence.clone()))]
+    }
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        self.execute_with_command(c, self.command.clone())
+    }
     fn committed(value: Self::Value) -> Self::Output {
         value
     }
@@ -534,12 +546,12 @@ struct Rebuild(String);
 impl Statement for Rebuild {
     type Value = QueueCommit;
     type Output = QueueCommit;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         Ok(Prepared {
             value: sql::rebuild(c, &self.0)?,
             changed: true,
             notification: Notification::METADATA
-                .with_sessions([self.0])
+                .with_sessions([self.0.clone()])
                 .with_topic(CommitTopic::Queue),
         })
     }
@@ -651,7 +663,6 @@ struct MessageWork {
     message: String,
     cursor: Option<(RunId, u64)>,
     limit: u32,
-    model_read: bool,
 }
 impl Query for MessageWork {
     type Output = (MessageResolution, Option<crate::store::RunObservation>);
@@ -666,7 +677,6 @@ impl Query for MessageWork {
                     run,
                     self.cursor.map_or(0, |(_, offset)| offset),
                     self.limit,
-                    self.model_read,
                 )?
             }
             _ => None,
@@ -721,7 +731,10 @@ impl<S: Statement> Statement for WithExtra<S> {
         self.extra = self.extra.prepare()?;
         Ok(self)
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.queue.allows_optimistic_batch() && self.extra.allows_optimistic_batch()
+    }
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let queue = self.queue.execute(c)?;
         let extra = self.extra.execute(c)?;
         Ok(Prepared {

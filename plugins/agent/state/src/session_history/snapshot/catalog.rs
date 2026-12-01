@@ -146,15 +146,15 @@ impl CatalogBuilder {
         }
     }
 
-    pub(super) fn finish(self, c: &Connection, snapshot: &Snapshot) -> Result<(), StoreError> {
+    pub(super) fn finish(&self, c: &Connection, snapshot: &Snapshot) -> Result<(), StoreError> {
         read::Header(snapshot.clone()).execute(c)?;
         if self.snapshot != snapshot.id || self.manifest != snapshot.manifest {
             return Err(StoreError::EventConflict);
         }
         let value = Cached {
             version: VERSION,
-            manifest: self.manifest,
-            summary: self.summary,
+            manifest: self.manifest.clone(),
+            summary: self.summary.clone(),
         };
         c.execute("INSERT INTO agent_history_snapshot_catalog(snapshot,summary_json) VALUES(?,?) ON CONFLICT(snapshot) DO UPDATE SET summary_json=excluded.summary_json", params![self.snapshot.to_string(), serde_json::to_string(&value)?])?;
         Ok(())

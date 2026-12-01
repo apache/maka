@@ -165,14 +165,6 @@ impl Generation<'_> {
     }
 }
 
-fn include_sources(authority: &mut ExtractionAuthority, sources: &[Source]) {
-    for source in sources {
-        let material = source.material();
-        if !authority.guard.history.materials.contains(&material) {
-            authority.guard.history.materials.push(material);
-        }
-    }
-}
 fn valid_proposal(proposal: &Proposal) -> bool {
     match proposal {
         Proposal::Candidates { candidates } => candidates.len() <= stored::resolution::MAX_BATCH,
@@ -280,7 +272,6 @@ impl Generation<'_> {
         if sources.is_empty() && !more {
             return Ok(Vec::new());
         }
-        include_sources(authority, &sources);
         let mut proposal: Proposal = self
             .parse(
                 authority,
@@ -332,7 +323,6 @@ impl Generation<'_> {
                 return Ok(Vec::new());
             }
             sources = located;
-            include_sources(authority, &sources);
             proposal = self
                 .parse(
                     authority,

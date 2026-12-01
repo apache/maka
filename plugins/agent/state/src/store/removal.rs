@@ -275,7 +275,7 @@ struct Release {
 impl Statement for Release {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         let fenced: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM session_retirements WHERE session_id=? AND remove_session=1)",
             [&self.session],
@@ -315,7 +315,7 @@ impl Statement for Release {
             changed: changed != 0,
             notification: if changed != 0 {
                 Notification::MATERIAL_RELEASED
-                    .combine(Notification::METADATA.with_sessions([self.session]))
+                    .combine(Notification::METADATA.with_sessions([self.session.clone()]))
             } else {
                 Notification::NONE
             },
@@ -364,7 +364,7 @@ mod tests {
     impl Statement for SeedSession {
         type Value = ();
         type Output = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             let binding = self.1.binding;
             c.execute(
                 "INSERT OR IGNORE INTO workspace_bindings(id,owner_scope,selection_digest,workspace_json,permission_epoch,metadata_epoch) VALUES(?,'scope','digest','{}',?,0)",
@@ -398,7 +398,7 @@ mod tests {
     impl Statement for SeedTool {
         type Value = ();
         type Output = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             c.execute(
                 "INSERT INTO agent_tools(run,key,pending,body) VALUES(?,?,1,?)",
                 params![
@@ -422,10 +422,10 @@ mod tests {
     impl Statement for Fence {
         type Value = ();
         type Output = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             c.execute(
                 "INSERT INTO session_retirements(session_id,remove_session,completed) VALUES(?,1,1)",
-                [self.0],
+                [&self.0],
             )?;
             Ok(Prepared {
                 value: (),
@@ -556,7 +556,7 @@ mod tests {
         impl Statement for SeedCellsAndCatalog {
             type Value = ();
             type Output = ();
-            fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+            fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
                 c.execute(
                     "INSERT INTO agent_cells(cell,session,run,pending,body) VALUES('cell-run','removed',?,0,'{}')",
                     [&self.removed_run],
@@ -1118,17 +1118,7 @@ mod tests {
             "agent_interaction_outcomes",
             "agent_interaction_pending",
             "agent_interaction_requests",
-            // Deleting history, recall messages and their derived rows cascades to these indexes.
-            "agent_memory_cell_candidates",
-            "agent_memory_cell_events",
-            "agent_memory_cell_observations",
-            "agent_memory_recall_attachments",
-            "agent_memory_recall_calls",
-            "agent_memory_run_restrictions",
-            "agent_memory_shared_fields",
             "agent_message_submissions",
-            "agent_memory_tool_inputs",
-            "agent_memory_legacy_recap_history",
             "agent_model_items",
             "agent_namespaces",
             "agent_operation_pins",
@@ -1175,15 +1165,9 @@ mod tests {
             "agent_history_snapshot_positions",
             "agent_history_snapshot_run_refs",
             "agent_history_snapshots",
-            "agent_memory_indexed_snapshots",
-            "agent_memory_snapshot_outputs",
             "agent_memories",
             "agent_memory_evidence",
-            "agent_memory_history_boundary",
             "agent_recall_legacy_evidenced",
-            // Imported bindings follow their snapshot; frozen aliases follow the retained run spec.
-            "agent_memory_imported_tools",
-            "agent_memory_read_aliases",
             // The scoped fact index belongs to the memory record and survives session removal.
             "agent_memory_recall_keys",
             "agent_memory_recall_terms",

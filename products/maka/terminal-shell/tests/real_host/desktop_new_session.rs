@@ -3422,71 +3422,177 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     desktop.press("Return to latest").await;
     desktop.control("▸ Verify Marker").await;
 
-    // Live-resize to a medium desktop width (1180x600 with sidebar open -> ~60pt left margin):
-    // switches from docked TOC to compact left rail + native Popover without overlapping prose.
-    desktop
-        .platform
-        .set_viewport(
-            size(
-                nsh_terminal::DevicePixels(1180),
-                nsh_terminal::DevicePixels(600),
-            ),
-            1.0,
-        )
-        .unwrap();
-    desktop.pump();
-    let rail = desktop.control("Table of contents").await;
-    desktop.artifact("toc-turn3-compact-rail");
-    desktop.hover_at(rail.center());
-    desktop.control("Jump to section: Rollout Plan").await;
-    desktop.artifact("toc-turn3-compact-hover");
-    // Pin via click, then dismiss with Escape.
-    desktop.press_at(rail.center());
-    desktop.control("Jump to section: Rollout Plan").await;
-    desktop.key("escape", false);
-    desktop
-        .until("compact TOC popover should close on Escape", || {
-            desktop
-                .controls("Jump to section: Rollout Plan")
-                .is_empty()
-                .then_some(())
-        })
-        .await;
-
-    // Re-pin via click, then dismiss by pressing outside in the prose column.
-    desktop.press_at(rail.center());
-    desktop.control("Jump to section: Rollout Plan").await;
-    desktop.press_at(point(px(900.), px(260.)));
-    desktop
-        .until("compact TOC popover should close on outside press", || {
-            desktop
-                .controls("Jump to section: Rollout Plan")
-                .is_empty()
-                .then_some(())
-        })
-        .await;
-
-    // Narrower viewport (960x600 with sidebar open) has no safe left gutter -> TOC hides cleanly.
-    desktop
-        .platform
-        .set_viewport(
-            size(
-                nsh_terminal::DevicePixels(960),
-                nsh_terminal::DevicePixels(600),
-            ),
-            1.0,
-        )
-        .unwrap();
-    desktop.pump();
-    desktop
-        .until("TOC should hide when left gutter is too narrow", || {
+    // Three prompts have no turn rail. A compact or hidden gutter still leaves the
+    // chapter action in the answer itself. Scroll its first row into reach.
+    for width in [1180, 960] {
+        desktop
+            .platform
+            .set_viewport(
+                size(
+                    nsh_terminal::DevicePixels(width),
+                    nsh_terminal::DevicePixels(600),
+                ),
+                1.0,
+            )
+            .unwrap();
+        desktop.pump();
+        let visible_action = || {
             desktop
                 .controls("Table of contents")
-                .is_empty()
+                .into_iter()
+                .find(|bounds| bounds.top() >= px(40.) && bounds.bottom() <= px(450.))
+        };
+        desktop
+            .retry(
+                "scroll a chapter action into view",
+                || visible_action().is_some(),
+                || {
+                    use nsh_terminal::ScrollWheelEvent;
+                    desktop
+                        .platform
+                        .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
+                            position: point(px(700.), px(260.)),
+                            delta: nsh_terminal::ScrollDelta::Lines(point(0., 14.))
+                        })))
+                        .unwrap();
+                },
+            )
+            .await;
+        let action = visible_action().unwrap();
+        desktop.press_at(action.center());
+        desktop
+            .until("inline chapter action should open its headings", || {
+                (!desktop
+                    .controls("Jump to section: Turn One Overview")
+                    .is_empty()
+                    || !desktop.controls("Jump to section: Rollout Plan").is_empty()
+                    || !desktop.controls("Jump to section: Short Note").is_empty())
                 .then_some(())
+            })
+            .await;
+        desktop.press_at(point(px(850.), px(300.)));
+    }
+
+    desktop.close().await;
+    fixture.finish().await;
+}
+
+async fn desktop_copies_individual_bot_reply_blocks() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let bot = mutate(&client, "openBot", json!({})).await;
+    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let backend = json!({"kind":"model", "connectionId":fixture.selection["connectionId"], "modelId":fixture.selection["modelId"]});
+    mutate(&client, "send", json!({"sessionId":fixture.session, "backend":backend, "message":"Show a function and a shell command."})).await;
+    let code = "def greet():\n    return 'Hello'";
+    let command = "printf 'hello'\nprintf 'world'";
+    let markdown = format!(
+        "Function:\n\n~~~python\n{code}\n~~~\n\nCommand:\n\n~~~\n{command}\n~~~\n\nEnd of examples."
+    );
+    fixture
+        .next_request()
+        .await
+        .tool_call(
+            "SendUser",
+            json!({"messageId":"block-examples", "messages":[{"text":markdown}]}),
+        )
+        .await;
+    fixture
+        .next_request()
+        .await
+        .tool_call("sleep", json!({}))
+        .await;
+    fixture.idle(&client, &fixture.session).await;
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1180),
+            nsh_terminal::DevicePixels(900),
+        ),
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    let mut buttons = desktop
+        .until("each fenced block should have a copy button", || {
+            let buttons = desktop.controls("Copy code block");
+            (buttons.len() == 2).then_some(buttons)
         })
         .await;
+    buttons.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+    desktop.artifact("bot-block-copy");
+    for (button, expected) in buttons.iter().zip([code, command]) {
+        assert_eq!(
+            desktop
+                .copy_at("fenced block was not copied", button.center())
+                .await,
+            expected
+        );
+    }
+    desktop.close().await;
+    fixture.finish().await;
+}
 
+async fn desktop_markdown_toc_loads_an_older_bot_reply() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let bot = mutate(&client, "openBot", json!({})).await;
+    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let backend = json!({"kind":"model", "connectionId":fixture.selection["connectionId"], "modelId":fixture.selection["modelId"]});
+    for n in 1..=5 {
+        let prompt = if n == 4 {
+            format!("Long turn\n{}", "Fill the history page.\n".repeat(4000))
+        } else {
+            format!("Bot turn {n}")
+        };
+        mutate(
+            &client,
+            "send",
+            json!({"sessionId":fixture.session, "backend":backend, "message":prompt}),
+        )
+        .await;
+        if n == 1 {
+            let texts = ["First marker", "Second marker"].map(|marker| json!({"text":format!("# Summary\n\n<details><summary>{marker}</summary>Target.</details>\n\n{}", "Detailed release notes.\n\n".repeat(40))}));
+            fixture
+                .next_request()
+                .await
+                .tool_call(
+                    "SendUser",
+                    json!({"messageId":"two-replies", "messages":texts}),
+                )
+                .await;
+        }
+        fixture
+            .next_request()
+            .await
+            .tool_call("sleep", json!({}))
+            .await;
+        fixture.idle(&client, &fixture.session).await;
+    }
+    let tail = client.query("agent","history",json!({"sessionId":fixture.session,"view":"chat","position":{"kind":"tail"},"includeThinking":true})).await.unwrap();
+    assert!(tail["before"].is_object());
+    assert!(
+        !tail["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["text"] == "Bot turn 1")
+    );
+    let desktop = Desktop::open(&fixture, &fixture.address).await;
+    let first = desktop.control("Jump to turn: Bot turn 1").await;
+    desktop.hover_at(first.center());
+    let mut entries = desktop
+        .until(
+            "both outbox headings should be available before loading the turn",
+            || {
+                let rows = desktop.controls("Jump to section: Summary");
+                (rows.len() == 2).then_some(rows)
+            },
+        )
+        .await;
+    entries.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+    desktop.press_at(entries[1].center());
+    desktop.wait_for_toc_landing("▸ Second marker").await;
     desktop.close().await;
     fixture.finish().await;
 }
@@ -3567,8 +3673,13 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
             })
             .collect::<Vec<_>>()
             .join("\n\n");
+        let repeated = if chapter == 2 || chapter == 6 {
+            "## Summary\n\n"
+        } else {
+            ""
+        };
         let text = format!(
-            "# Chapter {chapter:02}\n\n<details><summary>Start {chapter:02}</summary>Chapter start.</details>\n\n{paragraphs}\n\n<details><summary>End {chapter:02}</summary>Chapter end.</details>"
+            "# Chapter {chapter:02}\n\n<details><summary>Start {chapter:02}</summary>Chapter start.</details>\n\n{paragraphs}\n\n{repeated}<details><summary>End {chapter:02}</summary>Chapter end.</details>"
         );
         reply1
             .packet(json!({
@@ -3623,6 +3734,15 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
         )
         .await;
     desktop.artifact("toc-multirow-ch7");
+
+    // The same title on two virtualized rows must land in the chosen row.
+    for (index, marker) in [(0, "▸ End 02"), (1, "▸ End 06")] {
+        let mut rows = desktop.controls("Jump to section: Summary");
+        rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+        assert_eq!(rows.len(), 2);
+        desktop.press_at(rows[index].center());
+        desktop.control(marker).await;
+    }
 
     // Clicking unmounted Chapter 01 jumps across outer rows to Start 01 and activates Chapter 01.
     desktop.press("Jump to section: Chapter 01").await;
@@ -4080,6 +4200,8 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_workspace_stage_inspector_worktrees_and_fullscreen_review",
     "desktop_renders_provider_citation_markers_as_clean_inline_chips",
     "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings",
+    "desktop_copies_individual_bot_reply_blocks",
+    "desktop_markdown_toc_loads_an_older_bot_reply",
     "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline",
 ];
 
@@ -4157,6 +4279,12 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings" => {
             runtime.block_on(desktop_markdown_toc_follows_active_turn_and_jumps_to_headings())
+        }
+        "desktop_copies_individual_bot_reply_blocks" => {
+            runtime.block_on(desktop_copies_individual_bot_reply_blocks())
+        }
+        "desktop_markdown_toc_loads_an_older_bot_reply" => {
+            runtime.block_on(desktop_markdown_toc_loads_an_older_bot_reply())
         }
         "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline" => {
             runtime.block_on(desktop_markdown_toc_tracks_multi_row_turns_and_long_outline())

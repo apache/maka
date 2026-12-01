@@ -19,13 +19,14 @@
 
 import { cleanup, Clipboard, computed, platform, signal, Text, View } from 'nsh';
 import { Button, ContextMenu, MenuItem, TextView } from 'nsh/base';
+import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
 import { ThemeCard } from './ThemeCard';
 import { ShimmerText } from './Loading';
 import { workerLabel, workerStatus, shownWorkers } from './botWorkerStatus';
-import type { ActiveWorker } from './botTranscriptCore';
+import { botPartPrefix, type ActiveWorker } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
 import { tr } from './locale';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
@@ -83,7 +84,7 @@ export function BotReply(props: {
                     const toc =
                       initialSeg.kind === 'markdown'
                         ? props.bindToc?.(
-                            `${message().sequence}:${initialSeg.key}`,
+                            `${botPartPrefix(message().sequence)}${initialSeg.key}`,
                             message().sequence * 1e9 + initialSeg.start,
                           )
                         : undefined;
@@ -166,7 +167,12 @@ export function BotReply(props: {
                                       )
                                     : undefined
                                 }
+                                codeBlockActions={codeBlockActions()}
+                                renderCodeBlockAction={(action) => (
+                                  <CodeBlockAction action={action} />
+                                )}
                                 styles={{
+                                  ...codeBlockStyles(C.text, props.metrics ? 8 : 12),
                                   root: { ...chatBodyTextStyle(), color: C.text },
                                   paragraph: chatBodyTextStyle(),
                                   link: { color: C.accentText, textDecorationColor: C.accentText },

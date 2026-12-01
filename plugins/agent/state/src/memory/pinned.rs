@@ -138,14 +138,12 @@ impl crate::AdmissionGuard for ProjectionCapture {
 }
 
 pub struct Authorize {
-    pub run: maka_agent_facts::durable::RunId,
     pub scope: Scope,
     pub dependencies: Vec<LoadedMemory>,
 }
 impl Query for Authorize {
     type Output = ();
     fn execute(self, c: &Connection) -> Result<(), StoreError> {
-        let reads = super::reads::CheckReads(self.run).execute(c)?;
         self.scope.validate(c)?;
         let (session, _) = self
             .scope
@@ -158,12 +156,6 @@ impl Query for Authorize {
         )?.query_row([session], |r| r.get(0))?;
         if !eligible {
             return Err(invalid("admitted memory read permission revoked"));
-        }
-        if reads
-            .project
-            .is_some_and(|scope| scope != self.scope.location)
-        {
-            return Err(invalid("memory tool input project changed"));
         }
         let mut visible = c.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM agent_memories m JOIN agent_memory_versions v

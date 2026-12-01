@@ -236,14 +236,14 @@ struct DriverWrite {
 impl Statement for DriverWrite {
     type Value = bool;
     type Output = bool;
-    fn execute(self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
         self.claim.with_current(&self.data, || {
             let session = sql::append(
                 c,
                 self.claim.run(),
                 Some(self.head),
-                self.change,
-                self.contents,
+                self.change.clone(),
+                self.contents.clone(),
                 true,
             )?;
             Ok(Prepared {
@@ -271,7 +271,7 @@ struct NativeInterruptionWrite {
 impl Statement for NativeInterruptionWrite {
     type Value = bool;
     type Output = bool;
-    fn execute(self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
         sql::verify_native_binding(c, &self.execution, self.binding)?;
         let session = sql::append(
             c,
@@ -319,16 +319,16 @@ struct Control {
 impl Statement for Control {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         let subject = sql::subject(c, &self.session, &self.operation)?
             .ok_or_else(|| crate::store::invalid("computer source operation missing"))?;
         let fact = if self.revoke {
             Fact::ProfileGrantRevoked {
-                source_operation: self.operation,
+                source_operation: self.operation.clone(),
             }
         } else {
             Fact::AppStopRequested {
-                source_operation: self.operation,
+                source_operation: self.operation.clone(),
             }
         };
         let session = sql::append(
@@ -389,7 +389,7 @@ struct Rebuild;
 impl Statement for Rebuild {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         let sessions: Vec<String> = c
             .prepare_cached(
                 "SELECT r.session FROM agent_computer_activities a JOIN agent_runs r ON r.run=a.run

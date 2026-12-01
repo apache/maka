@@ -62,7 +62,7 @@ export function ComposerDetails(props: {
     | 'checkSend'
     | 'dismissSend'
   >;
-  status?(): ComposerShelfStatus | null;
+  statuses?(): readonly ComposerShelfStatus[];
 }) {
   const session = props.session;
   const height = () => windowSize().height / 4;
@@ -369,24 +369,23 @@ export function ComposerDetails(props: {
       )}
     </Each>
   );
-  const status = () => props.status?.() ?? null;
-  const statusRow = () => (
-    <If when={status() !== null}>
-      <ComposerShelfRow
-        tone={status()!.tone}
-        message={status()!.message}
-        detail={status()!.detail}
-        action={status()!.action}
-        secondaryAction={status()!.secondaryAction}
-        onDismiss={status()!.onDismiss}
-        divided={available().length > 0}
-      />
-    </If>
-  );
+  const statuses = () => props.statuses?.() ?? [];
   return (
-    <If when={available().length > 0 || status() !== null}>
+    <If when={available().length > 0 || statuses().length > 0}>
       <ComposerShelf inset={composerCorner} accessibilityLabel={tr('Conversation details')}>
-        {statusRow()}
+        <Each of={statuses()} key="index">
+          {(item, index) => (
+            <ComposerShelfRow
+              tone={item().tone}
+              message={item().message}
+              detail={item().detail}
+              action={item().action}
+              secondaryAction={item().secondaryAction}
+              onDismiss={item().onDismiss}
+              divided={available().length > 0 || index() + 1 < statuses().length}
+            />
+          )}
+        </Each>
         <If when={available().length > 0}>
           {platform.idiom === 'terminal' ? null : detail()}
           {row()}

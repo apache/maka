@@ -99,7 +99,7 @@ impl AdoptSnapshot {
 impl Statement for AdoptSnapshot {
     type Value = Adoption;
     type Output = Adoption;
-    fn execute(self, c: &Connection) -> Result<Prepared<Adoption>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Adoption>, StoreError> {
         let adoption = self.adoption()?;
         let old:Option<(String,String,String)>=c.query_row("SELECT a.snapshot,r.owner,r.session FROM agent_history_snapshot_adoptions a JOIN agent_run_specs r ON r.run=a.run WHERE a.run=?",[adoption.run.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         if let Some((snapshot, owner, session)) = old {
@@ -137,9 +137,9 @@ impl Statement for AdoptSnapshot {
         let admission = Admission {
             run: adoption.run,
             id: adoption.admitted,
-            spec: self.spec,
+            spec: self.spec.clone(),
             at: self.at,
-            contents: self.contents,
+            contents: self.contents.clone(),
             queue: None,
             guard: None,
         };
@@ -166,9 +166,9 @@ impl Statement for AdoptSnapshot {
             Some(commit.head),
             &[done],
             crate::sql::AppendMaterial {
-                contents: vec![],
+                contents: &[],
                 artifacts: &crate::artifacts::ArtifactBatch::default(),
-                precomputed_facts: Vec::new(),
+                precomputed_facts: &[],
             },
             &Mode::Historical,
             None,

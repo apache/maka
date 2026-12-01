@@ -24,6 +24,7 @@ import test from 'node:test';
 import {
   botChatHidesRow,
   botTurnEnding,
+  botOutlineSources,
   botTurnReply,
   createBotTranscriptCore,
   reportedWorker,
@@ -157,6 +158,10 @@ test('turn previews update independently across consecutive SendUser deliveries'
       assert.equal(preview('b'), 'Other answer');
       assert.equal(preview('c'), undefined);
     }
+    assert.deepEqual(botOutlineSources(core.forTurn('a')), [
+      { keyPrefix: '2:', text: 'The build passed.', streaming: false },
+      { keyPrefix: '3:', text: 'The tests passed too.', streaming: false },
+    ]);
     assert.deepEqual(replies(core, 'a'), ['The build passed.', 'The tests passed too.']);
   } finally {
     core.close();

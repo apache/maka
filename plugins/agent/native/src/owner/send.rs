@@ -99,13 +99,27 @@ impl PreparedAgentSend {
         Ok(())
     }
 
+    pub(super) fn execute_with_current_revision(
+        &self,
+        connection: &rusqlite::Connection,
+    ) -> Result<Prepared<maka_agent_state::queue::QueueCommit>, StoreError> {
+        self.validate_workspace(connection)?;
+        let mut queued = self.queue.execute_with_current_revision(connection)?;
+        if let Some(completion) = &self.completion {
+            let registered = completion.execute(connection)?;
+            queued.changed |= registered.changed;
+            queued.notification = queued.notification.combine(registered.notification);
+        }
+        Ok(queued)
+    }
+
     pub(super) fn execute_for_room(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<maka_agent_state::queue::QueueCommit>, StoreError> {
         self.validate_workspace(connection)?;
         let mut queued = self.queue.execute_for_room(connection)?;
-        if let Some(completion) = self.completion {
+        if let Some(completion) = &self.completion {
             let registered = completion.execute(connection)?;
             queued.changed |= registered.changed;
             queued.notification = queued.notification.combine(registered.notification);
@@ -118,6 +132,14 @@ impl Statement for PreparedAgentSend {
     type Value = maka_agent_state::queue::QueueCommit;
     type Output = maka_agent_state::queue::QueueCommit;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.queue.allows_optimistic_batch()
+            && self
+                .completion
+                .as_ref()
+                .is_none_or(Statement::allows_optimistic_batch)
+    }
+
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         let mut retained = self.queue.retain();
         if let Some(order) = &self.order {
@@ -127,12 +149,12 @@ impl Statement for PreparedAgentSend {
     }
 
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         self.validate_workspace(connection)?;
         let mut queued = self.queue.execute(connection)?;
-        if let Some(completion) = self.completion {
+        if let Some(completion) = &self.completion {
             let registered = completion.execute(connection)?;
             queued.changed |= registered.changed;
             queued.notification = queued.notification.combine(registered.notification);

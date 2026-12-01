@@ -144,9 +144,9 @@ struct CatchUpAndPage(ReadPage);
 impl Statement for CatchUpAndPage {
     type Value = DiagnosticPage;
     type Output = DiagnosticPage;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let changed = index::catch_up_scope(c, &self.0.scope)?;
-        let page = read::page(c, self.0)?;
+        let page = read::page(c, self.0.clone())?;
         Ok(Prepared {
             value: page,
             changed,
@@ -167,9 +167,9 @@ struct CatchUpAndHead(Scope);
 impl Statement for CatchUpAndHead {
     type Value = DiagnosticHead;
     type Output = DiagnosticHead;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let changed = index::catch_up_scope(c, &self.0)?;
-        let head = read::head(c, self.0)?;
+        let head = read::head(c, self.0.clone())?;
         Ok(Prepared {
             value: head,
             changed,
@@ -190,12 +190,12 @@ struct Rebuild(Scope);
 impl Statement for Rebuild {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         index::rebuild(c, &self.0)?;
         Ok(Prepared {
             value: (),
             changed: true,
-            notification: Notification::METADATA.with_sessions([self.0.session]),
+            notification: Notification::METADATA.with_sessions([self.0.session.clone()]),
         })
     }
     fn committed(_: ()) {}

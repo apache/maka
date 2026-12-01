@@ -367,9 +367,9 @@ struct Write {
 impl Statement for Write {
     type Value = i64;
     type Output = i64;
-    fn execute(self, c: &Connection) -> Result<Prepared<i64>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<i64>, StoreError> {
         read::Header(self.snapshot.clone()).execute(c)?;
-        let value = match self.edit {
+        let value = match &self.edit {
             Edit::Reset => {
                 let snapshot = self.snapshot.id.to_string();
                 c.execute(
@@ -395,8 +395,8 @@ impl Statement for Write {
                 0
             }
             Edit::Document { row, metadata } => {
-                let (kind, major, minor) = key(&row);
-                c.execute("INSERT INTO agent_history_snapshot_nav_documents(snapshot,kind,major,minor,turn,turn_ordinal,role,label,complete,origin_json) VALUES(?,?,?,?,?,?,?,'',0,?) ON CONFLICT(snapshot,kind,major,minor) DO NOTHING",params![self.snapshot.id.to_string(),kind,bind_u64(major)?,bind_u64(minor)?,metadata.turn,metadata.imported_turn.map(|v|bind_u64(v.0)).transpose()?,serde_json::to_string(&metadata.role)?,metadata.origin.map(|v|serde_json::to_string(&v)).transpose()?])?;
+                let (kind, major, minor) = key(row);
+                c.execute("INSERT INTO agent_history_snapshot_nav_documents(snapshot,kind,major,minor,turn,turn_ordinal,role,label,complete,origin_json) VALUES(?,?,?,?,?,?,?,'',0,?) ON CONFLICT(snapshot,kind,major,minor) DO NOTHING",params![self.snapshot.id.to_string(),kind,bind_u64(major)?,bind_u64(minor)?,metadata.turn,metadata.imported_turn.map(|v|bind_u64(v.0)).transpose()?,serde_json::to_string(&metadata.role)?,metadata.origin.as_ref().map(serde_json::to_string).transpose()?])?;
                 c.query_row("SELECT id FROM agent_history_snapshot_nav_documents WHERE snapshot=? AND kind=? AND major=? AND minor=?",params![self.snapshot.id.to_string(),kind,bind_u64(major)?,bind_u64(minor)?],|r|r.get(0))?
             }
             Edit::Field {
@@ -405,9 +405,9 @@ impl Statement for Write {
                 field,
                 internal,
             } => {
-                owned_document(c, &self.snapshot, document)?;
-                c.execute("INSERT INTO agent_history_snapshot_nav_fields(document,ordinal,field,internal,bytes) VALUES(?,?,?,?,0) ON CONFLICT(document,ordinal) DO NOTHING",params![document,bind_u64(ordinal)?,serde_json::to_string(&field)?,internal])?;
-                document
+                owned_document(c, &self.snapshot, *document)?;
+                c.execute("INSERT INTO agent_history_snapshot_nav_fields(document,ordinal,field,internal,bytes) VALUES(?,?,?,?,0) ON CONFLICT(document,ordinal) DO NOTHING",params![*document,bind_u64(*ordinal)?,serde_json::to_string(field)?,*internal])?;
+                *document
             }
             Edit::Chunk {
                 document,
@@ -417,30 +417,30 @@ impl Statement for Write {
                 body,
                 grams,
             } => {
-                owned_document(c, &self.snapshot, document)?;
-                let id: i64 = c.query_row("INSERT INTO agent_history_snapshot_nav_chunks(document,field_ordinal,ordinal,start,body) VALUES(?,?,?,?,?) ON CONFLICT(document,field_ordinal,ordinal) DO UPDATE SET start=excluded.start,body=excluded.body RETURNING id",params![document,bind_u64(field)?,bind_u64(ordinal)?,bind_u64(start)?,body],|r|r.get(0))?;
+                owned_document(c, &self.snapshot, *document)?;
+                let id: i64 = c.query_row("INSERT INTO agent_history_snapshot_nav_chunks(document,field_ordinal,ordinal,start,body) VALUES(?,?,?,?,?) ON CONFLICT(document,field_ordinal,ordinal) DO UPDATE SET start=excluded.start,body=excluded.body RETURNING id",params![*document,bind_u64(*field)?,bind_u64(*ordinal)?,bind_u64(*start)?,body],|r|r.get(0))?;
                 c.execute(
                     "INSERT OR REPLACE INTO agent_history_snapshot_nav_terms(rowid,grams) VALUES(?,?)",
                     params![id, grams],
                 )?;
-                document
+                *document
             }
             Edit::FieldEnd {
                 document,
                 ordinal,
                 bytes,
             } => {
-                owned_document(c, &self.snapshot, document)?;
-                c.execute("UPDATE agent_history_snapshot_nav_fields SET bytes=? WHERE document=? AND ordinal=?",params![bind_u64(bytes)?,document,bind_u64(ordinal)?])?;
-                document
+                owned_document(c, &self.snapshot, *document)?;
+                c.execute("UPDATE agent_history_snapshot_nav_fields SET bytes=? WHERE document=? AND ordinal=?",params![bind_u64(*bytes)?,*document,bind_u64(*ordinal)?])?;
+                *document
             }
             Edit::DocumentEnd { document, label } => {
-                owned_document(c, &self.snapshot, document)?;
+                owned_document(c, &self.snapshot, *document)?;
                 c.execute(
                     "UPDATE agent_history_snapshot_nav_documents SET label=?,complete=1 WHERE id=?",
-                    params![label, document],
+                    params![label, *document],
                 )?;
-                document
+                *document
             }
             Edit::Complete { catalog } => {
                 let incomplete:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM agent_history_snapshot_positions p LEFT JOIN agent_history_snapshot_nav_documents d ON d.snapshot=p.snapshot AND d.kind=p.kind AND d.major=p.major AND d.minor=p.minor WHERE p.snapshot=? AND (d.id IS NULL OR d.complete=0))",[self.snapshot.id.to_string()],|r|r.get(0))?;

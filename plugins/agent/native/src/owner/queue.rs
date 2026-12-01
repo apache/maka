@@ -386,7 +386,7 @@ impl Owner {
                 selection,
                 descriptor,
             } if selection.executor == "external"
-                && selection.settings.runtime.as_deref() == Some("antigravity")
+                && selection.settings.runtime.is_some()
                 && queued.spec.budget_basis.is_none()
                 && matches!(&queued.spec.trigger, Trigger::Message { .. }) =>
             {

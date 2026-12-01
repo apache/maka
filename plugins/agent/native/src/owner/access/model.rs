@@ -143,13 +143,12 @@ impl RunAccess {
         Ok(())
     }
 
-    pub(in crate::owner) async fn authorize_request_memory_with_reads(
+    pub(in crate::owner) async fn authorize_request_memory(
         &self,
         request: &RequestSpec,
         model: &PreparedModel,
         budget: &maka_agent_facts::context::PreparedContextBreakdown,
         memory: Option<&MemoryProjection>,
-        reads: Result<maka_agent_state::memory::reads::ReadAuthority, String>,
     ) -> Result<(), RunError> {
         use maka_agent_state::memory::pinned::Authorize;
 
@@ -162,12 +161,10 @@ impl RunAccess {
             }
         }
 
-        let reads = reads.map_err(RunError::FrozenMemoryDenied)?;
         let spec = self.spec();
-        if spec.memory_projection.is_none() && !reads.facts {
+        if spec.memory_projection.is_none() {
             return Ok(());
         }
-        let run = self.execution.run_id;
         let data = self.data_writer().map_err(source_authority_changed)?;
 
         let owner = self.owner().map_err(RunError::InvalidInput)?;
@@ -211,9 +208,7 @@ impl RunAccess {
                     .collect();
             }
 
-            let scope = if reads.project.is_some()
-                || dependencies.iter().any(|entry| entry.scope != "personal")
-            {
+            let scope = if dependencies.iter().any(|entry| entry.scope != "personal") {
                 owner
                     .project_memory_scope(&self.execution.session_id, &current)
                     .await
@@ -230,7 +225,6 @@ impl RunAccess {
                 scope
             };
             data.query(Authorize {
-                run,
                 scope,
                 dependencies,
             })

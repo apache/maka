@@ -1382,7 +1382,6 @@ impl Rig {
         })?;
         let step = StepId::new();
         let request = ContentBlob::json(&RequestSpec {
-            memory_replay: maka_agent_facts::memory::MemoryReplay::Shared,
             schema_version: SCHEMA_VERSION,
             step,
             composition: RequestComposition {
@@ -6578,7 +6577,6 @@ mod model_recovery {
                             .await?,
                     )?;
                     let material = CompactedContext {
-                        memory_replay: sum.request.memory_replay,
                         summary_origin: None,
                         source_capture: sum.request.source_capture.clone(),
                         checkpoint: ContextCheckpoint {
@@ -6979,7 +6977,6 @@ mod model_recovery {
                     .await?,
             )?;
             let baseline = ContentBlob::json(&CompactedContext {
-                memory_replay: sum.request.memory_replay,
                 summary_origin: None,
                 source_capture: sum.request.source_capture.clone(),
                 checkpoint: ContextCheckpoint {
@@ -7549,7 +7546,6 @@ mod model_recovery {
                     .await?,
             )?;
             let material = CompactedContext {
-                memory_replay: sum.request.memory_replay,
                 summary_origin: None,
                 source_capture: sum.request.source_capture.clone(),
                 checkpoint: ContextCheckpoint {
@@ -7855,7 +7851,6 @@ mod model_recovery {
                     .await?,
             )?;
             let material = CompactedContext {
-                memory_replay: sum.request.memory_replay,
                 summary_origin: None,
                 source_capture: sum.request.source_capture.clone(),
                 checkpoint: ContextCheckpoint {
@@ -8101,7 +8096,6 @@ mod model_recovery {
                     .await?,
             )?;
             let material = CompactedContext {
-                memory_replay: sum.request.memory_replay,
                 summary_origin: None,
                 source_capture: sum.request.source_capture.clone(),
                 checkpoint: ContextCheckpoint {
@@ -8540,7 +8534,6 @@ mod model_recovery {
                     .await?,
             )?;
             let material = CompactedContext {
-                memory_replay: sum.request.memory_replay,
                 summary_origin: None,
                 source_capture: sum.request.source_capture.clone(),
                 checkpoint: ContextCheckpoint {
@@ -10628,6 +10621,190 @@ mod model_recovery {
             "Child fixture cleanup did not settle"
         );
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_run_session_reuses_prompt_and_wire_prefix() -> TestResult<()> {
+        use maka_agent_engine::{ports::Preparation, preparation::RequestSource};
+        use maka_agent_facts::durable::Terminal;
+        use maka_model::prompt::WireFormat;
+
+        let mut rig = Rig::new()?;
+        rig.model_overrides = json!({"llama3.2":{"apiProtocol":"openai-chat-completions"}});
+        let session = rig.start().await?;
+        rig.assemble(&session).await?;
+        let outcome = AssertUnwindSafe(async {
+            // Run 1: execute a tool round and terminate cleanly so Run 2 sees through_sequence > 0.
+            let (_, run1_attempt1, _) = rig
+                .record_model_request_for(Preparation::Initial, PrepareStepFor::Dispatch)
+                .await?;
+            let run1_output = "RUN1_HISTORICAL_OUTPUT_LINE\n".repeat(300);
+            record_accepted_local_tool(&rig, run1_attempt1, "run1-call", &run1_output).await?;
+            let (_, run1_attempt2, _) = rig
+                .record_model_request_for(
+                    Preparation::ToolContinuation {
+                        attempt: run1_attempt1,
+                    },
+                    PrepareStepFor::Dispatch,
+                )
+                .await?;
+            rig.finish_model_request(run1_attempt2, Some("Run 1 done."))
+                .await?;
+            rig.append(
+                vec![Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                }],
+                vec![],
+            )
+            .await?;
+
+            let run1_driver = rig.driver.take().ok_or("run1 driver missing")?;
+            let owner = rig
+                .captured
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("captured owner missing")?;
+            let state = run1_driver.state.clone();
+            let run1_id = run1_driver.access.execution().run_id;
+            let run1_view = state.frontier(run1_id).await?;
+            let lease = rig.lease.as_ref().ok_or("session lease missing")?;
+            let model1 = run1_driver.model()?;
+            let source = model1.source.clone();
+            let catalog = run1_driver.catalog.clone();
+
+            // Admit and claim Run 2 in the SAME session (later message with through_sequence > 0).
+            let run2_input = ContentBlob::json(&RunInput::Message {
+                content: "Second user message in the same session".to_string().into(),
+                request_fingerprint: None,
+                source_messages: vec![],
+            })?;
+            let mut run2_spec = run1_view.spec.clone();
+            run2_spec.turn_id = Uuid::new_v4().to_string();
+            run2_spec.trigger = Trigger::Message {
+                message_id: Uuid::new_v4().to_string(),
+            };
+            run2_spec.input = run2_input.reference().clone();
+            let admission2 = Admission::new(run2_spec, at(), vec![run2_input]);
+            let run2_id = admission2.run();
+            state.admit(admission2).await?;
+            let view2_init = state.frontier(run2_id).await?;
+            let claim2 = state.claim(run2_id).await?;
+            let access2 = owner.run_access(Arc::new(view2_init.spec.clone()), claim2, lease)?;
+            let workers2 = TaskTracker::new();
+            let cleanup2 = Evidence::default();
+            let cells2 = RunCells::new(
+                owner.clone(),
+                access2.clone(),
+                owner.code_executor.clone(),
+                workers2.clone(),
+                cleanup2.clone(),
+            )?;
+            let model2 = DriverModel {
+                memory: None,
+                state: state.clone(),
+                history: state.session_history(
+                    view2_init.spec.owner.clone(),
+                    view2_init.spec.session_id.clone(),
+                ),
+                log: Arc::new(lease.store()),
+                source,
+                executor: owner.credentials.executor.clone(),
+                resources: owner.services.model_preparation_resources(),
+                execution: access2.execution().clone(),
+                cancellation: CancellationToken::new(),
+                cleanup: cleanup2.clone(),
+                workers: workers2.clone(),
+                original_cleanup: Default::default(),
+                conversation: Default::default(),
+                replay_cache: Default::default(),
+                preview: tokio::sync::watch::channel(None).0,
+            };
+            let driver2 = Arc::new(NativeDriver::new(
+                owner.clone(),
+                state.clone(),
+                access2,
+                catalog,
+                owner.mcp_projects.base.clone(),
+                NativeBackend::Model {
+                    model: model2,
+                    cells: Some(cells2),
+                },
+                CancellationToken::new(),
+                cleanup2,
+                workers2,
+            ));
+            rig.driver = Some(driver2);
+            drop(run1_driver);
+
+            let driver = rig.driver.as_ref().unwrap();
+            let model = driver.model()?;
+
+            // Run 2 Step 1 (cold): projects Run 1 (through_sequence > 0) and seeds prompt + wire prefixes.
+            let (step2_1, attempt2_1, _) = rig
+                .record_model_request_for(Preparation::Initial, PrepareStepFor::Dispatch)
+                .await?;
+            let req2_1 = driver.state.request(run2_id, step2_1.step).await?;
+            let capture2_1: RequestSource = serde_json::from_slice(
+                &driver.state.content(run2_id, req2_1.source_capture).await?,
+            )?;
+            assert!(
+                capture2_1.cut.through_sequence > 0,
+                "Run 2 must have non-empty prior session history cut"
+            );
+            let s1 = model.prefix_reuse_stats();
+            assert_eq!(s1.prompt_misses, 1);
+            assert_eq!(s1.prompt_hits, 0);
+            record_accepted_local_tool(&rig, attempt2_1, "run2-call-1", "RUN2_ROUND_1_OK").await?;
+
+            // Run 2 Step 2 (warm): MUST hit BOTH prompt and wire prefix caches with through_sequence > 0
+            // and produce byte-identical ChatCompletions wire output to a cold rebuild.
+            let view2_step2 = driver.state.frontier(run2_id).await?;
+            let mode2_2 = Preparation::ToolContinuation {
+                attempt: attempt2_1,
+            };
+            let hot2_2 = model
+                .prepare_step(
+                    &view2_step2,
+                    mode2_2.clone(),
+                    driver,
+                    PrepareStepFor::Dispatch,
+                )
+                .await?;
+            let s2 = model.prefix_reuse_stats();
+            assert_eq!(
+                s2.prompt_hits, 1,
+                "Run 2 Step 2 must reuse prompt prefix when through_sequence > 0"
+            );
+            assert_eq!(s2.prompt_misses, 1);
+            assert_eq!(
+                s2.wire_hits, 1,
+                "Run 2 Step 2 must also reuse frozen wire prefix when through_sequence > 0"
+            );
+            // Independent cold history projection with cleared prefix caches must match hot output.
+            assert_hot_request_matches_cold_oracle(&rig, &view2_step2, mode2_2, &hot2_2).await?;
+            let (_, items2_2) =
+                commit_hot_and_assert_wire_matches_cold(&rig, hot2_2, WireFormat::ChatCompletions)
+                    .await?;
+            let joined2_2 = items2_2
+                .iter()
+                .map(|b| String::from_utf8_lossy(b))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined2_2.contains("RUN1_HISTORICAL_OUTPUT_LINE"));
+            assert!(joined2_2.contains("RUN2_ROUND_1_OK"));
+
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = rig.finish().await;
+        assert!(cleanup.is_empty(), "cleanup: {cleanup:?}");
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11306,13 +11483,9 @@ async fn a_run_that_did_not_fail_reports_no_failure_reason() {
             vec![],
         )
         .await?;
-        let result = owner
-            .run_result(&session, run, &Terminal::Cancelled, true)
-            .await;
+        let result = owner.run_result(&session, run, &Terminal::Cancelled).await;
         assert_eq!(result.failure, None);
-        let failed = owner
-            .run_result(&session, run, &Terminal::Failed, true)
-            .await;
+        let failed = owner.run_result(&session, run, &Terminal::Failed).await;
         assert_eq!(failed.failure, None);
         Ok(())
     }
@@ -11490,9 +11663,7 @@ async fn run_result_extracts_last_message_and_failure_without_tail_rolloff_narra
         drop(claim2);
 
         // Delayed lookup of run1 (after run2 in the same session) still returns exact head excerpt + failure.
-        let r1 = owner
-            .run_result(&session, run1, &Terminal::Failed, true)
-            .await;
+        let r1 = owner.run_result(&session, run1, &Terminal::Failed).await;
         let reply = r1.reply.as_deref().expect("reply present");
         assert!(
             reply.starts_with("BEGIN_MARKER\n"),
@@ -11509,9 +11680,7 @@ async fn run_result_extracts_last_message_and_failure_without_tail_rolloff_narra
         );
         assert_eq!(r1.failure.as_deref(), Some("HTTP 400 bad request"));
 
-        let r2 = owner
-            .run_result(&session, run2, &Terminal::Failed, true)
-            .await;
+        let r2 = owner.run_result(&session, run2, &Terminal::Failed).await;
         assert_eq!(r2.reply.as_deref(), Some("Line one\nLine two"));
         assert_eq!(r2.failure.as_deref(), Some("usage limit reached"));
         let history = owner
@@ -11562,21 +11731,6 @@ async fn run_result_extracts_last_message_and_failure_without_tail_rolloff_narra
             ]
         );
 
-        tool_history::suppress_history_quotes(&rig, &session, &[(sequence, 0, "BEGIN_MARKER")])
-            .await?;
-        let model = owner
-            .run_result(&session, run1, &Terminal::Failed, true)
-            .await;
-        assert!(
-            model
-                .reply
-                .as_deref()
-                .is_some_and(|text| text.starts_with("************\nx"))
-        );
-        let user = owner
-            .run_result(&session, run1, &Terminal::Failed, false)
-            .await;
-        assert_eq!(user.reply, r1.reply);
         Ok(())
     }
     .await;
@@ -11827,7 +11981,6 @@ async fn compacted_history_checks_the_producing_requests_original_cut() {
             (capture.current.digest.clone(), false),
         ] {
             let baseline = ContentBlob::json(&CompactedContext {
-                memory_replay: maka_agent_facts::memory::MemoryReplay::Shared,
                 summary_origin: None,
                 source_capture: summary.source_capture.clone(),
                 checkpoint: ContextCheckpoint {
@@ -11849,51 +12002,7 @@ async fn compacted_history_checks_the_producing_requests_original_cut() {
                 )
                 .await;
             if accepted {
-                let fact = published?.facts.last().unwrap().id;
-                let history = driver
-                    .state
-                    .session_history(driver.owner.run_owner(), session.clone());
-                let cut = history.capture().await?;
-                let sequence = history
-                    .fact_sequence(&cut, run, fact)
-                    .await?
-                    .ok_or("missing compaction")?;
-                let position = maka_agent_ports::session::history::HistoryRowAddress::Live {
-                    sequence,
-                    fact,
-                    item_index: 0,
-                };
-                tool_history::suppress_history_quotes(
-                    &rig,
-                    &session,
-                    &[(sequence, 13, "original")],
-                )
-                .await?;
-                let reader = driver.owner.services.request_with_work(
-                    maka_capabilities::call::Identity::Agent {
-                        execution: driver.access.execution().clone(),
-                        operation_id: None,
-                    },
-                    CancellationToken::new(),
-                    driver.access.custody().clone(),
-                )?;
-                let transcript = driver
-                    .owner
-                    .session_read_tool(
-                        serde_json::from_value(json!({"sessionId":session,
-                    "row":{"through":cut.through_sequence,"position":position}}))?,
-                        reader.scope(),
-                    )
-                    .await?;
-                assert!(
-                    serde_json::to_value(transcript)?["transcript"]["items"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|row| row["role"] == "compaction"
-                            && row["text"] == "Continue the ******** task.")
-                );
-                reader.finish().await?;
+                published?;
                 let view = driver.state.frontier(run).await?;
                 model
                     .prepare_step(
@@ -12967,7 +13076,6 @@ async fn setup_superseded_compaction_run(rig: &mut Rig) -> TestResult<Superseded
             .await?,
     )?;
     let baseline_1 = ContentBlob::json(&CompactedContext {
-        memory_replay: s1_request.memory_replay,
         summary_origin: None,
         source_capture: s1_request.source_capture.clone(),
         checkpoint: ContextCheckpoint {
@@ -13098,7 +13206,6 @@ async fn setup_superseded_compaction_run(rig: &mut Rig) -> TestResult<Superseded
             .await?,
     )?;
     let baseline_2 = ContentBlob::json(&CompactedContext {
-        memory_replay: s2_prepared.request.memory_replay,
         summary_origin: None,
         source_capture: s2_prepared.request.source_capture.clone(),
         checkpoint: ContextCheckpoint {
@@ -13424,7 +13531,6 @@ async fn compaction_resumes_with_steering_indexed_at_its_original_delivery() {
                 .await?,
         )?;
         let baseline = ContentBlob::json(&CompactedContext {
-            memory_replay: maka_agent_facts::memory::MemoryReplay::Run(run),
             summary_origin: None,
             source_capture: summary.source_capture,
             checkpoint: ContextCheckpoint {
@@ -13898,12 +14004,22 @@ mod replaced_antigravity_cell_recovery {
     async fn setup_replaced_run_with_files(
         rig: &mut Rig,
         with_workspace_tools: bool,
+        runtime: &str,
+    ) -> Result<Seed, Box<dyn Error + Send + Sync>> {
+        setup_run_with_runtimes(rig, with_workspace_tools, runtime, runtime).await
+    }
+
+    async fn setup_run_with_runtimes(
+        rig: &mut Rig,
+        with_workspace_tools: bool,
+        runtime: &str,
+        enabled: &str,
     ) -> Result<Seed, Box<dyn Error + Send + Sync>> {
         let session = if with_workspace_tools {
             let base = rig.directory.path().to_path_buf();
             let boot =
                 model_recovery::bootstrap_with(&base, "http://127.0.0.1:1/v1".into(), |config| {
-                    config["external"] = json!({"runtimes": {"antigravity": true}});
+                    config["external"] = json!({"runtimes": {(enabled): true}});
                     config["permissions"]["requestPermissions"] = json!(false);
                     config["tools"] = json!([{
                         "name": "Write",
@@ -13942,7 +14058,7 @@ mod replaced_antigravity_cell_recovery {
                 .to_owned()
         } else {
             rig.start_configured(None, |config| {
-                config["external"] = json!({"runtimes": {"antigravity": true}});
+                config["external"] = json!({"runtimes": {(enabled): true}});
             })
             .await?
         };
@@ -13957,7 +14073,7 @@ mod replaced_antigravity_cell_recovery {
         let selection = Selection {
             executor: "external".into(),
             settings: Settings {
-                runtime: Some("antigravity".into()),
+                runtime: Some(runtime.into()),
                 ..Settings::default()
             },
         };
@@ -14159,7 +14275,7 @@ mod replaced_antigravity_cell_recovery {
     }
 
     async fn setup_replaced_run(rig: &mut Rig) -> Result<Seed, Box<dyn Error + Send + Sync>> {
-        setup_replaced_run_with_files(rig, false).await
+        setup_replaced_run_with_files(rig, false, "antigravity").await
     }
 
     async fn gone_vm_binding(
@@ -14247,6 +14363,339 @@ mod replaced_antigravity_cell_recovery {
             }
             physical.changed().await?;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_retires_only_after_original_cleanup() {
+        let mut rig = Rig::new().unwrap();
+        let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+            let seed = setup_replaced_run_with_files(&mut rig, false, "codex").await?;
+            let queued = call(rig.client.as_ref().unwrap(), "agent", "send", json!({
+                "sessionId": seed.session, "message": "queued successor", "delivery": "queue",
+                "backend": {"kind":"executor", "selection":{"executor":"external","settings":{"runtime":"codex"}}}
+            })).await?;
+            assert_eq!(queued["kind"], "queued", "{queued}");
+            // Recreate the persisted pending request from before the activation changed.
+            let queue = seed.owner.durable.queue();
+            let pending = queue.read(seed.session.clone()).await?;
+            let mut previous = pending.entries[0].request.clone();
+            let current_backend = previous.spec.backend.clone();
+            let BackendSpec::Executor { descriptor, .. } = &seed.spec.backend else { unreachable!() };
+            let old = ContentBlob::new(seed.owner.durable.content(seed.run, descriptor.clone()).await?);
+            previous.spec.backend = seed.spec.backend.clone();
+            queue.execute(seed.session.clone(), maka_agent_state::queue::QueueCommand {
+                id: FactId::new(), at: at(), expected_revision: pending.revision,
+                edit: maka_agent_state::queue::QueueEdit::Update { request: Box::new(previous.clone()) },
+            }, vec![old]).await?;
+            let stop = FactId::new();
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            seed.owner
+                .durable
+                .append(
+                    &seed.claim,
+                    (&head).into(),
+                    vec![
+                        Change::new(
+                            Fact::Blocked {
+                                blocker: BlockerId::new(),
+                                reason: BlockerKind::CurrentAuthorityUnavailable {
+                                    stage: AuthorityStage::BackendScope,
+                                    diagnostic: "invalid execution input: agent_executor_changed"
+                                        .into(),
+                                },
+                            },
+                            at(),
+                        ),
+                        Change {
+                            id: stop,
+                            at: at(),
+                            fact: Fact::StopRequested {
+                                requester: StopRequester::User,
+                                diagnostic: "user_requested_stop".into(),
+                            },
+                        },
+                        Change::new(Fact::StopAssessed { request: stop }, at()),
+                    ],
+                    vec![],
+                )
+                .await?;
+            drop(seed.claim);
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            assert!(head.terminal.is_none(), "original effect is still admitted");
+            let claim = seed.owner.durable.claim(seed.run).await?;
+            let (changes, blob) = close_external_parent(seed.task, seed.key)?;
+            seed.owner
+                .durable
+                .append(&claim, (&head).into(), changes, vec![blob])
+                .await?;
+            drop(claim);
+            let run = seed.run;
+            let session = seed.session;
+            let deployment = seed.spec.owner.deployment;
+            let gateway = rig.store.as_ref().unwrap().load_application(deployment).await?.unwrap().source().input.instances["client"].key;
+            drop(seed.owner);
+            let base = rig.directory.path().to_path_buf();
+            assert!(rig.finish().await.is_empty());
+            let directory = std::mem::replace(&mut rig.directory, TestDirectory::Borrowed(base.clone()));
+            rig = Rig::new()?;
+            rig.directory = directory;
+            rig.attach_host(model_recovery::root(&base, false).await?, deployment, gateway, false, None).await?;
+            let client = rig.client.as_ref().unwrap();
+            let _ = call(client, "agent", "execution", json!({"sessionId":session,"runId":run})).await?;
+            let owner = rig.captured.lock().unwrap().clone().unwrap();
+            let mut changes = owner.durable.subscribe()?;
+            loop {
+                changes.borrow_and_update();
+                let head = owner.durable.frontier(run).await?;
+                if head.terminal.is_some() {
+                    assert_eq!(head.terminal, Some(Terminal::Cancelled));
+                    assert!(!head.blocks_followup());
+                    break;
+                }
+                changes.changed().await?;
+            }
+            let history = owner.durable.history(run, 0, 128).await?;
+            assert!(history.iter().any(|item| item.id == stop));
+            assert_eq!(history.iter().filter(|item| matches!(item.fact, Fact::RunTerminated { .. })).count(), 1);
+            let next = loop {
+                changes.borrow_and_update();
+                let latest = owner.durable.latest_run(session.clone()).await?.unwrap();
+                if latest != run { break latest; }
+                changes.changed().await?;
+            };
+            let next_view = owner.durable.frontier(next).await?;
+            assert!(matches!(&next_view.spec.trigger, Trigger::Message { message_id } if queued["messageId"].as_str() == Some(message_id.as_str())));
+            assert_eq!(next_view.spec.backend, current_backend);
+            assert_eq!(next_view.spec.permission_basis, previous.spec.permission_basis);
+            assert_eq!(next_view.spec.workspace, previous.spec.workspace);
+            let stopped = call(client, "agent", "stop", json!({"sessionId":session,"runId":run})).await?;
+            assert_eq!(stopped["requested"], true);
+            owner.wake_run(run).await?;
+            assert_eq!(owner.durable.latest_run(session.clone()).await?, Some(next));
+            assert_eq!(owner.durable.frontier(next).await?.stop_request, next_view.stop_request);
+            assert_eq!(owner.durable.history(run, 0, 128).await?.len(), history.len());
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        }))
+        .catch_unwind()
+        .await;
+        let cleanup = rig.finish().await;
+        assert!(matches!(&outcome, Ok(Ok(Ok(())))), "{outcome:?}");
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changed_external_executor_retires_cleaned_task_without_user_stop() -> TestResult<()> {
+        for runtime in ["antigravity", "codex", "claude"] {
+            let mut rig = Rig::new()?;
+            let result = tokio::time::timeout(Duration::from_secs(60), async {
+                let seed = setup_replaced_run_with_files(&mut rig, false, runtime).await?;
+                let head = seed.owner.durable.frontier(seed.run).await?;
+                assert!(!head.stopped);
+                let (changes, content) = close_external_parent(seed.task, seed.key)?;
+                seed.owner
+                    .durable
+                    .append(&seed.claim, (&head).into(), changes, vec![content])
+                    .await?;
+                drop(seed.claim);
+                drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+                let head = seed.owner.durable.frontier(seed.run).await?;
+                assert_eq!(head.terminal, Some(Terminal::Cancelled), "{runtime}");
+                let history = seed.owner.durable.history(seed.run, 0, 128).await?;
+                assert!(
+                    history.iter().any(|record| matches!(
+                        record.fact,
+                        Fact::StopRequested {
+                            requester: StopRequester::Internal,
+                            ..
+                        }
+                    )),
+                    "{runtime}"
+                );
+                Ok::<_, Box<dyn Error + Send + Sync>>(())
+            })
+            .await;
+            let cleanup = rig.finish().await;
+            result??;
+            assert!(cleanup.is_empty(), "{cleanup:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_without_runtime_waits_for_original_effect() -> TestResult<()> {
+        stopped_without_authority(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_without_workspace_waits_for_original_effect() -> TestResult<()> {
+        stopped_without_authority(true).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_first_authority_loss_waits_for_unsettled_effect() -> TestResult<()> {
+        let mut rig = Rig::new()?;
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            let seed = setup_run_with_runtimes(&mut rig, false, "codex", "antigravity").await?;
+            let (mut effects, blob) = close_external_parent(seed.task, seed.key)?;
+            let cleanup = effects.pop().unwrap();
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            seed.owner
+                .durable
+                .append(
+                    &seed.claim,
+                    (&head).into(),
+                    vec![
+                        Change::new(
+                            Fact::StopRequested {
+                                requester: StopRequester::User,
+                                diagnostic: "user_requested_stop".into(),
+                            },
+                            at(),
+                        ),
+                        cleanup,
+                    ],
+                    vec![],
+                )
+                .await?;
+            drop(seed.claim);
+            // First portless drive sees no prior CurrentAuthorityUnavailable blocker yet;
+            // it must still wait for the unsettled external effect instead of failing.
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            let mid = seed.owner.durable.frontier(seed.run).await?;
+            assert!(mid.terminal.is_none(), "{:?}", mid.terminal);
+            assert!(
+                !mid.blockers
+                    .values()
+                    .any(|b| matches!(b.reason, BlockerKind::ExternalEffectUnknown { .. })),
+                "{:?}",
+                mid.blockers
+            );
+            seed.owner
+                .durable
+                .observe(seed.run, effects, vec![blob])
+                .await?;
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            assert_eq!(
+                seed.owner.durable.frontier(seed.run).await?.terminal,
+                Some(Terminal::Cancelled)
+            );
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await;
+        let cleanup = rig.finish().await;
+        result??;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        Ok(())
+    }
+
+    async fn stopped_without_authority(remove_workspace: bool) -> TestResult<()> {
+        let mut rig = Rig::new()?;
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            let seed = setup_run_with_runtimes(&mut rig, false, "codex", "antigravity").await?;
+            if remove_workspace {
+                let workspace = rig.directory.path().join("workspace");
+                std::fs::rename(&workspace, workspace.with_file_name("moved"))?;
+            }
+            drop(seed.claim);
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            let stage = if remove_workspace { AuthorityStage::WorkspaceScope } else { AuthorityStage::BackendScope };
+            assert!(head.blockers.values().any(|b| matches!(&b.reason, BlockerKind::CurrentAuthorityUnavailable { stage: blocked, .. } if *blocked == stage)), "{:?}", head.blockers);
+            assert!(!head.stopped && head.terminal.is_none());
+            let stopped = call(
+                rig.client.as_ref().unwrap(),
+                "agent",
+                "stop",
+                json!({"sessionId":seed.session,"runId":seed.run}),
+            )
+            .await?;
+            assert_eq!(stopped["requested"], true);
+            let (mut effects, blob) = close_external_parent(seed.task, seed.key)?;
+            let cleanup = effects.pop().unwrap();
+            seed.owner
+                .durable
+                .observe(seed.run, vec![cleanup], vec![])
+                .await?;
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            assert!(
+                seed.owner
+                    .durable
+                    .frontier(seed.run)
+                    .await?
+                    .terminal
+                    .is_none()
+            );
+            seed.owner
+                .durable
+                .observe(seed.run, effects, vec![blob])
+                .await?;
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            assert_eq!(
+                seed.owner.durable.frontier(seed.run).await?.terminal,
+                Some(Terminal::Cancelled)
+            );
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await;
+        let cleanup = rig.finish().await;
+        result??;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_with_late_cleanup_during_preflight() -> TestResult<()> {
+        let mut rig = Rig::new()?;
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            let seed = setup_replaced_run_with_files(&mut rig, false, "codex").await?;
+            let owner = &seed.owner;
+            let client = rig.client.as_ref().unwrap();
+            let run = seed.run;
+            let original = owner.durable.frontier(run).await?;
+            owner.durable.append(&seed.claim, (&original).into(), vec![Change::new(Fact::Blocked { blocker: BlockerId::new(), reason: BlockerKind::CurrentAuthorityUnavailable { stage: AuthorityStage::BackendScope, diagnostic: "invalid execution input: agent_executor_changed".into() } },at())],vec![]).await?;
+            // Hold the business claim across the gap between the frontier read
+            // and capability preflight in drive_local.
+            let stale = owner.durable.frontier(run).await?;
+            let stopped = call(client, "agent", "stop", json!({"sessionId":seed.session, "runId":run})).await?;
+            assert_eq!(stopped["requested"], true);
+            let queued = call(client, "agent", "send", json!({"sessionId":seed.session, "message":"queued after stop", "delivery":"queue", "backend":{"kind":"executor", "selection":{"executor":"external","settings":{"runtime":"codex"}}}})).await?;
+            assert_eq!(queued["kind"], "queued");
+            let (mut changes, blob) = close_external_parent(seed.task, seed.key)?;
+            let task_cleanup = changes.pop().unwrap();
+            owner.durable.observe(run, vec![task_cleanup], vec![]).await?;
+            owner.wake_run(run).await?;
+            let pending = owner.durable.frontier(run).await?;
+            assert!(pending.has_unsettled_recovery() && pending.terminal.is_none());
+            owner.durable.observe(run, changes, vec![blob]).await?;
+            let (exit, cleanup) = owner.run_with_capabilities(stale, seed.claim.clone(), CancellationToken::new()).await;
+            assert_eq!(cleanup, OperationCleanup::Confirmed);
+            assert!(matches!(exit?, maka_agent_engine::DriverExit::Terminal { terminal: Terminal::Cancelled, .. }));
+            drop(seed.claim);
+            let mut notice = owner.durable.subscribe()?;
+            let next = loop {
+                notice.borrow_and_update();
+                let latest = owner.durable.latest_run(seed.session.clone()).await?.unwrap();
+                if latest != run { break latest; }
+                notice.changed().await?;
+            };
+            assert_eq!(owner.durable.frontier(run).await?.terminal,Some(Terminal::Cancelled));
+            let next_view = owner.durable.frontier(next).await?;
+            assert!(matches!(&next_view.spec.trigger, Trigger::Message {message_id} if Some(message_id.as_str()) == queued["messageId"].as_str()));
+            owner.durable.observe(run,vec![Change::new(Fact::ExternalTaskClosed{task:seed.task,outcome:Terminal::Failed,diagnostic:None,final_message:None},at())],vec![]).await?;
+            owner.wake_run(run).await?;
+            let again = call(client, "agent", "stop", json!({"sessionId":seed.session, "runId":run})).await?;
+            assert_eq!(again["requested"], true);
+            assert_eq!(owner.durable.latest_run(seed.session.clone()).await?,Some(next));
+            assert_eq!(owner.durable.frontier(next).await?.stop_request,next_view.stop_request);
+            let history = owner.durable.history(run,0,128).await?;
+            assert_eq!(history.iter().filter(|f| matches!(f.fact, Fact::RunTerminated{..})).count(),1);
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        }).await;
+        let cleanup = rig.finish().await;
+        result??;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14629,7 +15078,7 @@ mod replaced_antigravity_cell_recovery {
     async fn recovers_unconfirmed_child_cleanup_on_interrupted_cell() {
         let mut rig = Rig::new().unwrap();
         let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
-            let seed = setup_replaced_run_with_files(&mut rig, true).await?;
+            let seed = setup_replaced_run_with_files(&mut rig, true, "antigravity").await?;
             let child_op = Uuid::new_v4();
             let child_args = json!({"path": "recovered.txt", "content": "confirmed via journal"});
             let child_input = ContentBlob::json(&child_args)?;
