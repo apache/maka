@@ -3103,7 +3103,11 @@ impl DriverModel {
                                         break 'scan;
                                     }
                                 }
-                                Fact::StepPrepared { step, .. } => {
+                                Fact::StepPrepared {
+                                    step,
+                                    adjudications,
+                                    ..
+                                } if !adjudications.is_empty() => {
                                     let request = reader.request(item.recorded.run, *step).await?;
                                     if !request.adjudications.is_empty() {
                                         base = Some(Base::Request {
@@ -3373,7 +3377,11 @@ impl DriverModel {
                         }
                         after = fact.revision;
                         match fact.fact {
-                            Fact::StepPrepared { step, .. } => {
+                            Fact::StepPrepared {
+                                step,
+                                adjudications,
+                                ..
+                            } if !adjudications.is_empty() => {
                                 let request = reader.request(prior.run, step).await?;
                                 if !request.adjudications.is_empty() {
                                     base = Some(Base::Request { after, request });

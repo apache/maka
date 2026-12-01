@@ -445,7 +445,7 @@ fn cell_context_recovered(tool: &maka_agent_state::fold::Tool) -> bool {
         .is_some_and(|accepted| matches!(accepted.outcome, AcceptedResult::CellRecovered { .. }))
 }
 
-fn outcome(tool: &maka_agent_state::fold::Tool) -> Option<AcceptedResult> {
+pub(crate) fn outcome(tool: &maka_agent_state::fold::Tool) -> Option<AcceptedResult> {
     if let Some(local) = tool
         .local_returned
         .as_ref()
@@ -493,7 +493,7 @@ fn outcome(tool: &maka_agent_state::fold::Tool) -> Option<AcceptedResult> {
     }
 }
 impl Live {
-    fn tool_busy(&self, key: &ToolKey) -> bool {
+    pub(crate) fn tool_busy(&self, key: &ToolKey) -> bool {
         self.work.contains(&WorkKey::Tool(key.clone()))
             || self.work.contains(&WorkKey::Dispatch(key.clone()))
     }

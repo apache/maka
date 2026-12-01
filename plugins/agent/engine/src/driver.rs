@@ -593,6 +593,35 @@ fn take_batchable_decided(completion: Completion) -> Option<ReadyDecidedTool> {
     }
 }
 
+fn complete_recorded_dispatch(
+    run: RunId,
+    live: &mut Live,
+    key: ToolKey,
+    original: RecordedFact,
+) -> Result<(), RunError> {
+    live.work.remove(&WorkKey::Dispatch(key.clone()));
+    let matches = match &original.fact {
+        Fact::LocalToolReturned { tool, .. }
+        | Fact::HostToolResultRecorded { tool, .. }
+        | Fact::ToolPreventedBeforeHostAdmission { tool, .. }
+        | Fact::OperationObserved { tool, .. } => tool == &key,
+        _ => false,
+    };
+    if original.run != run || !matches {
+        return Err(RunError::Internal(
+            "tool worker acknowledged evidence for another original operation".into(),
+        ));
+    }
+    if let Fact::LocalToolReturned {
+        settlement: maka_agent_facts::tool_call::ToolSettlement::Unknown,
+        ..
+    } = &original.fact
+    {
+        live.ended_unknown.insert(key);
+    }
+    Ok(())
+}
+
 fn is_batch_collection_boundary(completion: &Completion) -> bool {
     match completion {
         Completion::Decided { result: Err(_), .. }
@@ -1483,8 +1512,50 @@ impl Engine {
                         .await?;
                     }
                     Action::Accept(key, outcome) => {
-                        let (facts, result) = self.tool_acceptance(&view, key, outcome).await?;
-                        self.publish(Some(&claim), &view, facts, vec![result], now)
+                        let mut accepted_keys = HashSet::new();
+                        accepted_keys.insert(tool_key(&key));
+                        let (mut facts, first_result) =
+                            self.tool_acceptance(&view, key, outcome).await?;
+                        let mut contents = vec![first_result];
+                        let mut seen_digests = HashSet::new();
+                        seen_digests.insert(contents[0].reference().digest.clone());
+                        let single_plain = facts.len() == 1
+                            && matches!(facts.first(), Some(Fact::ToolResultAccepted { .. }));
+                        if single_plain && !view.stopped {
+                            for tool in view.tools.values() {
+                                let k = tool_key(&tool.key);
+                                if accepted_keys.contains(&k)
+                                    || live.tool_busy(&tool.key)
+                                    || tool.outcome_unknown_accepted()
+                                    || tool.accepted.is_some()
+                                {
+                                    continue;
+                                }
+                                let Some(next_outcome) = reconcile::outcome(tool) else {
+                                    continue;
+                                };
+                                if matches!(next_outcome, AcceptedResult::CellRecovered { .. }) {
+                                    continue;
+                                }
+                                let (next_facts, next_result) = self
+                                    .tool_acceptance(&view, tool.key.clone(), next_outcome)
+                                    .await?;
+                                if next_facts.len() != 1
+                                    || !matches!(
+                                        next_facts.first(),
+                                        Some(Fact::ToolResultAccepted { .. })
+                                    )
+                                {
+                                    continue;
+                                }
+                                accepted_keys.insert(k);
+                                facts.extend(next_facts);
+                                if seen_digests.insert(next_result.reference().digest.clone()) {
+                                    contents.push(next_result);
+                                }
+                            }
+                        }
+                        self.publish(Some(&claim), &view, facts, contents, now)
                             .await?;
                     }
                     Action::SelectTransport(attempt, phase) => {
@@ -1731,6 +1802,61 @@ impl Engine {
         cancellation: &CancellationToken,
         retirement: &CancellationToken,
     ) -> Result<(), RunError> {
+        if let Completion::Dispatched {
+            key,
+            result: Ok(DispatchOutcome::Recorded { original }),
+        } = completion
+        {
+            let run = claim.run();
+            complete_recorded_dispatch(run, live, key, original)?;
+            // Non-blocking drain of already-ready Recorded tool completions so a
+            // parallel burst settles with one authoritative frontier read instead of N.
+            while !cancellation.is_cancelled() && !retirement.is_cancelled() {
+                if let Some(front) = pending_completions.front() {
+                    if matches!(
+                        front,
+                        Completion::Dispatched {
+                            result: Ok(DispatchOutcome::Recorded { .. }),
+                            ..
+                        }
+                    ) {
+                        if let Some(Completion::Dispatched {
+                            key,
+                            result: Ok(DispatchOutcome::Recorded { original }),
+                        }) = pending_completions.pop_front()
+                        {
+                            complete_recorded_dispatch(run, live, key, original)?;
+                            continue;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let Some(next) = poll_fn(|cx| {
+                    Poll::Ready(match work.poll_next_unpin(cx) {
+                        Poll::Ready(item) => item,
+                        Poll::Pending => None,
+                    })
+                })
+                .await
+                else {
+                    break;
+                };
+                match next {
+                    Completion::Dispatched {
+                        key,
+                        result: Ok(DispatchOutcome::Recorded { original }),
+                    } => {
+                        complete_recorded_dispatch(run, live, key, original)?;
+                    }
+                    other => {
+                        pending_completions.push_back(other);
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
         if !ports.direct_tool_batching() {
             return self
                 .complete(
@@ -1998,6 +2124,13 @@ impl Engine {
         retirement: &CancellationToken,
     ) -> Result<(), RunError> {
         let run = claim.run();
+        if let Completion::Dispatched {
+            key,
+            result: Ok(DispatchOutcome::Recorded { original }),
+        } = completion
+        {
+            return complete_recorded_dispatch(run, live, key, original);
+        }
         let view = self.store.frontier(run).await?;
         let now = ports.now();
         let retiring =
@@ -2597,26 +2730,7 @@ impl Engine {
                         live.observed.insert(key);
                     }
                     Ok(DispatchOutcome::Recorded { original }) => {
-                        let matches = match &original.fact {
-                            Fact::LocalToolReturned { tool, .. }
-                            | Fact::HostToolResultRecorded { tool, .. }
-                            | Fact::ToolPreventedBeforeHostAdmission { tool, .. }
-                            | Fact::OperationObserved { tool, .. } => tool == &key,
-                            _ => false,
-                        };
-                        if original.run != run || !matches {
-                            return Err(RunError::Internal(
-                                "tool worker acknowledged evidence for another original operation"
-                                    .into(),
-                            ));
-                        }
-                        if let Fact::LocalToolReturned {
-                            settlement: maka_agent_facts::tool_call::ToolSettlement::Unknown,
-                            ..
-                        } = &original.fact
-                        {
-                            live.ended_unknown.insert(key);
-                        }
+                        complete_recorded_dispatch(run, live, key, original)?;
                     }
                     Ok(DispatchOutcome::Prevented { rejection }) => {
                         self.publish(
