@@ -80,7 +80,7 @@ Bevorzugen Sie Browser-Tab-Operationen für Websites: Sie vermeiden Desktop-Foku
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->
-`cua.computer` stellt außerdem plattformspezifische native Methoden in snake_case bereit. Diese erwarten ein Optionsobjekt statt der unten beschriebenen positionalen App/Tab-Argumente; `list_apps()`, `list_windows()` und unter Linux `get_screenshot()` nehmen keine Optionen entgegen. Ermitteln Sie zuerst die ausgewählte Oberfläche und lesen Sie deren Inventar:
+`cua.computer` stellt außerdem plattformspezifische native Methoden in snake_case bereit. Diese erwarten ein Optionsobjekt statt der im `actions`-Thema beschriebenen positionalen App/Tab-Argumente; `list_apps()`, `list_windows()` und unter Linux `get_screenshot()` nehmen keine Optionen entgegen. Ermitteln Sie zuerst die ausgewählte Oberfläche und lesen Sie deren Inventar:
 ```js
 const native = cua.computer;
 nodeRepl.write({target: native.target, methods: Object.keys(native).filter(k => typeof native[k] === 'function')});
@@ -107,7 +107,7 @@ Die ChatGPT-Kompatibilität erfolgt nach Best-Effort-Prinzip. Exakte IDs und bes
 - Verbundene Browser-Adapter stellen außerdem `await browser.user.openTabs()` und `await browser.user.claimTab(tabOrId)` bereit. Die Auflistung liefert aktuelle Metadaten der Benutzer-Tabs; das Übernehmen liefert den regulären Tab nach Prüfung der aktuellen Berechtigungen und Vorbereitung der Anbindung.
   Verwenden Sie eine aufgelistete String-ID oder ein aufgelistetes Objekt. Die Turn-Bereinigung gibt Benutzer-Tabs frei, ohne sie zu schließen; von dieser Sitzung erstellte Tabs bleiben temporär. `browser.tabs.get(id)` bleibt eine verzögerte Bindung (lazy binding) und führt weder eine initiale Übernahme noch eine AX-Beobachtung durch. Diese Methoden speichern keine Berechtigungen. Bei Extension-Anbietern listet `browser.tabs.list()` die von dieser Sitzung verwalteten Tabs auf. Konfigurierte CDP-Anbieter stellen kein `browser.user` bereit; verwenden Sie dort stattdessen deren `browser.tabs`-Methoden.
 
-Maka bietet ein AX-Browserprofil: `tab.ax` enthält `get`, `write`, `click`, `drag`, `paste`, `performSecondaryAction`, `pressKey`, `scroll`, `selectText`, `setValue` und `typeText`. Die Aktionssignaturen entsprechen den unten stehenden Tab-Methoden.
+Maka bietet ein AX-Browserprofil: `tab.ax` enthält `get`, `write`, `click`, `drag`, `paste`, `performSecondaryAction`, `pressKey`, `scroll`, `selectText`, `setValue` und `typeText`. Die Aktionssignaturen entsprechen den Tab-Methoden im `actions`-Thema.
 `await tab.ax.get(mode = 'state', {disableDiffing?})` gibt Text, Bildbytes oder `{state, screenshot?}` für `state`, `screenshot` oder `both` zurück, ohne auszugeben.
 `await tab.ax.write(mode = 'state', options?)` gibt die verfügbaren Ergebnisse aus und liefert `undefined`. Die bestehenden flachen Tab-Methoden bleiben weiterhin verfügbar.
 Die AX-Fassade und die flachen Methoden wirken auf denselben gebundenen Tab.

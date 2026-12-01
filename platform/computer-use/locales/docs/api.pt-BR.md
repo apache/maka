@@ -141,7 +141,7 @@ automaticamente nem troque de modo silenciosamente.
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->
-`cua.computer` também expõe métodos snake_case nativos da plataforma. Eles recebem um objeto de opções em vez dos argumentos posicionais de App/Tab abaixo; `list_apps()`, `list_windows()` e `get_screenshot()` no Linux não recebem opções. Descubra a superfície selecionada e leia seu inventário primeiro:
+`cua.computer` também expõe métodos snake_case nativos da plataforma. Eles recebem um objeto de opções em vez dos argumentos posicionais de App/Tab no tópico `actions`; `list_apps()`, `list_windows()` e `get_screenshot()` no Linux não recebem opções. Descubra a superfície selecionada e leia seu inventário primeiro:
 ```js
 const native = cua.computer;
 nodeRepl.write({target: native.target, methods: Object.keys(native).filter(k => typeof native[k] === 'function')});
@@ -176,7 +176,7 @@ A compatibilidade com o ChatGPT é de melhor esforço. IDs exatos e handles exis
 
 O Maka expõe um perfil AX de navegador: `tab.ax` contém `get`, `write`, `click`,
 `drag`, `paste`, `performSecondaryAction`, `pressKey`, `scroll`, `selectText`,
-`setValue` e `typeText`. As assinaturas de ação correspondem aos métodos de Tab abaixo.
+`setValue` e `typeText`. As assinaturas de ação correspondem aos métodos de Tab no tópico `actions`.
 `await tab.ax.get(mode = 'state', {disableDiffing?})` retorna texto, bytes de imagem ou
 `{state, screenshot?}` para `state`, `screenshot` ou `both`, sem emitir.
 `await tab.ax.write(mode = 'state', options?)` emite os resultados disponíveis e

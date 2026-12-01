@@ -58,7 +58,7 @@ macOS 滚动使用正的有限数字页数，默认一页，并拒绝 `{pixels}`
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->
-`cua.computer` 另提供平台原生 snake_case 方法，参数为选项对象，与下文 App/Tab 的位置参数不同。`list_apps()`、`list_windows()` 和 Linux `get_screenshot()` 无需选项。先发现当前接口并读取清单：
+`cua.computer` 另提供平台原生 snake_case 方法，参数为选项对象，与 `actions` 主题中 App/Tab 的位置参数不同。`list_apps()`、`list_windows()` 和 Linux `get_screenshot()` 无需选项。先发现当前接口并读取清单：
 ```js
 const native = cua.computer;
 nodeRepl.write({target: native.target, methods: Object.keys(native).filter(k => typeof native[k] === 'function')});
@@ -88,7 +88,7 @@ ChatGPT 按实际能力尽力兼容。精确 ID 和已有句柄不会切换提�
 
 Maka 提供 AX 浏览器模式：`tab.ax` 包含 `get`、`write`、`click`、`drag`、`paste`、
 `performSecondaryAction`、`pressKey`、`scroll`、`selectText`、`setValue` 和 `typeText`；
-操作参数与下述 Tab 方法相同。`await tab.ax.get(mode = 'state', {disableDiffing?})`
+操作参数与 `actions` 主题中的 Tab 方法相同。`await tab.ax.get(mode = 'state', {disableDiffing?})`
 在 `state`、`screenshot`、`both` 模式下分别返回文本、图像字节或 `{state, screenshot?}`，不自动输出。
 `await tab.ax.write(mode = 'state', options?)` 输出可用结果并返回 undefined。现有 Tab 平铺方法继续可用。
 AX 门面与平铺方法操作同一绑定的 Tab。

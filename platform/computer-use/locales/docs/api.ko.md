@@ -66,7 +66,7 @@ Linux 창 로컬 좌표는 스크린샷을 찍지 않고도 사용할 수 있습
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->
-`cua.computer`는 플랫폼 네이티브 snake_case 메서드도 노출합니다. 이 메서드들은 아래의 App/Tab 위치 인수 대신 옵션 객체를 받습니다. `list_apps()`, `list_windows()` 및 Linux의 `get_screenshot()`은 옵션을 받지 않습니다. 먼저 선택된 인터페이스를 확인하고 목록을 읽으세요:
+`cua.computer`는 플랫폼 네이티브 snake_case 메서드도 노출합니다. 이 메서드들은 `actions` 주제의 App/Tab 위치 인수 대신 옵션 객체를 받습니다. `list_apps()`, `list_windows()` 및 Linux의 `get_screenshot()`은 옵션을 받지 않습니다. 먼저 선택된 인터페이스를 확인하고 목록을 읽으세요:
 ```js
 const native = cua.computer;
 nodeRepl.write({target: native.target, methods: Object.keys(native).filter(k => typeof native[k] === 'function')});
@@ -92,7 +92,7 @@ ChatGPT 호환성은 최선 노력(best effort)으로 제공됩니다. 정확한
 
 - 연결된 브라우저 어댑터는 `await browser.user.openTabs()`와 `await browser.user.claimTab(tabOrId)`도 노출합니다. 목록 조회는 현재 사용자 탭 메타데이터를 반환하며, 제어권 가져오기(claim)는 현재 권한과 연결 준비를 거친 후 일반 Tab을 반환합니다. 목록에 나온 문자열 ID 또는 객체를 전달하세요. 턴 정리 시 사용자 탭은 닫지 않고 제어권만 해제하며, 이 세션에서 생성한 탭은 임시 탭으로 유지됩니다. `browser.tabs.get(id)`는 지연 바인딩으로 유지되며 초기 점유나 AX 관찰을 수행하지 않습니다. 이 메서드들은 권한 부여를 유지하지 않습니다. 확장 프로그램 제공자에서 `browser.tabs.list()`는 이 세션이 관리하는 탭을 나열합니다. 구성된 CDP 제공자에는 `browser.user`가 없으므로 대신 `browser.tabs` 메서드를 사용하세요.
 
-Maka는 AX 브라우저 프로필을 제공합니다. `tab.ax`에는 `get`, `write`, `click`, `drag`, `paste`, `performSecondaryAction`, `pressKey`, `scroll`, `selectText`, `setValue` 및 `typeText`가 포함됩니다. 작업 시그니처는 아래 Tab 메서드와 동일합니다.
+Maka는 AX 브라우저 프로필을 제공합니다. `tab.ax`에는 `get`, `write`, `click`, `drag`, `paste`, `performSecondaryAction`, `pressKey`, `scroll`, `selectText`, `setValue` 및 `typeText`가 포함됩니다. 작업 시그니처는 `actions` 주제의 Tab 메서드와 동일합니다.
 `await tab.ax.get(mode = 'state', {disableDiffing?})`는 `state`, `screenshot`, `both` 모드에 따라 텍스트, 이미지 바이트 또는 `{state, screenshot?}`를 자동 출력 없이 반환합니다.
 `await tab.ax.write(mode = 'state', options?)`는 사용 가능한 결과를 출력하고 undefined를 반환합니다. 기존의 평면(flat) Tab 메서드도 계속 사용할 수 있습니다.
 AX 파사드와 평면 메서드는 동일한 바인딩된 Tab에 대해 동작합니다.

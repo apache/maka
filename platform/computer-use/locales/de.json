@@ -114,6 +114,7 @@
     "closed": "\nDieses REPL ist geschlossen. Rufen Sie cua_reset auf und binden Sie die Ziele erneut. Gesendete Eingaben haben möglicherweise bereits Wirkung gezeigt.",
     "inactive": "Die Computer-Use-Sitzung ist inaktiv. Rufen Sie cua_reset auf und binden Sie die Ziele erneut.",
     "javascript_error": "Cua-JavaScript-Fehler: {message}",
+    "more_topics": "Weitere Themen über {call}: {topics}",
     "partial_observations": "\nVor dem Fehler ausgegebene Beobachtungen (Aktionen wurden möglicherweise bereits abgeschlossen):\n",
     "reset": "Computer-Use-REPL zurückgesetzt. Binden Sie die Ziele erneut."
   }

@@ -66,7 +66,7 @@ Prefiere las operaciones de Tab del navegador para sitios web: evitan el foco de
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->
-`cua.computer` también expone métodos nativos de plataforma en snake_case. Estos reciben un objeto de opciones en lugar de los argumentos posicionales de App/Tab descritos más abajo; `list_apps()`, `list_windows()` y `get_screenshot()` en Linux no aceptan opciones. Descubre primero la superficie seleccionada y lee su inventario:
+`cua.computer` también expone métodos nativos de plataforma en snake_case. Estos reciben un objeto de opciones en lugar de los argumentos posicionales de App/Tab del tema `actions`; `list_apps()`, `list_windows()` y `get_screenshot()` en Linux no aceptan opciones. Descubre primero la superficie seleccionada y lee su inventario:
 ```js
 const native = cua.computer;
 nodeRepl.write({target: native.target, methods: Object.keys(native).filter(k => typeof native[k] === 'function')});
@@ -92,7 +92,7 @@ La compatibilidad con ChatGPT es de mejor esfuerzo (best effort). Los ID exactos
 
 - Los adaptadores de navegador conectados también exponen `await browser.user.openTabs()` y `await browser.user.claimTab(tabOrId)`. El listado devuelve los metadatos actuales de las pestañas del usuario; reclamarla (claim) devuelve el Tab habitual tras comprobar los permisos actuales y preparar la conexión. Usa un ID de cadena listado o un objeto listado. La limpieza del turno libera las pestañas del usuario sin cerrarlas; las pestañas creadas por esta sesión siguen siendo temporales. `browser.tabs.get(id)` sigue siendo una vinculación diferida y no realiza reclamación inicial ni observación AX. Estos métodos no retienen permisos. Para los proveedores de extensión, `browser.tabs.list()` lista las pestañas administradas por esta sesión. Los proveedores CDP configurados omiten `browser.user`; usa en su lugar sus métodos `browser.tabs`.
 
-Maka expone un perfil AX de navegador: `tab.ax` contiene `get`, `write`, `click`, `drag`, `paste`, `performSecondaryAction`, `pressKey`, `scroll`, `selectText`, `setValue` y `typeText`. Las firmas de las acciones coinciden con los métodos de Tab descritos abajo.
+Maka expone un perfil AX de navegador: `tab.ax` contiene `get`, `write`, `click`, `drag`, `paste`, `performSecondaryAction`, `pressKey`, `scroll`, `selectText`, `setValue` y `typeText`. Las firmas de las acciones coinciden con los métodos de Tab del tema `actions`.
 `await tab.ax.get(mode = 'state', {disableDiffing?})` devuelve texto, bytes de imagen o `{state, screenshot?}` para `state`, `screenshot` o `both`, sin emitir.
 `await tab.ax.write(mode = 'state', options?)` emite los resultados disponibles y devuelve undefined. Los métodos planos existentes en Tab siguen disponibles.
 La fachada AX y los métodos planos actúan sobre el mismo Tab vinculado.

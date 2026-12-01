@@ -141,7 +141,7 @@ automatically or silently switch modes.
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->
-`cua.computer` also exposes platform-native snake_case methods. These take an options object rather than the App/Tab positional arguments below; `list_apps()`, `list_windows()` and Linux `get_screenshot()` take no options. Discover the selected surface and read its inventory first:
+`cua.computer` also exposes platform-native snake_case methods. These take an options object rather than the App/Tab positional arguments in the `actions` topic; `list_apps()`, `list_windows()` and Linux `get_screenshot()` take no options. Discover the selected surface and read its inventory first:
 ```js
 const native = cua.computer;
 nodeRepl.write({target: native.target, methods: Object.keys(native).filter(k => typeof native[k] === 'function')});
@@ -177,7 +177,7 @@ ChatGPT compatibility is best effort. Exact IDs and existing handles never switc
 
 Maka exposes an AX browser profile: `tab.ax` contains `get`, `write`, `click`,
 `drag`, `paste`, `performSecondaryAction`, `pressKey`, `scroll`, `selectText`,
-`setValue` and `typeText`. Action signatures match the Tab methods below.
+`setValue` and `typeText`. Action signatures match the Tab methods in the `actions` topic.
 `await tab.ax.get(mode = 'state', {disableDiffing?})` returns text, image bytes or
 `{state, screenshot?}` for `state`, `screenshot` or `both`, without emitting.
 `await tab.ax.write(mode = 'state', options?)` emits the available results and

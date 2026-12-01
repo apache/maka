@@ -61,7 +61,7 @@ Linux のウィンドウローカル座標はスクリーンショットを撮�
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->
-`cua.computer` はプラットフォームネイティブの snake_case メソッドも公開しています。これらは後述の App/Tab の位置引数ではなくオプションオブジェクトを受け取ります。`list_apps()`、`list_windows()`、および Linux の `get_screenshot()` はオプション不要です。まず選択されたサーフェスを探索し、一覧を読み取ってください。
+`cua.computer` はプラットフォームネイティブの snake_case メソッドも公開しています。これらは`actions` トピックの App/Tab 位置引数ではなくオプションオブジェクトを受け取ります。`list_apps()`、`list_windows()`、および Linux の `get_screenshot()` はオプション不要です。まず選択されたサーフェスを探索し、一覧を読み取ってください。
 ```js
 const native = cua.computer;
 nodeRepl.write({target: native.target, methods: Object.keys(native).filter(k => typeof native[k] === 'function')});
@@ -87,7 +87,7 @@ ChatGPT の互換性はベストエフォートです。正確な ID や既存�
 
 - 接続済みのブラウザーアダプターは `await browser.user.openTabs()` と `await browser.user.claimTab(tabOrId)` も公開しています。前者は現在のユーザータブのメタデータを返し、後者は現在の権限確認と接続準備の後に通常の Tab を返します。一覧にある文字列 ID またはオブジェクトを渡してください。ターンクリーンアップ時はユーザータブを閉じずに解放しますが、このセッションで作成されたタブは引き続き一時タブとして扱われます。`browser.tabs.get(id)` は遅延バインドのままであり、初期取得や AX 観察を行いません。これらのメソッドは許可を保持しません。Extension プロバイダーでは、`browser.tabs.list()` はこのセッションが管理するタブを一覧表示します。設定済みの CDP プロバイダーには `browser.user` がないため、代わりに `browser.tabs` メソッドを使用してください。
 
-Maka は AX ブラウザープロファイルを公開しています。`tab.ax` には `get`、`write`、`click`、`drag`、`paste`、`performSecondaryAction`、`pressKey`、`scroll`、`selectText`、`setValue`、`typeText` が含まれます。操作シグネチャは後述の Tab メソッドと同じです。`await tab.ax.get(mode = 'state', {disableDiffing?})` は `state`、`screenshot`、`both` モードに応じてテキスト、画像バイト列、または `{state, screenshot?}` を自動出力せずに返します。`await tab.ax.write(mode = 'state', options?)` は利用可能な結果を出力し、undefined を返します。既存のフラットな Tab メソッドも引き続き利用可能です。AX ファサードとフラットなメソッドは同じバインド済み Tab に作用します。
+Maka は AX ブラウザープロファイルを公開しています。`tab.ax` には `get`、`write`、`click`、`drag`、`paste`、`performSecondaryAction`、`pressKey`、`scroll`、`selectText`、`setValue`、`typeText` が含まれます。操作シグネチャは `actions` トピックの Tab メソッドと同じです。`await tab.ax.get(mode = 'state', {disableDiffing?})` は `state`、`screenshot`、`both` モードに応じてテキスト、画像バイト列、または `{state, screenshot?}` を自動出力せずに返します。`await tab.ax.write(mode = 'state', options?)` は利用可能な結果を出力し、undefined を返します。既存のフラットな Tab メソッドも引き続き利用可能です。AX ファサードとフラットなメソッドは同じバインド済み Tab に作用します。
 
 Tab ナビゲーション: `goto(url)`、`back()`、`forward()`、`reload()`、`close()`。
 `await tab.screenshot({ fullPage: false, clip: { x, y, width, height } })` は画像を自動出力せず JPEG バイト列を返します。`clip` を省略するとビューポート、`fullPage: true` でドキュメント全体を撮影します。clip の幅と高さは正の数である必要があり、座標と寸法には CSS ピクセルを使用します。ビューポート撮影はまず新しいスクリーンキャストフレームを試行し、クリーンアップ確認後に同じタブのスクリーンショットコマンドへフォールバックします。不確定な操作は再実行されません。

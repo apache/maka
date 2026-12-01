@@ -63,28 +63,14 @@ pub(crate) fn topic(language: Language, name: &str) -> Option<String> {
             .filter(|canonical| *canonical != "core")
             .collect();
         let list = topics.join(", ");
-        let index = more_topics_line(language, &list);
+        let index = i18n_catalog::repl::more_topics(
+            language,
+            "`nodeRepl.write(await agent.documentation.get(name))`",
+            &list,
+        );
         return Some(format!("{body}\n\n{index}"));
     }
     Some(body.to_owned())
-}
-
-#[cfg(feature = "native-desktop")]
-fn more_topics_line(language: Language, topics: &str) -> String {
-    let call = "`nodeRepl.write(await agent.documentation.get(name))`";
-    match language {
-        Language::ZH_CN => format!("更多主题请调用 {call}：{topics}"),
-        Language::ZH_TW | Language::ZH_HK => format!("更多主題請呼叫 {call}：{topics}"),
-        Language::JA => format!("その他のトピックは {call} で参照できます: {topics}"),
-        Language::KO => format!("추가 주제는 {call}로 읽을 수 있습니다: {topics}"),
-        Language::DE => format!("Weitere Themen über {call}: {topics}"),
-        Language::ES => format!("Más temas con {call}: {topics}"),
-        Language::FR => format!("Autres sujets via {call} : {topics}"),
-        Language::IT => format!("Altri argomenti tramite {call}: {topics}"),
-        Language::PT_BR => format!("Mais tópicos via {call}: {topics}"),
-        Language::RU => format!("Дополнительные темы через {call}: {topics}"),
-        _ => format!("More topics via {call}: {topics}"),
-    }
 }
 
 pub fn reset(language: Language) -> &'static str {

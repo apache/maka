@@ -61,7 +61,7 @@ Linux 視窗局部座標不需先截取畫面即可使用。Linux/Windows 原生
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->
-`cua.computer` 另提供平台原生 snake_case 方法，參數為選項物件，與下文 App/Tab 的位置參數不同。`list_apps()`、`list_windows()` 和 Linux `get_screenshot()` 無需選項。先探索目前介面並讀取列表：
+`cua.computer` 另提供平台原生 snake_case 方法，參數為選項物件，與 `actions` 主題中 App/Tab 的位置參數不同。`list_apps()`、`list_windows()` 和 Linux `get_screenshot()` 無需選項。先探索目前介面並讀取列表：
 ```js
 const native = cua.computer;
 nodeRepl.write({target: native.target, methods: Object.keys(native).filter(k => typeof native[k] === 'function')});
@@ -91,7 +91,7 @@ ChatGPT 依實際能力盡力相容。精確 ID 和既有控制代碼不會切�
 
 Maka 提供 AX 瀏覽器模式：`tab.ax` 包含 `get`、`write`、`click`、`drag`、`paste`、
 `performSecondaryAction`、`pressKey`、`scroll`、`selectText`、`setValue` 和 `typeText`；
-操作參數與下述 Tab 方法相同。`await tab.ax.get(mode = 'state', {disableDiffing?})`
+操作參數與 `actions` 主題中的 Tab 方法相同。`await tab.ax.get(mode = 'state', {disableDiffing?})`
 在 `state`、`screenshot`、`both` 模式下分別傳回文字、影像位元組或 `{state, screenshot?}`，不自動輸出。
 `await tab.ax.write(mode = 'state', options?)` 輸出可用結果並傳回 undefined。既有 Tab 平鋪方法繼續可用。
 AX 門面與平鋪方法操作同一綁定的 Tab。

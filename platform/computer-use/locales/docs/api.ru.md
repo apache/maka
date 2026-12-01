@@ -140,7 +140,7 @@ JavaScript `Math.round`; округлённые значения должны п
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->
-`cua.computer` также предоставляет нативные для платформы методы в стиле snake_case. Они принимают объект параметров, а не позиционные аргументы App/Tab, описанные ниже; `list_apps()`, `list_windows()` и `get_screenshot()` в Linux не принимают параметров. Сначала изучите выбранный интерфейс и прочитайте его перечень:
+`cua.computer` также предоставляет нативные для платформы методы в стиле snake_case. Они принимают объект параметров, а не позиционные аргументы App/Tab из темы `actions`; `list_apps()`, `list_windows()` и `get_screenshot()` в Linux не принимают параметров. Сначала изучите выбранный интерфейс и прочитайте его перечень:
 ```js
 const native = cua.computer;
 nodeRepl.write({target: native.target, methods: Object.keys(native).filter(k => typeof native[k] === 'function')});
@@ -175,7 +175,7 @@ nodeRepl.write(await (native.list_windows ? native.list_windows() : native.list_
 
 Maka предоставляет браузерный профиль AX: `tab.ax` содержит `get`, `write`, `click`,
 `drag`, `paste`, `performSecondaryAction`, `pressKey`, `scroll`, `selectText`,
-`setValue` и `typeText`. Сигнатуры действий совпадают с описанными ниже методами Tab.
+`setValue` и `typeText`. Сигнатуры действий совпадают с методами Tab из темы `actions`.
 `await tab.ax.get(mode = 'state', {disableDiffing?})` возвращает текст, байты изображения или
 `{state, screenshot?}` для режимов `state`, `screenshot` или `both`, без вывода.
 `await tab.ax.write(mode = 'state', options?)` выводит доступные результаты и

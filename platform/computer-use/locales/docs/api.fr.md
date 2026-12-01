@@ -80,7 +80,7 @@ Privilégiez les opérations d'onglet de navigateur (`Tab`) pour les sites web :
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->
-`cua.computer` expose également des méthodes natives de la plateforme en snake_case. Elles prennent un objet d'options plutôt que les arguments positionnels App/Tab ci-dessous ; `list_apps()`, `list_windows()` et `get_screenshot()` sous Linux ne prennent aucune option. Découvrez d'abord la surface sélectionnée et lisez son inventaire :
+`cua.computer` expose également des méthodes natives de la plateforme en snake_case. Elles prennent un objet d'options plutôt que les arguments positionnels App/Tab du sujet `actions` ; `list_apps()`, `list_windows()` et `get_screenshot()` sous Linux ne prennent aucune option. Découvrez d'abord la surface sélectionnée et lisez son inventaire :
 ```js
 const native = cua.computer;
 nodeRepl.write({target: native.target, methods: Object.keys(native).filter(k => typeof native[k] === 'function')});
@@ -107,7 +107,7 @@ La compatibilité ChatGPT est fournie au mieux (best effort). Les ID exacts et l
 - Les adaptateurs de navigateur connectés exposent également `await browser.user.openTabs()` et `await browser.user.claimTab(tabOrId)`. Le listage retourne les métadonnées des onglets utilisateur actuels ; la prise en charge retourne l'objet Tab ordinaire après vérification des permissions actuelles et préparation du rattachement.
   Utilisez un ID sous forme de chaîne issu de la liste ou un objet listé. Le nettoyage de fin de tour libère les onglets utilisateur sans les fermer ; les onglets créés par cette Session restent temporaires. `browser.tabs.get(id)` reste une liaison paresseuse et n'effectue ni prise en charge initiale ni observation AX. Ces méthodes ne conservent aucune autorisation. Pour les fournisseurs Extension, `browser.tabs.list()` liste les onglets gérés par cette Session. Les fournisseurs CDP configurés omettent `browser.user` ; utilisez leurs méthodes `browser.tabs` à la place.
 
-Maka expose un profil navigateur AX : `tab.ax` contient `get`, `write`, `click`, `drag`, `paste`, `performSecondaryAction`, `pressKey`, `scroll`, `selectText`, `setValue` et `typeText`. Les signatures des actions correspondent aux méthodes Tab ci-dessous.
+Maka expose un profil navigateur AX : `tab.ax` contient `get`, `write`, `click`, `drag`, `paste`, `performSecondaryAction`, `pressKey`, `scroll`, `selectText`, `setValue` et `typeText`. Les signatures des actions correspondent aux méthodes Tab du sujet `actions`.
 `await tab.ax.get(mode = 'state', {disableDiffing?})` retourne du texte, des octets d'image ou `{state, screenshot?}` pour `state`, `screenshot` ou `both`, sans émettre.
 `await tab.ax.write(mode = 'state', options?)` émet les résultats disponibles et retourne `undefined`. Les méthodes Tab plates existantes restent disponibles.
 La façade AX et les méthodes plates agissent sur le même objet Tab lié.
