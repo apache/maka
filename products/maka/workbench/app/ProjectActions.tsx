@@ -200,7 +200,7 @@ export function ProjectRenameDialog(props: {
 export function ProjectRemoveDialog(props: {
   target: SidebarProjectRemoveTarget;
   initialSessions?: readonly AgentSession[];
-  botSessionId?(): string | null;
+  botSessionId?(): string | null | undefined;
   blocked?(): boolean;
   archiveSession(session: SessionActionTarget): Promise<void>;
   close(): void;
