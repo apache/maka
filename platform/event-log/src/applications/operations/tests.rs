@@ -40,7 +40,7 @@ impl crate::writeback::Statement for Business {
     type Value = ();
     type Output = ();
     fn execute(
-        self,
+        &self,
         connection: &Connection,
     ) -> Result<crate::writeback::Prepared<()>, StoreError> {
         match self {
@@ -54,9 +54,9 @@ impl crate::writeback::Statement for Business {
             } => {
                 connection.execute(
                     "INSERT INTO receipt_boundary_business(operation,value) VALUES (?,?)",
-                    params![operation.to_string(), value],
+                    params![operation.to_string(), *value],
                 )?;
-                if reject {
+                if *reject {
                     return Err(StoreError::InvalidTransition(
                         "business rejected after its first SQL write".into(),
                     ));
@@ -520,6 +520,118 @@ async fn coalesced_outcome_and_cleanup_enforces_handler_start_fence() {
         .await
         .unwrap();
     assert_eq!(settled.outcome, returned(42));
+    assert_eq!(settled.cleanup, OperationCleanup::Confirmed);
+    drop(claim);
+    log.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn optimistic_batch_rollback_unregisters_write_dispatch_before_savepoint_retry() {
+    struct ConflictPeer;
+    impl crate::writeback::Statement for ConflictPeer {
+        type Value = ();
+        type Output = ();
+        fn execute(
+            &self,
+            _connection: &Connection,
+        ) -> Result<crate::writeback::Prepared<()>, StoreError> {
+            Err(StoreError::EventConflict)
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(error: &StoreError) -> bool {
+            matches!(error, StoreError::EventConflict)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let log = open(directory.path(), true).await;
+    let raw_request = request(&log).await;
+    let contract_json: Arc<str> = serde_json::to_string(&raw_request.contract).unwrap().into();
+    let op_request = raw_request.journal().unwrap();
+    let reference = op_request.stored_reference().unwrap();
+    let request_json = serde_json::to_string(&op_request).unwrap();
+    let owner = log.root_owner.as_ref().expect("owned Root").clone();
+    let dispatch = Arc::new(DispatchState {
+        live: log.operation_live.clone(),
+        key: operation_key(&reference),
+        identity: log.connection.owner_identity(),
+        status: std::sync::Mutex::new(DispatchStatus {
+            admission: DispatchAdmission::Open,
+            handler: HandlerStart::AwaitingCommit,
+            active: 0,
+            retained: Some(DispatchRetention {
+                _owner: owner.clone(),
+                lifetime: None,
+            }),
+        }),
+    });
+    let write_dispatch = WriteDispatch {
+        request: op_request,
+        reference: reference.clone(),
+        contract_json,
+        request_json,
+        encoded_request: None,
+        owner,
+        dispatch,
+    };
+
+    let (tx_dispatch, rx_dispatch) = tokio::sync::oneshot::channel();
+    let (tx_conflict, rx_conflict) = tokio::sync::oneshot::channel();
+    let failures = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let req_dispatch = crate::writeback::Pending::new(
+        write_dispatch,
+        log.commits.notice(),
+        tx_dispatch,
+        failures.clone(),
+    )
+    .prepare()
+    .into_request();
+    let req_conflict =
+        crate::writeback::Pending::new(ConflictPeer, log.commits.notice(), tx_conflict, failures)
+            .prepare()
+            .into_request();
+
+    let mut raw = Connection::open(
+        log.root_owner
+            .as_ref()
+            .expect("owned Root")
+            .canonical_path()
+            .join(ROOT_DATABASE),
+    )
+    .unwrap();
+    crate::content::register_sql_functions(&raw).unwrap();
+    let (changed, _) = tokio::sync::watch::channel(());
+    let (reusable, finish) = crate::writeback::commit(
+        &mut raw,
+        vec![req_dispatch, req_conflict],
+        &|| Ok(()),
+        &changed,
+    );
+    finish();
+    drop(raw);
+
+    assert!(reusable);
+    let conflict_result = rx_conflict.await.unwrap();
+    assert!(
+        matches!(conflict_result, Err(StoreError::EventConflict)),
+        "expected EventConflict from peer, got {conflict_result:?}"
+    );
+    let claim = match rx_dispatch
+        .await
+        .unwrap()
+        .expect("WriteDispatch must succeed on SAVEPOINT retry after optimistic rollback")
+    {
+        Dispatch::New(claim) => claim,
+        Dispatch::Existing(_) => panic!("expected fresh DispatchClaim after SAVEPOINT retry"),
+    };
+    assert_eq!(claim.reference(), &reference);
+
+    log.start_operation(&claim).unwrap();
+    let settled = log
+        .record_operation_outcome_and_cleanup(&claim, returned(77), OperationCleanup::Confirmed)
+        .await
+        .unwrap();
+    assert_eq!(settled.outcome, returned(77));
     assert_eq!(settled.cleanup, OperationCleanup::Confirmed);
     drop(claim);
     log.close().await.unwrap();

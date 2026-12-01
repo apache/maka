@@ -166,7 +166,7 @@ impl crate::writeback::Statement for WriteAttachment {
     type Output = BindingRef;
 
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<crate::writeback::Prepared<BindingRef>, StoreError> {
         {
@@ -177,16 +177,15 @@ impl crate::writeback::Statement for WriteAttachment {
                     notification: crate::writeback::Notification::NONE,
                 });
             }
-            let Self {
-                owner_scope,
-                workspace,
-                digest,
-                new_id,
-            } = self;
-            let id = new_id;
+            let id = self.new_id;
             connection.execute(
                 "INSERT INTO workspace_bindings VALUES(?,?,?,?,0,0)",
-                params![id.to_string(), owner_scope, digest, workspace],
+                params![
+                    id.to_string(),
+                    &self.owner_scope,
+                    &self.digest,
+                    &self.workspace
+                ],
             )?;
             let binding = read::<Value>(connection, id)?
                 .ok_or_else(|| invalid("workspace binding disappeared"))?;

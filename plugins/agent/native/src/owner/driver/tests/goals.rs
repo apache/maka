@@ -30,7 +30,7 @@ struct Sql(&'static str);
 impl Statement for Sql {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
         c.execute_batch(self.0)?;
         Ok(Prepared {
             value: (),

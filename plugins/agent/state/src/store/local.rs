@@ -107,7 +107,7 @@ struct LocalWith<S> {
     business: S,
 }
 struct LocalValue<T> {
-    commit: Commit,
+    commit: <Append as Statement>::Value,
     business: Option<T>,
 }
 impl<S: Statement> Statement for LocalWith<S> {
@@ -115,6 +115,9 @@ impl<S: Statement> Statement for LocalWith<S> {
     type Output = Commit;
     const PREPARE_OFF_THREAD: bool = true;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.append.allows_optimistic_batch() && self.business.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut owners = self.append.retain();
         owners.extend(self.business.retain());
@@ -127,7 +130,7 @@ impl<S: Statement> Statement for LocalWith<S> {
             business: self.business.prepare()?,
         })
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let original = &self.append.changes[0];
         let (original_run, prior_finish_requested): (Option<String>, Option<bool>) = c.query_row(
             "SELECT (SELECT run FROM agent_facts WHERE id=?),(SELECT finish_requested FROM agent_runs WHERE run=?)",
@@ -161,7 +164,7 @@ impl<S: Statement> Statement for LocalWith<S> {
         if recorded.is_none() {
             // The original return may resolve its own unknown-admission blocker.
             // This evidence and the business SQL still commit or roll back together.
-            let original = &local.value.facts[0];
+            let original = &local.value.1.facts[0];
             let mut view = sql::load(c, original.run, &[&original.fact], false)?;
             if !matches!(view.spec.origin, RunOrigin::Local) {
                 return Err(invalid("imported run cannot admit native effects"));
@@ -219,7 +222,7 @@ impl<S: Statement> Statement for LocalWith<S> {
         if let Some(business) = value.business {
             drop(S::committed(business));
         }
-        value.commit
+        Append::committed(value.commit)
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         matches!(error, StoreError::StatementRejected { diagnostic, .. } if diagnostic == Store::LOCAL_ADMISSION_FENCED)

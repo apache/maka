@@ -208,12 +208,12 @@ impl Statement for WorkspaceChange {
     }
 
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         self.guard.validate(connection)?;
         Ok(Prepared {
-            value: self.root,
+            value: self.root.clone(),
             changed: false,
             notification: Notification::NONE,
         })
@@ -270,6 +270,13 @@ impl<S: Statement<Value = Arc<maka_event_log::root::RootOwner>, Output = ()>> St
     type Output = SessionWorkspaceChanged;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        match self {
+            Self::Ready(statement) => statement.allows_optimistic_batch(),
+            Self::Rejected(_) => true,
+        }
+    }
+
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         match self {
             Self::Ready(statement) => statement.retain(),
@@ -290,7 +297,7 @@ impl<S: Statement<Value = Arc<maka_event_log::root::RootOwner>, Output = ()>> St
     }
 
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let result = match self {
@@ -299,7 +306,7 @@ impl<S: Statement<Value = Arc<maka_event_log::root::RootOwner>, Output = ()>> St
                 || statement.execute(connection),
                 workspace_change_rejection,
             )?,
-            Self::Rejected(result) => Err(result),
+            Self::Rejected(result) => Err(result.clone()),
         };
         Ok(match result {
             Ok(prepared) => Prepared {

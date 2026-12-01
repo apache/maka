@@ -109,7 +109,7 @@ struct Write {
 impl Statement for Write {
     type Value = PresetResult;
     type Output = PresetResult;
-    fn execute(self, connection: &Connection) -> Result<Prepared<PresetResult>, StoreError> {
+    fn execute(&self, connection: &Connection) -> Result<Prepared<PresetResult>, StoreError> {
         let result = self.apply(connection)?;
         let changed = matches!(
             result,
@@ -129,7 +129,7 @@ impl Statement for Write {
     }
 }
 impl Write {
-    fn apply(self, connection: &Connection) -> Result<PresetResult, StoreError> {
+    fn apply(&self, connection: &Connection) -> Result<PresetResult, StoreError> {
         let (id, expected) = match &self.change {
             Change::Create(p) => (p.id.clone(), None),
             Change::Update(p, r) => (p.id.clone(), Some(*r)),
@@ -139,7 +139,7 @@ impl Write {
             let current = connection
                 .query_row(
                     "SELECT revision FROM agent_subagent_presets WHERE scope=?1 AND id=?2",
-                    params![self.scope, id.0.to_string()],
+                    params![&self.scope, id.0.to_string()],
                     |row| row.get::<_, i64>(0),
                 )
                 .optional()?;
@@ -152,11 +152,11 @@ impl Write {
                 });
             }
         }
-        let preset = match self.change {
+        let preset = match &self.change {
             Change::Delete(_) => {
                 connection.execute(
                     "DELETE FROM agent_subagent_presets WHERE scope=?1 AND id=?2",
-                    params![self.scope, id.0.to_string()],
+                    params![&self.scope, id.0.to_string()],
                 )?;
                 return Ok(PresetResult::Deleted { id });
             }
@@ -190,7 +190,9 @@ impl Write {
                 preset.enabled,
             ],
         )?;
-        Ok(PresetResult::Saved { preset })
+        Ok(PresetResult::Saved {
+            preset: preset.clone(),
+        })
     }
 }
 impl Owner {

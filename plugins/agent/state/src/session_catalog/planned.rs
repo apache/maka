@@ -133,7 +133,7 @@ impl PlannedCatalog {
         Ok(self)
     }
 
-    pub fn record<T: Serialize>(self, metadata: SessionRecord<T>) -> Result<Record, StoreError> {
+    pub fn record<T: Serialize>(&self, metadata: SessionRecord<T>) -> Result<Record, StoreError> {
         if metadata.id != self.session {
             return Err(invalid(
                 "planned catalog metadata belongs to another Session",
@@ -142,11 +142,11 @@ impl PlannedCatalog {
         let configuration = serde_json::to_value(&metadata.configuration)?;
         let metadata = metadata.map_configuration(|_| configuration);
         check_binding(&metadata, self.binding)?;
-        let (control_revision, lineage) = match self.control {
+        let (control_revision, lineage) = match &self.control {
             Some(ControlCommand {
                 edit: ControlEdit::EstablishLineage { lineage, .. },
                 ..
-            }) => (1, Some(lineage)),
+            }) => (1, Some(lineage.clone())),
             None => (0, None),
             Some(_) => unreachable!("with_control only accepts the original lineage command"),
         };
@@ -173,8 +173,8 @@ impl PlannedCatalog {
             last_message: None,
             lineage,
         };
-        if let PlannedHistory::Adopted(source) = self.history {
-            merge_source(&mut record, source, true);
+        if let PlannedHistory::Adopted(source) = &self.history {
+            merge_source(&mut record, source.clone(), true);
         }
         Ok(record)
     }

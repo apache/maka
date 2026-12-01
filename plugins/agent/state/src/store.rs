@@ -1282,23 +1282,28 @@ struct Handoff {
     next: Admit,
 }
 impl Statement for Handoff {
-    type Value = ();
+    type Value = <Append as Statement>::Value;
     type Output = ();
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut held = self.close.retain();
         held.extend(self.next.retain());
         held
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.close.allows_optimistic_batch() && self.next.allows_optimistic_batch()
+    }
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let closed = self.close.execute(c)?;
         let admitted = self.next.execute(c)?;
         Ok(Prepared {
-            value: (),
+            value: closed.value,
             changed: true,
             notification: closed.notification.combine(admitted.notification),
         })
     }
-    fn committed(_: Self::Value) {}
+    fn committed(value: Self::Value) {
+        let _ = Append::committed(value);
+    }
     fn isolated_rejection(error: &StoreError) -> bool {
         Admit::isolated_rejection(error)
     }
@@ -1371,8 +1376,8 @@ impl Statement for Admit {
     }
     type Value = Commit;
     type Output = Commit;
-    fn execute(self, connection: &Connection) -> Result<Prepared<Commit>, StoreError> {
-        let (value, changed) = sql::admit(connection, self.0)?;
+    fn execute(&self, connection: &Connection) -> Result<Prepared<Commit>, StoreError> {
+        let (value, changed) = sql::admit(connection, self.0.clone())?;
         let mut notification = sql::notification(connection, value.facts[0].run, changed)?;
         if changed {
             notification = notification.with_topic(CommitTopic::Queue);
@@ -1457,9 +1462,9 @@ impl Statement for AppendCellChildAdmission {
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![Arc::new(self.contents.clone())]
     }
-    type Value = CellChildAdmissionOutcome;
+    type Value = (Arc<RunSlot>, CellChildAdmissionOutcome);
     type Output = CellChildAdmissionOutcome;
-    fn execute(self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let _current_guard = {
             let current = self.claim.ticket.slot.current.blocking_read();
             if !Weak::ptr_eq(&current, &Arc::downgrade(&self.claim.ticket)) {
@@ -1474,29 +1479,26 @@ impl Statement for AppendCellChildAdmission {
             &self.admission,
             &self.changes,
             sql::AppendMaterial {
-                contents: self.contents,
-                precomputed_facts: self.precomputed_facts,
+                contents: &self.contents,
+                precomputed_facts: &self.precomputed_facts,
                 artifacts: &empty_artifacts,
             },
         )?;
-        if let CellChildAdmissionOutcome::Committed(commit) = &value {
-            self.claim
-                .ticket
-                .slot
-                .last_revision
-                .fetch_max(commit.head.revision, std::sync::atomic::Ordering::Relaxed);
-        }
         let mut notification = sql::notification(connection, self.run, changed)?;
         if changed {
             notification = notification.with_topic(CommitTopic::RunScheduling);
         }
         Ok(Prepared {
-            value,
+            value: (self.claim.ticket.slot.clone(), value),
             changed,
             notification,
         })
     }
-    fn committed(value: Self::Value) -> Self::Output {
+    fn committed((slot, value): Self::Value) -> Self::Output {
+        if let CellChildAdmissionOutcome::Committed(commit) = &value {
+            slot.last_revision
+                .fetch_max(commit.head.revision, std::sync::atomic::Ordering::Relaxed);
+        }
         value
     }
     fn isolated_rejection(error: &StoreError) -> bool {
@@ -1568,9 +1570,9 @@ impl Statement for Append {
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![Arc::new(self.contents.clone())]
     }
-    type Value = Commit;
+    type Value = (Option<Arc<RunSlot>>, Commit);
     type Output = Commit;
-    fn execute(self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         // The per-Run slot lock orders takeover with SQL admission without serializing other Runs.
         let _current_guard = match &self.mode {
             Mode::Driver(claim) => {
@@ -1589,17 +1591,13 @@ impl Statement for Append {
             self.expected,
             &self.changes,
             sql::AppendMaterial {
-                contents: self.contents,
-                precomputed_facts: self.precomputed_facts,
+                contents: &self.contents,
+                precomputed_facts: &self.precomputed_facts,
                 artifacts: &self.artifacts,
             },
             &self.mode,
             self.steering.as_ref(),
         )?;
-        if let Some(slot) = &self.slot {
-            slot.last_revision
-                .fetch_max(value.head.revision, std::sync::atomic::Ordering::Relaxed);
-        }
         let mut notification = sql::notification(connection, self.run, changed)?;
         if changed {
             let finished = value.facts.iter().any(|fact| {
@@ -1634,12 +1632,16 @@ impl Statement for Append {
             }
         }
         Ok(Prepared {
-            value,
+            value: (self.slot.clone(), value),
             changed,
             notification,
         })
     }
-    fn committed(value: Self::Value) -> Commit {
+    fn committed((slot, value): Self::Value) -> Commit {
+        if let Some(slot) = slot {
+            slot.last_revision
+                .fetch_max(value.head.revision, std::sync::atomic::Ordering::Relaxed);
+        }
         value
     }
     fn isolated_rejection(error: &StoreError) -> bool {
@@ -1773,7 +1775,7 @@ struct Rebuild(RunId);
 impl Statement for Rebuild {
     type Value = Head;
     type Output = Head;
-    fn execute(self, c: &Connection) -> Result<Prepared<Head>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Head>, StoreError> {
         Ok(Prepared {
             value: sql::rebuild(c, self.0)?,
             changed: true,
@@ -1953,7 +1955,10 @@ impl Statement for ObserveArtifacts {
         self.0 = self.0.prepare()?;
         Ok(self)
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.0.allows_optimistic_batch()
+    }
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.0.execute(c)
     }
     fn committed(value: Self::Value) -> Commit {
@@ -1978,7 +1983,7 @@ pub struct StopRun {
 impl Statement for StopRun {
     type Value = StopOutcome;
     type Output = StopOutcome;
-    fn execute(self, c: &Connection) -> Result<Prepared<StopOutcome>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<StopOutcome>, StoreError> {
         if !matches!(self.change.fact, Fact::StopRequested { .. }) {
             return Err(invalid("latest-head control accepts StopRequested only"));
         }
@@ -2006,10 +2011,10 @@ impl Statement for StopRun {
             c,
             self.run,
             Some(Head::from(&view)),
-            &[self.change],
+            std::slice::from_ref(&self.change),
             sql::AppendMaterial {
-                contents: Vec::new(),
-                precomputed_facts: Vec::new(),
+                contents: &[],
+                precomputed_facts: &[],
                 artifacts: &Default::default(),
             },
             &Mode::Control,

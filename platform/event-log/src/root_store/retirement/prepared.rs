@@ -156,6 +156,9 @@ impl<S: Statement> Statement for RetirementChange<S> {
     type Output = S::Output;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut inputs = self.statement.retain();
         inputs.push(self.custody.clone());
@@ -165,8 +168,8 @@ impl<S: Statement> Statement for RetirementChange<S> {
         self.statement = self.statement.prepare()?;
         Ok(self)
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
-        let (session, changed) = match self.choice {
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+        let (session, changed) = match &self.choice {
             Choice::Archive {
                 preview,
                 expected,
@@ -179,12 +182,12 @@ impl<S: Statement> Statement for RetirementChange<S> {
                 let (outcome, changed) = metadata::apply_archived::<Value>(
                     connection,
                     &preview.id,
-                    Some(expected),
-                    archived,
-                    now,
+                    Some(*expected),
+                    *archived,
+                    *now,
                 )?;
                 match outcome {
-                    SessionMutation::Committed(record) if record == preview => {}
+                    SessionMutation::Committed(record) if &record == preview => {}
                     SessionMutation::Committed(_) => {
                         return Err(invalid("prepared Session metadata changed"));
                     }
@@ -192,16 +195,16 @@ impl<S: Statement> Statement for RetirementChange<S> {
                         return Err(StoreError::SessionRevisionConflict { expected, actual });
                     }
                 }
-                (preview.id, changed)
+                (preview.id.clone(), changed)
             }
             Choice::Remove {
                 session,
                 expected,
                 preview,
             } => {
-                let (outcome, changed) = removal::apply_removal(connection, &session, expected)?;
+                let (outcome, changed) = removal::apply_removal(connection, session, *expected)?;
                 match outcome {
-                    SessionRemovalResult::Accepted(state) if state == preview => {}
+                    SessionRemovalResult::Accepted(state) if &state == preview => {}
                     SessionRemovalResult::Accepted(_) => {
                         return Err(invalid("prepared Session retirement changed"));
                     }
@@ -209,7 +212,7 @@ impl<S: Statement> Statement for RetirementChange<S> {
                         return Err(StoreError::SessionRevisionConflict { expected, actual });
                     }
                 }
-                (session, changed)
+                (session.clone(), changed)
             }
         };
         let domain = self.statement.execute(connection)?;

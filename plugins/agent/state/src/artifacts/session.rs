@@ -142,7 +142,7 @@ impl Statement for LocalCopy {
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         vec![Arc::new(self.clone())]
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let result = if !self.store.same_root(&self.writer)
             || !self.copy.source.root.same_root(&self.writer)
         {
@@ -150,7 +150,7 @@ impl Statement for LocalCopy {
                 "artifact copy source belongs to another selected Root",
             ))
         } else {
-            Write::copy(self.copy).execute(c)
+            Write::copy(self.copy.clone()).execute(c)
         };
         result.map_err(|error| {
             if Write::isolated_rejection(&error) {
@@ -257,7 +257,7 @@ impl Statement for Write {
             other => Ok(other),
         }
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let (scope, registration, body, bytes, provenance) = match self {
             Self::PreparedMaterial {
                 scope,
@@ -265,43 +265,42 @@ impl Statement for Write {
                 body,
                 bytes,
                 provenance,
-            } => (scope, registration, Some(body), Some(bytes), provenance),
+            } => (
+                scope,
+                registration.clone(),
+                Some(body.clone()),
+                Some(bytes.as_slice()),
+                provenance.clone(),
+            ),
             Self::Copy(copy) => {
                 let source = read::original(c, &copy.source)?;
                 let record = PublishedArtifact {
-                    artifact: copy.artifact,
+                    artifact: copy.artifact.clone(),
                     payload: source.record.payload,
                 };
                 let registration = Registration {
                     schema_version: SCHEMA_VERSION,
                     owner: copy.destination.owner.clone(),
-                    operation: copy.operation,
+                    operation: copy.operation.clone(),
                     record,
                     origin: Origin::Copy {
-                        source: copy.source.proof,
+                        source: copy.source.proof.clone(),
                         provenance: source.provenance.map(|(reference, _)| reference),
                     },
                 };
                 registration.validate(&copy.destination)?;
-                (copy.destination, registration, None, None, None)
+                (&copy.destination, registration, None, None, None)
             }
             Self::Upload(_) | Self::Produced(_) => {
                 return Err(invalid("artifact bytes were not prepared off thread"));
             }
         };
-        let (record, changed) = register(
-            c,
-            &scope,
-            registration,
-            body,
-            bytes.as_deref().map(Vec::as_slice),
-            provenance,
-        )?;
+        let (record, changed) = register(c, scope, registration, body, bytes, provenance)?;
         Ok(Prepared {
             value: record,
             changed,
             notification: if changed {
-                Notification::METADATA.with_sessions([scope.session])
+                Notification::METADATA.with_sessions([scope.session.clone()])
             } else {
                 Notification::NONE
             },
@@ -364,7 +363,7 @@ pub(super) struct Rebuild(pub SessionScope);
 impl Statement for Rebuild {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         identity(&self.0.session)?;
         let owner = serde_json::to_string(&self.0.owner)?;
         c.execute(
@@ -403,7 +402,7 @@ impl Statement for Rebuild {
         Ok(Prepared {
             value: (),
             changed: true,
-            notification: Notification::METADATA.with_sessions([self.0.session]),
+            notification: Notification::METADATA.with_sessions([self.0.session.clone()]),
         })
     }
     fn committed(_: ()) {}

@@ -104,7 +104,7 @@ impl SessionHistory {
                 target: self.namespace.clone(),
                 operation,
                 expected,
-                staged,
+                staged: std::sync::Mutex::new(staged),
             })
             .await?;
         let source = Snapshot {
@@ -128,12 +128,12 @@ struct Ingest {
     target: HistoryNamespace,
     operation: Uuid,
     expected: maka_event_log::checkpoints::HistorySnapshot,
-    staged: wire::StagedArchive,
+    staged: std::sync::Mutex<wire::StagedArchive>,
 }
 impl Statement for Ingest {
     type Value = (SnapshotId, ContentRef);
     type Output = Self::Value;
-    fn execute(mut self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let owner = serde_json::to_string(&self.target.owner)?;
         let key = content_digest(&serde_json::to_vec(&(
             "maka.snapshot-import.v1",
@@ -149,7 +149,9 @@ impl Statement for Ingest {
                 notification: Notification::NONE,
             });
         }
-        let inventory = wire::install(c, &key, &mut self.staged)?;
+        let mut staged = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+        let inventory = wire::install(c, &key, &mut staged)?;
+        drop(staged);
         let manifest: Manifest = decode(c, &key, &inventory.manifest)?;
         manifest.validate().map_err(invalid)?;
         if manifest.objects != inventory.objects

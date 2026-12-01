@@ -165,12 +165,15 @@ fn pin_cached(
 ) -> Result<(), StoreError> {
     pin_id(c, run, content_id_cached(c, batch, reference)?)
 }
-fn insert_blobs(c: &Connection, blobs: Vec<ContentBlob>) -> Result<BatchBlobs, StoreError> {
+fn insert_blobs(c: &Connection, blobs: &[ContentBlob]) -> Result<BatchBlobs, StoreError> {
     let mut inserted = HashMap::with_capacity(blobs.len());
     for blob in blobs {
-        let id = put(c, &blob)?;
+        let id = put(c, blob)?;
         let raw = blob.memory_arc();
-        inserted.insert(blob.reference.digest, (id, blob.reference.bytes, raw));
+        inserted.insert(
+            blob.reference.digest.clone(),
+            (id, blob.reference.bytes, raw),
+        );
     }
     Ok(inserted)
 }
@@ -1724,7 +1727,7 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
     if let Some(guard) = &admission.guard {
         guard.validate(c, admission.run, &view.spec)?;
     }
-    let batch_blobs = insert_blobs(c, admission.contents)?;
+    let batch_blobs = insert_blobs(c, &admission.contents)?;
     let id = put(c, &blob)?;
     let owner_json = serde_json::to_string(&view.spec.owner)?;
     c.prepare_cached("INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,?,?,?,?)")?.execute(params![admission.run.to_string(),SCHEMA_VERSION,&owner_json,view.spec.session_id,id])?;
@@ -1804,8 +1807,8 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
     ))
 }
 pub(crate) struct AppendMaterial<'a> {
-    pub contents: Vec<ContentBlob>,
-    pub precomputed_facts: Vec<(u64, ContentBlob)>,
+    pub contents: &'a [ContentBlob],
+    pub precomputed_facts: &'a [(u64, ContentBlob)],
     pub artifacts: &'a crate::artifacts::ArtifactBatch,
 }
 

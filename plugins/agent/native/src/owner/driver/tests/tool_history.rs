@@ -4492,12 +4492,12 @@ async fn stale_snapshot_indexes_rebuild_without_skipping_pages_or_aborting_sibli
     };
 
     struct SqlWrite<F>(F);
-    impl<F: FnOnce(&rusqlite::Connection) -> Result<bool, StoreError> + Send + 'static> Statement
+    impl<F: Fn(&rusqlite::Connection) -> Result<bool, StoreError> + Send + 'static> Statement
         for SqlWrite<F>
     {
         type Value = ();
         type Output = ();
-        fn execute(self, c: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
             let changed = (self.0)(c)?;
             Ok(Prepared {
                 value: (),
@@ -4784,7 +4784,7 @@ async fn stale_snapshot_indexes_rebuild_without_skipping_pages_or_aborting_sibli
                 async move {
                     writer.write(SqlWrite(move |c: &rusqlite::Connection| {
                         c.execute("CREATE TABLE IF NOT EXISTS test_sibling_commits(tag TEXT PRIMARY KEY)", [])?;
-                        c.execute("INSERT INTO test_sibling_commits(tag) VALUES(?)", [tag])?;
+                        c.execute("INSERT INTO test_sibling_commits(tag) VALUES(?)", [&tag])?;
                         Ok(true)
                     })).await
                 }
