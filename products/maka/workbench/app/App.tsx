@@ -549,6 +549,7 @@ function App(
     sidebarHover: (inside) => sidebarHover.hover(inside),
     sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
     previewDocked: () =>
+      sideCardBudget() > 0 ||
       (previewShown() && canDockPreview(sideCardBudget())) ||
       Math.min(sideRoom(), sides().length) > 0,
     showSidebar() {
