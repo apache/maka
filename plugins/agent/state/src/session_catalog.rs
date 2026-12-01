@@ -307,12 +307,12 @@ pub struct ControlStatement(SessionCatalog, String, ControlCommand);
 impl Statement for ControlStatement {
     type Value = u64;
     type Output = u64;
-    fn execute(self, c: &Connection) -> Result<Prepared<u64>, StoreError> {
-        let (value, changed) = index::control(c, &self.0, &self.1, self.2)?;
+    fn execute(&self, c: &Connection) -> Result<Prepared<u64>, StoreError> {
+        let (value, changed) = index::control(c, &self.0, &self.1, self.2.clone())?;
         Ok(Prepared {
             value,
             changed,
-            notification: Notification::METADATA.with_sessions([self.1]),
+            notification: Notification::METADATA.with_sessions([self.1.clone()]),
         })
     }
     fn committed(value: u64) -> u64 {
@@ -332,12 +332,12 @@ struct Rebuild(SessionCatalog, String);
 impl Statement for Rebuild {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         index::rebuild(c, &self.0, &self.1)?;
         Ok(Prepared {
             value: (),
             changed: true,
-            notification: Notification::METADATA.with_sessions([self.1]),
+            notification: Notification::METADATA.with_sessions([self.1.clone()]),
         })
     }
     fn committed(_: ()) {}

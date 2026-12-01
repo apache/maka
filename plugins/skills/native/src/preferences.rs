@@ -152,7 +152,7 @@ struct Set {
 impl Statement for Set {
     type Value = Value;
     type Output = Value;
-    fn execute(self, connection: &rusqlite::Connection) -> Result<Prepared<Value>, StoreError> {
+    fn execute(&self, connection: &rusqlite::Connection) -> Result<Prepared<Value>, StoreError> {
         let result = |result: PreferenceResult| -> Result<Prepared<Value>, StoreError> {
             Ok(Prepared {
                 value: serde_json::to_value(result)?,
@@ -182,7 +182,7 @@ impl Statement for Set {
         } else {
             current
                 .entries
-                .insert(self.input.reference, self.input.preference);
+                .insert(self.input.reference.clone(), self.input.preference);
         }
         let statement = self.store.log.prepare_plugin_data_statement(
             &namespace(),

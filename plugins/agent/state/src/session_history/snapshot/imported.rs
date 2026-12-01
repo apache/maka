@@ -60,7 +60,7 @@ struct CaptureImported(HistoryNamespace, ImportedCaptureRequest, File);
 impl Statement for CaptureImported {
     type Value = ContentRef;
     type Output = ContentRef;
-    fn execute(mut self, c: &Connection) -> Result<Prepared<ContentRef>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<ContentRef>, StoreError> {
         let request = serde_json::to_string(&self.1)?;
         let owner = serde_json::to_string(&self.0.owner)?;
         let old:Option<(String,String,String,i64)>=c.query_row("SELECT owner,session,request_json,manifest_content_id FROM agent_history_snapshots WHERE snapshot=?",[self.1.id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
@@ -78,9 +78,10 @@ impl Statement for CaptureImported {
                 notification: Notification::NONE,
             });
         }
-        self.2.seek(SeekFrom::Start(0))?;
+        let mut file = &self.2;
+        file.seek(SeekFrom::Start(0))?;
         let mut magic = vec![0u8; IMPORT_TAPE_MAGIC.len()];
-        self.2.read_exact(&mut magic)?;
+        file.read_exact(&mut magic)?;
         if magic != IMPORT_TAPE_MAGIC {
             return Err(invalid("unsupported imported source preparation format"));
         }
@@ -88,20 +89,20 @@ impl Statement for CaptureImported {
         let mut ordinal = 0u64;
         loop {
             let mut tag = [0u8; 1];
-            if self.2.read(&mut tag)? == 0 {
+            if file.read(&mut tag)? == 0 {
                 break;
             }
             match tag[0] {
                 0 => {
                     let mut digest = [0u8; 32];
-                    self.2.read_exact(&mut digest)?;
-                    let bytes = number(&mut self.2)?;
+                    file.read_exact(&mut digest)?;
+                    let bytes = number(&mut file)?;
                     let reference = ContentRef {
                         digest: format!("sha256:{}", hex::encode(digest)),
                         bytes,
                     };
                     let mut body = Frame {
-                        source: self.2.by_ref().take(bytes),
+                        source: file.by_ref().take(bytes),
                         hash: Sha256::new(),
                         bytes: 0,
                     };
@@ -133,8 +134,8 @@ impl Statement for CaptureImported {
                     })?;
                 }
                 1 => {
-                    let bytes = number(&mut self.2)?;
-                    let mut frame = self.2.by_ref().take(bytes);
+                    let bytes = number(&mut file)?;
+                    let mut frame = file.by_ref().take(bytes);
                     let entry: Entry = serde_json::from_reader(&mut frame)?;
                     if frame.limit() != 0 {
                         return Err(invalid("imported source metadata frame is truncated"));

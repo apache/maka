@@ -411,13 +411,13 @@ async fn interrupted_steer_precedes_worker_completions_after_queue_rebuild() {
 
 async fn exec_sql<F>(store: &Store, f: F)
 where
-    F: FnOnce(&Connection) -> Result<(), StoreError> + Send + 'static,
+    F: Fn(&Connection) -> Result<(), StoreError> + Send + 'static,
 {
     struct Raw<F>(F);
-    impl<F: FnOnce(&Connection) -> Result<(), StoreError> + Send + 'static> Statement for Raw<F> {
+    impl<F: Fn(&Connection) -> Result<(), StoreError> + Send + 'static> Statement for Raw<F> {
         type Value = ();
         type Output = ();
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             (self.0)(c)?;
             Ok(Prepared {
                 value: (),
@@ -741,7 +741,7 @@ async fn upgrade_and_rebuild_preserve_the_original_senders_of_pending_requests()
     spec.session_id = "chat".into();
     let owner = serde_json::to_value(&spec.owner).unwrap();
     exec_sql(&store, move |db| {
-        for blob in contents {
+        for blob in &contents {
             blob.store(db)?;
         }
         db.execute_batch(
@@ -797,8 +797,7 @@ async fn upgrade_and_rebuild_preserve_the_original_senders_of_pending_requests()
              ('message-spec',CAST('{"origin":{"kind":"local"},"trigger":{"kind":"message","message_id":"user"},"input":{"digest":"user-input"}}' AS BLOB)),
              ('user-input',CAST('{"kind":"message","source_messages":[]}' AS BLOB)),
              ('handoff-spec',CAST('{"origin":{"kind":"local"},"trigger":{"kind":"checkpoint_handoff","source":"original"}}' AS BLOB));
-             INSERT INTO agent_run_specs SELECT 'original',1,'owner','chat',id FROM contents WHERE content_sha256='message-spec'
-              UNION ALL SELECT 'handoff',1,'owner','chat',id FROM contents WHERE content_sha256='handoff-spec';
+             INSERT INTO agent_run_specs SELECT 'original',1,'owner','chat',id FROM contents WHERE content_sha256='message-spec'              UNION ALL SELECT 'handoff',1,'owner','chat',id FROM contents WHERE content_sha256='handoff-spec';
              INSERT INTO agent_runs(run,schema_version,owner,session,admission_sequence,local,revision,control_version,
               stopped,tokens,retries,retry_pending,cancelled_by_risk,replans,terminal)
               SELECT run,1,owner,session,1,1,1,0,0,0,0,0,0,'[]',CASE WHEN run='original' THEN 'completed' END FROM agent_run_specs;"#
@@ -1267,7 +1266,7 @@ async fn pausing_a_goal_preserves_pending_steering_as_an_independent_turn() {
         type Value = ();
         type Output = ();
 
-        fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
             assert_eq!(
                 c.execute(
                     "DELETE FROM agent_queue_events WHERE session=? AND revision=?",

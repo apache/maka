@@ -526,6 +526,9 @@ where
     type Output = (Value, Option<S::Output>);
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         self.statement.retain()
     }
@@ -536,7 +539,7 @@ where
         })
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let session_create_tool = self.session_create_tool;
@@ -642,7 +645,7 @@ struct EmptyHistory;
 impl Statement for EmptyHistory {
     type Value = ();
     type Output = ();
-    fn execute(self, _: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, _: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
         Ok(Prepared {
             value: (),
             changed: false,

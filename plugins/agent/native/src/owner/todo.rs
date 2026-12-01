@@ -346,6 +346,9 @@ impl<S: Statement> Statement for TodoStatement<S> {
     type Value = (S::Value, Arc<dyn Fn() + std::marker::Send + Sync>);
     type Output = S::Output;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
+    fn allows_optimistic_batch(&self) -> bool {
+        self.inner.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         self.inner.retain()
     }
@@ -356,7 +359,7 @@ impl<S: Statement> Statement for TodoStatement<S> {
         })
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, maka_event_log::StoreError> {
         let value = self
@@ -372,7 +375,7 @@ impl<S: Statement> Statement for TodoStatement<S> {
                 error => error,
             })?;
         Ok(Prepared {
-            value: (value.value, self.notify),
+            value: (value.value, self.notify.clone()),
             changed: value.changed,
             notification: value.notification,
         })

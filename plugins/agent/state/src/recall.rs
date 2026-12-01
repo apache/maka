@@ -633,7 +633,7 @@ struct CatchUpSession(RunOwner, String, Option<u64>);
 impl Statement for CatchUpSession {
     type Value = bool;
     type Output = bool;
-    fn execute(self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
         let owner = serde_json::to_string(&self.0)?;
         let step = index::catch_up_session_step(c, &self.0, &owner, &self.1, self.2)?;
         Ok(Prepared {
@@ -657,7 +657,7 @@ struct CatchUpOwner(RunOwner);
 impl Statement for CatchUpOwner {
     type Value = bool;
     type Output = bool;
-    fn execute(self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
         let step = index::catch_up_owner_step(c, &self.0)?;
         Ok(Prepared {
             value: step.has_more,
@@ -680,12 +680,12 @@ struct Rebuild(RecallStore, String);
 impl Statement for Rebuild {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         index::rebuild(c, &self.0, &self.1)?;
         Ok(Prepared {
             value: (),
             changed: true,
-            notification: Notification::METADATA.with_sessions([self.1]),
+            notification: Notification::METADATA.with_sessions([self.1.clone()]),
         })
     }
     fn committed(_: ()) {}

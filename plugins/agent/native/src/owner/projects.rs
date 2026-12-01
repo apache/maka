@@ -406,7 +406,7 @@ impl Owner {
     where
         S: Statement<Value = Result<T, ProjectError>>,
         T: std::marker::Send + 'static,
-        F: FnOnce(T) -> ProjectRecord + std::marker::Send + 'static,
+        F: Fn(T) -> ProjectRecord + std::marker::Send + 'static,
     {
         let root = self
             .store
@@ -792,11 +792,14 @@ impl<S, T, F> Statement for ProjectCompletion<S, F>
 where
     S: Statement<Value = Result<T, ProjectError>>,
     T: std::marker::Send + 'static,
-    F: FnOnce(T) -> ProjectRecord + std::marker::Send + 'static,
+    F: Fn(T) -> ProjectRecord + std::marker::Send + 'static,
 {
     type Value = ProjectCompletionValue;
     type Output = Value;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         self.statement.retain()
     }
@@ -807,7 +810,7 @@ where
         })
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         if let Some(caller) = &self.caller {
@@ -837,7 +840,7 @@ where
         Ok(Prepared {
             value: ProjectCompletionValue {
                 result: serde_json::to_value(result)?,
-                notify: prepared.changed.then_some(self.root),
+                notify: prepared.changed.then(|| self.root.clone()),
             },
             changed: prepared.changed,
             notification: prepared.notification,

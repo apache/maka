@@ -35,7 +35,7 @@ struct EnsureOwner(RunOwner);
 impl Statement for EnsureOwner {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         let headers_changed = crate::sql::ensure_headers(c, &self.0)?;
         let mut sessions = BTreeSet::new();
         let mut statement=c.prepare_cached("SELECT s.run,s.session,s.schema_version,v.run,v.revision,v.sequence FROM agent_run_specs s INDEXED BY agent_run_specs_diagnostics_cover LEFT JOIN agent_diagnostic_coverage v ON v.run=s.run WHERE s.owner=?")?;

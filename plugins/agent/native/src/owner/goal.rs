@@ -544,7 +544,7 @@ impl Statement for GoalMutation {
         vec![self.admission.clone(), self.gate.clone()]
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<GoalCompletion>, StoreError> {
         let old =
@@ -580,7 +580,7 @@ impl Statement for GoalMutation {
         Ok(Prepared {
             value: GoalCompletion {
                 result,
-                goals: self.goals,
+                goals: self.goals.clone(),
             },
             changed,
             notification,

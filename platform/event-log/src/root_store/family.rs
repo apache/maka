@@ -329,10 +329,59 @@ struct PluginCreation<S> {
     custody: Arc<EventLog>,
 }
 
+fn execute_plugin_creation<S: Statement>(
+    command: &Creation,
+    expected: &SessionRecord,
+    statement: &S,
+    db: &SqliteConnection,
+) -> Result<Prepared<S::Value>, StoreError> {
+    let id = expected.id.clone();
+    let Creation::Plugin { origin, .. } = command else {
+        unreachable!("plugin creation")
+    };
+    let claim = origin.clone().claim()?;
+    require_plugin_dependencies(db, &claim)?;
+    let reserved = creation::WriteReservation {
+        id: id.clone(),
+        fingerprint: claim.fingerprint.clone(),
+        command: command.clone(),
+        members: vec![id.clone()],
+    }
+    .execute(db)?;
+    let Creation::Plugin {
+        configuration,
+        created_at,
+        ..
+    } = reserved.value.command
+    else {
+        unreachable!("plugin creation")
+    };
+    let inserted = claim.insert_metadata(db, &configuration, created_at)?;
+    if crate::sessions::read::<serde_json::Value>(db, &id)?.as_ref() != Some(expected) {
+        return Err(invalid("prepared Session metadata changed"));
+    }
+    let publication = creation::WritePublication {
+        id: id.clone(),
+        rejection: None,
+    }
+    .execute(db)?;
+    let domain = statement.execute(db)?;
+    Ok(Prepared {
+        value: domain.value,
+        changed: reserved.changed || inserted || domain.changed || publication.changed,
+        notification: domain
+            .notification
+            .combine(Notification::METADATA.with_sessions([id])),
+    })
+}
+
 impl<S: Statement> Statement for PluginCreation<S> {
     type Value = S::Value;
     type Output = S::Output;
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut inputs = self.statement.retain();
         inputs.push(self.custody.clone());
@@ -342,45 +391,8 @@ impl<S: Statement> Statement for PluginCreation<S> {
         self.statement = self.statement.prepare()?;
         Ok(self)
     }
-    fn execute(self, db: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
-        let id = self.expected.id.clone();
-        let Creation::Plugin { origin, .. } = &self.command else {
-            unreachable!("plugin creation")
-        };
-        let claim = origin.clone().claim()?;
-        require_plugin_dependencies(db, &claim)?;
-        let reserved = creation::WriteReservation {
-            id: id.clone(),
-            fingerprint: claim.fingerprint.clone(),
-            command: self.command,
-            members: vec![id.clone()],
-        }
-        .execute(db)?;
-        let Creation::Plugin {
-            configuration,
-            created_at,
-            ..
-        } = reserved.value.command
-        else {
-            unreachable!("plugin creation")
-        };
-        let inserted = claim.insert_metadata(db, &configuration, created_at)?;
-        if crate::sessions::read::<serde_json::Value>(db, &id)?.as_ref() != Some(&self.expected) {
-            return Err(invalid("prepared Session metadata changed"));
-        }
-        let publication = creation::WritePublication {
-            id: id.clone(),
-            rejection: None,
-        }
-        .execute(db)?;
-        let domain = self.statement.execute(db)?;
-        Ok(Prepared {
-            value: domain.value,
-            changed: reserved.changed || inserted || domain.changed || publication.changed,
-            notification: domain
-                .notification
-                .combine(Notification::METADATA.with_sessions([id])),
-        })
+    fn execute(&self, db: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+        execute_plugin_creation(&self.command, &self.expected, &self.statement, db)
     }
     fn committed(value: Self::Value) -> Self::Output {
         S::committed(value)
@@ -416,6 +428,9 @@ where
     type Output = (SessionRecord, S::Output);
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD || W::PREPARE_OFF_THREAD;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.workspace.allows_optimistic_batch() && self.statement.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         let mut retained = self.workspace.retain();
         retained.extend(self.statement.retain());
@@ -429,7 +444,7 @@ where
             ..self
         })
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
         self.custody.connection.require_same_writer(connection)?;
         let workspace = self.workspace.execute(connection)?;
         let Creation::Plugin {
@@ -453,7 +468,7 @@ where
             &claim.fingerprint,
             &self.command,
         )?
-        .map_or(self.command, |reserved| reserved.command);
+        .map_or_else(|| self.command.clone(), |reserved| reserved.command);
         let Creation::Plugin {
             configuration,
             created_at,
@@ -463,18 +478,11 @@ where
             unreachable!("plugin creation")
         };
         let expected = claim.prepare_record(connection, configuration, *created_at)?;
-        let creation = PluginCreation {
-            command,
-            expected,
-            statement: RecordAfter {
-                session: claim.session_id,
-                statement: self.statement,
-            },
-            custody: self.custody,
-        }
-        .execute(connection)?;
+        let creation = execute_plugin_creation(&command, &expected, &self.statement, connection)?;
+        let record = crate::sessions::read(connection, &claim.session_id)?
+            .ok_or(StoreError::SessionNotFound)?;
         Ok(Prepared {
-            value: creation.value,
+            value: (record, creation.value),
             changed: workspace.changed || creation.changed,
             notification: workspace.notification.combine(creation.notification),
         })
@@ -495,10 +503,13 @@ impl<S: Statement> Statement for RecordAfter<S> {
     type Value = (SessionRecord, S::Value);
     type Output = (SessionRecord, S::Output);
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         self.statement.retain()
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
         let domain = self.statement.execute(connection)?;
         let record =
             crate::sessions::read(connection, &self.session)?.ok_or(StoreError::SessionNotFound)?;

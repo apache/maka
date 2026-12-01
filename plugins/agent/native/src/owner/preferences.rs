@@ -230,14 +230,14 @@ impl Statement for ConfigurationChange {
         vec![self.ordered.clone()]
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
-        if let Some(guard) = self.guard {
+        if let Some(guard) = &self.guard {
             guard.validate(connection)?;
         }
         Ok(Prepared {
-            value: self.root,
+            value: self.root.clone(),
             changed: false,
             notification: Notification::NONE,
         })

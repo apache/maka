@@ -264,9 +264,9 @@ fn put(c: &Connection, bytes: &[u8]) -> Result<i64, StoreError> {
 impl Statement for AuxiliaryWrite {
     type Value = Result<(), Error>;
     type Output = Result<(), Error>;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         validate_time(self.at)?;
-        if contains(c, &self)? {
+        if contains(c, self)? {
             return Ok(Prepared {
                 value: Ok(()),
                 changed: false,
@@ -461,7 +461,7 @@ pub(super) struct RebuildAuxiliary(pub(super) Uuid);
 impl Statement for RebuildAuxiliary {
     type Value = ();
     type Output = ();
-    fn execute(self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         let spec = stored_spec(c, self.0)?;
         let (digest, bytes): (String, i64) = c.query_row(
             "SELECT b.content_sha256,COALESCE(b.logical_bytes,length(b.payload)) FROM agent_usage_aux_specs s

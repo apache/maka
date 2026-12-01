@@ -541,7 +541,7 @@ impl Statement for ScheduleMutation {
         vec![self.gate.clone()]
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<ScheduleCompletion>, StoreError> {
         let saved = self.read(connection, &self.id)?;
@@ -563,7 +563,7 @@ impl Statement for ScheduleMutation {
         Ok(Prepared {
             value: ScheduleCompletion {
                 result,
-                scheduler: self.scheduler,
+                scheduler: self.scheduler.clone(),
                 index_revision,
             },
             changed,

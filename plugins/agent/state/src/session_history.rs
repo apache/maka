@@ -835,12 +835,12 @@ struct Rebuild(SessionHistory);
 impl Statement for Rebuild {
     type Value = HistoryCut;
     type Output = HistoryCut;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let value = sql::rebuild(c, &self.0.namespace)?;
         Ok(Prepared {
             value,
             changed: true,
-            notification: Notification::METADATA.with_sessions([self.0.namespace.session]),
+            notification: Notification::METADATA.with_sessions([self.0.namespace.session.clone()]),
         })
     }
     fn committed(value: Self::Value) -> Self::Output {

@@ -171,7 +171,7 @@ pub(crate) struct UserChange {
 impl Statement for UserChange {
     type Value = MemoryResult;
     type Output = MemoryResult;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let result = self.apply(c)?;
         let changed = matches!(
             result,
@@ -193,7 +193,7 @@ impl Statement for UserChange {
     }
 }
 impl UserChange {
-    fn apply(self, c: &Connection) -> Result<MemoryResult, StoreError> {
+    fn apply(&self, c: &Connection) -> Result<MemoryResult, StoreError> {
         self.scope.validate(c)?;
         if let Some(source) = &self.source_scope {
             source.validate(c)?;

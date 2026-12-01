@@ -170,10 +170,13 @@ impl Statement for Submit {
     type Value = MessageSubmissionResult;
     type Output = MessageSubmissionResult;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         self.statement.retain()
     }
-    fn execute(mut self, c: &rusqlite::Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &rusqlite::Connection) -> Result<Prepared<Self::Value>, StoreError> {
         if let Some(key) = &self.key
             && let Some(message_id) = key.current(c)?
         {
@@ -183,14 +186,13 @@ impl Statement for Submit {
                 notification: Notification::NONE,
             });
         }
-        self.statement.queue.use_current_revision(c)?;
-        let accepted = self.statement.execute(c)?;
-        if let Some(key) = self.key {
+        let accepted = self.statement.execute_with_current_revision(c)?;
+        if let Some(key) = &self.key {
             key.record(c, &self.message_id)?;
         }
         Ok(Prepared {
             value: MessageSubmissionResult::Queued {
-                message_id: self.message_id,
+                message_id: self.message_id.clone(),
             },
             changed: accepted.changed,
             notification: accepted.notification,

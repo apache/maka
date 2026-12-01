@@ -241,7 +241,7 @@ pub struct RegisterCompletion {
 impl crate::writeback::Statement for RegisterCompletion {
     type Value = ();
     type Output = ();
-    fn execute(self, db: &Connection) -> Result<crate::writeback::Prepared<()>, StoreError> {
+    fn execute(&self, db: &Connection) -> Result<crate::writeback::Prepared<()>, StoreError> {
         for id in [&self.owner, &self.session, &self.message, &self.recipient] {
             crate::sessions::validate_id(id)?;
         }
@@ -251,10 +251,10 @@ impl crate::writeback::Statement for RegisterCompletion {
                 recipient_prefix(&self.owner, &self.session, &self.recipient),
                 hex::encode(&self.message)
             ),
-            session_id: self.session,
-            message_id: self.message,
-            recipient: self.recipient,
-            request: self.request,
+            session_id: self.session.clone(),
+            message_id: self.message.clone(),
+            recipient: self.recipient.clone(),
+            request: self.request.clone(),
             notification: None,
         };
         let changed = if let Some(existing) = read(db, &entry.key)? {

@@ -178,10 +178,13 @@ impl<S: Statement> Statement for GuardRestore<S> {
         self.inner = self.inner.prepare()?;
         Ok(self)
     }
+    fn allows_optimistic_batch(&self) -> bool {
+        self.inner.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         self.inner.retain()
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.basis.validate(c)?;
         self.inner.execute(c)
     }

@@ -323,7 +323,10 @@ impl<S: Statement> Statement for ScopedResult<S> {
         self.statement = self.statement.prepare()?;
         Ok(self)
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
         self.custody.connection.require_same_writer(connection)?;
         self.custody.owned_root()?;
         self.statement.execute(connection)
@@ -373,15 +376,15 @@ impl DataChange {
 }
 trait CompletionResult<T>: Send + 'static {
     fn expected(&self) -> Option<&OperationResult>;
-    fn result(self, value: &T) -> Result<OperationResult, StoreError>;
+    fn result(&self, value: &T) -> Result<OperationResult, StoreError>;
 }
 struct FixedResult(OperationResult);
 impl<T> CompletionResult<T> for FixedResult {
     fn expected(&self) -> Option<&OperationResult> {
         Some(&self.0)
     }
-    fn result(self, _: &T) -> Result<OperationResult, StoreError> {
-        Ok(self.0)
+    fn result(&self, _: &T) -> Result<OperationResult, StoreError> {
+        Ok(self.0.clone())
     }
 }
 struct ComputedResult(OutputValidator);
@@ -389,7 +392,7 @@ impl<T: serde::Serialize> CompletionResult<T> for ComputedResult {
     fn expected(&self) -> Option<&OperationResult> {
         None
     }
-    fn result(self, value: &T) -> Result<OperationResult, StoreError> {
+    fn result(&self, value: &T) -> Result<OperationResult, StoreError> {
         let value = serde_json::to_value(value)?;
         (self.0)(&value)?;
         Ok(OperationResult::Success { value })
@@ -430,7 +433,10 @@ impl<S: Statement, R: CompletionResult<S::Value>> Statement for WithOutcome<S, R
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
         self.statement.retain()
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
         if let Some(original) = self
             .completion
             .existing(connection, self.result.expected())?
@@ -446,7 +452,7 @@ impl<S: Statement, R: CompletionResult<S::Value>> Statement for WithOutcome<S, R
         }
         let state = self.statement.execute(connection)?;
         let result = self.result.result(&state.value)?;
-        let outcome = self.completion.returned(result).execute(connection)?;
+        let outcome = self.completion.returned(result).execute_owned(connection)?;
         Ok(Prepared {
             value: CombinedValue {
                 outcome: outcome.value,

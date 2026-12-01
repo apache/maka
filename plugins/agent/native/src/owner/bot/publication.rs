@@ -145,11 +145,11 @@ impl Statement for RecordNotification {
     type Value = Option<tokio::sync::watch::Sender<()>>;
     type Output = ();
 
-    fn execute(self, db: &Connection) -> Result<Prepared<Self::Value>, RootError> {
+    fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, RootError> {
         let links = self.links(db)?;
         let memory = self
             .memory
-            .prepare_statement(self.writes, &self.writer)?
+            .prepare_statement(self.writes.clone(), &self.writer)?
             .execute(db)?;
         let mut notification = memory.notification;
         let changed = !links.is_empty();
