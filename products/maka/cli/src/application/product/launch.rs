@@ -24,6 +24,7 @@ use maka_event_log::{
     applications::{LoadedDeployment, PreparedApplication},
     root_store::RootStore,
 };
+use maka_host_runtime::application::host::{Configuration, migrate_host_peer_grants};
 use maka_packages::Package;
 use maka_plugin_core::{
     composition::Input,
@@ -118,12 +119,12 @@ pub(super) async fn ensure_prepared(
 
 pub(super) async fn ensure_replacement(
     store: &RootStore,
-    deployment: Uuid,
-    expected: u64,
-    input: &Input,
-    observations: &[RemoteObservation],
-    packages: &[Package],
+    previous: &DeploymentRef,
+    publication: &Configuration,
+    target: PreparedApplication,
 ) -> Result<(), HostError> {
+    let deployment = previous.deployment;
+    let expected = previous.revision;
     let current = store
         .load_application(deployment)
         .await?
@@ -133,30 +134,31 @@ pub(super) async fn ensure_replacement(
         .iter()
         .map(Package::application_ref)
         .collect();
-    let mut desired: Vec<_> = packages.iter().map(Package::application_ref).collect();
+    let mut desired: Vec<_> = target
+        .packages()
+        .iter()
+        .map(Package::application_ref)
+        .collect();
     actual.sort();
     desired.sort();
     let matches = actual == desired
-        && serde_json::to_value(&current.source().input)? == serde_json::to_value(input)?
-        && serde_json::to_value(&current.source().remote_exports)?
-            == serde_json::to_value(observations)?;
-    if matches
-        && (current.source().reference.revision == expected
-            || current.source().reference.revision == expected + 1)
-    {
+        && current.source().input == *target.input()
+        && current.source().remote_exports.is_empty();
+    let revision = current.source().reference.revision;
+    if matches && revision == expected {
         return Ok(());
     }
-    if current.source().reference.revision != expected {
+    if matches && revision == expected + 1 {
+        // An older binary can have committed the source before publishing it.
+        migrate_host_peer_grants(store, previous, publication).await?;
+        return Ok(());
+    }
+    if revision != expected {
         return Err("restoration conflicts with a later source revision".into());
     }
+    migrate_host_peer_grants(store, previous, publication).await?;
     store
-        .commit_application(
-            deployment,
-            expected,
-            input.clone(),
-            observations.to_vec(),
-            packages.to_vec(),
-        )
+        .commit_prepared_application(deployment, expected, target)
         .await?;
     Ok(())
 }

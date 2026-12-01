@@ -23,7 +23,6 @@ mod client;
 pub mod discovery;
 mod execution;
 mod lifecycle;
-mod peer_grant;
 pub mod startup;
 pub mod websocket;
 pub use access::{Pairing, PeerPairingInvite, PeerPairingOptions, PeerPairingReceipt};
@@ -31,7 +30,6 @@ pub mod protocol;
 pub mod remote_access;
 pub use client::{CallChannelOpener, Channel, Client, LocalCall, OpenChannel};
 pub use discovery::Registration;
-pub use peer_grant::migrate as migrate_host_peer_grants;
 pub use protocol::{Configuration, LifecycleMode, Publication, Status, VERSION};
 
 use super::transport::{
@@ -101,7 +99,7 @@ pub struct Host {
     access: Arc<maka_config::ConfigurationStore>,
     identity: maka_remote_pairing::DeviceIdentity,
     access_grant: Mutex<String>,
-    peer_grant: Mutex<String>,
+    device_grant: String,
     access_gate: tokio::sync::Mutex<()>,
     native_relays: Mutex<Vec<RelayEndpoint>>,
     remote_access: remote_access::Runtime,
@@ -141,6 +139,29 @@ fn publication_grant(source: &DeploymentRef, configuration: &Configuration) -> R
         "application.owner:{}",
         hex::encode(sha2::Sha256::digest(publication))
     ))
+}
+
+fn device_grant(source: &DeploymentRef) -> String {
+    format!("host.peer.v1:{}:{}", source.state_domain, source.deployment)
+}
+
+/// Called under the Root lease before replacing the persisted publication.
+pub async fn migrate_host_peer_grants(
+    store: &RootStore,
+    source: &DeploymentRef,
+    configuration: &Configuration,
+) -> Result<()> {
+    let legacy = publication_grant(source, configuration)?;
+    let access = maka_config::ConfigurationStore::for_root(
+        store.owned_root().map_err(|error| error.to_string())?,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let migrated = access
+        .migrate_host_peer_grants(legacy, device_grant(source))
+        .await;
+    let closed = access.close().await;
+    migrated.and(closed).map_err(|error| error.to_string())
 }
 
 impl Host {
@@ -210,7 +231,7 @@ impl Host {
         let root = store.owned_root().map_err(|error| error.to_string())?;
         let source = loaded.source().reference.clone();
         let access_grant = publication_grant(&source, &configuration)?;
-        let peer_grant = peer_grant::planned(&loaded, &configuration)?;
+        let device_grant = device_grant(&source);
         let identity_path = root
             .canonical_path()
             .join(maka_remote_pairing::HOST_IDENTITY_FILE);
@@ -234,22 +255,16 @@ impl Host {
             policy.clone(),
             scripts,
         )?;
-        let ready = async {
-            Endpoints::start(&application.client(), endpoints).await?;
-            access
-                .migrate_host_peer_grants(access_grant.clone(), peer_grant.clone())
-                .await
-                .map_err(|error| error.to_string())?;
-            access
-                .reconcile_host_peer_grants(peer_grant.clone())
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok::<(), String>(())
-        }
-        .await;
-        if let Err(error) = ready {
+        if let Err(error) = Endpoints::start(&application.client(), endpoints).await {
             application.shutdown().await?;
             return Err(error);
+        }
+        if let Err(error) = access
+            .prepare_host_peer_access(access_grant.clone(), device_grant.clone())
+            .await
+        {
+            application.shutdown().await?;
+            return Err(error.to_string());
         }
         // Only this running revision and newer ones can still have callers.
         if let Err(error) = store.release_superseded_application_sources(&source).await {
@@ -264,7 +279,7 @@ impl Host {
             access,
             identity,
             access_grant: Mutex::new(access_grant),
-            peer_grant: Mutex::new(peer_grant),
+            device_grant,
             access_gate: tokio::sync::Mutex::new(()),
             native_relays: Mutex::new(Vec::new()),
             remote_access: remote_access::Runtime::default(),
@@ -347,8 +362,7 @@ impl Host {
             return Err("Host configuration conflicts with persisted authority".into());
         }
         let access_grant = publication_grant(&self.source, &configuration)?;
-        let peer_grant = peer_grant::captured(&self.source, &configuration, &resolved)?;
-        let peer_grant_changed = *self.peer_grant.lock().unwrap() != peer_grant;
+        let grant_changed = *self.access_grant.lock().unwrap() != access_grant;
         if !self
             .store
             .compare_and_set_application_launch_configuration(source, record.configuration, desired)
@@ -359,15 +373,15 @@ impl Host {
         }
         // Fence obsolete native bindings before publishing the new authority.
         // Jobs that already started still belong to their original transport.
-        if peer_grant_changed {
+        if grant_changed {
             self.revoke_native_sessions();
             if let Err(error) = self
                 .access
-                .reconcile_host_peer_grants(peer_grant.clone())
+                .prune_host_peer_pairing_invites(access_grant.clone())
                 .await
             {
                 // The durable publication moved. Do not admit under the old
-                // grant; cold startup will reconcile peer access.
+                // grant; cold startup will reconcile the invitations.
                 self.stop.cancel();
                 return Err(error.to_string());
             }
@@ -376,7 +390,6 @@ impl Host {
         self.policy.replace_native_grants(native.clone());
         *self.configuration.lock().unwrap() = configuration;
         *self.access_grant.lock().unwrap() = access_grant;
-        *self.peer_grant.lock().unwrap() = peer_grant;
         Ok(())
     }
     /// The native transport must use the same key that signs pairing tickets.
@@ -829,17 +842,12 @@ impl Host {
                             .iter()
                             .map(|(name, endpoint)| (name.clone(), endpoint.consumer.clone()))
                             .collect();
-                        let endpoints =
-                            Endpoints::capture(&self.application.client(), &selections).await?;
-                        if matches!(&principal, Principal::AuthenticatedPeer(_)) {
-                            self.check_peer_routes(&endpoints)?;
-                        }
                         (
                             SessionMode::Owned {
                                 selections: selections.clone(),
                             },
                             Peer::new(self.source.clone(), consumers.values().cloned().collect())?,
-                            endpoints,
+                            Endpoints::capture(&self.application.client(), &selections).await?,
                             consumers,
                             self.source.clone(),
                             None,
@@ -1019,16 +1027,6 @@ impl Host {
                                     &Response::Refreshed(Ok(catalogue.clone())),
                                     usize::MAX,
                                 )?;
-                                let _gate = if matches!(&session.principal, Principal::AuthenticatedPeer(_)) {
-                                    let gate = self.access_gate.lock().await;
-                                    if session.revoked.load(Ordering::Acquire) {
-                                        return Err("Host session is revoked".into());
-                                    }
-                                    self.check_peer_routes(&endpoints)?;
-                                    Some(gate)
-                                } else {
-                                    None
-                                };
                                 session.transport.replace_endpoints(endpoints)?;
                                 Ok(catalogue)
                             }
@@ -1238,16 +1236,6 @@ impl Host {
         let mut sessions = self.sessions.lock().unwrap();
         for (id, _) in children {
             sessions.remove(&id);
-        }
-        Ok(())
-    }
-
-    /// A source may be adopted before its new routes are published by the owner.
-    fn check_peer_routes(&self, endpoints: &Endpoints) -> Result<()> {
-        let configuration = self.configuration.lock().unwrap();
-        let grant = peer_grant::captured(&self.source, &configuration, endpoints)?;
-        if *self.peer_grant.lock().unwrap() != grant {
-            return Err("native peer routes changed; republish the Host configuration".into());
         }
         Ok(())
     }

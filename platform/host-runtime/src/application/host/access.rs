@@ -158,9 +158,8 @@ impl Host {
         if self.stop.is_cancelled() {
             return Err("Host is closing".into());
         }
-        let grant = self.peer_grant.lock().unwrap().clone();
         self.access
-            .grant_host_peer_access(peer_id, grant)
+            .grant_host_peer_access(peer_id, self.device_grant.clone())
             .await
             .map_err(|error| error.to_string())
     }
@@ -172,9 +171,8 @@ impl Host {
     }
 
     pub(super) async fn peer_has_current_grant(&self, peer_id: &PeerId) -> Result<bool> {
-        let grant = self.peer_grant.lock().unwrap().clone();
         self.access
-            .has_host_peer_access(peer_id.clone(), grant)
+            .has_host_peer_access(peer_id.clone(), self.device_grant.clone())
             .await
             .map_err(|error| error.to_string())
     }
@@ -379,7 +377,7 @@ impl Host {
         .map_err(|error| error.to_string())?;
         let uri = ticket.to_uri().map_err(|error| error.to_string())?;
         let payload = ticket.payload();
-        let host_grant = self.peer_grant.lock().unwrap().clone();
+        let host_grant = self.access_grant.lock().unwrap().clone();
         self.access
             .create_host_peer_pairing_invite(
                 NewHostPeerPairingInvite {
@@ -406,13 +404,12 @@ impl Host {
 
     pub async fn list_peer_access(&self) -> Result<Vec<HostPeerAccess>> {
         let _gate = self.access_gate.lock().await;
-        let grant = self.peer_grant.lock().unwrap().clone();
         let mut peers = self
             .access
             .list_host_peer_access()
             .await
             .map_err(|error| error.to_string())?;
-        peers.retain(|peer| peer.grant == grant);
+        peers.retain(|peer| peer.grant == self.device_grant);
         Ok(peers)
     }
 
@@ -431,10 +428,16 @@ impl Host {
         if self.stop.is_cancelled() {
             return Err("Host is closing".into());
         }
-        let grant = self.peer_grant.lock().unwrap().clone();
+        let grant = self.access_grant.lock().unwrap().clone();
         if !self
             .access
-            .redeem_host_peer_pairing_invite(hash, peer_id.clone(), grant, device_label)
+            .redeem_host_peer_pairing_invite(
+                hash,
+                peer_id.clone(),
+                grant,
+                self.device_grant.clone(),
+                device_label,
+            )
             .await
             .map_err(|error| error.to_string())?
         {

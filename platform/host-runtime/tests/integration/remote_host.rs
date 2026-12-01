@@ -27,7 +27,6 @@ use maka_host_runtime::{
         host::{
             AuthenticatedPeerStream, Channel, Client, Configuration, Host, LifecycleMode,
             LocalCall, OpenChannel, Options, PeerId, PeerPairingOptions, VERSION,
-            migrate_host_peer_grants,
             protocol::{Opening, Request, Response, SessionControl},
             websocket::{self, WebSocketListener},
         },
@@ -38,7 +37,6 @@ use maka_host_runtime::{
 };
 use maka_packages::Package;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -137,7 +135,7 @@ async fn logs_host_with_store() -> (tempfile::TempDir, Arc<Host>, Configuration,
 }
 
 #[tokio::test]
-async fn paired_devices_survive_revision_change_but_not_provider_replacement() {
+async fn paired_devices_survive_revision_changes_but_are_scoped_to_the_deployment() {
     let (_dir, host, configuration, store) = logs_host_with_store().await;
     let root = store.owned_root().unwrap();
     let source = host.source().clone();
@@ -149,33 +147,6 @@ async fn paired_devices_survive_revision_change_but_not_provider_replacement() {
         .await
         .unwrap()
         .unwrap();
-    let legacy_peer = PeerId::new("legacy-device".into()).unwrap();
-    let settings = maka_config::ConfigurationStore::for_root(root.clone())
-        .await
-        .unwrap();
-    let legacy_grant = format!(
-        "application.owner:{}",
-        hex::encode(Sha256::digest(
-            serde_json::to_vec(&(&source, &configuration)).unwrap()
-        ))
-    );
-    settings
-        .grant_host_peer_access(legacy_peer.clone(), legacy_grant)
-        .await
-        .unwrap();
-    let stale_peer = PeerId::new("stale-device".into()).unwrap();
-    settings
-        .grant_host_peer_access(
-            stale_peer.clone(),
-            format!("application.owner:{}", "0".repeat(64)),
-        )
-        .await
-        .unwrap();
-    migrate_host_peer_grants(&settings, &next, &configuration)
-        .await
-        .unwrap();
-    settings.close().await.unwrap();
-
     let (next, packages, _, _) = next.into_parts();
     let next = store
         .commit_application(
@@ -206,30 +177,18 @@ async fn paired_devices_survive_revision_change_but_not_provider_replacement() {
     .await
     .unwrap();
     assert!(host.has_peer_access(&peer).await.unwrap());
-    assert!(host.has_peer_access(&legacy_peer).await.unwrap());
-    assert!(!host.has_peer_access(&stale_peer).await.unwrap());
-    let devices = host.list_peer_access().await.unwrap();
-    assert_eq!(
-        devices
-            .iter()
-            .map(|device| device.peer_id.as_str())
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([peer.as_str(), legacy_peer.as_str()]),
-    );
-
     let loaded = store
         .load_application(next.deployment)
         .await
         .unwrap()
         .unwrap();
     let (loaded, packages, _, _) = loaded.into_parts();
-    let mut input = serde_json::to_value(loaded.input).unwrap();
-    input["instances"]["logs"]["key"] = json!(Uuid::new_v4());
+    let other_deployment = Uuid::new_v4();
     store
         .commit_application(
-            next.deployment,
-            next.revision,
-            serde_json::from_value(input).unwrap(),
+            other_deployment,
+            0,
+            loaded.input,
             loaded.remote_exports,
             packages,
         )
@@ -241,7 +200,7 @@ async fn paired_devices_survive_revision_change_but_not_provider_replacement() {
     let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
     let host = Host::open(
         store,
-        next.deployment,
+        other_deployment,
         Default::default(),
         None,
         configuration,
@@ -708,21 +667,18 @@ async fn narrowing_publication_fences_old_peers_and_leaves_idempotent_configure_
     // that has not polled while the entire batch was published.
     assert_eq!(
         BTreeSet::from([revoked.try_recv().unwrap(), revoked.try_recv().unwrap()]),
-        BTreeSet::from([peer.clone(), other.clone()]),
+        BTreeSet::from([peer, other]),
     );
     assert!(matches!(
         revoked.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
-    assert!(
-        Client::connect_authenticated_peer(open.clone(), None)
-            .await
-            .is_err()
-    );
-
-    host.grant_peer_access(peer).await.unwrap();
+    let devices = Client::list_peer_access(&socket, host.epoch())
+        .await
+        .unwrap();
+    assert_eq!(devices.len(), 2);
     assert!(old_opener.open().await.is_err());
-    let mut fresh = Client::connect_authenticated_peer(open, None)
+    let mut fresh = Client::connect_authenticated_peer(open.clone(), None)
         .await
         .unwrap();
     let mut removed_method = read_call(&fresh).await.unwrap();
@@ -747,10 +703,11 @@ async fn narrowing_publication_fences_old_peers_and_leaves_idempotent_configure_
         .configure(source, narrowed, configuration)
         .await
         .unwrap();
-    assert!(
-        !host.has_peer_access(&other).await.unwrap(),
-        "reverting a publication must not restore old authorizations"
-    );
+    let mut restored = Client::connect_authenticated_peer(open, None)
+        .await
+        .unwrap();
+    finish_log_read(read_call(&restored).await.unwrap()).await;
+    restored.close().await.unwrap();
 
     owner.close().await.unwrap();
     cancel.cancel();
@@ -1042,7 +999,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         );
     }
     assert!(
-        Client::connect_authenticated_peer(outsider, None)
+        Client::connect_authenticated_peer(outsider.clone(), None)
             .await
             .is_err()
     );
@@ -1145,7 +1102,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         .await
         .unwrap();
     assert!(
-        Client::redeem_peer_pairing(open.clone(), blocked_secret.clone(), None, &root_id)
+        Client::redeem_peer_pairing(outsider.clone(), blocked_secret.clone(), None, &root_id)
             .await
             .is_err()
     );
@@ -1154,10 +1111,14 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         .await
         .unwrap();
     assert!(
-        Client::redeem_peer_pairing(open.clone(), blocked_secret.clone(), None, &root_id)
+        Client::redeem_peer_pairing(outsider, blocked_secret.clone(), None, &root_id)
             .await
             .is_err()
     );
+
+    let devices = Client::list_peer_access(&socket, epoch).await.unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].peer_id, peer.as_str());
 
     for ttl in [0, u64::MAX] {
         assert!(prepare(None, Some(ttl)).await.is_err());

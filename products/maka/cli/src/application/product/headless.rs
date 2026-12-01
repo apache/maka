@@ -246,8 +246,7 @@ async fn prepare(
     }
     // Recover a frozen operation before considering the executing bundle. The
     // updater uses prepare_saved too, so applying a replacement cannot recurse.
-    let (loaded, selection) = prepare_saved(store, Roots::Saved).await?;
-    migrate_peer_grants(store, &loaded, &selection).await?;
+    let (loaded, _) = prepare_saved(store, Roots::Saved).await?;
     let root = store.owned_root()?.canonical_path().to_owned();
     let outcome = update::synchronize_loaded_deployment(store, true, Some(&loaded))
         .await
@@ -257,9 +256,7 @@ async fn prepare(
             root.display()
         ))
     })?;
-    let configured =
-        apply_launch_configuration(store, loaded.source().reference.deployment, None).await?;
-    let loaded = if outcome.applied || configured {
+    let loaded = if outcome.applied {
         store
             .load_application(loaded.source().reference.deployment)
             .await?
@@ -269,17 +266,6 @@ async fn prepare(
     };
     let selection = publication::synchronize(store, &loaded).await?;
     Ok((loaded, selection))
-}
-
-async fn migrate_peer_grants(
-    store: &RootStore,
-    loaded: &LoadedDeployment,
-    selection: &Selection,
-) -> Result<(), HostError> {
-    let access = maka_config::ConfigurationStore::for_root(store.owned_root()?).await?;
-    let result = migrate_host_peer_grants(&access, loaded, selection).await;
-    access.close().await?;
-    result.map_err(Into::into)
 }
 
 // Explicit update recovery must finish only its frozen target, without starting
@@ -312,12 +298,14 @@ async fn prepare_saved(
         let preparation: Preparation = serde_json::from_slice(&pending)?;
         let packages = launch::decode_packages(preparation.packages)?;
         let frozen = PreparedApplication::new(preparation.input.clone(), vec![], packages.clone())?;
-        let current = if preparation.expected_revision == 0 {
-            store.load_application(record.deployment).await?
+        if preparation.expected_revision == 0 {
+            if let Some(current) = store.load_application(record.deployment).await? {
+                publication::refresh_from_plan(&mut selection, current.plan())?;
+            } else {
+                publication::refresh_from_plan(&mut selection, frozen.plan())?;
+            }
+            launch::ensure(store, record.deployment, &preparation.input, &[], &packages).await?;
         } else {
-            None
-        };
-        if preparation.expected_revision != 0 {
             let mut reference = store
                 .read_application_metadata(record.deployment)
                 .await?
@@ -329,25 +317,9 @@ async fn prepare_saved(
                 .load_application_at(&reference)
                 .await?
                 .ok_or("prepared Host update source missing")?;
-            migrate_peer_grants(store, &previous, &selection).await?;
-            selection = launch_update(&previous, &frozen, &record.configuration)?.0;
-        } else if let Some(current) = &current {
-            publication::refresh_from_plan(&mut selection, current.plan())?;
-        } else {
-            publication::refresh_from_plan(&mut selection, frozen.plan())?;
-        }
-        if preparation.expected_revision == 0 {
-            launch::ensure(store, record.deployment, &preparation.input, &[], &packages).await?;
-        } else {
-            launch::ensure_replacement(
-                store,
-                record.deployment,
-                preparation.expected_revision,
-                &preparation.input,
-                &[],
-                &packages,
-            )
-            .await?;
+            let next = launch_update(&previous, &frozen, &record.configuration)?.0;
+            launch::ensure_replacement(store, &reference, &selection, frozen).await?;
+            selection = next;
         }
         store
             .complete_application_launch(record.deployment, serde_json::to_value(&selection)?)
@@ -430,16 +402,10 @@ async fn begin(
 
 async fn apply_launch_configuration(
     store: &RootStore,
-    deployment: Uuid,
-    roots: Option<Vec<DirectoryRootSpec>>,
-) -> Result<bool, HostError> {
-    let Some(roots) = roots else {
-        return Ok(false);
-    };
-    let loaded = store
-        .load_application(deployment)
-        .await?
-        .ok_or("public Host source missing")?;
+    loaded: LoadedDeployment,
+    selection: &Selection,
+    roots: Vec<DirectoryRootSpec>,
+) -> Result<(), HostError> {
     let (mut source, packages, _, _) = loaded.into_parts();
     let previous = source.input.clone();
     let mut declarations = maka_plugin_core::package::Packages::default();
@@ -463,18 +429,19 @@ async fn apply_launch_configuration(
         &roots,
     )?;
     if source.input == previous {
-        return Ok(false);
+        return Ok(());
     }
+    migrate_host_peer_grants(store, &source.reference, selection).await?;
     store
         .commit_application(
-            deployment,
+            source.reference.deployment,
             source.reference.revision,
             source.input,
             source.remote_exports,
             packages,
         )
         .await?;
-    Ok(true)
+    Ok(())
 }
 
 fn workspace_location_targets(
@@ -552,8 +519,7 @@ async fn replace_workspace_locations(
     roots: Vec<DirectoryRootSpec>,
 ) -> Result<(), HostError> {
     let (loaded, selection) = prepare_saved(store, Roots::Configured(Some(roots.clone()))).await?;
-    migrate_peer_grants(store, &loaded, &selection).await?;
-    apply_launch_configuration(store, loaded.source().reference.deployment, Some(roots)).await?;
+    apply_launch_configuration(store, loaded, &selection, roots).await?;
     Ok(())
 }
 
