@@ -467,7 +467,10 @@ where
             ..self
         })
     }
-    fn execute(self, c: &rusqlite::Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch() && self.activation_record.allows_optimistic_batch()
+    }
+    fn execute(&self, c: &rusqlite::Connection) -> Result<Prepared<Self::Value>, StoreError> {
         if self.stop.is_cancelled() {
             return Err(StoreError::ConnectionClosed);
         }

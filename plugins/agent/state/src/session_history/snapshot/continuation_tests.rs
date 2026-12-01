@@ -135,7 +135,7 @@ impl maka_event_log::writeback::Statement for SeedDependency {
     type Value = ();
     type Output = ();
     fn execute(
-        self,
+        &self,
         c: &rusqlite::Connection,
     ) -> Result<maka_event_log::writeback::Prepared<()>, StoreError> {
         use maka_agent_facts::session::Lineage;

@@ -315,7 +315,7 @@ impl crate::writeback::Statement for Activation {
         vec![self.log.clone()]
     }
     fn execute(
-        self,
+        &self,
         db: &rusqlite::Connection,
     ) -> Result<crate::writeback::Prepared<()>, StoreError> {
         self.log.connection.require_same_writer(db)?;
