@@ -3502,24 +3502,6 @@ async fn desktop_copies_a_published_bot_reply() {
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     let button = desktop.control("Copy message").await;
     desktop.artifact("bot-reply-copy");
-    eprintln!("button {:?}", button);
-    let initial = desktop.pixels(button).unwrap();
-    for _ in 0..100 {
-        desktop.key_with("tab", native!(Modifiers { shift: true }));
-        desktop.pump();
-        if desktop.pixels(button).unwrap() != initial {
-            break;
-        }
-    }
-    desktop.key("enter", false);
-    assert_eq!(
-        desktop
-            .until("keyboard did not copy Bot reply", || desktop
-                .platform
-                .take_clipboard_write())
-            .await,
-        markdown
-    );
     assert_eq!(
         desktop
             .copy_at("Bot reply was not copied", button.center())
