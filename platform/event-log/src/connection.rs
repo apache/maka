@@ -59,6 +59,10 @@ fn pure_reader_count() -> usize {
     std::thread::available_parallelism().map_or(4, |count| count.get().clamp(4, 8))
 }
 
+fn prepare_thread_count() -> usize {
+    std::thread::available_parallelism().map_or(2, |count| (count.get() / 2).clamp(2, 4))
+}
+
 /// Physical SQLite opening policy. Anonymous databases stay on their own actor.
 #[derive(Clone)]
 pub struct OpenOptions {
@@ -157,11 +161,15 @@ impl OpenOptions {
             true,
         )?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        connection.set_prepared_statement_cache_capacity(100);
+        connection.set_prepared_statement_cache_capacity(512);
         crate::content::register_sql_functions(&connection)?;
         if !self.local() {
             let cache_kib: i64 = if self.read_only { -4096 } else { -16384 };
             connection.pragma_update(None, "cache_size", cache_kib)?;
+            if self.read_only {
+                // Read-only connections never open SAVEPOINT subjournals (no #7456 spill risk).
+                connection.pragma_update(None, "temp_store", "MEMORY")?;
+            }
         }
         for (name, value) in &self.pragmas {
             connection.pragma_update(None, name, value)?;
@@ -1044,7 +1052,7 @@ impl OwnedConnection {
                 let mut readers = Vec::new();
                 let mut preparers = Vec::new();
                 if let Some(preparation_receiver) = preparation_receiver {
-                    for _ in 0..2 {
+                    for _ in 0..prepare_thread_count() {
                         let input = preparation_receiver.clone();
                         match std::thread::Builder::new()
                             .name("runtime-sqlite-prepare".into())
