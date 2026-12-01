@@ -126,6 +126,7 @@ function controller(id: string, open: () => Recording) {
     error,
     cancel,
     permission,
+    refreshPermission,
     authorizing,
     dismissPermission() {
       permission.set(null);
@@ -140,7 +141,7 @@ function controller(id: string, open: () => Recording) {
         await host.authorizeDictationMicrophone();
         if (view === original && permission()) refreshPermission();
       } catch (reason) {
-        if (view === original) original.error(reason);
+        if (view === original && permission()) original.error(reason);
       } finally {
         authorizing.set(false);
       }

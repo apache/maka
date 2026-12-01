@@ -24,10 +24,15 @@ use nsh_core::{
     prelude::px,
 };
 use nsh_testing::Headless;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[nsh_core::element::class]
 struct NoticesHost {
-    mic: std::cell::Cell<&'static str>,
+    requested: std::cell::Cell<bool>,
+    granted: Arc<AtomicBool>,
 }
 #[nsh_core::element::class]
 impl NoticesHost {
@@ -37,15 +42,18 @@ impl NoticesHost {
     }
 
     pub fn dictation_microphone_status(&self) -> String {
-        self.mic.get().into()
+        if self.granted.load(Ordering::SeqCst) {
+            "granted"
+        } else if self.requested.get() {
+            "denied"
+        } else {
+            "notDetermined"
+        }
+        .into()
     }
 
     pub fn authorize_dictation_microphone(&self) {
-        self.mic.set(if self.mic.get() == "notDetermined" {
-            "denied"
-        } else {
-            "granted"
-        });
+        self.requested.set(true);
     }
 
     pub fn message_dictation(&self) -> Result<(), String> {
@@ -58,10 +66,15 @@ impl NoticesHost {
 }
 
 fn start(idiom: Idiom) -> Headless {
+    start_with_microphone(idiom, Arc::default())
+}
+
+fn start_with_microphone(idiom: Idiom, granted: Arc<AtomicBool>) -> Headless {
     let mut registry = crate::bindings::ui_registry();
-    registry.value("host", || {
+    registry.value("host", move || {
         Instance::new(NoticesHost {
-            mic: std::cell::Cell::new("notDetermined"),
+            requested: Default::default(),
+            granted: granted.clone(),
         })
     });
     let sets = vec![nsh_base::registry(), registry];
@@ -235,7 +248,8 @@ fn compact_composer_renders_owned_blocks_immediately_without_duplicating_workspa
 
 #[test]
 fn microphone_permission_keeps_composer_editable_and_sendable() {
-    let mut app = start(Idiom::Desktop);
+    let granted = Arc::new(AtomicBool::new(false));
+    let mut app = start_with_microphone(Idiom::Desktop, granted.clone());
     app.wait_for("label:Send message").unwrap();
     app.press_key("f9").unwrap();
     app.type_text("label:Message composer", " draft").unwrap();
@@ -254,13 +268,46 @@ fn microphone_permission_keeps_composer_editable_and_sendable() {
     app.press_key("f5").unwrap();
     app.press("label:Allow").unwrap();
     app.wait_for("label:Open System Settings").unwrap();
-    // No click to refocus the editor after the permission action.
+    app.press("label:Open System Settings").unwrap();
+    assert!(app.screen().enabled("label:Open System Settings").unwrap());
+    let focus = |app: &mut Headless, focused| {
+        use nsh_core::{
+            EventKind, EventPayload,
+            desktop::{WindowEvent, WindowState},
+        };
+        let root = app
+            .screen()
+            .commands()
+            .iter()
+            .find_map(|(id, command)| {
+                if let nsh_core::Command::Desktop(command) = command
+                    && let nsh_core::desktop::DesktopCommand::OpenWindow(open) = command.as_ref()
+                    && open.options.id == "main"
+                {
+                    Some(*id)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(nsh_core::ROOT_ID);
+        let mut state = WindowState::default();
+        state.focused = focused;
+        app.engine().control().dispatch_event(
+            root,
+            EventKind::Window,
+            EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+        );
+        assert!(app.settle());
+    };
+    focus(&mut app, false);
+    granted.store(true, Ordering::SeqCst);
+    assert!(app.screen().enabled("label:Open System Settings").unwrap());
+    focus(&mut app, true);
+    assert!(!app.screen().matches("label:Open System Settings").unwrap());
     app.press_key("x").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("text:submissions:1").unwrap();
     app.wait_for("text:hxello world draft").unwrap();
-    app.press("label:Open System Settings").unwrap();
-    assert!(!app.screen().matches("label:Open System Settings").unwrap());
     assert!(app.screen().enabled("label:Dictate a message").unwrap());
     let reached_recorder = |app: &Headless| {
         app.screen()
