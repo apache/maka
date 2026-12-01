@@ -32,6 +32,12 @@ test('tocLayoutMode picks docked on wide margins, compact only when left gutter 
   assert.equal(tocLayoutMode({ listWidth: 960, railInset: 44, terminal: true }).kind, 'hidden');
 });
 
+test('a left turn rail reserves its hit area before docking the chapter list', () => {
+  const mode = (listWidth) => tocLayoutMode({ listWidth, railInset: 44, leftRailInset: 44, terminal: false });
+  assert.deepEqual(mode(1400), { kind: 'docked', width: 220, left: 56 });
+  assert.equal(mode(1200).kind, 'compact');
+});
+
 test('pickViewedTurn selects the turn with largest visible overlap and preserves tie preference', () => {
   const turns = [
     { turnKey: 't1', top: -200, bottom: 120 },

@@ -25,7 +25,7 @@ import { SpecView, markdownExtensions } from './SpecView';
 import { ThemeCard } from './ThemeCard';
 import { ShimmerText } from './Loading';
 import { workerLabel, workerStatus, shownWorkers } from './botWorkerStatus';
-import type { ActiveWorker } from './botTranscriptCore';
+import { botPartPrefix, type ActiveWorker } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
 import { tr } from './locale';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
@@ -83,7 +83,7 @@ export function BotReply(props: {
                     const toc =
                       initialSeg.kind === 'markdown'
                         ? props.bindToc?.(
-                            `${message().sequence}:${initialSeg.key}`,
+                            `${botPartPrefix(message().sequence)}${initialSeg.key}`,
                             message().sequence * 1e9 + initialSeg.start,
                           )
                         : undefined;
