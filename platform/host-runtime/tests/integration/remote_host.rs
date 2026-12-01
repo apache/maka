@@ -135,6 +135,84 @@ async fn logs_host_with_store() -> (tempfile::TempDir, Arc<Host>, Configuration,
 }
 
 #[tokio::test]
+async fn paired_devices_survive_revision_changes_but_are_scoped_to_the_deployment() {
+    let (_dir, host, configuration, store) = logs_host_with_store().await;
+    let root = store.owned_root().unwrap();
+    let source = host.source().clone();
+    let peer = PeerId::new("paired-device".into()).unwrap();
+    host.grant_peer_access(peer.clone()).await.unwrap();
+
+    let next = store
+        .load_application(source.deployment)
+        .await
+        .unwrap()
+        .unwrap();
+    let (next, packages, _, _) = next.into_parts();
+    let next = store
+        .commit_application(
+            source.deployment,
+            source.revision,
+            next.input,
+            next.remote_exports,
+            packages,
+        )
+        .await
+        .unwrap();
+    assert_ne!(source.revision, next.revision);
+    host.shutdown().await.unwrap();
+    drop((host, store));
+
+    let store = Arc::new(
+        RootStore::open(root.clone(), ROOT_MIGRATIONS)
+            .await
+            .unwrap(),
+    );
+    let host = Host::open(
+        store.clone(),
+        next.deployment,
+        Default::default(),
+        None,
+        configuration.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(host.has_peer_access(&peer).await.unwrap());
+    let loaded = store
+        .load_application(next.deployment)
+        .await
+        .unwrap()
+        .unwrap();
+    let (loaded, packages, _, _) = loaded.into_parts();
+    let other_deployment = Uuid::new_v4();
+    store
+        .commit_application(
+            other_deployment,
+            0,
+            loaded.input,
+            loaded.remote_exports,
+            packages,
+        )
+        .await
+        .unwrap();
+    host.shutdown().await.unwrap();
+    drop((host, store));
+
+    let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+    let host = Host::open(
+        store,
+        other_deployment,
+        Default::default(),
+        None,
+        configuration,
+    )
+    .await
+    .unwrap();
+    assert!(!host.has_peer_access(&peer).await.unwrap());
+    assert!(host.list_peer_access().await.unwrap().is_empty());
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn host_opens_independent_supplied_channels() {
     let (dir, host, configuration) = logs_host().await;
     let pairing = host
@@ -589,21 +667,18 @@ async fn narrowing_publication_fences_old_peers_and_leaves_idempotent_configure_
     // that has not polled while the entire batch was published.
     assert_eq!(
         BTreeSet::from([revoked.try_recv().unwrap(), revoked.try_recv().unwrap()]),
-        BTreeSet::from([peer.clone(), other]),
+        BTreeSet::from([peer, other]),
     );
     assert!(matches!(
         revoked.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
-    assert!(
-        Client::connect_authenticated_peer(open.clone(), None)
-            .await
-            .is_err()
-    );
-
-    host.grant_peer_access(peer).await.unwrap();
+    let devices = Client::list_peer_access(&socket, host.epoch())
+        .await
+        .unwrap();
+    assert_eq!(devices.len(), 2);
     assert!(old_opener.open().await.is_err());
-    let mut fresh = Client::connect_authenticated_peer(open, None)
+    let mut fresh = Client::connect_authenticated_peer(open.clone(), None)
         .await
         .unwrap();
     let mut removed_method = read_call(&fresh).await.unwrap();
@@ -613,7 +688,7 @@ async fn narrowing_publication_fences_old_peers_and_leaves_idempotent_configure_
     );
 
     owner
-        .configure(source, configuration, narrowed)
+        .configure(source.clone(), configuration.clone(), narrowed.clone())
         .await
         .unwrap();
     fresh.refresh().await.unwrap();
@@ -624,6 +699,16 @@ async fn narrowing_publication_fences_old_peers_and_leaves_idempotent_configure_
 
     drop((old, duplicate, other_anchor));
     fresh.close().await.unwrap();
+    owner
+        .configure(source, narrowed, configuration)
+        .await
+        .unwrap();
+    let mut restored = Client::connect_authenticated_peer(open, None)
+        .await
+        .unwrap();
+    finish_log_read(read_call(&restored).await.unwrap()).await;
+    restored.close().await.unwrap();
+
     owner.close().await.unwrap();
     cancel.cancel();
     wait_for_server(server).await;
@@ -914,7 +999,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         );
     }
     assert!(
-        Client::connect_authenticated_peer(outsider, None)
+        Client::connect_authenticated_peer(outsider.clone(), None)
             .await
             .is_err()
     );
@@ -1017,7 +1102,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         .await
         .unwrap();
     assert!(
-        Client::redeem_peer_pairing(open.clone(), blocked_secret.clone(), None, &root_id)
+        Client::redeem_peer_pairing(outsider.clone(), blocked_secret.clone(), None, &root_id)
             .await
             .is_err()
     );
@@ -1026,10 +1111,14 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         .await
         .unwrap();
     assert!(
-        Client::redeem_peer_pairing(open.clone(), blocked_secret.clone(), None, &root_id)
+        Client::redeem_peer_pairing(outsider, blocked_secret.clone(), None, &root_id)
             .await
             .is_err()
     );
+
+    let devices = Client::list_peer_access(&socket, epoch).await.unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].peer_id, peer.as_str());
 
     for ttl in [0, u64::MAX] {
         assert!(prepare(None, Some(ttl)).await.is_err());
