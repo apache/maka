@@ -73,6 +73,7 @@ import {
   sidePaneRoom,
 } from './Workbench';
 import { createWorkbenchPlugins, type PanelRoute } from './plugins/context';
+import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { PluginPanel } from './plugins/PluginPanel';
 import { Toaster } from './Feedback';
 import { ConversationSkeleton, SidebarListSkeleton } from './Loading';
@@ -256,8 +257,9 @@ function App(
       assistant.set(null);
       launcherOpened.set(false);
     });
-  const closeLauncher = async (): Promise<boolean> => {
+  const closeLauncher = async (expectedSessionId?: string): Promise<boolean> => {
     const pane = assistant();
+    if (expectedSessionId !== undefined && pane?.id() !== expectedSessionId) return true;
     if (pane) {
       if (blocked()) return false;
       try {
@@ -267,6 +269,7 @@ function App(
         console.warn('Could not close the quick launcher conversation:', reason);
         return false;
       }
+      if (expectedSessionId !== undefined && assistant()?.id() !== expectedSessionId) return true;
     }
     launcherClosed();
     return true;
@@ -276,9 +279,56 @@ function App(
     id !== null && assistant()?.id() === id ? closeLauncher() : Promise.resolve(true);
   const openElsewhere = (id: string) =>
     sideFor(id) !== undefined || assistant()?.id() === id || sideCard()?.pane()?.id() === id;
-  const closeSideCard = async (): Promise<boolean> => {
+  const clearMainSession = async (expected: string): Promise<boolean> => {
+    if (selected() !== expected) return true;
+    if (!alive || blocked()) return false;
+    const owner = session();
+    try {
+      if (owner && !(await owner.leave())) return false;
+      if (selected() !== expected) return true;
+      if (!alive || blocked()) return false;
+      selected.set(null);
+      return true;
+    } catch (reason) {
+      console.warn('Could not clear the removed conversation:', reason);
+      return false;
+    }
+  };
+  const { flushSessionDraft, sessionRemoved, sessionChanged } = createPaneSessionCoordinator(() => [
+    {
+      sessionId: selected,
+      handle: session,
+      close: (expected) => clearMainSession(expected),
+    },
+    ...sides().map((pane) => ({
+      sessionId: pane.id,
+      handle: pane.handle,
+      close: (expected: string) => openSide(pane, null, expected),
+    })),
+    ...(sideCard()?.pane()
+      ? [
+          {
+            sessionId: sideCard()!.pane()!.id,
+            handle: sideCard()!.pane()!.handle,
+            close: (expected: string) => closeSideCard(expected),
+          },
+        ]
+      : []),
+    ...(assistant()
+      ? [
+          {
+            sessionId: assistant()!.id,
+            handle: assistant()!.handle,
+            close: (expected: string) => closeLauncher(expected),
+          },
+        ]
+      : []),
+    ...(roomWorkspace()?.agentPane ? [roomWorkspace()!.agentPane!()] : []),
+  ]);
+  const closeSideCard = async (expectedSessionId?: string): Promise<boolean> => {
     const card = sideCard();
     if (card === null) return true;
+    if (expectedSessionId !== undefined && card.pane()?.id() !== expectedSessionId) return true;
     try {
       const owner = card.pane()?.handle();
       if (owner && !(await owner.leave())) return false;
@@ -286,6 +336,8 @@ function App(
       console.warn('Could not close the side question:', reason);
       return false;
     }
+    if (expectedSessionId !== undefined && sideCard()?.pane()?.id() !== expectedSessionId)
+      return true;
     if (sideCard() === card) sideCard.set(null);
     return true;
   };
@@ -395,12 +447,19 @@ function App(
     const card = sideCard();
     if (card !== null && card.parent !== selected()) void closeSideCard();
   });
-  const openSide = async (pane: SidePane, id: string | null): Promise<boolean> => {
+  const openSide = async (
+    pane: SidePane,
+    id: string | null,
+    expectedCurrent?: string,
+  ): Promise<boolean> => {
+    if (expectedCurrent !== undefined && pane.id() !== expectedCurrent) return true;
     if (!alive || blocked() || !(await releaseAssistant(id))) return false;
     const original = pane.id();
+    if (expectedCurrent !== undefined && original !== expectedCurrent) return true;
     const owner = pane.handle();
     try {
       if (id !== original && owner && !(await owner.leave())) return false;
+      if (expectedCurrent !== undefined && pane.id() !== expectedCurrent) return true;
       const index = sides().indexOf(pane);
       if (
         !alive ||
@@ -579,6 +638,9 @@ function App(
           openSideQuestion,
           sideQuestionId: () => sideCard()?.pane()?.id() ?? null,
         }),
+    flushSessionDraft,
+    sessionRemoved,
+    sessionChanged,
   };
   const sidebarHover = createSidebarHover(
     () => !sidebarExpanded() && conversationPaneVisible() && !blocked(),
@@ -688,6 +750,9 @@ function App(
       closePane() {
         void openSide(pane, null);
       },
+      flushSessionDraft,
+      sessionRemoved,
+      sessionChanged,
     };
   }
   function assistantShell(pane: SidePane): ConversationShell {
@@ -849,6 +914,9 @@ function App(
             },
             openSettings: () => shell.openSettings(),
             modeSwitch,
+            flushSessionDraft,
+            sessionRemoved,
+            sessionChanged,
             attach: (handle) => {
               if (roomWorkspace() !== handle) roomWorkspace.set(handle);
             },
