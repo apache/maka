@@ -121,7 +121,7 @@ const COMPACT_CURRENCY_SYMBOLS: Record<string, string> = {
 function formatCompactBalance(
   amount: number,
   unit: string | undefined,
-  formatNumber: (value: number) => string = (value) => String(Math.round(value * 100) / 100),
+  formatNumber: (value: number) => string,
 ): string {
   const trimmed = unit?.trim() ?? '';
   const value = Math.abs(amount) >= 10 ? Math.sign(amount) * Math.round(Math.abs(amount)) : amount;

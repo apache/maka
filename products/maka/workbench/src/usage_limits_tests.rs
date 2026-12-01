@@ -160,7 +160,20 @@ fn usage_limits_grid_aligns_columns_and_spans_across_table_compact_and_terminal(
     assert!(c_burst.origin.y < c_burst_5h.origin.y);
     assert!(near(c_burst_5h.origin.y, c_disabled.origin.y, 1.5));
 
-    // Terminal grid: aligned columns without progress bar or pace markers.
+    // Localized compact popover with minWidth: 304 expands so long countdowns never overflow.
+    app.press("role:button[French compact]").unwrap();
+    app.wait_for("text:Hebdomadaire").unwrap();
+    let popover = bounds(&app, "id:compact-popover");
+    let fr_reset = app.screen().layout("text:/23.*59/").unwrap().unwrap();
+    assert!(!fr_reset.clipped);
+    assert!(
+        fr_reset.bounds.right().0 <= popover.right().0 + 0.5,
+        "French compact countdown overflowed popover: reset_right={}, popover_right={}",
+        fr_reset.bounds.right().0,
+        popover.right().0,
+    );
+
+    // Terminal grid: aligned columns + full-width summary rows (mixed and balance-only).
     let mut tui = start(Idiom::Terminal);
     tui.wait_for("text:Gemini Models").unwrap();
     let t_group = bounds(&tui, "text:Gemini Models");
@@ -171,6 +184,8 @@ fn usage_limits_grid_aligns_columns_and_spans_across_table_compact_and_terminal(
     let t_pct_20 = bounds(&tui, "text:20%");
     let t_burst = bounds(&tui, "text:Burst");
     let t_disabled = bounds(&tui, "text:Disabled");
+    let t_credits = bounds(&tui, "text:Purchased credits");
+    let t_balance = bounds(&tui, "text:-$12.5");
 
     assert!(near(t_group.origin.y, t_five_h.origin.y, 1.0));
     assert!(near(t_group.origin.y, t_pct_88.origin.y, 1.0));
@@ -181,6 +196,19 @@ fn usage_limits_grid_aligns_columns_and_spans_across_table_compact_and_terminal(
     assert!(near(t_weekly.origin.x, t_five_h.origin.x, 1.0));
     assert!(near(t_weekly.origin.y, t_pct_20.origin.y, 1.0));
     assert!(near(t_burst.origin.y, t_disabled.origin.y, 1.0));
+    assert!(near(t_credits.origin.y, t_balance.origin.y, 1.0));
+    assert!(t_credits.right() < t_balance.origin.x);
+
+    // Balance-only provider in terminal must not collapse into a 2-cell zero-width grid.
+    tui.press("role:button[Balance]").unwrap();
+    tui.wait_for("text:Purchased credits").unwrap();
+    let solo_credits = bounds(&tui, "text:Purchased credits");
+    let solo_balance = bounds(&tui, "text:-$12.5");
+    assert!(near(solo_credits.origin.y, solo_balance.origin.y, 1.0));
+    assert!(
+        solo_credits.size.width.0 >= 100.0 && solo_balance.size.width.0 >= 40.0,
+        "balance-only terminal row collapsed: credits={solo_credits:?}, balance={solo_balance:?}",
+    );
 }
 
 #[test]
@@ -198,12 +226,12 @@ fn settings_row_below_toggles_layout_aligns_with_label_and_keeps_tooltip_and_pre
     assert!(brand.center().y < expanded_row.center().y);
     assert!(near(group.origin.x, provider.origin.x, 1.5));
 
-    // Hovering a reset countdown inside the clickable row opens its tooltip while press still works.
+    // Hovering a reset countdown inside the clickable row opens its tooltip, and clicking it directly still activates the row.
     app.hover("text:in 2h").unwrap();
     app.fast_forward(Duration::from_millis(600)).unwrap();
     app.wait_for("text:/^Resets /").unwrap();
 
-    app.press("role:button[Provider]").unwrap();
+    app.press("text:in 2h").unwrap();
     app.wait_for("text:/Presses: 1$/").unwrap();
 
     // Toggling below -> undefined unmounts usage limits and shrinks back to single-row height.
@@ -222,6 +250,23 @@ fn settings_row_below_toggles_layout_aligns_with_label_and_keeps_tooltip_and_pre
     assert!(near(
         remounted_row.size.height,
         expanded_row.size.height,
+        1.5
+    ));
+
+    // SettingsSwitch toggling an internal <If> inside below preserves the Switch node and collapses/restores height.
+    let switch_id = app.screen().id("role:switch[Agent]").unwrap();
+    app.wait_for("text:Agent credits").unwrap();
+    let expanded_switch = bounds(&app, "id:agent-switch-row");
+    app.press("role:switch[Agent]").unwrap();
+    assert!(!app.screen().matches("text:Agent credits").unwrap());
+    assert_eq!(app.screen().id("role:switch[Agent]").unwrap(), switch_id);
+    assert!(bounds(&app, "id:agent-switch-row").size.height < expanded_switch.size.height);
+    app.press("role:switch[Agent]").unwrap();
+    app.wait_for("text:Agent credits").unwrap();
+    assert_eq!(app.screen().id("role:switch[Agent]").unwrap(), switch_id);
+    assert!(near(
+        bounds(&app, "id:agent-switch-row").size.height,
+        expanded_switch.size.height,
         1.5
     ));
 }
@@ -254,6 +299,14 @@ fn usage_limits_clock_updates_countdown_and_long_period_pace_across_lifecycle_an
     app.fast_forward(Duration::from_secs(60)).unwrap();
     app.wait_for("text:Soon").unwrap();
     app.wait_for("text:/^Timers: 0 /").unwrap();
+
+    // Refreshing limits while already unticked (false -> false) still syncs the clock so recently expired windows show Soon without a stale pace marker.
+    app.fast_forward(Duration::from_secs(5 * 60)).unwrap();
+    app.press("role:button[Stale]").unwrap();
+    app.wait_for("text:Cached").unwrap();
+    app.wait_for("text:Soon").unwrap();
+    app.wait_for("text:/^Timers: 0 /").unwrap();
+    assert!(!app.screen().matches("id:usage-pace-marker").unwrap());
 
     // Long window (30d period, 10d until reset): desktop keeps ticking to move the pace marker.
     app.press("role:button[Long]").unwrap();

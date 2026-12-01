@@ -139,11 +139,13 @@ export function ExternalAgentSection(props: {
                     </If>
                   }
                   below={
-                    runtime().enabled && runtime().usageLimits
+                    runtime().usageLimits
                       ? () => (
-                          <UsageLimits
-                            target={() => ({ kind: 'external', runtime: runtime().id })}
-                          />
+                          <If when={runtime().enabled}>
+                            <UsageLimits
+                              target={() => ({ kind: 'external', runtime: runtime().id })}
+                            />
+                          </If>
                         )
                       : undefined
                   }

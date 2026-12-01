@@ -104,7 +104,7 @@ function ComposerUsagePopover(props: {
       margin={8}
       popupStyle={{
         ...floatingStyle(),
-        width: 304,
+        minWidth: 304,
         padding: 12,
         gap: 10,
       }}

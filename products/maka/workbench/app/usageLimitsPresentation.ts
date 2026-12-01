@@ -171,8 +171,9 @@ function buildTableColumns(
   hasResetColumn: boolean,
 ): string[] {
   if (mode === 'terminal') {
-    const count = (groupedInline ? 2 : 1) + 1 + (hasResetColumn ? 1 : 0);
-    return Array<string>(count).fill('max-content');
+    // Trailing 1fr track lets gridColumn: 1 / -1 summary/quantity rows span container width in terminal_layout.
+    const fixed = (groupedInline ? 2 : 1) + (hasResetColumn ? 1 : 0);
+    return [...Array<string>(fixed).fill('max-content'), 'minmax(0, 1fr)'];
   }
   if (!hasWindow) {
     return groupedInline
@@ -182,7 +183,7 @@ function buildTableColumns(
   const bar = mode === 'compact' ? 'minmax(48px, 1fr)' : `minmax(48px, ${USAGE_BAR_MAX_WIDTH}px)`;
   const tracks = groupedInline
     ? ['max-content', 'max-content', bar, 'max-content']
-    : ['max-content', bar, 'max-content'];
+    : [mode === 'compact' ? 'minmax(0, max-content)' : 'max-content', bar, 'max-content'];
   if (hasResetColumn) tracks.push('max-content');
   return tracks;
 }

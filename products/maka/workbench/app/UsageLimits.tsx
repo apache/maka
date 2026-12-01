@@ -69,14 +69,15 @@ let minuteClockSubscribers = 0;
 let minuteClockTimer: ReturnType<typeof setInterval> | undefined;
 
 function useMinuteClock(limits: () => UsageLimit[], includePace: boolean) {
-  const ticking = computed(() =>
-    needsUsageClockTick(limits(), Math.max(sharedMinuteClock(), Date.now()), includePace),
-  );
   effect(() => {
+    limits();
     if (lifecycle() !== 'active') return;
     const now = Date.now();
     if (now !== untracked(sharedMinuteClock)) sharedMinuteClock.set(now);
-    if (!ticking()) return;
+  });
+  const ticking = computed(() => needsUsageClockTick(limits(), sharedMinuteClock(), includePace));
+  effect(() => {
+    if (lifecycle() !== 'active' || !ticking()) return;
     if (minuteClockSubscribers++ === 0) {
       minuteClockTimer = setInterval(() => sharedMinuteClock.set(Date.now()), 60_000);
     }
@@ -228,7 +229,7 @@ export function UsageLimits(props: { target: () => UsageTarget }) {
   };
   const terminal = platform.idiom === 'terminal';
   return (
-    <If when={usage() !== null} else={<UsageLimitsSkeleton label={tr('Loading usage limits…')} />}>
+    <If when={usage() !== null} else={<UsageLimitsSkeleton />}>
       <If when={Boolean(message()) || limits().length > 0}>
         <View style={{ gap: terminal ? 0 : 6, marginTop: terminal ? 0 : 8 }}>
           <If when={message()}>
@@ -251,12 +252,11 @@ const numericRight = {
 export const usageToneColor = (tone: UsageTone | undefined) =>
   tone === 'danger' ? C.danger : tone === 'warning' ? C.warning : C.secondary;
 
-function UsageLimitsSkeleton(props?: { rows?: number; label?: string }) {
-  const rows = Array.from({ length: props?.rows ?? 2 }, (_, index) => index);
+function UsageLimitsSkeleton() {
   return (
     <SkeletonGroup
       delay={0}
-      label={props?.label ?? tr('Loading usage limits…')}
+      label={tr('Loading usage limits…')}
       style={{
         display: 'grid',
         gridTemplateColumns: `84px minmax(48px, ${USAGE_BAR_MAX_WIDTH}px) 32px 54px`,
@@ -267,7 +267,7 @@ function UsageLimitsSkeleton(props?: { rows?: number; label?: string }) {
         marginTop: 8,
       }}
     >
-      {rows.map((index) => (
+      {[0, 1].map((index) => (
         <>
           <View style={{ height: 16, justifyContent: 'center' }}>
             <SkeletonBlock width={index === 0 ? 84 : 56} height={11} radius={3} />
@@ -500,7 +500,7 @@ export function UsageLimitsList(props: {
                                     : undefined,
                                 ...captionTextStyle,
                                 color: C.muted,
-                                textAlign: 'right',
+                                textAlign: terminal ? 'left' : 'right',
                               },
                               singleLine,
                             ]}
@@ -517,7 +517,14 @@ export function UsageLimitsList(props: {
                           />
                         </If>
                         <Text
-                          style={[{ ...numericRight, color: usageToneColor(tone()) }, singleLine]}
+                          style={[
+                            {
+                              ...numericRight,
+                              color: usageToneColor(tone()),
+                              textAlign: terminal && !layout().hasResetColumn ? 'left' : 'right',
+                            },
+                            singleLine,
+                          ]}
                         >
                           {`${formatDecimal(remaining(), 2)}%`}
                         </Text>
@@ -527,7 +534,14 @@ export function UsageLimitsList(props: {
                             tooltip={textTooltip(() =>
                               resetAt() !== null ? formatResetTooltip(resetAt()!) : undefined,
                             )}
-                            style={[{ ...numericRight, color: C.muted }, singleLine]}
+                            style={[
+                              {
+                                ...numericRight,
+                                color: C.muted,
+                                textAlign: terminal ? 'left' : 'right',
+                              },
+                              singleLine,
+                            ]}
                           >
                             {resetAt() !== null ? formatResetText(resetAt()!, clock()) : ''}
                           </Text>
@@ -547,7 +561,7 @@ export function UsageLimitsList(props: {
                       gridColumn: '1 / -1',
                       flexDirection: 'row',
                       alignItems: 'center',
-                      justifyContent: 'space-between',
+                      justifyContent: terminal ? 'flex-start' : 'space-between',
                       gap: columnGap(),
                       minWidth: 0,
                     }}
