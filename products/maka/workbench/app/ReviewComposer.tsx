@@ -34,8 +34,11 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import {
   type CodeLocation,
-  formatReviewBatch,
   formatReviewNote,
+  reviewBatchPayload,
+  reviewNoteToQuote,
+  reviewNotesToQuotes,
+  type ReviewPromptPayload,
   type GitHubReviewThread,
   type PendingPrComment,
   type ReviewNote,
@@ -728,7 +731,7 @@ export function ReviewBatchBar(props: {
   store: ReviewStore;
   canPrompt: boolean;
   onJumpToNote(note: ReviewNote): void;
-  onDeliver(text: string, mode: 'insert' | 'send'): boolean;
+  onDeliver(payload: ReviewPromptPayload, mode: 'insert' | 'send'): boolean;
 }) {
   const expanded = signal(false);
   const notes = () => props.store.notes(props.sessionId);
@@ -736,8 +739,7 @@ export function ReviewBatchBar(props: {
   const deliverAll = (mode: 'insert' | 'send') => {
     const list = notes();
     if (list.length === 0) return;
-    const formatted = formatReviewBatch(list);
-    if (props.onDeliver(formatted, mode)) {
+    if (props.onDeliver(reviewBatchPayload(list), mode)) {
       props.store.clearNotes(props.sessionId);
       expanded.set(false);
     }
@@ -1036,4 +1038,4 @@ export function SymbolLocationsDrawer(props: {
   );
 }
 
-export { formatReviewNote };
+export { formatReviewNote, reviewNoteToQuote, reviewNotesToQuotes };

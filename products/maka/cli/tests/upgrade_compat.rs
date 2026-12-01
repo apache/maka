@@ -163,6 +163,9 @@ struct CapsuleManifest {
     /// Capsules sealed before side questions existed have none.
     #[serde(default)]
     side_session_id: Option<String>,
+    /// Pre-upgrade annotated quote note persisted on `side_session_id` via `agent.send`.
+    #[serde(default)]
+    annotated_quote_note: Option<String>,
     room_id: String,
     room_pre_message: String,
     preset_id: String,
@@ -492,6 +495,20 @@ fn handle_model_request(body: &Value, mode: &MockMode) -> TurnPlan {
         return TurnPlan::new()
             .with_response_id("compat")
             .push_text("auxiliary ok")
+            .with_usage(Usage::new(120, 20))
+            .finish(FinishReason::Stop);
+    }
+
+    let last_user_text = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .map(|m| m["content"].to_string())
+        .unwrap_or_default();
+    if last_user_text.contains("<annotated_excerpt") {
+        return TurnPlan::new()
+            .with_response_id("compat")
+            .push_text("Annotated quote acknowledged.")
             .with_usage(Usage::new(120, 20))
             .finish(FinishReason::Stop);
     }
@@ -1596,6 +1613,29 @@ async fn produce_capsule(
         assert_eq!(side["kind"], "forked", "{side}");
         assert_eq!(side["session"]["branch"]["side"], true, "{side}");
         let side_session_id = side["session"]["id"].as_str().unwrap().to_owned();
+        let annotated_quote_note = format!("compat annotation note {nonce}");
+        let annotated_send = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": side_session_id,
+                "message": "",
+                "quotes": [{
+                    "text": format!("compat quoted excerpt {nonce}"),
+                    "note": annotated_quote_note
+                }]
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(annotated_send["kind"], "queued", "{annotated_send}");
+        wait_run_completed(
+            &client,
+            &side_session_id,
+            annotated_send["messageId"].as_str().unwrap(),
+        )
+        .await;
 
         // 4. Multi-participant Room + persisted message.
         let room = call(
@@ -1798,6 +1838,7 @@ async fn produce_capsule(
             keyed_message_id: Some(sent["messageId"].as_str().unwrap().to_owned()),
             forked_session_id,
             side_session_id: Some(side_session_id),
+            annotated_quote_note: Some(annotated_quote_note),
             room_id,
             room_pre_message,
             preset_id,
@@ -2372,6 +2413,79 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(first["role"], "user");
         assert_eq!(first["offset"], 0);
         assert!(first["position"]["sequence"].as_u64().unwrap() > pre_continuation_through);
+
+        // Verify pre-upgrade annotated quote survived cold migration on side_session_id.
+        if let (Some(side_id), Some(expected_note)) = (
+            manifest.side_session_id.as_deref(),
+            manifest.annotated_quote_note.as_deref(),
+        ) {
+            let side_history = call(
+                &client,
+                "agent",
+                "history",
+                json!({"sessionId": side_id, "position": {"kind": "tail"}}),
+                Attachments::new(),
+            )
+            .await;
+            let pre_chunks = side_history["chunks"].as_array().expect("side chunks");
+            let found_pre_note = pre_chunks.iter().any(|chunk| {
+                chunk["role"] == "user"
+                    && chunk["quotes"]
+                        .as_array()
+                        .is_some_and(|qs| qs.iter().any(|q| q["note"]["text"] == expected_note))
+            });
+            assert!(
+                found_pre_note,
+                "pre-upgrade annotated quote note missing after upgrade: {side_history}"
+            );
+        }
+
+        // Verify post-upgrade annotated quote send & history projection on forked_session_id.
+        let post_note = format!("post-upgrade annotation note {post_nonce}");
+        let post_excerpt = format!("post-upgrade quoted excerpt {post_nonce}");
+        let post_annotated = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": manifest.forked_session_id,
+                "message": "",
+                "quotes": [{
+                    "text": post_excerpt,
+                    "note": post_note
+                }]
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(post_annotated["kind"], "queued", "{post_annotated}");
+        wait_run_completed(
+            &client,
+            &manifest.forked_session_id,
+            post_annotated["messageId"].as_str().unwrap(),
+        )
+        .await;
+        let forked_history = call(
+            &client,
+            "agent",
+            "history",
+            json!({"sessionId": manifest.forked_session_id, "position": {"kind": "tail"}}),
+            Attachments::new(),
+        )
+        .await;
+        let forked_chunks = forked_history["chunks"].as_array().expect("forked chunks");
+        let found_post_note = forked_chunks.iter().any(|chunk| {
+            chunk["role"] == "user"
+                && chunk["quotes"].as_array().is_some_and(|qs| {
+                    qs.iter().any(|q| {
+                        q["text"] == post_excerpt && q["note"]["text"] == post_note
+                    })
+                })
+        });
+        assert!(
+            found_post_note,
+            "post-upgrade annotated quote missing from history projection: {forked_history}"
+        );
 
         let destination = dirs.workspace.join("post-upgrade-workspace");
         fs::create_dir_all(&destination).unwrap();

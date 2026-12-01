@@ -19,12 +19,17 @@
 
 import { mount, signal, Text, View, type JSX } from 'nsh';
 import type { ComposerSession } from '../../../../../packages/plugin-sdk/src/composer-view.js';
+import type { QuoteRef } from '../../../../../packages/plugin-sdk/src/index.js';
 import { StageFloatingComposer } from '../../app/StageFloatingComposer';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 
 mount(() => {
   installWorkbenchLocaleCatalog();
-  const quotes = signal([{ text: 'First selected passage' }, { text: 'Second selected passage' }]);
+  const quotes = signal<QuoteRef[]>([
+    { text: 'First selected passage' },
+    { text: 'Second selected passage' },
+  ]);
+  const focusedQuote = signal<number | null>(null);
   const sent = signal('');
   const session = {
     draft: () => '',
@@ -33,15 +38,31 @@ mount(() => {
     sendBlock: () => null,
     attachments: { files: () => [] },
     quotes,
-    removeQuote: (index: number) => quotes.set(quotes().filter((_, i) => i !== index)),
+    focusedQuote,
+    focusQuote: (index: number | null) => focusedQuote.set(index),
+    removeQuote: (index: number) => {
+      quotes.set(quotes().filter((_, i) => i !== index));
+      if (focusedQuote() === index) focusedQuote.set(null);
+    },
+    setQuoteNote: (index: number, note: string | null) =>
+      quotes.set(
+        quotes().map((item, i) => {
+          if (i !== index) return item;
+          const next = { ...item };
+          if (note && note.trim()) next.note = note;
+          else delete next.note;
+          return next;
+        }),
+      ),
     submit: ({ text }: { text: string }) => {
       sent.set(
         text +
           quotes()
-            .map((quote) => quote.text)
+            .map((quote) => (quote.note ? `${quote.text} [${quote.note}]` : quote.text))
             .join(', '),
       );
       quotes.set([]);
+      focusedQuote.set(null);
     },
   };
   return (

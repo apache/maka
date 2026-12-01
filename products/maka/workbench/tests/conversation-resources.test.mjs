@@ -74,6 +74,7 @@ const hooks = registerHooks({
   },
 });
 const { createResources } = await import(new URL('resources.ts', resourceRoot));
+const { createMessageSelection } = await import(new URL('messageSelection.ts', appRoot));
 const { signal } = await import(`data:text/javascript,${encodeURIComponent(native.nsh)}`);
 hooks.deregister();
 
@@ -250,9 +251,8 @@ test('window commands follow the focused pane and stop targeting a removed pane'
 });
 
 test('review navigation preserves workspace file:// anchors, history back/forward, and review batch formatting', async (t) => {
-  const { formatReviewBatch, extractLineIdentifiers } = await import(
-    new URL('reviewState.ts', appRoot)
-  );
+  const { formatReviewBatch, reviewBatchPayload, reviewNotesToQuotes, extractLineIdentifiers } =
+    await import(new URL('reviewState.ts', appRoot));
   globalThis.resourceScope = [];
   const sessions = signal(['A', 'B']);
   let allowSend = true;
@@ -341,6 +341,34 @@ test('review navigation preserves workspace file:// anchors, history back/forwar
   assert.equal(prompts.length, 1);
   assert.equal(prompts[0].mode, 'send');
 
+  // Structured review note delivery converts diff notes into QuoteRefs with labels and notes.
+  const structured = reviewNotesToQuotes([note]);
+  assert.deepEqual(structured, [
+    {
+      text: 'let lock = state.lock();\nio_work();',
+      label: 'src/lib.rs#L10-L12',
+      note: 'Move I/O outside the mutex guard.',
+    },
+  ]);
+  assert.equal(resources.deliverPrompt('A', { quotes: structured }, 'insert'), true);
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].mode, 'insert');
+  assert.deepEqual(prompts[1].quotes, structured);
+
+  // Indented code excerpts are dedented cleanly, and >16 review notes fall back to single batch text.
+  const indentedQuotes = reviewNotesToQuotes([
+    { ...note, excerpt: '        let x = 1;\n            let y = 2;' },
+  ]);
+  assert.equal(indentedQuotes[0].text, 'let x = 1;\n    let y = 2;');
+  const seventeen = Array.from({ length: 17 }, (_, i) => ({
+    ...note,
+    id: `n-${i}`,
+    comment: `Comment ${i}`,
+  }));
+  const overflowPayload = reviewBatchPayload(seventeen);
+  assert.equal(typeof overflowPayload, 'string');
+  assert.match(overflowPayload, /Comment 16/);
+
   // Nested triple-backtick excerpts expand outer fence to avoid breaking Markdown blocks.
   const mdNote = resources.reviewStore.upsertNote({
     sessionId: 'B',
@@ -365,6 +393,44 @@ test('review navigation preserves workspace file:// anchors, history back/forwar
     'repo',
     'Repository',
   ]);
+});
+
+test('messageSelection keeps floating toolbar alive across mouse-down selection clear and dismisses on scroll', async () => {
+  const cleanups = [];
+  const selection = createMessageSelection((fn) => cleanups.push(fn));
+  const bounds = { origin: { x: 100, y: 200 }, size: { width: 120, height: 20 } };
+
+  // While dragging, floating toolbar stays hidden.
+  selection.set('Selected text', 'markdown', { pageBounds: bounds, dragging: true });
+  assert.equal(selection.floating(), null);
+
+  // Settled selection exposes floating target.
+  selection.set('Selected text', 'markdown', { pageBounds: bounds, dragging: false });
+  assert.deepEqual(selection.floating(), { text: 'Selected text', pageBounds: bounds });
+
+  let delivered = null;
+  const press = selection.bindPress((passage) => {
+    delivered = passage;
+  });
+
+  // Native mouse-down on toolbar clears text selection immediately before onPressDown fires.
+  selection.set('', 'markdown');
+  assert.notEqual(selection.floating(), null, 'toolbar must stay mounted in the same turn');
+  press.onPressDown();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.notEqual(selection.floating(), null, 'held toolbar must stay mounted until mouse-up');
+  press.onPressUp();
+  press.onPress();
+  assert.equal(delivered, 'Selected text');
+  assert.equal(selection.floating(), null);
+
+  // Scrolling dismisses stale floating bar immediately.
+  selection.set('Another passage', 'markdown', { pageBounds: bounds, dragging: false });
+  assert.notEqual(selection.floating(), null);
+  selection.dismissFloating();
+  assert.equal(selection.floating(), null);
+
+  for (const fn of cleanups) fn();
 });
 
 test('patch line bijection, viewed digest invalidation, and GitHub PR review state', async (t) => {

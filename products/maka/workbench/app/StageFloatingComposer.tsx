@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { signal, Text, View, windowSize, type JSX } from 'nsh';
+import { effect, signal, Text, View, windowSize, type JSX } from 'nsh';
 import { Button, Input } from 'nsh/base';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
@@ -57,6 +57,9 @@ export function StageFloatingComposer(props: {
   const expanded = signal(false);
   const minimized = signal(false);
   const inputHeight = signal(20);
+  effect(() => {
+    if (props.session()?.focusedQuote?.() != null) minimized.set(false);
+  });
 
   const running = () => (props.session()?.run() ?? null) !== null;
   const draft = () => props.session()?.draft() ?? '';
@@ -217,7 +220,11 @@ export function StageFloatingComposer(props: {
 
       <If when={!minimized() && (props.session()?.quotes().length ?? 0) > 0}>
         <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>
-          <DraftQuotes owner={props.session()!} focusEditor={() => followupInput?.focus()} />
+          <DraftQuotes
+            owner={props.session()!}
+            focusEditor={() => followupInput?.focus()}
+            send={send}
+          />
         </View>
       </If>
 

@@ -167,6 +167,10 @@ pub struct TextSelectionEvent {
     /// is in a list item, as of the event. Before [`Self::anchor`] in the
     /// list when the user selected backward.
     pub focus: Option<TextSelectionEndpoint>,
+    /// True while a pointer drag is still extending the selection; flips to
+    /// false once the pointer goes up so overlays anchored at
+    /// [`Self::page_bounds`] can appear without flickering mid-drag.
+    pub dragging: bool,
 }
 
 /// One end of a selection across a list's items
@@ -618,6 +622,7 @@ pub(crate) fn selected_text(p: &EventPayload) -> Option<Cow<'_, TextSelectionEve
         page_bounds: optional_bounds("pageBounds"),
         anchor: endpoint(anchor),
         focus: endpoint(focus),
+        dragging: flag(p, "dragging"),
     }))
 }
 

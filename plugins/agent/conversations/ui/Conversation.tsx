@@ -26,7 +26,9 @@ import {
 import { createTrajectoryRequests } from './trajectoryRequests';
 import {
   DRAFT_QUOTE_LIMIT,
-  appendDraftQuote,
+  appendDistinctDraftQuotes,
+  updateDraftQuoteNote,
+  upsertDraftQuote,
   confirmAfterProjectMcp,
   mergeRestoredIntoHeldDraft,
   restoredDraftQuotes,
@@ -233,11 +235,6 @@ import {
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { SideQuestionRequest } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
-  clearGathered,
-  dropGathered,
-  type GatheredPassage,
-  gatheredPassages,
-  gatherPassage,
   sideAnchor,
   sideQuestionsAt,
   sideTitle,
@@ -250,7 +247,7 @@ import { InlineSections, MarkdownToc } from '../../../../products/maka/workbench
 import { createTurnToc } from '../../../../products/maka/workbench/app/turnToc';
 import { compactTranscriptSize } from '../../../../products/maka/workbench/app/QuickBar';
 import { FinalActions } from '../../../../products/maka/workbench/app/FinalActions';
-import { SideNotes, SideQuoteTray } from '../../../../products/maka/workbench/app/SideQuestionCard';
+import { SideNotes } from '../../../../products/maka/workbench/app/SideQuestionCard';
 import {
   MessageEdit,
   MessageEditor,
@@ -356,7 +353,8 @@ export type ConversationHandle = Omit<
 > & {
   inspectorInset(): number;
   attachments: AttachmentDraft;
-  sendExternalPrompt(text: string): boolean;
+  sendExternalPrompt(input: string | { text?: string; quotes?: QuoteRef[] }): boolean;
+  addDraftQuotes(quotes: readonly QuoteRef[]): boolean;
   goal: ReturnType<typeof createSessionGoal>;
   modelDetails(): ModelDetails;
   permissions: ReturnType<typeof createSessionPermissions>;
@@ -647,6 +645,8 @@ export function Conversation(props: ConversationProps) {
   const attachmentMetadataReads = new Set<string>();
   const draft = signal('');
   const quotes = signal<QuoteRef[]>([]);
+  const focusedQuote = signal<number | null>(null);
+  const selectionScrollTick = signal(0);
   const draftReady = signal(false);
   const savingFailed = signal(false);
   const unresolved = signal<SendOperation[]>([]);
@@ -1170,12 +1170,27 @@ export function Conversation(props: ConversationProps) {
       rows().findIndex((row) => row.position && sameHistoryRow(row.position, position));
     return positions.reduce((best, next) => (at(best) >= at(next) ? best : next));
   };
-  const askAbout = (position: HistoryRowAddress, passages: readonly GatheredPassage[]) =>
+  const positionOfQuote = (quote: QuoteRef): HistoryRowAddress | null => {
+    const list = rows();
+    if (quote.sourceMessageId) {
+      const match = list.find((row) => row.position && row.messageId === quote.sourceMessageId);
+      if (match?.position) return match.position;
+    }
+    if (quote.sourceTurnId) {
+      const match = list.findLast(
+        (row) => row.position && row.field === 'body' && row.turnId === quote.sourceTurnId,
+      );
+      if (match?.position) return match.position;
+    }
+    return null;
+  };
+  const latestRowPosition = (): HistoryRowAddress | null =>
+    rows().findLast((row) => row.position && row.field === 'body')?.position ?? null;
+  // Side questions copy the selected/draft quotes without clearing the main draft,
+  // so edits made while the side card is open or a cancelled card never lose user notes.
+  const askAbout = (position: HistoryRowAddress, sidePassages: readonly QuoteRef[]) =>
     props.askBeside!({
-      quotes: passages.map((passage) => ({
-        text: passage.text,
-        ...(passage.turnId ? { sourceTurnId: passage.turnId } : {}),
-      })),
+      quotes: sidePassages,
       ask: async (question) => {
         const observed = await host.query('agent', 'observe', { sessionId });
         const forked = await props.control('fork', {
@@ -1190,11 +1205,13 @@ export function Conversation(props: ConversationProps) {
           throw new UiError('Conversation creation rejected: {reason}', {
             reason: forked.reason ?? forked.kind,
           });
-        clearGathered(sessionId);
         sideQuotes.set(
           new Map(sideQuotes()).set(
             forked.session.id,
-            passages.map((passage) => ({ text: passage.text, turnId: passage.turnId })),
+            sidePassages.map((quote) => ({
+              text: quote.text,
+              turnId: quote.sourceTurnId ?? undefined,
+            })),
           ),
         );
         sideQuestions.set([
@@ -1217,25 +1234,40 @@ export function Conversation(props: ConversationProps) {
     props.askBeside && !props.side
       ? {
           ask: (row: Row, passage: string | null) => {
-            if (!row.position) return;
-            const here = passage
-              ? [{ position: row.position, turnId: row.turnId, text: passage }]
-              : [];
-            const passages = [...gatheredPassages(sessionId), ...here];
-            askAbout(latestOf([row.position, ...passages.map((item) => item.position)]), passages);
-          },
-          gather: (row: Row, passage: string) => {
-            if (row.position)
-              gatherPassage(sessionId, {
-                position: row.position,
-                turnId: row.turnId,
+            if (!row.position) return false;
+            const currentQuotes = quotes();
+            let combined = currentQuotes;
+            if (passage && passage.trim()) {
+              const here: QuoteRef = {
                 text: passage,
-              });
+                ...(row.messageId ? { sourceMessageId: row.messageId } : {}),
+                ...(row.turnId ? { sourceTurnId: row.turnId } : {}),
+              };
+              const merged = upsertDraftQuote(currentQuotes, here, []);
+              if (!merged) {
+                notice.set(tr('Too many quotes'));
+                return false;
+              }
+              combined = merged.quotes;
+            }
+            const positions = [
+              row.position,
+              ...combined
+                .map(positionOfQuote)
+                .filter((pos): pos is HistoryRowAddress => pos !== null),
+            ];
+            askAbout(latestOf(positions), combined);
+            return true;
           },
-          askGathered: () => {
-            const passages = gatheredPassages(sessionId);
-            if (passages.length > 0)
-              askAbout(latestOf(passages.map((item) => item.position)), passages);
+          askDraftQuotes: () => {
+            const currentQuotes = quotes();
+            if (currentQuotes.length === 0) return;
+            const positions = currentQuotes
+              .map(positionOfQuote)
+              .filter((pos): pos is HistoryRowAddress => pos !== null);
+            const fallback = latestRowPosition();
+            const anchor = positions.length > 0 ? latestOf(positions) : fallback;
+            if (anchor) askAbout(anchor, currentQuotes);
           },
           asked: (position: HistoryRowAddress) => sideQuestionsAt(sideQuestions(), position),
           // A side question marks the reply it was asked beside, and each
@@ -3445,7 +3477,31 @@ export function Conversation(props: ConversationProps) {
   };
   const quoteDraft = (quote: QuoteRef) => {
     if (!draftReady() || savingFailed() || !quote.text.trim()) return false;
-    const next = appendDraftQuote(quotes(), quote, restoringQuotes);
+    const result = upsertDraftQuote(quotes(), quote, restoringQuotes);
+    if (!result) {
+      notice.set(tr('Too many quotes'));
+      return false;
+    }
+    quotes.set(result.quotes);
+    changeDraft(draft());
+    props.focusComposer();
+    return true;
+  };
+  const commentDraft = (quote: QuoteRef) => {
+    if (!draftReady() || savingFailed() || !quote.text.trim()) return false;
+    const result = upsertDraftQuote(quotes(), quote, restoringQuotes);
+    if (!result) {
+      notice.set(tr('Too many quotes'));
+      return false;
+    }
+    quotes.set(result.quotes);
+    changeDraft(draft());
+    focusedQuote.set(result.index);
+    return true;
+  };
+  const addDraftQuotes = (incoming: readonly QuoteRef[]) => {
+    if (!draftReady() || savingFailed() || incoming.length === 0) return false;
+    const next = appendDistinctDraftQuotes(quotes(), incoming, restoringQuotes);
     if (!next) {
       notice.set(tr('Too many quotes'));
       return false;
@@ -3454,6 +3510,18 @@ export function Conversation(props: ConversationProps) {
     changeDraft(draft());
     props.focusComposer();
     return true;
+  };
+  const setQuoteNote = (index: number, note: string | null) => {
+    if (!draftReady() || savingFailed()) return;
+    const current = quotes();
+    const updated = updateDraftQuoteNote(current, index, note, restoringQuotes);
+    if (!updated) {
+      notice.set(tr('Too many quotes'));
+      return;
+    }
+    if (updated === current) return;
+    quotes.set(updated);
+    changeDraft(draft());
   };
   // Save edits held while a send was being reserved.
   const releaseHeld = () => {
@@ -4531,8 +4599,16 @@ export function Conversation(props: ConversationProps) {
       return;
     void send(text, expectedBackend, false, delivery);
   };
-  const sendExternalPrompt = (text: string): boolean => {
-    if (!alive || !text.trim()) return false;
+  const sendExternalPrompt = (input: string | { text?: string; quotes?: QuoteRef[] }): boolean => {
+    const text = typeof input === 'string' ? input : (input.text ?? '');
+    const externalQuotes = (typeof input === 'string' ? [] : (input.quotes ?? [])).filter((q) =>
+      q.text.trim(),
+    );
+    if (!alive || (!text.trim() && externalQuotes.length === 0)) return false;
+    if (externalQuotes.length > 16) {
+      notice.set(tr('Too many quotes'));
+      return false;
+    }
     if (sendBlock()) {
       notice.set(
         uiMessage(
@@ -4557,7 +4633,7 @@ export function Conversation(props: ConversationProps) {
     };
     const externalEdit: ComposerDraftEdit = {
       text,
-      quotes: [],
+      quotes: externalQuotes,
       attachments: [],
       settledUploads: [],
     };
@@ -4807,8 +4883,16 @@ export function Conversation(props: ConversationProps) {
     removeQuote(index) {
       if (!draftReady() || savingFailed()) return;
       quotes.set(quotes().filter((_, i) => i !== index));
+      const focused = focusedQuote();
+      if (focused === index) focusedQuote.set(null);
+      else if (focused !== null && focused > index) focusedQuote.set(focused - 1);
       changeDraft(draft());
     },
+    setQuoteNote,
+    focusedQuote,
+    focusQuote: (index) => focusedQuote.set(index),
+    askSideWithQuotes: sideActions ? () => sideActions.askDraftQuotes() : undefined,
+    addDraftQuotes,
     attachments,
     previewImage: props.previewImage,
     editable: () => draftReady() && !savingFailed(),
@@ -5817,19 +5901,46 @@ export function Conversation(props: ConversationProps) {
                   return;
                 innerReader.set(key);
               }}
-              sideMarks={
-                sideActions
-                  ? (row) =>
-                      sideActions.marks(row).map(({ item, quotes }) => ({
-                        id: item.id as string,
-                        title: item.title as string,
-                        quotes,
-                        open: sideActions.shown() === item.id,
-                      }))
-                  : undefined
-              }
-              openSide={sideActions?.open}
+              sideMarks={(row) => {
+                const sideList = sideActions
+                  ? sideActions.marks(row).map(({ item, quotes }) => ({
+                      id: item.id as string,
+                      title: item.title as string,
+                      quotes,
+                      open: sideActions.shown() === item.id,
+                    }))
+                  : [];
+                const draftList = quotes()
+                  .map((quote, index) => ({ quote, index }))
+                  .filter(({ quote }) =>
+                    quote.sourceMessageId
+                      ? row.messageId === quote.sourceMessageId
+                      : !!quote.sourceTurnId && row.turnId === quote.sourceTurnId,
+                  )
+                  .map(({ quote, index }) => ({
+                    id: `draft-quote:${index}`,
+                    title: quote.note ?? tr('Quoted passage'),
+                    quotes: [quote.text],
+                    open: focusedQuote() === index,
+                  }));
+                return [...sideList, ...draftList];
+              }}
+              openSide={(id) => {
+                if (id.startsWith('draft-quote:')) {
+                  const idx = Number(id.slice('draft-quote:'.length));
+                  if (Number.isInteger(idx) && idx >= 0 && idx < quotes().length) {
+                    focusedQuote.set(idx);
+                  }
+                  return;
+                }
+                sideActions?.open(id);
+              }}
               quoteMessage={quoteDraft}
+              commentMessage={commentDraft}
+              askSelection={
+                sideActions ? (row, passage) => sideActions.ask(row, passage) : undefined
+              }
+              scrollTick={selectionScrollTick}
               replyNotes={
                 sideActions
                   ? (row, marked) => (
@@ -5866,6 +5977,7 @@ export function Conversation(props: ConversationProps) {
                   menu={menu}
                   selection={selection}
                   quote={quoteDraft}
+                  comment={commentDraft}
                   side={sideActions}
                   extra={
                     platform.idiom !== 'terminal' && props.edit ? (
@@ -5991,6 +6103,7 @@ export function Conversation(props: ConversationProps) {
           }}
           onScroll={(event) => {
             historyOffset = event.offset.y;
+            selectionScrollTick.set(selectionScrollTick() + 1);
             changedReadExposure();
           }}
           onViewableItemsChange={(event) => {
@@ -6353,6 +6466,7 @@ export function Conversation(props: ConversationProps) {
                   distance <= historyEndTolerance
                 )
                   innerReader.set(null);
+                selectionScrollTick.set(selectionScrollTick() + 1);
                 changedReadExposure();
                 turnToc.onScroll();
               }}
@@ -6455,18 +6569,6 @@ export function Conversation(props: ConversationProps) {
               </View>
             )}
           </Each>
-          <If when={sideActions !== undefined && gatheredPassages(sessionId).length > 0}>
-            <View style={{ paddingLeft: railInset() }}>
-              <View style={[readingColumn, { paddingRight: 16 }]}>
-                <SideQuoteTray
-                  quotes={() => gatheredPassages(sessionId).map((passage) => passage.text)}
-                  ask={() => sideActions?.askGathered()}
-                  remove={(index) => dropGathered(sessionId, index)}
-                  clear={() => clearGathered(sessionId)}
-                />
-              </View>
-            </View>
-          </If>
         </View>
         <Each
           of={selectedTrajectory() === null ? [] : [selectedTrajectory()!]}

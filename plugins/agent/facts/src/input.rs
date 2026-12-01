@@ -23,7 +23,7 @@ mod references;
 mod selections;
 mod sources;
 pub use references::{
-    CaptureTime, DirectoryReference, InlineReference, InlineReferenceKind, QuoteRef,
+    CaptureTime, DirectoryReference, InlineReference, InlineReferenceKind, QuoteNote, QuoteRef,
     SessionQuoteSource, SessionReference, SessionReferenceKind, extract_session_references,
     render_directory_references, render_quotes, render_session_references,
 };
@@ -145,6 +145,7 @@ impl MessageInput {
                     .chain(quote.source_message_id.as_deref())
                     .chain(quote.label.as_deref())
                     .chain(quote.source_turn_id.as_deref())
+                    .chain(quote.note.as_ref().map(QuoteNote::as_str))
                     .chain(quote.source.iter().flat_map(|source| {
                         [source.session_id.as_str(), source.session_name.as_str()]
                     }))

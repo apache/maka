@@ -165,8 +165,14 @@ export function MarkdownBody(props: {
 
   const body = (
     <View
+      ref={(node) => props.selection?.bindArea('markdown', node)}
       selectable={props.selectable ?? true}
-      onSelectionChange={(event: { text: string }) => props.selection?.set(event.text, 'markdown')}
+      onSelectionChange={(event) =>
+        props.selection?.set(event.text, 'markdown', {
+          pageBounds: event.pageBounds,
+          dragging: event.dragging,
+        })
+      }
     >
       <If
         when={props.text !== undefined || hasTextPrefix(props.row())}

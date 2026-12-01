@@ -421,6 +421,22 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_composer_annotates_quote_inline_and_sends_without_typed_text() {
+        let mut app = fixture("stage-quotes.tsx");
+        app.wait_for("text:First selected passage").unwrap();
+        app.press("role:button[Comment] >> nth=0").unwrap();
+        app.wait_for("label:Comment on quote").unwrap();
+        app.type_text("label:Comment on quote", "Tighten this invariant")
+            .unwrap();
+        app.press("role:button[Send message]").unwrap();
+        app.wait_for(
+            "text:Sent First selected passage [Tighten this invariant], Second selected passage",
+        )
+        .unwrap();
+        assert!(!app.screen().matches("role:button[Remove quote]").unwrap());
+    }
+
+    #[test]
     fn turn_usage_shows_coverage_for_each_partially_reported_field() {
         let mut app = headless_fixture(
             "tests/fixtures/turn-usage.tsx",
