@@ -80,43 +80,13 @@ fn start(idiom: Idiom) -> Headless {
 }
 
 fn bounds(app: &Headless, selector: &str) -> Bounds<Points> {
-    let id = app.screen().id(selector).unwrap();
-    app.screen()
-        .layout_nodes()
-        .into_iter()
-        .find(|node| node.id == id)
-        .unwrap()
-        .bounds
-}
-
-fn pace_marker_x(app: &Headless) -> f32 {
-    let markers: Vec<f32> = app
-        .screen()
-        .layout_nodes()
-        .into_iter()
-        .filter(|node| {
-            let w = node.bounds.size.width.0;
-            let h = node.bounds.size.height.0;
-            (w - 2.0).abs() < 0.5 && (h - 10.0).abs() < 0.5
-        })
-        .map(|node| node.bounds.origin.x.0)
-        .collect();
-    assert_eq!(
-        markers.len(),
-        1,
-        "expected exactly one pace marker: {markers:?}"
-    );
-    markers[0]
+    app.screen().layout(selector).unwrap().unwrap().bounds
 }
 
 fn near(a: Points, b: Points, tolerance: f32) -> bool {
     let av = a.0;
     let bv = b.0;
     (av - bv).abs() <= tolerance
-}
-
-fn right(b: Bounds<Points>) -> Points {
-    b.origin.x + b.size.width
 }
 
 #[test]
@@ -152,25 +122,25 @@ fn usage_limits_grid_aligns_columns_and_spans_across_table_compact_and_terminal(
     assert!(near(weekly.origin.y, pct_20.origin.y, 1.5));
     assert!(near(weekly.origin.y, reset_3d.origin.y, 1.5));
     assert!(near(weekly.origin.x, five_h.origin.x, 1.5));
-    assert!(near(right(pct_20), right(pct_88), 2.0));
-    assert!(near(right(reset_3d), right(reset_2h), 2.0));
+    assert!(near(pct_20.right(), pct_88.right(), 2.0));
+    assert!(near(reset_3d.right(), reset_2h.right(), 2.0));
 
     assert!(session.origin.y > weekly.origin.y);
     assert!(near(session.origin.y, pct_75.origin.y, 1.5));
     assert!(near(session.origin.x, group.origin.x, 1.5));
-    assert!(near(right(pct_75), right(pct_88), 2.0));
+    assert!(near(pct_75.right(), pct_88.right(), 2.0));
 
     assert!(burst.origin.y > session.origin.y);
     assert!(near(burst.origin.y, burst_5h.origin.y, 1.5));
     assert!(near(burst.origin.y, disabled.origin.y, 1.5));
     assert!(near(burst.origin.x, group.origin.x, 1.5));
     assert!(near(burst_5h.origin.x, five_h.origin.x, 1.5));
-    assert!(near(right(disabled), right(reset_2h), 2.0));
+    assert!(near(disabled.right(), reset_2h.right(), 2.0));
 
     assert!(credits.origin.y > burst.origin.y);
     assert!(near(credits.origin.y, balance.origin.y, 1.5));
     assert!(near(credits.origin.x, group.origin.x, 1.5));
-    assert!(near(right(balance), right(reset_2h), 2.0));
+    assert!(near(balance.right(), reset_2h.right(), 2.0));
 
     // Compact layout: group heading sits above its period rows; metrics stay aligned.
     app.press("role:button[Compact]").unwrap();
@@ -186,7 +156,7 @@ fn usage_limits_grid_aligns_columns_and_spans_across_table_compact_and_terminal(
 
     assert!(c_group.origin.y < c_five_h.origin.y);
     assert!(near(c_five_h.origin.x, c_weekly.origin.x, 1.5));
-    assert!(near(right(c_pct_20), right(c_pct_88), 2.0));
+    assert!(near(c_pct_20.right(), c_pct_88.right(), 2.0));
     assert!(c_burst.origin.y < c_burst_5h.origin.y);
     assert!(near(c_burst_5h.origin.y, c_disabled.origin.y, 1.5));
 
@@ -289,10 +259,10 @@ fn usage_limits_clock_updates_countdown_and_long_period_pace_across_lifecycle_an
     app.press("role:button[Long]").unwrap();
     app.wait_for("text:Monthly plan").unwrap();
     app.wait_for("text:/^Timers: 1 /").unwrap();
-    let initial_pace_x = pace_marker_x(&app);
+    let initial_pace_x = bounds(&app, "id:usage-pace-marker").origin.x.0;
 
     app.fast_forward(Duration::from_secs(3 * 86_400)).unwrap();
-    let later_pace_x = pace_marker_x(&app);
+    let later_pace_x = bounds(&app, "id:usage-pace-marker").origin.x.0;
     assert!(
         later_pace_x < initial_pace_x - 5.0,
         "expected pace marker to move left: before={initial_pace_x}, after={later_pace_x}"

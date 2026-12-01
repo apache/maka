@@ -107,7 +107,8 @@ mount(() => {
   const anchor = signal(Math.floor(Date.now() / 1000));
   const limits = () => scenarioLimits(scenario(), anchor());
 
-  const selectScenario = (next: Scenario) => {
+  const selectScenario = (next: Scenario, isCompact = false) => {
+    compact.set(isCompact);
     anchor.set(Math.floor(Date.now() / 1000));
     scenario.set(next);
   };
@@ -115,40 +116,13 @@ mount(() => {
   return (
     <View style={{ padding: 16, gap: 12 }}>
       <View style={{ flexDirection: 'row', gap: 8 }}>
-        <Button
-          id="mode-mixed"
-          onPress={() => {
-            compact.set(false);
-            selectScenario('mixed');
-          }}
-        >
-          <Text>Mixed</Text>
-        </Button>
-        <Button
-          id="mode-compact"
-          onPress={() => {
-            compact.set(true);
-            selectScenario('mixed');
-          }}
-        >
+        <Button onPress={() => selectScenario('mixed', true)}>
           <Text>Compact</Text>
         </Button>
-        <Button
-          id="mode-short"
-          onPress={() => {
-            compact.set(false);
-            selectScenario('short');
-          }}
-        >
+        <Button onPress={() => selectScenario('short')}>
           <Text>Short</Text>
         </Button>
-        <Button
-          id="mode-long"
-          onPress={() => {
-            compact.set(false);
-            selectScenario('long');
-          }}
-        >
+        <Button onPress={() => selectScenario('long')}>
           <Text>Long</Text>
         </Button>
         <Button onPress={() => showBelow.set(!showBelow())}>

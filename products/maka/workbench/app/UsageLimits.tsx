@@ -64,23 +64,21 @@ const DURATION_UNITS = [
   ['second', 1],
 ] as const;
 
-const createMinuteClock = () => signal(Date.now());
-let sharedMinuteClock: ReturnType<typeof createMinuteClock> | undefined;
+const sharedMinuteClock = signal(Date.now());
 let minuteClockSubscribers = 0;
 let minuteClockTimer: ReturnType<typeof setInterval> | undefined;
 
 function useMinuteClock(limits: () => UsageLimit[], includePace: boolean) {
-  const clock = (sharedMinuteClock ??= createMinuteClock());
   const ticking = computed(() =>
-    needsUsageClockTick(limits(), Math.max(clock(), Date.now()), { includePace }),
+    needsUsageClockTick(limits(), Math.max(sharedMinuteClock(), Date.now()), includePace),
   );
   effect(() => {
     if (lifecycle() !== 'active') return;
     const now = Date.now();
-    if (now !== untracked(clock)) clock.set(now);
+    if (now !== untracked(sharedMinuteClock)) sharedMinuteClock.set(now);
     if (!ticking()) return;
     if (minuteClockSubscribers++ === 0) {
-      minuteClockTimer = setInterval(() => clock.set(Date.now()), 60_000);
+      minuteClockTimer = setInterval(() => sharedMinuteClock.set(Date.now()), 60_000);
     }
     cleanup(() => {
       if (--minuteClockSubscribers === 0 && minuteClockTimer !== undefined) {
@@ -89,7 +87,7 @@ function useMinuteClock(limits: () => UsageLimit[], includePace: boolean) {
       }
     });
   });
-  return clock;
+  return sharedMinuteClock;
 }
 
 function formatUnitDuration(seconds: number) {
@@ -305,6 +303,7 @@ function UsageBar(props: {
       </View>
       <If when={props.pace() !== null}>
         <View
+          testID="usage-pace-marker"
           style={[
             {
               position: 'absolute',

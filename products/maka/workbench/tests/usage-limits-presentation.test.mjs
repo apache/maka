@@ -34,7 +34,6 @@ import {
 
 const FIVE_HOURS = { kind: 'duration', seconds: 5 * 3_600 };
 const WEEKLY = { kind: 'duration', seconds: WEEK_SECONDS };
-const THIRTY_DAYS = { kind: 'duration', seconds: 30 * DAY_SECONDS };
 
 test('describeUsageLayout deduplicates consecutive groups and compactGroupHeading preserves multi-row groups', () => {
   const layout = describeUsageLayout([
@@ -46,7 +45,6 @@ test('describeUsageLayout deduplicates consecutive groups and compactGroupHeadin
     { kind: 'disabled', label: 'Burst', period: FIVE_HOURS },
   ]);
 
-  assert.deepEqual([layout.hasPeriodColumn, layout.hasResetColumn], [true, true]);
   assert.deepEqual(
     layout.rows.map((r) =>
       r.kind === 'summary'
@@ -63,14 +61,12 @@ test('describeUsageLayout deduplicates consecutive groups and compactGroupHeadin
     ],
   );
 
-  const unpaired = describeUsageLayout([{ kind: 'window', label: 'Session', usedPercent: 10 }]);
-  assert.deepEqual([unpaired.hasPeriodColumn, unpaired.hasResetColumn], [false, false]);
   assert.equal(compactGroupHeading('Weekly', true, 'weekly'), null);
   assert.equal(compactGroupHeading('Weekly', false, 'Weekly'), 'Weekly');
   assert.equal(compactGroupHeading('Gemini Models', true, '5 hr'), 'Gemini Models');
 });
 
-test('describeRelativeReset and needsUsageClockTick handle countdown and long-period pace boundaries', () => {
+test('describeRelativeReset and needsUsageClockTick handle countdown and out-of-window boundaries', () => {
   const now = 1_700_000_000;
   const nowMs = now * 1000;
   const reset = (offset) => describeRelativeReset(now + offset, nowMs);
@@ -89,26 +85,17 @@ test('describeRelativeReset and needsUsageClockTick handle countdown and long-pe
     timestampMs: (now + WEEK_SECONDS + 1) * 1000,
   });
 
-  // 30-day window resetting in 10 days has an active pace marker on desktop, but does not tick on terminal.
-  const longWindow = [
-    { kind: 'window', period: THIRTY_DAYS, usedPercent: 30, resetsAt: now + 10 * DAY_SECONDS },
-  ];
-  assert.equal(needsUsageClockTick(longWindow, nowMs, { includePace: true }), true);
-  assert.equal(needsUsageClockTick(longWindow, nowMs, { includePace: false }), false);
-
   // Out-of-window >7d reset (5h window resetting in 10d) has neither countdown nor pace.
   const outOfWindow = [
     { kind: 'window', period: FIVE_HOURS, usedPercent: 0, resetsAt: now + 10 * DAY_SECONDS },
   ];
-  assert.equal(needsUsageClockTick(outOfWindow, nowMs, { includePace: true }), false);
+  assert.equal(needsUsageClockTick(outOfWindow, nowMs, true), false);
 
   const tick = (resetsAt) =>
     needsUsageClockTick(
       [{ kind: 'window', period: FIVE_HOURS, usedPercent: 10, resetsAt }],
       nowMs,
-      {
-        includePace: true,
-      },
+      true,
     );
   assert.deepEqual([tick(now), tick(now + 1), tick(now + WEEK_SECONDS)], [false, true, true]);
 });

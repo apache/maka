@@ -122,9 +122,8 @@ export function describeRelativeReset(resetsAtSeconds: number, nowMs: number): R
 export function needsUsageClockTick(
   limits: readonly UsageLimit[],
   nowMs: number,
-  options?: { includePace?: boolean },
+  includePace: boolean,
 ): boolean {
-  const includePace = options?.includePace ?? false;
   return limits.some((limit) => {
     if (limit.kind !== 'window' || limit.resetsAt == null) return false;
     const diff = limit.resetsAt - nowMs / 1000;
@@ -157,12 +156,9 @@ export type UsageRowLayout =
     };
 
 export interface UsageTableLayout {
-  mode: UsageLayoutMode;
   hasWindow: boolean;
-  hasPeriodColumn: boolean;
   hasResetColumn: boolean;
   groupedInline: boolean;
-  columns: readonly string[];
   gridTemplateColumns: string;
   disabledSpan: number;
   rows: UsageRowLayout[];
@@ -171,18 +167,13 @@ export interface UsageTableLayout {
 function buildTableColumns(
   mode: UsageLayoutMode,
   hasWindow: boolean,
-  hasPeriodColumn: boolean,
+  groupedInline: boolean,
   hasResetColumn: boolean,
 ): string[] {
   if (mode === 'terminal') {
-    const count = hasWindow
-      ? (hasPeriodColumn ? 2 : 1) + 1 + (hasResetColumn ? 1 : 0)
-      : hasPeriodColumn
-        ? 3
-        : 2;
+    const count = (groupedInline ? 2 : 1) + 1 + (hasResetColumn ? 1 : 0);
     return Array<string>(count).fill('max-content');
   }
-  const groupedInline = mode !== 'compact' && hasPeriodColumn;
   if (!hasWindow) {
     return groupedInline
       ? ['max-content', 'max-content', 'minmax(48px, 1fr)']
@@ -242,18 +233,12 @@ export function describeUsageLayout(
   }
 
   const groupedInline = mode !== 'compact' && hasPeriodColumn;
-  const columns = buildTableColumns(mode, hasWindow, hasPeriodColumn, hasResetColumn);
-  const disabledSpan = Math.max(
-    1,
-    (hasWindow ? (mode === 'terminal' ? 1 : 2) : 0) + (hasResetColumn ? 1 : 0),
-  );
+  const columns = buildTableColumns(mode, hasWindow, groupedInline, hasResetColumn);
+  const disabledSpan = columns.length - (groupedInline ? 2 : 1);
   return {
-    mode,
     hasWindow,
-    hasPeriodColumn,
     hasResetColumn,
     groupedInline,
-    columns,
     gridTemplateColumns: columns.join(' '),
     disabledSpan,
     rows,
