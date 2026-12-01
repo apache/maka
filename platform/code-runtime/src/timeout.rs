@@ -142,6 +142,15 @@ impl CellTimeoutBudget {
         }
     }
 
+    /// Remaining uncharged timeout budget for this evaluation.
+    pub fn remaining_budget(&self) -> Duration {
+        let state = self.clock.0.borrow();
+        let now = Instant::now();
+        let excluded = state.excluded_at(now).saturating_sub(self.excluded_before);
+        let charged = now.duration_since(self.started).saturating_sub(excluded);
+        self.budget.saturating_sub(charged)
+    }
+
     /// Check at settlement as well: a delayed watchdog cannot admit an
     /// over-budget result before its timer task gets scheduled.
     pub fn is_expired(&self) -> bool {

@@ -1776,6 +1776,11 @@ Object.defineProperty(globalThis, 'cua', {
         options: { ...(options?.visible === undefined ? {} : { visible: options.visible }) },
       });
     },
+    sleep: async (ms) => {
+      if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0)
+        throw new ErrorClass('sleep requires a finite non-negative number of milliseconds');
+      await sleep(Math.trunc(ms));
+    },
     rewriteDocumentation: async () => {
       reference = undefined;
       return documentation();
