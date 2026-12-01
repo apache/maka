@@ -29,10 +29,9 @@ import {
   type JSX,
 } from 'nsh';
 import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
-import { titleBar } from 'nsh/desktop';
 import { C, radius } from './ui';
 import { tr } from './locale';
-import { dialogTop, PANEL_INSET } from './chrome';
+import { cardTopInset, dialogTop, PANEL_INSET, windowDrag } from './chrome';
 import { WindowDialog } from './ModalDialog';
 
 const CELL = 8;
@@ -158,11 +157,7 @@ export function Workbench(props: {
     props.expanded() && canDockBrowser(props.previewShown() && !fullscreen(), cardWidth());
   const room = () => (fullscreen() ? 0 : sidePaneRoom(browser(), preview(), cardWidth()));
   const visibleSideCount = () => Math.min(room(), props.sides?.().length ?? 0);
-  const cardTop = () => {
-    const { height, right } = titleBar();
-    // At the window edge, the card starts below the native caption buttons.
-    return !preview() && visibleSideCount() === 0 && right > 0 ? Math.max(12, height - INSET) : 12;
-  };
+  const cardAtRight = () => !preview() && visibleSideCount() === 0;
   let unbindFullscreen: (() => void) | undefined;
   cleanup(() => unbindFullscreen?.());
   const panes = () => (
@@ -180,11 +175,14 @@ export function Workbench(props: {
                 style={{
                   width: sideCardWidth(),
                   minHeight: 0,
-                  paddingTop: cardTop(),
                   paddingRight: 12,
                   paddingBottom: 12,
                 }}
               >
+                <View
+                  desktop={cardAtRight() ? windowDrag : undefined}
+                  style={{ height: cardTopInset(cardAtRight()), flexShrink: 0 }}
+                />
                 {shown().render()}
               </View>
             )}
