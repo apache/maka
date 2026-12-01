@@ -54,6 +54,16 @@ export type BotTranscriptMessage = {
   turnId?: string;
 };
 
+export const botPartPrefix = (sequence: number) => `${sequence}:`;
+
+export function botOutlineSources(messages: readonly BotTranscriptMessage[]) {
+  return messages.map(({ sequence, text }) => ({
+    keyPrefix: botPartPrefix(sequence),
+    text,
+    streaming: false,
+  }));
+}
+
 /** The latest SendUser in transcript order supplies this turn's preview. */
 export function botTurnReply(messages: readonly BotTranscriptMessage[]): string | undefined {
   return messages.at(-1)?.text;
@@ -210,7 +220,7 @@ export function createBotTranscriptCore(
         changed();
         return;
       }
-      for (let reconnects = 0; alive; ) {
+      for (let reconnects = 0; alive;) {
         let opened: Awaited<ReturnType<Subscribe>> | null = null;
         try {
           opened = await host.subscribe('agent', 'watchBotOutbox', { limit: 0 });

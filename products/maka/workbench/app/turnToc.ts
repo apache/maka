@@ -120,7 +120,8 @@ export type TurnTocController = {
   onVisibleRowsChange(rowKeys: readonly string[]): void;
   onScroll(): void;
   onViewportChange(): void;
-  jumpTo(id: string): void;
+  itemsForTurn(turnKey: string): readonly TurnTocEntry[];
+  jumpTo(id: string, turnKey?: string | null): void;
   cancelPendingJump(): void;
 };
 
@@ -133,6 +134,7 @@ export function createTurnToc(opts: {
   readonly listWidth: () => number;
   readonly viewportHeight: () => number;
   readonly railInset: () => number;
+  readonly leftRailInset: () => number;
   readonly atBottom: () => boolean;
   readonly isTerminal: () => boolean;
   readonly rowTurnKey: (rowKey: string) => string | null;
@@ -174,9 +176,6 @@ export function createTurnToc(opts: {
   const bump = (sig: Signal<number>) => sig.set(sig() + 1);
 
   const setViewedTurn = (next: string | null) => {
-    if (next !== null && pendingJump && pendingJump.turnKey !== next) {
-      pendingJump = null;
-    }
     if (next !== viewedTurn()) {
       viewedTurn.set(next);
     }
@@ -233,6 +232,7 @@ export function createTurnToc(opts: {
     return tocLayoutMode({
       listWidth: opts.listWidth(),
       railInset: opts.railInset(),
+      leftRailInset: opts.leftRailInset(),
       terminal: opts.isTerminal(),
     });
   });
@@ -257,7 +257,7 @@ export function createTurnToc(opts: {
   };
 
   const needsOverlapMeasure = (): boolean => {
-    if (!opts.enabled() || mode().kind === 'hidden') return false;
+    if (!opts.enabled()) return false;
     const turns = visibleTurnKeys();
     return turns.length > 1 && turns.some(turnHasHeadings);
   };
@@ -413,18 +413,9 @@ export function createTurnToc(opts: {
     return true;
   };
 
-  let lastEntries: readonly TurnTocEntry[] = [];
-  const items = computed<readonly TurnTocEntry[]>(() => {
+  const itemsForTurn = (turnKey: string): readonly TurnTocEntry[] => {
     headingsRev();
-    if (!opts.enabled() || mode().kind === 'hidden') {
-      lastEntries = [];
-      return lastEntries;
-    }
-    const turnKey = viewedTurn();
-    if (!turnKey) {
-      lastEntries = [];
-      return lastEntries;
-    }
+    if (!opts.enabled()) return [];
     const entries: TurnTocEntry[] = [];
     for (const part of resolvedPartsForTurn(turnKey)) {
       for (const h of part.headings) {
@@ -438,6 +429,13 @@ export function createTurnToc(opts: {
         });
       }
     }
+    return entries;
+  };
+
+  let lastEntries: readonly TurnTocEntry[] = [];
+  const items = computed<readonly TurnTocEntry[]>(() => {
+    const key = viewedTurn();
+    const entries = key ? itemsForTurn(key) : [];
     if (sameEntries(lastEntries, entries)) return lastEntries;
     lastEntries = entries;
     return entries;
@@ -470,7 +468,7 @@ export function createTurnToc(opts: {
 
   const activeId = computed<string | null>(() => {
     visibleRev();
-    if (!shown()) return null;
+    if (!opts.enabled()) return null;
     const list = items();
     if (list.length === 0) return null;
     const turnKey = viewedTurn();
@@ -640,7 +638,7 @@ export function createTurnToc(opts: {
 
   const reconcileViewedTurn = () => {
     const turns = visibleTurnKeys();
-    if (!opts.enabled() || mode().kind === 'hidden' || turns.length === 0) {
+    if (!opts.enabled() || turns.length === 0) {
       measureEpoch += 1;
       setViewedTurn(null);
       return;
@@ -695,10 +693,10 @@ export function createTurnToc(opts: {
     tryResolvePendingJump(entry.rowKey);
   };
 
-  const jumpTo = (id: string) => {
-    const entry = items().find((item) => item.id === id);
+  const jumpTo = (id: string, turnKey = viewedTurn()) => {
+    if (!turnKey) return;
+    const entry = itemsForTurn(turnKey).find((item) => item.id === id);
     if (!entry) return;
-    const turnKey = viewedTurn();
     const epoch = ++jumpEpoch;
     opts.onBeforeJump();
     pendingJump = null;
@@ -742,6 +740,7 @@ export function createTurnToc(opts: {
     turnKey: viewedTurn,
     items,
     activeId,
+    itemsForTurn,
     shown,
     bindRow,
     onVisibleRowsChange,

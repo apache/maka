@@ -21,6 +21,8 @@ import type { HistoryRowAddress, HistoryOrder } from '../../../../packages/plugi
 import { lineWidth, radius, textTooltip } from './ui';
 import {
   Canvas,
+  cleanup,
+  keymap,
   computed,
   effect,
   List,
@@ -30,17 +32,19 @@ import {
   Text,
   View,
 } from 'nsh';
-import type { ListRef } from 'nsh';
-import { Button, Tooltip } from 'nsh/base';
+import type { ListRef, ViewRef } from 'nsh';
+import { Button, Popover, Tooltip } from 'nsh/base';
 import { pixelRatio, platform, windowSize } from 'nsh';
 import { host as nativeHost } from 'maka/host';
 
 import { C, controlStyle, captionTextStyle, richTooltipStyle, tooltipTextStyle } from './ui';
 import { Icon } from './Icon';
+import { SectionList, type TurnSections } from './MarkdownToc';
 import { tr } from './locale';
 
 // The pixel terminal uses a desktop renderer but still needs cell-sized targets.
 const pixelTerminal = () => nativeHost.uiScaleSupported;
+export const leftTurnRail = () => platform.idiom !== 'terminal' && !pixelTerminal();
 const markPitch = computed(() => {
   if (platform.idiom === 'terminal') return 16;
   if (!pixelTerminal()) return 10;
@@ -54,13 +58,8 @@ export const railWidth = () =>
   platform.idiom === 'terminal' ? 24 : pixelTerminal() ? markPitch() : 36;
 const markerScale = [1, 20 / 26, 14 / 26, 10 / 26];
 
-function TurnMark(props: {
-  active: boolean;
-  busy: boolean;
-  distance: number;
-  interacting: boolean;
-}) {
-  const active = () => props.active && !props.interacting;
+function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
+  const active = () => props.active;
   if (platform.idiom === 'terminal')
     return (
       <Text
@@ -107,9 +106,9 @@ function TurnMark(props: {
         {
           width: railWidth(),
           height: markPitch(),
-          alignItems: 'flex-end',
+          alignItems: 'flex-start',
           justifyContent: 'center',
-          paddingRight: 6,
+          paddingLeft: 6,
         },
         { pointerEvents: 'none' },
       ]}
@@ -127,9 +126,11 @@ function TurnMark(props: {
               width: 26,
               height: 2,
               backgroundColor: props.distance === 0 || active() ? C.text : C.secondary,
-              opacity: props.distance === 0 ? 1 : active() ? 0.6 : 0.4,
-              transformOrigin: 'right',
-              transform: [{ scaleX: markerScale[props.distance] ?? 6 / 26 }],
+              opacity: active() || props.distance === 0 ? 1 : 0.4,
+              transformOrigin: 'left',
+              transform: [
+                { scaleX: Math.max(markerScale[props.distance] ?? 0, active() ? 14 / 26 : 6 / 26) },
+              ],
             }}
           />
         }
@@ -193,13 +194,16 @@ function NavigationMark(props: {
   active: boolean;
   busy: boolean;
   distance: number;
-  interacting: boolean;
   select(item: TurnNavigationItem): void;
   hover(key: string | null): void;
+  owner(): string | null;
+  own(key: string | null): void;
+  sections?: TurnSections;
   reply?(item: TurnNavigationItem): string | undefined;
   preview?(item: TurnNavigationItem): Promise<string>;
 }) {
-  const opened = signal(false);
+  const tooltipOpen = signal(false);
+  const opened = () => (props.sections ? props.owner() === props.item().turnKey : tooltipOpen());
   const previewText = signal('');
   const reply = computed(() =>
     opened() ? props.reply?.(props.item())?.replace(/\s+/g, ' ').trim().slice(0, 140) : undefined,
@@ -220,62 +224,168 @@ function NavigationMark(props: {
       current = false;
     };
   });
+  let trigger: ViewRef | undefined;
+  let firstHeading: ViewRef | undefined;
+  let keyboard = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const keep = () => clearTimeout(timer);
+  const close = () => {
+    keep();
+    firstHeading = undefined;
+    if (props.owner() === props.item().turnKey) props.own(null);
+    tooltipOpen.set(false);
+    keyboard = false;
+  };
+  const popup = signal<ViewRef | null>(null);
+  effect(() => {
+    const node = popup();
+    if (node && opened())
+      return keymap.bind(
+        'escape',
+        () => {
+          close();
+          trigger?.focus();
+        },
+        { within: node, when: 'always' },
+      );
+  });
+  const showPreview = () => {
+    keep();
+    props.own(props.item().turnKey);
+  };
+  effect(() => {
+    if (!opened()) keyboard = false;
+  });
+  const leave = () => {
+    keep();
+    if (opened() && !keyboard) timer = setTimeout(close, 220);
+  };
+  cleanup(keep);
+  const content = () => (
+    <View>
+      <Text style={[{ ...tooltipTextStyle(), fontWeight: '500' }, { numberOfLines: 3 }]}>
+        {previewText() || props.item().label || tr('Recorded turn')}
+      </Text>
+      <If when={reply()}>
+        <Text style={[{ ...tooltipTextStyle(), color: C.muted }, { numberOfLines: 2 }]}>
+          {reply()}
+        </Text>
+      </If>
+      <If when={props.busy}>
+        <Text style={{ ...tooltipTextStyle(), color: C.muted }}>{tr('Navigating…')}</Text>
+      </If>
+    </View>
+  );
+  const tooltip = () => (
+    <Tooltip
+      placement={leftTurnRail() ? 'right' : 'left'}
+      delay={150}
+      offset={8}
+      margin={16}
+      onOpenChange={({ open }) => tooltipOpen.set(open)}
+      style={{
+        ...richTooltipStyle(),
+        width: cardWidth(),
+        maxWidth: cardWidth(),
+        maxHeight: 140,
+        pointerEvents: 'none',
+      }}
+    >
+      {content()}
+    </Tooltip>
+  );
+  const button = () => (
+    <Button
+      ref={(node) => {
+        trigger = node;
+      }}
+      accessibilityLabel={tr('Jump to turn: {label}', {
+        label: props.item().label || tr('Recorded turn'),
+      })}
+      tooltip={props.sections ? undefined : tooltip()}
+      selected={props.active}
+      onPress={() => {
+        close();
+        props.select(props.item());
+      }}
+      style={{
+        height: markPitch(),
+        width: railWidth(),
+        borderRadius: radius(4),
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+      focusVisibleStyle={{ backgroundColor: C.cardRaised }}
+    >
+      <TurnMark active={props.active} busy={props.busy} distance={props.distance} />
+    </Button>
+  );
   return (
     <View
-      onMouseEnter={() => props.hover(props.item().turnKey)}
-      onMouseLeave={() => props.hover(null)}
+      onKeyDown={(event) => {
+        if (event.key === 'ArrowRight' && props.sections) {
+          keyboard = true;
+          showPreview();
+          if (props.sections.items(props.item().turnKey).length) firstHeading?.focus();
+          else popup()?.focus();
+        }
+      }}
+      onMouseEnter={() => {
+        props.hover(props.item().turnKey);
+        if (props.sections) {
+          keep();
+          timer = setTimeout(showPreview, 180);
+        }
+      }}
+      onMouseLeave={() => {
+        props.hover(null);
+        if (props.sections) leave();
+      }}
       style={{ height: markPitch(), width: railWidth() }}
     >
-      <Button
-        accessibilityLabel={tr('Jump to turn: {label}', {
-          label: props.item().label || tr('Recorded turn'),
-        })}
-        tooltip={
-          <Tooltip
-            placement="left"
-            delay={150}
-            offset={8}
-            margin={16}
-            onOpenChange={({ open }) => opened.set(open)}
-            style={{
-              ...richTooltipStyle(),
-              width: cardWidth(),
-              maxWidth: cardWidth(),
-              maxHeight: 140,
-              pointerEvents: 'none',
+      <If when={!!props.sections} else={button()}>
+        <Popover
+          open={opened()}
+          placement="right"
+          align="center"
+          offset={6}
+          margin={12}
+          onOpenChange={({ open, reason }) => {
+            if (!open && reason !== 'triggerPress') {
+              close();
+              if (reason === 'cancel') trigger?.focus();
+            }
+          }}
+          trigger={button()}
+          popupStyle={{ ...richTooltipStyle(), width: cardWidth() }}
+        >
+          <View
+            onMouseEnter={keep}
+            onMouseLeave={leave}
+            focusable={!!props.sections && !props.sections.items(props.item().turnKey).length}
+            ref={(node) => {
+              popup.set(node);
+              if (keyboard && !props.sections?.items(props.item().turnKey).length) node.focus();
             }}
+            style={{ gap: 6 }}
           >
-            <Text style={[{ ...tooltipTextStyle(), fontWeight: '500' }, { numberOfLines: 3 }]}>
-              {previewText() || props.item().label || tr('Recorded turn')}
-            </Text>
-            <If when={reply()}>
-              <Text style={[{ ...tooltipTextStyle(), color: C.muted }, { numberOfLines: 2 }]}>
-                {reply()}
-              </Text>
+            {content()}
+            <If when={opened() && !!props.sections?.items(props.item().turnKey).length}>
+              <SectionList
+                turnKey={() => props.item().turnKey}
+                sections={props.sections!}
+                close={() => {
+                  if (keyboard || !props.sections?.active(props.item().turnKey)) close();
+                }}
+                firstRef={(node) => {
+                  firstHeading = node;
+                  if (keyboard) node.focus();
+                }}
+              />
             </If>
-            <If when={props.busy}>
-              <Text style={{ ...tooltipTextStyle(), color: C.muted }}>{tr('Navigating…')}</Text>
-            </If>
-          </Tooltip>
-        }
-        selected={props.active}
-        onPress={() => props.select(props.item())}
-        style={{
-          height: markPitch(),
-          width: railWidth(),
-          borderRadius: radius(4),
-          alignItems: 'center',
-          justifyContent: 'center',
-        }}
-        focusVisibleStyle={{ backgroundColor: C.cardRaised }}
-      >
-        <TurnMark
-          active={props.active}
-          busy={props.busy}
-          distance={props.distance}
-          interacting={props.interacting}
-        />
-      </Button>
+          </View>
+        </Popover>
+      </If>
     </View>
   );
 }
@@ -286,6 +396,7 @@ export function TurnNavigation(props: {
   active(): string | null;
   visible?(): ReadonlySet<string>;
   busy(): string | null;
+  sections?: TurnSections;
   reply?(item: TurnNavigationItem): string | undefined;
   preview?(item: TurnNavigationItem): Promise<string>;
   navigate(item: TurnNavigationItem, mode: 'select' | 'scrub'): void;
@@ -293,6 +404,7 @@ export function TurnNavigation(props: {
 }) {
   const height = signal(0);
   const edgeFade = signal({ top: 0, bottom: 0 });
+  const previewOwner = signal<string | null>(null);
   const hovered = signal<string | null>(null);
   const scrubbed = signal<string | null>(null);
   let offset = 0;
@@ -401,12 +513,14 @@ export function TurnNavigation(props: {
           {(item, index) => (
             <NavigationMark
               item={item}
+              owner={previewOwner}
+              own={(key) => previewOwner.set(key)}
               active={(props.visible?.().has(item().turnKey) ?? false) || activeIndex() === index()}
               busy={props.busy() === item().turnKey}
+              sections={props.sections}
               reply={props.reply}
               preview={props.preview}
               distance={hoveredIndex() < 0 ? Infinity : Math.abs(hoveredIndex() - index())}
-              interacting={hoveredIndex() >= 0}
               hover={(key) => hovered.set(key)}
               select={(item) => props.navigate(item, 'select')}
             />
