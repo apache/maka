@@ -805,6 +805,13 @@ export function Launcher(props: {
   };
   effect(() => {
     if (props.page() || menuOpen() || confirm() || composing()) return;
+    const options = { when: 'notEditing', repeat: true } as const;
+    const move = (direction: -1 | 1) => {
+      navigate(direction);
+      refocus();
+    };
+    cleanup(keymap.bind('up', () => move(-1), options));
+    cleanup(keymap.bind('down', () => move(1), options));
     cleanup(keymap.bind('enter', activate, { when: 'notEditing' }));
   });
   effect(() => {
@@ -834,13 +841,9 @@ export function Launcher(props: {
       }
       return;
     }
-    const options = { when: 'always' } as const;
-    const move = (direction: -1 | 1) => {
-      navigate(direction);
-      refocus();
-    };
-    cleanup(keymap.bind('up', () => move(-1), { ...options, repeat: true }));
-    cleanup(keymap.bind('down', () => move(1), { ...options, repeat: true }));
+    const options = { when: 'always', within: node } as const;
+    cleanup(keymap.bind('up', () => navigate(-1), { ...options, repeat: true }));
+    cleanup(keymap.bind('down', () => navigate(1), { ...options, repeat: true }));
     cleanup(
       keymap.bind(
         'mod+enter',
@@ -848,7 +851,7 @@ export function Launcher(props: {
           if (!props.scope() && query().trim())
             conversationCommands()?.askQuestion?.(query().trim());
         },
-        { when: 'always', within: node },
+        options,
       ),
     );
     cleanup(
@@ -858,7 +861,7 @@ export function Launcher(props: {
           const tool = rows()[selected()]?.tool;
           if (tool) openSettings(tool);
         },
-        { when: 'always', within: node },
+        options,
       ),
     );
   });
@@ -896,7 +899,9 @@ export function Launcher(props: {
     <View style={frameStyle()}>
       <If
         when={props.page() === null}
-        else={<QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />}
+        else={
+          <QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />
+        }
       >
         <View style={quickBarStyle}>
           <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
@@ -1161,8 +1166,7 @@ export function Launcher(props: {
                     }}
                     onCompositionChange={({ composing }) => actionComposing.set(composing)}
                     onSubmit={() => {
-                      if (!actionComposing())
-                        selectAction(visibleActions()[activeAction()]?.action);
+                      if (!actionComposing()) selectAction(visibleActions()[activeAction()]?.action);
                     }}
                     style={{
                       ...inputTextStyle,

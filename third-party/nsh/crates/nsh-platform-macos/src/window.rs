@@ -2098,6 +2098,21 @@ pub(crate) fn app_key_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>
         .or_else(|| background_key().filter(|_| in_background(mtm)))
 }
 
+/// The root view of the surface's key window, including a non-activating panel
+/// that is key while `NSApplication.keyWindow` is unset.
+pub(crate) fn key_window_root(surface: &Surface) -> Option<NshView> {
+    app_key_window(surface.mtm)
+        .and_then(|window| root_in(surface, &window))
+        .or_else(|| {
+            surface.windows.try_borrow().ok().and_then(|windows| {
+                windows
+                    .values()
+                    .find(|w| is_key(&w.window))
+                    .map(|w| w.view.clone())
+            })
+        })
+}
+
 /// Whether `window` has the keyboard (`WindowState.focused`): it is the
 /// key window, or the one that would be in a background app.
 /// Whether any app window owned by `surface` currently holds the keyboard.
