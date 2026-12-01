@@ -18,6 +18,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import test from 'node:test';
 import {
   familySummary,
@@ -25,6 +26,34 @@ import {
   sortFamilySessions,
   workspaceDifferenceLabel,
 } from '../app/sessionFamilyState.ts';
+
+const appRoot = new URL('../app/', import.meta.url);
+const stubs = {
+  nsh: 'export const signal = v => { const r = () => v; r.set = n => { v = n; }; return r; }; export const cleanup = () => {};',
+  locale: 'export const tr = key => key;',
+};
+const hooks = registerHooks({
+  resolve(specifier, context, next) {
+    const key =
+      context.parentURL?.startsWith(appRoot.href) && specifier === './locale'
+        ? 'locale'
+        : specifier;
+    if (key in stubs)
+      return {
+        url: `data:text/javascript,${encodeURIComponent(stubs[key])}`,
+        shortCircuit: true,
+      };
+    if (
+      context.parentURL?.startsWith(appRoot.href) &&
+      specifier.startsWith('.') &&
+      !/\.\w+$/.test(specifier)
+    )
+      return next(`${specifier}.ts`, context);
+    return next(specifier, context);
+  },
+});
+const { createPaneSessionCoordinator } = await import(new URL('sessionLifecycle.ts', appRoot));
+hooks.deregister();
 
 test('sortFamilySessions preserves creation order even when earlier sessions are updated more recently', () => {
   const members = [
@@ -79,4 +108,75 @@ test('workspaceDifferenceLabel only names workspaces that differ from the parent
   );
   assert.equal(workspaceDifferenceLabel('/Users/me/notes', '/repo/maka'), 'notes');
   assert.equal(workspaceDifferenceLabel('', '/repo/maka'), '');
+});
+
+test('createPaneSessionCoordinator routes draft flush, deletion close, and metadata refresh to the target pane', async () => {
+  let mainId = 's-parent';
+  let sideId = 's-child-a';
+  let sideFlushOk = false;
+  const events = [];
+
+  const coordinator = createPaneSessionCoordinator(() => [
+    {
+      sessionId: () => mainId,
+      handle: () => ({
+        async flushDraft() {
+          events.push('flush:main');
+          return true;
+        },
+        async refreshSession(id) {
+          events.push(`refresh:main:${id}`);
+        },
+      }),
+      async close() {
+        events.push('close:main');
+        mainId = null;
+        return true;
+      },
+    },
+    ...(sideId
+      ? [
+          {
+            sessionId: () => sideId,
+            handle: () => ({
+              async flushDraft() {
+                events.push(`flush:side:${sideId}`);
+                return sideFlushOk;
+              },
+              async refreshSession(id) {
+                events.push(`refresh:side:${id}`);
+              },
+            }),
+            async close() {
+              events.push(`close:side:${sideId}`);
+              sideId = null;
+              return true;
+            },
+          },
+        ]
+      : []),
+  ]);
+
+  // Deleting side pane session A from main pane P blocks when A's draft cannot flush.
+  assert.equal(await coordinator.flushSessionDraft('s-child-a'), false);
+  assert.deepEqual(events, ['flush:side:s-child-a']);
+  assert.equal(mainId, 's-parent');
+  assert.equal(sideId, 's-child-a');
+
+  // Archiving or renaming A from P refreshes A's pane without touching P.
+  await coordinator.sessionChanged('s-child-a');
+  assert.deepEqual(events.slice(1), ['refresh:side:s-child-a']);
+
+  // Once A's draft flushes and Host deletes A, only A's pane closes; main pane P stays open.
+  sideFlushOk = true;
+  assert.equal(await coordinator.flushSessionDraft('s-child-a'), true);
+  assert.equal(await coordinator.sessionRemoved('s-child-a'), true);
+  assert.equal(mainId, 's-parent');
+  assert.equal(sideId, null);
+  assert.deepEqual(events.slice(2), ['flush:side:s-child-a', 'close:side:s-child-a']);
+
+  // If the side pane already switched to B before removal completes, A's removal leaves B open.
+  sideId = 's-child-b';
+  assert.equal(await coordinator.sessionRemoved('s-child-a'), true);
+  assert.equal(sideId, 's-child-b');
 });

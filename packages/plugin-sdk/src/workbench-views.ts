@@ -61,6 +61,12 @@ export interface ConversationShell {
   openSideQuestion?(sessionId: string, parent?: string): Promise<boolean>;
   /** The side question whose card is open beside this conversation. */
   sideQuestionId?(): string | null;
+  /** Flushes any unsaved draft in whichever pane currently holds `sessionId`. */
+  flushSessionDraft?(sessionId: string): Promise<boolean>;
+  /** Closes or clears whichever pane still holds `sessionId` after Host deletion. */
+  sessionRemoved?(sessionId: string): Promise<boolean>;
+  /** Refreshes whichever pane currently holds `sessionId` after a committed metadata change. */
+  sessionChanged?(sessionId: string): Promise<void>;
 }
 
 /** A side question that is not asked yet. Its conversation is created when it is. */
@@ -85,6 +91,10 @@ export interface ConversationSessionHandle {
   appendToDraft?(text: string): boolean;
   /** Takes every reference to a conversation out of the selected conversation's draft. */
   removeSessionReference?(sessionId: string): void;
+  /** Flushes any unsaved draft in this pane without leaving its current conversation. */
+  flushDraft?(): Promise<boolean>;
+  /** Refreshes this pane if it currently displays `sessionId`. */
+  refreshSession?(sessionId: string): Promise<void>;
 }
 
 export type QuickIcon =

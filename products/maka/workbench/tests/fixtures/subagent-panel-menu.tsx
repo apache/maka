@@ -17,12 +17,12 @@
  * under the License.
  */
 
-import { mount, signal, Text, View } from 'nsh';
+import { effect, mount, signal, Text, untracked, View, windowSize } from 'nsh';
 import type { AgentSession } from '../../../../../packages/plugin-sdk/src/index.js';
 import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { SessionActions } from '../../app/SessionActions';
-import { SessionFamilyTrigger } from '../../app/SessionFamily';
+import { SessionFamilyBreadcrumb, SessionFamilyTrigger } from '../../app/SessionFamily';
 import type { SessionMenuAction } from '../../app/SessionMenu';
 import type { SessionAction, SessionActionTarget } from '../../app/sessionLifecycle';
 
@@ -52,9 +52,13 @@ function Fixture() {
   const openedHere = signal<string[]>([]);
   const archived = signal<string[]>([]);
   const removed = signal<string[]>([]);
+  const visible = () => windowSize().width >= 600;
   const activeAction = signal<{ session: SessionActionTarget; action: SessionMenuAction } | null>(
     null,
   );
+  effect(() => {
+    if (!visible() && untracked(activeAction) !== null) activeAction.set(null);
+  });
 
   const host = {
     query: async () => ({ revision: 'rev-1', sessions: [], after: null }),
@@ -103,13 +107,32 @@ function Fixture() {
           <Text>
             {`beside:${beside().join(',')} archived:${archived().join(',')} removed:${removed().join(',')} opened:${openedHere().join(',')}`}
           </Text>
-          <SessionFamilyTrigger
-            children={children}
-            workspacePath={() => '/work/app'}
-            openSession={(id) => openedHere.set([...openedHere(), id])}
-            onSessionAction={handleSessionAction}
-            canOpenBeside={canOpenBeside}
-          />
+          <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+            <Text>{visible() ? 'visible' : 'hidden'}</Text>
+            <SessionFamilyBreadcrumb
+              sessionId="s-1"
+              title={() => 'Side Researcher'}
+              parent={() => ({
+                id: 's-parent',
+                title: 'Parent',
+                workspacePath: '/work/app',
+                hasGrandparent: false,
+              })}
+              siblings={children}
+              openSession={(id) => openedHere.set([...openedHere(), id])}
+              onSessionAction={handleSessionAction}
+              canOpenBeside={() => false}
+              visible={visible}
+            />
+            <SessionFamilyTrigger
+              children={children}
+              workspacePath={() => '/work/app'}
+              openSession={(id) => openedHere.set([...openedHere(), id])}
+              onSessionAction={handleSessionAction}
+              canOpenBeside={canOpenBeside}
+              visible={visible}
+            />
+          </View>
         </View>
         <Each of={activeAction() ? [activeAction()!] : []} key={(item) => item}>
           {(item) => {
@@ -118,7 +141,7 @@ function Fixture() {
               <SessionActions
                 session={current.session}
                 action={current.action}
-                current={() => activeAction() === current}
+                current={() => activeAction() === current && visible()}
                 close={() => {
                   if (activeAction() === current) activeAction.set(null);
                 }}

@@ -410,6 +410,9 @@ type ConversationProps = {
   botSession?(): string | null | undefined;
   fork(action: Extract<SessionAction, { kind: 'fork' }>): Promise<void>;
   changeSession?(action: SessionAction): Promise<void>;
+  sessionActionBusy?(): boolean;
+  /** Real split-pane opener (never a replace-in-place fallback). */
+  openBeside?(sessionId: string): void;
   besideSessionIds?(): readonly string[];
   /**
    * Edit and resend a user message, or regenerate a reply (desktop): fork before
@@ -1273,15 +1276,20 @@ export function Conversation(props: ConversationProps) {
     session: SessionActionTarget;
     action: SessionMenuAction;
   } | null>(null);
+  effect(() => {
+    if (!props.visible() && untracked(familyAction) !== null) familyAction.set(null);
+  });
+  const familyActionsDisabled = () =>
+    props.connectionLost() || Boolean(props.sessionActionBusy?.());
   const canOpenFamilyBeside = (target: Pick<AgentSession, 'id'>) =>
     Boolean(
-      props.openSessionBeside &&
+      props.openBeside &&
         target.id !== sessionId &&
         !props.besideSessionIds?.().includes(target.id),
     );
   const handleFamilyAction = (target: SessionActionTarget, action: SessionMenuAction) => {
     if (action === 'open_beside') {
-      if (canOpenFamilyBeside(target)) props.openSessionBeside?.(target.id);
+      if (canOpenFamilyBeside(target)) props.openBeside?.(target.id);
       return;
     }
     if (!props.changeSession) return;
@@ -6016,7 +6024,8 @@ export function Conversation(props: ConversationProps) {
               openSession={openFamilySession}
               onSessionAction={props.changeSession ? handleFamilyAction : undefined}
               canOpenBeside={canOpenFamilyBeside}
-              disabled={props.connectionLost}
+              disabled={familyActionsDisabled}
+              visible={props.visible}
             />
           ) : undefined
         }
@@ -6069,7 +6078,8 @@ export function Conversation(props: ConversationProps) {
               openSession={openFamilySession}
               onSessionAction={props.changeSession ? handleFamilyAction : undefined}
               canOpenBeside={canOpenFamilyBeside}
-              disabled={props.connectionLost}
+              disabled={familyActionsDisabled}
+              visible={props.visible}
             />
           ) : undefined
         }
@@ -6571,7 +6581,7 @@ export function Conversation(props: ConversationProps) {
               openSession={openFamilySession}
               openBeside={
                 canOpenFamilyBeside(target.session)
-                  ? () => props.openSessionBeside?.(target.session.id)
+                  ? () => props.openBeside?.(target.session.id)
                   : undefined
               }
             />

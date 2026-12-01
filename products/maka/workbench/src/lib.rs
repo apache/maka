@@ -3233,6 +3233,19 @@ mod tests {
         app.wait_for("text:beside:s-1 archived:s-2 removed:s-3 opened:")
             .unwrap();
         app.wait_for("label:1 subagents").unwrap();
+
+        // 4. Side-pane breadcrumb without real split-pane support omits Open to the side,
+        //    and hiding the pane dismisses an open SessionActions modal instead of stranding it.
+        app.press("label:Side Researcher").unwrap();
+        app.wait_for("label:Researcher, Idle").unwrap();
+        app.right_click("label:Researcher, Idle").unwrap();
+        app.wait_for("label:Rename conversation").unwrap();
+        assert!(!app.screen().matches("label:Open to the side").unwrap());
+        app.press("label:Rename conversation").unwrap();
+        app.wait_for("text:Rename conversation").unwrap();
+        app.set_viewport(Size::new(px(480.0), px(560.0))).unwrap();
+        app.wait_for("text:hidden").unwrap();
+        assert!(!app.screen().matches("text:Rename conversation").unwrap());
     }
 
     #[test]

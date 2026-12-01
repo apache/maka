@@ -73,6 +73,7 @@ import {
   sidePaneRoom,
 } from './Workbench';
 import { createWorkbenchPlugins, type PanelRoute } from './plugins/context';
+import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { PluginPanel } from './plugins/PluginPanel';
 import { Toaster } from './Feedback';
 import { ConversationSkeleton, SidebarListSkeleton } from './Loading';
@@ -276,6 +277,32 @@ function App(
     id !== null && assistant()?.id() === id ? closeLauncher() : Promise.resolve(true);
   const openElsewhere = (id: string) =>
     sideFor(id) !== undefined || assistant()?.id() === id || sideCard()?.pane()?.id() === id;
+  const { flushSessionDraft, sessionRemoved, sessionChanged } = createPaneSessionCoordinator(() => [
+    { sessionId: selected, handle: session, close: () => openSession(null) },
+    ...sides().map((pane) => ({
+      sessionId: pane.id,
+      handle: pane.handle,
+      close: () => openSide(pane, null),
+    })),
+    ...(sideCard()?.pane()
+      ? [
+          {
+            sessionId: sideCard()!.pane()!.id,
+            handle: sideCard()!.pane()!.handle,
+            close: closeSideCard,
+          },
+        ]
+      : []),
+    ...(assistant()
+      ? [
+          {
+            sessionId: assistant()!.id,
+            handle: assistant()!.handle,
+            close: closeLauncher,
+          },
+        ]
+      : []),
+  ]);
   const closeSideCard = async (): Promise<boolean> => {
     const card = sideCard();
     if (card === null) return true;
@@ -579,6 +606,9 @@ function App(
           openSideQuestion,
           sideQuestionId: () => sideCard()?.pane()?.id() ?? null,
         }),
+    flushSessionDraft,
+    sessionRemoved,
+    sessionChanged,
   };
   const sidebarHover = createSidebarHover(
     () => !sidebarExpanded() && conversationPaneVisible() && !blocked(),
@@ -688,6 +718,9 @@ function App(
       closePane() {
         void openSide(pane, null);
       },
+      flushSessionDraft,
+      sessionRemoved,
+      sessionChanged,
     };
   }
   function assistantShell(pane: SidePane): ConversationShell {

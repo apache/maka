@@ -64,7 +64,11 @@ function FamilyPopover(props: {
   onSessionAction?: (session: SessionActionTarget, action: SessionMenuAction) => void;
   canOpenBeside?: (session: AgentSession) => boolean;
   disabled?: () => boolean;
+  visible?: () => boolean;
 }) {
+  effect(() => {
+    if (props.visible && !props.visible() && props.open()) props.onOpenChange(false);
+  });
   const ordered = () => sortFamilySessions(props.items());
   const openTarget = (id: string) => {
     props.onOpenChange(false);
@@ -432,6 +436,7 @@ export function SessionFamilyTrigger(props: {
   onSessionAction?: (session: SessionActionTarget, action: SessionMenuAction) => void;
   canOpenBeside?: (session: AgentSession) => boolean;
   disabled?: () => boolean;
+  visible?: () => boolean;
 }) {
   const open = signal(false);
   const stats = () => familySummary(props.children());
@@ -463,6 +468,7 @@ export function SessionFamilyTrigger(props: {
         onSessionAction={props.onSessionAction}
         canOpenBeside={props.canOpenBeside}
         disabled={props.disabled}
+        visible={props.visible}
         trigger={
           <Button
             accessibilityLabel={triggerAccessibilityLabel()}
@@ -528,6 +534,7 @@ export function SessionFamilyBreadcrumb(props: {
   onSessionAction?: (session: SessionActionTarget, action: SessionMenuAction) => void;
   canOpenBeside?: (session: AgentSession) => boolean;
   disabled?: () => boolean;
+  visible?: () => boolean;
 }) {
   const open = signal(false);
 
@@ -612,6 +619,7 @@ export function SessionFamilyBreadcrumb(props: {
         onSessionAction={props.onSessionAction}
         canOpenBeside={props.canOpenBeside}
         disabled={props.disabled}
+        visible={props.visible}
         trigger={
           <Button
             accessibilityLabel={props.title()}

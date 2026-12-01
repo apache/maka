@@ -20,6 +20,7 @@
 import { UiError } from './text';
 import { tr } from './locale';
 import type { AgentSession, AgentForkPosition } from '../../../../packages/plugin-sdk/src/index.js';
+import type { ConversationSessionHandle } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { Control } from '../../../../plugins/agent/conversations/ui/Conversation';
 
 export type SessionActionTarget = Pick<
@@ -114,4 +115,39 @@ export async function performSessionAction(
   if (result.kind === 'changed' || result.kind === 'committed')
     return { kind: 'updated', session: result.session };
   throw new UiError('Host returned an unexpected conversation action result.');
+}
+
+export type SessionPaneSlot = {
+  sessionId(): string | null;
+  handle(): Pick<ConversationSessionHandle, 'flushDraft' | 'refreshSession'> | null;
+  close(): Promise<boolean>;
+};
+
+/**
+ * Coordinates cross-pane draft flushing, deletion closing, and metadata refreshes by target
+ * session ID so actions triggered from one pane keep every other open pane consistent.
+ */
+export function createPaneSessionCoordinator(panes: () => readonly SessionPaneSlot[]) {
+  const matching = (id: string) => panes().filter((pane) => pane.sessionId() === id);
+  return {
+    async flushSessionDraft(id: string): Promise<boolean> {
+      for (const pane of matching(id)) {
+        const owner = pane.handle();
+        if (owner?.flushDraft && !(await owner.flushDraft())) return false;
+      }
+      return true;
+    },
+    async sessionRemoved(id: string): Promise<boolean> {
+      let ok = true;
+      for (const pane of matching(id)) {
+        if (!(await pane.close())) ok = false;
+      }
+      return ok;
+    },
+    async sessionChanged(id: string): Promise<void> {
+      await Promise.all(
+        matching(id).map((pane) => pane.handle()?.refreshSession?.(id) ?? Promise.resolve()),
+      );
+    },
+  };
 }
