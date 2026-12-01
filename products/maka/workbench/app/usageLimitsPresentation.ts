@@ -37,35 +37,23 @@ export const remainingShare = (usedPercent: number) =>
 export const usageSeverity = (usedPercent: number): UsageTone =>
   usedPercent >= 95 ? 'danger' : usedPercent >= 80 ? 'warning' : 'normal';
 
-export const formatBalanceNumber = (amount: number, formatNumber: (v: number) => string) => {
-  const abs = formatNumber(Math.abs(amount));
-  return abs === formatNumber(0) ? abs : formatNumber(amount);
-};
-
-/** Places a currency symbol after any leading negative sign from `formatNumber`. */
-export function formatCurrencySymbol(
-  symbol: string,
-  amount: number,
-  formatNumber: (v: number) => string,
-) {
-  const abs = formatNumber(Math.abs(amount));
-  if (abs === formatNumber(0)) return `${symbol}${abs}`;
-  const formatted = formatNumber(amount);
-  return formatted.endsWith(abs) && formatted.length > abs.length
-    ? `${formatted.slice(0, formatted.length - abs.length)}${symbol}${abs}`
-    : `${symbol}${formatted}`;
-}
-
+/** Places a currency symbol after any leading negative sign from `formatNumber` and normalizes `-0`. */
 export function formatUsageBalance(
   amount: number,
   unit: string | null | undefined,
   formatNumber: (v: number) => string = defaultBalanceFormat,
 ) {
   const trimmed = unit?.trim() ?? '';
+  const abs = formatNumber(Math.abs(amount));
+  const isZero = abs === formatNumber(0);
   if (trimmed === '$' || trimmed === '€' || trimmed === '£' || trimmed === '¥') {
-    return formatCurrencySymbol(trimmed, amount, formatNumber);
+    if (isZero) return `${trimmed}${abs}`;
+    const formatted = formatNumber(amount);
+    return formatted.endsWith(abs) && formatted.length > abs.length
+      ? `${formatted.slice(0, formatted.length - abs.length)}${trimmed}${abs}`
+      : `${trimmed}${formatted}`;
   }
-  return [formatBalanceNumber(amount, formatNumber), trimmed].filter(Boolean).join(' ');
+  return [isZero ? abs : formatNumber(amount), trimmed].filter(Boolean).join(' ');
 }
 
 /** Compact locale-neutral countdown up to 7 days (`1m`, `2h 15m`, `3d`), `'soon'` at/past reset, or `null` beyond 7 days. */
