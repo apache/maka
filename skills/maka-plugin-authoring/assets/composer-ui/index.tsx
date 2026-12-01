@@ -177,6 +177,7 @@ function Composer(props: UiEmbeddedViewProps<ComposerViewInput<JSX.Element>, JSX
                   <View style={{ padding: 8, gap: 4 }}>
                     <Text>{quote().label ?? 'Quote'}</Text>
                     <Text style={{ numberOfLines: 3 }}>{quote().text}</Text>
+                    <If when={quote().note}>{(note) => <Text>{note()}</Text>}</If>
                     <Button
                       accessibilityLabel="Remove quote"
                       disabled={blocked()}

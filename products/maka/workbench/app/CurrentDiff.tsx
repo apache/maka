@@ -42,7 +42,7 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import {
   AddLineNoteButton,
-  formatReviewNote,
+  reviewNoteToQuote,
   GitHubThreadCard,
   InlineReviewComposer,
   InlineReviewNoteCard,
@@ -61,6 +61,7 @@ import {
   type PatchLineMap,
   type PendingPrComment,
   type ReviewNote,
+  type ReviewPromptPayload,
   type ReviewStore,
 } from './reviewState';
 import { renderText } from './text';
@@ -97,7 +98,7 @@ export const gitAreaLabel: Record<GitArea, string> = {
 export type DiffReviewBridge = {
   store: ReviewStore;
   canPrompt: boolean;
-  deliverPrompt(text: string, mode: 'insert' | 'send'): boolean;
+  deliverPrompt(payload: ReviewPromptPayload, mode: 'insert' | 'send'): boolean;
   openDiff?(target: CurrentDiffTarget): void;
   openFileAt?(line: number): void;
   lookupSymbol?(kind: 'definition' | 'references', symbol: string, line: number): Promise<void>;
@@ -1057,12 +1058,14 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                             draftNote.set(null);
                           }}
                           onInsertPrompt={(comment) => {
-                            const text = formatReviewNote(buildNoteInput(draft, comment));
-                            if (props.review!.deliverPrompt(text, 'insert')) draftNote.set(null);
+                            const quote = reviewNoteToQuote(buildNoteInput(draft, comment));
+                            if (props.review!.deliverPrompt({ quotes: [quote] }, 'insert'))
+                              draftNote.set(null);
                           }}
                           onSendNow={(comment) => {
-                            const text = formatReviewNote(buildNoteInput(draft, comment));
-                            if (props.review!.deliverPrompt(text, 'send')) draftNote.set(null);
+                            const quote = reviewNoteToQuote(buildNoteInput(draft, comment));
+                            if (props.review!.deliverPrompt({ quotes: [quote] }, 'send'))
+                              draftNote.set(null);
                           }}
                           onCancel={() => draftNote.set(null)}
                         />
@@ -1184,21 +1187,21 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                             draftNote.set(null);
                           }}
                           onInsertPrompt={(comment) => {
-                            const text = formatReviewNote({
+                            const quote = reviewNoteToQuote({
                               ...existing,
                               comment,
                             });
-                            if (props.review!.deliverPrompt(text, 'insert')) {
+                            if (props.review!.deliverPrompt({ quotes: [quote] }, 'insert')) {
                               props.review!.store.removeNote(existing.sessionId, existing.id);
                               draftNote.set(null);
                             }
                           }}
                           onSendNow={(comment) => {
-                            const text = formatReviewNote({
+                            const quote = reviewNoteToQuote({
                               ...existing,
                               comment,
                             });
-                            if (props.review!.deliverPrompt(text, 'send')) {
+                            if (props.review!.deliverPrompt({ quotes: [quote] }, 'send')) {
                               props.review!.store.removeNote(existing.sessionId, existing.id);
                               draftNote.set(null);
                             }
@@ -1224,8 +1227,8 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                           props.review!.store.removeNote(existing.sessionId, existing.id)
                         }
                         onSendNow={() => {
-                          const text = formatReviewNote(existing);
-                          if (props.review!.deliverPrompt(text, 'send')) {
+                          const quote = reviewNoteToQuote(existing);
+                          if (props.review!.deliverPrompt({ quotes: [quote] }, 'send')) {
                             props.review!.store.removeNote(existing.sessionId, existing.id);
                           }
                         }}

@@ -84,8 +84,15 @@ impl Owner {
                     .quotes
                     .iter()
                     .flatten()
-                    .find(|quote| !quote.text.trim().is_empty())
-                    .map(|quote| quote.text.as_str())
+                    .find_map(|quote| quote.note.as_ref().map(|note| note.as_str()))
+                    .or_else(|| {
+                        content
+                            .quotes
+                            .iter()
+                            .flatten()
+                            .find(|quote| !quote.text.trim().is_empty())
+                            .map(|quote| quote.text.as_str())
+                    })
                     .or_else(|| {
                         content
                             .attachments

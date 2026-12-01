@@ -186,28 +186,102 @@ pub(super) fn citation_body(chunk: &mut Chunk, mut citation: wire::HistoryCitati
     body
 }
 pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::HistoryQuote> {
-    fn prefix(text: &str, bytes: usize) -> String {
-        let mut end = text.len().min(bytes);
-        while !text.is_char_boundary(end) {
-            end -= 1;
+    fn json_char_len(ch: char) -> usize {
+        match ch {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
         }
-        text[..end].to_owned()
     }
-    // Bound even JSON-escaped text below the history frame budget. Original
-    // input and feedback provenance remain in the durable message unchanged.
-    input
+
+    fn json_str_len(text: &str) -> usize {
+        text.chars().map(json_char_len).sum()
+    }
+
+    fn prefix_bounded(text: &str, max_raw_bytes: usize, max_json_bytes: usize) -> (String, usize) {
+        let mut raw = 0usize;
+        let mut json = 0usize;
+        for ch in text.chars() {
+            let next_raw = raw + ch.len_utf8();
+            let next_json = json + json_char_len(ch);
+            if next_raw > max_raw_bytes || next_json > max_json_bytes {
+                break;
+            }
+            raw = next_raw;
+            json = next_json;
+        }
+        (text[..raw].to_owned(), json)
+    }
+
+    // Share one 28 KiB JSON-encoded payload budget across up to 16 quote
+    // previews so worst-case control-character escaping stays below the 32 KiB
+    // history frame limit while normal notes stay untruncated for kilobytes.
+    const TOTAL_JSON_BUDGET: usize = 28 * 1024;
+    const EXCERPT_RAW_LIMIT: usize = 256;
+    const EXCERPT_JSON_LIMIT: usize = 1024;
+    const LABEL_RAW_LIMIT: usize = 64;
+    const LABEL_JSON_LIMIT: usize = 256;
+
+    let slice = &input[..input.len().min(16)];
+    let mut used_json = 0usize;
+    let mut items: Vec<(String, bool, Option<String>, Option<&str>)> =
+        Vec::with_capacity(slice.len());
+    for quote in slice {
+        let (text, text_json) = prefix_bounded(&quote.text, EXCERPT_RAW_LIMIT, EXCERPT_JSON_LIMIT);
+        let truncated = text.len() < quote.text.len();
+        used_json += text_json;
+        let label = quote
+            .label
+            .as_deref()
+            .or_else(|| quote.source.as_ref().map(|s| s.session_name.as_str()))
+            .map(|label| {
+                let (bounded, label_json) =
+                    prefix_bounded(label, LABEL_RAW_LIMIT, LABEL_JSON_LIMIT);
+                used_json += label_json;
+                bounded
+            });
+        items.push((
+            text,
+            truncated,
+            label,
+            quote.note.as_ref().map(|note| note.as_str()),
+        ));
+    }
+
+    // Water-fill the remaining JSON budget across all notes so short notes fit
+    // in full and long notes share the leftover space fairly.
+    let mut note_budgets = vec![0usize; items.len()];
+    let mut pending: Vec<(usize, usize)> = items
         .iter()
-        .take(16)
-        .map(|quote| {
-            let text = prefix(&quote.text, 256);
+        .enumerate()
+        .filter_map(|(i, (_, _, _, note))| note.map(|n| (i, json_str_len(n))))
+        .collect();
+    pending.sort_by_key(|&(_, need)| need);
+    let mut remaining = TOTAL_JSON_BUDGET.saturating_sub(used_json);
+    for (pos, &(idx, need)) in pending.iter().enumerate() {
+        let left = pending.len() - pos;
+        let share = remaining / left;
+        let grant = need.min(share);
+        note_budgets[idx] = grant;
+        remaining = remaining.saturating_sub(grant);
+    }
+
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (text, truncated, label, note))| {
+            let note = note.map(|raw| {
+                let (preview, _) = prefix_bounded(raw, usize::MAX, note_budgets[idx]);
+                wire::HistoryNote {
+                    truncated: preview.len() < raw.len(),
+                    text: preview,
+                }
+            });
             wire::HistoryQuote {
-                truncated: text.len() < quote.text.len(),
                 text,
-                label: quote
-                    .label
-                    .as_deref()
-                    .or_else(|| quote.source.as_ref().map(|s| s.session_name.as_str()))
-                    .map(|label| prefix(label, 64)),
+                label,
+                truncated,
+                note,
             }
         })
         .collect()
@@ -1174,16 +1248,40 @@ mod tests {
             source: None,
             source_message_id: None,
             source_turn_id: None,
+            note: Some(
+                maka_agent_facts::input::QuoteNote::try_from("\u{0001}".repeat(10_000)).unwrap(),
+            ),
         };
         let original = vec![quote; 16];
         let preview = quotes(&original);
         assert_eq!(preview.len(), 16);
-        assert!(
-            preview
-                .iter()
-                .all(|quote| quote.truncated && quote.text.starts_with("引用"))
-        );
+        assert!(preview.iter().all(|quote| {
+            quote.truncated
+                && quote.text.starts_with("引用")
+                && quote
+                    .note
+                    .as_ref()
+                    .is_some_and(|note| note.truncated && !note.text.is_empty())
+        }));
         assert!(serde_json::to_vec(&preview).unwrap().len() < 32 * 1024);
         assert_eq!(original[0].text.len(), 70_000);
+
+        let long_note = "批注内容。".repeat(300);
+        let normal = vec![maka_agent_facts::input::QuoteRef {
+            text: "Selected excerpt".into(),
+            label: None,
+            source: None,
+            source_message_id: None,
+            source_turn_id: None,
+            note: Some(maka_agent_facts::input::QuoteNote::try_from(long_note.clone()).unwrap()),
+        }];
+        let normal_preview = quotes(&normal);
+        assert_eq!(
+            normal_preview[0].note,
+            Some(wire::HistoryNote {
+                text: long_note,
+                truncated: false,
+            })
+        );
     }
 }

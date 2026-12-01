@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, signal } from 'nsh';
+import { cleanup, signal, type Bounds, type ViewRef } from 'nsh';
 
 export type SelectionPressHandlers = {
   onPressDown(): void;
@@ -25,87 +25,186 @@ export type SelectionPressHandlers = {
   onPress(): void;
 };
 
+export type SelectionMeta = {
+  pageBounds?: Bounds;
+  dragging?: boolean;
+};
+
 /** Explicit selection state owned by a single rendered message row. */
 export type MessageSelection = {
   /** Live non-blank selection in this message, preserving original whitespace. */
   current(): string | null;
+  /** Settled desktop selection with page bounds for anchoring a floating action bar. */
+  floating(): { text: string; pageBounds: Bounds } | null;
   /** Record a selection update from one body source inside this message. */
-  set(text: string, source: string): void;
+  set(text: string, source: string, meta?: SelectionMeta): void;
+  /** Register the selectable view so `clear()` drops its native highlight. */
+  bindArea(source: string, ref: ViewRef | undefined): void;
   /** Capture the live passage, or one cleared by the same mouse-down turn. */
   captureForPress(): string | null;
   /** Keep the open-time selection steady while a context menu is open. */
   holdForMenu(open: boolean): void;
+  /** Hide the floating action bar (e.g. when the transcript scrolls so pageBounds stales). */
+  dismissFloating(): void;
   /** Discard any active or pending selection once a command consumes it. */
   clear(): void;
-  /** Bind a button so mouse-down captures the passage before mouse-up fires `onPress`. */
+  /** Bind a button so mouse-down captures the passage and keeps the toolbar mounted until release. */
   bindPress(run: (passage: string | null) => void): SelectionPressHandlers;
 };
+
+type FloatingTarget = { text: string; pageBounds: Bounds };
+type FloatingPhase = 'live' | 'justCleared' | 'pressHeld';
 
 export function createMessageSelection(
   registerCleanup: (fn: () => void) => void = cleanup,
 ): MessageSelection {
-  const live = signal<{ source: string; text: string } | null>(null);
+  const live = signal<{
+    source: string;
+    text: string;
+    pageBounds?: Bounds;
+    dragging: boolean;
+  } | null>(null);
   const menuPassage = signal<string | null>(null);
+  // Single signal for floating toolbar visibility so live -> justCleared -> pressHeld
+  // handovers never emit an intermediate null that would unmount the pressed button.
+  const floatingTarget = signal<FloatingTarget | null>(null);
+  let floatingPhase: FloatingPhase | null = null;
+  let floatingDismissed = false;
   let menuOpenCount = 0;
+  let pressOwner: symbol | null = null;
+  const areas = new Map<string, ViewRef>();
   // A button mouse-down clears text selection immediately before firing
   // `onPressDown` in the same event turn. Hold that just-cleared text only
   // until the end of the turn so a real click-away clears immediately.
   let justCleared: string | null = null;
   let clearTimer: ReturnType<typeof setTimeout> | null = null;
-  const dropJustCleared = () => {
-    justCleared = null;
+
+  const cancelClearTimer = () => {
     if (clearTimer !== null) {
       clearTimeout(clearTimer);
       clearTimer = null;
     }
   };
+  const dropJustCleared = () => {
+    justCleared = null;
+    cancelClearTimer();
+    if (floatingPhase === 'justCleared') {
+      floatingPhase = null;
+      floatingTarget.set(null);
+    }
+  };
+  const syncFloatingFromLive = () => {
+    const current = live();
+    if (
+      menuOpenCount === 0 &&
+      !floatingDismissed &&
+      current &&
+      !current.dragging &&
+      current.pageBounds
+    ) {
+      floatingPhase = 'live';
+      floatingTarget.set({ text: current.text, pageBounds: current.pageBounds });
+      return;
+    }
+    floatingPhase = null;
+    floatingTarget.set(null);
+  };
+
   registerCleanup(() => {
-    dropJustCleared();
+    justCleared = null;
+    cancelClearTimer();
+    floatingPhase = null;
+    floatingTarget.set(null);
+    pressOwner = null;
     menuOpenCount = 0;
+    areas.clear();
   });
 
   const captureForPress = () => {
-    const value = menuPassage() ?? live()?.text ?? justCleared;
+    const value = menuPassage() ?? live()?.text ?? floatingTarget()?.text ?? justCleared;
     dropJustCleared();
     return value;
   };
 
   return {
     current: () => menuPassage() ?? live()?.text ?? null,
-    set(text: string, source: string) {
+    floating: () => floatingTarget(),
+    set(text: string, source: string, meta?: SelectionMeta) {
       if (text.trim()) {
-        dropJustCleared();
-        live.set({ source, text });
+        justCleared = null;
+        cancelClearTimer();
+        pressOwner = null;
+        floatingDismissed = false;
+        const next = {
+          source,
+          text,
+          pageBounds: meta?.pageBounds,
+          dragging: meta?.dragging ?? false,
+        };
+        live.set(next);
+        syncFloatingFromLive();
         return;
       }
       const current = live();
       if (current !== null && current.source === source) {
         live.set(null);
         justCleared = current.text;
-        if (clearTimer !== null) clearTimeout(clearTimer);
+        // Keep floatingTarget untouched when transitioning from live to justCleared
+        // so the toolbar overlay and its pressed button stay mounted atomically.
+        if (floatingPhase === 'live') floatingPhase = 'justCleared';
+        cancelClearTimer();
         clearTimer = setTimeout(() => {
           clearTimer = null;
           justCleared = null;
+          if (floatingPhase === 'justCleared') {
+            floatingPhase = null;
+            floatingTarget.set(null);
+          }
         }, 0);
       }
+    },
+    bindArea(source: string, ref: ViewRef | undefined) {
+      if (ref) areas.set(source, ref);
+      else areas.delete(source);
     },
     captureForPress,
     holdForMenu(open: boolean) {
       if (open) {
         menuOpenCount += 1;
         menuPassage.set(live()?.text ?? justCleared);
-        dropJustCleared();
+        justCleared = null;
+        cancelClearTimer();
+        pressOwner = null;
+        floatingPhase = null;
+        floatingTarget.set(null);
         return;
       }
       menuOpenCount = Math.max(0, menuOpenCount - 1);
-      if (menuOpenCount === 0) menuPassage.set(null);
+      if (menuOpenCount === 0) {
+        menuPassage.set(null);
+        if (floatingPhase === null) syncFloatingFromLive();
+      }
+    },
+    dismissFloating() {
+      floatingDismissed = true;
+      pressOwner = null;
+      floatingPhase = null;
+      floatingTarget.set(null);
     },
     clear() {
-      dropJustCleared();
+      const source = live()?.source;
+      justCleared = null;
+      cancelClearTimer();
+      pressOwner = null;
+      floatingDismissed = false;
+      floatingPhase = null;
+      floatingTarget.set(null);
       menuPassage.set(null);
       live.set(null);
+      if (source) areas.get(source)?.clearSelection?.();
     },
     bindPress(run) {
+      const token = Symbol('press');
       let captured: string | null | undefined;
       let releaseTimer: ReturnType<typeof setTimeout> | null = null;
       const reset = () => {
@@ -113,6 +212,10 @@ export function createMessageSelection(
         if (releaseTimer !== null) {
           clearTimeout(releaseTimer);
           releaseTimer = null;
+        }
+        if (pressOwner === token) {
+          pressOwner = null;
+          if (floatingPhase === 'pressHeld') syncFloatingFromLive();
         }
       };
       registerCleanup(reset);
@@ -122,6 +225,10 @@ export function createMessageSelection(
             clearTimeout(releaseTimer);
             releaseTimer = null;
           }
+          if (floatingTarget() !== null) {
+            floatingPhase = 'pressHeld';
+            pressOwner = token;
+          }
           captured = captureForPress();
         },
         onPressUp() {
@@ -129,6 +236,10 @@ export function createMessageSelection(
           releaseTimer = setTimeout(() => {
             releaseTimer = null;
             captured = undefined;
+            if (pressOwner === token) {
+              pressOwner = null;
+              if (floatingPhase === 'pressHeld') syncFloatingFromLive();
+            }
           }, 0);
         },
         onPress() {

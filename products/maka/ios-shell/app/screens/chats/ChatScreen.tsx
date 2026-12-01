@@ -2228,8 +2228,12 @@ export function ChatScreen(
                   <UserBubble>
                     <HistoryQuotes
                       quotes={send().draft.quotes.map(({ reference }) => ({
-                        ...reference,
+                        text: reference.text,
+                        label: reference.label ?? reference.source?.sessionName ?? null,
                         truncated: false,
+                        ...(reference.note
+                          ? { note: { text: reference.note, truncated: false } }
+                          : {}),
                       }))}
                     />
                     <If when={send().draft.input.text}>

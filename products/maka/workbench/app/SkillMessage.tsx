@@ -62,9 +62,13 @@ export function SkillMessage(props: {
           when={props.presentation().kind === 'tokens'}
           else={wrap(
             <View
+              ref={(node) => props.selection?.bindArea('plain', node)}
               selectable
-              onSelectionChange={(event: { text: string }) =>
-                props.selection?.set(event.text, 'plain')
+              onSelectionChange={(event) =>
+                props.selection?.set(event.text, 'plain', {
+                  pageBounds: event.pageBounds,
+                  dragging: event.dragging,
+                })
               }
             >
               <Text style={{ ...readingTextStyle(), color: C.text }}>

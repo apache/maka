@@ -17609,9 +17609,33 @@ export const contracts: {
                   truncated: {
                     type: 'boolean',
                   },
+                  note: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HistoryNote',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['text', 'truncated'],
+              },
+              HistoryNote: {
+                description: 'Bounded display preview of a user comment attached to a quote.',
+                type: 'object',
+                properties: {
+                  text: {
+                    type: 'string',
+                  },
+                  truncated: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['text'],
               },
               QuickReplyInfo: {
                 description:
@@ -27746,9 +27770,33 @@ export const contracts: {
                   truncated: {
                     type: 'boolean',
                   },
+                  note: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HistoryNote',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['text', 'truncated'],
+              },
+              HistoryNote: {
+                description: 'Bounded display preview of a user comment attached to a quote.',
+                type: 'object',
+                properties: {
+                  text: {
+                    type: 'string',
+                  },
+                  truncated: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['text'],
               },
               QuickReplyInfo: {
                 description:
@@ -36664,6 +36712,16 @@ export const contracts: {
                       },
                     ],
                   },
+                  note: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/QuoteNote',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['text'],
@@ -36694,6 +36752,10 @@ export const contracts: {
                   "JavaScript epoch milliseconds, preserving fractional timestamps within Date's range.",
                 type: 'number',
                 format: 'double',
+              },
+              QuoteNote: {
+                description: 'Non-empty user comment attached to a quoted excerpt.',
+                type: 'string',
               },
               AgentQueueMessageMissingReason: {
                 type: 'string',
@@ -46620,6 +46682,16 @@ export const contracts: {
                       },
                     ],
                   },
+                  note: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/QuoteNote',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['text'],
@@ -46650,6 +46722,10 @@ export const contracts: {
                   "JavaScript epoch milliseconds, preserving fractional timestamps within Date's range.",
                 type: 'number',
                 format: 'double',
+              },
+              QuoteNote: {
+                description: 'Non-empty user comment attached to a quoted excerpt.',
+                type: 'string',
               },
               AgentSendDelivery: {
                 oneOf: [

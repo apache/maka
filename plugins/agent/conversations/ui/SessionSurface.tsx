@@ -302,7 +302,10 @@ export type ConversationWindow = {
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
   command(id: string): void;
-  prompt?(sessionId: string, input: { text: string; mode: 'insert' | 'send' }): boolean;
+  prompt?(
+    sessionId: string,
+    input: { text?: string; quotes?: QuoteRef[]; mode: 'insert' | 'send' },
+  ): boolean;
 };
 
 // A pane opened beside the main one shares its catalog read and leaves the
@@ -2918,20 +2921,29 @@ export function createConversationUi(
     visible: computerVisible,
     report: (reason) => console.warn('Computer Stage:', reason),
   });
-  const deliverPrompt = (input: { text: string; mode: 'insert' | 'send' }): boolean => {
+  const deliverPrompt = (input: {
+    text?: string;
+    quotes?: QuoteRef[];
+    mode: 'insert' | 'send';
+  }): boolean => {
     const owner = handle();
     const sid = selected();
     if (!owner || !sid || !owner.editable()) return false;
+    const text = input.text ?? '';
+    const quoteList = input.quotes ?? [];
     if (input.mode === 'insert') {
-      const prev = owner.draft();
-      const sep =
-        prev.length === 0 || prev.endsWith('\n\n') ? '' : prev.endsWith('\n') ? '\n' : '\n\n';
-      owner.changeDraft(prev + sep + input.text);
+      if (quoteList.length > 0 && !owner.addDraftQuotes(quoteList)) return false;
+      if (text) {
+        const prev = owner.draft();
+        const sep =
+          prev.length === 0 || prev.endsWith('\n\n') ? '' : prev.endsWith('\n') ? '\n' : '\n\n';
+        owner.changeDraft(prev + sep + text);
+      }
       owner.focus();
       return true;
     }
     if (!owner.connected()) return false;
-    return owner.sendExternalPrompt(input.text);
+    return owner.sendExternalPrompt(quoteList.length > 0 ? { text, quotes: quoteList } : text);
   };
   const previewHandle = {
     shown: resources.shown,
@@ -4028,6 +4040,11 @@ function projectComposerSession(
     draft: owner.draft,
     quotes: owner.quotes,
     removeQuote: owner.removeQuote,
+    setQuoteNote: owner.setQuoteNote,
+    focusedQuote: owner.focusedQuote,
+    focusQuote: owner.focusQuote,
+    askSideWithQuotes: owner.askSideWithQuotes,
+    canAskSideWithQuotes: owner.canAskSideWithQuotes,
     previewImage: owner.previewImage,
     editable: owner.editable,
     loading: owner.loading,
