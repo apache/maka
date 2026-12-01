@@ -17,8 +17,8 @@
  * under the License.
  */
 
-//! Buffered keys survive a popup input replacement. Exercise AppKit's event
-//! monitor and native field editor, including a scoped navigation binding.
+//! Buffered keys survive a popup input replacement, an in-place placeholder
+//! update keeps editing active, and an abandoned autofocus releases held keys.
 
 use std::{
     sync::{Arc, Mutex},
@@ -44,17 +44,40 @@ pub(super) fn run() {
         import { Window } from "nsh/desktop";
         function App() {
             const page = signal(0);
+            const hint = signal("First hint");
+            const text = signal("");
+            let unbind = () => {};
+            const bindScoped = (input: any) => {
+                unbind();
+                unbind = input
+                    ? keymap.bind("down", () => host.post("report", ["down", page()]),
+                        {when: "always", within: input})
+                    : () => {};
+            };
+            keymap.bind("f6", () => {
+                hint.set("Updated hint");
+                text.set("");
+            }, {when: "always"});
+            keymap.bind("down", () => host.post("report", ["fallback-down", page()]),
+                {when: "notEditing"});
             const launcher = Window.open(() => <View style={{flex: 1}}>
                 <Each of={[page()]} key={value => value}>
-                    {() => <Input autoFocus submitBehavior="submit"
-                        style={{height: 36}}
-                        onFocus={() => host.post("report", ["focused", page()])}
-                        onChange={({value}) => host.post("report", ["typed", page(), value])}
-                        onSubmit={() => page.set(page() + 1)}
-                        ref={input => {
-                            keymap.bind("down", () => host.post("report", ["down", page()]),
-                                {when: "always", within: input});
-                        }} />}
+                    {() => <View style={{pointerEvents: page() === 2 ? "none" : "auto"}}>
+                        <Input autoFocus submitBehavior="submit"
+                            placeholder={hint()}
+                            value={text()}
+                            style={{height: 36}}
+                            onFocus={() => host.post("report", ["focused", page()])}
+                            onChange={({value}) => {
+                                text.set(value);
+                                host.post("report", ["typed", page(), value]);
+                            }}
+                            onSubmit={() => {
+                                text.set("");
+                                page.set(page() + 1);
+                            }}
+                            ref={bindScoped} />
+                    </View>}
                 </Each>
             </View>, {
                 id: "queue-probe", title: "NSH queued input probe", kind: "popup", activate: false,
@@ -125,23 +148,46 @@ pub(super) fn run() {
         ).unwrap();
         app.sendEvent(&event);
     };
+    let wait_for = |label: &str, pred: &dyn Fn(&[serde_json::Value]) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let observed = reports.lock().unwrap();
+            if pred(&observed) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{label}: {observed:?}");
+            drop(observed);
+            pump();
+        }
+    };
+
+    // 1. Replacing the popup input preserves buffered typing and scoped navigation.
     send(36, "\r");
     send(0, "a");
     send(125, "\u{f701}");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let observed = reports.lock().unwrap();
-        if observed.contains(&json!(["typed", 1, "a"])) && observed.contains(&json!(["down", 1])) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "queued popup input was stranded: {observed:?}"
-        );
-        drop(observed);
+    wait_for("queued popup input was stranded", &|obs| {
+        obs.contains(&json!(["typed", 1, "a"])) && obs.contains(&json!(["down", 1]))
+    });
+
+    // 2. Clearing text + updating placeholder in place inside a non-activating popup keeps editing active.
+    send(97, "\u{f709}"); // F6
+    for _ in 0..10 {
         pump();
     }
-    println!("queued input: popup replacement preserves typing and scoped navigation");
+    send(11, "b");
+    wait_for("in-place placeholder update dropped popup typing", &|obs| {
+        obs.contains(&json!(["typed", 1, "b"]))
+    });
+
+    // 3. Abandoned (unreachable) autofocus releases buffered printable + navigation keys.
+    send(36, "\r");
+    send(7, "x");
+    send(125, "\u{f701}");
+    wait_for("abandoned autofocus left buffered keys stranded", &|obs| {
+        obs.contains(&json!(["fallback-down", 2]))
+    });
+
+    println!("queued input: popup replacement, restyle, and abandoned autofocus pass");
     view.stop();
     main.close();
 }

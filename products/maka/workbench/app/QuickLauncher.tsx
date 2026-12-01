@@ -453,6 +453,7 @@ export function Launcher(props: {
       }),
   );
   const input = signal<InputRef | undefined>(undefined);
+  const syncedValue = signal<string | null>(null);
   const refocus = () => input()?.focus();
   // A tool can be entered from a result row while the query does not have focus.
   effect(() => {
@@ -933,7 +934,7 @@ export function Launcher(props: {
             autoFocus
             accessibilityLabel={placeholder()}
             placeholder={placeholder()}
-            value={query()}
+            value={syncedValue() ?? query()}
             onSelectionChange={({ start, end }) => voiceRange.set({ start, end })}
             onCompositionChange={(event) => {
               composing.set(event.composing);
@@ -955,7 +956,13 @@ export function Launcher(props: {
                       (row) => entryMatch(word, undefined, row.entry.keywords) !== null,
                     );
                   if (row) {
-                    props.enter(row.item, prefix[2]!);
+                    const rest = prefix[2]!;
+                    if (rest === query()) {
+                      // Reusing the native field leaves `value` on screen if `query` stays equal.
+                      syncedValue.set(value);
+                      syncedValue.set(null);
+                    }
+                    props.enter(row.item, rest);
                     return;
                   }
                 }

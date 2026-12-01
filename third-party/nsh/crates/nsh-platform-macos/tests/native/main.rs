@@ -158,11 +158,11 @@ fn main() {
                 window_escape::run();
             } else if std::env::var_os("NSH_WINDOW_FOCUS_CHECK_ONLY").is_some() {
                 window_focus::run();
-            } else if cfg!(feature = "js")
-                && std::env::var_os("NSH_INPUT_QUEUE_CHECK_ONLY").is_some()
-            {
+            } else if std::env::var_os("NSH_INPUT_QUEUE_CHECK_ONLY").is_some() {
                 #[cfg(feature = "js")]
                 input_queue::run();
+                #[cfg(not(feature = "js"))]
+                panic!("NSH_INPUT_QUEUE_CHECK_ONLY requires feature `js`");
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
                 tap_feedback::run();
             } else if std::env::var_os("NSH_TEXT_VIEW_SELECTION_CHECK_ONLY").is_some() {

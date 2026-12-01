@@ -4884,10 +4884,7 @@ pub(crate) fn wants_text(surface: &Surface) -> bool {
 // --- Focus fence -------------------------------------------------------------
 
 enum Held {
-    NsKey {
-        event: Retained<NSEvent>,
-        needs_editable: bool,
-    },
+    NsKey(Retained<NSEvent>),
     MenuPaste {
         plain: bool,
     },
@@ -5150,11 +5147,7 @@ pub(crate) fn hold_nsevent(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     if !(edits || function || chord || printable) {
         return false;
     }
-    let needs_editable = printable;
-    queue_if_unsettled(surface, || Held::NsKey {
-        event: Retained::from(event),
-        needs_editable,
-    })
+    queue_if_unsettled(surface, || Held::NsKey(Retained::from(event)))
 }
 
 fn replay_nsevent(surface: &Rc<Surface>, event: &NSEvent) {
@@ -5322,7 +5315,7 @@ fn flush_pending(surface: &Rc<Surface>) {
     }
     let mut taken = false;
     loop {
-        if behind(surface) || is_changing(surface) {
+        if behind(surface) || is_changing(surface) || has_pending_auto_focus(surface) {
             return;
         }
         let next = FOCUS.with(|f| {
@@ -5333,9 +5326,11 @@ fn flush_pending(surface: &Rc<Surface>) {
         let Some(next) = next else {
             break;
         };
-        let needs_editable = match &next {
-            Held::NsKey { needs_editable, .. } => *needs_editable,
-            Held::MenuPaste { .. } => true,
+        // Once autofocus has settled, desktop AppKit keys and menu pastes must
+        // drain rather than stranding subsequent input behind an unreachable
+        // target; terminal/dev inputs keep their stranded-target contract.
+        let wait_for_editable = match &next {
+            Held::NsKey(_) | Held::MenuPaste { .. } => false,
             #[cfg(any(feature = "dev", feature = "terminal"))]
             Held::Paste { .. } => true,
             #[cfg(feature = "terminal")]
@@ -5343,7 +5338,7 @@ fn flush_pending(surface: &Rc<Surface>) {
             #[cfg(feature = "terminal")]
             Held::TerminalComposition { .. } => true,
         };
-        if needs_editable && !wants_text(surface) {
+        if wait_for_editable && !wants_text(surface) {
             if is_armed(surface) {
                 FOCUS.with(|f| {
                     f.borrow_mut()
@@ -5356,7 +5351,7 @@ fn flush_pending(surface: &Rc<Surface>) {
             return;
         }
         match next {
-            Held::NsKey { event, .. } => replay_nsevent(surface, &event),
+            Held::NsKey(event) => replay_nsevent(surface, &event),
             Held::MenuPaste { plain } => replay_menu_paste(surface, plain),
             #[cfg(any(feature = "dev", feature = "terminal"))]
             Held::Paste { window, content } => {

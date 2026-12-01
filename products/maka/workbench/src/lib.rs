@@ -2919,6 +2919,19 @@ mod tests {
             assert_eq!(app.screen().input_text(home).unwrap(), Some(tool));
             assert!(app.screen().selected(&row).unwrap());
         }
+        // A pasted/single-edit prefix into an empty query keeps rest === query() (""),
+        // so reusing the input must still clear the native field text.
+        app.press_key("mod+a").unwrap();
+        app.press_key("backspace").unwrap();
+        assert_eq!(app.screen().input_text(home).unwrap(), Some(""));
+        app.paste(home, &nsh_core::PasteEvent::new("One ")).unwrap();
+        let scoped = "label:Search Alpha One";
+        app.wait_for(scoped).unwrap();
+        assert_eq!(app.screen().id(scoped).unwrap(), input);
+        assert_eq!(app.screen().input_text(scoped).unwrap(), Some(""));
+        app.press_key("escape").unwrap();
+        assert_eq!(app.screen().id(home).unwrap(), input);
+        assert_eq!(app.screen().input_text(home).unwrap(), Some(""));
     }
 
     #[test]

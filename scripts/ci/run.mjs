@@ -628,10 +628,10 @@ export function executor(
       await run(join(target, 'ci/maka-bridge'), ['--version']);
       await nextest(id);
     } else if (id === 'macos-nsh') {
-      await runSuites(['unit', 'menu', 'shader-resize', 'focus', 'undo'], async (stage) => {
+      await runSuites(['unit', 'menu', 'shader-resize', 'input-queue', 'undo'], async (stage) => {
         if (stage === 'unit')
           await nextest(id, false, filter, ['--no-tests=fail', '-j', '1', ...extra]);
-        else if (stage === 'menu' || stage === 'shader-resize' || stage === 'focus')
+        else if (stage === 'menu' || stage === 'shader-resize' || stage === 'input-queue')
           await cargo(
             [
               'test',
