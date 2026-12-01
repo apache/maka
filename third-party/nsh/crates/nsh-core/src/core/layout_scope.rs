@@ -146,6 +146,11 @@ impl<M: TextEngine> Core<M> {
                 }
                 out.push(item);
             }
+            // Close any open scoped run so a later commit merged into the same
+            // engine frame (such as list cell binds) does not inherit it.
+            if current.is_some() {
+                out.push(MountItem::LayoutAnimation(LayoutAnimation::default()));
+            }
             self.mount = out;
         }
         resized.clear();

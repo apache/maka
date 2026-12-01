@@ -41,7 +41,7 @@ mod projection;
 mod source;
 mod stream;
 
-pub(super) use media::{attachment_image, tool_image};
+pub(super) use media::{attachment_image, attachment_is_image, tool_image};
 pub(crate) use media::{snapshot_attachment_image, snapshot_tool_image};
 pub(crate) use source::snapshot_source;
 

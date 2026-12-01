@@ -4665,7 +4665,8 @@ export function Conversation(props: ConversationProps) {
         targets = documentTargets(TextView.parse(message.text));
         parsedTargets.set(message, targets);
       }
-      for (const { target, label } of targets) {
+      for (const mention of targets) {
+        const { target } = mention;
         if (!target || target.startsWith('#')) continue;
         const web = /^https?:\/\//i.test(target);
         if (
@@ -4676,8 +4677,7 @@ export function Conversation(props: ConversationProps) {
           continue;
         const owner = source(target);
         mentions.push({
-          target,
-          label,
+          ...mention,
           at,
           sessionId: owner,
           key: web ? target : JSON.stringify([owner, target]),

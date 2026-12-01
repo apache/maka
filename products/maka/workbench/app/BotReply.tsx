@@ -19,6 +19,7 @@
 
 import { cleanup, Clipboard, computed, platform, signal, Text, View } from 'nsh';
 import { Button, ContextMenu, MenuItem, TextView } from 'nsh/base';
+import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
@@ -166,7 +167,12 @@ export function BotReply(props: {
                                       )
                                     : undefined
                                 }
+                                codeBlockActions={codeBlockActions()}
+                                renderCodeBlockAction={(action) => (
+                                  <CodeBlockAction action={action} />
+                                )}
                                 styles={{
+                                  ...codeBlockStyles(C.text, props.metrics ? 8 : 12),
                                   root: { ...chatBodyTextStyle(), color: C.text },
                                   paragraph: chatBodyTextStyle(),
                                   link: { color: C.accentText, textDecorationColor: C.accentText },

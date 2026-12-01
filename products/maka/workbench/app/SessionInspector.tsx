@@ -18,7 +18,7 @@
  */
 
 import { formatCount } from './numberFormat';
-import { cleanup, effect, Scroll, signal, Text, untracked, View } from 'nsh';
+import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
 import { Button, Popover } from 'nsh/base';
 
 import type {
@@ -26,11 +26,12 @@ import type {
   WorkspaceSourceItem,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { type AnswerSource, AnswerSourceList } from './AnswerSources';
+import { toast } from './toastStore';
 import { useHost } from './host';
-import type { SessionLink } from './sessionLinks';
+import { accessibleLinkNames, inspectorAttachmentKinds, type SessionLink } from './sessionLinks';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { createText, errorText } from './text';
+import { createText, errorText, renderText } from './text';
 import {
   basenameLabel,
   type GitHubPullSummary,
@@ -41,6 +42,7 @@ import {
 import {
   C,
   captionTextStyle,
+  IconButton,
   controlStyle,
   floatingShadow,
   floatingStyle,
@@ -75,6 +77,8 @@ function countPatchLines(patch: string): { added: number; deleted: number } {
   return { added, deleted };
 }
 
+const linkRowHeight = 24;
+
 export function SessionInspector(props: {
   sessionId: string;
   workspacePath?: string;
@@ -96,6 +100,10 @@ export function SessionInspector(props: {
   openPullRequest?(target: Omit<WorkspacePullRequestTarget, 'sessionId'>): void;
 }) {
   const host = useHost();
+  const attachmentKind = inspectorAttachmentKinds(props.links, (ref) =>
+    host.query('agent', 'attachmentIsImage', ref),
+  );
+  const accessibleNames = computed(() => accessibleLinkNames(props.links()));
   const revisions = signal<GitRevisions | null>(null);
   const diffStats = signal<{ files: number; added: number; deleted: number } | null>(null);
   const changesError = createText();
@@ -239,15 +247,151 @@ export function SessionInspector(props: {
     return { top, height };
   };
 
-  const sectionTitleStyle = {
+  const panelColor = () => (props.floating ? C.floating : C.card);
+  const sectionTitleStyle = () => ({
     fontSize: 12,
     lineHeight: 16,
     fontWeight: '500' as const,
     color: C.muted,
-  };
+  });
   const divider = () => (
     <View style={{ height: 1, backgroundColor: C.line, marginHorizontal: 12 }} />
   );
+
+  function LinksSection() {
+    const linkContentHeight = signal(0);
+    const linkViewportHeight = signal(0);
+    const linkScrollY = signal(0);
+    return (
+      <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
+        <Text style={sectionTitleStyle()}>{tr('Session links')}</Text>
+        <View style={{ position: 'relative' }}>
+          <Scroll
+            style={{ maxHeight: 3 * linkRowHeight, flexShrink: 0 }}
+            onLayout={({ bounds }) => linkViewportHeight.set(bounds.size.height)}
+            onScroll={({ offset }) => linkScrollY.set(offset.y)}
+          >
+            <View onLayout={({ bounds }) => linkContentHeight.set(bounds.size.height)}>
+              <Each of={props.links()} key={(link) => link.key}>
+                {(link) => {
+                  let ref: import('nsh').ViewRef | undefined;
+                  cleanup(() => {
+                    ref = undefined;
+                  });
+                  const hovered = signal(false);
+                  const focused = signal(false);
+                  const kind = attachmentKind(link);
+                  const name = () => link().label || link().target;
+                  const accessibleName = () => accessibleNames().get(link().key) || name();
+                  const copy = async () => {
+                    try {
+                      await Clipboard.writeText(link().target);
+                      toast.show({ id: 'session-link.copy', message: tr('Copied') });
+                    } catch (reason) {
+                      toast.show({
+                        id: 'session-link.copy',
+                        tone: 'danger',
+                        message: renderText(errorText(reason, 'Could not copy to the clipboard.')),
+                      });
+                    }
+                  };
+                  return (
+                    <View
+                      onMouseEnter={() => hovered.set(true)}
+                      onMouseLeave={() => hovered.set(false)}
+                      onFocusIn={() => focused.set(true)}
+                      onFocusOut={() => focused.set(false)}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        height: linkRowHeight,
+                      }}
+                    >
+                      <Button
+                        ref={(node) => {
+                          ref = node;
+                        }}
+                        role="link"
+                        accessibilityLabel={accessibleName() + ', ' + tr(kind())}
+                        tooltip={textTooltip(() => link().target)}
+                        onPress={() =>
+                          void props.openSessionLink(
+                            link().target,
+                            () => {
+                              if (!ref) return false;
+                              ref.focus();
+                              return true;
+                            },
+                            link().sessionId,
+                          )
+                        }
+                        style={{
+                          ...menuRowStyle(),
+                          flex: 1,
+                          minWidth: 0,
+                          minHeight: linkRowHeight,
+                          paddingVertical: 0,
+                          alignItems: 'baseline',
+                        }}
+                        hoverStyle={menuRowHoverStyle()}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Text
+                          style={[
+                            {
+                              ...captionTextStyle,
+                              flex: 1,
+                              minWidth: 0,
+                              color: C.accentText,
+                            },
+                            { numberOfLines: 1, textOverflow: 'ellipsis' },
+                          ]}
+                        >
+                          {name()}
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            lineHeight: 16,
+                            flexShrink: 0,
+                            color: C.secondary,
+                          }}
+                        >
+                          {tr(kind())}
+                        </Text>
+                      </Button>
+                      <View style={{ opacity: hovered() || focused() ? 1 : 0 }}>
+                        <IconButton
+                          compact
+                          label={tr('Copy link') + ' · ' + accessibleName()}
+                          tooltip={tr('Copy link')}
+                          icon="copy"
+                          onPress={copy}
+                        />
+                      </View>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </Scroll>
+          <If when={linkContentHeight() - linkScrollY() > linkViewportHeight() + 1}>
+            <View
+              style={{
+                position: 'absolute',
+                bottom: 0,
+                left: 0,
+                right: 0,
+                height: 6,
+                pointerEvents: 'none',
+                backgroundImage: `linear-gradient(180deg, ${panelColor()}00 0%, ${panelColor()} 100%)`,
+              }}
+            />
+          </If>
+        </View>
+      </View>
+    );
+  }
 
   return (
     <View
@@ -263,7 +407,7 @@ export function SessionInspector(props: {
         marginBottom: 12,
         marginRight: 12,
         borderRadius: radius(12),
-        backgroundColor: props.floating ? C.floating : C.card,
+        backgroundColor: panelColor(),
         ...(props.floating
           ? {
               borderWidth: lineWidth(),
@@ -284,70 +428,19 @@ export function SessionInspector(props: {
         >
           <If when={props.answerSources().length > 0}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
-              <Text style={sectionTitleStyle}>{tr('Answer sources')}</Text>
+              <Text style={sectionTitleStyle()}>{tr('Answer sources')}</Text>
               <AnswerSourceList sources={props.answerSources} openLink={props.openLink} />
             </View>
             {divider()}
           </If>
-          {/* 1. Worktree reference & switcher */}
           <If when={props.links().length > 0}>
-            <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
-              <Text style={sectionTitleStyle}>{tr('Session links')}</Text>
-              <Each of={props.links()} key={(link) => link.key}>
-                {(link) => {
-                  let ref: import('nsh').ViewRef | undefined;
-                  cleanup(() => {
-                    ref = undefined;
-                  });
-                  return (
-                    <Button
-                      ref={(node) => {
-                        ref = node;
-                      }}
-                      role="link"
-                      accessibilityLabel={link().label || link().target}
-                      tooltip={textTooltip(() => link().target)}
-                      onPress={() =>
-                        void props.openSessionLink(
-                          link().target,
-                          () => {
-                            if (!ref) return false;
-                            ref.focus();
-                            return true;
-                          },
-                          link().sessionId,
-                        )
-                      }
-                      style={menuRowStyle()}
-                      hoverStyle={menuRowHoverStyle()}
-                      focusStyle={quietFocusStyle()}
-                    >
-                      <View style={{ flex: 1, minWidth: 0 }}>
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.accentText },
-                            { numberOfLines: 1 },
-                          ]}
-                        >
-                          {link().label || link().target}
-                        </Text>
-                        <If when={Boolean(link().label) && link().label !== link().target}>
-                          <Text style={[captionTextStyle, { numberOfLines: 1 }]}>
-                            {link().target}
-                          </Text>
-                        </If>
-                      </View>
-                    </Button>
-                  );
-                }}
-              </Each>
-            </View>
+            <LinksSection />
             {divider()}
           </If>
           <If when={Boolean(effectivePath())}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 8 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Text style={{ ...sectionTitleStyle, flex: 1 }}>{tr('Worktree reference')}</Text>
+                <Text style={{ ...sectionTitleStyle(), flex: 1 }}>{tr('Worktree reference')}</Text>
                 <Button
                   accessibilityLabel={tr('Refresh')}
                   tooltip={textTooltip(() => tr('Refresh'))}
@@ -368,7 +461,7 @@ export function SessionInspector(props: {
                 </Button>
               </View>
               <If when={Boolean(repositoryError())}>
-                <Text style={captionTextStyle}>{repositoryError()}</Text>
+                <Text style={{ ...captionTextStyle, color: C.danger }}>{repositoryError()}</Text>
               </If>
               <If
                 when={worktrees().length > 1 && props.selectWorktree !== undefined}
@@ -430,7 +523,7 @@ export function SessionInspector(props: {
                   marginBottom: 4,
                 }}
               >
-                <Text style={{ ...sectionTitleStyle, flex: 1 }}>{repoLabel()}</Text>
+                <Text style={{ ...sectionTitleStyle(), flex: 1 }}>{repoLabel()}</Text>
                 <Popover
                   open={repoMenuOpen()}
                   onOpenChange={({ open }) => repoMenuOpen.set(open)}
@@ -544,7 +637,7 @@ export function SessionInspector(props: {
                 </If>
               </Button>
               <If when={Boolean(changesError())}>
-                <Text style={captionTextStyle}>{changesError()}</Text>
+                <Text style={{ ...captionTextStyle, color: C.danger }}>{changesError()}</Text>
               </If>
             </View>
             {divider()}
@@ -553,7 +646,7 @@ export function SessionInspector(props: {
           {/* 3. Pull requests */}
           <If when={githubRepo() !== null && props.openPullRequest !== undefined}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
-              <Text style={{ ...sectionTitleStyle, marginBottom: 4 }}>{tr('Pull requests')}</Text>
+              <Text style={{ ...sectionTitleStyle(), marginBottom: 4 }}>{tr('Pull requests')}</Text>
               <If
                 when={pulls().length > 0}
                 else={
@@ -624,7 +717,7 @@ export function SessionInspector(props: {
                 marginBottom: 4,
               }}
             >
-              <Text style={{ ...sectionTitleStyle, flex: 1 }}>{tr('Open tabs')}</Text>
+              <Text style={{ ...sectionTitleStyle(), flex: 1 }}>{tr('Open tabs')}</Text>
               <If when={props.openFiles !== undefined}>
                 <Button
                   accessibilityLabel={tr('Browse files')}
