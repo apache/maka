@@ -523,6 +523,15 @@ pub enum HistoryCitation {
     },
 }
 
+/// Bounded display preview of a user comment attached to a quote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistoryNote {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
 /// Display preview only; the original input retains complete text and provenance.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -530,6 +539,8 @@ pub struct HistoryQuote {
     pub text: String,
     pub label: Option<String>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<HistoryNote>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

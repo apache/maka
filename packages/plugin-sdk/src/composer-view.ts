@@ -257,6 +257,16 @@ export interface ComposerSendBlock {
 export interface ComposerSession<Element = unknown> {
   quotes(): QuoteRef[];
   removeQuote(index: number): void;
+  /** Attach or clear a user comment on a draft quote by index. Returns false if rejected. */
+  setQuoteNote(index: number, note: string | null): boolean;
+  /** Draft quote index whose inline comment editor should be focused, if any. */
+  focusedQuote?(): number | null;
+  /** Focus or clear inline comment editing for a draft quote. */
+  focusQuote?(index: number | null): void;
+  /** Open a side question seeded with the current draft quotes, when supported. */
+  askSideWithQuotes?(): void;
+  /** Whether a side question can currently be anchored for the draft quotes. */
+  canAskSideWithQuotes?(): boolean;
   readonly sessionId: string;
   readonly prediction: ComposerPrediction;
   readonly queue: ComposerQueue;

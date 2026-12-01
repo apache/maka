@@ -274,13 +274,25 @@ export function HistoryQuotes(props: { quotes: NonNullable<AgentHistoryChunk['qu
           <Text
             style={{
               ...type.footnote,
-              color: token('foreground'),
+              color: entry().note ? token('muted-foreground') : token('foreground'),
               numberOfLines: 3,
               textOverflow: 'ellipsis',
             }}
           >
             {entry().text + (entry().truncated ? '…' : '')}
           </Text>
+          <If when={entry().note}>
+            {(note) => (
+              <Text
+                style={{
+                  ...type.body,
+                  color: token('foreground'),
+                }}
+              >
+                {note().text + (note().truncated ? '…' : '')}
+              </Text>
+            )}
+          </If>
         </View>
       )}
     </Each>
@@ -404,13 +416,29 @@ export function DraftQuoteStrip(props: {
                         <Text
                           style={{
                             ...type.footnote,
-                            color: token('glass-foreground'),
+                            color: reference().note
+                              ? token('glass-muted')
+                              : token('glass-foreground'),
                             numberOfLines: 1,
                             textOverflow: 'ellipsis',
                           }}
                         >
                           {reference().text}
                         </Text>
+                        <If when={reference().note}>
+                          {(note) => (
+                            <Text
+                              style={{
+                                ...type.footnote,
+                                color: token('glass-foreground'),
+                                numberOfLines: 1,
+                                textOverflow: 'ellipsis',
+                              }}
+                            >
+                              {note()}
+                            </Text>
+                          )}
+                        </If>
                       </View>
                     )}
                   </If>

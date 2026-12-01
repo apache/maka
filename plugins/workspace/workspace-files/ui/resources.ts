@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, effect, signal, untracked, type ViewRef } from 'nsh';
-import type { ResourceUpdate } from '../../../../packages/plugin-sdk/src/index.js';
+import type { QuoteRef, ResourceUpdate } from '../../../../packages/plugin-sdk/src/index.js';
 import type {
   WorkspaceFocusTarget,
   WorkspacePullRequestTarget,
@@ -102,7 +102,10 @@ export function createResources(
     sessions(): readonly string[];
     blocked(): boolean;
     directory(sessionId: string): string | undefined;
-    prompt?(sessionId: string, input: { text: string; mode: 'insert' | 'send' }): boolean;
+    prompt?(
+      sessionId: string,
+      input: { text?: string; quotes?: QuoteRef[]; mode: 'insert' | 'send' },
+    ): boolean;
     canPrompt?(): boolean;
     report(reason: unknown): void;
   },
@@ -662,9 +665,16 @@ export function createResources(
 
   const canPrompt = () => (options.canPrompt ? options.canPrompt() : Boolean(options.prompt));
 
-  const deliverPrompt = (sessionId: string, text: string, mode: 'insert' | 'send'): boolean => {
+  const deliverPrompt = (
+    sessionId: string,
+    payload: string | { text?: string; quotes?: QuoteRef[] },
+    mode: 'insert' | 'send',
+  ): boolean => {
     if (!options.prompt) return false;
-    return options.prompt(sessionId, { text, mode });
+    return options.prompt(
+      sessionId,
+      typeof payload === 'string' ? { text: payload, mode } : { ...payload, mode },
+    );
   };
 
   const runDefinitionLookup = async (

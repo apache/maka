@@ -110,88 +110,6 @@ export function SideQuotes(props: { quotes: readonly QuoteRef[] }) {
   );
 }
 
-/** The passages gathered to ask about together, above the composer. */
-export function SideQuoteTray(props: {
-  quotes(): readonly string[];
-  ask(): void;
-  remove(index: number): void;
-  clear(): void;
-}) {
-  const shown = createAnimatedValue(motionEnabled() ? 0 : 1);
-  if (motionEnabled()) void shown.spring(1, { stiffness: 320, damping: 30 });
-  cleanup(() => shown.stop());
-  return (
-    <View
-      style={{
-        marginTop: 8,
-        paddingVertical: 4,
-        paddingLeft: 12,
-        paddingRight: 4,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: radius(14),
-        backgroundColor: C.chrome,
-        opacity: shown,
-        transform: [{ translateY: shown.interpolate({ inputRange: [0, 1], outputRange: [6, 0] }) }],
-      }}
-    >
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, height: 32 }}>
-        <Icon name="ask" color={C.muted} size={14} />
-        <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: '600', flex: 1 }}>
-          {tr('{count} passages quoted', { count: props.quotes().length })}
-        </Text>
-        <TrayButton label={tr('Clear quotes')} color={C.muted} onPress={props.clear} />
-        <TrayButton label={tr('Ask about them beside')} color={C.accentText} onPress={props.ask} />
-      </View>
-      <Each
-        of={props.quotes().map((text, index) => ({ text, index }))}
-        key={(quote) => `${quote.index}:${quote.text}`}
-      >
-        {(quote) => (
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <View style={{ flex: 1, minWidth: 0, borderLeftWidth: 2, borderColor: C.accent }}>
-              <Text
-                style={[
-                  { ...captionTextStyle, color: C.secondary, paddingLeft: 10 },
-                  { numberOfLines: 1, textOverflow: 'ellipsis' },
-                ]}
-              >
-                {quote().text.replace(/\s+/g, ' ')}
-              </Text>
-            </View>
-            <IconButton
-              label={tr('Remove quote')}
-              icon="close"
-              onPress={() => props.remove(quote().index)}
-            />
-          </View>
-        )}
-      </Each>
-    </View>
-  );
-}
-
-function TrayButton(props: { label: string; color: string; onPress(): void }) {
-  return (
-    <Button
-      accessibilityLabel={props.label}
-      onPress={props.onPress}
-      style={{
-        height: 28,
-        paddingHorizontal: 8,
-        borderRadius: radius(8),
-        justifyContent: 'center',
-      }}
-      hoverStyle={{ backgroundColor: C.card }}
-      focusStyle={quietFocusStyle()}
-    >
-      <Text style={{ ...captionTextStyle, color: props.color, fontWeight: '600' }}>
-        {props.label}
-      </Text>
-    </Button>
-  );
-}
-
 function sideInputStyle() {
   return {
     ...bodyTextStyle,
@@ -515,7 +433,7 @@ export function SideComposer(props: {
     <View style={{ borderTopWidth: 1, borderTopColor: C.line, backgroundColor: C.panel }}>
       <If when={(props.session()?.quotes().length ?? 0) > 0}>
         <View style={{ paddingHorizontal: INSET, paddingTop: 10 }}>
-          <DraftQuotes owner={props.session()!} focusEditor={() => editor.focus()} />
+          <DraftQuotes owner={props.session()!} focusEditor={() => editor.focus()} send={send} />
         </View>
       </If>
       <InputRow

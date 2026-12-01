@@ -588,6 +588,7 @@ impl Owner {
                     source_turn_id: None,
                     source_message_id: Some(replied.id.clone()),
                     source: None,
+                    note: None,
                 }]);
             }
         }

@@ -54,8 +54,15 @@ async fn quoted_drafts_and_frozen_sends_survive_restart_without_consuming_newer_
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("client.db");
     let (host, key) = owner();
+    assert!(
+        serde_json::from_value::<DraftEdit>(
+            json!({"text":"","quotes":[{"text":"excerpt","note":"   "}],"attachments":[],"settledUploads":[]})
+        )
+        .is_err()
+    );
     let quote = json!({"text":"An original finding","sourceMessageId":"bot/4","sourceTurnId":"published-turn",
-        "source":{"sessionId":"bot","sessionName":"Bot","capturedAt":1234,"truncated":false}});
+        "source":{"sessionId":"bot","sessionName":"Bot","capturedAt":1234,"truncated":false},
+        "note":"Clarify the timeout invariant"});
     let edit: DraftEdit = serde_json::from_value(
         json!({"text":"","quotes":[quote],"attachments":[],"settledUploads":[]}),
     )
