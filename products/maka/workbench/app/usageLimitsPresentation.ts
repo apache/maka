@@ -22,7 +22,7 @@ import type { UsageResult } from './usageLimitsReading.ts';
 export type UsageLimit = Extract<UsageResult, { kind: 'ready' }>['limits'][number];
 export type UsagePeriod = NonNullable<Extract<UsageLimit, { kind: 'window' }>['period']>;
 export type UsageTone = 'normal' | 'warning' | 'danger';
-export type UsageLayoutMode = 'table' | 'compact' | 'terminal';
+export type UsageLayoutMode = 'table' | 'compact';
 
 export const MINUTE_SECONDS = 60;
 export const HOUR_SECONDS = 3_600;
@@ -30,218 +30,125 @@ export const DAY_SECONDS = 86_400;
 export const WEEK_SECONDS = 7 * DAY_SECONDS;
 export const USAGE_BAR_MAX_WIDTH = 180;
 
-const defaultBalanceFormat = (value: number) => String(Math.round(value * 100) / 100);
+const defaultBalanceFormat = (v: number) => String(Math.round(v * 100) / 100);
 
-export function remainingShare(usedPercent: number): number {
-  return Math.max(0, Math.min(100, 100 - usedPercent));
-}
+export const remainingShare = (usedPercent: number) =>
+  Math.max(0, Math.min(100, 100 - usedPercent));
+export const usageSeverity = (usedPercent: number): UsageTone =>
+  usedPercent >= 95 ? 'danger' : usedPercent >= 80 ? 'warning' : 'normal';
 
-export function usageSeverity(usedPercent: number): UsageTone {
-  return usedPercent >= 95 ? 'danger' : usedPercent >= 80 ? 'warning' : 'normal';
-}
+export const formatBalanceNumber = (amount: number, formatNumber: (v: number) => string) => {
+  const abs = formatNumber(Math.abs(amount));
+  return abs === formatNumber(0) ? abs : formatNumber(amount);
+};
 
 /** Places a currency symbol after any leading negative sign from `formatNumber`. */
 export function formatCurrencySymbol(
   symbol: string,
   amount: number,
-  formatNumber: (value: number) => string = defaultBalanceFormat,
-): string {
+  formatNumber: (v: number) => string,
+) {
+  const abs = formatNumber(Math.abs(amount));
+  if (abs === formatNumber(0)) return `${symbol}${abs}`;
   const formatted = formatNumber(amount);
-  const absFormatted = formatNumber(Math.abs(amount));
-  if (formatted.endsWith(absFormatted) && formatted.length > absFormatted.length) {
-    return `${formatted.slice(0, formatted.length - absFormatted.length)}${symbol}${absFormatted}`;
-  }
-  return `${symbol}${formatted}`;
+  return formatted.endsWith(abs) && formatted.length > abs.length
+    ? `${formatted.slice(0, formatted.length - abs.length)}${symbol}${abs}`
+    : `${symbol}${formatted}`;
 }
 
 export function formatUsageBalance(
   amount: number,
   unit: string | null | undefined,
-  formatNumber: (value: number) => string = defaultBalanceFormat,
-): string {
+  formatNumber: (v: number) => string = defaultBalanceFormat,
+) {
   const trimmed = unit?.trim() ?? '';
   if (trimmed === '$' || trimmed === '€' || trimmed === '£' || trimmed === '¥') {
     return formatCurrencySymbol(trimmed, amount, formatNumber);
   }
-  return [formatNumber(amount), trimmed].filter(Boolean).join(' ');
+  return [formatBalanceNumber(amount, formatNumber), trimmed].filter(Boolean).join(' ');
 }
 
-function periodLengthSeconds(period: UsagePeriod, resetsAtSeconds: number): number {
-  if (period.kind === 'duration') return period.seconds;
-  const end = new Date(resetsAtSeconds * 1000);
-  const year = end.getUTCFullYear();
-  const month = end.getUTCMonth() - 1;
-  const day = Math.min(end.getUTCDate(), new Date(Date.UTC(year, month + 1, 0)).getUTCDate());
-  const startMs = Date.UTC(
-    year,
-    month,
-    day,
-    end.getUTCHours(),
-    end.getUTCMinutes(),
-    end.getUTCSeconds(),
-  );
-  return (resetsAtSeconds * 1000 - startMs) / 1000;
-}
-
-/** Remaining share (0..100) strictly inside the window's duration, or null when out of range/at edges. */
-export function paceRemainingPercent(
-  period: UsagePeriod | null | undefined,
-  resetsAtSeconds: number | null | undefined,
+/** Compact locale-neutral countdown up to 7 days (`1m`, `2h 15m`, `3d`), `'soon'` at/past reset, or `null` beyond 7 days. */
+export function formatRelativeReset(
+  resetsAtSeconds: number,
   nowMs: number,
-): number | null {
-  if (!period || resetsAtSeconds == null) return null;
-  const totalSeconds = periodLengthSeconds(period, resetsAtSeconds);
-  const left = resetsAtSeconds - nowMs / 1000;
-  return left > 0 && left < totalSeconds ? (left / totalSeconds) * 100 : null;
-}
-
-export type RelativeReset =
-  | { kind: 'soon' }
-  | { kind: 'minutes'; minutes: number }
-  | { kind: 'hours'; hours: number; minutes: number }
-  | { kind: 'days'; days: number; hours: number }
-  | { kind: 'date'; timestampMs: number };
-
-/** Structured relative countdown up to 7 days, falling back to a short date beyond 7 days. */
-export function describeRelativeReset(resetsAtSeconds: number, nowMs: number): RelativeReset {
+): string | 'soon' | null {
   const diff = resetsAtSeconds - nowMs / 1000;
-  if (diff <= 0) return { kind: 'soon' };
-  if (diff > WEEK_SECONDS) return { kind: 'date', timestampMs: resetsAtSeconds * 1000 };
+  if (diff <= 0) return 'soon';
+  if (diff > WEEK_SECONDS) return null;
   if (diff < DAY_SECONDS) {
-    const totalMinutes = Math.max(1, Math.round(diff / MINUTE_SECONDS));
-    if (totalMinutes < 60) return { kind: 'minutes', minutes: totalMinutes };
-    if (totalMinutes < 24 * 60) {
-      return { kind: 'hours', hours: Math.floor(totalMinutes / 60), minutes: totalMinutes % 60 };
+    const mins = Math.max(1, Math.round(diff / MINUTE_SECONDS));
+    if (mins < 60) return `${mins}m`;
+    if (mins < 24 * 60) {
+      const h = Math.floor(mins / 60);
+      const m = mins % 60;
+      return m === 0 ? `${h}h` : `${h}h ${m}m`;
     }
-    return { kind: 'days', days: 1, hours: 0 };
+    return '1d';
   }
-  const totalHours = Math.round(diff / HOUR_SECONDS);
-  return { kind: 'days', days: Math.floor(totalHours / 24), hours: totalHours % 24 };
+  const hours = Math.round(diff / HOUR_SECONDS);
+  const d = Math.floor(hours / 24);
+  const h = hours % 24;
+  return h === 0 ? `${d}d` : `${d}d ${h}h`;
 }
 
-export function needsUsageClockTick(
-  limits: readonly UsageLimit[],
-  nowMs: number,
-  includePace: boolean,
-): boolean {
-  return limits.some((limit) => {
-    if (limit.kind !== 'window' || limit.resetsAt == null) return false;
-    const diff = limit.resetsAt - nowMs / 1000;
-    if (diff > 0 && diff <= WEEK_SECONDS) return true;
-    return includePace && paceRemainingPercent(limit.period, limit.resetsAt, nowMs) !== null;
-  });
-}
-
-/** Omits a compact sub-header only when a single-row group duplicates its own period label. */
-export function compactGroupHeading(
-  groupHeading: string | null,
-  singletonGroup: boolean,
-  periodText: string,
-): string | null {
-  if (!groupHeading) return null;
-  return singletonGroup && groupHeading.toLowerCase() === periodText.toLowerCase()
-    ? null
-    : groupHeading;
-}
-
-export type UsageRowLayout =
-  | { kind: 'summary'; key: string; limit: Extract<UsageLimit, { kind: 'balance' | 'unlimited' }> }
+type UsageRowLayout =
+  | { kind: 'summary'; limit: Extract<UsageLimit, { kind: 'balance' | 'unlimited' }> }
   | {
       kind: 'metric';
-      key: string;
       limit: Extract<UsageLimit, { kind: 'window' | 'disabled' }>;
-      paired: boolean;
-      groupHeading: string | null;
-      singletonGroup: boolean;
+      group: 'head' | 'continuation' | null;
     };
 
-export interface UsageTableLayout {
-  hasWindow: boolean;
-  hasResetColumn: boolean;
-  groupedInline: boolean;
-  gridTemplateColumns: string;
-  disabledSpan: number;
-  rows: UsageRowLayout[];
-}
+const pairedLabel = (l: UsageLimit | undefined) =>
+  l && (l.kind === 'window' || l.kind === 'disabled') && l.label && l.period ? l.label : null;
 
-function buildTableColumns(
-  mode: UsageLayoutMode,
-  hasWindow: boolean,
-  groupedInline: boolean,
-  hasResetColumn: boolean,
-): string[] {
-  if (mode === 'terminal') {
-    // Trailing 1fr track lets gridColumn: 1 / -1 summary/quantity rows span container width in terminal_layout.
-    const fixed = (groupedInline ? 2 : 1) + (hasResetColumn ? 1 : 0);
-    return [...Array<string>(fixed).fill('max-content'), 'minmax(0, 1fr)'];
-  }
-  if (!hasWindow) {
-    return groupedInline
-      ? ['max-content', 'max-content', 'minmax(48px, 1fr)']
-      : ['minmax(0, 1fr)', 'max-content'];
-  }
-  const bar = mode === 'compact' ? 'minmax(48px, 1fr)' : `minmax(48px, ${USAGE_BAR_MAX_WIDTH}px)`;
-  const tracks = groupedInline
-    ? ['max-content', 'max-content', bar, 'max-content']
-    : [mode === 'compact' ? 'minmax(0, max-content)' : 'max-content', bar, 'max-content'];
-  if (hasResetColumn) tracks.push('max-content');
-  return tracks;
-}
-
-/** Computes grid tracks, spans, and consecutive group-name deduplication for a list of limits. */
+/** Computes desktop grid tracks, spans, and consecutive group deduplication. */
 export function describeUsageLayout(
   limits: readonly UsageLimit[],
-  mode: UsageLayoutMode = 'table',
-): UsageTableLayout {
+  mode: UsageLayoutMode,
+  periodLabel: (period: UsagePeriod) => string,
+) {
   let hasWindow = false;
-  let hasPeriodColumn = false;
   let hasResetColumn = false;
-  let previousGroup: string | null = null;
-  let groupStartIndex = -1;
-  const rows: UsageRowLayout[] = [];
-
-  for (let index = 0; index < limits.length; index++) {
-    const limit = limits[index]!;
-    if (limit.kind === 'balance' || limit.kind === 'unlimited') {
-      previousGroup = null;
-      groupStartIndex = -1;
-      rows.push({ kind: 'summary', key: `${index}:${limit.kind}`, limit });
-      continue;
-    }
+  const rows: UsageRowLayout[] = limits.map((limit, i) => {
+    if (limit.kind === 'balance' || limit.kind === 'unlimited') return { kind: 'summary', limit };
     if (limit.kind === 'window') {
       hasWindow = true;
       if (limit.resetsAt != null) hasResetColumn = true;
     }
-    const label = limit.label ?? '';
-    const paired = Boolean(label && limit.period);
-    if (paired) hasPeriodColumn = true;
-    const isNewGroup = paired && previousGroup !== label;
-    if (paired && !isNewGroup && groupStartIndex >= 0) {
-      const starter = rows[groupStartIndex]!;
-      if (starter.kind === 'metric') starter.singletonGroup = false;
-    }
-    const groupHeading = isNewGroup ? label : null;
-    previousGroup = paired ? label : null;
-    groupStartIndex = isNewGroup ? rows.length : paired ? groupStartIndex : -1;
-    rows.push({
-      kind: 'metric',
-      key: `${index}:${limit.kind}:${paired ? (groupHeading ? 'g' : 'c') : 's'}`,
-      limit,
-      paired,
-      groupHeading,
-      singletonGroup: isNewGroup,
-    });
-  }
+    const label = pairedLabel(limit);
+    if (!label) return { kind: 'metric', limit, group: null };
+    const samePrev = pairedLabel(limits[i - 1]) === label;
+    const sameNext = pairedLabel(limits[i + 1]) === label;
+    const group =
+      !samePrev && !sameNext && label.toLowerCase() === periodLabel(limit.period!).toLowerCase()
+        ? null
+        : samePrev
+          ? 'continuation'
+          : 'head';
+    return { kind: 'metric', limit, group };
+  });
 
-  const groupedInline = mode !== 'compact' && hasPeriodColumn;
-  const columns = buildTableColumns(mode, hasWindow, groupedInline, hasResetColumn);
-  const disabledSpan = columns.length - (groupedInline ? 2 : 1);
+  const groupedInline =
+    mode === 'table' && rows.some((r) => r.kind === 'metric' && r.group !== null);
+  const bar = mode === 'compact' ? 'minmax(48px, 1fr)' : `minmax(48px, ${USAGE_BAR_MAX_WIDTH}px)`;
+  const columns = !hasWindow
+    ? groupedInline
+      ? ['minmax(0, max-content)', 'max-content', 'minmax(max-content, 1fr)']
+      : ['minmax(0, 1fr)', 'max-content']
+    : [
+        ...(groupedInline ? ['minmax(0, max-content)', 'max-content'] : ['minmax(0, max-content)']),
+        bar,
+        'max-content',
+        ...(hasResetColumn ? ['max-content'] : []),
+      ];
   return {
     hasWindow,
     hasResetColumn,
     groupedInline,
     gridTemplateColumns: columns.join(' '),
-    disabledSpan,
+    disabledSpan: columns.length - (groupedInline ? 2 : 1),
     rows,
   };
 }

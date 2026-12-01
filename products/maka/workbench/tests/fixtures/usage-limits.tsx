@@ -19,6 +19,8 @@
 
 import { mount, signal, Text, View } from 'nsh';
 import { Button } from 'nsh/base';
+import { ComposerUsageLimits } from '../../app/ComposerUsageLimits';
+import { HostProvider, type Host } from '../../app/host';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { SettingsRow, SettingsSwitch } from '../../app/SettingsPage';
@@ -30,186 +32,123 @@ import {
   type UsageLimit,
 } from '../../app/usageLimitsPresentation';
 
-const activeTimers = signal(0);
-const nativeSetInterval = globalThis.setInterval;
-const nativeClearInterval = globalThis.clearInterval;
-const liveIds = new Set<ReturnType<typeof setInterval>>();
-
-globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
-  const id = nativeSetInterval(...args);
-  liveIds.add(id);
-  activeTimers.set(liveIds.size);
-  return id;
-}) as typeof setInterval;
-
-globalThis.clearInterval = ((id?: ReturnType<typeof setInterval>) => {
-  if (id !== undefined && liveIds.delete(id)) activeTimers.set(liveIds.size);
-  return nativeClearInterval(id);
-}) as typeof clearInterval;
-
-const FIVE_HOURS = { kind: 'duration', seconds: 5 * HOUR_SECONDS } as const;
+const FIVE_H = { kind: 'duration', seconds: 5 * HOUR_SECONDS } as const;
 const WEEKLY = { kind: 'duration', seconds: WEEK_SECONDS } as const;
-const THIRTY_DAYS = { kind: 'duration', seconds: 30 * DAY_SECONDS } as const;
 
-type Scenario = 'mixed' | 'short' | 'long' | 'balance' | 'stale' | 'localized';
+mount(() => {
+  installWorkbenchLocaleCatalog();
+  currentLocale.set('en');
+  const popover = signal(false);
+  const agentEnabled = signal(true);
+  const presses = signal(0);
+  const now = Math.floor(Date.now() / 1000);
 
-function scenarioLimits(scenario: Scenario, nowSeconds: number): UsageLimit[] {
-  if (scenario === 'short') {
-    return [
-      {
-        kind: 'window',
-        label: 'Session',
-        period: FIVE_HOURS,
-        usedPercent: 40,
-        resetsAt: nowSeconds + 120,
-      },
-    ];
-  }
-  if (scenario === 'long') {
-    return [
-      {
-        kind: 'window',
-        label: 'Monthly plan',
-        period: THIRTY_DAYS,
-        usedPercent: 30,
-        resetsAt: nowSeconds + 10 * DAY_SECONDS,
-      },
-    ];
-  }
-  if (scenario === 'balance') {
-    return [{ kind: 'balance', label: 'Purchased credits', amount: -12.5, unit: '$' }];
-  }
-  if (scenario === 'stale') {
-    return [
-      {
-        kind: 'window',
-        label: 'Cached',
-        period: FIVE_HOURS,
-        usedPercent: 40,
-        resetsAt: nowSeconds - 120,
-      },
-    ];
-  }
-  if (scenario === 'localized') {
-    return [
-      {
-        kind: 'window',
-        label: 'Gemini Models',
-        period: WEEKLY,
-        usedPercent: 0,
-        resetsAt: nowSeconds + 23 * HOUR_SECONDS + 59 * 60,
-      },
-    ];
-  }
-  return [
+  const mixed: UsageLimit[] = [
     {
       kind: 'window',
       label: 'Gemini Models',
-      period: FIVE_HOURS,
+      period: FIVE_H,
       usedPercent: 12,
-      resetsAt: nowSeconds + 2 * HOUR_SECONDS,
+      resetsAt: now + 2 * HOUR_SECONDS,
+      quantity: { used: 4_000, limit: 10_000, unit: 'tokens' },
     },
     {
       kind: 'window',
       label: 'Gemini Models',
       period: WEEKLY,
       usedPercent: 80,
-      resetsAt: nowSeconds + 3 * DAY_SECONDS,
+      resetsAt: now + 3 * DAY_SECONDS,
     },
-    { kind: 'window', label: 'Session', usedPercent: 25 },
-    { kind: 'disabled', label: 'Burst', period: FIVE_HOURS },
+    {
+      kind: 'window',
+      label: 'Enterprise Team Production Workspace Extended Quota · Plan total',
+      usedPercent: 25,
+      resetsAt: now + 23 * HOUR_SECONDS + 59 * 60,
+    },
+    { kind: 'disabled', label: 'Burst', period: FIVE_H },
     { kind: 'balance', label: 'Purchased credits', amount: -12.5, unit: '$' },
   ];
-}
+  const many: UsageLimit[] = Array.from({ length: 12 }, (_, i) => ({
+    kind: 'window',
+    label: `Model Group ${Math.floor(i / 2) + 1}`,
+    period: i % 2 === 0 ? FIVE_H : WEEKLY,
+    usedPercent: 15 + i * 5,
+    resetsAt: now + (i % 2 === 0 ? 2 * HOUR_SECONDS : 3 * DAY_SECONDS),
+  }));
 
-mount(() => {
-  installWorkbenchLocaleCatalog();
-  currentLocale.set('en');
-  const scenario = signal<Scenario>('mixed');
-  const compact = signal(false);
-  const showBelow = signal(true);
-  const agentEnabled = signal(true);
-  const presses = signal(0);
-  const anchor = signal(Math.floor(Date.now() / 1000));
-  const limits = () => scenarioLimits(scenario(), anchor());
-
-  const selectScenario = (next: Scenario, isCompact = false, locale = 'en') => {
-    currentLocale.set(locale);
-    compact.set(isCompact);
-    anchor.set(Math.floor(Date.now() / 1000));
-    scenario.set(next);
-  };
+  const host = {
+    async query(endpoint: string, method: string) {
+      return endpoint === 'agent' && method === 'externalUsageLimits'
+        ? { kind: 'ready', limits: many }
+        : { kind: 'unsupported' };
+    },
+  } as unknown as Host;
 
   return (
-    <View style={{ padding: 16, gap: 12 }}>
-      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-        <Button onPress={() => selectScenario('mixed', true)}>
-          <Text>Compact</Text>
-        </Button>
-        <Button onPress={() => selectScenario('localized', true, 'fr')}>
-          <Text>French compact</Text>
-        </Button>
-        <Button onPress={() => selectScenario('short')}>
-          <Text>Short</Text>
-        </Button>
-        <Button onPress={() => selectScenario('long')}>
-          <Text>Long</Text>
-        </Button>
-        <Button onPress={() => selectScenario('balance')}>
-          <Text>Balance</Text>
-        </Button>
-        <Button onPress={() => selectScenario('stale')}>
-          <Text>Stale</Text>
-        </Button>
-        <Button onPress={() => showBelow.set(!showBelow())}>
-          <Text>Toggle below</Text>
-        </Button>
-      </View>
-      <Text>{() => `Timers: ${activeTimers()} · Presses: ${presses()}`}</Text>
-      <If
-        when={scenario() === 'localized'}
-        else={
-          <View style={{ width: compact() ? 304 : 640 }}>
-            <SettingsRow
-              label="Provider"
-              description="3 models"
-              leading={<View accessibilityLabel="Brand mark" style={{ width: 20, height: 20 }} />}
-              opens
-              onPress={() => presses.set(presses() + 1)}
-              below={
-                showBelow()
-                  ? () => (
-                      <UsageLimitsList limits={limits} layout={compact() ? 'compact' : 'table'} />
-                    )
-                  : undefined
-              }
-            />
-            <View testID="agent-switch-row">
+    <HostProvider value={host}>
+      <View style={{ padding: 16, gap: 12 }}>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <Button onPress={() => popover.set(!popover())}>
+            <Text>Popover</Text>
+          </Button>
+          <Text>{() => `Presses: ${presses()}`}</Text>
+        </View>
+        <If
+          when={popover()}
+          else={
+            <View style={{ width: '100%' }}>
+              <SettingsRow
+                label="Provider"
+                description="3 models"
+                leading={<View accessibilityLabel="Brand mark" style={{ width: 20, height: 20 }} />}
+                opens
+                onPress={() => presses.set(presses() + 1)}
+                below={<UsageLimitsList limits={() => mixed} />}
+              />
+              <View testID="agent-switch-row">
+                <SettingsSwitch
+                  label="Agent"
+                  leading={<View style={{ width: 20, height: 20 }} />}
+                  checked={agentEnabled()}
+                  onPress={() => agentEnabled.set(!agentEnabled())}
+                  below={
+                    <If when={agentEnabled()}>
+                      <UsageLimitsList
+                        limits={() => [
+                          { kind: 'balance', label: 'Agent credits', amount: 5, unit: '$' },
+                        ]}
+                      />
+                    </If>
+                  }
+                />
+              </View>
+              <SettingsRow label="Plain row" />
               <SettingsSwitch
-                label="Agent"
-                leading={<View style={{ width: 20, height: 20 }} />}
-                checked={agentEnabled()}
-                onPress={() => agentEnabled.set(!agentEnabled())}
-                below={() => (
-                  <If when={agentEnabled()}>
-                    <UsageLimitsList
-                      limits={() => [
-                        { kind: 'balance', label: 'Agent credits', amount: 5, unit: '$' },
-                      ]}
-                    />
-                  </If>
-                )}
+                label="Plain switch"
+                checked={true}
+                onPress={() => {}}
+                below={
+                  <UsageLimitsList
+                    limits={() => [
+                      { kind: 'balance', label: 'Plain credits', amount: 1, unit: '$' },
+                    ]}
+                  />
+                }
               />
             </View>
+          }
+        >
+          <View style={{ paddingTop: 220, alignItems: 'flex-end' }}>
+            <ComposerUsageLimits
+              backend={() => ({
+                kind: 'executor',
+                selection: { executor: 'external', settings: { runtime: 'antigravity' } },
+              })}
+              model={() => null}
+            />
           </View>
-        }
-      >
-        <View style={{ alignItems: 'flex-start' }}>
-          <View testID="compact-popover" style={{ minWidth: 304, padding: 12 }}>
-            <UsageLimitsList limits={limits} layout="compact" />
-          </View>
-        </View>
-      </If>
-    </View>
+        </If>
+      </View>
+    </HostProvider>
   );
 });

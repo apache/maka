@@ -20,7 +20,6 @@
 import {
   Canvas,
   cleanup,
-  computed,
   context,
   effect,
   platform,
@@ -334,8 +333,8 @@ export type SettingsRowProps = {
   strongLabel?: boolean;
   /** Compact subtext stacked under description beside `trailing`. */
   detail?: JSX.Element;
-  /** Full-width content placed under the top header row, aligned with `label`. Mounted on `undefined` <-> defined transitions; handle internal switches inside the rendered element. */
-  below?: () => JSX.Element;
+  /** Full-width content placed under the top header row, aligned with `label`. */
+  below?: JSX.Element;
   /** Something that needs action, in `warning`. */
   status?: string;
   leading?: JSX.Element;
@@ -351,64 +350,16 @@ export type SettingsRowProps = {
   selected?: boolean;
 };
 
-function SettingsRowBelow(props: {
-  leading?: JSX.Element;
-  header: JSX.Element;
-  render: () => JSX.Element | undefined;
-  clickable: boolean;
-}) {
-  const leading = props.leading;
-  const header = props.header;
-  const content = props.render();
-  // box-none keeps child tooltips interactive inside clickable rows while clicks bubble to Button.
-  const belowBlock = (
-    <View
-      style={[
-        { minWidth: 0 },
-        props.clickable ? ({ pointerEvents: 'box-none' } as const) : undefined,
-      ]}
-    >
-      {content}
-    </View>
-  );
-  if (leading === undefined) {
-    return (
-      <>
-        {header}
-        {belowBlock}
-      </>
-    );
-  }
-  return (
-    <View
-      style={{
-        display: 'grid',
-        gridTemplateColumns: 'max-content minmax(0, 1fr)',
-        columnGap: 12,
-        rowGap: 0,
-      }}
-    >
-      <View
-        style={[
-          { alignSelf: 'center' },
-          props.clickable ? ({ pointerEvents: 'none' } as const) : undefined,
-        ]}
-      >
-        {leading}
-      </View>
-      {header}
-      {/* Explicit cell keeps column 2 alignment in terminal grids (sequential auto-placement). */}
-      <View accessibilityElementsHidden style={{ pointerEvents: 'none' }} />
-      {belowBlock}
-    </View>
-  );
-}
-
-export function SettingsRow(props: SettingsRowProps) {
-  const hasBelow = computed(() => props.below !== undefined);
-  const passThrough = () => (props.onPress ? ({ pointerEvents: 'none' } as const) : undefined);
+function renderSettingsRow(
+  props: SettingsRowProps,
+  clickable: boolean,
+  trailing: () => JSX.Element | undefined,
+) {
+  const hasBelow = 'below' in props;
+  const hasLeading = 'leading' in props;
+  const passThrough = clickable ? ({ pointerEvents: 'none' } as const) : undefined;
   const labelBlock = () => (
-    <View style={[{ flex: 1, minWidth: 0, gap: textGap }, passThrough()]}>
+    <View style={[{ flex: 1, minWidth: 0, gap: textGap }, passThrough]}>
       <Text
         style={[
           {
@@ -430,41 +381,56 @@ export function SettingsRow(props: SettingsRowProps) {
   const trailingBlock = () => (
     <>
       <If when={props.status}>
-        <Text style={[{ ...captionTextStyle, color: C.warning }, passThrough()]}>
-          {props.status}
-        </Text>
+        <Text style={[{ ...captionTextStyle, color: C.warning }, passThrough]}>{props.status}</Text>
       </If>
-      {props.trailing}
+      {trailing()}
       <If when={props.opens}>
         <Icon name="right" color={C.muted} />
       </If>
     </>
   );
-  const content = () => (
-    <If
-      when={hasBelow()}
-      else={
-        <>
-          {props.leading}
-          {labelBlock()}
-          {trailingBlock()}
-        </>
-      }
-    >
-      <SettingsRowBelow
-        leading={props.leading}
-        header={
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, minWidth: 0 }}>
-            {labelBlock()}
-            {trailingBlock()}
-          </View>
-        }
-        render={() => props.below?.()}
-        clickable={Boolean(props.onPress)}
-      />
-    </If>
+  const header = () => (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, minWidth: 0 }}>
+      {labelBlock()}
+      {trailingBlock()}
+    </View>
   );
-  return props.onPress ? (
+  const belowBlock = () => (
+    // box-none keeps child tooltips interactive inside clickable rows while clicks bubble to Button.
+    <View
+      style={[{ minWidth: 0 }, clickable ? ({ pointerEvents: 'box-none' } as const) : undefined]}
+    >
+      {props.below}
+    </View>
+  );
+  const content = !hasBelow ? (
+    <>
+      {props.leading}
+      {labelBlock()}
+      {trailingBlock()}
+    </>
+  ) : !hasLeading ? (
+    <>
+      {header()}
+      {belowBlock()}
+    </>
+  ) : (
+    <View
+      style={{
+        display: 'grid',
+        gridTemplateColumns: 'max-content minmax(0, 1fr)',
+        columnGap: 12,
+        rowGap: 0,
+      }}
+    >
+      <View style={[{ alignSelf: 'center' }, passThrough]}>{props.leading}</View>
+      {header()}
+      {/* Explicit cell keeps column 2 alignment in terminal grids (sequential auto-placement). */}
+      <View accessibilityElementsHidden style={{ pointerEvents: 'none' }} />
+      {belowBlock()}
+    </View>
+  );
+  return clickable ? (
     <Button
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       disabled={props.disabled}
@@ -477,7 +443,7 @@ export function SettingsRow(props: SettingsRowProps) {
             }
           : props.onPress
       }
-      style={hasBelow() ? belowRowStyle : { ...rowStyle, justifyContent: 'flex-start' }}
+      style={hasBelow ? belowRowStyle : { ...rowStyle, justifyContent: 'flex-start' }}
       hoverStyle={{ backgroundColor: C.cardRaised }}
       activeStyle={{ backgroundColor: C.pressed }}
       focusStyle={quietFocusStyle()}
@@ -486,16 +452,20 @@ export function SettingsRow(props: SettingsRowProps) {
       <If when={props.line !== false}>
         <RowLine />
       </If>
-      {content()}
+      {content}
     </Button>
   ) : (
-    <View style={hasBelow() ? belowRowStyle : rowStyle}>
+    <View style={hasBelow ? belowRowStyle : rowStyle}>
       <If when={props.line !== false}>
         <RowLine />
       </If>
-      {content()}
+      {content}
     </View>
   );
+}
+
+export function SettingsRow(props: SettingsRowProps) {
+  return renderSettingsRow(props, Boolean(props.onPress), () => props.trailing);
 }
 
 /** A standalone on/off switch control; only the switch itself is interactive. */
@@ -557,7 +527,7 @@ export function SettingsSwitch(props: {
   label: string;
   description?: string;
   detail?: JSX.Element;
-  below?: () => JSX.Element;
+  below?: JSX.Element;
   leading?: JSX.Element;
   tone?: 'muted';
   checked: boolean;
@@ -568,28 +538,17 @@ export function SettingsSwitch(props: {
   /** Overrides the switch's accessible name when the row label alone is not specific enough. */
   accessibilityLabel?: string;
 }) {
-  return (
-    <SettingsRow
-      label={props.label}
-      description={props.description}
-      detail={props.detail}
-      below={props.below}
-      leading={props.leading}
-      tone={props.tone}
-      status={props.status}
-      trailing={
-        <>
-          {props.trailing}
-          <SettingsSwitchControl
-            accessibilityLabel={props.accessibilityLabel ?? props.label}
-            checked={props.checked}
-            disabled={props.disabled}
-            onChange={props.onPress}
-          />
-        </>
-      }
-    />
-  );
+  return renderSettingsRow(props, false, () => (
+    <>
+      {props.trailing}
+      <SettingsSwitchControl
+        accessibilityLabel={props.accessibilityLabel ?? props.label}
+        checked={props.checked}
+        disabled={props.disabled}
+        onChange={props.onPress}
+      />
+    </>
+  ));
 }
 
 export type SettingsChoice = {

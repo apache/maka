@@ -19,6 +19,7 @@
 
 import {
   DAY_SECONDS,
+  formatBalanceNumber,
   formatCurrencySymbol,
   formatUsageBalance,
   HOUR_SECONDS,
@@ -95,11 +96,7 @@ export function summarizeComposerUsage(
   );
   if (balance) {
     const text = formatUsageBalance(balance.amount, balance.unit, formatNumber);
-    const compactText = formatCompactBalance(
-      balance.amount,
-      balance.unit ?? undefined,
-      formatNumber,
-    );
+    const compactText = formatCompactBalance(balance.amount, balance.unit, formatNumber);
     return { kind: 'balance', limit: balance, text, compactText };
   }
   return null;
@@ -120,7 +117,7 @@ const COMPACT_CURRENCY_SYMBOLS: Record<string, string> = {
 
 function formatCompactBalance(
   amount: number,
-  unit: string | undefined,
+  unit: string | null | undefined,
   formatNumber: (value: number) => string,
 ): string {
   const trimmed = unit?.trim() ?? '';
@@ -128,5 +125,5 @@ function formatCompactBalance(
   const symbol =
     COMPACT_CURRENCY_SYMBOLS[trimmed.toUpperCase()] ?? COMPACT_CURRENCY_SYMBOLS[trimmed];
   if (symbol) return formatCurrencySymbol(symbol, value, formatNumber);
-  return [formatNumber(value), trimmed].filter(Boolean).join(' ');
+  return [formatBalanceNumber(value, formatNumber), trimmed].filter(Boolean).join(' ');
 }

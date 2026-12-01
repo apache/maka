@@ -17,21 +17,18 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, lifecycle, platform, signal, Text, untracked, View } from 'nsh';
+import { cleanup, computed, effect, lifecycle, platform, signal, Text, View } from 'nsh';
 import { formatDuration } from './duration';
 import { useHost } from './host';
 import { currentLocale, tr } from './locale';
-import { formatDecimal } from './numberFormat';
+import { formatCompactCount, formatDecimal } from './numberFormat';
 import {
-  compactGroupHeading,
   DAY_SECONDS,
-  describeRelativeReset,
   describeUsageLayout,
+  formatRelativeReset,
   formatUsageBalance,
   HOUR_SECONDS,
   MINUTE_SECONDS,
-  needsUsageClockTick,
-  paceRemainingPercent,
   remainingShare,
   USAGE_BAR_MAX_WIDTH,
   usageSeverity,
@@ -64,32 +61,17 @@ const DURATION_UNITS = [
   ['second', 1],
 ] as const;
 
-const sharedMinuteClock = signal(Date.now());
-let minuteClockSubscribers = 0;
-let minuteClockTimer: ReturnType<typeof setInterval> | undefined;
-
-function useMinuteClock(limits: () => UsageLimit[], includePace: boolean) {
-  effect(() => {
-    limits();
-    if (lifecycle() !== 'active') return;
-    const now = Date.now();
-    if (now !== untracked(sharedMinuteClock)) sharedMinuteClock.set(now);
-  });
-  const ticking = computed(() => needsUsageClockTick(limits(), sharedMinuteClock(), includePace));
-  effect(() => {
-    if (lifecycle() !== 'active' || !ticking()) return;
-    if (minuteClockSubscribers++ === 0) {
-      minuteClockTimer = setInterval(() => sharedMinuteClock.set(Date.now()), 60_000);
-    }
-    cleanup(() => {
-      if (--minuteClockSubscribers === 0 && minuteClockTimer !== undefined) {
-        clearInterval(minuteClockTimer);
-        minuteClockTimer = undefined;
-      }
-    });
-  });
-  return sharedMinuteClock;
-}
+const singleLine = { numberOfLines: 1 } as const;
+const truncate = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+const mutedCaption = () => ({ ...captionTextStyle, color: C.muted });
+const secondaryCaption = () => ({ ...captionTextStyle, color: C.secondary });
+const numericRight = {
+  ...captionTextStyle,
+  fontVariant: ['tabular-nums'] as ['tabular-nums'],
+  textAlign: 'right' as const,
+};
+export const usageToneColor = (tone: UsageTone | undefined) =>
+  tone === 'danger' ? C.danger : tone === 'warning' ? C.warning : C.secondary;
 
 function formatUnitDuration(seconds: number) {
   const [unit, size] = DURATION_UNITS.find(([, step]) => seconds % step === 0) ?? DURATION_UNITS[4];
@@ -101,17 +83,14 @@ function formatUnitDuration(seconds: number) {
   }).format(seconds / size);
 }
 
-function compactPeriod(period: UsagePeriod | null | undefined) {
-  if (!period) return '';
-  if (period.kind === 'monthly') return tr('Monthly');
-  return period.seconds === WEEK_SECONDS ? tr('Weekly') : formatUnitDuration(period.seconds);
-}
-
-function usageWindow(seconds: number) {
-  return seconds === WEEK_SECONDS
-    ? tr('Weekly limit')
-    : tr('{duration} limit', { duration: formatUnitDuration(seconds) });
-}
+const compactPeriod = (period: UsagePeriod | null | undefined) =>
+  !period
+    ? ''
+    : period.kind === 'monthly'
+      ? tr('Monthly')
+      : period.seconds === WEEK_SECONDS
+        ? tr('Weekly')
+        : formatUnitDuration(period.seconds);
 
 export function usageLabel(limit: UsageLimit) {
   if (limit.kind === 'balance') return limit.label ?? tr('Balance');
@@ -120,36 +99,27 @@ export function usageLabel(limit: UsageLimit) {
     limit.period?.kind === 'monthly'
       ? tr('Monthly limit')
       : limit.period?.kind === 'duration'
-        ? usageWindow(limit.period.seconds)
+        ? limit.period.seconds === WEEK_SECONDS
+          ? tr('Weekly limit')
+          : tr('{duration} limit', { duration: formatUnitDuration(limit.period.seconds) })
         : '';
   return [limit.label, period].filter(Boolean).join(' · ') || tr('Usage limit');
 }
 
-function formatResetText(resetsAt: number, nowMs: number) {
-  const part = describeRelativeReset(resetsAt, nowMs);
-  switch (part.kind) {
-    case 'soon':
-      return tr('Soon');
-    case 'minutes':
-      return tr('in {minutes}m', { minutes: part.minutes });
-    case 'hours':
-      return part.minutes === 0
-        ? tr('in {hours}h', { hours: part.hours })
-        : tr('in {hours}h {minutes}m', { hours: part.hours, minutes: part.minutes });
-    case 'days':
-      return part.hours === 0
-        ? tr('in {days}d', { days: part.days })
-        : tr('in {days}d {hours}h', { days: part.days, hours: part.hours });
-    case 'date':
-      return new Date(part.timestampMs).toLocaleDateString(currentLocale(), {
-        month: 'short',
-        day: 'numeric',
-      });
-  }
+function formatResetText(resetsAt: number) {
+  const rel = formatRelativeReset(resetsAt, Date.now());
+  if (rel === 'soon') return tr('Soon');
+  return (
+    rel ??
+    new Date(resetsAt * 1000).toLocaleDateString(currentLocale(), {
+      month: 'short',
+      day: 'numeric',
+    })
+  );
 }
 
-function formatResetTooltip(resetsAt: number) {
-  return tr('Resets {time}', {
+const formatResetTooltip = (resetsAt: number) =>
+  tr('Resets {time}', {
     time: new Date(resetsAt * 1000).toLocaleString(currentLocale(), {
       month: 'short',
       day: 'numeric',
@@ -157,7 +127,18 @@ function formatResetTooltip(resetsAt: number) {
       minute: '2-digit',
     }),
   });
-}
+
+const formatSummaryValue = (limit: Extract<UsageLimit, { kind: 'balance' | 'unlimited' }>) =>
+  limit.kind === 'balance'
+    ? formatUsageBalance(limit.amount, limit.unit, (v) => formatDecimal(v, 2))
+    : tr('Unlimited');
+
+const formatQuantityText = (q: UsageQuantity) => {
+  const left = Math.max(0, q.limit - q.used);
+  return q.unit === 'tokens'
+    ? `${formatCompactCount(left)} / ${tr('{count} tokens', { count: formatCompactCount(q.limit) })}`
+    : `${formatDecimal(left, 2)} / ${formatDecimal(q.limit, 2)}${q.unit ? ` ${q.unit}` : ''}`;
+};
 
 export function useUsageLimits(target: () => UsageTarget | null) {
   const host = useHost();
@@ -210,8 +191,10 @@ export function UsageLimits(props: { target: () => UsageTarget }) {
     return result?.kind === 'ready' ? result.limits : [];
   };
   const message = () => {
-    if (usage()?.refreshFailed) return tr('Last usage refresh failed');
-    switch (usage()?.result.kind) {
+    const reading = usage();
+    if (!reading) return '';
+    if (reading.refreshFailed) return tr('Last usage refresh failed');
+    switch (reading.result.kind) {
       case 'ready':
         return limits().length ? '' : tr('No usage limits reported');
       case 'unsupported':
@@ -223,8 +206,6 @@ export function UsageLimits(props: { target: () => UsageTarget }) {
       case 'unavailable':
       case 'superseded':
         return tr('Usage limits unavailable');
-      default:
-        return tr('Loading usage limits…');
     }
   };
   const terminal = platform.idiom === 'terminal';
@@ -233,7 +214,7 @@ export function UsageLimits(props: { target: () => UsageTarget }) {
       <If when={Boolean(message()) || limits().length > 0}>
         <View style={{ gap: terminal ? 0 : 6, marginTop: terminal ? 0 : 8 }}>
           <If when={message()}>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{message()}</Text>
+            <Text style={mutedCaption()}>{message()}</Text>
           </If>
           <UsageLimitsList limits={limits} />
         </View>
@@ -241,16 +222,6 @@ export function UsageLimits(props: { target: () => UsageTarget }) {
     </If>
   );
 }
-
-const singleLine = { numberOfLines: 1 } as const;
-const truncate = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
-const numericRight = {
-  ...captionTextStyle,
-  fontVariant: ['tabular-nums'] as ['tabular-nums'],
-  textAlign: 'right' as const,
-};
-export const usageToneColor = (tone: UsageTone | undefined) =>
-  tone === 'danger' ? C.danger : tone === 'warning' ? C.warning : C.secondary;
 
 function UsageLimitsSkeleton() {
   return (
@@ -267,10 +238,10 @@ function UsageLimitsSkeleton() {
         marginTop: 8,
       }}
     >
-      {[0, 1].map((index) => (
+      {[0, 1].map((i) => (
         <>
           <View style={{ height: 16, justifyContent: 'center' }}>
-            <SkeletonBlock width={index === 0 ? 84 : 56} height={11} radius={3} />
+            <SkeletonBlock width={i === 0 ? 84 : 56} height={11} radius={3} />
           </View>
           <SkeletonBlock width="100%" height={4} radius={2} />
           <SkeletonBlock width={32} height={11} radius={3} />
@@ -281,53 +252,8 @@ function UsageLimitsSkeleton() {
   );
 }
 
-function UsageBar(props: {
-  remaining: () => number;
-  tone: () => UsageTone;
-  pace: () => number | null;
-}) {
-  return (
-    <View
-      accessibilityElementsHidden
-      style={{ position: 'relative', width: '100%', height: 10, justifyContent: 'center' }}
-    >
-      <View style={{ height: 4, borderRadius: 2, backgroundColor: C.pressed, overflow: 'hidden' }}>
-        <View
-          style={{
-            width: `${props.remaining()}%`,
-            height: 4,
-            borderRadius: 2,
-            backgroundColor: usageToneColor(props.tone()),
-          }}
-        />
-      </View>
-      <If when={props.pace() !== null}>
-        <View
-          testID="usage-pace-marker"
-          style={[
-            {
-              position: 'absolute',
-              top: 0,
-              bottom: 0,
-              left: `${Math.round((props.pace() ?? 0) * 10) / 10}%`,
-              width: 2,
-              marginLeft: -1,
-              borderRadius: 1,
-              backgroundColor: C.text,
-              opacity: 0.55,
-            },
-            { pointerEvents: 'none' },
-          ]}
-        />
-      </If>
-    </View>
-  );
-}
-
-function UsageQuantityRow(props: { quantity: () => UsageQuantity | null; terminal: boolean }) {
-  const total = () => props.quantity()?.limit ?? 0;
-  const left = () => Math.max(0, total() - (props.quantity()?.used ?? 0));
-  const unit = () => props.quantity()?.unit ?? '';
+function UsageQuantityRow(props: { quantity: () => UsageQuantity | null; interactive: boolean }) {
+  const q = () => props.quantity();
   return (
     <View
       style={{
@@ -336,28 +262,28 @@ function UsageQuantityRow(props: { quantity: () => UsageQuantity | null; termina
         flexWrap: 'wrap',
         alignItems: 'center',
         gap: 4,
-        marginTop: props.terminal ? 0 : -4,
+        marginTop: -4,
       }}
     >
       <If
-        when={props.quantity()?.unit === 'tokens'}
+        when={props.interactive && q()?.unit === 'tokens'}
         else={
-          <Text style={{ ...captionTextStyle, color: C.muted, fontVariant: ['tabular-nums'] }}>
-            {`${formatDecimal(left(), 2)} / ${formatDecimal(total(), 2)}${unit() ? ` ${unit()}` : ''}`}
+          <Text style={{ ...mutedCaption(), fontVariant: ['tabular-nums'] }}>
+            {q() ? formatQuantityText(q()!) : ''}
           </Text>
         }
       >
         <TokenCount
           label={tr('Remaining tokens')}
-          value={left()}
-          style={{ ...captionTextStyle, color: C.muted }}
+          value={Math.max(0, (q()?.limit ?? 0) - (q()?.used ?? 0))}
+          style={mutedCaption()}
         />
-        <Text style={{ ...captionTextStyle, color: C.muted }}>/</Text>
+        <Text style={mutedCaption()}>/</Text>
         <TokenCount
           label={tr('Token limit')}
-          value={total()}
+          value={q()?.limit ?? 0}
           format={(count) => tr('{count} tokens', { count })}
-          style={{ ...captionTextStyle, color: C.muted }}
+          style={mutedCaption()}
         />
       </If>
     </View>
@@ -367,14 +293,66 @@ function UsageQuantityRow(props: { quantity: () => UsageQuantity | null; termina
 export function UsageLimitsList(props: {
   limits: () => UsageLimit[];
   /** `compact` places group names on sub-header rows for narrow popovers; ignored in terminal mode. */
-  layout?: 'table' | 'compact';
+  layout?: UsageLayoutMode;
 }) {
-  const terminal = platform.idiom === 'terminal';
-  const mode = (): UsageLayoutMode =>
-    terminal ? 'terminal' : props.layout === 'compact' ? 'compact' : 'table';
-  const clock = useMinuteClock(props.limits, !terminal);
-  const layout = computed(() => describeUsageLayout(props.limits(), mode()));
-  const columnGap = () => (mode() === 'terminal' ? 16 : mode() === 'compact' ? 8 : 12);
+  if (platform.idiom === 'terminal') {
+    return (
+      <If when={props.limits().length > 0}>
+        <View style={{ width: '100%', minWidth: 0 }}>
+          <Each of={props.limits()}>
+            {(entry) => {
+              const limit = () => entry();
+              const win = () => {
+                const l = limit();
+                return l.kind === 'window' ? l : null;
+              };
+              const value = () => {
+                const l = limit();
+                if (l.kind === 'balance' || l.kind === 'unlimited') return formatSummaryValue(l);
+                return l.kind === 'disabled'
+                  ? tr('Disabled')
+                  : `${Math.round(remainingShare(l.usedPercent))}%`;
+              };
+              const valueColor = () => {
+                const l = limit();
+                if (l.kind === 'window') return usageToneColor(usageSeverity(l.usedPercent));
+                return l.kind === 'balance' ? C.secondary : C.muted;
+              };
+              return (
+                <>
+                  <View style={{ flexDirection: 'row', gap: 16, minWidth: 0 }}>
+                    <Text style={[{ ...secondaryCaption(), flexShrink: 1, minWidth: 0 }, truncate]}>
+                      {usageLabel(limit())}
+                    </Text>
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: valueColor(), flexShrink: 0 },
+                        singleLine,
+                      ]}
+                    >
+                      {value()}
+                    </Text>
+                    <If when={win()?.resetsAt != null}>
+                      <Text style={[{ ...mutedCaption(), flexShrink: 0 }, singleLine]}>
+                        {formatResetText(win()!.resetsAt!)}
+                      </Text>
+                    </If>
+                  </View>
+                  <If when={win()?.quantity != null}>
+                    <Text style={mutedCaption()}>{formatQuantityText(win()!.quantity!)}</Text>
+                  </If>
+                </>
+              );
+            }}
+          </Each>
+        </View>
+      </If>
+    );
+  }
+
+  const mode = (): UsageLayoutMode => (props.layout === 'compact' ? 'compact' : 'table');
+  const layout = computed(() => describeUsageLayout(props.limits(), mode(), compactPeriod));
+  const columnGap = () => (mode() === 'compact' ? 8 : 12);
 
   return (
     <If when={layout().rows.length > 0}>
@@ -386,189 +364,61 @@ export function UsageLimitsList(props: {
           display: 'grid',
           gridTemplateColumns: layout().gridTemplateColumns,
           columnGap: columnGap(),
-          rowGap: terminal ? 0 : 8,
+          rowGap: 8,
           alignItems: 'center',
           justifyContent: 'start',
         }}
       >
-        <Each of={layout().rows} key={(item) => item.key}>
+        <Each of={layout().rows}>
           {(entry, index) => {
             const summary = () => {
-              const row = entry();
-              return row.kind === 'summary' ? row.limit : null;
+              const r = entry();
+              return r.kind === 'summary' ? r.limit : null;
             };
             const metric = () => {
-              const row = entry();
-              return row.kind === 'metric' ? row : null;
+              const r = entry();
+              return r.kind === 'metric' ? r : null;
             };
             const win = () => {
               const lim = metric()?.limit;
               return lim?.kind === 'window' ? lim : null;
             };
-            const periodText = () => compactPeriod(metric()?.limit.period);
-            const primaryText = () => {
-              const row = metric();
-              if (!row) return '';
-              return row.paired
-                ? (row.groupHeading ?? '')
-                : row.limit.label || periodText() || tr('Usage limit');
-            };
-            const compactHeading = () => {
-              const row = metric();
-              return row
-                ? compactGroupHeading(row.groupHeading, row.singletonGroup, periodText())
-                : null;
-            };
-            const inlineGroup = () => Boolean(layout().groupedInline && metric()?.paired);
+            const period = () => compactPeriod(metric()?.limit.period);
+            const group = () => metric()?.group ?? null;
+            const heading = () => (group() === 'head' ? (metric()?.limit.label ?? '') : '');
             const resetAt = () => win()?.resetsAt ?? null;
             const tone = () => usageSeverity(win()?.usedPercent ?? 0);
             const remaining = () => remainingShare(win()?.usedPercent ?? 0);
 
             return (
               <>
-                <If when={mode() === 'compact' && compactHeading() !== null}>
+                <If when={mode() === 'compact' && group() === 'head'}>
                   <Text
                     style={[
                       {
                         gridColumn: '1 / -1',
-                        ...captionTextStyle,
-                        color: C.secondary,
+                        ...secondaryCaption(),
                         fontWeight: '500',
                         marginTop: index() > 0 ? 4 : 0,
                       },
                       truncate,
                     ]}
                   >
-                    {compactHeading() ?? ''}
+                    {heading()}
                   </Text>
                 </If>
-                <If
-                  when={summary() !== null}
-                  else={
-                    <>
-                      <If
-                        when={inlineGroup()}
-                        else={
-                          <Text
-                            style={[
-                              {
-                                gridColumn: layout().groupedInline ? 'span 2' : undefined,
-                                ...captionTextStyle,
-                                color: metric()?.paired ? C.muted : C.secondary,
-                                maxWidth:
-                                  mode() === 'terminal'
-                                    ? undefined
-                                    : mode() === 'compact'
-                                      ? 112
-                                      : layout().groupedInline
-                                        ? 260
-                                        : 220,
-                              },
-                              truncate,
-                            ]}
-                          >
-                            {metric()?.paired ? periodText() : primaryText()}
-                          </Text>
-                        }
-                      >
-                        <Text
-                          accessibilityElementsHidden={!primaryText()}
-                          style={[
-                            {
-                              ...captionTextStyle,
-                              color: C.secondary,
-                              maxWidth: terminal ? undefined : 220,
-                            },
-                            truncate,
-                          ]}
-                        >
-                          {primaryText()}
-                        </Text>
-                        <Text style={[{ ...captionTextStyle, color: C.muted }, singleLine]}>
-                          {periodText()}
-                        </Text>
-                      </If>
-                      <If
-                        when={win() !== null}
-                        else={
-                          <Text
-                            style={[
-                              {
-                                gridColumn:
-                                  layout().disabledSpan > 1
-                                    ? `span ${layout().disabledSpan}`
-                                    : undefined,
-                                ...captionTextStyle,
-                                color: C.muted,
-                                textAlign: terminal ? 'left' : 'right',
-                              },
-                              singleLine,
-                            ]}
-                          >
-                            {tr('Disabled')}
-                          </Text>
-                        }
-                      >
-                        <If when={!terminal}>
-                          <UsageBar
-                            remaining={remaining}
-                            tone={tone}
-                            pace={() => paceRemainingPercent(win()?.period, resetAt(), clock())}
-                          />
-                        </If>
-                        <Text
-                          style={[
-                            {
-                              ...numericRight,
-                              color: usageToneColor(tone()),
-                              textAlign: terminal && !layout().hasResetColumn ? 'left' : 'right',
-                            },
-                            singleLine,
-                          ]}
-                        >
-                          {`${formatDecimal(remaining(), 2)}%`}
-                        </Text>
-                        <If when={layout().hasResetColumn}>
-                          <Text
-                            accessibilityElementsHidden={resetAt() === null}
-                            tooltip={textTooltip(() =>
-                              resetAt() !== null ? formatResetTooltip(resetAt()!) : undefined,
-                            )}
-                            style={[
-                              {
-                                ...numericRight,
-                                color: C.muted,
-                                textAlign: terminal ? 'left' : 'right',
-                              },
-                              singleLine,
-                            ]}
-                          >
-                            {resetAt() !== null ? formatResetText(resetAt()!, clock()) : ''}
-                          </Text>
-                        </If>
-                        <If when={win()?.quantity != null}>
-                          <UsageQuantityRow
-                            quantity={() => win()?.quantity ?? null}
-                            terminal={terminal}
-                          />
-                        </If>
-                      </If>
-                    </>
-                  }
-                >
+                <If when={summary() !== null}>
                   <View
                     style={{
                       gridColumn: '1 / -1',
                       flexDirection: 'row',
                       alignItems: 'center',
-                      justifyContent: terminal ? 'flex-start' : 'space-between',
+                      justifyContent: 'space-between',
                       gap: columnGap(),
                       minWidth: 0,
                     }}
                   >
-                    <Text
-                      style={[{ ...captionTextStyle, color: C.secondary, flexShrink: 1 }, truncate]}
-                    >
+                    <Text style={[{ ...secondaryCaption(), flexShrink: 1 }, truncate]}>
                       {summary()?.label ||
                         (summary()?.kind === 'balance' ? tr('Balance') : tr('Usage limit'))}
                     </Text>
@@ -582,16 +432,100 @@ export function UsageLimitsList(props: {
                         singleLine,
                       ]}
                     >
-                      {(() => {
-                        const current = summary();
-                        return current?.kind === 'balance'
-                          ? formatUsageBalance(current.amount, current.unit, (v) =>
-                              formatDecimal(v, 2),
-                            )
-                          : tr('Unlimited');
-                      })()}
+                      {summary() ? formatSummaryValue(summary()!) : ''}
                     </Text>
                   </View>
+                </If>
+                <If when={metric() !== null}>
+                  <If
+                    when={Boolean(layout().groupedInline && group() !== null)}
+                    else={
+                      <Text
+                        style={[
+                          {
+                            gridColumn: layout().groupedInline ? 'span 2' : undefined,
+                            ...captionTextStyle,
+                            color: group() !== null ? C.muted : C.secondary,
+                            maxWidth:
+                              mode() === 'compact' ? 112 : layout().groupedInline ? 260 : 220,
+                          },
+                          truncate,
+                        ]}
+                      >
+                        {group() !== null
+                          ? period()
+                          : metric()?.limit.label || period() || tr('Usage limit')}
+                      </Text>
+                    }
+                  >
+                    <Text
+                      accessibilityElementsHidden={!heading()}
+                      style={[{ ...secondaryCaption(), maxWidth: 220 }, truncate]}
+                    >
+                      {heading()}
+                    </Text>
+                    <Text style={[mutedCaption(), singleLine]}>{period()}</Text>
+                  </If>
+                  <If
+                    when={win() !== null}
+                    else={
+                      <Text
+                        style={[
+                          {
+                            gridColumn:
+                              layout().disabledSpan > 1
+                                ? `span ${layout().disabledSpan}`
+                                : undefined,
+                            ...mutedCaption(),
+                            textAlign: 'right',
+                          },
+                          singleLine,
+                        ]}
+                      >
+                        {tr('Disabled')}
+                      </Text>
+                    }
+                  >
+                    <View
+                      accessibilityElementsHidden
+                      style={{
+                        width: '100%',
+                        height: 4,
+                        borderRadius: 2,
+                        backgroundColor: C.pressed,
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <View
+                        style={{
+                          width: `${remaining()}%`,
+                          height: 4,
+                          borderRadius: 2,
+                          backgroundColor: usageToneColor(tone()),
+                        }}
+                      />
+                    </View>
+                    <Text style={[{ ...numericRight, color: usageToneColor(tone()) }, singleLine]}>
+                      {`${Math.round(remaining())}%`}
+                    </Text>
+                    <If when={layout().hasResetColumn}>
+                      <Text
+                        accessibilityElementsHidden={resetAt() === null}
+                        tooltip={textTooltip(() =>
+                          resetAt() !== null ? formatResetTooltip(resetAt()!) : undefined,
+                        )}
+                        style={[{ ...numericRight, color: C.muted }, singleLine]}
+                      >
+                        {resetAt() !== null ? formatResetText(resetAt()!) : ''}
+                      </Text>
+                    </If>
+                    <If when={win()?.quantity != null}>
+                      <UsageQuantityRow
+                        quantity={() => win()?.quantity ?? null}
+                        interactive={mode() === 'compact'}
+                      />
+                    </If>
+                  </If>
                 </If>
               </>
             );

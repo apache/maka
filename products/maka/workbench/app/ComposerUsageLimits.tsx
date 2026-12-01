@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Canvas, platform, signal, Text, View } from 'nsh';
+import { Canvas, platform, Scroll, signal, Text, View } from 'nsh';
 import { Button, Popover } from 'nsh/base';
 import type { ComposerBackend } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { composerToolbar, useToolbarCompact } from './composerToolbar';
@@ -74,6 +74,7 @@ function ComposerUsagePopover(props: {
   summary: () => ComposerUsageSummary | null;
 }) {
   const open = signal(false);
+  const availableHeight = signal<number | undefined>(undefined);
   const windowSummary = () => {
     const current = props.summary();
     return current?.kind === 'window' ? current : null;
@@ -95,7 +96,11 @@ function ComposerUsagePopover(props: {
   return (
     <Popover
       open={open()}
-      onOpenChange={({ open: next }) => open.set(next)}
+      onOpenChange={({ open: next }) => {
+        if (!next) availableHeight.set(undefined);
+        open.set(next);
+      }}
+      onPosition={({ available }) => availableHeight.set(available.height)}
       closeOnEscape
       closeOnPressOutside
       placement="top"
@@ -104,7 +109,8 @@ function ComposerUsagePopover(props: {
       margin={8}
       popupStyle={{
         ...floatingStyle(),
-        minWidth: 304,
+        width: 304,
+        maxHeight: availableHeight(),
         padding: 12,
         gap: 10,
       }}
@@ -184,28 +190,28 @@ function ComposerUsagePopover(props: {
         </Button>
       }
     >
-      <View style={{ gap: 10 }}>
-        <If when={props.sourceName()}>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-            }}
-          >
-            <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: '600', color: C.text }}>
-              {props.sourceName()}
+      <If when={props.sourceName()}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: '600', color: C.text }}>
+            {props.sourceName()}
+          </Text>
+          <If when={props.refreshFailed()}>
+            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+              {tr('Last usage refresh failed')}
             </Text>
-            <If when={props.refreshFailed()}>
-              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                {tr('Last usage refresh failed')}
-              </Text>
-            </If>
-          </View>
-        </If>
+          </If>
+        </View>
+      </If>
+      <Scroll style={{ minHeight: 0, flexShrink: 1 }}>
         <UsageLimitsList limits={props.limits} layout="compact" />
-      </View>
+      </Scroll>
     </Popover>
   );
 }
