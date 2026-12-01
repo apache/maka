@@ -504,7 +504,6 @@ export type LookTokens = {
   line: string;
   pressed: string;
   text: string;
-  strongText: string;
   secondary: string;
   muted: string;
   accent: string;
@@ -541,7 +540,6 @@ function deriveTokens(colors: LookColors): LookTokens {
     line: colors.border ?? pressed,
     pressed,
     text,
-    strongText: text,
     secondary: mix(text, muted, 0.5),
     muted,
     accent,

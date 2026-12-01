@@ -158,6 +158,7 @@ fn reads_agent_history(method: &str) -> bool {
                 | "search"
                 | "toolImage"
                 | "attachmentImage"
+                | "attachmentIsImage"
         )
 }
 

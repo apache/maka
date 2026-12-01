@@ -3377,6 +3377,78 @@ async fn named_cell_tools_survive_receipt_only_pages_and_frozen_history() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_is_image_classifies_exact_session_artifacts() -> TestResult<()> {
+    use maka_agent_facts::artifact::{
+        Artifact, ArtifactKind, ArtifactSource, content_digest, upload_artifact_id,
+    };
+    use maka_agent_state::artifacts::{SessionScope, Upload};
+
+    let mut rig = Rig::new()?;
+    let session = rig.start().await?;
+    let driver = rig.driver.as_ref().unwrap();
+    for (name, kind, mime, expected) in [
+        ("a", ArtifactKind::Image, "image/png", true),
+        ("b", ArtifactKind::Image, "image/svg+xml", false),
+        ("c.png", ArtifactKind::File, "text/plain", false),
+    ] {
+        let id = upload_artifact_id(&session, name);
+        let bytes = b"test data".to_vec();
+        driver
+            .state
+            .artifacts()
+            .upload(Upload::new(
+                SessionScope {
+                    owner: driver.owner.run_owner(),
+                    session: session.clone(),
+                },
+                name.into(),
+                name.into(),
+                Artifact {
+                    id: id.clone(),
+                    session_id: session.clone(),
+                    turn_id: format!("upload_{name}"),
+                    created_at: 1,
+                    name: name.into(),
+                    kind,
+                    size_bytes: bytes.len() as u64,
+                    mime_type: Some(mime.into()),
+                    source: ArtifactSource::UserUpload,
+                    summary: Some(content_digest(&bytes)),
+                },
+                bytes,
+            ))
+            .await?;
+        let result = query(
+            &rig,
+            "attachmentIsImage",
+            json!({"sessionId": session, "id": id}),
+        )
+        .await?;
+        assert_eq!(result, expected);
+    }
+    assert_eq!(
+        query(
+            &rig,
+            "attachmentIsImage",
+            json!({"sessionId": session, "id": "missing"})
+        )
+        .await?,
+        false
+    );
+    assert!(
+        query(
+            &rig,
+            "attachmentIsImage",
+            json!({"sessionId": "missing", "id": "missing"})
+        )
+        .await
+        .is_err()
+    );
+    assert!(rig.finish().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn material_history_preserves_the_original_filename_for_the_user() -> TestResult<()> {
     let mut rig = Rig::new()?;
     let session = rig.start().await?;

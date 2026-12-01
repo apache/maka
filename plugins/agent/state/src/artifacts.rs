@@ -271,6 +271,15 @@ impl ArtifactStore {
             })
             .await
     }
+    pub async fn reference_descriptor(
+        &self,
+        scope: SessionScope,
+        id: String,
+    ) -> Result<Option<PublishedArtifact>, StoreError> {
+        self.data
+            .query(read::ReferenceDescriptor { scope, id })
+            .await
+    }
     pub async fn reference_chunk(
         &self,
         scope: SessionScope,

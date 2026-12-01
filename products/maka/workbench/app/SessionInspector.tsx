@@ -28,7 +28,7 @@ import type {
 import { type AnswerSource, AnswerSourceList } from './AnswerSources';
 import { toast } from './toastStore';
 import { useHost } from './host';
-import { accessibleLinkNames, verifiedAttachmentImage, type SessionLink } from './sessionLinks';
+import { accessibleLinkNames, inspectorAttachmentKinds, type SessionLink } from './sessionLinks';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText, errorText, renderText } from './text';
@@ -100,6 +100,9 @@ export function SessionInspector(props: {
   openPullRequest?(target: Omit<WorkspacePullRequestTarget, 'sessionId'>): void;
 }) {
   const host = useHost();
+  const attachmentKind = inspectorAttachmentKinds(props.links, (ref) =>
+    host.query('agent', 'attachmentIsImage', ref),
+  );
   const accessibleNames = computed(() => accessibleLinkNames(props.links()));
   const revisions = signal<GitRevisions | null>(null);
   const diffStats = signal<{ files: number; added: number; deleted: number } | null>(null);
@@ -244,9 +247,6 @@ export function SessionInspector(props: {
     return { top, height };
   };
 
-  const linkContentHeight = signal(0);
-  const linkViewportHeight = signal(0);
-  const linkScrollY = signal(0);
   const panelColor = () => (props.floating ? C.floating : C.card);
   const sectionTitleStyle = () => ({
     fontSize: 12,
@@ -257,6 +257,141 @@ export function SessionInspector(props: {
   const divider = () => (
     <View style={{ height: 1, backgroundColor: C.line, marginHorizontal: 12 }} />
   );
+
+  function LinksSection() {
+    const linkContentHeight = signal(0);
+    const linkViewportHeight = signal(0);
+    const linkScrollY = signal(0);
+    return (
+      <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
+        <Text style={sectionTitleStyle()}>{tr('Session links')}</Text>
+        <View style={{ position: 'relative' }}>
+          <Scroll
+            style={{ maxHeight: 3 * linkRowHeight, flexShrink: 0 }}
+            onLayout={({ bounds }) => linkViewportHeight.set(bounds.size.height)}
+            onScroll={({ offset }) => linkScrollY.set(offset.y)}
+          >
+            <View onLayout={({ bounds }) => linkContentHeight.set(bounds.size.height)}>
+              <Each of={props.links()} key={(link) => link.key}>
+                {(link) => {
+                  let ref: import('nsh').ViewRef | undefined;
+                  cleanup(() => {
+                    ref = undefined;
+                  });
+                  const hovered = signal(false);
+                  const focused = signal(false);
+                  const kind = attachmentKind(link);
+                  const name = () => link().label || link().target;
+                  const accessibleName = () => accessibleNames().get(link().key) || name();
+                  const copy = async () => {
+                    try {
+                      await Clipboard.writeText(link().target);
+                      toast.show({ id: 'session-link.copy', message: tr('Copied') });
+                    } catch (reason) {
+                      toast.show({
+                        id: 'session-link.copy',
+                        tone: 'danger',
+                        message: renderText(errorText(reason, 'Could not copy to the clipboard.')),
+                      });
+                    }
+                  };
+                  return (
+                    <View
+                      onMouseEnter={() => hovered.set(true)}
+                      onMouseLeave={() => hovered.set(false)}
+                      onFocusIn={() => focused.set(true)}
+                      onFocusOut={() => focused.set(false)}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        height: linkRowHeight,
+                      }}
+                    >
+                      <Button
+                        ref={(node) => {
+                          ref = node;
+                        }}
+                        role="link"
+                        accessibilityLabel={accessibleName() + ', ' + tr(kind())}
+                        tooltip={textTooltip(() => link().target)}
+                        onPress={() =>
+                          void props.openSessionLink(
+                            link().target,
+                            () => {
+                              if (!ref) return false;
+                              ref.focus();
+                              return true;
+                            },
+                            link().sessionId,
+                          )
+                        }
+                        style={{
+                          ...menuRowStyle(),
+                          flex: 1,
+                          minWidth: 0,
+                          minHeight: linkRowHeight,
+                          paddingVertical: 0,
+                          alignItems: 'baseline',
+                        }}
+                        hoverStyle={menuRowHoverStyle()}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Text
+                          style={[
+                            {
+                              ...captionTextStyle,
+                              flex: 1,
+                              minWidth: 0,
+                              color: C.accentText,
+                            },
+                            { numberOfLines: 1, textOverflow: 'ellipsis' },
+                          ]}
+                        >
+                          {name()}
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            lineHeight: 16,
+                            flexShrink: 0,
+                            color: C.secondary,
+                          }}
+                        >
+                          {tr(kind())}
+                        </Text>
+                      </Button>
+                      <View style={{ opacity: hovered() || focused() ? 1 : 0 }}>
+                        <IconButton
+                          compact
+                          label={tr('Copy link') + ' · ' + accessibleName()}
+                          tooltip={tr('Copy link')}
+                          icon="copy"
+                          onPress={copy}
+                        />
+                      </View>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </Scroll>
+          <If when={linkContentHeight() - linkScrollY() > linkViewportHeight() + 1}>
+            <View
+              style={{
+                position: 'absolute',
+                bottom: 0,
+                left: 0,
+                right: 0,
+                height: 6,
+                pointerEvents: 'none',
+                backgroundImage: `linear-gradient(180deg, ${panelColor()}00 0%, ${panelColor()} 100%)`,
+              }}
+            />
+          </If>
+        </View>
+      </View>
+    );
+  }
 
   return (
     <View
@@ -299,155 +434,7 @@ export function SessionInspector(props: {
             {divider()}
           </If>
           <If when={props.links().length > 0}>
-            <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
-              <Text style={sectionTitleStyle()}>{tr('Session links')}</Text>
-              <View style={{ position: 'relative' }}>
-                <Scroll
-                  style={{ maxHeight: 3 * linkRowHeight, flexShrink: 0 }}
-                  onLayout={({ bounds }) => linkViewportHeight.set(bounds.size.height)}
-                  onScroll={({ offset }) => linkScrollY.set(offset.y)}
-                >
-                  <View onLayout={({ bounds }) => linkContentHeight.set(bounds.size.height)}>
-                    <Each of={props.links()} key={(link) => link.key}>
-                      {(link) => {
-                        let ref: import('nsh').ViewRef | undefined;
-                        cleanup(() => {
-                          ref = undefined;
-                        });
-                        const hovered = signal(false);
-                        const focused = signal(false);
-                        const verifiedImage = signal(false);
-                        const probe =
-                          link().kind === 'File' &&
-                          verifiedAttachmentImage(link().target, link().sessionId, (request) =>
-                            host.query('agent', 'attachmentImage', request),
-                          );
-                        if (probe) {
-                          let mounted = true;
-                          cleanup(() => {
-                            mounted = false;
-                          });
-                          void probe.then(
-                            (image) => {
-                              if (mounted) verifiedImage.set(image);
-                            },
-                            (reason) => {
-                              console.warn('Could not identify session link attachment', reason);
-                            },
-                          );
-                        }
-                        const kind = () => (verifiedImage() ? 'Image' : link().kind);
-                        const name = () => link().label || tr(kind());
-                        const accessibleName = () => accessibleNames().get(link().key) || name();
-                        const copy = async () => {
-                          try {
-                            await Clipboard.writeText(link().target);
-                            toast.show({ id: 'session-link.copy', message: tr('Copied') });
-                          } catch (reason) {
-                            toast.show({
-                              id: 'session-link.copy',
-                              tone: 'danger',
-                              message: renderText(
-                                errorText(reason, 'Could not copy to the clipboard.'),
-                              ),
-                            });
-                          }
-                        };
-                        return (
-                          <View
-                            onMouseEnter={() => hovered.set(true)}
-                            onMouseLeave={() => hovered.set(false)}
-                            onFocusIn={() => focused.set(true)}
-                            onFocusOut={() => focused.set(false)}
-                            style={{
-                              flexDirection: 'row',
-                              alignItems: 'center',
-                              height: linkRowHeight,
-                            }}
-                          >
-                            <Button
-                              ref={(node) => {
-                                ref = node;
-                              }}
-                              role="link"
-                              accessibilityLabel={accessibleName() + ', ' + tr(kind())}
-                              tooltip={textTooltip(() => link().target)}
-                              onPress={() =>
-                                void props.openSessionLink(
-                                  link().target,
-                                  () => {
-                                    if (!ref) return false;
-                                    ref.focus();
-                                    return true;
-                                  },
-                                  link().sessionId,
-                                )
-                              }
-                              style={{
-                                ...menuRowStyle(),
-                                flex: 1,
-                                minWidth: 0,
-                                minHeight: linkRowHeight,
-                                paddingVertical: 0,
-                                alignItems: 'baseline',
-                              }}
-                              hoverStyle={menuRowHoverStyle()}
-                              focusStyle={quietFocusStyle()}
-                            >
-                              <Text
-                                style={[
-                                  {
-                                    ...captionTextStyle,
-                                    flex: 1,
-                                    minWidth: 0,
-                                    color: C.accentText,
-                                  },
-                                  { numberOfLines: 1, textOverflow: 'ellipsis' },
-                                ]}
-                              >
-                                {name()}
-                              </Text>
-                              <Text
-                                style={{
-                                  fontSize: 12,
-                                  lineHeight: 16,
-                                  flexShrink: 0,
-                                  color: C.strongText,
-                                }}
-                              >
-                                {tr(kind())}
-                              </Text>
-                            </Button>
-                            <View style={{ opacity: hovered() || focused() ? 1 : 0 }}>
-                              <IconButton
-                                compact
-                                label={tr('Copy link') + ' · ' + accessibleName()}
-                                tooltip={tr('Copy link')}
-                                icon="copy"
-                                onPress={copy}
-                              />
-                            </View>
-                          </View>
-                        );
-                      }}
-                    </Each>
-                  </View>
-                </Scroll>
-                <If when={linkContentHeight() - linkScrollY() > linkViewportHeight() + 1}>
-                  <View
-                    style={{
-                      position: 'absolute',
-                      bottom: 0,
-                      left: 0,
-                      right: 0,
-                      height: 6,
-                      pointerEvents: 'none',
-                      backgroundImage: `linear-gradient(180deg, ${panelColor()}00 0%, ${panelColor()} 100%)`,
-                    }}
-                  />
-                </If>
-              </View>
-            </View>
+            <LinksSection />
             {divider()}
           </If>
           <If when={Boolean(effectivePath())}>
