@@ -3477,6 +3477,59 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     fixture.finish().await;
 }
 
+async fn desktop_copies_a_published_bot_reply() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let bot = mutate(&client, "openBot", json!({})).await;
+    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let backend = json!({"kind":"model", "connectionId":fixture.selection["connectionId"], "modelId":fixture.selection["modelId"]});
+    mutate(&client, "send", json!({"sessionId":fixture.session, "backend":backend, "message":"Share the release notes."})).await;
+    let markdown = "## Release notes\n\n- **Ready** for review\n- Read the [guide](https://example.org/guide).";
+    fixture
+        .next_request()
+        .await
+        .tool_call(
+            "SendUser",
+            json!({"messageId":"release-notes", "messages":[{"text":markdown}]}),
+        )
+        .await;
+    fixture
+        .next_request()
+        .await
+        .tool_call("sleep", json!({}))
+        .await;
+    fixture.idle(&client, &fixture.session).await;
+    let desktop = Desktop::open(&fixture, &fixture.address).await;
+    let button = desktop.control("Copy message").await;
+    desktop.artifact("bot-reply-copy");
+    eprintln!("button {:?}", button);
+    let initial = desktop.pixels(button).unwrap();
+    for _ in 0..100 {
+        desktop.key_with("tab", native!(Modifiers { shift: true }));
+        desktop.pump();
+        if desktop.pixels(button).unwrap() != initial {
+            break;
+        }
+    }
+    desktop.key("enter", false);
+    assert_eq!(
+        desktop
+            .until("keyboard did not copy Bot reply", || desktop
+                .platform
+                .take_clipboard_write())
+            .await,
+        markdown
+    );
+    assert_eq!(
+        desktop
+            .copy_at("Bot reply was not copied", button.center())
+            .await,
+        markdown
+    );
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn desktop_markdown_toc_loads_an_older_bot_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
@@ -4144,6 +4197,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_workspace_stage_inspector_worktrees_and_fullscreen_review",
     "desktop_renders_provider_citation_markers_as_clean_inline_chips",
     "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings",
+    "desktop_copies_a_published_bot_reply",
     "desktop_markdown_toc_loads_an_older_bot_reply",
     "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline",
 ];
@@ -4222,6 +4276,9 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings" => {
             runtime.block_on(desktop_markdown_toc_follows_active_turn_and_jumps_to_headings())
+        }
+        "desktop_copies_a_published_bot_reply" => {
+            runtime.block_on(desktop_copies_a_published_bot_reply())
         }
         "desktop_markdown_toc_loads_an_older_bot_reply" => {
             runtime.block_on(desktop_markdown_toc_loads_an_older_bot_reply())
