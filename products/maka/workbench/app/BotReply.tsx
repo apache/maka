@@ -172,7 +172,7 @@ export function BotReply(props: {
                                   <CodeBlockAction action={action} />
                                 )}
                                 styles={{
-                                  ...codeBlockStyles(C.text, 8),
+                                  ...codeBlockStyles(C.text, props.metrics ? 8 : 12),
                                   root: { ...chatBodyTextStyle(), color: C.text },
                                   paragraph: chatBodyTextStyle(),
                                   link: { color: C.accentText, textDecorationColor: C.accentText },
