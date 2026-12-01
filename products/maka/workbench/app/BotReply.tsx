@@ -175,11 +175,7 @@ export function BotReply(props: {
                               />
                             }
                           >
-                            <MenuItem
-                              onSelect={() =>
-                                void Clipboard.writeText(menuText() || message().text)
-                              }
-                            >
+                            <MenuItem onSelect={() => void Clipboard.writeText(message().text)}>
                               <Text>{tr('Copy message')}</Text>
                             </MenuItem>
                             <If when={!!props.quote && !!menuText().trim()}>
@@ -220,7 +216,14 @@ export function BotReply(props: {
                   </Button>
                 </If>
               </View>
-              <If when={props.metrics}>
+              <If
+                when={props.metrics}
+                else={
+                  <View style={{ alignSelf: 'flex-start' }}>
+                    <LocalMessageCopy text={() => message().text} />
+                  </View>
+                }
+              >
                 <View
                   class="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
                   style={{ marginLeft: compactCopyInset }}
