@@ -708,7 +708,7 @@ async fn narrowing_publication_fences_old_peers_and_leaves_idempotent_configure_
     // that has not polled while the entire batch was published.
     assert_eq!(
         BTreeSet::from([revoked.try_recv().unwrap(), revoked.try_recv().unwrap()]),
-        BTreeSet::from([peer.clone(), other]),
+        BTreeSet::from([peer.clone(), other.clone()]),
     );
     assert!(matches!(
         revoked.try_recv(),
