@@ -354,29 +354,6 @@ export function SettingsSkeleton(props?: {
 }
 
 /**
- * Matches the height of `UsageLimitsList` without an initial delay so cards do
- * not jump once usage limits resolve.
- */
-export function UsageLimitsSkeleton(props?: { rows?: number; label?: string }) {
-  const rows = Array.from({ length: props?.rows ?? 2 }, (_, index) => index);
-  return (
-    <SkeletonGroup
-      delay={0}
-      label={props?.label ?? tr('Loading usage limits…')}
-      style={{ gap: 8, marginTop: 4 }}
-    >
-      {rows.map((index) => (
-        <View style={{ gap: 5 }}>
-          <SkeletonBlock width={index === 0 ? 156 : 132} height={11} radius={3} />
-          <SkeletonBlock width="100%" height={3} radius={2} />
-          <SkeletonBlock width={index === 0 ? 104 : 92} height={10} radius={3} />
-        </View>
-      ))}
-    </SkeletonGroup>
-  );
-}
-
-/**
  * What is happening right now, with a band of light passing over it. The
  * text is drawn bright and a dimming veil of the panel's color slides across
  * it with a clear gap, so only the content's background may sit behind it.
