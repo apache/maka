@@ -443,12 +443,9 @@ impl Session {
                 self.native_computer(call, invocation, cancellation, language)
                     .await
             }
-            Command::Documentation => Ok(json!(crate::language::documentation(language))),
-            Command::ReadDocumentation { name } => {
-                crate::language::named_documentation(language, &name)
-                    .map(|text| json!(text))
-                    .ok_or_else(|| failed(format!("Documentation is not available: {name}")))
-            }
+            Command::ReadDocumentation { name } => crate::language::topic(language, &name)
+                .map(|text| json!(text))
+                .ok_or_else(|| failed(format!("Documentation is not available: {name}"))),
             Command::StartAudioRecording { options } => {
                 #[cfg(target_os = "windows")]
                 {

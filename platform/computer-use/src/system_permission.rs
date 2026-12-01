@@ -22,9 +22,7 @@
 //! On macOS these are Accessibility and Screen Recording, which belong to
 //! the application responsible for the Host. Other platforms need none.
 
-use crate::protocol::{
-    Command, Handle, NativeComputerCall, NativeComputerMethod, ObservationKind,
-};
+use crate::protocol::{Command, Handle, NativeComputerCall, NativeComputerMethod, ObservationKind};
 use maka_agent_facts::interaction::SystemPermissionGrant;
 
 #[cfg(target_os = "macos")]

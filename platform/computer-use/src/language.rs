@@ -29,36 +29,45 @@ pub use generated_catalog::i18n_catalog;
 include!(concat!(env!("OUT_DIR"), "/i18n_docs.rs"));
 
 #[cfg(feature = "native-desktop")]
-pub(crate) fn documentation(language: Language) -> &'static str {
-    let source = documentation_source(language);
-    source
-        .split_once("<!-- named-browser-documents -->")
-        .map_or(source, |(text, _)| text)
-}
-
-#[cfg(feature = "native-desktop")]
 fn documentation_source(language: Language) -> &'static str {
     i18n_docs::get(language)
 }
 
-/// Read an exact named document from the same localized source as the general API.
+#[cfg(feature = "native-desktop")]
+fn doc_blocks(source: &'static str) -> impl Iterator<Item = (&'static str, &'static str)> {
+    source.split("<!-- doc: ").skip(1).filter_map(|block| {
+        let (names, rest) = block.split_once(" -->")?;
+        let (body, _) = rest.split_once("<!-- /doc -->")?;
+        let body = body.strip_prefix('\n').unwrap_or(body);
+        Some((names.trim(), body.trim_end()))
+    })
+}
+
+/// Read an exact named topic from the localized documentation bundle.
 /// Name availability is not a capability grant or a claim that its feature is enabled.
 #[cfg(feature = "native-desktop")]
-pub(crate) fn named_documentation(language: Language, name: &str) -> Option<&'static str> {
-    let source = documentation_source(language)
-        .split_once("<!-- named-browser-documents -->")?
-        .1;
-    for block in source.split("<!-- browser-document: ").skip(1) {
-        let (names, body) = block.split_once(" -->")?;
-        let (body, _) = body.split_once("<!-- /browser-document -->")?;
-        if names
+pub(crate) fn topic(language: Language, name: &str) -> Option<String> {
+    if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let source = documentation_source(language);
+    let body = doc_blocks(source).find_map(|(names, body)| {
+        names
             .split_ascii_whitespace()
             .any(|candidate| candidate == name)
-        {
-            return Some(body.strip_prefix('\n').unwrap_or(body));
-        }
+            .then_some(body)
+    })?;
+    if name == "core" {
+        let topics: Vec<&str> = doc_blocks(source)
+            .filter_map(|(names, _)| names.split_ascii_whitespace().next())
+            .filter(|canonical| *canonical != "core")
+            .collect();
+        return Some(format!(
+            "{body}\n\nMore topics via `await agent.documentation.get(name)`: {}",
+            topics.join(", ")
+        ));
     }
-    None
+    Some(body.to_owned())
 }
 
 pub fn reset(language: Language) -> &'static str {
@@ -110,25 +119,55 @@ mod named_documentation_tests {
 
     #[test]
     fn named_lookup_is_exact_and_cannot_become_a_filesystem_path() {
-        let base_names: Vec<&str> = documentation_source(Language::EN)
-            .split_once("<!-- named-browser-documents -->")
-            .unwrap()
-            .1
-            .split("<!-- browser-document: ")
-            .skip(1)
-            .flat_map(|block| block.split_once(" -->").unwrap().0.split_ascii_whitespace())
+        let base_names: Vec<&str> = doc_blocks(documentation_source(Language::EN))
+            .flat_map(|(names, _)| names.split_ascii_whitespace())
             .collect();
-        assert!(base_names.len() >= 16);
+        assert!(base_names.len() >= 26);
+        for required in [
+            "core",
+            "desktop",
+            "desktop/raw",
+            "browser",
+            "playwright",
+            "browser/pointer",
+            "downloads",
+            "files",
+            "audio",
+            "permissions",
+            "cursor",
+            "session-naming",
+        ] {
+            assert!(
+                base_names.contains(&required),
+                "missing expected topic {required:?}"
+            );
+        }
 
         for language in Language::all() {
             for name in &base_names {
-                let body = named_documentation(language, name)
+                let body = topic(language, name)
                     .unwrap_or_else(|| panic!("missing doc {name:?} in {language:?}"));
                 assert!(
                     !body.trim().is_empty(),
                     "empty doc {name:?} in {language:?}"
                 );
+                assert!(!body.contains("<!-- doc:"), "leaked marker in {name:?}");
+                assert!(
+                    !body.contains("<!-- /doc -->"),
+                    "leaked close marker in {name:?}"
+                );
             }
+            let core = topic(language, "core").unwrap();
+            assert!(
+                core.contains("agent.documentation.get(name)") && core.contains("playwright"),
+                "core topic must include generated topic index in {language:?}"
+            );
+            assert!(
+                core.len() < documentation_source(language).len() / 3,
+                "core topic must stay a small subset of the full bundle ({}B / {}B) in {language:?}",
+                core.len(),
+                documentation_source(language).len()
+            );
             for missing in [
                 "",
                 " session-naming",
@@ -137,13 +176,8 @@ mod named_documentation_tests {
                 "../api",
                 "__proto__",
             ] {
-                assert!(
-                    named_documentation(language, missing).is_none(),
-                    "accepted {missing:?}"
-                );
+                assert!(topic(language, missing).is_none(), "accepted {missing:?}");
             }
-            assert!(!documentation(language).contains("<!-- named-browser-documents -->"));
-            assert!(!documentation(language).contains("<!-- browser-document: "));
         }
     }
 

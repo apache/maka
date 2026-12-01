@@ -35,12 +35,8 @@ const DOC_SETS = [
   {
     dir: 'platform/computer-use/locales/docs',
     prefix: 'api',
-    requiredMarkers: ['<!-- named-browser-documents -->'],
-    protocolMarkerPrefixes: [
-      '<!-- named-browser-documents -->',
-      '<!-- browser-document:',
-      '<!-- /browser-document -->',
-    ],
+    requiredMarkers: ['<!-- doc: core -->'],
+    protocolMarkerPrefixes: ['<!-- doc:', '<!-- /doc -->'],
   },
 ];
 

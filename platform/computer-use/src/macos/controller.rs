@@ -1070,8 +1070,9 @@ async fn run_element_click(
             _ => return Err(unexpected()),
         };
         let token = match &step {
-            ElementClickStep::NeedQuery { token, .. }
-            | ElementClickStep::Ready { token, .. } => *token,
+            ElementClickStep::NeedQuery { token, .. } | ElementClickStep::Ready { token, .. } => {
+                *token
+            }
         };
         let mut mutation_started = false;
         let result: Result<(), ToolError> = async {
@@ -1129,9 +1130,8 @@ async fn run_element_click(
             })),
         }
     });
-    task.await.map_err(|error| {
-        cleanup_error(format!("native element click custodian failed: {error}"))
-    })?
+    task.await
+        .map_err(|error| cleanup_error(format!("native element click custodian failed: {error}")))?
 }
 
 impl Application {
