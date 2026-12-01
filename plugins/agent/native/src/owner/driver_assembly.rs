@@ -338,81 +338,6 @@ impl Owner {
         }
     }
 
-    async fn reconcile_replaced_executor(
-        &self,
-        state: &maka_agent_state::Store,
-        claim: &maka_agent_state::DriverClaim,
-        cells: Option<&driver_cells::RunCells>,
-        error: crate::executor::RestoreError,
-    ) -> Result<DriverExit, RunError> {
-        let mut current = state.frontier(claim.run()).await?;
-        let antigravity = matches!(&current.spec.backend, BackendSpec::Executor { selection, .. } if selection.settings.runtime.as_deref() == Some("antigravity"));
-        loop {
-            if antigravity
-                || (current.stopped
-                    && current.external.as_ref().is_some_and(|task| {
-                        task.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed
-                    }))
-            {
-                if let Some(cells) = cells {
-                    use maka_agent_engine::ports::CellPorts;
-                    for cell in current.cells.values() {
-                        if cell.owner.run() != Some(current.run) {
-                            continue;
-                        }
-                        if cell.has_unsettled_effects() {
-                            match cells.observe_original_cell(&current, cell).await {
-                                Ok(_) | Err(RunError::Blocked(_)) => {}
-                                Err(RunError::Tool(
-                                    error @ (maka_agent_facts::tools::ToolError::OutcomeUnknown(_)
-                                    | maka_agent_facts::tools::ToolError::OperationUnknown {
-                                        ..
-                                    }),
-                                )) => {
-                                    tracing::warn!(
-                                        run = %current.run,
-                                        cell = %cell.id,
-                                        %error,
-                                        "Original Cell child outcome is unavailable while retiring replaced executor"
-                                    );
-                                }
-                                Err(error) => return Err(error),
-                            }
-                        }
-                    }
-                }
-                if let Some(exit) = Engine::new(state.clone())
-                    .retire_replaced_native_executor(claim, UnixMillis(now() as i64))
-                    .await?
-                {
-                    if matches!(&exit, DriverExit::Terminal { .. }) {
-                        self.wake_notify.notify_one();
-                    }
-                    return Ok(exit);
-                }
-            }
-            let exit = self
-                .unavailable_current(
-                    state.clone(),
-                    claim.clone(),
-                    &current.spec.session_id,
-                    AuthorityStage::BackendScope,
-                    RunError::InvalidInput(error.to_string()).to_string(),
-                )
-                .await?;
-            if !matches!(exit, DriverExit::Blocked { .. }) {
-                return Ok(exit);
-            }
-            // Stop assessment can consume a concurrent cleanup notice. Recheck
-            // retirement before leaving an assessed Run parked on authority.
-            let latest = state.frontier(claim.run()).await?;
-            if latest.revision == current.revision {
-                return Ok(exit);
-            }
-            current = latest;
-        }
-    }
-
     pub(super) async fn run_with_capabilities(
         self: &Arc<Self>,
         view: RunView,
@@ -530,7 +455,40 @@ impl Owner {
                             Err(error @ crate::executor::RestoreError::Changed)
                                 if accepted.selection.executor == "external" => {
                                 preflight_stage = None;
-                                return self.reconcile_replaced_executor(&state, &claim, cells.as_deref(), error).await;
+                                if let Some(cells) = cells.as_deref() {
+                                    use maka_agent_engine::ports::CellPorts;
+                                    let current = state.frontier(view.run).await?;
+                                    for cell in current.cells.values() {
+                                        if cell.owner.run() != Some(current.run) {
+                                            continue;
+                                        }
+                                        if cell.has_unsettled_effects() {
+                                            match cells.observe_original_cell(&current, cell).await {
+                                                Ok(_) | Err(RunError::Blocked(_)) => {}
+                                                Err(RunError::Tool(
+                                                    error @ (maka_agent_facts::tools::ToolError::OutcomeUnknown(_)
+                                                    | maka_agent_facts::tools::ToolError::OperationUnknown { .. }),
+                                                )) => {
+                                                    tracing::warn!(
+                                                        run = %current.run,
+                                                        cell = %cell.id,
+                                                        %error,
+                                                        "Original Cell child outcome is unavailable while retiring replaced executor"
+                                                    );
+                                                }
+                                                Err(error) => return Err(error),
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(exit) = Engine::new(state.clone()).retire_replaced_native_executor(&claim, UnixMillis(now() as i64)).await? {
+                                    if matches!(&exit, DriverExit::Terminal { .. }) {
+                                        self.wake_notify.notify_one();
+                                    }
+                                    return Ok(exit);
+                                }
+                                preflight_stage = Some(AuthorityStage::BackendScope);
+                                return Err(RunError::InvalidInput(error.to_string()));
                             }
                             Err(error) => return Err(RunError::InvalidInput(error.to_string())),
                         };

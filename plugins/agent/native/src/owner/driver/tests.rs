@@ -11692,44 +11692,40 @@ mod replaced_antigravity_cell_recovery {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stop_retires_cleaned_codex_on_executor_change() -> TestResult<()> {
-        let mut rig = Rig::new()?;
-        let result = tokio::time::timeout(Duration::from_secs(30), async {
-            let seed = setup_replaced_run_with_files(&mut rig, false, "codex").await?;
-            let head = seed.owner.durable.frontier(seed.run).await?;
-            let (changes, content) = close_external_parent(seed.task, seed.key)?;
-            seed.owner
-                .durable
-                .append(&seed.claim, (&head).into(), changes, vec![content])
-                .await?;
-            drop(seed.claim);
-            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
-            let head = seed.owner.durable.frontier(seed.run).await?;
-            assert!(head.waiting_for_authority() && head.terminal.is_none());
-            let mut changes = seed.owner.durable.subscribe()?;
-            let stopped = call(
-                rig.client.as_ref().unwrap(),
-                "agent",
-                "stop",
-                json!({"sessionId": seed.session, "runId": seed.run}),
-            )
-            .await?;
-            assert_eq!(stopped["requested"], true);
-            loop {
-                changes.borrow_and_update();
+    async fn changed_external_executor_retires_cleaned_task_without_user_stop() -> TestResult<()> {
+        for runtime in ["antigravity", "codex", "claude"] {
+            let mut rig = Rig::new()?;
+            let result = tokio::time::timeout(Duration::from_secs(60), async {
+                let seed = setup_replaced_run_with_files(&mut rig, false, runtime).await?;
                 let head = seed.owner.durable.frontier(seed.run).await?;
-                if head.terminal.is_some() {
-                    assert_eq!(head.terminal, Some(Terminal::Cancelled));
-                    break;
-                }
-                changes.changed().await?;
-            }
-            Ok::<_, Box<dyn Error + Send + Sync>>(())
-        })
-        .await;
-        let cleanup = rig.finish().await;
-        result??;
-        assert!(cleanup.is_empty(), "{cleanup:?}");
+                assert!(!head.stopped);
+                let (changes, content) = close_external_parent(seed.task, seed.key)?;
+                seed.owner
+                    .durable
+                    .append(&seed.claim, (&head).into(), changes, vec![content])
+                    .await?;
+                drop(seed.claim);
+                drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+                let head = seed.owner.durable.frontier(seed.run).await?;
+                assert_eq!(head.terminal, Some(Terminal::Cancelled), "{runtime}");
+                let history = seed.owner.durable.history(seed.run, 0, 128).await?;
+                assert!(
+                    history.iter().any(|record| matches!(
+                        record.fact,
+                        Fact::StopRequested {
+                            requester: StopRequester::Internal,
+                            ..
+                        }
+                    )),
+                    "{runtime}"
+                );
+                Ok::<_, Box<dyn Error + Send + Sync>>(())
+            })
+            .await;
+            let cleanup = rig.finish().await;
+            result??;
+            assert!(cleanup.is_empty(), "{cleanup:?}");
+        }
         Ok(())
     }
 
