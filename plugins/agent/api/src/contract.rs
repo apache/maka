@@ -2272,6 +2272,16 @@ pub enum ToolImagePage {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentAttachmentIsImageRead")]
+pub struct AttachmentIsImageRead {
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    #[schemars(length(min = 1))]
+    pub id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentAttachmentImageRead")]
 pub struct AttachmentImageRead {
     #[schemars(length(min = 1))]
@@ -2569,6 +2579,10 @@ pub fn contract() -> Contract {
                 (
                     "toolImage".into(),
                     method::<ToolImageRead, ToolImagePage>(MethodMode::Query),
+                ),
+                (
+                    "attachmentIsImage".into(),
+                    method::<AttachmentIsImageRead, bool>(MethodMode::Query),
                 ),
                 (
                     "attachmentImage".into(),
