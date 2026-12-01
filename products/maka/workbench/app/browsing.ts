@@ -93,7 +93,26 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
   let page: SessionPage | null = null;
   let continuation: SessionPage | null = null;
   let projectRead: object | null = null;
+  const checkedMissingProjects = new Set<string>();
+  let pendingProjectSync = false;
   const owns = (read: CatalogRead) => alive && current === read;
+  const missingProjectIds = (list: readonly BrowserSession[]) => {
+    const known = new Set(projects().map((project) => project.reference.id));
+    const missing: string[] = [];
+    for (const session of list) {
+      const id = session.workspace?.projectId;
+      if (id && !known.has(id) && !checkedMissingProjects.has(id)) missing.push(id);
+    }
+    return missing;
+  };
+  const syncMissingProjects = (list: readonly BrowserSession[]) => {
+    if (!alive || missingProjectIds(list).length === 0) return;
+    if (projectRead !== null) {
+      pendingProjectSync = true;
+      return;
+    }
+    void loadProjects();
+  };
   // Only the ordinary Agent thread index is root-only (explicitly pinned and
   // orphaned children are admitted by the backend); archived, needs_you, and rooms show all rows.
   const rootsOnly = (read: CatalogRead) => kind === 'agent' && read.filter === 'all';
@@ -177,7 +196,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
             return;
           }
           read.stream = opened;
-          if (reconnects > 0) void loadProjects();
+          if (reconnects > 0) void loadProjects(true);
           for (;;) {
             const next = await opened.next();
             if (!owns(read)) return;
@@ -232,6 +251,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
               loading.set(false);
               error.set('');
             });
+            syncMissingProjects(snapshot);
             read.ready();
           }
         } catch (reason) {
@@ -293,6 +313,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
         sessions.set(snapshot);
         hasMore.set(next.after !== null);
       });
+      syncMissingProjects(snapshot);
       return 'advanced';
     } catch (reason) {
       if (!owns(read) || continuation !== original) return 'waiting';
@@ -310,7 +331,10 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     }
   };
 
-  const loadProjects = async () => {
+  const loadProjects = async (clearChecked = false) => {
+    if (clearChecked) checkedMissingProjects.clear();
+    pendingProjectSync = false;
+    const requestedMissing = missingProjectIds(sessions());
     const reading = {};
     projectRead = reading;
     projectError.set('');
@@ -335,6 +359,11 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
           items.push(...next.projects);
           cursor = next.next;
           if (cursor === null) {
+            const loadedIds = new Set(items.map((project) => project.reference.id));
+            for (const id of requestedMissing) {
+              if (!loadedIds.has(id)) checkedMissingProjects.add(id);
+            }
+            for (const id of loadedIds) checkedMissingProjects.delete(id);
             projects.set(items);
             return;
           }
@@ -342,14 +371,23 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
       }
       throw new UiError('Projects changed while reading. Refresh to try again.');
     } catch (reason) {
+      for (const id of requestedMissing) checkedMissingProjects.add(id);
       if (alive && projectRead === reading)
         projectError.set(errorText(reason, 'Projects are unavailable.'));
+    } finally {
+      if (projectRead === reading) {
+        projectRead = null;
+        if (alive && pendingProjectSync) {
+          pendingProjectSync = false;
+          syncMissingProjects(sessions());
+        }
+      }
     }
   };
 
   const refresh = async () => {
     if (!alive) return;
-    await Promise.all([restart(false), loadProjects()]);
+    await Promise.all([restart(false), loadProjects(true)]);
   };
   const setScope = (next: BrowserScope) => {
     if (!alive) return;

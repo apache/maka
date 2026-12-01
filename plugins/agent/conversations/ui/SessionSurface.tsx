@@ -110,6 +110,7 @@ import {
   errorText,
   errorMessage,
   message as uiMessage,
+  renderText,
 } from '../../../../products/maka/workbench/app/text';
 import { displayText, tr, type MessageKey } from '../../../../products/maka/workbench/app/locale';
 import {
@@ -145,8 +146,17 @@ import type {
 } from '../../../../products/maka/workbench/app/composerCommands';
 import { matchComposerCommand } from '../../../../products/maka/workbench/app/composerCommands';
 import { WorkspacePicker } from '../../../../products/maka/workbench/app/WorkspacePicker';
+import {
+  ProjectRemoveDialog,
+  ProjectRenameDialog,
+} from '../../../../products/maka/workbench/app/ProjectActions';
 import { ProjectRestoreDialog } from '../../../../products/maka/workbench/app/ProjectRestoreDialog';
-import { createProjectRegistrationController } from '../../../../products/maka/workbench/app/projectRegistration';
+import {
+  archiveProject,
+  createProjectRegistrationController,
+  listActiveGroupSessions,
+  type SidebarProjectRemoveTarget,
+} from '../../../../products/maka/workbench/app/projectRegistration';
 import {
   RecentWorkspaces,
   type RecentWorkspace,
@@ -209,6 +219,12 @@ type OverlayTarget = {
   | { kind: 'workspaces'; purpose?: 'workspace' | 'project' }
   | { kind: 'change-workspace'; sessionId: string; revision: number }
   | { kind: 'restore_project'; project: AgentProject; location: AgentProjectLocation }
+  | { kind: 'rename_project'; project: AgentProject }
+  | {
+      kind: 'remove_project';
+      target: SidebarProjectRemoveTarget;
+      initialSessions?: readonly AgentSession[];
+    }
   // `within`: the search starts in the open conversation only.
   | { kind: 'search'; within?: boolean }
   | { kind: 'models'; focusOnClose?: 'composer' }
@@ -2451,11 +2467,24 @@ export function createConversationUi(
     next.delete(groupKey);
     collapsedGroups.set(next);
   };
+  const forgetProjectGroup = (groupKey: string) => {
+    if (collapsedGroups().has(groupKey)) {
+      const next = new Set(collapsedGroups());
+      next.delete(groupKey);
+      collapsedGroups.set(next);
+    }
+    if (expandedProjects().has(groupKey)) {
+      const next = new Set(expandedProjects());
+      next.delete(groupKey);
+      expandedProjects.set(next);
+    }
+  };
+  const removingProject = signal(false);
   const projectRegistration = createProjectRegistrationController({
     host,
     useNativeFolderPicker: () => ownTitleBar,
     alive: () => alive,
-    blocked: () => connectionLost() || recovering() || busy(),
+    blocked: () => connectionLost() || recovering() || busy() || removingProject(),
     refresh: () => browsing.refresh(),
     expandProject: expandProjectGroup,
     openPicker: () => open({ kind: 'workspaces', sessionId: selected(), purpose: 'project' }),
@@ -2465,7 +2494,48 @@ export function createConversationUi(
       toast.show({ id: 'workbench.add-project-error', tone: 'danger', message }),
     onSettled: () => void refreshControls().catch(() => {}),
   });
-  projectActionBusy = () => projectRegistration.adding() || overlay()?.kind === 'restore_project';
+  projectActionBusy = () =>
+    projectRegistration.adding() ||
+    removingProject() ||
+    overlay()?.kind === 'restore_project' ||
+    overlay()?.kind === 'rename_project' ||
+    overlay()?.kind === 'remove_project';
+  const openRenameProject = (project: AgentProject) => {
+    if (!alive || connectionLost() || recovering() || busy() || projectActionBusy()) return;
+    open({ kind: 'rename_project', sessionId: selected(), project });
+  };
+  const startRemoveProject = (target: SidebarProjectRemoveTarget) => {
+    if (!alive || connectionLost() || recovering() || busy() || projectActionBusy()) return;
+    if (target.kind !== 'project' || target.project.archived || target.knownSessionCount > 0) {
+      open({ kind: 'remove_project', sessionId: selected(), target });
+      return;
+    }
+    const project = target.project;
+    removingProject.set(true);
+    void (async () => {
+      try {
+        const active = await listActiveGroupSessions(host, target);
+        if (!alive) return;
+        if (active.length > 0) {
+          open({ kind: 'remove_project', sessionId: selected(), target, initialSessions: active });
+          return;
+        }
+        await archiveProject(host, project);
+        if (alive) forgetProjectGroup(target.key);
+        await browsing.refresh();
+      } catch (reason) {
+        if (alive)
+          toast.show({
+            id: 'workbench.project-action-error',
+            tone: 'danger',
+            message: renderText(errorText(reason, 'Could not remove the project.')),
+          });
+      } finally {
+        if (alive) removingProject.set(false);
+        void refreshControls().catch(() => {});
+      }
+    })();
+  };
   const browserProps: WorkspaceBrowserProps = {
     connectionLost,
     docked: navigationDocked,
@@ -2489,6 +2559,9 @@ export function createConversationUi(
     newConversation: (sessionId) => invokeCommand({ id: 'new', sessionId }),
     addProject: projectRegistration.addProject,
     addingProject: projectRegistration.adding,
+    renameProject: openRenameProject,
+    removeProject: startRemoveProject,
+    projectActionBusy,
     openBot: (sessionId) => invokeCommand({ id: 'bot', sessionId }),
     botSession,
     botWorkers: botWorkers.sessions,
@@ -3655,6 +3728,39 @@ export function createConversationUi(
                       restored={async (project) => {
                         await browsing.refresh();
                         if (alive) expandProjectGroup(project.reference.id);
+                      }}
+                      onSettled={() => void refreshControls().catch(() => {})}
+                    />
+                  );
+                if (current.kind === 'rename_project')
+                  return (
+                    <ProjectRenameDialog
+                      project={current.project}
+                      blocked={() => connectionLost() || recovering() || busy()}
+                      close={() => closeOverlay(current.instance)}
+                      renamed={async () => {
+                        await browsing.refresh();
+                      }}
+                      onSettled={() => void refreshControls().catch(() => {})}
+                    />
+                  );
+                if (current.kind === 'remove_project')
+                  return (
+                    <ProjectRemoveDialog
+                      target={current.target}
+                      initialSessions={current.initialSessions}
+                      blocked={() => connectionLost() || recovering() || busy()}
+                      archiveSession={async (session) => {
+                        await performSessionAction(control, { kind: 'archive', session });
+                      }}
+                      close={() => closeOverlay(current.instance)}
+                      removed={async ({ archivedSessions, archivedProject }) => {
+                        const owner = handle();
+                        if (owner && archivedSessions.includes(owner.sessionId))
+                          await owner.refresh();
+                        if (alive && (archivedProject || current.target.kind === 'path'))
+                          forgetProjectGroup(current.target.key);
+                        await browsing.refresh();
                       }}
                       onSettled={() => void refreshControls().catch(() => {})}
                     />
