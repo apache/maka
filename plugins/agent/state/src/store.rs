@@ -280,7 +280,7 @@ impl Domain {
             run,
             domain: self.clone(),
             current: RwLock::new(Weak::new()),
-            last_revision: std::sync::atomic::AtomicU64::new(0),
+            revision_hints: Mutex::new(RevisionHints::default()),
         });
         slots.insert(run, Arc::downgrade(&slot));
         Ok(slot)
@@ -307,6 +307,28 @@ impl Domain {
         Ok(slot.current.read().await.upgrade())
     }
 }
+#[derive(Default)]
+struct RevisionHints {
+    committed: u64,
+    reserved: u64,
+    in_flight: usize,
+}
+
+struct HintReservation {
+    slot: Arc<RunSlot>,
+}
+
+impl Drop for HintReservation {
+    fn drop(&mut self) {
+        if let Ok(mut hints) = self.slot.revision_hints.lock() {
+            hints.in_flight = hints.in_flight.saturating_sub(1);
+            if hints.in_flight == 0 {
+                hints.reserved = hints.committed;
+            }
+        }
+    }
+}
+
 struct RunSlot {
     run: RunId,
     domain: Arc<Domain>,
@@ -315,9 +337,10 @@ struct RunSlot {
     /// acquiring the lock leaves the prior driver intact and acquiring the lock
     /// swaps and retires the prior driver within the same poll.
     current: RwLock<Weak<Ticket>>,
-    /// Best-effort latest committed revision used only to pre-encode late/unpinned
-    /// facts off the writer thread; sql::append verifies exact revision match.
-    last_revision: std::sync::atomic::AtomicU64,
+    /// Best-effort committed and speculatively reserved revision cursor used only
+    /// to pre-encode unpinned facts off the writer thread; sql::append verifies
+    /// exact revision match and falls back on any mismatch.
+    revision_hints: Mutex<RevisionHints>,
 }
 impl Drop for RunSlot {
     fn drop(&mut self) {
@@ -331,6 +354,42 @@ impl Drop for RunSlot {
     }
 }
 impl RunSlot {
+    fn reserve_hint(
+        slot: &Arc<Self>,
+        change_count: usize,
+    ) -> (Option<u64>, Option<HintReservation>) {
+        if change_count == 0 {
+            return (None, None);
+        }
+        let Ok(mut hints) = slot.revision_hints.lock() else {
+            return (None, None);
+        };
+        if hints.committed == 0 {
+            return (None, None);
+        }
+        let base = hints.reserved.max(hints.committed);
+        hints.reserved = base.saturating_add(change_count as u64);
+        hints.in_flight += 1;
+        drop(hints);
+        (
+            Some(base),
+            Some(HintReservation {
+                slot: Arc::clone(slot),
+            }),
+        )
+    }
+
+    fn record_committed(&self, revision: u64) {
+        if let Ok(mut hints) = self.revision_hints.lock() {
+            hints.committed = hints.committed.max(revision);
+            if hints.in_flight == 0 {
+                hints.reserved = hints.committed;
+            } else {
+                hints.reserved = hints.reserved.max(hints.committed);
+            }
+        }
+    }
+
     async fn install(
         &self,
         ticket: &Arc<Ticket>,
@@ -439,6 +498,12 @@ pub struct LiveAuthority<T> {
     pub verified_spec: Option<(RunSpec, ContentRef)>,
     pub session: Option<maka_event_log::sessions::SessionRecord<T>>,
     pub provider_tool: Option<(Option<crate::fold::Attempt>, Option<crate::fold::Tool>)>,
+}
+
+pub struct DriverToolAdmission {
+    pub verified_spec: Option<(RunSpec, ContentRef)>,
+    pub tool: Option<crate::fold::Tool>,
+    pub admission_revision: Option<u64>,
 }
 
 impl Store {
@@ -626,10 +691,10 @@ impl Store {
         writes: Vec<maka_agent_facts::event::ProjectionArtifactWrite>,
     ) -> Result<Commit, StoreError> {
         let slot = self.domain.inner.live_slot(run);
-        let hint_revision = slot.as_ref().and_then(|s| {
-            let rev = s.last_revision.load(std::sync::atomic::Ordering::Relaxed);
-            (rev > 0).then_some(rev)
-        });
+        let (hint_revision, _hint_guard) = slot
+            .as_ref()
+            .map(|s| RunSlot::reserve_hint(s, changes.len()))
+            .unwrap_or((None, None));
         self.data
             .write(ObserveArtifacts(Append {
                 run,
@@ -757,6 +822,28 @@ impl Store {
     }
     pub async fn driver_frontier(&self, claim: &DriverClaim) -> Result<RunView, StoreError> {
         self.read_driver(claim, DriverRead::Execute).await
+    }
+    /// Validate live business driver authority, Run spec identity, one admitted
+    /// tool record, its canonical ToolAdmitted revision, and optional Run-owned
+    /// content reference in a single shared-Root SQLite read snapshot.
+    pub async fn driver_tool_admission(
+        &self,
+        claim: &DriverClaim,
+        expected_spec: Option<ContentRef>,
+        tool: ToolKey,
+        verify_owned: Option<ContentRef>,
+    ) -> Result<DriverToolAdmission, StoreError> {
+        if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
+            return Err(invalid("foreign driver claim"));
+        }
+        self.data
+            .query(ReadDriverToolAdmission {
+                claim: claim.clone(),
+                expected_spec,
+                tool,
+                verify_owned,
+            })
+            .await
     }
     /// Validate live business driver authority, Run spec identity, visible Session
     /// record, optional Provider tool obligation, optional memory reads, and optional
@@ -987,17 +1074,13 @@ impl Store {
                 "Cell child admission requires a business driver claim",
             ));
         }
-        let rev = claim
-            .ticket
-            .slot
-            .last_revision
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let (hint_revision, _hint_guard) = RunSlot::reserve_hint(&claim.ticket.slot, changes.len());
         self.data
             .write(AppendCellChildAdmission {
                 run: claim.run(),
                 claim: claim.clone(),
                 admission,
-                hint_revision: (rev > 0).then_some(rev),
+                hint_revision,
                 changes,
                 contents,
                 precomputed_facts: Vec::new(),
@@ -1041,16 +1124,12 @@ impl Store {
         if !Arc::ptr_eq(&self.domain.inner, claim.ticket.domain()) {
             return Err(invalid("foreign driver claim"));
         }
-        let rev = claim
-            .ticket
-            .slot
-            .last_revision
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let (hint_revision, _hint_guard) = RunSlot::reserve_hint(&claim.ticket.slot, changes.len());
         self.data
             .write(Append {
                 run: claim.run(),
                 expected: None,
-                hint_revision: (rev > 0).then_some(rev),
+                hint_revision,
                 slot: Some(claim.ticket.slot.clone()),
                 changes,
                 contents,
@@ -1140,13 +1219,12 @@ impl Store {
         contents: Vec<ContentBlob>,
     ) -> Result<Commit, StoreError> {
         let slot = self.domain.inner.live_slot(run);
-        let hint_revision = if expected.is_none() {
-            slot.as_ref().and_then(|s| {
-                let rev = s.last_revision.load(std::sync::atomic::Ordering::Relaxed);
-                (rev > 0).then_some(rev)
-            })
+        let (hint_revision, _hint_guard) = if expected.is_none() {
+            slot.as_ref()
+                .map(|s| RunSlot::reserve_hint(s, changes.len()))
+                .unwrap_or((None, None))
         } else {
-            None
+            (None, None)
         };
         self.data
             .write(Append {
@@ -1496,8 +1574,7 @@ impl Statement for AppendCellChildAdmission {
     }
     fn committed((slot, value): Self::Value) -> Self::Output {
         if let CellChildAdmissionOutcome::Committed(commit) = &value {
-            slot.last_revision
-                .fetch_max(commit.head.revision, std::sync::atomic::Ordering::Relaxed);
+            slot.record_committed(commit.head.revision);
         }
         value
     }
@@ -1639,8 +1716,7 @@ impl Statement for Append {
     }
     fn committed((slot, value): Self::Value) -> Commit {
         if let Some(slot) = slot {
-            slot.last_revision
-                .fetch_max(value.head.revision, std::sync::atomic::Ordering::Relaxed);
+            slot.record_committed(value.head.revision);
         }
         value
     }
@@ -1886,6 +1962,41 @@ impl Query for ReadDriver {
     }
 }
 
+struct ReadDriverToolAdmission {
+    claim: DriverClaim,
+    expected_spec: Option<ContentRef>,
+    tool: ToolKey,
+    verify_owned: Option<ContentRef>,
+}
+impl Query for ReadDriverToolAdmission {
+    type Output = DriverToolAdmission;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let current = self.claim.ticket.slot.current.blocking_read();
+        if !Weak::ptr_eq(&current, &Arc::downgrade(&self.claim.ticket)) {
+            return Err(invalid("superseded driver claim"));
+        }
+        if self.claim.purpose() != DriverPurpose::Business {
+            return Err(invalid("Run is no longer executable"));
+        }
+        let run = self.claim.run();
+        let verified_spec = sql::check_live_header(c, run, false, self.expected_spec.as_ref())?;
+        let tool = sql::read_tool_state(c, run, &self.tool)?;
+        let admission_revision = if tool.as_ref().is_some_and(|t| t.admitted) {
+            sql::tool_admission_revision(c, run, self.tool)?
+        } else {
+            None
+        };
+        if let Some(owned) = &self.verify_owned {
+            sql::verify_owned_content(c, run, owned)?;
+        }
+        Ok(DriverToolAdmission {
+            verified_spec,
+            tool,
+            admission_revision,
+        })
+    }
+}
+
 struct CheckLiveAuthority<T> {
     claim: DriverClaim,
     allow_stopped: bool,
@@ -2040,3 +2151,37 @@ impl Statement for StopRun {
 mod cell_admission_tests;
 #[cfg(test)]
 pub(crate) mod stop_tests;
+
+#[cfg(test)]
+mod revision_hint_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_reservations_advance_sequentially_and_resync_when_drained() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, store) = stop_tests::open(dir.path(), true).await;
+        let slot = store.domain.inner.slot(RunId::new()).unwrap();
+
+        // Before the first commit, no speculative revision is guessed.
+        assert!(RunSlot::reserve_hint(&slot, 2).0.is_none());
+
+        slot.record_committed(10);
+        let (h1, g1) = RunSlot::reserve_hint(&slot, 2);
+        let (h2, g2) = RunSlot::reserve_hint(&slot, 2);
+        let (h3, g3) = RunSlot::reserve_hint(&slot, 3);
+        assert_eq!(h1, Some(10));
+        assert_eq!(h2, Some(12));
+        assert_eq!(h3, Some(14));
+
+        // Simulate one failed/dropped write while others commit: cursor self-heals once drained.
+        slot.record_committed(12);
+        drop(g1);
+        drop(g2);
+        slot.record_committed(15);
+        drop(g3);
+
+        let (next, _g4) = RunSlot::reserve_hint(&slot, 2);
+        assert_eq!(next, Some(15));
+        root.shutdown().await.unwrap();
+    }
+}

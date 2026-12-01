@@ -34,16 +34,55 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
+    hash::Hash,
     sync::Arc,
 };
 
+const SPEC_CACHE_CAPACITY: usize = 1024;
+const SURFACE_CACHE_CAPACITY: usize = 256;
+
+struct BoundedCache<K, V> {
+    entries: HashMap<K, V>,
+    order: VecDeque<K>,
+    capacity: usize,
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
 thread_local! {
-    static SPEC_CACHE: RefCell<HashMap<(String, u64), Arc<RunSpec>>> =
-        RefCell::new(HashMap::new());
+    static SPEC_CACHE: RefCell<BoundedCache<(String, u64), Arc<RunSpec>>> =
+        RefCell::new(BoundedCache::new(SPEC_CACHE_CAPACITY));
     static SURFACE_CACHE: RefCell<
-        HashMap<(String, u64), Arc<maka_agent_facts::composition::CompositionSurface>>,
-    > = RefCell::new(HashMap::new());
+        BoundedCache<(String, u64), Arc<maka_agent_facts::composition::CompositionSurface>>,
+    > = RefCell::new(BoundedCache::new(SURFACE_CACHE_CAPACITY));
 }
 
 pub(crate) const HEADER_SCHEMA_VERSION: u32 = 2;
@@ -213,11 +252,7 @@ fn decode_surface_cached(
         decode_cached(c, batch, reference)?;
     let value = Arc::new(value);
     SURFACE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= 64 {
-            cache.clear();
-        }
-        cache.insert(key, Arc::clone(&value));
+        cache.borrow_mut().insert(key, Arc::clone(&value));
     });
     Ok(value)
 }
@@ -360,11 +395,7 @@ pub(crate) fn spec(c: &Connection, run: RunId) -> Result<(RunSpec, ContentRef), 
     let value: RunSpec = serde_json::from_slice(&bytes)?;
     version(value.schema_version)?;
     SPEC_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= 128 {
-            cache.clear();
-        }
-        cache.insert(key, Arc::new(value.clone()));
+        cache.borrow_mut().insert(key, Arc::new(value.clone()));
     });
     Ok((
         value,
@@ -444,6 +475,23 @@ pub(crate) fn read_provider_tool_state(
         .map(|body| serde_json::from_str::<Tool>(&body))
         .transpose()?;
     Ok((loaded_attempt, loaded_tool))
+}
+
+pub(crate) fn read_tool_state(
+    c: &Connection,
+    run: RunId,
+    key: &ToolKey,
+) -> Result<Option<Tool>, StoreError> {
+    let tool_body: Option<String> = c
+        .prepare_cached("SELECT body FROM agent_tools WHERE run=? AND key=?")?
+        .query_row(params![run.to_string(), fold::tool_key(key)], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    tool_body
+        .map(|body| serde_json::from_str::<Tool>(&body))
+        .transpose()
+        .map_err(Into::into)
 }
 pub(crate) fn exists(c: &Connection, run: RunId) -> Result<bool, StoreError> {
     Ok(
