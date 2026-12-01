@@ -452,7 +452,7 @@ impl<S: Statement, R: CompletionResult<S::Value>> Statement for WithOutcome<S, R
         }
         let state = self.statement.execute(connection)?;
         let result = self.result.result(&state.value)?;
-        let outcome = self.completion.returned(result).execute(connection)?;
+        let outcome = self.completion.returned(result).execute_owned(connection)?;
         Ok(Prepared {
             value: CombinedValue {
                 outcome: outcome.value,

@@ -168,7 +168,7 @@ pub(super) fn stage(
 pub(super) fn install(
     c: &Connection,
     ingest: &str,
-    staged: &StagedArchive,
+    staged: &mut StagedArchive,
 ) -> Result<ArchiveInventory, StoreError> {
     for ordinal in 0..staged.frame_count {
         let index = usize::try_from(ordinal)

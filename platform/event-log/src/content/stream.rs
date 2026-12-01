@@ -498,7 +498,7 @@ impl PreparedStreamBatch {
         Ok(index)
     }
 
-    pub fn insert(&self, connection: &Connection, index: usize) -> Result<i64, StoreError> {
+    pub fn insert(&mut self, connection: &Connection, index: usize) -> Result<i64, StoreError> {
         let entry = self.entries.get(index).ok_or_else(|| {
             StoreError::InvalidTransition("staged stream batch index out of bounds".into())
         })?;
@@ -540,7 +540,7 @@ impl PreparedStreamBatch {
                         params![&entry.digest, stored_size, entry.encoding, entry.logical_bytes],
                         |row| row.get(0),
                     )?;
-                let spool = self.spool.as_ref().ok_or_else(|| {
+                let spool = self.spool.as_mut().ok_or_else(|| {
                     StoreError::InvalidTransition("missing staged batch spool file".into())
                 })?;
                 let mut blob = connection.blob_open("main", "contents", "payload", id, false)?;
@@ -565,7 +565,7 @@ impl PreparedStreamBatch {
 }
 
 fn write_file_slice_to_blob(
-    mut file: &File,
+    file: &mut File,
     start: u64,
     len: u64,
     blob: &mut rusqlite::blob::Blob<'_>,

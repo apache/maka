@@ -1414,6 +1414,43 @@ pub(crate) struct OutcomeValue {
     observation: OperationObservation,
     _dispatch: Option<Arc<DispatchState>>,
 }
+impl WriteOutcome {
+    /// Consuming execution for freshly-constructed outcomes (such as inside
+    /// `WithOutcome::execute`) so `self.outcome` moves directly into the
+    /// returned `OperationObservation` without a second JSON tree clone.
+    pub(crate) fn execute_owned(
+        self,
+        connection: &Connection,
+    ) -> Result<crate::writeback::Prepared<OutcomeValue>, StoreError> {
+        let mut observation = read(connection, &self.reference)?
+            .ok_or_else(|| invalid("original dispatch missing"))?
+            .observation;
+        let changed = advance_outcome(&observation.outcome, &self.outcome)?;
+        let dispatch = match self.authority {
+            OutcomeAuthority::Claim(dispatch) => Some(dispatch),
+            OutcomeAuthority::Provider(live) => {
+                live.returned(&self.reference, &observation.outcome)?
+            }
+        };
+        if changed {
+            let (stored, value) =
+                encode_stored_outcome(connection, &self.outcome, self.preencoded.as_ref())?;
+            connection
+                .prepare_cached("UPDATE application_operations SET outcome_json=?, outcome_content_id=? WHERE deployment=? AND namespace=? AND operation=?")?
+                .execute(params![serde_json::to_string(&stored)?, value, self.reference.source.deployment.to_string(), serde_json::to_string(&self.reference.namespace)?, self.reference.operation.to_string()])?;
+            observation.outcome = self.outcome;
+        }
+        Ok(crate::writeback::Prepared {
+            value: OutcomeValue {
+                observation,
+                _dispatch: dispatch,
+            },
+            changed,
+            notification: crate::writeback::Notification::METADATA,
+        })
+    }
+}
+
 impl crate::writeback::Statement for WriteOutcome {
     type Value = OutcomeValue;
     type Output = OperationObservation;
