@@ -79,6 +79,7 @@ import {
   useSettingsWide,
 } from './SettingsPage';
 import { errorText, renderText } from './text';
+import { SettingsPreset, SettingsPresetGrid } from './SettingsPreset';
 import { Specimen } from './ThemeSpecimen';
 import {
   C,
@@ -209,11 +210,11 @@ export function ThemeEditor() {
         />
       </SettingsSection>
       <SettingsSection title={tr('Presets')}>
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12, padding: 12 }}>
+        <SettingsPresetGrid>
           <Each of={lookIds} key={(id) => id}>
             {(id) => <PresetCard id={id()} />}
           </Each>
-        </View>
+        </SettingsPresetGrid>
       </SettingsSection>
       <If when={layout().kind === 'inline'}>
         <SettingsSection title={tr('Preview')}>
@@ -432,24 +433,12 @@ function PresetCard(props: { id: LookId }) {
   const corner = (n: number) => scaledRadius(n, shapeValue(preset, 'radius'));
   const selected = () => appearance.shown().base === props.id;
   return (
-    <Button
-      accessibilityLabel={lookLabel(props.id)}
+    <SettingsPreset
+      label={lookLabel(props.id)}
       selected={selected()}
       onPress={() => appearance.choosePreset(props.id)}
-      style={{ width: 112, gap: 6, alignItems: 'center' }}
     >
-      <View
-        style={{
-          width: 112,
-          height: 72,
-          flexDirection: 'row',
-          borderRadius: radius(8),
-          overflow: 'hidden',
-          borderWidth: 2,
-          borderColor: selected() ? C.accent : C.line,
-          backgroundColor: colors().background,
-        }}
-      >
+      <View style={{ flex: 1, flexDirection: 'row', backgroundColor: colors().background }}>
         <View style={{ width: 28, backgroundColor: tokens().sidebar }} />
         <View style={{ flex: 1, padding: 8, gap: 5, backgroundColor: colors().background }}>
           <View
@@ -483,10 +472,7 @@ function PresetCard(props: { id: LookId }) {
           </View>
         </View>
       </View>
-      <Text style={{ ...captionTextStyle, color: selected() ? C.text : C.secondary }}>
-        {lookLabel(props.id)}
-      </Text>
-    </Button>
+    </SettingsPreset>
   );
 }
 
