@@ -266,6 +266,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                       hideSidebar() {},
                       dismissRoute: () => false,
                       closePane: side.close,
+                      flushSessionDraft: side.flushSessionDraft,
+                      sessionRemoved: side.sessionRemoved,
+                      sessionChanged: side.sessionChanged,
                     },
                   }}
                 />

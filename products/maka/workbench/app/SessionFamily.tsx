@@ -17,17 +17,20 @@
  * under the License.
  */
 
-import { keymap, Scroll, signal, Text, View, type JSX } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { effect, keymap, Scroll, signal, Text, View, type JSX } from 'nsh';
+import { Button, ContextMenu, Menu, Popover } from 'nsh/base';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { LoadingIndicator } from './Loading';
+import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
+import { sessionActionTarget, type SessionActionTarget } from './sessionLifecycle';
 import { sessionStatusCaption } from './sessionStatus';
 import { familySummary, sortFamilySessions, workspaceDifferenceLabel } from './sessionFamilyState';
 import {
   C,
   captionTextStyle,
+  controlHoverStyle,
   floatingStyle,
   quietActiveStyle,
   quietFocusStyle,
@@ -44,6 +47,9 @@ export type FamilyParent = {
   rootId?: string | null;
 };
 
+const isDirectSessionAction = (action: SessionMenuAction) =>
+  action === 'pin' || action === 'unpin' || action === 'archive' || action === 'restore';
+
 function FamilyPopover(props: {
   open(): boolean;
   onOpenChange(open: boolean): void;
@@ -55,11 +61,23 @@ function FamilyPopover(props: {
   currentId?: () => string | null;
   parentWorkspacePath(): string;
   openSession(id: string): void;
+  onSessionAction?: (session: SessionActionTarget, action: SessionMenuAction) => void;
+  canOpenBeside?: (session: AgentSession) => boolean;
+  disabled?: () => boolean;
+  visible?: () => boolean;
 }) {
+  effect(() => {
+    if (props.visible && !props.visible() && props.open()) props.onOpenChange(false);
+  });
   const ordered = () => sortFamilySessions(props.items());
   const openTarget = (id: string) => {
     props.onOpenChange(false);
     props.openSession(id);
+  };
+  const selectAction = (session: AgentSession, action: SessionMenuAction) => {
+    if (!props.onSessionAction) return;
+    if (!isDirectSessionAction(action)) props.onOpenChange(false);
+    props.onSessionAction(sessionActionTarget(session), action);
   };
   const statusWord = (activity: AgentSession['activity']) => sessionStatusCaption[activity];
   const prevKey = () => keymap.label('mod+[');
@@ -148,128 +166,233 @@ function FamilyPopover(props: {
                 const presetName = () => child().appliedPreset?.name ?? '';
                 const isWaiting = () => child().activity === 'waiting';
                 const isWorking = () => child().activity === 'working';
+                const hovered = signal(false);
+                const focusedWithin = signal(false);
+                const contextMenuOpen = signal(false);
+                const actionsMenuOpen = signal(false);
+                const menuOpen = () => contextMenuOpen() || actionsMenuOpen();
+                const hasActions = () => Boolean(props.onSessionAction);
+                const actionsDisabled = () => !hasActions() || Boolean(props.disabled?.());
+                const actionsShown = () =>
+                  hasActions() && (hovered() || focusedWithin() || menuOpen());
+                const title = () => child().title || tr('Untitled conversation');
                 const rowAccessibilityLabel = () =>
-                  [
-                    child().title || tr('Untitled conversation'),
-                    statusWord(child().activity),
-                    presetName(),
-                    diffWorkspace(),
-                  ]
+                  [title(), statusWord(child().activity), presetName(), diffWorkspace()]
                     .filter(Boolean)
                     .join(', ');
+                const menuItems = () => (
+                  <SessionMenuItems
+                    session={sessionActionTarget(child())}
+                    childrenAvailable
+                    besideAvailable={Boolean(props.canOpenBeside?.(child()))}
+                    select={(action) => selectAction(child(), action)}
+                  />
+                );
                 return (
-                  <Button
-                    accessibilityLabel={rowAccessibilityLabel()}
-                    selected={isCurrent()}
-                    onPress={() => openTarget(child().id)}
-                    style={{
-                      paddingHorizontal: 8,
-                      paddingVertical: 7,
-                      borderRadius: radius(7),
-                      flexDirection: 'row',
-                      alignItems: 'flex-start',
-                      gap: 10,
-                      backgroundColor: isCurrent() ? C.floatingRaised : 'transparent',
-                    }}
-                    hoverStyle={{ backgroundColor: C.floatingRaised }}
-                    activeStyle={quietActiveStyle()}
-                    focusStyle={quietFocusStyle()}
-                  >
-                    <View
-                      style={{
-                        width: 14,
-                        height: 18,
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        flexShrink: 0,
-                      }}
-                    >
-                      <If
-                        when={isWorking()}
-                        else={
-                          <If
-                            when={isWaiting()}
-                            else={
-                              <View
-                                style={{
-                                  width: 6,
-                                  height: 6,
-                                  borderRadius: 3,
-                                  backgroundColor: C.muted,
-                                }}
-                              />
-                            }
+                  <ContextMenu
+                    disabled={actionsDisabled()}
+                    offset={4}
+                    margin={8}
+                    popupStyle={floatingStyle()}
+                    onOpenChange={({ open }) => contextMenuOpen.set(open)}
+                    trigger={
+                      <View
+                        onMouseEnter={() => hovered.set(true)}
+                        onMouseLeave={() => hovered.set(false)}
+                        onFocusIn={() => focusedWithin.set(true)}
+                        onFocusOut={() => focusedWithin.set(false)}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          borderRadius: radius(7),
+                          backgroundColor:
+                            isCurrent() || hovered() || menuOpen()
+                              ? C.floatingRaised
+                              : 'transparent',
+                        }}
+                      >
+                        <Button
+                          accessibilityLabel={rowAccessibilityLabel()}
+                          selected={isCurrent()}
+                          onPress={() => openTarget(child().id)}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            paddingHorizontal: 8,
+                            paddingVertical: 7,
+                            borderRadius: radius(7),
+                            flexDirection: 'row',
+                            alignItems: 'flex-start',
+                            gap: 10,
+                          }}
+                          activeStyle={quietActiveStyle()}
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <View
+                            style={{
+                              width: 14,
+                              height: 18,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              flexShrink: 0,
+                            }}
                           >
+                            <If
+                              when={isWorking()}
+                              else={
+                                <If
+                                  when={isWaiting()}
+                                  else={
+                                    <View
+                                      style={{
+                                        width: 6,
+                                        height: 6,
+                                        borderRadius: 3,
+                                        backgroundColor: C.muted,
+                                      }}
+                                    />
+                                  }
+                                >
+                                  <View
+                                    style={{
+                                      width: 7,
+                                      height: 7,
+                                      borderRadius: 4,
+                                      backgroundColor: C.accent,
+                                    }}
+                                  />
+                                </If>
+                              }
+                            >
+                              <LoadingIndicator size={12} label={tr('Working')} />
+                            </If>
+                          </View>
+                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                            <Text
+                              style={[
+                                {
+                                  fontSize: 13,
+                                  lineHeight: 18,
+                                  color: C.text,
+                                  fontWeight: isCurrent() ? '500' : undefined,
+                                },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {title()}
+                            </Text>
                             <View
                               style={{
-                                width: 7,
-                                height: 7,
-                                borderRadius: 4,
-                                backgroundColor: C.accent,
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 4,
+                                minWidth: 0,
                               }}
-                            />
+                            >
+                              <If when={Boolean(presetName())}>
+                                <Text
+                                  style={[
+                                    { fontSize: 12, lineHeight: 16, color: C.muted, flexShrink: 1 },
+                                    { numberOfLines: 1 },
+                                  ]}
+                                >
+                                  {`${presetName()} ·`}
+                                </Text>
+                              </If>
+                              <Text
+                                style={{
+                                  fontSize: 12,
+                                  lineHeight: 16,
+                                  color: isWaiting() ? C.accentText : C.muted,
+                                  fontWeight: isWaiting() ? '500' : undefined,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {statusWord(child().activity)}
+                              </Text>
+                              <If when={Boolean(diffWorkspace())}>
+                                <Text
+                                  style={[
+                                    { fontSize: 12, lineHeight: 16, color: C.muted, flexShrink: 2 },
+                                    { numberOfLines: 1 },
+                                  ]}
+                                >
+                                  {`· ${diffWorkspace()}`}
+                                </Text>
+                              </If>
+                            </View>
+                          </View>
+                          <If when={isCurrent() && !hasActions()}>
+                            <View style={{ alignSelf: 'center', flexShrink: 0 }}>
+                              <Icon name="check" size={13} color={C.muted} />
+                            </View>
                           </If>
-                        }
-                      >
-                        <LoadingIndicator size={12} label={tr('Working')} />
-                      </If>
-                    </View>
-                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <Text
-                        style={[
-                          {
-                            fontSize: 13,
-                            lineHeight: 18,
-                            color: C.text,
-                            fontWeight: isCurrent() ? '500' : undefined,
-                          },
-                          { numberOfLines: 1 },
-                        ]}
-                      >
-                        {child().title || tr('Untitled conversation')}
-                      </Text>
-                      <View
-                        style={{ flexDirection: 'row', alignItems: 'center', gap: 4, minWidth: 0 }}
-                      >
-                        <If when={Boolean(presetName())}>
-                          <Text
-                            style={[
-                              { fontSize: 12, lineHeight: 16, color: C.muted, flexShrink: 1 },
-                              { numberOfLines: 1 },
-                            ]}
+                        </Button>
+                        <If when={hasActions()}>
+                          <View
+                            style={{
+                              width: 28,
+                              height: 28,
+                              marginRight: 4,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              flexShrink: 0,
+                            }}
                           >
-                            {`${presetName()} ·`}
-                          </Text>
-                        </If>
-                        <Text
-                          style={{
-                            fontSize: 12,
-                            lineHeight: 16,
-                            color: isWaiting() ? C.accentText : C.muted,
-                            fontWeight: isWaiting() ? '500' : undefined,
-                            flexShrink: 0,
-                          }}
-                        >
-                          {statusWord(child().activity)}
-                        </Text>
-                        <If when={Boolean(diffWorkspace())}>
-                          <Text
-                            style={[
-                              { fontSize: 12, lineHeight: 16, color: C.muted, flexShrink: 2 },
-                              { numberOfLines: 1 },
-                            ]}
-                          >
-                            {`· ${diffWorkspace()}`}
-                          </Text>
+                            <If when={isCurrent() && !actionsShown()}>
+                              <View
+                                style={[
+                                  {
+                                    position: 'absolute',
+                                    top: 0,
+                                    right: 0,
+                                    bottom: 0,
+                                    left: 0,
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                  },
+                                  { pointerEvents: 'none' },
+                                ]}
+                              >
+                                <Icon name="check" size={13} color={C.muted} />
+                              </View>
+                            </If>
+                            <Menu
+                              offset={4}
+                              margin={8}
+                              align="end"
+                              popupStyle={floatingStyle()}
+                              onOpenChange={({ open }) => actionsMenuOpen.set(open)}
+                              trigger={
+                                <Button
+                                  accessibilityLabel={tr('Actions for {title}', {
+                                    title: title(),
+                                  })}
+                                  disabled={actionsDisabled()}
+                                  style={{
+                                    width: 28,
+                                    height: 28,
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    borderRadius: radius(6),
+                                    opacity: actionsShown() ? 1 : 0,
+                                  }}
+                                  hoverStyle={controlHoverStyle()}
+                                  focusStyle={{ opacity: 1 }}
+                                >
+                                  <Icon name="more" color={C.muted} />
+                                </Button>
+                              }
+                            >
+                              {menuItems()}
+                            </Menu>
+                          </View>
                         </If>
                       </View>
-                    </View>
-                    <If when={isCurrent()}>
-                      <View style={{ alignSelf: 'center', flexShrink: 0 }}>
-                        <Icon name="check" size={13} color={C.muted} />
-                      </View>
-                    </If>
-                  </Button>
+                    }
+                  >
+                    {menuItems()}
+                  </ContextMenu>
                 );
               }}
             </Each>
@@ -310,9 +433,16 @@ export function SessionFamilyTrigger(props: {
   children(): readonly AgentSession[];
   workspacePath(): string;
   openSession(id: string): void;
+  onSessionAction?: (session: SessionActionTarget, action: SessionMenuAction) => void;
+  canOpenBeside?: (session: AgentSession) => boolean;
+  disabled?: () => boolean;
+  visible?: () => boolean;
 }) {
   const open = signal(false);
   const stats = () => familySummary(props.children());
+  effect(() => {
+    if (stats().total === 0 && open()) open.set(false);
+  });
   const triggerAccessibilityLabel = () => {
     const summary = stats();
     return [
@@ -335,6 +465,10 @@ export function SessionFamilyTrigger(props: {
         items={props.children}
         parentWorkspacePath={props.workspacePath}
         openSession={props.openSession}
+        onSessionAction={props.onSessionAction}
+        canOpenBeside={props.canOpenBeside}
+        disabled={props.disabled}
+        visible={props.visible}
         trigger={
           <Button
             accessibilityLabel={triggerAccessibilityLabel()}
@@ -397,6 +531,10 @@ export function SessionFamilyBreadcrumb(props: {
   parent(): FamilyParent;
   siblings(): readonly AgentSession[];
   openSession(id: string): void;
+  onSessionAction?: (session: SessionActionTarget, action: SessionMenuAction) => void;
+  canOpenBeside?: (session: AgentSession) => boolean;
+  disabled?: () => boolean;
+  visible?: () => boolean;
 }) {
   const open = signal(false);
 
@@ -478,6 +616,10 @@ export function SessionFamilyBreadcrumb(props: {
         currentId={() => props.sessionId}
         parentWorkspacePath={() => props.parent().workspacePath}
         openSession={props.openSession}
+        onSessionAction={props.onSessionAction}
+        canOpenBeside={props.canOpenBeside}
+        disabled={props.disabled}
+        visible={props.visible}
         trigger={
           <Button
             accessibilityLabel={props.title()}

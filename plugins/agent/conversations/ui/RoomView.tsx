@@ -39,6 +39,8 @@ import { ResourcePane } from '../../../workspace/workspace-files/ui/ResourcePane
 
 export type RoomSidePaneHandle = {
   leave(): Promise<boolean>;
+  flushDraft?(): Promise<boolean>;
+  refreshSession?(sessionId: string): Promise<void>;
 };
 
 export type RoomSidePaneFactory = (options: {
@@ -50,6 +52,9 @@ export type RoomSidePaneFactory = (options: {
   openSession: (id: string | null) => Promise<boolean>;
   openSettings: () => void;
   close: () => void;
+  flushSessionDraft?: (sessionId: string) => Promise<boolean>;
+  sessionRemoved?: (sessionId: string) => Promise<boolean>;
+  sessionChanged?: (sessionId: string) => Promise<void>;
 }) => JSX.Element;
 
 export function RoomView(props: {
@@ -62,8 +67,9 @@ export function RoomView(props: {
   const sideAgentId = signal<string | null>(null);
   let sideHandle: RoomSidePaneHandle | null = null;
 
-  const setSideAgent = async (next: string | null): Promise<boolean> => {
+  const setSideAgent = async (next: string | null, expectedCurrent?: string): Promise<boolean> => {
     const current = sideAgentId();
+    if (expectedCurrent !== undefined && current !== expectedCurrent) return true;
     if (next === current) return true;
     if (current !== null && sideHandle) {
       try {
@@ -72,6 +78,8 @@ export function RoomView(props: {
         return false;
       }
     }
+    if (expectedCurrent !== undefined && sideAgentId() !== expectedCurrent) return true;
+    if (sideAgentId() !== current) return false;
     if (next === null) sideHandle = null;
     sideAgentId.set(next);
     return true;
@@ -162,6 +170,11 @@ export function RoomView(props: {
         }
       }
     },
+    agentPane: () => ({
+      sessionId: sideAgentId,
+      handle: () => sideHandle,
+      close: (expected) => setSideAgent(null, expected),
+    }),
   });
 
   const sidePanes = () => {
@@ -186,6 +199,9 @@ export function RoomView(props: {
             },
             openSettings: input.openSettings,
             close: () => void setSideAgent(null),
+            flushSessionDraft: input.flushSessionDraft,
+            sessionRemoved: input.sessionRemoved,
+            sessionChanged: input.sessionChanged,
           }),
       },
     ];

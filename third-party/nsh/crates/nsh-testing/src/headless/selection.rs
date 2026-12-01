@@ -48,6 +48,7 @@ struct Selected {
     /// The anchor's and the focus's text nodes and offsets
     /// ([`SelectionModel::ends`]).
     ends: Option<[(u64, u32); 2]>,
+    dragging: bool,
 }
 
 /// One text of a selectable view.
@@ -265,8 +266,17 @@ impl Headless {
 
     /// The mouse pressed in a selectable view went up.
     pub(super) fn selection_up(&mut self) {
-        if let Some(selection) = &mut self.selection {
-            selection.dragging = false;
+        let ended = self
+            .selection
+            .as_mut()
+            .filter(|selection| selection.dragging)
+            .map(|selection| {
+                selection.dragging = false;
+                selection.area
+            });
+        if let Some(area) = ended {
+            let texts = self.area_texts(area);
+            self.report_area_selection(&texts);
         }
     }
 
@@ -366,6 +376,7 @@ impl Headless {
                 start: selection.model.start_offset(texts),
                 bounds: selection.model.selected_bounds(texts),
                 ends: selection.model.ends(texts),
+                dragging: selection.dragging,
             }
         };
         if selected == selection.reported {
@@ -388,6 +399,7 @@ impl Headless {
         let mut fields = vec![
             ("text", PayloadValue::Str(selected.text)),
             ("start", PayloadValue::Number(f64::from(selected.start))),
+            ("dragging", PayloadValue::Bool(selected.dragging)),
         ];
         if let Some(bounds) = selected.bounds {
             fields.push(("bounds", PayloadValue::Bounds(bounds)));

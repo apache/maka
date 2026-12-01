@@ -322,6 +322,7 @@ export type RuntimeProtocol =
   | AgentToolImageRead
   | AgentToolImagePage
   | AgentAttachmentImageRead
+  | AgentAttachmentIsImageRead
   | AgentAttachmentImageSource
   | AgentAttachmentImagePage
   | Read
@@ -337,6 +338,10 @@ export type RuntimeProtocol =
  * JavaScript epoch milliseconds, preserving fractional timestamps within Date's range.
  */
 export type CaptureTime = number;
+/**
+ * Non-empty user comment attached to a quoted excerpt.
+ */
+export type QuoteNote = string;
 /**
  * Hierarchical, stable source keys. Display aliases never become data identities.
  */
@@ -5294,6 +5299,7 @@ export interface QuoteRef {
   label?: string | null;
   sourceTurnId?: string | null;
   source?: SessionQuoteSource | null;
+  note?: QuoteNote | null;
 }
 /**
  * Display provenance of an immutable excerpt, never authority to read its source.
@@ -8988,6 +8994,14 @@ export interface HistoryQuote {
   text: string;
   label?: string | null;
   truncated: boolean;
+  note?: HistoryNote | null;
+}
+/**
+ * Bounded display preview of a user comment attached to a quote.
+ */
+export interface HistoryNote {
+  text: string;
+  truncated?: boolean;
 }
 /**
  * Duration of a successfully adopted context checkpoint, in recorded milliseconds.
@@ -9248,6 +9262,10 @@ export interface AgentAttachmentImageRead {
   sessionId: string;
   source: AgentAttachmentImageSource;
   offset: number;
+}
+export interface AgentAttachmentIsImageRead {
+  sessionId: string;
+  id: string;
 }
 /**
  * A stable raw-event fence prevents a window from chasing appended messages.

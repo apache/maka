@@ -317,3 +317,16 @@ test('launcher selection follows the row when results reorder and clamps when it
   assert.equal(selectedRowIndex([], chosen), -1);
   assert.equal(selectedRowIndex(rows('c', 'b'), null), 0);
 });
+
+test('launcher selection stays on a tool also shown in recommendations', () => {
+  const rows = [
+    'bot',
+    'applications',
+    'clipboard',
+    'screenshot',
+    'dictation',
+    'clipboard',
+    'symbols',
+  ].map((key) => ({ key }));
+  assert.equal(selectedRowIndex(rows, { key: 'clipboard', index: 5 }), 5);
+});

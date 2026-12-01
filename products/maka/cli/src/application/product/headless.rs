@@ -30,7 +30,7 @@ use maka_event_log::{
 };
 use maka_host_runtime::{
     DirectoryRootSpec,
-    application::host::{Host, Options},
+    application::host::{Host, Options, migrate_host_peer_grants},
 };
 pub(crate) use publication::{LivePublication, prepare_live_publication};
 use serde::{Deserialize, Serialize};
@@ -256,9 +256,7 @@ async fn prepare(
             root.display()
         ))
     })?;
-    let configured =
-        apply_launch_configuration(store, loaded.source().reference.deployment, None).await?;
-    let loaded = if outcome.applied || configured {
+    let loaded = if outcome.applied {
         store
             .load_application(loaded.source().reference.deployment)
             .await?
@@ -300,12 +298,14 @@ async fn prepare_saved(
         let preparation: Preparation = serde_json::from_slice(&pending)?;
         let packages = launch::decode_packages(preparation.packages)?;
         let frozen = PreparedApplication::new(preparation.input.clone(), vec![], packages.clone())?;
-        let current = if preparation.expected_revision == 0 {
-            store.load_application(record.deployment).await?
+        if preparation.expected_revision == 0 {
+            if let Some(current) = store.load_application(record.deployment).await? {
+                publication::refresh_from_plan(&mut selection, current.plan())?;
+            } else {
+                publication::refresh_from_plan(&mut selection, frozen.plan())?;
+            }
+            launch::ensure(store, record.deployment, &preparation.input, &[], &packages).await?;
         } else {
-            None
-        };
-        if preparation.expected_revision != 0 {
             let mut reference = store
                 .read_application_metadata(record.deployment)
                 .await?
@@ -317,24 +317,9 @@ async fn prepare_saved(
                 .load_application_at(&reference)
                 .await?
                 .ok_or("prepared Host update source missing")?;
-            selection = launch_update(&previous, &frozen, &record.configuration)?.0;
-        } else if let Some(current) = &current {
-            publication::refresh_from_plan(&mut selection, current.plan())?;
-        } else {
-            publication::refresh_from_plan(&mut selection, frozen.plan())?;
-        }
-        if preparation.expected_revision == 0 {
-            launch::ensure(store, record.deployment, &preparation.input, &[], &packages).await?;
-        } else {
-            launch::ensure_replacement(
-                store,
-                record.deployment,
-                preparation.expected_revision,
-                &preparation.input,
-                &[],
-                &packages,
-            )
-            .await?;
+            let next = launch_update(&previous, &frozen, &record.configuration)?.0;
+            launch::ensure_replacement(store, &reference, &selection, frozen).await?;
+            selection = next;
         }
         store
             .complete_application_launch(record.deployment, serde_json::to_value(&selection)?)
@@ -417,16 +402,10 @@ async fn begin(
 
 async fn apply_launch_configuration(
     store: &RootStore,
-    deployment: Uuid,
-    roots: Option<Vec<DirectoryRootSpec>>,
-) -> Result<bool, HostError> {
-    let Some(roots) = roots else {
-        return Ok(false);
-    };
-    let loaded = store
-        .load_application(deployment)
-        .await?
-        .ok_or("public Host source missing")?;
+    loaded: LoadedDeployment,
+    selection: &Selection,
+    roots: Vec<DirectoryRootSpec>,
+) -> Result<(), HostError> {
     let (mut source, packages, _, _) = loaded.into_parts();
     let previous = source.input.clone();
     let mut declarations = maka_plugin_core::package::Packages::default();
@@ -450,18 +429,19 @@ async fn apply_launch_configuration(
         &roots,
     )?;
     if source.input == previous {
-        return Ok(false);
+        return Ok(());
     }
+    migrate_host_peer_grants(store, &source.reference, selection).await?;
     store
         .commit_application(
-            deployment,
+            source.reference.deployment,
             source.reference.revision,
             source.input,
             source.remote_exports,
             packages,
         )
         .await?;
-    Ok(true)
+    Ok(())
 }
 
 fn workspace_location_targets(
@@ -538,8 +518,8 @@ async fn replace_workspace_locations(
     store: &RootStore,
     roots: Vec<DirectoryRootSpec>,
 ) -> Result<(), HostError> {
-    let (loaded, _) = prepare_saved(store, Roots::Configured(Some(roots.clone()))).await?;
-    apply_launch_configuration(store, loaded.source().reference.deployment, Some(roots)).await?;
+    let (loaded, selection) = prepare_saved(store, Roots::Configured(Some(roots.clone()))).await?;
+    apply_launch_configuration(store, loaded, &selection, roots).await?;
     Ok(())
 }
 

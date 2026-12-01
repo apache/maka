@@ -60,8 +60,9 @@ import {
   computeTextDigest,
   formatPrKey,
   formatGitHubThreadPrompt,
-  formatReviewBatch,
-  formatReviewNote,
+  reviewBatchPayload,
+  reviewNoteToQuote,
+  type ReviewPromptPayload,
   type GitCompare,
   type GitCompareSpec,
   type GitHubPullDetail,
@@ -251,7 +252,7 @@ export function ChangesStudio(props: {
   sessionId: string;
   reviewStore: ReviewStore;
   canPrompt(): boolean;
-  deliverPrompt(text: string, mode: 'insert' | 'send'): boolean;
+  deliverPrompt(payload: ReviewPromptPayload, mode: 'insert' | 'send'): boolean;
   openFile(target: WorkspaceFileTarget): void;
   prDetail?: GitHubPullDetail;
   focusFilePath?: string | null;
@@ -944,7 +945,7 @@ export function ChangesStudio(props: {
               excerpt: dCur.excerpt,
               comment: comment.trim(),
             };
-            if (props.deliverPrompt(formatReviewNote(tempNote), 'insert')) {
+            if (props.deliverPrompt({ quotes: [reviewNoteToQuote(tempNote)] }, 'insert')) {
               if (dCur.editingNoteId) {
                 props.reviewStore.removeNote(props.sessionId, dCur.editingNoteId);
               }
@@ -967,7 +968,7 @@ export function ChangesStudio(props: {
               excerpt: dCur.excerpt,
               comment: comment.trim(),
             };
-            if (props.deliverPrompt(formatReviewBatch([tempNote]), 'send')) {
+            if (props.deliverPrompt({ quotes: [reviewNoteToQuote(tempNote)] }, 'send')) {
               if (dCur.editingNoteId) {
                 props.reviewStore.removeNote(props.sessionId, dCur.editingNoteId);
               }
@@ -1019,7 +1020,7 @@ export function ChangesStudio(props: {
           }}
           onRemove={() => props.reviewStore.removeNote(props.sessionId, note.id)}
           onSendNow={() => {
-            if (props.deliverPrompt(formatReviewBatch([note]), 'send')) {
+            if (props.deliverPrompt({ quotes: [reviewNoteToQuote(note)] }, 'send')) {
               props.reviewStore.removeNote(props.sessionId, note.id);
             }
           }}
@@ -1790,8 +1791,7 @@ export function ChangesStudio(props: {
                 <Button
                   accessibilityLabel={tr('Send review')}
                   onPress={() => {
-                    const batchText = formatReviewBatch(sessionNotes());
-                    if (props.deliverPrompt(batchText, 'send')) {
+                    if (props.deliverPrompt(reviewBatchPayload(sessionNotes()), 'send')) {
                       props.reviewStore.clearNotes(props.sessionId);
                       notesMenuOpen.set(false);
                     }
@@ -1806,8 +1806,7 @@ export function ChangesStudio(props: {
                 <Button
                   accessibilityLabel={tr('Add all to prompt')}
                   onPress={() => {
-                    const batchText = formatReviewBatch(sessionNotes());
-                    if (props.deliverPrompt(batchText, 'insert')) {
+                    if (props.deliverPrompt(reviewBatchPayload(sessionNotes()), 'insert')) {
                       props.reviewStore.clearNotes(props.sessionId);
                       notesMenuOpen.set(false);
                     }

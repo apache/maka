@@ -21,11 +21,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
-import {
-  remainingPercent,
-  summarizeComposerUsage,
-  usageSeverity,
-} from '../app/composerUsageSummary.ts';
+import { remainingPercent, summarizeComposerUsage } from '../app/composerUsageSummary.ts';
 
 const appRoot = new URL('../app/', import.meta.url);
 let sequence = 0;
@@ -176,7 +172,6 @@ test('summarizeComposerUsage picks hottest window with remainingPercent and form
   assert.equal(win?.kind, 'window');
   assert.equal(win.shortWindow, '5h');
   assert.equal(win.remainingPercent, 5);
-  assert.equal(win.tone, usageSeverity(94.75));
   assert.equal(win.tone, 'warning');
 
   const groups = [

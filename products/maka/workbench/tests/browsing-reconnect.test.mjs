@@ -234,3 +234,46 @@ test('rootsOnly applies only to the ordinary agent thread list, keeping archived
   await flush();
   assert.equal(roomHarness.subscribeInputs.at(-1).rootsOnly, false);
 });
+
+test('catalog updates referencing an unknown project id reload projects once without looping on absent projects', async () => {
+  const harness = setup();
+  const browser = createBrowsing(harness.host);
+  await flush();
+  assert.equal(harness.projectReads, 1);
+
+  // A session created elsewhere registers a new project after startup.
+  harness.setProjects([
+    { reference: { id: 'p1' }, name: 'Alpha', path: '/alpha', archived: false },
+    { reference: { id: 'p2' }, name: 'Beta', path: '/beta', archived: false },
+  ]);
+  harness.streams[0].push({
+    revision: 'rev-1',
+    sessions: [
+      { ...session('s1'), workspace: { path: '/beta', projectId: 'p2' } },
+      { ...session('s2'), workspace: { path: '/archived', projectId: 'p-archived' } },
+    ],
+    needsYouCount: 0,
+    before: null,
+    after: null,
+  });
+  await flush();
+  assert.equal(harness.projectReads, 2);
+  assert.deepEqual(
+    browser.projects().map((project) => project.reference.id),
+    ['p1', 'p2'],
+  );
+
+  // Subsequent catalog revisions with the same absent project id do not re-query projects.
+  harness.streams[0].push({
+    revision: 'rev-2',
+    sessions: [
+      { ...session('s1', 'Updated'), workspace: { path: '/beta', projectId: 'p2' } },
+      { ...session('s2'), workspace: { path: '/archived', projectId: 'p-archived' } },
+    ],
+    needsYouCount: 0,
+    before: null,
+    after: null,
+  });
+  await flush();
+  assert.equal(harness.projectReads, 2);
+});

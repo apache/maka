@@ -63,6 +63,7 @@ export function MessageQuote(props: {
   menu?: MessageMenu;
   selection?: MessageSelection;
   quote(quote: QuoteRef): boolean;
+  comment?(quote: QuoteRef): boolean;
 }) {
   const host = useHost();
   const busy = signal(false);
@@ -144,6 +145,21 @@ export function MessageQuote(props: {
       return () => void quote(current, selected);
     },
   });
+  if (props.comment) {
+    props.menu?.add({
+      kind: 'comment',
+      label: () => tr('Comment on selection…'),
+      busy,
+      action: () => {
+        const current = target();
+        const selected = props.selection?.current() ?? null;
+        if (current === null || !selected || !selected.trim()) return null;
+        return () => {
+          if (props.comment?.(buildQuote(current, selected))) props.selection?.clear();
+        };
+      },
+    });
+  }
   if (props.menuOnly) return null;
   const press = props.selection
     ? props.selection.bindPress((selected) => void quote(target(), selected))

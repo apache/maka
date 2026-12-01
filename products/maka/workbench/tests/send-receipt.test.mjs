@@ -20,7 +20,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  appendDistinctDraftQuotes,
   appendDraftQuote,
+  updateDraftQuoteNote,
+  upsertDraftQuote,
   confirmAfterProjectMcp,
   mergeRestoredIntoHeldDraft,
   sendReceiptFailure,
@@ -238,6 +241,46 @@ test('an in-flight restore reserves exactly its distinct quotes while the draft 
   assert.equal(restored.quotes.length, 16);
   assert.deepEqual(restored.quotes, [current[0], added, ...fifteen.slice(1)]);
   assert.equal(restored.text, 'typed during restore\n\nrestored text');
+});
+
+test('upsertDraftQuote deduplicates matching excerpts and preserves or updates notes', () => {
+  const first = { text: 'selected line', sourceMessageId: 'm-1', sourceTurnId: 't-1' };
+  const added = upsertDraftQuote([], first, []);
+  assert.deepEqual(added, { quotes: [first], index: 0 });
+
+  const annotated = upsertDraftQuote(added.quotes, { ...first, note: 'Fix edge case' }, []);
+  assert.deepEqual(annotated, {
+    quotes: [{ ...first, note: 'Fix edge case' }],
+    index: 0,
+  });
+
+  // Re-quoting the same passage without a new note keeps the existing annotation.
+  const repeated = upsertDraftQuote(annotated.quotes, first, []);
+  assert.deepEqual(repeated, { quotes: annotated.quotes, index: 0 });
+
+  // A different message with identical text stays distinct.
+  const other = { text: 'selected line', sourceMessageId: 'm-2', sourceTurnId: 't-2' };
+  const both = upsertDraftQuote(annotated.quotes, other, []);
+  assert.equal(both.index, 1);
+  assert.equal(both.quotes.length, 2);
+});
+
+test('editing a quote note during an in-flight restore respects the 16-quote union cap', () => {
+  const restoring = Array.from({ length: 16 }, (_, i) => ({ text: `source ${i}` }));
+  const current = [{ text: 'source 0' }];
+  // Modifying note would make current[0] distinct from restoring[0], pushing union to 17.
+  assert.equal(updateDraftQuoteNote(current, 0, 'New note', restoring), null);
+  assert.equal(upsertDraftQuote(current, { text: 'source 0', note: 'New note' }, restoring), null);
+  // With 15 restoring quotes, union becomes 16 and is allowed.
+  const allowed = updateDraftQuoteNote(current, 0, 'New note', restoring.slice(0, 15));
+  assert.deepEqual(allowed, [{ text: 'source 0', note: 'New note' }]);
+});
+
+test('appendDistinctDraftQuotes preserves multiple distinct comments on the same source lines', () => {
+  const noteA = { text: 'len > max * 2', label: 'cache.rs#L9', note: 'Check overflow' };
+  const noteB = { text: 'len > max * 2', label: 'cache.rs#L9', note: 'Document units' };
+  const merged = appendDistinctDraftQuotes([], [noteA, noteB, { ...noteA }], []);
+  assert.deepEqual(merged, [noteA, noteB]);
 });
 
 test('a sent message leaves its own row once its operation is accepted', () => {

@@ -249,6 +249,30 @@ fn producer_scope(
     }))
 }
 
+fn reference_scope(
+    c: &Connection,
+    scope: SessionScope,
+    id: &str,
+) -> Result<ArtifactReadScope, StoreError> {
+    Ok(match producer_scope(c, scope.clone(), id)? {
+        Some(run) => run.into(),
+        None => scope.into(),
+    })
+}
+pub(super) struct ReferenceDescriptor {
+    pub scope: SessionScope,
+    pub id: String,
+}
+impl Query for ReferenceDescriptor {
+    type Output = Option<PublishedArtifact>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        Get {
+            scope: reference_scope(c, self.scope, &self.id)?,
+            id: self.id,
+        }
+        .execute(c)
+    }
+}
 pub(super) struct ReferenceChunk {
     pub scope: SessionScope,
     pub id: String,
@@ -258,10 +282,7 @@ pub(super) struct ReferenceChunk {
 impl Query for ReferenceChunk {
     type Output = Option<ArtifactChunk>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let scope = match producer_scope(c, self.scope.clone(), &self.id)? {
-            Some(run) => run.into(),
-            None => self.scope.into(),
-        };
+        let scope = reference_scope(c, self.scope, &self.id)?;
         Chunk {
             scope,
             id: self.id,

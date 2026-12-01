@@ -753,6 +753,7 @@ impl Rig {
                 "watch",
                 "historyRequests",
                 "observe",
+                "attachmentIsImage",
                 "watch",
                 "send",
                 "work",

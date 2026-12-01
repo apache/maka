@@ -35,6 +35,7 @@ import {
   type GitHubReviewEvent,
   type GitHubSubmitReviewResult,
   type GitHubTokenResult,
+  type ReviewPromptPayload,
   type ReviewStore,
 } from './reviewState';
 import { errorText, renderText } from './text';
@@ -69,7 +70,7 @@ export function PullRequestTab(props: {
   number: number;
   reviewStore: ReviewStore;
   canPrompt(): boolean;
-  deliverPrompt(text: string, mode: 'insert' | 'send'): boolean;
+  deliverPrompt(payload: ReviewPromptPayload, mode: 'insert' | 'send'): boolean;
   openFile(target: WorkspaceFileTarget): void;
   onTitleResolved?(title: string): void;
 }) {

@@ -21,22 +21,48 @@ import { Text, View } from 'nsh';
 import type { QuoteRef, HistoryQuote } from '../../../../packages/plugin-sdk/src/index.js';
 import { C, chatBodyTextStyle, captionTextStyle } from './ui';
 
+const noteOf = (quote: QuoteRef | HistoryQuote): { text: string; truncated: boolean } | null => {
+  const note = quote.note;
+  if (!note) return null;
+  if (typeof note === 'string') return { text: note, truncated: false };
+  return { text: note.text, truncated: Boolean(note.truncated) };
+};
+
 export function MessageQuotes(props: { quotes: () => readonly (QuoteRef | HistoryQuote)[] }) {
   const label = (quote: QuoteRef | HistoryQuote) =>
     quote.label || ('source' in quote ? quote.source?.sessionName : undefined);
   return (
-    <Each of={props.quotes()}>
-      {(quote) => (
-        <View style={{ borderLeftWidth: 2, borderColor: C.line, paddingLeft: 12, gap: 4 }}>
-          <If when={label(quote())}>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{label(quote())}</Text>
-          </If>
-          <Text style={[{ ...chatBodyTextStyle(), color: C.secondary }, { userSelect: 'text' }]}>
-            {quote().text}
-            {'truncated' in quote() && (quote() as HistoryQuote).truncated ? '…' : ''}
-          </Text>
-        </View>
-      )}
-    </Each>
+    <If when={props.quotes().length > 0}>
+      <View style={{ gap: 12 }}>
+        <Each of={props.quotes()}>
+          {(quote) => {
+            const note = () => noteOf(quote());
+            return (
+              <View style={{ borderLeftWidth: 2, borderColor: C.line, paddingLeft: 12, gap: 4 }}>
+                <If when={label(quote())}>
+                  <Text style={{ ...captionTextStyle, color: C.muted }}>{label(quote())}</Text>
+                </If>
+                <Text
+                  style={[
+                    { ...chatBodyTextStyle(), color: C.secondary },
+                    { userSelect: 'text' },
+                    note() ? { numberOfLines: 3, textOverflow: 'ellipsis' } : undefined,
+                  ]}
+                >
+                  {quote().text}
+                  {'truncated' in quote() && (quote() as HistoryQuote).truncated ? '…' : ''}
+                </Text>
+                <If when={note() !== null}>
+                  <Text style={[{ ...chatBodyTextStyle(), color: C.text }, { userSelect: 'text' }]}>
+                    {note()!.text}
+                    {note()!.truncated ? '…' : ''}
+                  </Text>
+                </If>
+              </View>
+            );
+          }}
+        </Each>
+      </View>
+    </If>
   );
 }

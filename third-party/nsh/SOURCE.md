@@ -152,6 +152,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 
 On macOS, a queued window resignation captures the close-on-blur policy at the
 time focus was lost and rechecks the current policy and key window at delivery.
+Autofocus completion and cancellation release buffered keyboard input, including
+when an unattached input exhausts its focus attempts. Replayed native keys retain
+their originating window rather than being dispatched to the main window.
 
 The Web mouse fixtures use upstream's pointer metadata assertions (#3566).
 AppKit's local `menu_labels`, `menu_lifetime` and `text_view_selection` tests

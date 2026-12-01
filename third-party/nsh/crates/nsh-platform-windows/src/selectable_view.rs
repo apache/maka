@@ -275,6 +275,7 @@ struct Selected {
     /// The anchor's and the focus's text nodes and offsets
     /// (`SelectionModel::ends`), which the core places in list items.
     ends: Option<[(u64, u32); 2]>,
+    dragging: bool,
 }
 
 impl Current {
@@ -440,6 +441,7 @@ fn report(surface: u64) {
                 start: current.model.start_offset(&texts),
                 bounds: current.model.selected_bounds(&texts),
                 ends: current.model.ends(&texts),
+                dragging: current.dragging,
             }
         };
         if selected != current.reported {
@@ -460,6 +462,7 @@ fn send(surface: &Surface, id: NodeId, selected: Selected) {
     let mut fields = vec![
         ("text", PayloadValue::Str(selected.text)),
         ("start", PayloadValue::Number(f64::from(selected.start))),
+        ("dragging", PayloadValue::Bool(selected.dragging)),
     ];
     if let Some(bounds) = selected.bounds {
         fields.push(("bounds", PayloadValue::Bounds(bounds)));

@@ -421,6 +421,43 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_composer_annotates_quote_inline_and_sends_without_typed_text() {
+        let mut app = fixture("stage-quotes.tsx");
+        app.wait_for("text:First selected passage").unwrap();
+        app.press("role:button[Comment] >> nth=0").unwrap();
+        app.wait_for("label:Comment on quote").unwrap();
+        app.type_text("label:Comment on quote", "Tighten this invariant")
+            .unwrap();
+        app.press("role:button[Send message]").unwrap();
+        app.wait_for(
+            "text:Sent First selected passage [Tighten this invariant], Second selected passage",
+        )
+        .unwrap();
+        assert!(!app.screen().matches("role:button[Remove quote]").unwrap());
+    }
+
+    #[test]
+    fn fullscreen_composer_reverts_rejected_quote_note_and_gates_ask_beside() {
+        let mut app = fixture("stage-quotes.tsx");
+        app.wait_for("text:First selected passage").unwrap();
+        // Without a fork anchor, Ask beside stays hidden; once an anchor exists, it appears.
+        assert!(!app.screen().matches("role:button[Ask beside]").unwrap());
+        app.press("role:button[Toggle ask beside]").unwrap();
+        app.wait_for("role:button[Ask beside]").unwrap();
+
+        // Rejected note edits (e.g. restore union cap) revert the focused input immediately.
+        app.press("role:button[Toggle reject notes]").unwrap();
+        app.press("role:button[Comment] >> nth=0").unwrap();
+        app.wait_for("label:Comment on quote").unwrap();
+        app.type_text("label:Comment on quote", "Rejected text")
+            .unwrap();
+        assert_eq!(
+            app.screen().input_text("label:Comment on quote").unwrap(),
+            Some("")
+        );
+    }
+
+    #[test]
     fn turn_usage_shows_coverage_for_each_partially_reported_field() {
         let mut app = headless_fixture(
             "tests/fixtures/turn-usage.tsx",
@@ -2845,14 +2882,101 @@ mod tests {
     }
 
     #[test]
+    fn launcher_arrows_recall_history_after_the_first_result_and_restore_the_draft() {
+        let mut app = fixture("quick-settings.tsx");
+        app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();
+        app.press_key("f8").unwrap();
+        let input = "label:Search tools or ask Maka";
+        app.type_text(input, "Alpha").unwrap();
+        assert!(app.screen().selected("label:Open Alpha One Alpha").unwrap());
+        app.press_key("down").unwrap();
+        assert!(app.screen().selected("label:Open Alpha Two Alpha").unwrap());
+        app.press_key("up").unwrap();
+        assert!(app.screen().selected("label:Open Alpha One Alpha").unwrap());
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("Alpha"));
+
+        app.press_key("up").unwrap();
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("remembered"));
+        app.wait_for("text:No matches.").unwrap();
+        app.press_key("up").unwrap();
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("older"));
+        app.press_key("down").unwrap();
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("remembered"));
+        app.press_key("down").unwrap();
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("Alpha"));
+        app.press_key("down").unwrap();
+        assert!(app.screen().selected("label:Open Alpha Two Alpha").unwrap());
+        app.press_key("x").unwrap();
+        assert_eq!(app.screen().input_text(input).unwrap(), Some("Alphax"));
+    }
+
+    #[test]
+    fn launcher_keeps_the_search_field_and_updates_its_hint_when_switching_tools() {
+        use std::{
+            collections::HashMap,
+            sync::{Arc, Mutex},
+        };
+
+        let mut app = fixture("quick-settings.tsx");
+        app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();
+        let hints = Arc::new(Mutex::new(HashMap::new()));
+        let seen = hints.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let nsh_core::MountItem::Input { id, config } = item {
+                    seen.lock().unwrap().insert(*id, config.placeholder.clone());
+                }
+            }
+        });
+        app.press_key("f8").unwrap();
+        let home = "label:Search tools or ask Maka";
+        let input = app.screen().id(home).unwrap();
+        for tool in ["Alpha", "Beta"] {
+            app.press_key("mod+a").unwrap();
+            app.press_key("backspace").unwrap();
+            app.type_text(home, tool).unwrap();
+            app.press_key("down").unwrap();
+            let row = format!("label:Open {tool} Two {tool}");
+            assert!(app.screen().selected(&row).unwrap());
+            app.press_key("enter").unwrap();
+            let hint = format!("Search {tool} Two");
+            let entered = format!("label:{hint}");
+            app.wait_for(&entered).unwrap();
+            assert_eq!(app.screen().id(&entered).unwrap(), input);
+            assert_eq!(hints.lock().unwrap().get(&input), Some(&hint));
+            assert_eq!(app.screen().input_text(&entered).unwrap(), Some(""));
+            app.press_key("x").unwrap();
+            assert_eq!(app.screen().input_text(&entered).unwrap(), Some("x"));
+            app.press_key("escape").unwrap();
+            assert_eq!(app.screen().id(home).unwrap(), input);
+            assert_eq!(
+                hints.lock().unwrap().get(&input).map(String::as_str),
+                Some("Search tools or ask Maka")
+            );
+            assert_eq!(app.screen().input_text(home).unwrap(), Some(tool));
+            assert!(app.screen().selected(&row).unwrap());
+        }
+        // A pasted/single-edit prefix into an empty query keeps rest === query() (""),
+        // so reusing the input must still clear the native field text.
+        app.press_key("mod+a").unwrap();
+        app.press_key("backspace").unwrap();
+        assert_eq!(app.screen().input_text(home).unwrap(), Some(""));
+        app.paste(home, &nsh_core::PasteEvent::new("One ")).unwrap();
+        let scoped = "label:Search Alpha One";
+        app.wait_for(scoped).unwrap();
+        assert_eq!(app.screen().id(scoped).unwrap(), input);
+        assert_eq!(app.screen().input_text(scoped).unwrap(), Some(""));
+        app.press_key("escape").unwrap();
+        assert_eq!(app.screen().id(home).unwrap(), input);
+        assert_eq!(app.screen().input_text(home).unwrap(), Some(""));
+    }
+
+    #[test]
     fn launcher_filters_selected_actions_and_restores_the_query() {
         let mut app = fixture("quick-settings.tsx");
         app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();
         app.press_key("f8").unwrap();
         app.wait_for("label:Search tools or ask Maka").unwrap();
-        app.press_key("up").unwrap();
-        app.wait_for("text:remembered").unwrap();
-        app.press_key("down").unwrap();
         app.type_text("label:Search tools or ask Maka", "Alpha")
             .unwrap();
         app.press_key("down").unwrap();
@@ -3101,6 +3225,151 @@ mod tests {
         assert!(app.screen().selected("role:tab[Project]").unwrap());
         assert!(!app.screen().selected("role:tab[Time]").unwrap());
         assert!(!app.screen().matches("text:Recent").unwrap());
+    }
+
+    #[test]
+    fn sidebar_project_context_menu_renames_and_removes_projects() {
+        let mut app = headless_fixture(
+            "tests/fixtures/sidebar-project-menu.tsx",
+            Size::new(px(800.0), px(560.0)),
+            true,
+        );
+        let status =
+            |app: &mut nsh_testing::Headless, renames: usize, archives: usize, archived: usize| {
+                app.wait_for(&format!(
+                    "text:renames:{renames} archives:{archives} archivedSessions:{archived}"
+                ))
+                .unwrap();
+            };
+
+        app.wait_for("label:Collapse Alpha").unwrap();
+        app.wait_for("label:Collapse Beta").unwrap();
+        app.wait_for("label:Collapse worktree").unwrap();
+        app.wait_for("text:Pinned alpha").unwrap();
+        status(&mut app, 0, 0, 0);
+
+        // 1. Empty registered project removes immediately without confirmation dialog.
+        app.right_click("label:Collapse Beta").unwrap();
+        app.wait_for("label:Rename project Beta").unwrap();
+        app.wait_for("label:Remove project Beta").unwrap();
+        app.press("label:Remove project Beta").unwrap();
+        status(&mut app, 0, 1, 0);
+        assert!(!app.screen().matches("label:Collapse Beta").unwrap());
+
+        // 2. Rename a registered project via context menu + ProjectRenameDialog.
+        app.right_click("label:Collapse Alpha").unwrap();
+        app.wait_for("label:Rename project Alpha").unwrap();
+        app.press("label:Rename project Alpha").unwrap();
+        app.wait_for("text:Rename project").unwrap();
+        app.type_text("label:Project name", " Prime").unwrap();
+        app.press("label:Save project name").unwrap();
+        app.wait_for("label:Collapse Alpha Prime").unwrap();
+        status(&mut app, 1, 1, 0);
+
+        // 3. Remove registered project with active root + child conversations (excluding pinned).
+        app.right_click("label:Collapse Alpha Prime").unwrap();
+        app.wait_for("label:Remove project Alpha Prime").unwrap();
+        app.press("label:Remove project Alpha Prime").unwrap();
+        app.wait_for("text:Remove “Alpha Prime” from sidebar?")
+            .unwrap();
+        app.wait_for("text:This archives the project and 2 active conversations. Files on disk are not deleted, and you can restore them later.").unwrap();
+        app.press("label:Confirm remove project").unwrap();
+        status(&mut app, 1, 2, 2);
+        assert!(!app.screen().matches("label:Collapse Alpha Prime").unwrap());
+        // Pinned conversation stays intact in Pinned section.
+        app.wait_for("text:Pinned alpha").unwrap();
+
+        // Unloaded project: group must not expose Remove as a loose path group.
+        app.right_click("label:Collapse unloaded").unwrap();
+        assert!(
+            !app.screen()
+                .matches("label:Remove project unloaded")
+                .unwrap()
+        );
+        app.press_key("escape").unwrap();
+
+        // 4. Unregistered path group has no Rename action and archives its folder conversations.
+        app.right_click("label:Collapse worktree").unwrap();
+        app.wait_for("label:Remove project worktree").unwrap();
+        assert!(
+            !app.screen()
+                .matches("label:Rename project worktree")
+                .unwrap()
+        );
+        app.press("label:Remove project worktree").unwrap();
+        app.wait_for("text:Remove “worktree” from sidebar?")
+            .unwrap();
+        app.wait_for("text:This archives 1 active conversation in this folder so it no longer appears in the sidebar. Files on disk are not deleted, and you can restore conversations from Archived.").unwrap();
+        app.press("label:Confirm remove project").unwrap();
+        status(&mut app, 1, 2, 3);
+        assert!(!app.screen().matches("label:Collapse worktree").unwrap());
+    }
+
+    #[test]
+    fn subagent_panel_context_menu_supports_session_actions() {
+        let mut app = headless_fixture(
+            "tests/fixtures/subagent-panel-menu.tsx",
+            Size::new(px(800.0), px(560.0)),
+            true,
+        );
+
+        app.wait_for("label:3 subagents").unwrap();
+        app.press("label:3 subagents").unwrap();
+        app.wait_for("label:Researcher, Idle").unwrap();
+        app.wait_for("label:Reviewer, Idle").unwrap();
+        app.wait_for("label:Cleaner, Idle").unwrap();
+
+        // 1. Right-click a subagent row and open it to the side; the popover closes.
+        app.right_click("label:Researcher, Idle").unwrap();
+        app.wait_for("label:Open to the side").unwrap();
+        app.wait_for("label:Archive conversation").unwrap();
+        app.wait_for("label:Delete conversation").unwrap();
+        app.press("label:Open to the side").unwrap();
+        app.wait_for("text:beside:s-1 archived: removed: opened:")
+            .unwrap();
+        assert!(!app.screen().matches("label:Reviewer, Idle").unwrap());
+
+        // 2. Reopen panel: Researcher is already beside, so Open to the side is hidden;
+        //    archiving Reviewer removes it live while keeping the panel open for bulk cleanup.
+        app.press("label:3 subagents").unwrap();
+        app.wait_for("label:Researcher, Idle").unwrap();
+        app.right_click("label:Researcher, Idle").unwrap();
+        app.wait_for("label:Archive conversation").unwrap();
+        assert!(!app.screen().matches("label:Open to the side").unwrap());
+        app.press_key("escape").unwrap();
+
+        app.right_click("label:Reviewer, Idle").unwrap();
+        app.wait_for("label:Archive conversation").unwrap();
+        app.press("label:Archive conversation").unwrap();
+        app.wait_for("text:beside:s-1 archived:s-2 removed: opened:")
+            .unwrap();
+        assert!(!app.screen().matches("label:Reviewer, Idle").unwrap());
+        // Popover stays open for immediate follow-up actions.
+        app.wait_for("label:Cleaner, Idle").unwrap();
+
+        // 3. Delete Cleaner via the row's trailing actions button + confirmation dialog.
+        app.press("label:Actions for Cleaner").unwrap();
+        app.wait_for("label:Delete conversation").unwrap();
+        app.press("label:Delete conversation").unwrap();
+        app.wait_for("text:Delete “Cleaner”?").unwrap();
+        assert!(!app.screen().matches("label:Cleaner, Idle").unwrap());
+        app.press("label:Confirm delete conversation").unwrap();
+        app.wait_for("text:beside:s-1 archived:s-2 removed:s-3 opened:")
+            .unwrap();
+        app.wait_for("label:1 subagents").unwrap();
+
+        // 4. Side-pane breadcrumb without real split-pane support omits Open to the side,
+        //    and hiding the pane closes the open FamilyPopover cleanly.
+        app.press("label:Side Researcher").unwrap();
+        app.wait_for("label:Researcher, Idle").unwrap();
+        app.right_click("label:Researcher, Idle").unwrap();
+        app.wait_for("label:Rename conversation").unwrap();
+        assert!(!app.screen().matches("label:Open to the side").unwrap());
+        app.press_key("escape").unwrap();
+        app.wait_for("label:Researcher, Idle").unwrap();
+        app.set_viewport(Size::new(px(480.0), px(560.0))).unwrap();
+        app.wait_for("text:hidden").unwrap();
+        assert!(!app.screen().matches("label:Researcher, Idle").unwrap());
     }
 
     #[test]
@@ -4077,6 +4346,123 @@ mod tests {
         app.type_text("label:Connection ID", "-custom").unwrap();
         app.submit("label:Connection ID").unwrap();
         app.wait_for("text:stats:3:1:1").unwrap();
+    }
+
+    #[test]
+    fn usage_limits_layouts_popover_and_settings_below() {
+        let mut app = headless_fixture_in(
+            "tests/fixtures/usage-limits.tsx",
+            Size::new(px(640.0), px(480.0)),
+            true,
+            nsh_core::platform::Idiom::Desktop,
+        );
+        let bounds = |app: &nsh_testing::Headless, sel: &str| {
+            app.screen().layout(sel).unwrap().unwrap().bounds
+        };
+        let near = |a: Points, b: Points, tol: f32| (a.0 - b.0).abs() <= tol;
+        app.wait_for("text:Gemini Models").unwrap();
+
+        let (group, five_h, pct_88, reset_2h) = (
+            bounds(&app, "text:Gemini Models"),
+            bounds(&app, "text:5 hr >> nth=0"),
+            bounds(&app, "text:88%"),
+            bounds(&app, "text:2h"),
+        );
+        assert!(near(group.origin.y, reset_2h.origin.y, 1.5));
+        assert!(
+            group.origin.x < five_h.origin.x
+                && five_h.origin.x < pct_88.origin.x
+                && pct_88.origin.x < reset_2h.origin.x
+        );
+        assert!(near(
+            bounds(&app, "text:Weekly").origin.x,
+            five_h.origin.x,
+            1.5
+        ));
+        assert!(near(
+            bounds(&app, "text:Disabled").right(),
+            reset_2h.right(),
+            2.0
+        ));
+        assert!(near(
+            bounds(&app, "text:-$12.5").right(),
+            reset_2h.right(),
+            2.0
+        ));
+
+        // SettingsRow / SettingsSwitch: top-aligned leading, flush no-leading Switch, click-through & preserved controls.
+        let provider = bounds(&app, "text:Provider");
+        assert!(near(
+            bounds(&app, "label:Brand mark").center().y,
+            provider.center().y,
+            12.0
+        ));
+        assert!(near(group.origin.x, provider.origin.x, 1.5));
+        let plain_x = bounds(&app, "text:Plain row").origin.x;
+        assert!(near(
+            bounds(&app, "text:Plain switch").origin.x,
+            plain_x,
+            1.5
+        ));
+        assert!(near(
+            bounds(&app, "text:Plain credits").origin.x,
+            plain_x,
+            1.5
+        ));
+
+        app.hover("text:2h").unwrap();
+        app.wait_for("text:/^Resets /").unwrap();
+        app.press("text:2h").unwrap();
+        app.press("text:/6k.*10k tokens/").unwrap();
+        app.wait_for("text:Presses: 2").unwrap();
+
+        let switch_id = app.screen().id("role:switch[Agent]").unwrap();
+        let expanded_switch = bounds(&app, "id:agent-switch-row");
+        app.press("role:switch[Agent]").unwrap();
+        assert_eq!(app.screen().id("role:switch[Agent]").unwrap(), switch_id);
+        assert!(bounds(&app, "id:agent-switch-row").size.height < expanded_switch.size.height);
+
+        // Real 12-row ComposerUsageLimits in 480px viewport fits inside available room above trigger.
+        app.press("role:button[Popover]").unwrap();
+        app.wait_for("text:7d 30%").unwrap();
+        let trigger = bounds(&app, "text:7d 30%");
+        app.press("text:7d 30%").unwrap();
+        app.wait_for("text:Model Group 1").unwrap();
+        assert!(bounds(&app, "text:Antigravity").origin.y.0 >= 0.0);
+        assert!(bounds(&app, "text:Model Group 1").bottom().0 < trigger.origin.y.0);
+        assert!(
+            app.screen()
+                .layout("text:Model Group 6")
+                .unwrap()
+                .unwrap()
+                .clipped
+        );
+
+        // 80-column terminal: single-line rows, quantity, disabled, long-label truncation, and balance.
+        let mut tui = headless_fixture_in(
+            "tests/fixtures/usage-limits.tsx",
+            Size::new(px(640.0), px(480.0)),
+            true,
+            nsh_core::platform::Idiom::Terminal,
+        );
+        tui.wait_for("text:88%").unwrap();
+        assert!(
+            !tui.screen()
+                .layout("text:/6k.*10k tokens/")
+                .unwrap()
+                .unwrap()
+                .clipped
+        );
+        assert!(
+            !tui.screen()
+                .layout("text:Disabled")
+                .unwrap()
+                .unwrap()
+                .clipped
+        );
+        assert!(bounds(&tui, "text:Purchased credits").size.width.0 >= 100.0);
+        let t_long = tui.screen().layout("text:23h 59m").unwrap().unwrap();
+        assert!(!t_long.clipped && t_long.bounds.right().0 <= 640.0);
     }
 }
 

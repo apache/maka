@@ -25,10 +25,16 @@ import type {
   AgentProjectChange,
   AgentProjectLocation,
   AgentProjectResult,
+  AgentSession,
+  AgentSessionListScope,
+  AgentSessionPosition,
   DirectoryRootSpec,
+  ServiceMethods,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Host } from './host';
 import { tr } from './locale';
+import type { SessionActionTarget } from './sessionLifecycle';
+import { workspaceSessions } from './sessionNesting';
 import { settingsValue } from './settingsOperations';
 import { errorMessage, errorText, message as uiMessage, renderText, UiError } from './text';
 
@@ -287,6 +293,162 @@ async function retryProjectStep(
     throw new UiError(PROJECT_ERRORS[result.kind]);
   }
   throw new UiError(PROJECT_ERRORS.changed);
+}
+
+export type SidebarProjectRemoveTarget =
+  | {
+      kind: 'project';
+      key: string;
+      name: string;
+      project: AgentProject;
+      knownSessionCount: number;
+      maybeMore: boolean;
+    }
+  | {
+      kind: 'path';
+      key: string;
+      name: string;
+      path: string;
+      seedSessionId: string;
+      knownSessionCount: number;
+      maybeMore: boolean;
+    };
+
+/** Renames a registered project using its captured CAS revision. */
+export async function renameProject(
+  host: ProjectControlHost,
+  project: AgentProject,
+  name: string,
+): Promise<AgentProject> {
+  const trimmed = name.trim();
+  if (!trimmed) throw new UiError('Project name cannot be empty.');
+  const result = await mutateProject(host, {
+    kind: 'rename',
+    project: project.reference,
+    name: trimmed,
+  });
+  if (result.kind === 'committed') return result.project;
+  if (result.kind === 'invalid') throw new UiError('Project name is invalid.');
+  throw new UiError(PROJECT_ERRORS[result.kind]);
+}
+
+/** Archives a registered project using its captured CAS revision. */
+export async function archiveProject(
+  host: ProjectControlHost,
+  project: AgentProject,
+): Promise<AgentProject> {
+  const result = await mutateProject(host, {
+    kind: 'archive',
+    project: project.reference,
+  });
+  if (result.kind === 'committed') return result.project;
+  if (result.kind === 'invalid') throw new UiError('This project cannot be removed.');
+  throw new UiError(PROJECT_ERRORS[result.kind]);
+}
+
+/**
+ * Lists all active, unpinned non-Bot conversations under a sidebar project or workspace path group.
+ * Always reads the authoritative Bot session id from the Host after collecting the session snapshot
+ * so a Bot (or its workers) opened in another client is never swept into project removal.
+ */
+export async function listActiveGroupSessions(
+  host: Pick<Host, 'query'>,
+  target:
+    | { kind: 'project'; project: Pick<AgentProject, 'reference'> }
+    | { kind: 'path'; path: string; seedSessionId: string },
+): Promise<AgentSession[]> {
+  const scope: AgentSessionListScope =
+    target.kind === 'project'
+      ? { kind: 'project', projectId: target.project.reference.id }
+      : { kind: 'workspace', sessionId: target.seedSessionId };
+
+  type SessionPage = ServiceMethods['agent']['list']['output'];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let position: AgentSessionPosition = { kind: 'start' };
+    let revision: string | null = null;
+    const byId = new Map<string, AgentSession>();
+    let restart = false;
+
+    for (;;) {
+      let page: SessionPage;
+      try {
+        page = await host.query('agent', 'list', {
+          kind: 'agent',
+          filter: 'all',
+          rootsOnly: false,
+          scope,
+          position,
+        });
+      } catch (reason) {
+        if (errorMessage(reason).includes('agent_catalog_changed')) {
+          if (attempt === 0) {
+            restart = true;
+            break;
+          }
+          throw new UiError('Conversations changed while reading. Refresh to try again.');
+        }
+        throw reason;
+      }
+      if (revision !== null && page.revision !== revision) {
+        if (attempt === 0) {
+          restart = true;
+          break;
+        }
+        throw new UiError('Conversations changed while reading. Refresh to try again.');
+      }
+      revision = page.revision;
+      for (const session of page.sessions) {
+        byId.set(session.id, session);
+      }
+      if (!page.after) break;
+      if (position.kind === 'after' && position.cursor === page.after)
+        throw new UiError('Conversation paging did not advance. Refresh to continue.');
+      position = { kind: 'after', revision, cursor: page.after };
+    }
+    if (!restart) {
+      if (byId.size === 0) return [];
+      const resolvedBotId =
+        (await host.query('agent', 'botOutbox', { limit: 0 })).sessionId ?? null;
+      // Reuse the sidebar's Bot-descendant exclusion over the full group before dropping
+      // archived/pinned rows so multi-hop Bot chains still resolve when parents are filtered.
+      const nonBot = workspaceSessions([...byId.values()], resolvedBotId, 'all', true);
+      return nonBot.filter((session) => {
+        if (session.archived || session.pinned) return false;
+        // Workspace scope matches every conversation at the same path; keep unregistered path
+        // removal scoped strictly to conversations outside any registered project.
+        if (
+          target.kind === 'path' &&
+          (session.workspace.projectId || session.workspace.path !== target.path)
+        ) {
+          return false;
+        }
+        return true;
+      });
+    }
+  }
+  throw new UiError('Conversations changed while reading. Refresh to try again.');
+}
+
+/**
+ * Removes a project or workspace group from the sidebar by archiving its active unpinned
+ * conversations first, then archiving the registered project (if any).
+ */
+export async function removeSidebarProject(input: {
+  host: ProjectControlHost;
+  target: { kind: 'project'; project: AgentProject } | { kind: 'path' };
+  sessions: readonly SessionActionTarget[];
+  archiveSession(session: SessionActionTarget): Promise<void>;
+}): Promise<{ archivedSessions: string[]; archivedProject: AgentProject | null }> {
+  const archivedSessions: string[] = [];
+  for (const session of input.sessions) {
+    await input.archiveSession(session);
+    archivedSessions.push(session.id);
+  }
+  const archivedProject =
+    input.target.kind === 'project' && !input.target.project.archived
+      ? await archiveProject(input.host, input.target.project)
+      : null;
+  return { archivedSessions, archivedProject };
 }
 
 /** Owner-scoped sidebar project registration controller; avoids stacked dialogs across resizes. */

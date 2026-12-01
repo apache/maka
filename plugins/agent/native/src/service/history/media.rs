@@ -19,7 +19,10 @@
 
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use maka_agent_facts::{artifact::ArtifactKind, attachment::StorageRef};
+use maka_agent_facts::{
+    artifact::{Artifact, ArtifactKind},
+    attachment::StorageRef,
+};
 use maka_agent_state::artifacts::{ArtifactScope, SessionScope};
 
 fn id(reference: &StorageRef, session: &str) -> Result<String, String> {
@@ -31,23 +34,38 @@ fn id(reference: &StorageRef, session: &str) -> Result<String, String> {
         _ => Err("agent_image_source_invalid".into()),
     }
 }
+fn supported_image(artifact: &Artifact) -> bool {
+    artifact.kind == ArtifactKind::Image
+        && matches!(
+            artifact.mime_type.as_deref(),
+            Some("image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif")
+        )
+}
 fn validate(image: &maka_agent_state::artifacts::ArtifactChunk) -> Result<(), String> {
-    if image.record.artifact.kind != ArtifactKind::Image
-        || !image
-            .record
-            .artifact
-            .mime_type
-            .as_deref()
-            .is_some_and(|mime| {
-                matches!(
-                    mime,
-                    "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"
-                )
-            })
-    {
+    if !supported_image(&image.record.artifact) {
         return Err("agent_image_source_invalid".into());
     }
     Ok(())
+}
+pub(crate) async fn attachment_is_image(
+    owner: &Owner,
+    scope: &Scope,
+    input: ui::AttachmentIsImageRead,
+) -> Result<bool, String> {
+    authorize(owner, scope, &input.session_id).await?;
+    let descriptor = scoped_state(owner, scope)?
+        .artifacts()
+        .reference_descriptor(
+            SessionScope {
+                owner: owner.run_owner(),
+                session: input.session_id.clone(),
+            },
+            input.id,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    authorize(owner, scope, &input.session_id).await?;
+    Ok(descriptor.is_some_and(|record| supported_image(&record.artifact)))
 }
 async fn uploaded(
     owner: &Owner,

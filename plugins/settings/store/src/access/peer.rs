@@ -42,6 +42,29 @@ impl PeerId {
 }
 
 impl ConfigurationStore {
+    pub async fn migrate_host_peer_grants(
+        &self,
+        legacy: String,
+        device_grant: String,
+    ) -> Result<()> {
+        self.transaction(TransactionMode::Immediate, move |tx| {
+            migrate_device_grants(tx, &legacy, &device_grant)
+        })
+        .await
+    }
+
+    pub async fn prepare_host_peer_access(
+        &self,
+        publication_grant: String,
+        device_grant: String,
+    ) -> Result<()> {
+        self.transaction(TransactionMode::Immediate, move |tx| {
+            migrate_device_grants(tx, &publication_grant, &device_grant)?;
+            prune_pairing_invites(tx, &publication_grant)
+        })
+        .await
+    }
+
     pub async fn grant_host_peer_access(&self, peer: PeerId, host_grant: String) -> Result<()> {
         self.transaction(TransactionMode::Immediate, move |tx| {
             tx.prepare_cached(
@@ -181,7 +204,8 @@ impl ConfigurationStore {
         &self,
         secret_hash: [u8; 32],
         peer: PeerId,
-        expected_grant: String,
+        publication_grant: String,
+        device_grant: String,
         device_label: Option<String>,
     ) -> Result<bool> {
         if device_label.as_ref().is_some_and(|label| label.len() > 128) {
@@ -199,7 +223,7 @@ impl ConfigurationStore {
                      RETURNING label",
                 )?
                 .query_row(
-                    params![secret_hash.as_slice(), expected_grant, now_ms],
+                    params![secret_hash.as_slice(), publication_grant, now_ms],
                     |row| row.get::<_, Option<String>>(0),
                 )
                 .optional()?;
@@ -218,7 +242,7 @@ impl ConfigurationStore {
             )?
             .execute(params![
                 peer.as_str(),
-                expected_grant,
+                device_grant,
                 label.or(device_label).unwrap_or_default(),
                 created_at,
             ])?;
@@ -248,14 +272,29 @@ impl ConfigurationStore {
         .await
     }
 
-    pub async fn prune_host_peer_pairing_invites(&self, current_grant: String) -> Result<()> {
+    pub async fn prune_host_peer_pairing_invites(&self, publication_grant: String) -> Result<()> {
         self.transaction(TransactionMode::Immediate, move |tx| {
-            tx.execute(
-                "DELETE FROM host_peer_pairing_invites WHERE host_grant <> ?",
-                [current_grant],
-            )?;
-            Ok(())
+            prune_pairing_invites(tx, &publication_grant)
         })
         .await
     }
+}
+
+fn migrate_device_grants(
+    tx: &rusqlite::Connection,
+    legacy: &str,
+    device_grant: &str,
+) -> Result<()> {
+    tx.prepare_cached("UPDATE host_peer_access SET host_grant = ? WHERE host_grant = ?")?
+        .execute(params![device_grant, legacy])?;
+    // Do not let a later publication change revive legacy authorizations.
+    tx.prepare_cached("DELETE FROM host_peer_access WHERE host_grant GLOB 'application.owner:*'")?
+        .execute([])?;
+    Ok(())
+}
+
+fn prune_pairing_invites(tx: &rusqlite::Connection, publication_grant: &str) -> Result<()> {
+    tx.prepare_cached("DELETE FROM host_peer_pairing_invites WHERE host_grant <> ?")?
+        .execute([publication_grant])?;
+    Ok(())
 }

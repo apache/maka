@@ -848,7 +848,13 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                   >
                     <If when={owner !== null}>
                       <DraftAttachments draft={owner!.attachments} preview={owner!.previewImage} />
-                      <DraftQuotes owner={owner!} focusEditor={focusEditor} />
+                      <DraftQuotes
+                        owner={owner!}
+                        focusEditor={focusEditor}
+                        send={() => {
+                          if (!listening()) completion.submit(owner!, { text: owner!.draft() });
+                        }}
+                      />
                     </If>
                     <If when={local !== null}>
                       <StagedAttachments

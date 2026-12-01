@@ -21,6 +21,7 @@ import { Buffer } from 'buffer';
 import { signal } from 'nsh';
 import type {
   GitArea,
+  QuoteRef,
   ServiceMethods,
   WorkspacePath,
 } from '../../../../packages/plugin-sdk/src/index.js';
@@ -724,6 +725,62 @@ export function formatReviewNote(
     parts.push(note.comment.trim());
   }
   return parts.join('\n');
+}
+
+export type ReviewPromptPayload = string | { text?: string; quotes?: QuoteRef[] };
+
+const REVIEW_QUOTE_BATCH_LIMIT = 16;
+
+function dedentExcerpt(raw: string): string {
+  const lines = raw.replace(/\r?\n$/, '').split(/\r?\n/);
+  const indents = lines
+    .filter((line) => line.trim().length > 0)
+    .map((line) => line.match(/^[ \t]*/)?.[0].length ?? 0);
+  const common = indents.length > 0 ? Math.min(...indents) : 0;
+  return common > 0 ? lines.map((line) => line.slice(common)).join('\n') : lines.join('\n');
+}
+
+/** Convert a Diff/File review note into a structured QuoteRef with optional annotation note. */
+export function reviewNoteToQuote(
+  note: Pick<
+    ReviewNote,
+    | 'pathLabel'
+    | 'side'
+    | 'startLine'
+    | 'endLine'
+    | 'realStartLine'
+    | 'realEndLine'
+    | 'excerpt'
+    | 'comment'
+  >,
+): QuoteRef {
+  const lineTag =
+    note.realStartLine !== undefined
+      ? formatRealLineLabel(note.realStartLine, note.realEndLine ?? note.realStartLine)
+      : formatLineLabel(note.startLine, note.endLine);
+  const sideTag = note.side === 'old' ? ' (before)' : '';
+  const label = `${note.pathLabel}#${lineTag}${sideTag}`;
+  const snippet = dedentExcerpt(note.excerpt);
+  const comment = note.comment.trim();
+  return {
+    text: snippet.trim().length > 0 ? snippet : label,
+    label,
+    ...(comment.length > 0 ? { note: comment } : {}),
+  };
+}
+
+export function reviewNotesToQuotes(notes: readonly ReviewNote[]): QuoteRef[] {
+  return notes.map((note) => reviewNoteToQuote(note));
+}
+
+/**
+ * Deliver up to 16 review notes as structured quotes, falling back to a single
+ * formatted batch text for larger reviews so no comments are dropped or split.
+ */
+export function reviewBatchPayload(notes: readonly ReviewNote[]): ReviewPromptPayload {
+  return notes.length <= REVIEW_QUOTE_BATCH_LIMIT
+    ? { quotes: reviewNotesToQuotes(notes) }
+    : formatReviewBatch(notes);
 }
 
 export function formatReviewBatch(notes: readonly ReviewNote[]): string {

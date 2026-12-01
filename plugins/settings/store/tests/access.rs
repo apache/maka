@@ -275,6 +275,7 @@ async fn only_one_pairing_invite_redeemer_wins() {
             [1; 32],
             PeerId::new(peer.into()).unwrap(),
             grant.into(),
+            "device-scope".into(),
             Some(format!("{peer} label")),
         )
     };
@@ -288,6 +289,7 @@ async fn only_one_pairing_invite_redeemer_wins() {
         panic!("expected exactly one granted device");
     };
     assert_eq!(device.peer_id, if first { "first" } else { "second" });
+    assert_eq!(device.grant, "device-scope");
     assert_eq!(device.label, format!("{} label", device.peer_id));
     assert!(!device.created_at.is_empty());
 }
@@ -308,6 +310,7 @@ async fn an_invite_that_expires_while_waiting_for_the_writer_is_not_redeemed() {
         [1; 32],
         PeerId::new("waiting-peer".into()).unwrap(),
         "published".into(),
+        "device-scope".into(),
         None,
     );
     tokio::pin!(redemption);

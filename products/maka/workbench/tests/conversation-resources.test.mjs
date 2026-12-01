@@ -74,7 +74,8 @@ const hooks = registerHooks({
   },
 });
 const { createResources } = await import(new URL('resources.ts', resourceRoot));
-const { signal } = await import(`data:text/javascript,${encodeURIComponent(native.nsh)}`);
+const { createMessageSelection } = await import(new URL('messageSelection.ts', appRoot));
+const { effect, signal } = await import(`data:text/javascript,${encodeURIComponent(native.nsh)}`);
 hooks.deregister();
 
 function setup(t, openLink = async () => null) {
@@ -250,9 +251,8 @@ test('window commands follow the focused pane and stop targeting a removed pane'
 });
 
 test('review navigation preserves workspace file:// anchors, history back/forward, and review batch formatting', async (t) => {
-  const { formatReviewBatch, extractLineIdentifiers } = await import(
-    new URL('reviewState.ts', appRoot)
-  );
+  const { formatReviewBatch, reviewBatchPayload, reviewNotesToQuotes, extractLineIdentifiers } =
+    await import(new URL('reviewState.ts', appRoot));
   globalThis.resourceScope = [];
   const sessions = signal(['A', 'B']);
   let allowSend = true;
@@ -341,6 +341,34 @@ test('review navigation preserves workspace file:// anchors, history back/forwar
   assert.equal(prompts.length, 1);
   assert.equal(prompts[0].mode, 'send');
 
+  // Structured review note delivery converts diff notes into QuoteRefs with labels and notes.
+  const structured = reviewNotesToQuotes([note]);
+  assert.deepEqual(structured, [
+    {
+      text: 'let lock = state.lock();\nio_work();',
+      label: 'src/lib.rs#L10-L12',
+      note: 'Move I/O outside the mutex guard.',
+    },
+  ]);
+  assert.equal(resources.deliverPrompt('A', { quotes: structured }, 'insert'), true);
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].mode, 'insert');
+  assert.deepEqual(prompts[1].quotes, structured);
+
+  // Indented code excerpts are dedented cleanly, and >16 review notes fall back to single batch text.
+  const indentedQuotes = reviewNotesToQuotes([
+    { ...note, excerpt: '        let x = 1;\n            let y = 2;' },
+  ]);
+  assert.equal(indentedQuotes[0].text, 'let x = 1;\n    let y = 2;');
+  const seventeen = Array.from({ length: 17 }, (_, i) => ({
+    ...note,
+    id: `n-${i}`,
+    comment: `Comment ${i}`,
+  }));
+  const overflowPayload = reviewBatchPayload(seventeen);
+  assert.equal(typeof overflowPayload, 'string');
+  assert.match(overflowPayload, /Comment 16/);
+
   // Nested triple-backtick excerpts expand outer fence to avoid breaking Markdown blocks.
   const mdNote = resources.reviewStore.upsertNote({
     sessionId: 'B',
@@ -365,6 +393,86 @@ test('review navigation preserves workspace file:// anchors, history back/forwar
     'repo',
     'Repository',
   ]);
+});
+
+test('messageSelection keeps floating toolbar atomically mounted across mouse-down selection clear and dismisses on scroll', async () => {
+  const scope = [];
+  globalThis.resourceScope = scope;
+  const cleanups = [];
+  const selection = createMessageSelection((fn) => cleanups.push(fn));
+  const bounds = { origin: { x: 100, y: 200 }, size: { width: 120, height: 20 } };
+
+  // Observe floating() synchronously like <If when={target() !== null}> and mount/unmount a button.
+  const observed = [];
+  const delivered = [];
+  let mountedButton = null;
+  let mounts = 0;
+  let unmounts = 0;
+  effect(() => {
+    const target = selection.floating();
+    observed.push(target?.text ?? null);
+    if (target && mountedButton === null) {
+      mounts += 1;
+      mountedButton = {
+        id: mounts,
+        handlers: selection.bindPress((passage) => {
+          delivered.push({ id: mounts, passage });
+        }),
+      };
+    } else if (!target && mountedButton !== null) {
+      unmounts += 1;
+      mountedButton = null;
+    }
+  });
+
+  // While dragging, floating toolbar stays hidden.
+  selection.set('Selected text', 'markdown', { pageBounds: bounds, dragging: true });
+  assert.equal(selection.floating(), null);
+  assert.equal(mountedButton, null);
+
+  // Settled selection exposes floating target and mounts button #1.
+  selection.set('Selected text', 'markdown', { pageBounds: bounds, dragging: false });
+  assert.deepEqual(selection.floating(), { text: 'Selected text', pageBounds: bounds });
+  const pressedButton = mountedButton;
+  assert.equal(pressedButton?.id, 1);
+
+  observed.length = 0;
+  // Native mouse-down on macOS clears text selection immediately before dispatching onPressDown
+  // to the hit-tested button. The transition must not flash null or remount the button.
+  selection.set('', 'markdown');
+  assert.deepEqual(observed, [], 'live -> justCleared must not emit an intermediate null');
+  assert.equal(mountedButton, pressedButton, 'button instance must stay mounted across clear');
+  assert.equal(mounts, 1);
+  assert.equal(unmounts, 0);
+
+  pressedButton.handlers.onPressDown();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(mountedButton, pressedButton, 'same button stays mounted while held');
+  assert.equal(unmounts, 0);
+
+  pressedButton.handlers.onPressUp();
+  pressedButton.handlers.onPress();
+  assert.deepEqual(delivered, [{ id: 1, passage: 'Selected text' }]);
+  assert.equal(selection.floating(), null);
+  assert.equal(unmounts, 1);
+
+  // Clicking away without pressing a toolbar button clears on the next turn.
+  selection.set('Click away', 'markdown', { pageBounds: bounds, dragging: false });
+  assert.equal(mountedButton?.id, 2);
+  selection.set('', 'markdown');
+  assert.equal(mountedButton?.id, 2);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(selection.floating(), null);
+  assert.equal(mountedButton, null);
+
+  // Scrolling dismisses stale floating bar immediately.
+  selection.set('Another passage', 'markdown', { pageBounds: bounds, dragging: false });
+  assert.notEqual(selection.floating(), null);
+  selection.dismissFloating();
+  assert.equal(selection.floating(), null);
+
+  for (const fn of scope.toReversed()) fn();
+  for (const fn of cleanups) fn();
 });
 
 test('patch line bijection, viewed digest invalidation, and GitHub PR review state', async (t) => {

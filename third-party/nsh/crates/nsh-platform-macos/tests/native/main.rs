@@ -52,6 +52,8 @@ mod input_hidden;
 mod input_line_height;
 #[cfg(target_os = "macos")]
 mod input_press;
+#[cfg(all(target_os = "macos", feature = "js"))]
+mod input_queue;
 #[cfg(target_os = "macos")]
 mod input_restyle;
 #[cfg(target_os = "macos")]
@@ -86,6 +88,8 @@ mod navigation_unmount;
 mod nested_bounce;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
+#[cfg(target_os = "macos")]
+mod popup_keymap;
 #[cfg(target_os = "macos")]
 mod presenting;
 #[cfg(target_os = "macos")]
@@ -148,10 +152,17 @@ fn main() {
         {
             if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
                 layout_animation_bench::run();
+            } else if std::env::var_os("NSH_POPUP_KEYMAP_CHECK_ONLY").is_some() {
+                popup_keymap::run();
             } else if std::env::var_os("NSH_WINDOW_ESCAPE_CHECK_ONLY").is_some() {
                 window_escape::run();
             } else if std::env::var_os("NSH_WINDOW_FOCUS_CHECK_ONLY").is_some() {
                 window_focus::run();
+            } else if std::env::var_os("NSH_INPUT_QUEUE_CHECK_ONLY").is_some() {
+                #[cfg(feature = "js")]
+                input_queue::run();
+                #[cfg(not(feature = "js"))]
+                panic!("NSH_INPUT_QUEUE_CHECK_ONLY requires feature `js`");
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
                 tap_feedback::run();
             } else if std::env::var_os("NSH_TEXT_VIEW_SELECTION_CHECK_ONLY").is_some() {
@@ -353,9 +364,12 @@ fn main() {
                 selection_keys::run();
                 nested_bounce::run();
                 nested_run_loop::run();
+                popup_keymap::run();
                 // Last: they leave the app an accessory, never activated.
                 press_momentum::run();
                 window_focus::run();
+                #[cfg(feature = "js")]
+                input_queue::run();
                 window_escape::run();
                 momentum_bounce::run();
                 tap_feedback::run();

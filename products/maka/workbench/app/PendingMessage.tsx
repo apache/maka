@@ -45,7 +45,10 @@ export function PendingMessage(props: {
 }) {
   const session = props.session;
   const canEditInComposer = () =>
-    props.message.retryable && (props.message.text !== '' || props.message.attachments.length > 0);
+    props.message.retryable &&
+    (props.message.text !== '' ||
+      props.message.attachments.length > 0 ||
+      (props.message.quotes?.length ?? 0) > 0);
   return (
     <View
       style={{

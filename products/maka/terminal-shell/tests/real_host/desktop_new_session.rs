@@ -3477,6 +3477,139 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     fixture.finish().await;
 }
 
+async fn desktop_spaces_adjacent_folded_bot_turns() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let bot = mutate(&client, "openBot", json!({})).await;
+    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let observed = client
+        .query("agent", "observe", json!({"sessionId":fixture.session}))
+        .await
+        .unwrap();
+    let session = &observed["session"];
+    let model = json!({"connectionId":fixture.selection["connectionId"],"modelId":fixture.selection["modelId"]});
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let scheduled = mutate(&client, "schedule", json!({"kind":"create","input":{"timezone":"UTC","misfire":"skip","task":{
+        "title":"Check the release notes", "intentBody":"Review the release notes", "maxFires":3,
+        "schedule":{"kind":"interval","everySeconds":1,"startAt":now},
+        "effect":{"kind":"session","delivery":"followup","model":model,"target":{"sessionId":fixture.session,
+        "workspace":session["workspace"],"permissions":session["permissions"],"boundaryRevision":session["boundaryRevision"],"binding":session["binding"]}}
+    }}})).await;
+    assert_eq!(scheduled["kind"], "committed", "{scheduled}");
+    for turn in 1..=3 {
+        if turn == 2 {
+            fixture.next_request().await.tool_call("SendUser", json!({"messageId":"release-status","messages":[{"text":"<details><summary>Release notes</summary>The review is complete.</details>"}]})).await;
+        }
+        fixture
+            .next_request()
+            .await
+            .tool_call("sleep", json!({}))
+            .await;
+    }
+    fixture.idle(&client, &fixture.session).await;
+    let desktop = Desktop::open(&fixture, &fixture.address).await;
+    let summaries = || {
+        let mut rows = desktop.controls("Turn work details");
+        rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+        <[_; 3]>::try_from(rows).ok()
+    };
+    let reply = desktop.control("▸ Release notes").await;
+    let [first, second, third] = desktop.until("three completed Bot turns", summaries).await;
+    let gap = second.top() - first.bottom();
+    desktop.artifact("adjacent-folded-bot-turns");
+    assert_eq!(reply.top() - second.bottom(), px(8.));
+    assert_eq!(third.top() - reply.bottom(), px(8.));
+    assert_eq!(first.size.height, second.size.height);
+    assert_eq!(gap, px(0.), "adjacent folded summaries");
+    for index in [0, 1] {
+        desktop.press_at(summaries().unwrap()[index].center());
+        desktop
+            .until("opened turn should reveal its work", || {
+                (!desktop.controls("Process group").is_empty()).then_some(())
+            })
+            .await;
+        if index == 1 {
+            desktop
+                .until("expanded neighbor should regain normal spacing", || {
+                    let [first, second, _] = summaries()?;
+                    (second.top() - first.bottom() == px(8.)).then_some(())
+                })
+                .await;
+            desktop.artifact("second-bot-turn-expanded");
+        }
+        desktop.press_at(summaries().unwrap()[index].center());
+        desktop
+            .until("refolding should restore the compact pair", || {
+                let [first, second, _] = summaries()?;
+                (desktop.controls("Process group").is_empty()
+                    && second.top() - first.bottom() == gap)
+                    .then_some(())
+            })
+            .await;
+    }
+    desktop.close().await;
+    fixture.finish().await;
+}
+
+async fn desktop_copies_individual_bot_reply_blocks() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let bot = mutate(&client, "openBot", json!({})).await;
+    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let backend = json!({"kind":"model", "connectionId":fixture.selection["connectionId"], "modelId":fixture.selection["modelId"]});
+    mutate(&client, "send", json!({"sessionId":fixture.session, "backend":backend, "message":"Show a function and a shell command."})).await;
+    let code = "def greet():\n    return 'Hello'";
+    let command = "printf 'hello'\nprintf 'world'";
+    let markdown = format!(
+        "Function:\n\n~~~python\n{code}\n~~~\n\nCommand:\n\n~~~\n{command}\n~~~\n\nEnd of examples."
+    );
+    fixture
+        .next_request()
+        .await
+        .tool_call(
+            "SendUser",
+            json!({"messageId":"block-examples", "messages":[{"text":markdown}]}),
+        )
+        .await;
+    fixture
+        .next_request()
+        .await
+        .tool_call("sleep", json!({}))
+        .await;
+    fixture.idle(&client, &fixture.session).await;
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1180),
+            nsh_terminal::DevicePixels(900),
+        ),
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    let mut buttons = desktop
+        .until("each fenced block should have a copy button", || {
+            let buttons = desktop.controls("Copy code block");
+            (buttons.len() == 2).then_some(buttons)
+        })
+        .await;
+    buttons.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+    desktop.artifact("bot-block-copy");
+    for (button, expected) in buttons.iter().zip([code, command]) {
+        assert_eq!(
+            desktop
+                .copy_at("fenced block was not copied", button.center())
+                .await,
+            expected
+        );
+    }
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn desktop_markdown_toc_loads_an_older_bot_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
@@ -4144,6 +4277,8 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_workspace_stage_inspector_worktrees_and_fullscreen_review",
     "desktop_renders_provider_citation_markers_as_clean_inline_chips",
     "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings",
+    "desktop_spaces_adjacent_folded_bot_turns",
+    "desktop_copies_individual_bot_reply_blocks",
     "desktop_markdown_toc_loads_an_older_bot_reply",
     "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline",
 ];
@@ -4222,6 +4357,12 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings" => {
             runtime.block_on(desktop_markdown_toc_follows_active_turn_and_jumps_to_headings())
+        }
+        "desktop_spaces_adjacent_folded_bot_turns" => {
+            runtime.block_on(desktop_spaces_adjacent_folded_bot_turns())
+        }
+        "desktop_copies_individual_bot_reply_blocks" => {
+            runtime.block_on(desktop_copies_individual_bot_reply_blocks())
         }
         "desktop_markdown_toc_loads_an_older_bot_reply" => {
             runtime.block_on(desktop_markdown_toc_loads_an_older_bot_reply())

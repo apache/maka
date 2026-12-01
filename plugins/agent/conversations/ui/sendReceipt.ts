@@ -131,14 +131,91 @@ export function restoredDraftQuotes(current: QuoteRef[], original: readonly Quot
   return quotes;
 }
 
+/** Whether two quotes identify the same excerpt and source regardless of note. */
+export function sameQuoteSource(left: QuoteRef, right: QuoteRef): boolean {
+  return (
+    left.text === right.text &&
+    (left.label ?? '') === (right.label ?? '') &&
+    (left.sourceMessageId ?? '') === (right.sourceMessageId ?? '') &&
+    (left.sourceTurnId ?? '') === (right.sourceTurnId ?? '') &&
+    (left.source?.sessionId ?? '') === (right.source?.sessionId ?? '')
+  );
+}
+
+/**
+ * Append a new quote or reuse an existing match on the same source excerpt.
+ * Returns the updated list and the target quote index, or null when over limit.
+ */
+export function upsertDraftQuote(
+  current: QuoteRef[],
+  quote: QuoteRef,
+  restoring: readonly QuoteRef[],
+): { quotes: QuoteRef[]; index: number } | null {
+  const existing = current.findIndex((item) => sameQuoteSource(item, quote));
+  if (existing >= 0) {
+    const prev = current[existing];
+    const nextNote = quote.note ?? prev.note;
+    if (nextNote === prev.note) return { quotes: current, index: existing };
+    const updated = current.map((item, i) =>
+      i === existing ? { ...item, ...(nextNote ? { note: nextNote } : {}) } : item,
+    );
+    return restoredDraftQuotes(updated, restoring).length <= DRAFT_QUOTE_LIMIT
+      ? { quotes: updated, index: existing }
+      : null;
+  }
+  const next = [...current, quote];
+  return restoredDraftQuotes(next, restoring).length <= DRAFT_QUOTE_LIMIT
+    ? { quotes: next, index: next.length - 1 }
+    : null;
+}
+
+/** Update or clear a quote's note while respecting in-flight restore capacity. */
+export function updateDraftQuoteNote(
+  current: QuoteRef[],
+  index: number,
+  note: string | null,
+  restoring: readonly QuoteRef[],
+): QuoteRef[] | null {
+  if (index < 0 || index >= current.length) return current;
+  const normalized = note && note.trim() ? note : undefined;
+  if (current[index].note === normalized) return current;
+  const updated = current.map((item, i) => {
+    if (i !== index) return item;
+    const copy = { ...item };
+    if (normalized !== undefined) copy.note = normalized;
+    else delete copy.note;
+    return copy;
+  });
+  return restoredDraftQuotes(updated, restoring).length <= DRAFT_QUOTE_LIMIT ? updated : null;
+}
+
+/**
+ * Append a batch of quotes (such as independent diff/file review notes) without
+ * overwriting existing comments on the same source excerpt. Deduplicates only
+ * exact full-value matches and rejects atomically when over limit.
+ */
+export function appendDistinctDraftQuotes(
+  current: QuoteRef[],
+  incoming: readonly QuoteRef[],
+  restoring: readonly QuoteRef[],
+): QuoteRef[] | null {
+  const next = [...current];
+  for (const quote of incoming) {
+    if (!quote.text.trim()) continue;
+    if (!next.some((existing) => sameValue(existing, quote))) {
+      next.push(quote);
+    }
+  }
+  return restoredDraftQuotes(next, restoring).length <= DRAFT_QUOTE_LIMIT ? next : null;
+}
+
 /** Account for quotes in an in-flight journal restore before accepting a new selection. */
 export function appendDraftQuote(
   current: QuoteRef[],
   quote: QuoteRef,
   restoring: readonly QuoteRef[],
 ) {
-  const next = [...current, quote];
-  return restoredDraftQuotes(next, restoring).length <= DRAFT_QUOTE_LIMIT ? next : null;
+  return upsertDraftQuote(current, quote, restoring)?.quotes ?? null;
 }
 
 /**

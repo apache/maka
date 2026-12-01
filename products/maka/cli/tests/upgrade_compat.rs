@@ -58,11 +58,13 @@ use maka_mock_ai::{
 };
 use maka_plugin_core::{
     contract::ResourceType,
+    deployment::DeploymentRef,
     operation::{OperationCleanup, OperationOutcome, OperationResult, Receipt},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -161,6 +163,9 @@ struct CapsuleManifest {
     /// Capsules sealed before side questions existed have none.
     #[serde(default)]
     side_session_id: Option<String>,
+    /// Pre-upgrade annotated quote note persisted on `side_session_id` via `agent.send`.
+    #[serde(default)]
+    annotated_quote_note: Option<String>,
     room_id: String,
     room_pre_message: String,
     preset_id: String,
@@ -178,6 +183,10 @@ struct CapsuleManifest {
     migrations: BTreeMap<String, Vec<i64>>,
     #[serde(default)]
     host_peer_id: Option<String>,
+    #[serde(default)]
+    legacy_paired_peer_id: Option<String>,
+    #[serde(default)]
+    legacy_pairing_revision: Option<u64>,
     #[serde(default)]
     host_pairing_invite: bool,
     #[serde(default)]
@@ -486,6 +495,20 @@ fn handle_model_request(body: &Value, mode: &MockMode) -> TurnPlan {
         return TurnPlan::new()
             .with_response_id("compat")
             .push_text("auxiliary ok")
+            .with_usage(Usage::new(120, 20))
+            .finish(FinishReason::Stop);
+    }
+
+    let last_user_text = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .map(|m| m["content"].to_string())
+        .unwrap_or_default();
+    if last_user_text.contains("<annotated_excerpt") {
+        return TurnPlan::new()
+            .with_response_id("compat")
+            .push_text("Annotated quote acknowledged.")
             .with_usage(Usage::new(120, 20))
             .finish(FinishReason::Stop);
     }
@@ -1288,18 +1311,69 @@ fn verify_queued_after_upgrade(item: &QueuedBeforeUpgrade) {
     );
 }
 
-// Only open settings directly with the real Root lease after the child exits.
-async fn open_compat_settings(root: &Path) -> ConfigurationStore {
+// Only open stores directly with the real Root lease after the child exits.
+async fn open_compat_root_owner(root: &Path) -> Arc<RootOwner> {
     let root = root.to_owned();
     let owner = tokio::task::spawn_blocking(move || {
         RootOwner::open_existing(&root, &RootNamespaces::for_current_account().unwrap()).unwrap()
     })
     .await
     .unwrap();
-    ConfigurationStore::for_root(Arc::new(owner)).await.unwrap()
+    Arc::new(owner)
 }
 
-async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
+async fn open_compat_settings(root: &Path) -> ConfigurationStore {
+    ConfigurationStore::for_root(open_compat_root_owner(root).await)
+        .await
+        .unwrap()
+}
+
+// Make the real cold-start bundle updater replace the source, even with one binary.
+async fn install_outdated_baseline(root: &Path, source: &DeploymentRef) -> DeploymentRef {
+    let store = maka_transport::open_store(
+        open_compat_root_owner(root).await,
+        &maka_product_native::root_migrations(),
+    )
+    .await
+    .unwrap();
+    let loaded = store
+        .load_application(source.deployment)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&loaded.source().reference, source);
+    let (mut deployment, mut packages, _, _) = loaded.into_parts();
+    let base = deployment.input.base.as_mut().unwrap();
+    let package = packages
+        .iter_mut()
+        .find(|package| package.application_ref() == base.package)
+        .unwrap();
+    let mut files = package.files().clone();
+    let metadata = files.get_mut("installation.json").unwrap();
+    let mut installation: Value = serde_json::from_slice(metadata).unwrap();
+    installation["release"] = json!("compat-outdated-bundle");
+    *metadata = serde_json::to_vec(&installation).unwrap();
+    *package = maka_packages::Package::new(files).unwrap();
+    base.package = package.application_ref();
+    let outdated = store
+        .commit_application(
+            source.deployment,
+            source.revision,
+            deployment.input,
+            deployment.remote_exports,
+            packages,
+        )
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    outdated
+}
+
+async fn produce_capsule(
+    bin: &Path,
+    capsule_dir: &Path,
+    force_bundle_update: bool,
+) -> CapsuleManifest {
     fs::create_dir_all(capsule_dir).unwrap();
     let canonical_base = fs::canonicalize(capsule_dir).unwrap();
     let dirs = EnvDirs::in_base(&canonical_base);
@@ -1539,6 +1613,29 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
         assert_eq!(side["kind"], "forked", "{side}");
         assert_eq!(side["session"]["branch"]["side"], true, "{side}");
         let side_session_id = side["session"]["id"].as_str().unwrap().to_owned();
+        let annotated_quote_note = format!("compat annotation note {nonce}");
+        let annotated_send = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": side_session_id,
+                "message": "",
+                "quotes": [{
+                    "text": format!("compat quoted excerpt {nonce}"),
+                    "note": annotated_quote_note
+                }]
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(annotated_send["kind"], "queued", "{annotated_send}");
+        wait_run_completed(
+            &client,
+            &side_session_id,
+            annotated_send["messageId"].as_str().unwrap(),
+        )
+        .await;
 
         // 4. Multi-participant Room + persisted message.
         let room = call(
@@ -1677,13 +1774,35 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
         assert_eq!(script["kind"], "committed", "{script}");
         let script_task_id = script["taskId"].as_str().unwrap().to_owned();
         wait_successful_script_check(&client, &script_task_id).await;
+        let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
+        let legacy_pairing_revision = if force_bundle_update {
+            publication.source = install_outdated_baseline(&dirs.root, &publication.source).await;
+            Some(publication.source.revision)
+        } else {
+            None
+        };
+        let legacy_grant = format!(
+            "application.owner:{}",
+            hex::encode(Sha256::digest(serde_json::to_vec(&(
+                &publication.source, &publication.configuration,
+            )).unwrap()))
+        );
         // Only the persisted cursor can satisfy the first check after upgrading.
         tokio::fs::remove_file(seed).await.unwrap();
 
         let execution_authority = Some(execution_compat::produce(capsule_dir).await);
         let host_peer_id = format!("compat-peer-{nonce}");
+        let legacy_paired_peer_id = maka_remote_pairing::DeviceIdentity::generate()
+            .unwrap().public_key().to_string();
         let settings = open_compat_settings(&dirs.root).await;
+        settings.grant_host_peer_access(
+            PeerId::new(legacy_paired_peer_id.clone()).unwrap(), legacy_grant,
+        ).await.unwrap();
+        settings.grant_host_peer_access(
+            PeerId::new("obsolete-legacy-device".into()).unwrap(),
+            format!("application.owner:{}", "0".repeat(64)),
+        ).await.unwrap();
         settings
             .grant_host_peer_access(
                 PeerId::new(host_peer_id.clone()).unwrap(),
@@ -1719,6 +1838,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             keyed_message_id: Some(sent["messageId"].as_str().unwrap().to_owned()),
             forked_session_id,
             side_session_id: Some(side_session_id),
+            annotated_quote_note: Some(annotated_quote_note),
             room_id,
             room_pre_message,
             preset_id,
@@ -1732,6 +1852,8 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             execution_authority,
             migrations,
             host_peer_id: Some(host_peer_id),
+            legacy_paired_peer_id: Some(legacy_paired_peer_id),
+            legacy_pairing_revision,
             host_pairing_invite: true,
             project_mcp_trusted: true,
             remote_relay_configured: true,
@@ -1877,7 +1999,16 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     let mut host = Host::spawn_with(bin, &dirs.root, &dirs.home, &dirs.workspace)
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
     let outcome = AssertUnwindSafe(async {
-        let (mut client, _) = host.ready().await.expect("Host ready");
+        let (mut client, address) = host.ready().await.expect("Host ready");
+        if let Some(previous_revision) = manifest.legacy_pairing_revision {
+            assert_eq!(client.publication().await.unwrap().source.revision, previous_revision + 1,
+                "cold startup did not replace the outdated bundled application");
+        }
+        if let Some(peer) = &manifest.legacy_paired_peer_id {
+            let devices = Client::list_peer_access(&address, client.epoch()).await.unwrap();
+            assert_eq!(devices.iter().map(|device| &device.peer_id).collect::<Vec<_>>(), vec![peer],
+                "cold upgrade did not preserve exactly the valid legacy pairing");
+        }
 
         verify_queued_after_upgrade(&queued_before);
         let found = call(
@@ -2283,6 +2414,79 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(first["offset"], 0);
         assert!(first["position"]["sequence"].as_u64().unwrap() > pre_continuation_through);
 
+        // Verify pre-upgrade annotated quote survived cold migration on side_session_id.
+        if let (Some(side_id), Some(expected_note)) = (
+            manifest.side_session_id.as_deref(),
+            manifest.annotated_quote_note.as_deref(),
+        ) {
+            let side_history = call(
+                &client,
+                "agent",
+                "history",
+                json!({"sessionId": side_id, "position": {"kind": "tail"}}),
+                Attachments::new(),
+            )
+            .await;
+            let pre_chunks = side_history["chunks"].as_array().expect("side chunks");
+            let found_pre_note = pre_chunks.iter().any(|chunk| {
+                chunk["role"] == "user"
+                    && chunk["quotes"]
+                        .as_array()
+                        .is_some_and(|qs| qs.iter().any(|q| q["note"]["text"] == expected_note))
+            });
+            assert!(
+                found_pre_note,
+                "pre-upgrade annotated quote note missing after upgrade: {side_history}"
+            );
+        }
+
+        // Verify post-upgrade annotated quote send & history projection on forked_session_id.
+        let post_note = format!("post-upgrade annotation note {post_nonce}");
+        let post_excerpt = format!("post-upgrade quoted excerpt {post_nonce}");
+        let post_annotated = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": manifest.forked_session_id,
+                "message": "",
+                "quotes": [{
+                    "text": post_excerpt,
+                    "note": post_note
+                }]
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(post_annotated["kind"], "queued", "{post_annotated}");
+        wait_run_completed(
+            &client,
+            &manifest.forked_session_id,
+            post_annotated["messageId"].as_str().unwrap(),
+        )
+        .await;
+        let forked_history = call(
+            &client,
+            "agent",
+            "history",
+            json!({"sessionId": manifest.forked_session_id, "position": {"kind": "tail"}}),
+            Attachments::new(),
+        )
+        .await;
+        let forked_chunks = forked_history["chunks"].as_array().expect("forked chunks");
+        let found_post_note = forked_chunks.iter().any(|chunk| {
+            chunk["role"] == "user"
+                && chunk["quotes"].as_array().is_some_and(|qs| {
+                    qs.iter().any(|q| {
+                        q["text"] == post_excerpt && q["note"]["text"] == post_note
+                    })
+                })
+        });
+        assert!(
+            found_post_note,
+            "post-upgrade annotated quote missing from history projection: {forked_history}"
+        );
+
         let destination = dirs.workspace.join("post-upgrade-workspace");
         fs::create_dir_all(&destination).unwrap();
         let observed = call(
@@ -2665,6 +2869,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                         COMPAT_PAIRING_HASH,
                         peer.clone(),
                         COMPAT_PEER_GRANT.into(),
+                        COMPAT_PEER_GRANT.into(),
                         None,
                     )
                     .await
@@ -2844,7 +3049,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
 async fn upgrade_compat_capsule_roundtrip() {
     let bin = maka_binary();
     if let Some(out_dir) = std::env::var_os(PRODUCE_ENV) {
-        let manifest = produce_capsule(&bin, Path::new(&out_dir)).await;
+        let manifest = produce_capsule(&bin, Path::new(&out_dir), false).await;
         eprintln!(
             "Produced compat capsule ({}, {} DB ledger(s)) at {}",
             manifest.maka_version,
@@ -2865,6 +3070,6 @@ async fn upgrade_compat_capsule_roundtrip() {
 
     // Default self-check mode: produce a capsule and verify upgrading a copy of it.
     let capsule_tmp = tempfile::tempdir().unwrap();
-    let _manifest = produce_capsule(&bin, capsule_tmp.path()).await;
+    let _manifest = produce_capsule(&bin, capsule_tmp.path(), true).await;
     verify_capsule(&bin, capsule_tmp.path()).await;
 }

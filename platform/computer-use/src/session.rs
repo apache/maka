@@ -443,12 +443,9 @@ impl Session {
                 self.native_computer(call, invocation, cancellation, language)
                     .await
             }
-            Command::Documentation => Ok(json!(crate::language::documentation(language))),
-            Command::ReadDocumentation { name } => {
-                crate::language::named_documentation(language, &name)
-                    .map(|text| json!(text))
-                    .ok_or_else(|| failed(format!("Documentation is not available: {name}")))
-            }
+            Command::ReadDocumentation { name } => crate::language::topic(language, &name)
+                .map(|text| json!(text))
+                .ok_or_else(|| failed(format!("Documentation is not available: {name}"))),
             Command::StartAudioRecording { options } => {
                 #[cfg(target_os = "windows")]
                 {
@@ -878,16 +875,8 @@ impl Session {
                 handle: Handle::App(handle),
                 action,
             } => {
-                self.action(
-                    &handle,
-                    action,
-                    session,
-                    cancellation,
-                    language,
-                    #[cfg(target_os = "windows")]
-                    invocation,
-                )
-                .await
+                self.action(&handle, action, session, cancellation, language, invocation)
+                    .await
             }
             Command::Action {
                 handle: Handle::Tab(_),
@@ -1254,16 +1243,17 @@ impl Session {
             invocation,
         )
         .await?;
-        // A macOS observation always captures the window image.
-        #[cfg(target_os = "macos")]
-        tokio::task::spawn_blocking(|| {
-            crate::macos::tcc::require(crate::macos::tcc::Grant::ScreenRecording)
-        })
-        .await
-        .map_err(failed)??;
         let ax = !matches!(kind, ObservationKind::Screenshot);
         let screenshot = !matches!(kind, ObservationKind::Ax);
-        let capture_image = screenshot || cfg!(target_os = "macos");
+        let capture_image = screenshot;
+        #[cfg(target_os = "macos")]
+        if screenshot {
+            tokio::task::spawn_blocking(|| {
+                crate::macos::tcc::require(crate::macos::tcc::Grant::ScreenRecording)
+            })
+            .await
+            .map_err(failed)??;
+        }
         // Clear old authority before attempting observation; failure cannot leave
         // a misleading older capture active under a newer model observation.
         let target = self.targets.get_mut(handle).unwrap();
@@ -1294,7 +1284,7 @@ impl Session {
             .prepare_page_frame(handle, &window, cancellation)
             .await?;
         #[cfg(target_os = "macos")]
-        let frozen_result = if window.is_on_screen {
+        let frozen_result = if capture_image && window.is_on_screen {
             Some(
                 Driver::capture_prepared_window(
                     &self.native,
@@ -1307,8 +1297,9 @@ impl Session {
                 .await?,
             )
         } else {
-            // Original off-screen capture uses a separate WindowServer SPI.
-            // Preserve the existing route until its exact native contract is known.
+            let _ = prepared_capture;
+            // AX-only observations skip ScreenCaptureKit; off-screen captures use
+            // a separate WindowServer SPI via the native tool path.
             None
         };
         #[cfg(not(target_os = "macos"))]
@@ -1427,7 +1418,8 @@ impl Session {
         if snapshot.pid != window.pid.unwrap() || snapshot.window_id != window.window_id {
             return Err(failed("observation target changed"));
         }
-        if (matches!(kind, ObservationKind::Screenshot) || cfg!(target_os = "macos"))
+        if (matches!(kind, ObservationKind::Screenshot)
+            || (cfg!(target_os = "macos") && screenshot))
             && image.is_none()
         {
             return Err(failed("screenshot_unavailable: provider returned no image"));
@@ -1811,8 +1803,10 @@ impl Session {
         session: &str,
         cancellation: &CancellationToken,
         language: Language,
-        #[cfg(target_os = "windows")] invocation: &crate::InvocationContext<'_>,
+        invocation: &crate::InvocationContext<'_>,
     ) -> Result<Value, ToolError> {
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = invocation;
         let action = match action {
             Action::LinuxClick { input } => {
                 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
@@ -1978,6 +1972,42 @@ impl Session {
                 self.targets.get_mut(handle).unwrap().invalidate_capture();
                 return result.map(|result| result.structured_content.unwrap_or(Value::Null));
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Action::Click {
+            target: Position::Element(index),
+            options,
+        } = &action
+            && let Some(macos) = self.targets.get(handle).unwrap().macos.clone()
+        {
+            let count = options.click_count.unwrap_or(1);
+            if !(1..=3).contains(&count) {
+                return Err(failed("clickCount must be between 1 and 3"));
+            }
+            let index = i64::try_from(*index).map_err(|_| failed("element index out of range"))?;
+            let button = options.mouse_button.unwrap_or(MouseButton::Left);
+            let always_simulate =
+                crate::macos::page_scroll::element_click::configured_simulation()?;
+            let authority = invocation
+                .native_monitor_authority()
+                .ok_or_else(|| failed("native input requires its current Host monitor lease"))?;
+            let focus = macos.attach_focus(self.epoch, authority).await?;
+            let result = macos
+                .element_click(
+                    crate::macos::page_scroll::element_click::ElementInput {
+                        index,
+                        count: i64::from(count),
+                        button,
+                        always_simulate,
+                    },
+                    cancellation.clone(),
+                    focus,
+                    self.owner.cursor(),
+                    self.native.clone(),
+                )
+                .await;
+            self.targets.get_mut(handle).unwrap().invalidate_capture();
+            return result.map(|()| Value::Null);
         }
         let cursor_requested = matches!(action, Action::MoveCursor { .. });
         let point = if cursor_requested

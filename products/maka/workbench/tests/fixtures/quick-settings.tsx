@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, keymap, mount, signal, Text, View } from 'nsh';
+import { batch, cleanup, keymap, mount, signal, Text, View } from 'nsh';
 import type { SettingsPageNavigation } from '../../../../../packages/plugin-sdk/src/workbench-views';
 import type { UiContributionRef } from '../../../../../packages/plugin-sdk/src/workbench';
 import { createQuickTools, QuickToolsSettings, type QuickTools } from '../../app/QuickTools';
@@ -68,6 +68,8 @@ function Fixture() {
   const route: Parameters<typeof Launcher>[0]['page'] = signal(null);
   const query = signal('');
   const selection: Parameters<typeof Launcher>[0]['selection'] = signal(null);
+  const scope = signal<ReturnType<Parameters<typeof Launcher>[0]['scope']>>(null);
+  let previous = { query: '', selection: selection() };
   cleanup(keymap.bind('f8', () => launcher.set(true), { when: 'always' }));
   let page: SettingsPageNavigation;
   cleanup(
@@ -109,13 +111,26 @@ function Fixture() {
               query={query}
               page={route}
               selection={selection}
-              scope={() => null}
-              history={() => ['remembered']}
+              scope={scope}
+              history={() => ['older', 'remembered']}
               remember={() => {}}
               listenOnOpen={signal(null)}
               failure={signal(null)}
-              enter={() => {}}
-              leave={() => {}}
+              enter={(entry, text) =>
+                batch(() => {
+                  previous = { query: query(), selection: selection() };
+                  scope.set(entry);
+                  query.set(text);
+                  selection.set(null);
+                })
+              }
+              leave={() =>
+                batch(() => {
+                  scope.set(null);
+                  query.set(previous.query);
+                  selection.set(previous.selection);
+                })
+              }
               askBot={() => {}}
               usage={{
                 loaded: () => true,
