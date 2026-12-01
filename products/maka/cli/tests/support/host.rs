@@ -123,6 +123,26 @@ pub fn command_for(
 }
 
 #[allow(dead_code)]
+pub fn command_for_in(
+    executable: &std::path::Path,
+    home: &std::path::Path,
+    workspace: &std::path::Path,
+    temp_root: &std::path::Path,
+) -> Command {
+    // The enclosing sandbox owns cleanup even if the child is killed.
+    let temp = tempfile::Builder::new()
+        .prefix("t")
+        .tempdir_in(temp_root)
+        .unwrap()
+        .keep();
+    let mut command = command_for(executable, home, workspace);
+    command.kill_on_drop(true).env("TMPDIR", &temp);
+    #[cfg(windows)]
+    command.env("TEMP", &temp).env("TMP", &temp);
+    command
+}
+
+#[allow(dead_code)]
 pub fn command(sandbox: &Sandbox) -> Result<Command> {
     let executable = std::env::var_os("CARGO_BIN_EXE_maka")
         .ok_or("runner must supply runtime CARGO_BIN_EXE_maka")?;
@@ -158,7 +178,7 @@ impl Host {
         Self::spawn_command(command_for(executable, home, workspace), root)
     }
 
-    fn spawn_command(mut command: Command, root: &std::path::Path) -> Result<Self> {
+    pub fn spawn_command(mut command: Command, root: &std::path::Path) -> Result<Self> {
         command.args(["host", "serve", "--root"]).arg(root);
         let mut host = Self::spawn_service(command)?;
         host.root = Some(root.to_path_buf());

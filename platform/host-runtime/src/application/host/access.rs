@@ -152,7 +152,7 @@ impl Host {
         }
     }
 
-    /// Trusted embedding only; grants this peer the current Host publication.
+    /// Trusted embedding only; grants this peer access to the Host.
     pub async fn grant_peer_access(&self, peer_id: PeerId) -> Result<()> {
         let _gate = self.access_gate.lock().await;
         if self.stop.is_cancelled() {
@@ -197,16 +197,52 @@ impl Host {
                 .await
                 .map_err(|error| error.to_string())?;
             if changed {
-                host.revoke_sessions(|principal| {
-                    matches!(principal, Principal::AuthenticatedPeer(id) if id == &peer_id)
-                });
-                let _ = host.revoked_peers.send(peer_id.clone());
+                host.fence_revoked_peer(&peer_id);
             }
             host.clear_peer_sas(&peer_id);
             Ok(changed)
         })
         .await
         .map_err(|error| error.to_string())?
+    }
+
+    /// Trusted embedding only. Keep the durable delta and live revocations together.
+    pub async fn sync_peer_access(
+        self: &Arc<Self>,
+        mode: super::PeerAccessSync,
+        authorized: Vec<PeerId>,
+        revoked: Vec<PeerId>,
+    ) -> Result<()> {
+        if mode == super::PeerAccessSync::Delta && authorized.is_empty() && revoked.is_empty() {
+            return Ok(());
+        }
+        let host = self.clone();
+        tokio::spawn(async move {
+            let _gate = host.access_gate.lock().await;
+            if host.stop.is_cancelled() {
+                return Err("Host is closing".into());
+            }
+            let removed = host
+                .access
+                .sync_host_peer_access(host.device_grant.clone(), mode, authorized, revoked)
+                .await
+                .map_err(|error| error.to_string())?;
+            for peer in removed {
+                host.fence_revoked_peer(&peer);
+                host.clear_peer_sas(&peer);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    /// Call under access_gate, after removing the durable grant.
+    fn fence_revoked_peer(&self, peer: &PeerId) {
+        self.revoke_sessions(
+            |principal| matches!(principal, Principal::AuthenticatedPeer(id) if id == peer),
+        );
+        let _ = self.revoked_peers.send(peer.clone());
     }
 
     pub async fn prepare_access(&self, principal: String) -> Result<Pairing> {

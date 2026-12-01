@@ -184,6 +184,7 @@ pub enum Request {
         invite_id: Option<String>,
     },
     UpdateRemoteAccess(super::remote_access::RemoteAccessUpdate),
+    JoinServer(super::remote_access::JoinServer),
     PreparePeerPairing(super::PeerPairingOptions),
     ListPeerAccess,
     RevokePeerAccess {
@@ -227,6 +228,7 @@ pub enum Response {
     ComputerPermissionRequested(Result<()>),
     RemoteAccessStatus(Result<super::remote_access::RemoteAccessStatus>),
     RemoteAccessUpdated(Result<super::remote_access::RemoteAccessConfig>),
+    ServerJoined(Result<super::remote_access::JoinedServer>),
     PeerPairingInvite(Result<super::PeerPairingInvite>),
     PeerAccess(Result<Vec<super::HostPeerAccess>>),
     PeerPairingInfo(Option<maka_remote_pairing::HostPlatform>),

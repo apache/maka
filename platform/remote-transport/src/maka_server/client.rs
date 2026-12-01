@@ -1,0 +1,253 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::wire::*;
+use crate::{Result, TlsTrust, peer::validate_bearer, tls};
+use maka_remote_pairing::DeviceIdentity;
+use reqwest::{Client, Method, RequestBuilder, Response, Url, redirect::Policy};
+use serde::de::DeserializeOwned;
+use std::{collections::HashMap, fmt, time::Duration};
+
+pub struct MakaServerClient {
+    origin: Url,
+    http: Client,
+}
+
+pub(super) fn origin(input: &str) -> Result<Url> {
+    let url = Url::parse(input)?;
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err("Maka Server URL must be an HTTP(S) origin".into());
+    }
+    match url.scheme() {
+        "https" => Ok(url),
+        "http"
+            if match url.host() {
+                Some(url::Host::Domain(name)) => name == "localhost",
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            } =>
+        {
+            Ok(url)
+        }
+        _ => Err("Maka Server requires HTTPS except on loopback".into()),
+    }
+}
+
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: reqwest::StatusCode,
+    detail: Option<String>,
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Maka Server returned {}", self.status)?;
+        if let Some(detail) = &self.detail {
+            write!(f, ": {detail}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl MakaServerClient {
+    pub fn new(server_url: &str, trust: TlsTrust) -> Result<Self> {
+        let origin = origin(server_url)?;
+        let mut builder = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(5));
+        if trust != TlsTrust::System {
+            if origin.scheme() != "https" {
+                return Err("Maka Server custom TLS trust requires HTTPS".into());
+            }
+            let provider = tls::provider();
+            let policy = tls::ca_config(HashMap::from([(tls::server_name(&origin)?, trust)]));
+            let verifier = policy.server_cert_verifier(provider.clone())?;
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+            builder = builder.tls_backend_preconfigured(config);
+        }
+        Ok(Self {
+            origin,
+            http: builder.build()?,
+        })
+    }
+
+    pub fn server_url(&self) -> &str {
+        self.origin.as_str()
+    }
+
+    fn request(&self, method: Method, endpoint: &str) -> RequestBuilder {
+        self.http
+            .request(method, self.origin.join(endpoint).expect("static API path"))
+    }
+
+    async fn send(request: RequestBuilder) -> Result<Response> {
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            #[derive(serde::Deserialize)]
+            struct ErrorBody {
+                error: String,
+            }
+            let detail = response
+                .json::<ErrorBody>()
+                .await
+                .ok()
+                .map(|body| body.error);
+            return Err(ApiError { status, detail }.into());
+        }
+        Ok(response)
+    }
+
+    async fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
+        Ok(Self::send(request)
+            .await?
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)?)
+    }
+
+    pub async fn health(&self) -> Result<Health> {
+        Self::json(self.request(Method::GET, "/api/v1/health")).await
+    }
+
+    pub async fn invite(&self, token: &str, request: &InviteRequest) -> Result<Invite> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/invites")
+                .bearer_auth(token)
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn join_host(
+        &self,
+        token: &str,
+        identity: &DeviceIdentity,
+        root_id: RegisteredRootId,
+        display_name: String,
+    ) -> Result<HostJoined> {
+        validate_bearer(token)?;
+        let request = host_join_request(token, identity, root_id, display_name)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/hosts/join")
+                .bearer_auth(token)
+                .json(&request),
+        )
+        .await
+    }
+
+    pub async fn join_device(
+        &self,
+        token: &str,
+        identity: &DeviceIdentity,
+        display_name: String,
+    ) -> Result<DeviceJoined> {
+        validate_bearer(token)?;
+        let request = DeviceJoinRequest {
+            peer_id: identity.public_key().to_string().try_into()?,
+            display_name,
+            proof: Enrollment::Device.proof(identity, token),
+        };
+        Self::json(
+            self.request(Method::POST, "/api/v1/devices/join")
+                .bearer_auth(token)
+                .json(&request),
+        )
+        .await
+    }
+
+    pub async fn heartbeat(&self, token: &str, request: &HeartbeatRequest) -> Result<Heartbeat> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/hosts/heartbeat")
+                .bearer_auth(token)
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn directory(&self, token: &str) -> Result<ServerDirectorySnapshot> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::GET, "/api/v1/directory")
+                .bearer_auth(token),
+        )
+        .await
+    }
+
+    pub async fn revoke(&self, token: &str, peer_id: ServerPeerId) -> Result<Revoked> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/devices/revoke")
+                .bearer_auth(token)
+                .json(&RevokeDeviceRequest { peer_id }),
+        )
+        .await
+    }
+
+    pub async fn revoke_host(&self, token: &str, root_id: RegisteredRootId) -> Result<Revoked> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/hosts/revoke")
+                .bearer_auth(token)
+                .json(&RevokeHostRequest { root_id }),
+        )
+        .await
+    }
+
+    pub async fn notify(&self, token: &str, notification: &Notification) -> Result<()> {
+        validate_bearer(token)?;
+        Self::send(
+            self.request(Method::POST, "/api/v1/notify")
+                .bearer_auth(token)
+                .json(notification),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+pub(super) fn host_join_request(
+    token: &str,
+    identity: &DeviceIdentity,
+    root_id: RegisteredRootId,
+    display_name: String,
+) -> Result<HostJoinRequest> {
+    Ok(HostJoinRequest {
+        peer_id: identity.public_key().to_string().try_into()?,
+        proof: Enrollment::Host(&root_id).proof(identity, token),
+        root_id,
+        display_name,
+    })
+}

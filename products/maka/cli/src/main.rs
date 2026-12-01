@@ -37,6 +37,7 @@ mod relay;
 mod run;
 mod sandbox;
 mod serve;
+mod server;
 mod signals;
 mod startup;
 #[cfg(target_os = "macos")]
