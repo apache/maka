@@ -3477,6 +3477,62 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     fixture.finish().await;
 }
 
+async fn desktop_copies_individual_bot_reply_blocks() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let bot = mutate(&client, "openBot", json!({})).await;
+    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let backend = json!({"kind":"model", "connectionId":fixture.selection["connectionId"], "modelId":fixture.selection["modelId"]});
+    mutate(&client, "send", json!({"sessionId":fixture.session, "backend":backend, "message":"Show a function and a shell command."})).await;
+    let code = "def greet():\n    return 'Hello'";
+    let command = "printf 'hello'\nprintf 'world'";
+    let markdown = format!(
+        "Function:\n\n~~~python\n{code}\n~~~\n\nCommand:\n\n~~~\n{command}\n~~~\n\nEnd of examples."
+    );
+    fixture
+        .next_request()
+        .await
+        .tool_call(
+            "SendUser",
+            json!({"messageId":"block-examples", "messages":[{"text":markdown}]}),
+        )
+        .await;
+    fixture
+        .next_request()
+        .await
+        .tool_call("sleep", json!({}))
+        .await;
+    fixture.idle(&client, &fixture.session).await;
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1180),
+            nsh_terminal::DevicePixels(900),
+        ),
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    let mut buttons = desktop
+        .until("each fenced block should have a copy button", || {
+            let buttons = desktop.controls("Copy code block");
+            (buttons.len() == 2).then_some(buttons)
+        })
+        .await;
+    buttons.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+    desktop.artifact("bot-block-copy");
+    for (button, expected) in buttons.iter().zip([code, command]) {
+        assert_eq!(
+            desktop
+                .copy_at("fenced block was not copied", button.center())
+                .await,
+            expected
+        );
+    }
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn desktop_markdown_toc_loads_an_older_bot_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
@@ -4144,6 +4200,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_workspace_stage_inspector_worktrees_and_fullscreen_review",
     "desktop_renders_provider_citation_markers_as_clean_inline_chips",
     "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings",
+    "desktop_copies_individual_bot_reply_blocks",
     "desktop_markdown_toc_loads_an_older_bot_reply",
     "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline",
 ];
@@ -4222,6 +4279,9 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings" => {
             runtime.block_on(desktop_markdown_toc_follows_active_turn_and_jumps_to_headings())
+        }
+        "desktop_copies_individual_bot_reply_blocks" => {
+            runtime.block_on(desktop_copies_individual_bot_reply_blocks())
         }
         "desktop_markdown_toc_loads_an_older_bot_reply" => {
             runtime.block_on(desktop_markdown_toc_loads_an_older_bot_reply())
