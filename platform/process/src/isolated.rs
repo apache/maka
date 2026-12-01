@@ -605,16 +605,9 @@ impl TaskOwner {
                 .into();
                 fchmod(&resource_fd, Mode::RWXU)?;
                 evidence::check_directory(&resource_fd, true)?;
+                mkdirat(&resource_fd, "owner", Mode::RWXU)?;
                 let path = namespace.join(&name);
-                for child in [
-                    "workspace",
-                    "baseline",
-                    "home",
-                    "tmp",
-                    "owner",
-                    "launch",
-                    "inputs",
-                ] {
+                for child in ["workspace", "baseline", "home", "tmp", "launch", "inputs"] {
                     std::fs::create_dir_all(path.join(child))?;
                 }
                 for directory in INITIAL_HOME_DIRECTORIES {
