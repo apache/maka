@@ -4539,15 +4539,20 @@ mod tests {
             bounds(&app, "text:88%"),
             bounds(&app, "text:2h"),
         );
-        assert!(near(group.origin.y, reset_2h.origin.y, 1.5));
-        assert!(
-            group.origin.x < five_h.origin.x
-                && five_h.origin.x < pct_88.origin.x
-                && pct_88.origin.x < reset_2h.origin.x
-        );
+        assert!(group.origin.y < five_h.origin.y);
+        assert!(near(group.origin.x, five_h.origin.x, 1.5));
+        assert!(near(five_h.origin.y, reset_2h.origin.y, 1.5));
+        assert!(five_h.origin.x < pct_88.origin.x && pct_88.origin.x < reset_2h.origin.x);
         assert!(near(
             bounds(&app, "text:Weekly").origin.x,
             five_h.origin.x,
+            1.5
+        ));
+        let long_label = bounds(&app, "text:/^Enterprise Team/");
+        assert!(long_label.size.width.0 <= 141.0);
+        assert!(near(
+            bounds(&app, "text:75%").origin.x,
+            pct_88.origin.x,
             1.5
         ));
         assert!(near(
@@ -4560,6 +4565,7 @@ mod tests {
             reset_2h.right(),
             2.0
         ));
+        assert!(near(bounds(&app, "text:$5").right(), reset_2h.right(), 2.0));
 
         // SettingsRow / SettingsSwitch: top-aligned leading, flush no-leading Switch, click-through & preserved controls.
         let provider = bounds(&app, "text:Provider");

@@ -29,6 +29,7 @@ export const HOUR_SECONDS = 3_600;
 export const DAY_SECONDS = 86_400;
 export const WEEK_SECONDS = 7 * DAY_SECONDS;
 export const USAGE_BAR_MAX_WIDTH = 180;
+const TABLE_GRID_COLUMNS = `140px ${USAGE_BAR_MAX_WIDTH}px 44px 64px`;
 
 const defaultBalanceFormat = (v: number) => String(Math.round(v * 100) / 100);
 
@@ -118,25 +119,27 @@ export function describeUsageLayout(
     return { kind: 'metric', limit, group };
   });
 
-  const groupedInline =
-    mode === 'table' && rows.some((r) => r.kind === 'metric' && r.group !== null);
-  const bar = mode === 'compact' ? 'minmax(48px, 1fr)' : `minmax(48px, ${USAGE_BAR_MAX_WIDTH}px)`;
+  if (mode === 'table') {
+    return {
+      hasResetColumn: true,
+      gridTemplateColumns: TABLE_GRID_COLUMNS,
+      disabledSpan: 3,
+      rows,
+    };
+  }
+
   const columns = !hasWindow
-    ? groupedInline
-      ? ['minmax(0, max-content)', 'max-content', 'minmax(max-content, 1fr)']
-      : ['minmax(0, 1fr)', 'max-content']
+    ? ['minmax(0, 1fr)', 'max-content']
     : [
-        ...(groupedInline ? ['minmax(0, max-content)', 'max-content'] : ['minmax(0, max-content)']),
-        bar,
+        'minmax(0, max-content)',
+        'minmax(48px, 1fr)',
         'max-content',
         ...(hasResetColumn ? ['max-content'] : []),
       ];
   return {
-    hasWindow,
     hasResetColumn,
-    groupedInline,
     gridTemplateColumns: columns.join(' '),
-    disabledSpan: columns.length - (groupedInline ? 2 : 1),
+    disabledSpan: columns.length - 1,
     rows,
   };
 }

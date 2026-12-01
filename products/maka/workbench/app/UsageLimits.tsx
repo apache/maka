@@ -292,7 +292,7 @@ function UsageQuantityRow(props: { quantity: () => UsageQuantity | null; interac
 
 export function UsageLimitsList(props: {
   limits: () => UsageLimit[];
-  /** `compact` places group names on sub-header rows for narrow popovers; ignored in terminal mode. */
+  /** `compact` uses fluid tracks for narrow popovers; ignored in terminal mode. */
   layout?: UsageLayoutMode;
 }) {
   if (platform.idiom === 'terminal') {
@@ -360,7 +360,6 @@ export function UsageLimitsList(props: {
         style={{
           width: '100%',
           minWidth: 0,
-          maxWidth: mode() === 'table' && !layout().hasWindow ? 360 : undefined,
           display: 'grid',
           gridTemplateColumns: layout().gridTemplateColumns,
           columnGap: columnGap(),
@@ -375,6 +374,11 @@ export function UsageLimitsList(props: {
               const r = entry();
               return r.kind === 'summary' ? r.limit : null;
             };
+            const summaryLabel = () =>
+              summary()?.label ||
+              (summary()?.kind === 'balance' ? tr('Balance') : tr('Usage limit'));
+            const summaryValue = () => (summary() ? formatSummaryValue(summary()!) : '');
+            const summaryColor = () => (summary()?.kind === 'balance' ? C.secondary : C.muted);
             const metric = () => {
               const r = entry();
               return r.kind === 'metric' ? r : null;
@@ -392,7 +396,7 @@ export function UsageLimitsList(props: {
 
             return (
               <>
-                <If when={mode() === 'compact' && group() === 'head'}>
+                <If when={group() === 'head'}>
                   <Text
                     style={[
                       {
@@ -408,64 +412,69 @@ export function UsageLimitsList(props: {
                   </Text>
                 </If>
                 <If when={summary() !== null}>
-                  <View
-                    style={{
-                      gridColumn: '1 / -1',
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: columnGap(),
-                      minWidth: 0,
-                    }}
+                  <If
+                    when={mode() === 'table'}
+                    else={
+                      <View
+                        style={{
+                          gridColumn: '1 / -1',
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: columnGap(),
+                          minWidth: 0,
+                        }}
+                      >
+                        <Text style={[{ ...secondaryCaption(), flexShrink: 1 }, truncate]}>
+                          {summaryLabel()}
+                        </Text>
+                        <Text
+                          style={[
+                            {
+                              ...numericRight,
+                              color: summaryColor(),
+                              flexShrink: 0,
+                            },
+                            singleLine,
+                          ]}
+                        >
+                          {summaryValue()}
+                        </Text>
+                      </View>
+                    }
                   >
-                    <Text style={[{ ...secondaryCaption(), flexShrink: 1 }, truncate]}>
-                      {summary()?.label ||
-                        (summary()?.kind === 'balance' ? tr('Balance') : tr('Usage limit'))}
+                    <Text style={[{ gridColumn: '1 / 3', ...secondaryCaption() }, truncate]}>
+                      {summaryLabel()}
                     </Text>
                     <Text
                       style={[
                         {
+                          gridColumn: '3 / -1',
                           ...numericRight,
-                          color: summary()?.kind === 'balance' ? C.secondary : C.muted,
-                          flexShrink: 0,
+                          color: summaryColor(),
                         },
                         singleLine,
                       ]}
                     >
-                      {summary() ? formatSummaryValue(summary()!) : ''}
+                      {summaryValue()}
                     </Text>
-                  </View>
+                  </If>
                 </If>
                 <If when={metric() !== null}>
-                  <If
-                    when={Boolean(layout().groupedInline && group() !== null)}
-                    else={
-                      <Text
-                        style={[
-                          {
-                            gridColumn: layout().groupedInline ? 'span 2' : undefined,
-                            ...captionTextStyle,
-                            color: group() !== null ? C.muted : C.secondary,
-                            maxWidth:
-                              mode() === 'compact' ? 112 : layout().groupedInline ? 260 : 220,
-                          },
-                          truncate,
-                        ]}
-                      >
-                        {group() !== null
-                          ? period()
-                          : metric()?.limit.label || period() || tr('Usage limit')}
-                      </Text>
-                    }
+                  <Text
+                    style={[
+                      {
+                        ...captionTextStyle,
+                        color: group() !== null ? C.muted : C.secondary,
+                        maxWidth: mode() === 'compact' ? 112 : undefined,
+                      },
+                      truncate,
+                    ]}
                   >
-                    <Text
-                      accessibilityElementsHidden={!heading()}
-                      style={[{ ...secondaryCaption(), maxWidth: 220 }, truncate]}
-                    >
-                      {heading()}
-                    </Text>
-                    <Text style={[mutedCaption(), singleLine]}>{period()}</Text>
-                  </If>
+                    {group() !== null
+                      ? period()
+                      : metric()?.limit.label || period() || tr('Usage limit')}
+                  </Text>
                   <If
                     when={win() !== null}
                     else={
