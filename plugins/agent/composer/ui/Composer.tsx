@@ -31,6 +31,7 @@ import type { JSX, ViewRef } from 'nsh';
 import { Button } from 'nsh/base';
 import { platform, windowSize } from 'nsh';
 import { keymap } from 'nsh';
+import { currentWindow } from 'nsh/desktop';
 import {
   DraftAttachments,
   StagedAttachments,
@@ -96,11 +97,24 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     active: props.active,
   });
   const dictation = signal<ReturnType<typeof attachDictation> | null>(null);
-  if (platform.os === 'macos' && platform.idiom !== 'terminal')
+  if (platform.os === 'macos' && platform.idiom !== 'terminal') {
     void dictationPreferences.initialize();
+    cleanup(
+      currentWindow().on('focusChange', ({ focused }) => {
+        const target = dictation();
+        if (focused && dictationPreferences.enabled() && target?.permission())
+          target.refreshPermission();
+      }),
+    );
+  }
   effect(() => {
     const target = dictation();
-    if (!dictationPreferences.enabled() && target && target.phase() !== 'idle') target.cancel();
+    if (
+      !dictationPreferences.enabled() &&
+      target &&
+      (target.phase() !== 'idle' || target.permission() !== null)
+    )
+      target.cancel();
   });
   const listening = () => !!dictation() && dictation()!.phase() !== 'idle';
   const predictionEditor = signal<{ owner: ComposerSession; node: ComposerEditor } | null>(null);
@@ -517,6 +531,33 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     return null;
   };
 
+  const microphoneStatus = (): ComposerShelfStatus | null => {
+    const state = dictation();
+    const permission = state?.permission();
+    if (!dictationPreferences.enabled() || !state || !permission) return null;
+    const request = permission === 'request';
+    return {
+      tone: 'info',
+      message: tr(
+        request ? 'dictation.permission.required' : 'dictation.error.microphone_permission_denied',
+      ),
+      action: {
+        label: tr(request ? 'Allow' : 'Open System Settings'),
+        disabled: state.authorizing(),
+        onPress: () => void state.authorize(),
+      },
+      onDismiss: state.dismissPermission,
+    };
+  };
+  const shelfStatuses = (): readonly ComposerShelfStatus[] => {
+    const rows: ComposerShelfStatus[] = [];
+    const primary = shelfStatus();
+    if (primary) rows.push(primary);
+    const mic = microphoneStatus();
+    if (mic) rows.push(mic);
+    return rows;
+  };
+
   return (
     <View
       style={{
@@ -635,16 +676,21 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       </If>
       {props.request}
       <View style={{ flexShrink: 0 }}>
-        <If when={props.session() === null && shelfStatus() !== null}>
+        <If when={props.session() === null && shelfStatuses().length > 0}>
           <ComposerShelf inset={24}>
-            <ComposerShelfRow
-              tone={shelfStatus()!.tone}
-              message={shelfStatus()!.message}
-              detail={shelfStatus()!.detail}
-              action={shelfStatus()!.action}
-              secondaryAction={shelfStatus()!.secondaryAction}
-              onDismiss={shelfStatus()!.onDismiss}
-            />
+            <Each of={shelfStatuses()} key="index">
+              {(item, index) => (
+                <ComposerShelfRow
+                  tone={item().tone}
+                  message={item().message}
+                  detail={item().detail}
+                  action={item().action}
+                  secondaryAction={item().secondaryAction}
+                  onDismiss={item().onDismiss}
+                  divided={index() + 1 < shelfStatuses().length}
+                />
+              )}
+            </Each>
           </ComposerShelf>
         </If>
         <Each of={props.session() ? [props.session()!] : []} key={(session) => session.sessionId}>
@@ -653,7 +699,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
             return (
               <View>
                 <ProjectMcp owner={owner.projectMcp} />
-                <ComposerDetails session={owner} status={shelfStatus} />
+                <ComposerDetails session={owner} statuses={shelfStatuses} />
               </View>
             );
           }}
@@ -1134,7 +1180,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                       completion.composing() ||
                       (pending() ? pending()!.sending() : !props.session()?.editable())
                     }
-                    onPress={() => void dictation()?.start()}
+                    onPress={() => dictation()?.startFromComposer()}
                     style={{
                       ...composerIconSlot,
                       borderRadius: composerIconSlot.height / 2,
