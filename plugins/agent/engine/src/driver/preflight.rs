@@ -440,6 +440,9 @@ impl Engine {
                         termination_facts(&view, terminal, None),
                         vec![],
                     ),
+                    // Without live ports, an unsettled external effect may still settle via
+                    // late facts or require restored authority; stay on CurrentAuthorityUnavailable.
+                    Action::Block(BlockerKind::ExternalEffectUnknown { .. }) => (vec![], vec![]),
                     Action::Block(reason) => {
                         source_blocker = Some(reason);
                         (vec![], vec![])
@@ -757,6 +760,64 @@ mod tests {
                 reconcile::complete_at_budget(&view, &request, now)
             ),
             Action::Terminate(Terminal::Completed)
+        ));
+    }
+
+    #[test]
+    fn portless_cancellation_settles_stopped_service_executor_with_authority_blocker() {
+        let mut view = policy_view(None);
+        let source = view.spec.input.clone();
+        view.spec.backend = BackendSpec::Executor {
+            selection: maka_agent_facts::executor::Selection {
+                executor: "service".into(),
+                settings: Default::default(),
+            },
+            descriptor: source.clone(),
+        };
+        let spec = ContentBlob::json(&view.spec).unwrap();
+        apply_policy_fact(
+            &mut view,
+            Fact::RunAdmitted {
+                spec: spec.reference().clone(),
+            },
+        );
+        let task = ExternalTaskId::new();
+        apply_policy_fact(
+            &mut view,
+            Fact::ExternalTaskPrepared {
+                task,
+                descriptor: source,
+                live_workspace: false,
+            },
+        );
+        apply_policy_fact(&mut view, Fact::ExternalTaskAdmitted { task });
+        apply_policy_fact(
+            &mut view,
+            Fact::Blocked {
+                blocker: BlockerId::new(),
+                reason: BlockerKind::CurrentAuthorityUnavailable {
+                    stage: AuthorityStage::BackendScope,
+                    diagnostic: "service executor unavailable".into(),
+                },
+            },
+        );
+        apply_policy_fact(
+            &mut view,
+            Fact::StopRequested {
+                requester: StopRequester::User,
+                diagnostic: "user_requested_stop".into(),
+            },
+        );
+        apply_policy_fact(
+            &mut view,
+            Fact::ExternalTaskCleanupObserved {
+                task,
+                cleanup: OperationCleanup::Confirmed,
+            },
+        );
+        assert!(matches!(
+            portless_reconciliation(&view, UnixMillis(1), false),
+            Action::Terminate(Terminal::Cancelled)
         ));
     }
 }

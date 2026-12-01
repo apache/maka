@@ -283,7 +283,7 @@ impl Statement for SessionLifecycle {
         vec![self.ordered.clone()]
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let (changed, notification) = if let Some((owner, _, _)) = &self.cleanup {
@@ -298,7 +298,7 @@ impl Statement for SessionLifecycle {
             (false, Notification::NONE)
         };
         Ok(Prepared {
-            value: self.cleanup,
+            value: self.cleanup.clone(),
             changed,
             notification,
         })

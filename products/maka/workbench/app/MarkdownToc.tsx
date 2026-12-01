@@ -30,6 +30,7 @@ import {
   View,
   windowSize,
   type ListRef,
+  type ViewRef,
 } from 'nsh';
 import { Button, Popover, Tooltip } from 'nsh/base';
 import { tr } from './locale';
@@ -83,6 +84,7 @@ function TocHeadingList(props: {
   readonly width: () => number;
   readonly availableHeight: () => number;
   readonly floating: boolean;
+  readonly firstRef?: (node: ViewRef) => void;
   readonly select: (item: TocHeadingItem) => void;
 }) {
   const scrollOffset = signal(0);
@@ -169,10 +171,15 @@ function TocHeadingList(props: {
           const depth = () => Math.min(3, Math.max(0, item().level - props.baseLevel()));
           return (
             <Button
+              ref={
+                props.firstRef && item().id === (props.active() ?? props.items()[0]?.id)
+                  ? props.firstRef
+                  : undefined
+              }
               accessibilityLabel={tr('Jump to section: {title}', { title: item().title })}
               selected={isActive()}
               tooltip={
-                platform.idiom === 'terminal' ? undefined : (
+                props.floating || platform.idiom === 'terminal' ? undefined : (
                   <Tooltip
                     placement="right"
                     delay={350}
@@ -238,6 +245,66 @@ function TocHeadingList(props: {
       <If when={platform.idiom !== 'terminal' && edgeFade().bottom > 0}>
         <TocFade bottom height={edgeFade().bottom} width={props.width()} surface={surface} />
       </If>
+    </View>
+  );
+}
+
+export type TurnSections = {
+  active(turnKey: string): string | null;
+  items(turnKey: string): readonly TocHeadingItem[];
+  select(turnKey: string, id: string): void;
+};
+
+export function SectionList(props: {
+  turnKey(): string;
+  sections: TurnSections;
+  close(): void;
+  firstRef?(node: ViewRef): void;
+}) {
+  const items = () => props.sections.items(props.turnKey());
+  return (
+    <TocHeadingList
+      turnKey={props.turnKey}
+      items={items}
+      firstRef={props.firstRef}
+      active={() => props.sections.active(props.turnKey())}
+      baseLevel={() => items().reduce((level, item) => Math.min(level, item.level), 6)}
+      width={() => 236}
+      availableHeight={() => windowSize().height * 0.65}
+      floating
+      select={(item) => {
+        props.close();
+        props.sections.select(props.turnKey(), item.id);
+      }}
+    />
+  );
+}
+
+export function InlineSections(props: { turnKey(): string; sections: TurnSections }) {
+  const open = signal(false);
+  return (
+    <View style={{ alignItems: 'flex-start' }}>
+      <Popover
+        open={open()}
+        onOpenChange={({ open: next }) => open.set(next)}
+        onCancel={() => open.set(false)}
+        placement="bottom"
+        align="start"
+        popupStyle={{ ...floatingStyle(), padding: 6 }}
+        trigger={
+          <Button accessibilityLabel={tr('Table of contents')} style={{ padding: 8 }}>
+            <Text style={{ ...captionTextStyle, color: C.accentText }}>
+              {tr('Table of contents')}
+            </Text>
+          </Button>
+        }
+      >
+        <SectionList
+          turnKey={props.turnKey}
+          sections={props.sections}
+          close={() => open.set(false)}
+        />
+      </Popover>
     </View>
   );
 }

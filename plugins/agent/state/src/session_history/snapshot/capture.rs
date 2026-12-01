@@ -26,7 +26,7 @@ pub(super) struct Capture(
 impl Statement for Capture {
     type Value = ContentRef;
     type Output = ContentRef;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let owner = serde_json::to_string(&self.0.owner)?;
         let original:Option<(String,String,String,u64)>=c.query_row("SELECT s.request_json,s.owner,b.content_sha256,COALESCE(b.logical_bytes,length(b.payload)) FROM agent_history_snapshots s JOIN contents b ON b.id=s.manifest_content_id WHERE s.snapshot=?",[self.1.id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,read_u64(r,3)?))).optional()?;
         if let Some((request, original_owner, digest, bytes)) = original {
@@ -363,9 +363,6 @@ impl<'a> Builder<'a> {
     }
     pub(super) fn finish(mut self, origin: Origin) -> Result<Manifest, StoreError> {
         self.flush()?;
-        if matches!(origin, Origin::Canonical { .. }) {
-            index_memory_outputs(self.c, self.id)?;
-        }
         let objects: u64 = self.c.query_row(
             "SELECT count(*) FROM agent_history_snapshot_pins WHERE snapshot=?",
             [self.id.to_string()],
@@ -383,14 +380,6 @@ impl<'a> Builder<'a> {
         manifest.validate().map_err(invalid)?;
         Ok(manifest)
     }
-}
-pub(super) fn index_memory_outputs(c: &Connection, id: SnapshotId) -> Result<(), StoreError> {
-    crate::memory::recall::register_read_classifier(c)?;
-    c.prepare_cached(
-        "INSERT INTO agent_memory_indexed_snapshots VALUES(?) ON CONFLICT DO NOTHING",
-    )?
-    .execute([id.to_string()])?;
-    Ok(())
 }
 pub(super) fn index_page(
     c: &Connection,

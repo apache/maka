@@ -374,6 +374,9 @@ impl<S: maka_event_log::writeback::Statement> maka_event_log::writeback::Stateme
         self.inner = self.inner.prepare()?;
         Ok(self)
     }
+    fn allows_optimistic_batch(&self) -> bool {
+        self.inner.allows_optimistic_batch()
+    }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         let mut retained = self.inner.retain();
         retained.push(self.admission.clone());
@@ -381,7 +384,7 @@ impl<S: maka_event_log::writeback::Statement> maka_event_log::writeback::Stateme
         retained
     }
     fn execute(
-        self,
+        &self,
         c: &rusqlite::Connection,
     ) -> Result<maka_event_log::writeback::Prepared<Self::Value>, StoreError> {
         self.admission.quiescence.validate(c)?;

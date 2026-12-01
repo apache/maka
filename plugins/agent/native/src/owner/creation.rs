@@ -93,7 +93,7 @@ impl Owner {
         configuration: F,
     ) -> Result<PreparedCreation, String>
     where
-        F: FnOnce(BindingRef) -> StoredSessionConfiguration + std::marker::Send + 'static,
+        F: Fn(BindingRef) -> StoredSessionConfiguration + std::marker::Send + 'static,
     {
         let is_room = matches!(purpose, Purpose::Room { .. });
         let (reply_format, guard, mutations) = match purpose {
@@ -242,6 +242,17 @@ where
     type Output = (Value, Option<(S::Output, Option<B::Output>)>);
     const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD || B::PREPARE_OFF_THREAD;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.creation.allows_optimistic_batch()
+            && self
+                .room
+                .as_ref()
+                .is_none_or(Statement::allows_optimistic_batch)
+            && self
+                .extra
+                .as_ref()
+                .is_none_or(|(_, statement)| statement.allows_optimistic_batch())
+    }
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         let mut retained = self.creation.retain();
         if let Some((_, extra)) = &self.extra {
@@ -263,7 +274,7 @@ where
         })
     }
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let reply_format = self.reply_format;
@@ -305,14 +316,14 @@ where
                 let mut changed = creation.changed;
                 let mut notification = creation.notification;
                 let is_room = self.room.is_some();
-                if let Some(room) = self.room {
+                if let Some(room) = &self.room {
                     let room = room.execute(connection)?;
                     changed |= room.changed;
                     notification = notification.combine(room.notification);
                 }
                 let mut registration = None;
                 let mut extra_value = None;
-                if let Some((index, extra)) = self.extra {
+                if let Some((index, extra)) = &self.extra {
                     let extra = extra.execute(connection)?;
                     changed |= extra.changed;
                     notification = notification.combine(extra.notification);
@@ -320,7 +331,7 @@ where
                         notification =
                             notification.with_topic(maka_event_log::CommitTopic::BotWatches);
                     }
-                    if let Some(index) = index {
+                    if let Some(index) = *index {
                         registration =
                             Some(bot::Registration::from_record(extra.value[index].clone())?);
                     }
@@ -358,7 +369,7 @@ where
                         success: Some(CreationCommit {
                             inner: creation.value,
                             extra: extra_value,
-                            bot: self.bot,
+                            bot: self.bot.clone(),
                             registration,
                         }),
                     },

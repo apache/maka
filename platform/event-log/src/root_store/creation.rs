@@ -103,7 +103,7 @@ impl crate::writeback::Statement for WriteCreation {
     type Value = ();
     type Output = ();
     fn execute(
-        self,
+        &self,
         connection: &SqliteConnection,
     ) -> Result<crate::writeback::Prepared<()>, StoreError> {
         {
@@ -196,7 +196,7 @@ impl crate::writeback::Statement for WriteReservation {
     type Value = ReservedCreation;
     type Output = Self::Value;
     fn execute(
-        self,
+        &self,
         connection: &SqliteConnection,
     ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
         {
@@ -206,21 +206,21 @@ impl crate::writeback::Statement for WriteReservation {
                 return Ok(prepared(previous, false));
             }
             let encoded = serde_json::to_string(&self.command)?;
-            for member in self.members {
+            for member in &self.members {
                 let visible = true;
                 let occupied: bool = connection.query_row(
                     "SELECT EXISTS(SELECT 1 FROM session_creations WHERE session_id=?)",
-                    rusqlite::params![&member],
+                    rusqlite::params![member],
                     |row| row.get(0),
                 )?;
                 if occupied {
                     return Err(StoreError::SessionConflict);
                 }
-                connection.execute("INSERT INTO session_creations(session_id,creation_id,fingerprint,command,ready,visible) VALUES(?,?,?,?,0,?)", rusqlite::params![&member, &self.id, &self.fingerprint, (member == self.id).then_some(&encoded), visible])?;
+                connection.execute("INSERT INTO session_creations(session_id,creation_id,fingerprint,command,ready,visible) VALUES(?,?,?,?,0,?)", rusqlite::params![member, &self.id, &self.fingerprint, (member == &self.id).then_some(&encoded), visible])?;
             }
             Ok(prepared(
                 ReservedCreation {
-                    command: self.command,
+                    command: self.command.clone(),
                 },
                 true,
             ))
@@ -245,11 +245,11 @@ impl crate::writeback::Statement for WritePublication {
     type Value = ();
     type Output = ();
     fn execute(
-        self,
+        &self,
         connection: &SqliteConnection,
     ) -> Result<crate::writeback::Prepared<()>, StoreError> {
         {
-            let changed = if let Some(rejection) = self.rejection {
+            let changed = if let Some(rejection) = &self.rejection {
                 connection.execute("UPDATE session_creations SET ready=2,failure=? WHERE creation_id=? AND ready=0", rusqlite::params![serde_json::to_string(&rejection)?, &self.id])?
 
                     != 0

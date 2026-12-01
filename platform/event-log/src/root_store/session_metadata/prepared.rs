@@ -102,16 +102,19 @@ impl<T: Send + 'static, S: Statement> Statement for SessionMetadataChange<T, S> 
         inputs.push(self.custody.clone());
         inputs
     }
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn prepare(mut self) -> Result<Self, StoreError> {
         self.statement = self.statement.prepare()?;
         Ok(self)
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
         self.change.validate(connection)?;
-        let (record, changed) = self.change.apply(connection)?;
+        let (record, changed) = self.change.apply_ref(connection)?;
         let domain = self.statement.execute(connection)?;
         let root = if changed {
-            Notification::METADATA.with_sessions([record.id])
+            Notification::METADATA.with_sessions([record.id.clone()])
         } else {
             Notification::NONE
         };
@@ -201,13 +204,17 @@ where
         retained
     }
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.workspace.allows_optimistic_batch() && self.guard.allows_optimistic_batch()
+    }
+
     fn prepare(mut self) -> Result<Self, StoreError> {
         self.workspace = self.workspace.prepare()?;
         self.guard = self.guard.prepare()?;
         Ok(self)
     }
 
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
         self.revision.validate(connection)?;
         let guard = self.guard.execute(connection)?;
         let workspace = self.workspace.execute(connection)?;

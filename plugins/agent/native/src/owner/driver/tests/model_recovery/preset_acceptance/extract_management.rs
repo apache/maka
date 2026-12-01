@@ -399,55 +399,6 @@ async fn extraction_management_rechecks_authorization_and_rejects_forged_evidenc
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn extraction_withholds_the_audit_after_its_proposal_source_is_hidden() -> TestResult<()> {
-    let mut rig = Rig::new()?;
-    let mut provider = Provider::start().await?;
-    let input = extraction_fixture(&mut rig, &mut provider, None).await?;
-    let client = rig.client.as_ref().unwrap();
-    let session = input["sessionId"].as_str().unwrap();
-    let owner = rig.captured.lock().unwrap().clone().unwrap();
-    let history = owner
-        .durable
-        .session_history(owner.run_owner(), session.into());
-    let original = history.latest(&history.capture().await?).await?.unwrap();
-    let reference = call(
-        client,
-        "agent",
-        "memorySource",
-        json!({
-            "sessionId":session, "sequence":original.admission_sequence, "itemIndex":0,
-            "start":0, "end":FACT.len(), "quote":FACT
-        }),
-    )
-    .await?;
-    let saved = call(client, "agent", "reconcileMemories", json!({
-        "scope":input["scope"], "writes":[{"edit":{"kind":"create","body":FACT},"evidence":reference}]
-    })).await?;
-    let record = &saved["results"][0];
-    assert_eq!(record["kind"], "created");
-    {
-        let response = call(client, "agent", "extractMemories", input.clone());
-        tokio::pin!(response);
-        let (request, answer) = tokio::select! {
-            result = &mut response => return Err(format!("missing proposal: {result:?}").into()),
-            request = provider.next() => request?,
-        };
-        assert!(text_messages(&request).contains(FACT));
-        let deleted = call(client, "agent", "changeMemory", json!({
-            "scope":input["scope"], "edit":{"kind":"delete","id":record["id"],"expectedRevision":record["revision"]}
-        })).await?;
-        assert_eq!(deleted["kind"], "deleted");
-        answer.reply_text(proposal(FACT));
-        tokio::select! {
-            result = &mut response => assert!(result.is_err(), "{result:?}"),
-            request = provider.next() => return Err(format!("revoked source reached the auditor: {}", request?.0).into()),
-        }
-    }
-    assert!(rig.finish().await.is_empty());
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extraction_management_checks_the_prepared_request_window() -> TestResult<()> {
     fn observed(
         binding: &maka_agent_facts::execution::ModelBinding,

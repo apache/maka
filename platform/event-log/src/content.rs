@@ -39,8 +39,9 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{OptionalExtension, params};
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const ENCODING_RAW: i64 = 0;
 pub const ENCODING_ZSTD: i64 = 1;
@@ -57,6 +58,104 @@ const RECOMPRESS_MAX_BATCH_ROWS: i64 = 512;
 static DICT_V1_BYTES: &[u8] = include_bytes!("content/dict_v1.bin");
 static ENCODER_DICT_V1: OnceLock<zstd::dict::EncoderDictionary<'static>> = OnceLock::new();
 static DECODER_DICT_V1: OnceLock<zstd::dict::DecoderDictionary<'static>> = OnceLock::new();
+
+const DECODE_CACHE_SHARDS: usize = 16;
+const DECODE_CACHE_SLOTS_PER_SHARD: usize = 4;
+
+struct DecodedCacheEntry {
+    hash: u64,
+    encoding: i64,
+    compressed: Arc<[u8]>,
+    decoded: Arc<[u8]>,
+}
+
+struct DecodedCacheShard {
+    entries: [Option<DecodedCacheEntry>; DECODE_CACHE_SLOTS_PER_SHARD],
+    next_evict: usize,
+}
+
+impl DecodedCacheShard {
+    const fn new() -> Self {
+        Self {
+            entries: [const { None }; DECODE_CACHE_SLOTS_PER_SHARD],
+            next_evict: 0,
+        }
+    }
+}
+
+static DECODE_CACHE: OnceLock<[Mutex<DecodedCacheShard>; DECODE_CACHE_SHARDS]> = OnceLock::new();
+
+fn decode_cache() -> &'static [Mutex<DecodedCacheShard>; DECODE_CACHE_SHARDS] {
+    DECODE_CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::new(DecodedCacheShard::new())))
+}
+
+fn payload_cache_hash(encoding: i64, payload: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    encoding.hash(&mut hasher);
+    payload.len().hash(&mut hasher);
+    // Hash head, middle, and tail samples for O(1) shard/tag lookup; hits always
+    // verify exact byte equality against the stored compressed payload.
+    const SAMPLE: usize = 64;
+    if payload.len() <= SAMPLE * 3 {
+        payload.hash(&mut hasher);
+    } else {
+        let mid = (payload.len() - SAMPLE) / 2;
+        payload[..SAMPLE].hash(&mut hasher);
+        payload[mid..mid + SAMPLE].hash(&mut hasher);
+        payload[payload.len() - SAMPLE..].hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Pure memoized decode for single-frame compressed blobs up to SEEKABLE_FRAME_BYTES.
+/// Cache hits require exact (encoding, compressed_payload) byte equality so corrupt
+/// or distinct rows can never alias across databases.
+fn decode_single_frame_cached(
+    payload: &[u8],
+    encoding: i64,
+    expected_len: Option<usize>,
+) -> Result<Arc<[u8]>, StoreError> {
+    if !matches!(encoding, ENCODING_ZSTD | ENCODING_ZSTD_DICT_V1)
+        || expected_len.is_some_and(|n| n > SEEKABLE_FRAME_BYTES)
+        || payload.len() > SEEKABLE_FRAME_BYTES
+    {
+        return Ok(Arc::from(decode_payload(payload, encoding, expected_len)?));
+    }
+    let hash = payload_cache_hash(encoding, payload);
+    let shard = &decode_cache()[(hash as usize) & (DECODE_CACHE_SHARDS - 1)];
+    {
+        let guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in guard.entries.iter().flatten() {
+            if slot.hash == hash
+                && slot.encoding == encoding
+                && slot.compressed.as_ref() == payload
+                && expected_len.is_none_or(|n| slot.decoded.len() == n)
+            {
+                return Ok(Arc::clone(&slot.decoded));
+            }
+        }
+    }
+    let decoded = decode_payload(payload, encoding, expected_len)?;
+    let decoded: Arc<[u8]> = Arc::from(decoded);
+    if decoded.len() <= SEEKABLE_FRAME_BYTES {
+        let entry = DecodedCacheEntry {
+            hash,
+            encoding,
+            compressed: Arc::from(payload),
+            decoded: Arc::clone(&decoded),
+        };
+        let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.entries.iter().flatten().find(|slot| {
+            slot.hash == hash && slot.encoding == encoding && slot.compressed.as_ref() == payload
+        }) {
+            return Ok(Arc::clone(&existing.decoded));
+        }
+        let idx = guard.next_evict;
+        guard.entries[idx] = Some(entry);
+        guard.next_evict = (idx + 1) % DECODE_CACHE_SLOTS_PER_SHARD;
+    }
+    Ok(decoded)
+}
 
 fn encoder_dict_v1() -> &'static zstd::dict::EncoderDictionary<'static> {
     ENCODER_DICT_V1.get_or_init(|| zstd::dict::EncoderDictionary::copy(DICT_V1_BYTES, ZSTD_LEVEL))
@@ -952,8 +1051,20 @@ pub fn read(
         )?
         .query_row([digest], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
-    row.map(|(payload, encoding, logical_bytes)| decode(payload, encoding, logical_bytes))
-        .transpose()
+    row.map(|(payload, encoding, logical_bytes)| match encoding {
+        ENCODING_ZSTD | ENCODING_ZSTD_DICT_V1 => {
+            let expected = logical_bytes
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    StoreError::InvalidTransition(
+                        "compressed content row missing valid logical_bytes".into(),
+                    )
+                })?;
+            Ok(decode_single_frame_cached(&payload, encoding, Some(expected))?.to_vec())
+        }
+        _ => decode(payload, encoding, logical_bytes),
+    })
+    .transpose()
 }
 
 /// Random-access streaming reader over an `ENCODING_ZSTD_SEEKABLE` SQLite Blob.
@@ -1089,7 +1200,7 @@ impl Seek for SeekableZstdReader<'_> {
 ///   (`encoding = 2`, `> 64 KiB`).
 pub enum ContentReader<'c> {
     Raw(rusqlite::blob::Blob<'c>),
-    Decoded(Cursor<Vec<u8>>),
+    Decoded(Cursor<Arc<[u8]>>),
     Seekable(SeekableZstdReader<'c>),
 }
 
@@ -1164,7 +1275,14 @@ pub fn open_by_id<'c>(
             let bytes = payload.ok_or_else(|| {
                 StoreError::InvalidTransition("compressed content row payload is missing".into())
             })?;
-            let decoded = decode(bytes, encoding, logical_bytes)?;
+            let expected = logical_bytes
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    StoreError::InvalidTransition(
+                        "compressed content row missing valid logical_bytes".into(),
+                    )
+                })?;
+            let decoded = decode_single_frame_cached(&bytes, encoding, Some(expected))?;
             Ok(ContentReader::Decoded(Cursor::new(decoded)))
         }
         ENCODING_ZSTD_SEEKABLE => {
@@ -2555,5 +2673,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoded, sample);
+    }
+
+    #[test]
+    fn decoded_content_cache_roundtrips_chunks_and_fails_closed_on_corruption() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE contents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content_sha256 TEXT NOT NULL UNIQUE,
+                payload BLOB NOT NULL,
+                encoding INTEGER NOT NULL DEFAULT 0,
+                logical_bytes INTEGER
+            );",
+        )
+        .unwrap();
+
+        // 1. ENCODING_ZSTD (~20 KiB) chunked reads reuse cached Arc<[u8]> and match exact bytes.
+        let mut zstd_plain = Vec::with_capacity(20 * 1024);
+        for i in 0..512u32 {
+            zstd_plain.extend_from_slice(
+                format!(
+                    "zstd-cache-line-{i:04}-payload-data
+"
+                )
+                .as_bytes(),
+            );
+        }
+        let zstd_enc = encode(&zstd_plain).unwrap();
+        assert_eq!(zstd_enc.encoding, ENCODING_ZSTD);
+        let zstd_digest = sha256_ref(&zstd_plain);
+        conn.execute(
+            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes) VALUES(1, ?1, ?2, ?3, ?4)",
+            params![zstd_digest, zstd_enc.payload.as_ref(), zstd_enc.encoding, zstd_enc.logical_bytes],
+        )
+        .unwrap();
+
+        // 2. ENCODING_ZSTD_DICT_V1 (~1 KiB JSON) also round-trips cleanly.
+        let dict_plain = br#"{"schemaVersion":1,"id":"11111111-2222-4333-8444-555555555555","run":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","revision":7,"at":1700000001234,"fact":{"kind":"local_tool_returned","tool":{"attempt":"99999999-8888-4777-8666-555555555555","call":"call_7"},"settlement":"returned","result":{"digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","bytes":512},"isError":false,"cellObservation":null}}"#;
+        let dict_enc = encode(dict_plain).unwrap();
+        assert_eq!(dict_enc.encoding, ENCODING_ZSTD_DICT_V1);
+        let dict_digest = sha256_ref(dict_plain);
+        conn.execute(
+            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes) VALUES(2, ?1, ?2, ?3, ?4)",
+            params![dict_digest, dict_enc.payload.as_ref(), dict_enc.encoding, dict_enc.logical_bytes],
+        )
+        .unwrap();
+
+        // Read all of row 1 in 4 KiB chunks twice (first populates cache, second hits cache).
+        for _ in 0..2 {
+            let mut assembled = Vec::new();
+            let mut off = 0u64;
+            while off < zstd_plain.len() as u64 {
+                let chunk = read_range_by_id(&conn, 1, off, 4096).unwrap();
+                assert!(!chunk.is_empty());
+                off += chunk.len() as u64;
+                assembled.extend_from_slice(&chunk);
+            }
+            assert_eq!(assembled, zstd_plain);
+            assert_eq!(read(&conn, &zstd_digest).unwrap().unwrap(), zstd_plain);
+            assert_eq!(read(&conn, &dict_digest).unwrap().unwrap(), dict_plain);
+        }
+
+        // 3. Corrupting logical_bytes or payload must fail closed (never serve cached bytes).
+        conn.execute(
+            "UPDATE contents SET logical_bytes = logical_bytes + 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        assert!(
+            open_by_id(&conn, 1).is_err(),
+            "corrupt logical_bytes must fail closed instead of returning cached decoded bytes"
+        );
+        conn.execute(
+            "UPDATE contents SET logical_bytes = ?1, payload = X'deadbeef' WHERE id = 1",
+            params![zstd_enc.logical_bytes],
+        )
+        .unwrap();
+        assert!(
+            open_by_id(&conn, 1).is_err(),
+            "corrupt compressed payload must fail closed instead of returning cached decoded bytes"
+        );
     }
 }

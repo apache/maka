@@ -160,7 +160,7 @@ enum ReceiptFailure {
 impl Statement for ReceiptFailure {
     type Value = ();
     type Output = ();
-    fn execute(self, db: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+    fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
         db.execute_batch(match self {
             Self::Enable => "CREATE TRIGGER reject_restore BEFORE UPDATE OF result_json ON checkpoint_workspace_restores BEGIN SELECT RAISE(ABORT,'reject restore receipt'); END;",
             Self::Disable => "DROP TRIGGER reject_restore;",

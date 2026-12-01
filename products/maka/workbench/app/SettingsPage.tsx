@@ -21,6 +21,7 @@ import {
   Canvas,
   cleanup,
   context,
+  effect,
   platform,
   Scroll,
   signal,
@@ -46,9 +47,12 @@ import {
   lineWidth,
   menuDetailTextStyle,
   menuRowStyle,
+  quietActiveStyle,
   quietFocusStyle,
+  quietHoverStyle,
   radius,
   raisedShadow,
+  textTooltip,
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
@@ -187,6 +191,7 @@ export function SettingsLede(props: { children: string }) {
 export function SettingsSection(props: {
   title?: string;
   titleTag?: string;
+  subtitle?: string;
   description?: JSX.Element;
   trailing?: JSX.Element;
   note?: string;
@@ -196,43 +201,74 @@ export function SettingsSection(props: {
 }) {
   return (
     <View style={{ gap: terminal ? 0 : 8 }}>
-      <If when={props.title || props.trailing}>
+      <If when={props.title || props.titleTag || props.subtitle || props.trailing}>
         <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
+            flexWrap: 'wrap',
             gap: 8,
             minHeight: terminal ? 16 : 28,
             paddingLeft: inset,
           }}
         >
           <View
-            style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+            style={{
+              flex: 1,
+              minWidth: props.subtitle ? 120 : 0,
+              gap: terminal ? 0 : 2,
+            }}
           >
-            <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.secondary }}>
-              {props.title ?? ''}
-            </Text>
-            <If when={props.titleTag}>
-              <View
-                style={{
-                  backgroundColor: C.raised,
-                  borderRadius: 4,
-                  paddingHorizontal: 6,
-                  flexShrink: 1,
-                }}
-              >
+            <If when={props.title || props.titleTag}>
+              <View style={{ minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Text
-                  style={[
-                    { ...captionTextStyle, color: C.secondary },
-                    { numberOfLines: 1, textOverflow: 'ellipsis' },
-                  ]}
+                  style={{
+                    ...captionTextStyle,
+                    lineHeight: terminal ? 16 : 20,
+                    fontWeight: '600',
+                    color: C.secondary,
+                  }}
                 >
-                  {props.titleTag}
+                  {props.title ?? ''}
                 </Text>
+                <If when={props.titleTag}>
+                  <View
+                    style={{
+                      backgroundColor: C.raised,
+                      borderRadius: 4,
+                      paddingHorizontal: 6,
+                      flexShrink: 1,
+                    }}
+                  >
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.secondary },
+                        { numberOfLines: 1, textOverflow: 'ellipsis' },
+                      ]}
+                    >
+                      {props.titleTag}
+                    </Text>
+                  </View>
+                </If>
               </View>
             </If>
+            <If when={props.subtitle}>
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  lineHeight: terminal ? 16 : 18,
+                  color: C.muted,
+                }}
+              >
+                {props.subtitle}
+              </Text>
+            </If>
           </View>
-          {props.trailing}
+          <If when={props.trailing}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              {props.trailing}
+            </View>
+          </If>
         </View>
       </If>
       {props.description}
@@ -748,6 +784,7 @@ export function SettingsSearch(props: {
   composing?(value: boolean): void;
   ref?: (node: InputRef) => void;
   onSubmit?(): void;
+  contained?: boolean;
 }) {
   return (
     <Input
@@ -764,9 +801,10 @@ export function SettingsSearch(props: {
       autoCorrect={false}
       style={{
         ...fieldStyle(),
-        backgroundColor: C.background,
-        height: terminal ? 16 : 32,
+        backgroundColor: props.contained ? C.panel : C.background,
+        height: terminal ? 16 : props.contained ? 28 : 32,
         paddingHorizontal: inset,
+        ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
       }}
       focusStyle={{ borderColor: C.accent }}
     />
@@ -783,20 +821,56 @@ export function SettingsInput(props: {
   change(value: string): void;
   /** The value typed is done: Return, or the focus left the field. */
   commit?(): void;
+  /** Return pressed in the field (does not run on blur). */
+  onSubmit?(): void;
   placeholder?: string;
   masked?: boolean;
   readonly?: boolean;
   disabled?: boolean;
   autoFocus?: boolean;
   error?: string;
+  note?: string;
+  action?: {
+    label: string;
+    accessibilityLabel?: string;
+    disabled?: boolean;
+    onPress(): void;
+  };
 }) {
-  const focus = draftFieldFocus(() => !props.readonly && !props.disabled);
+  const revealed = signal(false);
+  const focused = signal(false);
+  const focus = draftFieldFocus(
+    () => !props.readonly && !props.disabled,
+    () => {
+      if (props.masked) focused.set(true);
+    },
+  );
+  let input: InputRef | undefined;
+  effect(() => {
+    const masked = Boolean(props.masked);
+    if (!masked) focused.set(false);
+    if (!masked || props.disabled || (!props.value && !focused())) revealed.set(false);
+  });
+  const isMasked = () => Boolean(props.masked) && !revealed();
+  const toggleLabel = () =>
+    revealed()
+      ? tr('Hide {label}', { label: props.label })
+      : tr('Reveal {label}', { label: props.label });
+  const submit = () => {
+    if (props.disabled || props.readonly) return;
+    props.commit?.();
+    props.onSubmit?.();
+  };
   return (
     <View
       style={{
         ...rowStyle,
         flexDirection: props.stacked ? 'column' : 'row',
-        alignItems: props.stacked ? 'stretch' : props.error ? 'flex-start' : 'center',
+        alignItems: props.stacked
+          ? 'stretch'
+          : props.error || props.note || props.action
+            ? 'flex-start'
+            : 'center',
       }}
     >
       <RowLine />
@@ -819,24 +893,144 @@ export function SettingsInput(props: {
           gap: 4,
         }}
       >
-        <Input
-          {...focus}
-          accessibilityLabel={props.label}
-          autoFocus={props.autoFocus}
-          value={props.value}
-          placeholder={props.placeholder}
-          onChange={({ value }) => props.change(value)}
-          onSubmit={props.commit && (() => props.commit?.())}
-          onBlur={props.commit && (() => props.commit?.())}
-          masked={props.masked}
-          readonly={props.readonly || props.disabled}
-          autoCapitalize="none"
-          autoCorrect={false}
-          style={{ ...fieldStyle(props.disabled, !!props.error), height: terminal ? 16 : 28 }}
-          focusStyle={{ borderColor: C.accent }}
-        />
+        <If
+          when={props.masked}
+          else={
+            <Input
+              {...focus}
+              ref={(node) => {
+                focus.ref?.(node);
+                input = node;
+              }}
+              accessibilityLabel={props.label}
+              autoFocus={props.autoFocus}
+              value={props.value}
+              placeholder={props.placeholder}
+              onChange={({ value }) => props.change(value)}
+              onSubmit={props.onSubmit || props.commit ? submit : undefined}
+              onBlur={props.commit && (() => props.commit?.())}
+              readonly={props.readonly || props.disabled}
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={{ ...fieldStyle(props.disabled, !!props.error), height: terminal ? 16 : 28 }}
+              focusStyle={{ borderColor: C.accent }}
+            />
+          }
+        >
+          <View
+            style={
+              terminal
+                ? { flexDirection: 'row', alignItems: 'center', gap: 8 }
+                : {
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    height: 28,
+                    paddingRight: 2,
+                    backgroundColor: C.panel,
+                    borderWidth: lineWidth(),
+                    borderColor: props.error ? C.danger : focused() ? C.accent : C.line,
+                    borderRadius: inputBorderRadius(),
+                    ...raisedShadow(),
+                  }
+            }
+          >
+            <Input
+              {...focus}
+              ref={(node) => {
+                focus.ref?.(node);
+                input = node;
+              }}
+              accessibilityLabel={props.label}
+              autoFocus={props.autoFocus}
+              value={props.value}
+              placeholder={props.placeholder}
+              onChange={({ value }) => props.change(value)}
+              onSubmit={props.onSubmit || props.commit ? submit : undefined}
+              onBlur={() => {
+                focused.set(false);
+                props.commit?.();
+              }}
+              masked={isMasked()}
+              readonly={props.readonly || props.disabled}
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={
+                terminal
+                  ? {
+                      ...fieldStyle(props.disabled, !!props.error),
+                      flex: 1,
+                      minWidth: 0,
+                      height: 16,
+                    }
+                  : {
+                      ...inputTextStyle,
+                      color: props.disabled ? C.muted : C.text,
+                      placeholderColor: C.muted,
+                      flex: 1,
+                      minWidth: 0,
+                      alignSelf: 'stretch',
+                      paddingLeft: 10,
+                      paddingRight: 4,
+                      paddingVertical: 0,
+                    }
+              }
+              focusStyle={terminal ? { borderColor: C.accent } : undefined}
+            />
+            <Button
+              accessibilityLabel={toggleLabel()}
+              tooltip={textTooltip(toggleLabel)}
+              selected={revealed()}
+              disabled={props.disabled}
+              onPress={() => revealed.set(!revealed())}
+              style={
+                terminal
+                  ? {
+                      height: 16,
+                      paddingHorizontal: 4,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }
+                  : {
+                      width: 24,
+                      height: 22,
+                      borderRadius: radius(6),
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }
+              }
+              hoverStyle={terminal ? { backgroundColor: C.raised } : quietHoverStyle()}
+              activeStyle={terminal ? { backgroundColor: C.pressed } : quietActiveStyle()}
+              focusStyle={quietFocusStyle()}
+              disabledStyle={controlDisabledStyle}
+            >
+              <Icon
+                name={revealed() ? 'eyeOff' : 'eye'}
+                color={revealed() ? C.text : C.muted}
+                size={14}
+              />
+            </Button>
+          </View>
+        </If>
         <If when={props.error}>
           <Text style={{ ...captionTextStyle, color: C.danger }}>{props.error}</Text>
+        </If>
+        <If when={!props.error && props.note}>
+          <Text style={{ ...captionTextStyle, color: C.muted }}>{props.note}</Text>
+        </If>
+        <If when={!props.error && props.action}>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <SettingsButton
+              label={props.action!.label}
+              accessibilityLabel={props.action!.accessibilityLabel}
+              disabled={props.action!.disabled}
+              onPress={() => {
+                props.action!.onPress();
+                input?.focus();
+              }}
+            />
+          </View>
         </If>
       </View>
     </View>
@@ -969,6 +1163,9 @@ export function SettingsButton(props: {
         if (props.autoFocus) node.focus();
       }}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
+      tooltip={
+        props.iconOnly ? textTooltip(() => props.accessibilityLabel ?? props.label) : undefined
+      }
       disabled={props.disabled}
       selected={props.selected}
       onPress={props.onPress}

@@ -58,18 +58,21 @@ const COMPACT_POPOVER_WIDTH = 220;
 export function tocLayoutMode(input: {
   readonly listWidth: number;
   readonly railInset: number;
+  readonly leftRailInset?: number;
   readonly terminal: boolean;
 }): TocLayoutMode {
   const { listWidth, railInset, terminal } = input;
   if (listWidth <= 0) return { kind: 'hidden' };
   const contentWidth = Math.max(0, listWidth - railInset * 2);
   const readingColumnLeft = railInset + Math.max(0, (contentWidth - READING_COLUMN_MAX_WIDTH) / 2);
-  if (readingColumnLeft >= DOCKED_MIN_MARGIN) {
+  const leftRail = input.leftRailInset ?? 0;
+  const dockedRoom = readingColumnLeft - leftRail;
+  if (dockedRoom >= DOCKED_MIN_MARGIN) {
     const width = Math.min(
       DOCKED_MAX_WIDTH,
-      Math.floor(readingColumnLeft - DOCKED_EDGE_INSET - DOCKED_COLUMN_GAP),
+      Math.floor(dockedRoom - DOCKED_EDGE_INSET - DOCKED_COLUMN_GAP),
     );
-    return { kind: 'docked', width, left: DOCKED_EDGE_INSET };
+    return { kind: 'docked', width, left: leftRail + DOCKED_EDGE_INSET };
   }
   if (!terminal && readingColumnLeft >= COMPACT_MIN_MARGIN) {
     const railLeft = Math.max(

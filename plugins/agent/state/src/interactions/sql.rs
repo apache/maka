@@ -455,9 +455,9 @@ pub(super) fn answer(
             Some(Head::from(&view)),
             &[change],
             crate::sql::AppendMaterial {
-                contents: vec![],
+                contents: &[],
                 artifacts: &crate::artifacts::ArtifactBatch::default(),
-                precomputed_facts: Vec::new(),
+                precomputed_facts: &[],
             },
             &Mode::Control,
             None,

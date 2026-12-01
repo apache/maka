@@ -2301,6 +2301,25 @@ mod tests {
         );
     }
 
+    fn press_all(app: &mut nsh_testing::Headless, seq: &str) {
+        for s in seq.split('|') {
+            if let Some(q) = s.strip_prefix('?') {
+                app.wait_for(q).unwrap();
+            } else if let Some(q) = s.strip_prefix('!') {
+                assert!(!app.screen().matches(q).unwrap(), "unexpected {q}");
+            } else if let Some(k) = s.strip_prefix('^') {
+                app.press_key(k).unwrap();
+            } else if let Some(q) = s.strip_prefix('~') {
+                app.wait_for("label:Search providers").unwrap();
+                app.clear("label:Search providers").unwrap();
+                app.type_text("label:Search providers", q).unwrap();
+            } else {
+                app.wait_for(s).unwrap();
+                app.press(s).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn models_settings_brand_marks_rasterize_at_menu_size() {
         #[derive(serde::Deserialize)]
@@ -2364,7 +2383,7 @@ mod tests {
         app.press_key("f7").unwrap();
         app.wait_for("role:switch[Codex]").unwrap();
         app.wait_for("text:0.42.0 · 5 models available").unwrap();
-        app.wait_for("role:switch[Claude Code]").unwrap();
+        assert!(!app.screen().matches("role:switch[Claude Code]").unwrap());
         assert_eq!(
             app.screen()
                 .accessibility_state("role:switch[Codex]")
@@ -2372,18 +2391,7 @@ mod tests {
                 .checked,
             Some(nsh_core::Checked::True)
         );
-        assert_eq!(
-            app.screen()
-                .accessibility_state("role:switch[Claude Code]")
-                .unwrap()
-                .checked,
-            Some(nsh_core::Checked::False)
-        );
-        for selector in [
-            "label:Edit connection OpenAI",
-            "role:switch[Codex]",
-            "role:switch[Claude Code]",
-        ] {
+        for selector in ["label:Edit connection OpenAI", "role:switch[Codex]"] {
             let screen = app.screen();
             let center_y = screen
                 .layout(selector)
@@ -2445,9 +2453,15 @@ mod tests {
         assert!(app.screen().enabled("role:switch[Codex]").unwrap());
         assert_eq!(y_of(&app, "role:switch[Codex]"), codex_y);
 
-        app.press("role:switch[Claude Code]").unwrap();
+        press_all(
+            &mut app,
+            "label:Add connection|label:Connect Anthropic|role:tab[Claude Code]|role:switch[Claude Code]",
+        );
         app.wait_for("text:Confirm permissions and enable").unwrap();
-        app.press("label:Cancel enabling external agents").unwrap();
+        press_all(
+            &mut app,
+            "label:Cancel enabling external agents|label:Back from connection settings|label:Back from connection settings",
+        );
         app.wait_for("label:Edit connection OpenAI").unwrap();
 
         app.press("label:Edit connection OpenAI").unwrap();
@@ -2502,13 +2516,124 @@ mod tests {
     }
 
     #[test]
+    fn add_model_form_validates_duplicates_shorthand_limits_and_compaction_suggestion() {
+        let mut app = fixture("models-settings.tsx");
+        app.set_viewport(Size::new(px(1040.0), px(900.0))).unwrap();
+        app.press_key("f7").unwrap();
+        app.wait_for("label:Edit connection OpenAI").unwrap();
+        app.press("label:Edit connection OpenAI").unwrap();
+        app.wait_for("label:Add model manually").unwrap();
+        app.press("label:Add model manually").unwrap();
+        app.wait_for("label:Model ID").unwrap();
+
+        // Duplicate model ID surfaces inline and disables Save immediately.
+        app.type_text("label:Model ID", "gpt-4.1").unwrap();
+        app.wait_for("text:This model already exists on this connection.")
+            .unwrap();
+        assert!(!app.screen().enabled("label:Save model").unwrap());
+
+        // Switching to a fresh model ID clears the duplicate error.
+        app.clear("label:Model ID").unwrap();
+        app.type_text("label:Model ID", "custom-v1").unwrap();
+        app.settle();
+        assert!(
+            !app.screen()
+                .matches("text:This model already exists on this connection.")
+                .unwrap()
+        );
+        assert!(app.screen().enabled("label:Save model").unwrap());
+
+        // Shorthand 200k shows resolved token count and offers 90% compaction suggestion.
+        app.type_text("label:Context window (tokens)", "200k")
+            .unwrap();
+        app.wait_for("text:200,000 tokens").unwrap();
+        app.wait_for("text:Use 90% (180,000)").unwrap();
+
+        // Input limit exceeding context window surfaces inline and disables Save.
+        app.type_text("label:Input limit (tokens)", "250k").unwrap();
+        app.wait_for("text:Input limit cannot exceed context window.")
+            .unwrap();
+        assert!(!app.screen().enabled("label:Save model").unwrap());
+
+        // Fixing input limit clears the conflict and updates the 90% suggestion.
+        app.clear("label:Input limit (tokens)").unwrap();
+        app.type_text("label:Input limit (tokens)", "180k").unwrap();
+        app.wait_for("text:180,000 tokens").unwrap();
+        app.wait_for("text:Use 90% (162,000)").unwrap();
+        assert!(app.screen().enabled("label:Save model").unwrap());
+
+        // Compaction threshold exceeding capacity surfaces inline and disables Save.
+        app.type_text("label:Compaction threshold (tokens)", "190k")
+            .unwrap();
+        app.wait_for("text:Compaction threshold cannot exceed input capacity.")
+            .unwrap();
+        assert!(!app.screen().enabled("label:Save model").unwrap());
+
+        // Clearing compaction threshold and clicking the 90% suggestion populates 162000,
+        // restores focus to the compaction threshold input, and saves.
+        app.clear("label:Compaction threshold (tokens)").unwrap();
+        app.wait_for("text:Use 90% (162,000)").unwrap();
+        let compaction_id = app
+            .screen()
+            .id("label:Compaction threshold (tokens)")
+            .unwrap();
+        let command_count = app.screen().commands().len();
+        app.press("label:Use 90% compaction threshold (162,000 tokens)")
+            .unwrap();
+        assert!(
+            app.screen().commands()[command_count..]
+                .iter()
+                .any(|(id, command)| *id == compaction_id
+                    && matches!(command, nsh_core::Command::Focus))
+        );
+        assert_eq!(
+            app.screen()
+                .input_text("label:Compaction threshold (tokens)")
+                .unwrap(),
+            Some("162000")
+        );
+        assert!(app.screen().enabled("label:Save model").unwrap());
+        app.press("label:Save model").unwrap();
+        app.wait_for("label:Edit model custom-v1").unwrap();
+
+        // Editing an existing model with blank compaction threshold stably shows Use 90%
+        // after resolveModel completes (no flash-then-disappear) and raising contextWindow
+        // immediately recalculates the 90% suggestion without stale inputLimit clamping.
+        app.press("label:Edit model gpt-4.1").unwrap();
+        app.wait_for("text:Use 90% (115,200)").unwrap();
+        app.settle();
+        assert!(app.screen().matches("text:Use 90% (115,200)").unwrap());
+        app.type_text("label:Context window (tokens)", "64k")
+            .unwrap();
+        app.wait_for("text:Use 90% (57,600)").unwrap();
+        app.clear("label:Context window (tokens)").unwrap();
+        app.type_text("label:Context window (tokens)", "200k")
+            .unwrap();
+        app.wait_for("text:Use 90% (180,000)").unwrap();
+        app.press("label:Use 90% compaction threshold (180,000 tokens)")
+            .unwrap();
+        assert_eq!(
+            app.screen()
+                .input_text("label:Compaction threshold (tokens)")
+                .unwrap(),
+            Some("180000")
+        );
+    }
+
+    #[test]
     fn settings_switches_confine_press_targets_to_the_switch_control() {
         let mut app = fixture("models-settings.tsx");
         app.set_viewport(Size::new(px(1040.0), px(900.0))).unwrap();
         app.press_key("f7").unwrap();
         app.wait_for("role:switch[Codex]").unwrap();
-        app.wait_for("role:switch[Claude Code]").unwrap();
         app.wait_for("text:0.42.0 · 5 models available").unwrap();
+        assert!(!app.screen().matches("role:switch[Claude Code]").unwrap());
+        assert_eq!(
+            app.screen()
+                .press_target("text:0.42.0 · 5 models available")
+                .unwrap(),
+            None
+        );
 
         let bounds_of = |app: &nsh_testing::Headless, selector: &str| {
             let id = app.screen().id(selector).unwrap();
@@ -2520,21 +2645,18 @@ mod tests {
                 .bounds
         };
 
-        // External agent rows keep their label and description non-interactive; only the switch
-        // control on the right toggles the agent, well clear of the label and hitSlop margin.
-        let claude_label = bounds_of(&app, "text:Claude Code");
+        press_all(
+            &mut app,
+            "label:Add connection|label:Connect Anthropic|role:tab[Claude Code]",
+        );
+        app.wait_for("role:switch[Claude Code]").unwrap();
         let claude_switch = bounds_of(&app, "role:switch[Claude Code]");
+        let claude_label = bounds_of(&app, "text:Disabled");
         assert!(
             claude_label.origin.x + claude_label.size.width + px(6.0) <= claude_switch.origin.x
         );
-        assert_eq!(app.screen().press_target("text:Claude Code").unwrap(), None);
-        assert_eq!(
-            app.screen()
-                .press_target("text:0.42.0 · 5 models available")
-                .unwrap(),
-            None
-        );
-        assert!(app.press("text:Claude Code").is_err());
+        assert_eq!(app.screen().press_target("text:Disabled").unwrap(), None);
+        assert!(app.press("text:Disabled").is_err());
         assert!(
             !app.screen()
                 .matches("text:Confirm permissions and enable")
@@ -2554,7 +2676,10 @@ mod tests {
                 .matches("role:switch[I understand and accept the external agent permissions]")
                 .unwrap()
         );
-        app.press("label:Cancel enabling external agents").unwrap();
+        press_all(
+            &mut app,
+            "label:Cancel enabling external agents|label:Back from connection settings|label:Back from connection settings",
+        );
         app.wait_for("label:Edit connection OpenAI").unwrap();
 
         // Standard settings switches keep a stable accessible name while their native checked
@@ -2598,8 +2723,14 @@ mod tests {
         );
         tui.wait_for("text:Checking external agents…").unwrap();
         tui.press_key("f7").unwrap();
+        tui.wait_for("role:switch[Codex]").unwrap();
+        assert!(!tui.screen().matches("role:switch[Claude Code]").unwrap());
+        press_all(
+            &mut tui,
+            "label:Add connection|label:Connect Anthropic|label:Connection method|text:Claude Code",
+        );
         tui.wait_for("role:switch[Claude Code]").unwrap();
-        assert_eq!(tui.screen().press_target("text:Claude Code").unwrap(), None);
+        assert_eq!(tui.screen().press_target("text:Disabled").unwrap(), None);
         tui.press("role:switch[Claude Code]").unwrap();
         tui.wait_for("text:Confirm permissions and enable").unwrap();
     }
@@ -2951,18 +3082,17 @@ mod tests {
         app.wait_for("label:Collapse Alpha").unwrap();
         assert!(app.screen().selected("role:tab[Project]").unwrap());
         assert!(!app.screen().selected("role:tab[Time]").unwrap());
-        assert!(!app.screen().matches("text:Today").unwrap());
+        assert!(!app.screen().matches("text:Recent").unwrap());
 
         app.press("role:tab[Time]").unwrap();
-        app.wait_for("text:Today").unwrap();
-        app.wait_for("text:Earlier").unwrap();
+        app.wait_for("text:Recent").unwrap();
         assert!(app.screen().selected("role:tab[Time]").unwrap());
         assert!(!app.screen().selected("role:tab[Project]").unwrap());
         assert!(!app.screen().matches("label:Collapse Alpha").unwrap());
 
         // Re-selecting the active segment leaves chronological grouping intact.
         app.press("role:tab[Time]").unwrap();
-        app.wait_for("text:Today").unwrap();
+        app.wait_for("text:Recent").unwrap();
         assert!(app.screen().selected("role:tab[Time]").unwrap());
         assert!(!app.screen().matches("label:Collapse Alpha").unwrap());
 
@@ -2970,7 +3100,983 @@ mod tests {
         app.wait_for("label:Collapse Alpha").unwrap();
         assert!(app.screen().selected("role:tab[Project]").unwrap());
         assert!(!app.screen().selected("role:tab[Time]").unwrap());
-        assert!(!app.screen().matches("text:Today").unwrap());
+        assert!(!app.screen().matches("text:Recent").unwrap());
+    }
+
+    #[test]
+    fn sidebar_add_project_empty_state_alignment_and_restore_flow() {
+        let mut app = headless_fixture(
+            "tests/fixtures/sidebar-add-project.tsx",
+            Size::new(px(800.0), px(560.0)),
+            true,
+        );
+        let approx = |a: f32, b: f32, msg: &str| {
+            assert!((a - b).abs() <= 0.5, "{msg}: left={a}, right={b}");
+        };
+        let status = |app: &mut nsh_testing::Headless, regs: usize, rests: usize, width: usize| {
+            app.wait_for(&format!(
+                "text:selected:s-active creates:0 selects:0 closes:0 registers:{regs} restores:{rests} width:{width}"
+            ))
+            .unwrap();
+        };
+        let press = |app: &mut nsh_testing::Headless, sel: &str| {
+            app.wait_for(sel).unwrap();
+            app.press(sel).unwrap();
+        };
+        let pick_folder = |app: &mut nsh_testing::Headless, folder: &str| {
+            press(app, "role:button[Add project]");
+            press(app, "label:Browse folder work");
+            press(app, &format!("label:Browse folder {folder}"));
+            press(app, "label:Add this project folder");
+        };
+
+        // 1. Empty-state invariant: 0 sessions & 0 projects still show Projects + Add project.
+        app.wait_for("text:Projects").unwrap();
+        app.wait_for("role:button[Add project]").unwrap();
+        app.wait_for("text:No projects yet.").unwrap();
+        status(&mut app, 0, 0, 280);
+
+        // 2. Hidden in Time mode and Archived filter mode.
+        press(&mut app, "role:tab[Time]");
+        app.wait_for("text:No conversations yet.").unwrap();
+        assert!(!app.screen().matches("role:button[Add project]").unwrap());
+        press(&mut app, "role:tab[Project]");
+        app.wait_for("role:button[Add project]").unwrap();
+        press(&mut app, "label:Show archived conversations");
+        app.wait_for("text:No archived conversations.").unwrap();
+        assert!(!app.screen().matches("role:button[Add project]").unwrap());
+        press(&mut app, "label:Show active conversations >> nth=0");
+        app.wait_for("role:button[Add project]").unwrap();
+
+        // 3. Escape dismisses WorkspacePicker without closing WorkspaceBrowser.
+        press(&mut app, "role:button[Add project]");
+        app.wait_for("label:Browse folder work").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("role:button[Add project]").unwrap();
+        assert!(!app.screen().matches("label:Browse folder work").unwrap());
+        status(&mut app, 0, 0, 280);
+
+        // 4. Register a new project via generalized WorkspacePicker (remote fallback).
+        pick_folder(&mut app, "alpha");
+        app.wait_for("label:Collapse alpha").unwrap();
+        app.wait_for("label:New conversation in alpha").unwrap();
+        status(&mut app, 1, 0, 280);
+
+        // 5. Seed sessions and verify relational alignment, flush pills, and hairline divider.
+        press(&mut app, "label:Seed sessions");
+        app.wait_for("text:Pinned task").unwrap();
+        app.wait_for("text:Pin sub").unwrap();
+        app.wait_for("text:Fix parser").unwrap();
+        app.wait_for("text:Sub").unwrap();
+        let assert_layout = |app: &nsh_testing::Headless, sidebar_width: f32| {
+            let screen = app.screen();
+            let nodes = screen.layout_nodes();
+            let node = |sel: &str| {
+                nodes
+                    .iter()
+                    .find(|n| n.id == screen.id(sel).unwrap())
+                    .unwrap()
+            };
+            let nx = |sel: &str| node(sel).bounds.origin.x.0;
+            let (conv_text, proj_x, alpha_btn) = (
+                node("text:Conversations"),
+                nx("text:Projects"),
+                node("label:Collapse alpha"),
+            );
+            let alpha_x = nodes
+                .iter()
+                .find(|n| n.parent == alpha_btn.id && n.kind == nsh_core::ViewKind::Text)
+                .unwrap()
+                .bounds
+                .origin
+                .x
+                .0;
+            let (pin_child_x, alpha_conv_x, child_conv_x) = (
+                nx("label:Open conversation Pin sub"),
+                nx("text:Fix parser"),
+                nx("label:Open conversation Sub"),
+            );
+            assert!(
+                alpha_x > proj_x
+                    && pin_child_x > alpha_btn.bounds.origin.x.0
+                    && child_conv_x > alpha_conv_x
+                    && child_conv_x > pin_child_x
+            );
+
+            let conv_row = nodes.iter().find(|n| n.id == conv_text.parent).unwrap();
+            let conv_bottom = conv_row.bounds.origin.y.0 + conv_row.bounds.size.height.0;
+            let list_top = node("label:Conversations").bounds.origin.y.0;
+            let div = nodes
+                .iter()
+                .find(|n| {
+                    n.parent == conv_row.parent
+                        && (n.bounds.size.height.0 - 1.0).abs() <= 0.1
+                        && n.bounds.origin.y.0 >= conv_bottom
+                        && n.bounds.origin.y.0 <= list_top
+                })
+                .expect("expected 1px hairline divider");
+            let top_gap = div.bounds.origin.y.0 - conv_bottom;
+            let bot_gap = list_top - (div.bounds.origin.y.0 + div.bounds.size.height.0);
+            assert!(top_gap > 0.0, "Divider must sit below Conversations row");
+            for (a, b, msg) in [
+                (nx("text:Pinned"), proj_x, "Pinned x"),
+                (nx("text:Pinned task"), proj_x, "Pinned task x"),
+                (alpha_conv_x, alpha_x, "Child conv title x"),
+                (
+                    nx("label:Open conversation Fix parser"),
+                    alpha_btn.bounds.origin.x.0,
+                    "Flush",
+                ),
+                (
+                    nx("role:button[Add project]"),
+                    nx("label:New conversation in alpha"),
+                    "Trailing",
+                ),
+                (div.bounds.origin.x.0, 0.0, "Divider x=0"),
+                (div.bounds.size.width.0, sidebar_width, "Divider width"),
+                (top_gap, bot_gap, "Divider symmetric clearance"),
+            ] {
+                approx(a, b, msg);
+            }
+        };
+        assert_layout(&app, 280.0);
+        press(&mut app, "label:Narrow sidebar");
+        status(&mut app, 1, 0, 192);
+        assert_layout(&app, 192.0);
+        press(&mut app, "label:Narrow sidebar");
+        status(&mut app, 1, 0, 280);
+
+        // 5b. Projects vs Recent section switching across en / zh-CN / zh-TW.
+        press(&mut app, "role:tab[Time]");
+        app.wait_for("text:Recent").unwrap();
+        for s in [
+            "text:Today",
+            "text:Yesterday",
+            "text:Earlier",
+            "role:button[Add project]",
+        ] {
+            assert!(!app.screen().matches(s).unwrap());
+        }
+        let s = app.screen();
+        let nodes = s.layout_nodes();
+        let x_of = |sel| {
+            nodes
+                .iter()
+                .find(|n| n.id == s.id(sel).unwrap())
+                .unwrap()
+                .bounds
+                .origin
+                .x
+                .0
+        };
+        approx(x_of("text:Fix parser"), x_of("text:Recent"), "Recent x");
+        for (locale, shown, tab, after) in [
+            ("zh-CN", "text:最近", "role:tab[项目]", "text:项目"),
+            ("zh-TW", "text:專案", "role:tab[時間]", "text:最近"),
+            ("en", "text:Recent", "role:tab[Project]", "text:Projects"),
+        ] {
+            press(&mut app, "label:Cycle locale");
+            app.wait_for(&format!("text:locale:{locale}")).unwrap();
+            app.wait_for(shown).unwrap();
+            press(&mut app, tab);
+            app.wait_for(after).unwrap();
+        }
+
+        // 6. Already-active project is idempotent and uncollapses a collapsed group.
+        press(&mut app, "label:Collapse alpha");
+        app.wait_for("label:Expand alpha").unwrap();
+        pick_folder(&mut app, "alpha");
+        app.wait_for("label:Collapse alpha").unwrap();
+        status(&mut app, 1, 0, 280);
+
+        // 7. Archived project prompts Restore ModalDialog; Escape & Cancel skip, Restore restores.
+        for dismiss in [None, Some("role:button[Cancel]")] {
+            pick_folder(&mut app, "legacy");
+            app.wait_for("text:Restore “Legacy”?").unwrap();
+            match dismiss {
+                Some(sel) => press(&mut app, sel),
+                None => app.press_key("escape").unwrap(),
+            }
+            app.wait_for("role:button[Add project]").unwrap();
+            assert!(!app.screen().matches("text:Restore “Legacy”?").unwrap());
+            status(&mut app, 1, 0, 280);
+        }
+        pick_folder(&mut app, "legacy");
+        app.wait_for("text:Restore “Legacy”?").unwrap();
+        press(&mut app, "role:button[Restore]");
+        app.wait_for("label:Collapse Legacy").unwrap();
+        status(&mut app, 1, 1, 280);
+    }
+
+    #[test]
+    fn provider_catalog_grouping_flat_search_and_empty_shortlist_navigation() {
+        let mut app = fixture("models-settings.tsx");
+        app.set_viewport(Size::new(px(1120.0), px(900.0))).unwrap();
+        press_all(
+            &mut app,
+            "?label:Add connection|^f3|?text:Popular|?label:Connect OpenAI|?text:API key · ChatGPT sign-in · Codex|?text:API key · Claude Code|?text:API key · Antigravity|!text:External agents|!label:Connect ChatGPT Subscription|!text:Browse all providers|!label:Connect Alibaba Cloud",
+        );
+        app.type_text("label:Search settings", "External agents")
+            .unwrap();
+        press_all(
+            &mut app,
+            "^enter|?id:settings-highlight-external-agents|^f2|label:Connect OpenAI|?text:Opening…",
+        );
+        for lc in [
+            nsh_core::platform::Lifecycle::Background,
+            nsh_core::platform::Lifecycle::Active,
+        ] {
+            app.set_environment("lc", |e| e.lifecycle = lc).unwrap();
+        }
+        press_all(&mut app, "^f2|?role:tablist[Connection method]");
+        app.type_text("label:API key", "sk-hidden").unwrap();
+        press_all(
+            &mut app,
+            "role:tab[ChatGPT sign-in]|?text:Account restriction risk|text:Advanced|!label:Base URL|^escape|role:tab[API key]",
+        );
+        assert_eq!(app.screen().input_text("label:API key").unwrap(), Some(""));
+        let tabs_id = app.screen().id("role:tablist[Connection method]").unwrap();
+        press_all(
+            &mut app,
+            "role:tab[Codex]|?role:switch[Codex]|?text:Disabled|!label:API key|!label:Save connection",
+        );
+        assert_eq!(
+            app.screen().id("role:tablist[Connection method]").unwrap(),
+            tabs_id
+        );
+        press_all(
+            &mut app,
+            "^f11|role:switch[Codex]|role:switch[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:Retry|?role:tab[Codex]|^f11|text:Retry|?role:switch[Codex]|role:tab[ChatGPT sign-in]|?text:Account restriction risk|?text:OpenAI|!label:Save connection|text:Save and sign in|?text:I understand the account risk",
+        );
+        assert!(!app.screen().enabled("text:Save and sign in").unwrap());
+        app.press("label:I understand the account risk").unwrap();
+        assert!(app.screen().enabled("text:Save and sign in").unwrap());
+        press_all(
+            &mut app,
+            "^escape|?text:Account restriction risk|^escape|?text:Popular|!label:Search providers|label:Add connection|?label:Search providers|?text:Popular|?text:Custom & local|?text:All providers|?label:Connect OpenAI Chat Completions|?text:Local runtime · Cloud API key|?label:Connect Alibaba Cloud|!label:Connect Ollama Cloud|!text:Alibaba Coding Plan|!text:MiniMax 中国站",
+        );
+        assert!(!app.screen().selected("label:Connect OpenAI").unwrap());
+        press_all(
+            &mut app,
+            "label:Connect Alibaba Cloud|?label:Endpoint & plan",
+        );
+        app.type_text("label:API key", "sk-keep-me").unwrap();
+        press_all(
+            &mut app,
+            "label:Endpoint & plan|text:Coding Plan (China)|?text:Alibaba Cloud",
+        );
+        assert_eq!(
+            app.screen().input_text("label:API key").unwrap(),
+            Some("sk-keep-me")
+        );
+        press_all(
+            &mut app,
+            "label:Back from connection settings|text:Discard changes|~qwen|?label:Connect Alibaba Cloud|!text:Popular|!text:Custom & local|!text:All providers|~chatgpt|label:Connect OpenAI|?text:Account restriction risk|label:Back from connection settings|~claude code|label:Connect Anthropic|role:switch[Claude Code]|role:switch[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:External agents|?role:switch[Claude Code]|!text:Popular|label:Add connection|?label:Search providers|?text:Connected|~zzzz-missing|?text:No matching providers.",
+        );
+        let sid = app.screen().id("label:Search providers").unwrap();
+        let before = app.screen().commands().len();
+        press_all(&mut app, "label:Clear search|?text:Popular");
+        assert!(
+            app.screen().commands()[before..]
+                .iter()
+                .any(|(id, c)| *id == sid && matches!(c, nsh_core::Command::Focus))
+        );
+        press_all(&mut app, "label:Connect Anthropic|?label:API key");
+    }
+
+    #[test]
+    fn sidebar_relative_time_shares_trailing_slot_without_layout_shift() {
+        let mut registry = crate::bindings::ui_registry();
+        registry.value("host", || Instance::new(CompletionHost));
+        let sets = vec![nsh_base::registry(), registry];
+        let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry: std::path::Path::new("tests/fixtures/sidebar-relative-time.tsx")
+                .canonicalize()
+                .unwrap(),
+            minify: false,
+            split: false,
+            ui_sets: sets
+                .iter()
+                .flat_map(nsh_core::element::Registry::sets)
+                .map(Into::into)
+                .collect(),
+            asset_root_from: Some(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+        let clock = nsh_core::time::Clock::manual(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_760_000_040),
+        );
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig {
+            viewport: Size::new(px(192.0), px(680.0)),
+            environment: Environment {
+                os: Os::MacOs,
+                native_focus_scopes: true,
+                ..Environment::default()
+            },
+            clock,
+            ui_sets: sets,
+            ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+        })
+        .unwrap();
+        let bounds_of = |app: &nsh_testing::Headless, selector: &str| {
+            let id = app.screen().id(selector).unwrap();
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|node| node.id == id)
+                .unwrap()
+                .bounds
+        };
+        let assert_no_overlap =
+            |app: &nsh_testing::Headless, preceding_sel: &str, time_label: &str| {
+                let preceding = bounds_of(app, preceding_sel);
+                let time = bounds_of(app, &format!("text:{time_label}"));
+                assert!(time.size.width.0 > 0.0, "{time_label} has zero width");
+                assert!(
+                    preceding.origin.x.0 + preceding.size.width.0 < time.origin.x.0,
+                    "{time_label} overlaps {preceding_sel}: preceding={preceding:?}, time={time:?}"
+                );
+            };
+
+        let title_caption = "Pinned caption alignment check";
+        let title_59m = "Investigate trailing timestamp alignment on narrow desktop sidebar rows";
+        let title_11mo = "Audit eleven month relative timestamp width and truncation boundary";
+        let open_caption = format!("label:Open conversation {title_caption}");
+        let open_59m = format!("label:Open conversation {title_59m}");
+        let open_11mo = format!("label:Open conversation {title_11mo}");
+        let more_59m_sel = format!("label:Actions for {title_59m}");
+        let open_selected = "label:Open conversation Selected annual roadmap review";
+
+        app.wait_for("text:now").unwrap();
+        app.wait_for("text:5m").unwrap();
+        app.wait_for("text:59m").unwrap();
+        app.wait_for("text:11mo").unwrap();
+        app.wait_for("text:alpha-repo").unwrap();
+
+        // Trailing-slot mutual exclusion: working, unread, selected, and bubbled waiting rows suppress timestamps.
+        assert!(!app.screen().shows("17d"));
+        assert!(!app.screen().shows("2h"));
+        assert!(!app.screen().shows("1y"));
+        assert!(!app.screen().shows("4h"));
+        assert!(app.screen().matches("label:Working").unwrap());
+        assert!(app.screen().shows("Waiting for you"));
+
+        // Every project-grouped row reserves the exact same indented title slot regardless of
+        // trailing state, keeps readable width alongside #7242's project/nested indentation at
+        // 192pt, and keeps timestamps clear of both titles and desktopCaption() on one right edge.
+        let text_pinned_idle = bounds_of(&app, &format!("text:{title_caption}"));
+        let text_59m_idle = bounds_of(&app, &format!("text:{title_59m}"));
+        let open_59m_idle = bounds_of(&app, &open_59m);
+        let open_bubble_idle = bounds_of(&app, "label:Open conversation Waiting helper task");
+        let text_caption_idle = bounds_of(&app, "text:alpha-repo");
+        assert!(text_pinned_idle.origin.x < text_59m_idle.origin.x);
+        assert!(open_59m_idle.origin.x < open_bubble_idle.origin.x);
+        assert!(text_59m_idle.size.width.0 > 0.0);
+        for selector in [
+            format!("text:{title_11mo}"),
+            "text:Unread release checklist review".into(),
+            "text:Running integration suite now".into(),
+            "text:Selected annual roadmap review".into(),
+        ] {
+            let bounds = bounds_of(&app, &selector);
+            assert_eq!(bounds.origin.x, text_59m_idle.origin.x);
+            assert_eq!(bounds.size.width, text_59m_idle.size.width);
+        }
+        assert_no_overlap(&app, &format!("text:{title_59m}"), "59m");
+        assert_no_overlap(&app, &format!("text:{title_11mo}"), "11mo");
+        assert_no_overlap(&app, "text:alpha-repo", "5m");
+        let right_59m = {
+            let b = bounds_of(&app, "text:59m");
+            b.origin.x.0 + b.size.width.0
+        };
+        let right_11mo = {
+            let b = bounds_of(&app, "text:11mo");
+            b.origin.x.0 + b.size.width.0
+        };
+        assert_eq!(right_59m, right_11mo);
+
+        // Hovering swaps timestamp to More with zero horizontal shift on titles and desktopCaption().
+        app.hover(&open_caption).unwrap();
+        assert!(!app.screen().shows("5m"));
+        assert_eq!(bounds_of(&app, "text:alpha-repo"), text_caption_idle);
+
+        app.hover(&open_59m).unwrap();
+        app.wait_for("text:5m").unwrap();
+        assert!(!app.screen().shows("59m"));
+        assert_eq!(bounds_of(&app, &format!("text:{title_59m}")), text_59m_idle);
+
+        // Keyboard focus-within reveals More and hides the timestamp across both row Tab stops.
+        app.hover("label:New conversation").unwrap();
+        app.wait_for("text:59m").unwrap();
+        let more_opacity = |app: &nsh_testing::Headless| {
+            app.screen()
+                .view_style(&more_59m_sel)
+                .unwrap()
+                .unwrap()
+                .opacity
+        };
+        assert_eq!(more_opacity(&app), 0.0);
+        let mut reached = false;
+        for _ in 0..32 {
+            app.press_key("tab").unwrap();
+            if more_opacity(&app) == 1.0 {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab never reached {more_59m_sel}");
+        assert!(!app.screen().shows("59m"));
+        assert_eq!(bounds_of(&app, &format!("text:{title_59m}")), text_59m_idle);
+        app.press_key("tab").unwrap();
+        assert_eq!(more_opacity(&app), 1.0);
+        assert!(!app.screen().shows("59m"));
+        app.press_key("tab").unwrap();
+        assert_eq!(more_opacity(&app), 0.0);
+        app.wait_for("text:59m").unwrap();
+
+        // Transitioning a row through unread -> working -> idle keeps title bounds invariant.
+        for patch in [
+            serde_json::json!({ "id": "idle-59m", "hasUnread": true }),
+            serde_json::json!({ "id": "idle-59m", "activity": "working" }),
+        ] {
+            app.send_host_event("set-row-state", patch).unwrap();
+            assert!(app.settle());
+            assert!(!app.screen().shows("59m"));
+            assert_eq!(bounds_of(&app, &format!("text:{title_59m}")), text_59m_idle);
+        }
+        app.send_host_event(
+            "set-row-state",
+            serde_json::json!({ "id": "idle-59m", "activity": "idle", "hasUnread": false }),
+        )
+        .unwrap();
+        app.wait_for("text:59m").unwrap();
+        assert_eq!(bounds_of(&app, &format!("text:{title_59m}")), text_59m_idle);
+
+        // Selection swaps the trailing slot between rows, and JSON catalogs localize < 1m labels.
+        app.press("label:Open conversation Fresh quick check")
+            .unwrap();
+        app.wait_for("text:1y").unwrap();
+        assert!(!app.screen().shows("now"));
+        app.press(open_selected).unwrap();
+        app.wait_for("text:now").unwrap();
+        let locale_now = [
+            ("zh-CN", "刚刚"),
+            ("zh-TW", "剛剛"),
+            ("ja", "今"),
+            ("ko", "방금"),
+            ("de", "jetzt"),
+            ("es", "ahora"),
+            ("fr", "<1m"),
+            ("it", "ora"),
+            ("pt-BR", "agora"),
+            ("ru", "сейч."),
+            ("en", "now"),
+        ];
+        for (locale, expected) in locale_now {
+            app.send_host_event("locale", serde_json::json!(locale))
+                .unwrap();
+            app.wait_for(&format!("text:{expected}")).unwrap();
+            assert_no_overlap(&app, "text:Fresh quick check", expected);
+        }
+
+        // Enlarged text scales (in-app 1.3x and OS accessibility 1.5x) keep trailing timestamps
+        // clear of titles and captions with zero hover shift.
+        for (name, scale) in [("large-text", 1.3_f32), ("os-accessibility-text", 1.5_f32)] {
+            app.set_environment(name, |env| env.font_scale = scale)
+                .unwrap();
+            assert!(app.settle());
+            for (locale, expected) in locale_now {
+                app.send_host_event("locale", serde_json::json!(locale))
+                    .unwrap();
+                app.wait_for(&format!("text:{expected}")).unwrap();
+                assert_no_overlap(&app, "text:Fresh quick check", expected);
+            }
+            let text_11mo_scaled = bounds_of(&app, &format!("text:{title_11mo}"));
+            assert!(text_11mo_scaled.size.width.0 > 0.0);
+            assert_no_overlap(&app, &format!("text:{title_11mo}"), "11mo");
+            assert_no_overlap(&app, "text:alpha-repo", "5m");
+            app.hover(&open_11mo).unwrap();
+            assert!(!app.screen().shows("11mo"));
+            assert_eq!(
+                bounds_of(&app, &format!("text:{title_11mo}")),
+                text_11mo_scaled
+            );
+            app.hover("label:New conversation").unwrap();
+        }
+        app.set_environment("default-text", |env| env.font_scale = 1.0)
+            .unwrap();
+        assert!(app.settle());
+
+        // Single shared clock ticks on minute boundaries in active and visible-unfocused
+        // (Inactive) windows, pauses in Background, and catches up on return.
+        app.fast_forward(std::time::Duration::from_secs(60))
+            .unwrap();
+        app.wait_for("text:1m").unwrap();
+        app.wait_for("text:6m").unwrap();
+        app.wait_for("text:1h").unwrap();
+
+        app.set_environment("inactive", |env| {
+            env.lifecycle = nsh_core::platform::Lifecycle::Inactive;
+        })
+        .unwrap();
+        app.fast_forward(std::time::Duration::from_secs(60))
+            .unwrap();
+        app.wait_for("text:2m").unwrap();
+        app.wait_for("text:7m").unwrap();
+
+        app.set_environment("background", |env| {
+            env.lifecycle = nsh_core::platform::Lifecycle::Background;
+        })
+        .unwrap();
+        app.fast_forward(std::time::Duration::from_secs(300))
+            .unwrap();
+        assert!(app.screen().shows("7m"));
+        assert!(!app.screen().shows("12m"));
+
+        app.set_environment("active", |env| {
+            env.lifecycle = nsh_core::platform::Lifecycle::Active;
+        })
+        .unwrap();
+        app.wait_for("text:12m").unwrap();
+    }
+
+    #[test]
+    fn connection_models_stage_batches_and_bound_large_catalogs() {
+        let viewport = Size::new(px(1040.0), px(900.0));
+        let mut app = fixture("connection-models.tsx");
+        app.set_viewport(viewport).unwrap();
+        app.wait_for("label:Edit connection OpenRouter").unwrap();
+        app.press("label:Edit connection OpenRouter").unwrap();
+        app.wait_for("text:3 of 15 enabled").unwrap();
+        app.wait_for("label:Search models").unwrap();
+        app.wait_for("label:Advanced connection settings").unwrap();
+        app.wait_for("text:Delete connection").unwrap();
+
+        let bounds_of = |app: &nsh_testing::Headless, selector: &str| {
+            let id = app.screen().id(selector).unwrap();
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|node| node.id == id)
+                .unwrap()
+                .bounds
+        };
+        let search = bounds_of(&app, "label:Search models");
+        let models_list = bounds_of(&app, "label:Models");
+        let advanced = bounds_of(&app, "label:Advanced connection settings");
+        let delete = bounds_of(&app, "text:Delete connection");
+        assert!(search.origin.y + search.size.height <= models_list.origin.y);
+        assert!(models_list.origin.y + models_list.size.height <= advanced.origin.y);
+        assert!(delete.origin.y + delete.size.height <= viewport.height);
+
+        // Changing query while keeping >8 matches resets the mounted <List> scroll position to top.
+        let scroll_reset_count = |app: &nsh_testing::Headless| {
+            app.screen()
+                .commands()
+                .iter()
+                .filter(|(_, cmd)| {
+                    matches!(
+                        cmd,
+                        nsh_core::Command::ScrollTo {
+                            y,
+                            animated: false,
+                            ..
+                        } if y.0 == 0.0
+                    )
+                })
+                .count()
+        };
+        let scroll_before = scroll_reset_count(&app);
+        app.type_text("label:Search models", "openai").unwrap();
+        app.wait_for("text:3 of 15 enabled · 14 matching").unwrap();
+        assert!(scroll_reset_count(&app) > scroll_before);
+        app.press_key("escape").unwrap();
+        app.wait_for("text:3 of 15 enabled").unwrap();
+
+        // Filtering to zero matches shows Clear search, resets cleanly, and restores search focus.
+        app.type_text("label:Search models", "no-such-model")
+            .unwrap();
+        app.wait_for("text:No matching models.").unwrap();
+        let search_id = app.screen().id("label:Search models").unwrap();
+        let focus_count = |app: &nsh_testing::Headless| {
+            app.screen()
+                .commands()
+                .iter()
+                .filter(|(id, cmd)| *id == search_id && matches!(cmd, nsh_core::Command::Focus))
+                .count()
+        };
+        let focus_before = focus_count(&app);
+        app.press("label:Clear search").unwrap();
+        app.wait_for("text:3 of 15 enabled").unwrap();
+        app.wait_for("role:switch[openai/model-01]").unwrap();
+        assert!(focus_count(&app) > focus_before);
+
+        // Multi-model toggles stage locally with zero mutations; Cancel reverts immediately.
+        app.press("role:switch[openai/model-01]").unwrap();
+        app.press("role:switch[openai/model-03]").unwrap();
+        app.wait_for("text:Unsaved model selection changes.")
+            .unwrap();
+        assert!(app.screen().matches("text:updates:0").unwrap());
+        app.press("label:Discard model selection changes").unwrap();
+        assert!(app.settle());
+        assert!(
+            !app.screen()
+                .matches("text:Unsaved model selection changes.")
+                .unwrap()
+        );
+        assert_eq!(
+            app.screen()
+                .accessibility_state("role:switch[openai/model-01]")
+                .unwrap()
+                .checked,
+            Some(nsh_core::Checked::True)
+        );
+
+        // Batch Disable all + Back/Escape discard guard keeps edits when cancelled.
+        app.press("label:Disable all").unwrap();
+        app.wait_for("text:0 of 15 enabled").unwrap();
+        app.press("label:Back from connection settings").unwrap();
+        app.wait_for("role:alertdialog[Discard unsaved changes?]")
+            .unwrap();
+        app.press("text:Keep editing").unwrap();
+        assert!(app.settle());
+        assert!(!app.screen().matches("role:alertdialog").unwrap());
+        app.wait_for("text:0 of 15 enabled").unwrap();
+        // First Escape blurs the restored search input; next Escape prompts discard; final Escape keeps editing.
+        app.press_key("escape").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("role:alertdialog[Discard unsaved changes?]")
+            .unwrap();
+        app.press_key("escape").unwrap();
+        assert!(app.settle());
+        assert!(!app.screen().matches("role:alertdialog").unwrap());
+        app.wait_for("text:0 of 15 enabled").unwrap();
+
+        // Advanced page explains staged model selection changes when only models are dirty.
+        app.press("label:Advanced connection settings").unwrap();
+        app.wait_for("text:Advanced request JSON").unwrap();
+        app.wait_for("text:Unsaved model selection changes.")
+            .unwrap();
+        app.wait_for("label:Discard model selection changes")
+            .unwrap();
+        app.press("label:Back from connection settings").unwrap();
+        app.wait_for("label:Search models").unwrap();
+
+        // Enable all, uncheck a discovered model and the manual model, commit in 1 update.
+        app.press("label:Enable all").unwrap();
+        app.wait_for("text:15 of 15 enabled").unwrap();
+        app.press("role:switch[openai/model-01]").unwrap();
+        app.wait_for("text:14 of 15 enabled").unwrap();
+        app.type_text("label:Search models", "custom/local-model")
+            .unwrap();
+        app.wait_for("text:14 of 15 enabled · 1 matching").unwrap();
+        app.press("label:Disable matching").unwrap();
+        app.wait_for("text:13 of 15 enabled · 1 matching").unwrap();
+        assert!(app.screen().matches("text:updates:0").unwrap());
+
+        app.press("label:Save connection").unwrap();
+        app.wait_for("text:updates:1;enabled:13;manualKept:true")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("text:Unsaved model selection changes.")
+                .unwrap()
+        );
+
+        // Stale-revision failure on models-only save swaps Cancel to Discard changes (reload) and recovers.
+        app.press("label:Simulate external update").unwrap();
+        app.press("role:switch[custom/local-model]").unwrap();
+        app.wait_for("label:Discard model selection changes")
+            .unwrap();
+        app.press("label:Save connection").unwrap();
+        app.wait_for("text:These settings changed elsewhere. Reload before saving again.")
+            .unwrap();
+        app.wait_for("label:Discard changes and reload").unwrap();
+        assert!(
+            !app.screen()
+                .matches("label:Discard model selection changes")
+                .unwrap()
+        );
+        app.press("label:Discard changes and reload").unwrap();
+        assert!(app.settle());
+        assert!(
+            !app.screen()
+                .matches("text:These settings changed elsewhere. Reload before saving again.")
+                .unwrap()
+        );
+        app.press("role:switch[custom/local-model]").unwrap();
+        app.press("label:Save connection").unwrap();
+        app.wait_for("text:updates:2;enabled:14;manualKept:true")
+            .unwrap();
+
+        // Terminal idiom stays usable and supports search + batch staging.
+        let mut tui = headless_fixture_in(
+            "tests/fixtures/connection-models.tsx",
+            Size::new(px(640.0), px(480.0)),
+            true,
+            nsh_core::platform::Idiom::Terminal,
+        );
+        tui.wait_for("label:Edit connection OpenRouter").unwrap();
+        tui.press("label:Edit connection OpenRouter").unwrap();
+        tui.wait_for("text:3 of 15 enabled").unwrap();
+        tui.press("label:Disable all").unwrap();
+        tui.wait_for("text:0 of 15 enabled").unwrap();
+        tui.press("label:Save connection").unwrap();
+        tui.wait_for("text:updates:1;enabled:0;manualKept:true")
+            .unwrap();
+    }
+
+    #[test]
+    fn connection_create_ux_declutters_form_toggles_reveal_and_submits_on_enter() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let mut app = headless_fixture(
+            "tests/fixtures/connection-create.tsx",
+            Size::new(px(900.0), px(760.0)),
+            true,
+        );
+        let inputs: Arc<Mutex<HashMap<nsh_core::NodeId, (bool, bool, String)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let seen = inputs.clone();
+        app.observe(move |_, batch| {
+            let mut map = seen.lock().unwrap();
+            for item in &batch.items {
+                if let nsh_core::MountItem::Input { id, config } = item {
+                    map.insert(
+                        *id,
+                        (config.secure, config.auto_focus, config.placeholder.clone()),
+                    );
+                }
+            }
+        });
+        let input_state = |app: &nsh_testing::Headless, selector: &str| {
+            let id = app.screen().id(selector).unwrap();
+            inputs.lock().unwrap().get(&id).cloned().unwrap()
+        };
+
+        // 1. Existing connection (edit-mode): shows Connection enabled and does not steal focus.
+        app.wait_for("label:Edit connection Existing OpenAI")
+            .unwrap();
+        app.press("label:Edit connection Existing OpenAI").unwrap();
+        app.wait_for("role:switch[Connection enabled]").unwrap();
+        let (secure, auto_focus, _) = input_state(&app, "label:API key");
+        assert!(secure, "API key starts masked in edit-mode");
+        assert!(!auto_focus, "edit-mode must not steal focus to API key");
+        let (_, base_auto_focus, base_placeholder) = input_state(&app, "label:Base URL");
+        assert!(
+            !base_auto_focus,
+            "edit-mode must not steal focus to Base URL"
+        );
+        assert_eq!(base_placeholder, "https://api.openai.com/v1");
+
+        // Pressing Enter in clean edit-mode does not trigger a redundant save.
+        app.submit("label:API key").unwrap();
+        assert!(app.settle());
+        assert!(app.screen().shows("stats:0:0:0"));
+
+        // 2. Plan-mode provider (create-mode): keeps main SettingsSection visible for Endpoint & plan
+        // even when no API key or custom endpoint input is present, while hiding Connection enabled.
+        app.press_key("f5").unwrap();
+        app.wait_for("label:Connect OpenCode").unwrap();
+        app.press("label:Connect OpenCode").unwrap();
+        app.wait_for("label:Endpoint & plan").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:switch[Connection enabled]")
+                .unwrap(),
+            "create-mode must hide Connection enabled on plan-mode providers"
+        );
+
+        // 3. Custom-endpoint-only provider (create-mode): auto-focuses Base URL with https://… placeholder
+        // and submits on Enter.
+        app.press_key("f5").unwrap();
+        app.wait_for("label:Connect Local Endpoint").unwrap();
+        app.press("label:Connect Local Endpoint").unwrap();
+        app.wait_for("label:Base URL").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:switch[Connection enabled]")
+                .unwrap()
+        );
+        let (_, local_base_focus, local_placeholder) = input_state(&app, "label:Base URL");
+        assert!(
+            local_base_focus,
+            "custom-endpoint-only provider auto-focuses Base URL in create-mode"
+        );
+        assert_eq!(local_placeholder, "https://…");
+        app.type_text("label:Base URL", "https://local.example/v1")
+            .unwrap();
+        app.submit("label:Base URL").unwrap();
+        app.wait_for("text:stats:1:0:0").unwrap();
+        app.wait_for("role:switch[Connection enabled]").unwrap();
+
+        // 4. Multi-method API-key + OAuth provider (create-mode): auto-focuses API key on initial open,
+        // hides empty section on OAuth-only variant, does NOT yank focus when switching tabs back to API key,
+        // and reveal toggle + Enter save work cleanly.
+        app.press_key("f5").unwrap();
+        app.wait_for("label:Connect OpenAI").unwrap();
+        app.press("label:Connect OpenAI").unwrap();
+        app.wait_for("label:API key").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:switch[Connection enabled]")
+                .unwrap(),
+            "create-mode must hide Connection enabled"
+        );
+        let (create_secure, create_focus, _) = input_state(&app, "label:API key");
+        assert!(create_secure, "API key starts masked");
+        assert!(
+            create_focus,
+            "create-mode auto-focuses API key on initial open"
+        );
+        let (_, openai_base_focus, _) = input_state(&app, "label:Base URL");
+        assert!(
+            !openai_base_focus,
+            "Base URL does not steal auto-focus when API key is present"
+        );
+
+        // Switching to the interactive OAuth-only tab hides Connection enabled with no empty section.
+        app.press("role:tab[ChatGPT sign-in]").unwrap();
+        app.wait_for("text:Not signed in").unwrap();
+        app.wait_for("label:Advanced connection settings").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:switch[Connection enabled]")
+                .unwrap(),
+            "create-mode must hide Connection enabled on OAuth variant"
+        );
+        assert!(
+            !app.screen().matches("label:API key").unwrap(),
+            "OAuth-only variant has no API key input"
+        );
+        let account_bottom = {
+            let id = app.screen().id("text:Not signed in").unwrap();
+            let bounds = app
+                .screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.id == id)
+                .unwrap()
+                .bounds;
+            bounds.origin.y + bounds.size.height
+        };
+        let advanced_top = {
+            let id = app
+                .screen()
+                .id("label:Advanced connection settings")
+                .unwrap();
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.id == id)
+                .unwrap()
+                .bounds
+                .origin
+                .y
+        };
+        let empty_between = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .filter(|n| {
+                n.bounds.origin.y >= account_bottom
+                    && n.bounds.origin.y <= advanced_top
+                    && n.bounds.size.height == px(0.0)
+            })
+            .count();
+        assert_eq!(
+            empty_between, 0,
+            "interactive-only create-mode must not render an empty SettingsSection"
+        );
+
+        // Switching Connection method tabs back to API key must NOT steal focus from <Tabs>.
+        app.press("role:tab[API key]").unwrap();
+        app.wait_for("label:API key").unwrap();
+        let (reopened_secure, reopened_focus, _) = input_state(&app, "label:API key");
+        assert!(reopened_secure, "API key starts masked after tab switch");
+        assert!(
+            !reopened_focus,
+            "switching Connection method tabs back to API key must not yank focus from Tabs"
+        );
+
+        // Clicking Reveal on an empty field works; clearing while focused stays revealed;
+        // blurring while empty re-masks.
+        app.wait_for("label:Reveal API key").unwrap();
+        assert!(!app.screen().selected("label:Reveal API key").unwrap());
+        app.press("label:Reveal API key").unwrap();
+        app.wait_for("label:Hide API key").unwrap();
+        assert!(app.screen().selected("label:Hide API key").unwrap());
+        assert!(
+            !input_state(&app, "label:API key").0,
+            "reveal unmasks empty input"
+        );
+        app.type_text("label:API key", "sk-typo").unwrap();
+        app.press_key("mod+a").unwrap();
+        app.press_key("backspace").unwrap();
+        assert!(app.settle());
+        assert!(
+            app.screen().matches("label:Hide API key").unwrap()
+                && !input_state(&app, "label:API key").0,
+            "clearing a revealed masked field while focused must not re-mask mid-edit"
+        );
+        app.type_text("label:Base URL", "").unwrap();
+        app.wait_for("label:Reveal API key").unwrap();
+        assert!(
+            input_state(&app, "label:API key").0,
+            "blurring an empty revealed field re-masks it"
+        );
+
+        // Type API key, toggle reveal on -> off -> on, then submit via Enter.
+        app.type_text("label:API key", "sk-live-secret").unwrap();
+        app.press("label:Reveal API key").unwrap();
+        app.wait_for("label:Hide API key").unwrap();
+        assert!(
+            !input_state(&app, "label:API key").0,
+            "reveal unmasks input"
+        );
+
+        app.press("label:Hide API key").unwrap();
+        app.wait_for("label:Reveal API key").unwrap();
+        assert!(input_state(&app, "label:API key").0, "hide re-masks input");
+
+        app.press("label:Reveal API key").unwrap();
+        app.wait_for("label:Hide API key").unwrap();
+        assert!(!input_state(&app, "label:API key").0);
+
+        // Press Enter in API key to save the new connection; reveal resets and Connection enabled appears.
+        app.submit("label:API key").unwrap();
+        app.wait_for("text:stats:2:0:1").unwrap();
+        app.wait_for("role:switch[Connection enabled]").unwrap();
+        app.wait_for("label:Reveal API key").unwrap();
+        assert!(
+            input_state(&app, "label:API key").0,
+            "reveal toggle must reset to masked after save"
+        );
+
+        // 5. ConnectionAdvanced: Enter submits Connection name (edit-mode) and Connection ID (create-mode).
+        app.press("label:Advanced connection settings").unwrap();
+        app.wait_for("label:Connection name").unwrap();
+        assert!(
+            app.submit("label:Connection ID").is_err(),
+            "readonly Connection ID in edit-mode must not submit"
+        );
+        app.type_text("label:Connection name", " Updated").unwrap();
+        app.submit("label:Connection name").unwrap();
+        app.wait_for("text:stats:2:1:1").unwrap();
+
+        app.press_key("f5").unwrap();
+        app.wait_for("label:Connect Local Endpoint").unwrap();
+        app.press("label:Connect Local Endpoint").unwrap();
+        app.wait_for("label:Advanced connection settings").unwrap();
+        app.press("label:Advanced connection settings").unwrap();
+        app.wait_for("label:Connection ID").unwrap();
+        app.type_text("label:Connection ID", "-custom").unwrap();
+        app.submit("label:Connection ID").unwrap();
+        app.wait_for("text:stats:3:1:1").unwrap();
     }
 }
 

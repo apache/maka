@@ -29,6 +29,7 @@ import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 
 function Fixture() {
+  installWorkbenchLocaleCatalog();
   currentLocale.set('en');
   const provider = {
     entryId: 'maka.openai',
@@ -47,9 +48,11 @@ function Fixture() {
       authentication: [{ id: 'api-key', interactive: false, label: 'API key' }],
     },
   };
-  const revision = 1;
-  const catalogRevision = 1;
-  const modelIds = ['gpt-4.1', 'gpt-4.1-mini'];
+  let revision = 1;
+  let catalogRevision = 1;
+  const discoveredModelIds = ['gpt-4.1', 'gpt-4.1-mini'];
+  let enabledModelIds = [...discoveredModelIds];
+  let modelOverrides: Record<string, Record<string, unknown>> = {};
   const basis = () => ({ connectionId: 'openai', revision });
   let sourceRevision = 1;
   const sourceRef = () => ({
@@ -60,6 +63,7 @@ function Fixture() {
   const externalRuntimes = [
     { id: 'codex' as const, name: 'Codex', enabled: true, usageLimits: false },
     { id: 'claude' as const, name: 'Claude Code', enabled: false, usageLimits: false },
+    { id: 'antigravity' as const, name: 'Antigravity', enabled: false, usageLimits: false },
   ];
   const externalStatuses = [
     {
@@ -70,31 +74,73 @@ function Fixture() {
     },
   ];
   let holdExternal = true;
+  let holdProvider = false;
   let failExternal = false;
   let failConnections = false;
   let failProviders = false;
   let conflictBatch = false;
+  let catalogMode = false;
   let releaseExternal: (() => void) | null = null;
+  let releaseProvider: (() => void) | null = null;
+  const catalogProviders =
+    'chatgpt|ChatGPT Subscription|i|maka.codex;anthropic|Anthropic;openai|OpenAI;google|Google Gemini;deepseek|DeepSeek;openrouter|OpenRouter;openai-compatible|Chat Completions|c;openai-responses-compatible|Responses|c;anthropic-compatible|Anthropic Messages|c;ollama|Ollama;ollama-cloud|Ollama Cloud;alibaba|Alibaba;alibaba-cn|Alibaba (China);alibaba-coding-plan|Alibaba Coding Plan;alibaba-coding-plan-cn|Alibaba Coding Plan (China);MiniMax|MiniMax;MiniMax-cn|MiniMax 中国站;mistral|Mistral;acme-sso|Acme SSO|i|acme.plugin;acme-relay|Acme Relay|c|acme.plugin'
+      .split(';')
+      .map((row) => {
+        const [name, label, f = '', pkg = 'maka.providers'] = row.split('|');
+        const i = f.includes('i');
+        const identity = { packageId: pkg, entryId: pkg, scope: 'profile', name: name! };
+        const authentication = [{ label: i ? `Sign in with ${label}` : 'API key', interactive: i }];
+        return { identity, label: label!, customEndpoint: f.includes('c'), authentication };
+      });
 
   const application = {
     pendingSettings: async () => [],
     refresh: async () => {},
-    settingsMutation: async (endpoint: string, method: string) => {
-      if (endpoint === 'management' && method === 'configureBatch' && conflictBatch) {
+    settingsMutation: async (endpoint: string, method: string, input: any) => {
+      if (endpoint === 'settings' && method === 'update') {
+        revision += 1;
+        catalogRevision += 1;
+        if (Array.isArray(input?.changes?.enabledModelIds)) {
+          enabledModelIds = [...input.changes.enabledModelIds];
+        }
+        if (input?.changes?.modelOverrides && typeof input.changes.modelOverrides === 'object') {
+          modelOverrides = { ...input.changes.modelOverrides };
+        }
         return {
-          operationId: 'op-conflict',
+          operationId: `op-update-${revision}`,
           reply: {
             receipt: {
               kind: 'recorded',
               outcome: {
                 kind: 'returned',
-                result: { kind: 'success', value: { status: 'conflict' } },
+                result: {
+                  kind: 'success',
+                  value: { kind: 'committed', connection: basis() },
+                },
               },
             },
           },
         };
       }
-      throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+      if (endpoint !== 'management' || method !== 'configureBatch')
+        throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+      if (!conflictBatch) {
+        for (const edit of input?.edits ?? [])
+          for (const ch of edit?.changes ?? []) {
+            const rt = externalRuntimes.find((r) => r.id === ch?.path?.at(-1));
+            if (rt && ch?.value?.kind === 'boolean') rt.enabled = ch.value.value;
+          }
+        sourceRevision += 1;
+      }
+      const status = conflictBatch ? 'conflict' : 'committed';
+      const value = { status };
+      const reply = {
+        receipt: {
+          kind: 'recorded',
+          outcome: { kind: 'returned', result: { kind: 'success', value } },
+        },
+      };
+      return { operationId: `op-${status}-${sourceRevision}`, reply };
     },
     async query(endpoint: string, method: string, input: any) {
       if (method === 'assistantPreferences') return { revision: 1, language: 'auto' };
@@ -121,6 +167,14 @@ function Fixture() {
       }
       if (method === 'connections') {
         if (failConnections) throw new Error('Connection catalog unavailable');
+        if (catalogMode)
+          return {
+            kind: 'page',
+            revision: catalogRevision,
+            next: null,
+            defaultTarget: null,
+            connections: [],
+          };
         return {
           kind: 'page',
           revision: catalogRevision,
@@ -133,13 +187,15 @@ function Fixture() {
               slug: 'openai',
               provider,
               enabled: true,
-              enabledModelCount: modelIds.length,
+              enabledModelCount: enabledModelIds.length,
               editable: true,
             },
           ],
         };
       }
       if (method === 'models') {
+        if (catalogMode)
+          return { kind: 'ready', revision: catalogRevision, next: null, choices: [] };
         const choice = (modelId: string) => ({
           selection: { connectionId: 'openai', modelId },
           connectionName: 'OpenAI',
@@ -152,14 +208,37 @@ function Fixture() {
           kind: 'ready',
           revision: catalogRevision,
           next: null,
-          choices: modelIds.map(choice),
+          choices: enabledModelIds.map(choice),
         };
       }
       if (method === 'providers') {
         if (failProviders) throw new Error('Provider registry unavailable');
-        return { providers: [], next: null };
+        return { providers: catalogProviders, next: null };
       }
-      if (method === 'provider') return definition;
+      if (method === 'provider') {
+        if (holdProvider) await new Promise<void>((r) => (releaseProvider = r));
+        const m = catalogProviders.find(
+          (i) => i.identity.packageId === input.packageId && i.identity.name === input.name,
+        );
+        if (!m) return definition;
+        const defaults = m.customEndpoint
+          ? {}
+          : { baseUrl: `https://${m.identity.name}.example.com/v1` };
+        const authentication = m.authentication.map((i) => ({
+          id: i.interactive ? 'oauth' : 'api-key',
+          ...i,
+        }));
+        return {
+          identity: m.identity,
+          descriptor: {
+            ...definition.descriptor,
+            label: m.label,
+            customEndpoint: m.customEndpoint,
+            configurationDefaults: defaults,
+            authentication,
+          },
+        };
+      }
       if (method === 'connection')
         return {
           kind: 'ready',
@@ -172,9 +251,9 @@ function Fixture() {
             configuration: definition.descriptor.configurationDefaults,
           },
           editing: {
-            discoveredModelIds: modelIds,
-            enabledModelIds: modelIds,
-            modelOverrides: {},
+            discoveredModelIds,
+            enabledModelIds,
+            modelOverrides,
             requestBodyOverlay: null,
           },
         };
@@ -189,28 +268,51 @@ function Fixture() {
             updatedAt: null,
           },
         };
-      if (method === 'resolveModel')
+      if (method === 'resolveModel') {
+        const known = discoveredModelIds.includes(input.modelId);
+        const contextWindow = input.overrides?.contextWindow ?? (known ? 128000 : null);
+        const inputLimit = input.overrides?.inputLimit ?? contextWindow;
+        const effectiveInput =
+          contextWindow != null && inputLimit != null
+            ? Math.min(contextWindow, inputLimit)
+            : (contextWindow ?? inputLimit);
+        const compactionThreshold =
+          effectiveInput != null ? Math.max(1, Math.floor(effectiveInput * 0.85)) : null;
         return {
           kind: 'ready',
-          defaults: {
-            label: 'GPT-4.1',
-            contextWindow: 128000,
-            inputLimit: 128000,
-            maxOutputTokens: 16384,
-            compactionThreshold: null,
-            thinkingLevels: ['off', 'medium', 'high'],
-            defaultThinkingLevel: 'medium',
-            codeMode: true,
-            applyPatch: true,
-            catalogMatched: true,
-          },
+          defaults: known
+            ? {
+                label: 'GPT-4.1',
+                contextWindow: 128000,
+                inputLimit: contextWindow ?? 128000,
+                maxOutputTokens: 16384,
+                compactionThreshold,
+                thinkingLevels: ['off', 'medium', 'high'],
+                defaultThinkingLevel: 'medium',
+                codeMode: true,
+                applyPatch: true,
+                catalogMatched: true,
+              }
+            : {
+                label: input.modelId,
+                contextWindow: null,
+                inputLimit: contextWindow,
+                maxOutputTokens: 8000,
+                compactionThreshold,
+                thinkingLevels: [],
+                defaultThinkingLevel: null,
+                codeMode: true,
+                applyPatch: false,
+                catalogMatched: false,
+              },
           choice: {
             selection: { ...basis(), modelId: input.modelId },
-            thinkingLevels: ['off', 'medium', 'high'],
-            defaultThinkingLevel: 'medium',
-            limits: { contextWindow: 128000, maxOutputTokens: 16384 },
+            thinkingLevels: known ? ['off', 'medium', 'high'] : [],
+            defaultThinkingLevel: known ? 'medium' : null,
+            limits: known ? { contextWindow: 128000, maxOutputTokens: 16384 } : null,
           },
         };
+      }
       if (method === 'catalogModels') return { models: [], after: null };
       throw new Error(`Unexpected query ${endpoint}.${method}`);
     },
@@ -320,6 +422,19 @@ function Fixture() {
         },
         f12: () => {
           failConnections = !failConnections;
+        },
+        f2: () => {
+          holdProvider = !holdProvider;
+          if (!holdProvider) [releaseProvider?.(), (releaseProvider = null)];
+        },
+        f3: () => {
+          installWorkbenchLocaleCatalog();
+          catalogMode = true;
+          for (const rt of externalRuntimes) rt.enabled = false;
+          holdExternal = false;
+          releaseExternal?.();
+          opened.set(false);
+          setTimeout(() => opened.set(true), 0);
         },
       },
       { when: 'always' },

@@ -233,11 +233,14 @@ impl<S: Statement> Statement for GuardedFork<S> {
     fn retain(&self) -> Vec<std::sync::Arc<dyn Send + Sync>> {
         self.statement.retain()
     }
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
     fn prepare(mut self) -> Result<Self, StoreError> {
         self.statement = self.statement.prepare()?;
         Ok(self)
     }
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.guard.validate(c)?;
         if let Some(marker) = self.baseline {
             validate_baseline(c, &self.history, &self.cut, marker)?;

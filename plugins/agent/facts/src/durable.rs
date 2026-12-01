@@ -201,15 +201,10 @@ pub struct AdjudicationBasis {
     pub evidence: ContentRef,
 }
 
+// Unknown fields are ignored so persisted blobs with retired memoryReplay still deserialize.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestSpec {
-    /// Frozen tool data in this request is authorized only by its original Run.
-    #[serde(
-        default,
-        skip_serializing_if = "crate::memory::MemoryReplay::is_unrecorded"
-    )]
-    pub memory_replay: crate::memory::MemoryReplay,
     pub schema_version: u32,
     pub step: StepId,
     pub composition: RequestComposition,

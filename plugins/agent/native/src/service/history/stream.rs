@@ -33,16 +33,11 @@ use tokio_util::sync::CancellationToken;
 struct FieldSource {
     format: wire::SourceFormat,
     bytes: SourceBytes,
-    indexed_field: Option<ProjectedField>,
 }
 
 impl FieldSource {
     fn new(format: wire::SourceFormat, bytes: SourceBytes) -> Self {
-        Self {
-            format,
-            bytes,
-            indexed_field: None,
-        }
+        Self { format, bytes }
     }
 }
 
@@ -138,7 +133,6 @@ async fn content_source(
         .result(fact, reference, budget.clone())
         .await
         .map_err(|error| error.to_string())?;
-    let provider = matches!(selected, ToolResultSource::Provider(_));
     let source = result_value(
         selected,
         display,
@@ -152,14 +146,7 @@ async fn content_source(
         budget,
     )
     .await?;
-    let mut source = selected_json(source, path, budget).await?;
-    if provider && path.is_none_or(|path| path.is_empty()) {
-        source.indexed_field = Some(ProjectedField::json_value(
-            maka_agent_state::recall::Field::Result,
-            source.format == wire::SourceFormat::Text,
-        ));
-    }
-    Ok(source)
+    selected_json(source, path, budget).await
 }
 
 pub(super) async fn result_value(
@@ -724,9 +711,7 @@ pub(super) async fn field_excerpt(
     }
     let budget = budget();
     let source = field_source(data, item, field, path, display, raw, stop, &budget).await?;
-    let mut excerpt = read_window(source.bytes, source.format, position, limit, &budget).await?;
-    excerpt.indexed_field = source.indexed_field;
-    Ok(excerpt)
+    read_window(source.bytes, source.format, position, limit, &budget).await
 }
 pub(super) async fn write_field(
     data: &data::DataSource,

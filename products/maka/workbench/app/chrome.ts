@@ -47,6 +47,9 @@ export const controlsLeft = (atLeftEdge: boolean) =>
 /** Room for the window controls at the right end (Windows and Linux). */
 export const controlsRight = (atRightEdge: boolean) =>
   ownTitleBar && atRightEdge ? titleBar().right : 0;
+/** Top inset for a card at the right edge of the content panel. */
+export const cardTopInset = (atRightEdge: boolean) =>
+  controlsRight(atRightEdge) > 0 ? Math.max(12, titleBar().height - PANEL_INSET + 4) : 12;
 /** A dialog's top padding, kept clear of the window controls. */
 export const dialogTop = (padding: number) =>
   ownTitleBar ? Math.max(padding, TITLE_BAR_HEIGHT) : padding;

@@ -31,7 +31,7 @@ import {
 import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
 import { C, radius } from './ui';
 import { tr } from './locale';
-import { dialogTop, PANEL_INSET } from './chrome';
+import { cardTopInset, dialogTop, PANEL_INSET, windowDrag } from './chrome';
 import { WindowDialog } from './ModalDialog';
 
 const CELL = 8;
@@ -156,6 +156,8 @@ export function Workbench(props: {
   const browser = () =>
     props.expanded() && canDockBrowser(props.previewShown() && !fullscreen(), cardWidth());
   const room = () => (fullscreen() ? 0 : sidePaneRoom(browser(), preview(), cardWidth()));
+  const visibleSideCount = () => Math.min(room(), props.sides?.().length ?? 0);
+  const cardAtRight = () => !preview() && visibleSideCount() === 0;
   let unbindFullscreen: (() => void) | undefined;
   cleanup(() => unbindFullscreen?.());
   const panes = () => (
@@ -173,11 +175,14 @@ export function Workbench(props: {
                 style={{
                   width: sideCardWidth(),
                   minHeight: 0,
-                  paddingTop: 12,
                   paddingRight: 12,
                   paddingBottom: 12,
                 }}
               >
+                <View
+                  desktop={cardAtRight() ? windowDrag : undefined}
+                  style={{ height: cardTopInset(cardAtRight()), flexShrink: 0 }}
+                />
                 {shown().render()}
               </View>
             )}
@@ -212,9 +217,7 @@ export function Workbench(props: {
   const panesMin = () =>
     (fullscreen()
       ? PREVIEW_MIN
-      : CENTER_MIN * (1 + Math.min(room(), props.sides?.().length ?? 0)) +
-        cardWidth() +
-        (preview() ? PREVIEW_MIN : 0)) +
+      : CENTER_MIN * (1 + visibleSideCount()) + cardWidth() + (preview() ? PREVIEW_MIN : 0)) +
     INSET * (browser() ? 1 : 2);
   return (
     <View

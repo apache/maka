@@ -394,7 +394,7 @@ pub(crate) fn execute_intent(
     recovery: serde_json::Value,
     encoded: &str,
     encoded_recovery: &str,
-    preencoded: Option<PreencodedIntent>,
+    preencoded: Option<&PreencodedIntent>,
 ) -> Result<(CallerIntent, bool), StoreError> {
     let old = read(
         connection,
@@ -414,9 +414,9 @@ pub(crate) fn execute_intent(
         super::operations::require_source(connection, &caller)?;
         let (ref_bytes, ref_enc, rec_bytes, rec_enc) = match preencoded {
             Some(pre) => (
-                std::borrow::Cow::Owned(pre.reference.0),
+                std::borrow::Cow::Borrowed(pre.reference.0.as_slice()),
                 pre.reference.1,
-                std::borrow::Cow::Owned(pre.recovery.0),
+                std::borrow::Cow::Borrowed(pre.recovery.0.as_slice()),
                 pre.recovery.1,
             ),
             None => {
@@ -479,33 +479,25 @@ impl crate::writeback::Statement for WriteIntent {
         Ok(self)
     }
     fn execute(
-        self,
+        &self,
         connection: &Connection,
     ) -> Result<crate::writeback::Prepared<Self::Value>, StoreError> {
-        let Self {
-            domain,
-            caller,
-            consumer,
-            reference,
-            recovery,
-            encoded,
-            encoded_recovery,
-            preencoded,
-            owner,
-        } = self;
         let (intent, changed) = execute_intent(
             connection,
-            &domain,
-            caller,
-            consumer,
-            reference,
-            recovery,
-            &encoded,
-            &encoded_recovery,
-            preencoded,
+            &self.domain,
+            self.caller.clone(),
+            self.consumer.clone(),
+            self.reference.clone(),
+            self.recovery.clone(),
+            &self.encoded,
+            &self.encoded_recovery,
+            self.preencoded.as_ref(),
         )?;
         Ok(crate::writeback::Prepared {
-            value: IntentValue { intent, owner },
+            value: IntentValue {
+                intent,
+                owner: self.owner.clone(),
+            },
             changed,
             notification: crate::writeback::Notification::METADATA,
         })

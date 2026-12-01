@@ -116,7 +116,7 @@ impl Owner {
         self: &Arc<Self>,
         input: RoomManage,
         scope: &maka_capabilities::call::Scope,
-        map: impl FnOnce(RoomManageResult) -> T + std::marker::Send + 'static,
+        map: impl Fn(RoomManageResult) -> T + std::marker::Send + 'static,
     ) -> Result<NativeMutation<T>, String> {
         let session = self.scoped_session(scope, &input.session_id).await?;
         if session.archived {
@@ -200,8 +200,8 @@ impl Owner {
                     .prepare_result(move |_| {
                         Ok(MapStmt(statement, move |present| {
                             map(RoomManageResult::ReactionUpdated {
-                                message_id: msg_id_out,
-                                emoji: emoji_out,
+                                message_id: msg_id_out.clone(),
+                                emoji: emoji_out.clone(),
                                 present,
                             })
                         }))
@@ -216,7 +216,7 @@ impl Owner {
                     .prepare_result(move |_| {
                         Ok(MapStmt(statement, move |pinned| {
                             map(RoomManageResult::PinUpdated {
-                                message_id: msg_id_out,
+                                message_id: msg_id_out.clone(),
                                 pinned,
                             })
                         }))
@@ -231,7 +231,7 @@ impl Owner {
                     .prepare_result(move |_| {
                         Ok(MapStmt(statement, move |pinned| {
                             map(RoomManageResult::PinUpdated {
-                                message_id: msg_id_out,
+                                message_id: msg_id_out.clone(),
                                 pinned,
                             })
                         }))
@@ -1003,18 +1003,22 @@ struct MapStmt<S, F>(S, F);
 impl<S, F, O> Statement for MapStmt<S, F>
 where
     S: Statement,
-    F: FnOnce(S::Output) -> O + std::marker::Send + 'static,
+    F: Fn(S::Output) -> O + std::marker::Send + 'static,
     O: std::marker::Send + 'static,
 {
     type Value = O;
     type Output = O;
+
+    fn allows_optimistic_batch(&self) -> bool {
+        self.0.allows_optimistic_batch()
+    }
 
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         self.0.retain()
     }
 
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let prepared = self.0.execute(connection)?;
@@ -1047,6 +1051,12 @@ impl Statement for RoomPost {
     type Value = SendResult;
     type Output = SendResult;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.targets
+            .iter()
+            .all(|(_, statement)| statement.allows_optimistic_batch())
+    }
+
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         let mut retained: Vec<_> = self
             .targets
@@ -1064,20 +1074,21 @@ impl Statement for RoomPost {
     }
 
     fn execute(
-        mut self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let mut notification = maka_event_log::writeback::Notification::NONE;
         let mut changed = false;
-        for copy in self.room_copies {
+        let mut post = self.post.clone();
+        for copy in &self.room_copies {
             let copied = self
                 .artifacts
-                .copy_statement(copy, &self.writer)
+                .copy_statement(copy.clone(), &self.writer)
                 .execute(connection)?;
             changed |= copied.changed;
             notification = notification.combine(copied.notification);
         }
-        for (index, statement) in self.targets {
+        for (index, statement) in &self.targets {
             let admitted = creation::creation_sql(
                 connection,
                 || statement.execute(connection),
@@ -1089,15 +1100,15 @@ impl Statement for RoomPost {
                     notification = notification.combine(queued.notification);
                 }
                 Err(reason) => {
-                    self.post.deliveries[index] = RoomDelivery::Rejected {
-                        session_id: self.post.deliveries[index].session_id().to_owned(),
+                    post.deliveries[*index] = RoomDelivery::Rejected {
+                        session_id: post.deliveries[*index].session_id().to_owned(),
                         reason,
                     };
                 }
             }
         }
-        let session_id = self.post.session.clone();
-        let posted = self.room.post_statement(self.post).execute(connection)?;
+        let session_id = post.session.clone();
+        let posted = self.room.post_statement(post).execute(connection)?;
         Ok(Prepared {
             value: SendResult::Posted {
                 session_id,
@@ -1132,6 +1143,10 @@ impl Statement for RoomTarget {
     type Value = maka_agent_state::queue::QueueCommit;
     type Output = Self::Value;
 
+    fn allows_optimistic_batch(&self) -> bool {
+        self.admission.allows_optimistic_batch()
+    }
+
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         let mut retained = self.admission.retain();
         for copy in &self.copies {
@@ -1145,15 +1160,15 @@ impl Statement for RoomTarget {
     }
 
     fn execute(
-        self,
+        &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let mut changed = false;
         let mut notification = maka_event_log::writeback::Notification::NONE;
-        for copy in self.copies {
+        for copy in &self.copies {
             let copied = self
                 .artifacts
-                .copy_statement(copy, &self.writer)
+                .copy_statement(copy.clone(), &self.writer)
                 .execute(connection)?;
             changed |= copied.changed;
             notification = notification.combine(copied.notification);

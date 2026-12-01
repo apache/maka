@@ -166,7 +166,10 @@ impl Statement for PluginDataStatement {
         self.statement = self.statement.prepare()?;
         Ok(self)
     }
-    fn execute(self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
+    fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
         self.custody.connection.require_same_writer(connection)?;
         self.custody.owned_root()?;
         self.statement.execute(connection)

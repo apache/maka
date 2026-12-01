@@ -69,12 +69,12 @@ pub struct WithdrawMessage {
 impl Statement for WithdrawMessage {
     type Value = WithdrawalResult;
     type Output = WithdrawalResult;
-    fn execute(self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let row: Option<(String, String)> = c
             .prepare_cached(
                 "SELECT state,request FROM agent_queue_items WHERE session=?1 AND message=?2",
             )?
-            .query_row(params![self.session, self.message], |r| {
+            .query_row(params![&self.session, &self.message], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
@@ -98,7 +98,7 @@ impl Statement for WithdrawMessage {
                     changed,
                     notification: if changed {
                         Notification::METADATA
-                            .with_sessions([self.session])
+                            .with_sessions([self.session.clone()])
                             .with_topic(maka_event_log::CommitTopic::Queue)
                     } else {
                         Notification::NONE
