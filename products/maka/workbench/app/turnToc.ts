@@ -120,7 +120,8 @@ export type TurnTocController = {
   onVisibleRowsChange(rowKeys: readonly string[]): void;
   onScroll(): void;
   onViewportChange(): void;
-  jumpTo(id: string): void;
+  itemsForTurn(turnKey: string): readonly TurnTocEntry[];
+  jumpTo(id: string, turnKey?: string | null): void;
   cancelPendingJump(): void;
 };
 
@@ -133,6 +134,7 @@ export function createTurnToc(opts: {
   readonly listWidth: () => number;
   readonly viewportHeight: () => number;
   readonly railInset: () => number;
+  readonly leftRailInset: () => number;
   readonly atBottom: () => boolean;
   readonly isTerminal: () => boolean;
   readonly rowTurnKey: (rowKey: string) => string | null;
@@ -233,6 +235,7 @@ export function createTurnToc(opts: {
     return tocLayoutMode({
       listWidth: opts.listWidth(),
       railInset: opts.railInset(),
+      leftRailInset: opts.leftRailInset(),
       terminal: opts.isTerminal(),
     });
   });
@@ -413,18 +416,9 @@ export function createTurnToc(opts: {
     return true;
   };
 
-  let lastEntries: readonly TurnTocEntry[] = [];
-  const items = computed<readonly TurnTocEntry[]>(() => {
+  const itemsForTurn = (turnKey: string): readonly TurnTocEntry[] => {
     headingsRev();
-    if (!opts.enabled() || mode().kind === 'hidden') {
-      lastEntries = [];
-      return lastEntries;
-    }
-    const turnKey = viewedTurn();
-    if (!turnKey) {
-      lastEntries = [];
-      return lastEntries;
-    }
+    if (!opts.enabled()) return [];
     const entries: TurnTocEntry[] = [];
     for (const part of resolvedPartsForTurn(turnKey)) {
       for (const h of part.headings) {
@@ -438,6 +432,13 @@ export function createTurnToc(opts: {
         });
       }
     }
+    return entries;
+  };
+
+  let lastEntries: readonly TurnTocEntry[] = [];
+  const items = computed<readonly TurnTocEntry[]>(() => {
+    const key = viewedTurn();
+    const entries = key && mode().kind !== 'hidden' ? itemsForTurn(key) : [];
     if (sameEntries(lastEntries, entries)) return lastEntries;
     lastEntries = entries;
     return entries;
@@ -695,10 +696,10 @@ export function createTurnToc(opts: {
     tryResolvePendingJump(entry.rowKey);
   };
 
-  const jumpTo = (id: string) => {
-    const entry = items().find((item) => item.id === id);
+  const jumpTo = (id: string, turnKey = viewedTurn()) => {
+    if (!turnKey) return;
+    const entry = itemsForTurn(turnKey).find((item) => item.id === id);
     if (!entry) return;
-    const turnKey = viewedTurn();
     const epoch = ++jumpEpoch;
     opts.onBeforeJump();
     pendingJump = null;
@@ -742,6 +743,7 @@ export function createTurnToc(opts: {
     turnKey: viewedTurn,
     items,
     activeId,
+    itemsForTurn,
     shown,
     bindRow,
     onVisibleRowsChange,

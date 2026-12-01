@@ -225,6 +225,7 @@ import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
 import { sameValue } from '../../../shared/value';
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import {
+  botOutlineSources,
   botTurnReply,
   quoteBotMessage,
   reportedImageSession,
@@ -245,7 +246,7 @@ import {
   MessageRow,
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
-import { MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
+import { InlineSections, MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
 import { createTurnToc } from '../../../../products/maka/workbench/app/turnToc';
 import { compactTranscriptSize } from '../../../../products/maka/workbench/app/QuickBar';
 import { FinalActions } from '../../../../products/maka/workbench/app/FinalActions';
@@ -297,6 +298,7 @@ import type {
   TurnPresentation,
 } from '../../../../products/maka/workbench/app/processGroups';
 import {
+  leftTurnRail,
   railWidth,
   ReturnToLatest,
   TurnNavigation,
@@ -5241,6 +5243,7 @@ export function Conversation(props: ConversationProps) {
   const railInset = () => (platform.idiom !== 'terminal' && railShown() ? railWidth() + 8 : 0);
   const rail = () => (
     <TurnNavigation
+      sections={leftTurnRail() && turnToc.mode().kind !== 'docked' ? sections : undefined}
       items={navigationItems}
       active={visibleTurn}
       visible={visibleTurns}
@@ -5276,6 +5279,7 @@ export function Conversation(props: ConversationProps) {
     listWidth: historyWidth,
     viewportHeight: () => readingSize().height,
     railInset,
+    leftRailInset: () => (leftTurnRail() ? railInset() : 0),
     atBottom: () => !historyBelow(),
     isTerminal: () => platform.idiom === 'terminal',
     rowTurnKey: entryTurn,
@@ -5291,11 +5295,7 @@ export function Conversation(props: ConversationProps) {
     rowOutputSources: (rowKey) => {
       if (rowKey.startsWith('bot/')) {
         const turnKey = rowKey.slice(4);
-        return bot.forTurn(turnKey).map((message) => ({
-          keyPrefix: `${message.sequence}:`,
-          text: message.text,
-          streaming: false,
-        }));
+        return botOutlineSources(bot.forTurn(turnKey));
       }
       if (rowStates.get(rowKey)?.sourceMode()) return [];
       const row = currentRow(rowKey);
@@ -5326,6 +5326,17 @@ export function Conversation(props: ConversationProps) {
       });
     },
   });
+  const sections = {
+    items: turnToc.itemsForTurn,
+    select: (key: string, id: string) => turnToc.jumpTo(id, key),
+  };
+  const inlineSections = (rowId: string) => {
+    if (!leftTurnRail() || props.compact || turnToc.mode().kind === 'docked') return false;
+    const key = entryTurn(rowId);
+    if (!key || (railShown() && navigationItems().some((item) => item.turnKey === key)))
+      return false;
+    return sections.items(key)[0]?.rowKey === rowId;
+  };
   const transcriptSize = props.compact ? compactTranscriptSize() : undefined;
   const entryRow = (key: () => string) => (
     <Each of={[key()]} key={(id: string) => id}>
@@ -5864,6 +5875,9 @@ export function Conversation(props: ConversationProps) {
               tocRow?.onHeight(bounds.size.height);
             }}
           >
+            <If when={inlineSections(rowId)}>
+              <InlineSections turnKey={() => entryTurn(rowId)!} sections={sections} />
+            </If>
             {body}
           </View>
         );
@@ -6123,7 +6137,13 @@ export function Conversation(props: ConversationProps) {
           </If>
           <View
             onLayout={({ bounds }) => historyWidth.set(bounds.size.width)}
-            style={{ flex: 1, minHeight: 0, flexDirection: 'row', paddingRight: railInset() }}
+            style={{
+              flex: 1,
+              minHeight: 0,
+              flexDirection: 'row',
+              paddingLeft: leftTurnRail() ? railInset() : 0,
+              paddingRight: leftTurnRail() ? 0 : railInset(),
+            }}
           >
             <List
               ref={list}
@@ -6204,10 +6224,11 @@ export function Conversation(props: ConversationProps) {
                   : {}
               }
               // The list spans the margins too, so the wheel scrolls it anywhere
-              // beside the reading column; the matching left inset keeps that
+              // beside the reading column; the opposite content inset keeps that
               // column centered in the window.
               contentStyle={{
-                paddingLeft: railInset(),
+                paddingLeft: leftTurnRail() ? 0 : railInset(),
+                paddingRight: leftTurnRail() ? railInset() : 0,
                 paddingBottom: platform.idiom === 'terminal' ? 0 : 16,
               }}
               style={{ flex: 1, minHeight: 0 }}
@@ -6281,10 +6302,15 @@ export function Conversation(props: ConversationProps) {
             <If when={platform.idiom !== 'terminal' && historyBelow()}>
               <HistoryEdgeFade inset={railInset} bottom />
             </If>
-            <If when={turnToc.shown()}>
+            <If when={turnToc.shown() && (!leftTurnRail() || turnToc.mode().kind === 'docked')}>
               <View
                 style={[
-                  { position: 'absolute', top: 0, bottom: 0, left: 0 },
+                  {
+                    position: 'absolute',
+                    top: 0,
+                    bottom: 0,
+                    left: 0,
+                  },
                   { pointerEvents: 'box-none', flexDirection: 'row' },
                 ]}
               >
@@ -6302,7 +6328,12 @@ export function Conversation(props: ConversationProps) {
                 style={[
                   platform.idiom === 'terminal'
                     ? { width: railWidth() }
-                    : { position: 'absolute', top: 0, bottom: 0, right: 8 },
+                    : {
+                        position: 'absolute',
+                        top: 0,
+                        bottom: 0,
+                        ...(leftTurnRail() ? { left: 8 } : { right: 8 }),
+                      },
                   { pointerEvents: 'box-none', flexDirection: 'row' },
                 ]}
               >

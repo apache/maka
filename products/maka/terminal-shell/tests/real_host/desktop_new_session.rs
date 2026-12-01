@@ -3422,70 +3422,56 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     desktop.press("Return to latest").await;
     desktop.control("▸ Verify Marker").await;
 
-    // Live-resize to a medium desktop width (1180x600 with sidebar open -> ~60pt left margin):
-    // switches from docked TOC to compact left rail + native Popover without overlapping prose.
-    desktop
-        .platform
-        .set_viewport(
-            size(
-                nsh_terminal::DevicePixels(1180),
-                nsh_terminal::DevicePixels(600),
-            ),
-            1.0,
-        )
-        .unwrap();
-    desktop.pump();
-    let rail = desktop.control("Table of contents").await;
-    desktop.artifact("toc-turn3-compact-rail");
-    desktop.hover_at(rail.center());
-    desktop.control("Jump to section: Rollout Plan").await;
-    desktop.artifact("toc-turn3-compact-hover");
-    // Pin via click, then dismiss with Escape.
-    desktop.press_at(rail.center());
-    desktop.control("Jump to section: Rollout Plan").await;
-    desktop.key("escape", false);
-    desktop
-        .until("compact TOC popover should close on Escape", || {
-            desktop
-                .controls("Jump to section: Rollout Plan")
-                .is_empty()
-                .then_some(())
-        })
-        .await;
-
-    // Re-pin via click, then dismiss by pressing outside in the prose column.
-    desktop.press_at(rail.center());
-    desktop.control("Jump to section: Rollout Plan").await;
-    desktop.press_at(point(px(900.), px(260.)));
-    desktop
-        .until("compact TOC popover should close on outside press", || {
-            desktop
-                .controls("Jump to section: Rollout Plan")
-                .is_empty()
-                .then_some(())
-        })
-        .await;
-
-    // Narrower viewport (960x600 with sidebar open) has no safe left gutter -> TOC hides cleanly.
-    desktop
-        .platform
-        .set_viewport(
-            size(
-                nsh_terminal::DevicePixels(960),
-                nsh_terminal::DevicePixels(600),
-            ),
-            1.0,
-        )
-        .unwrap();
-    desktop.pump();
-    desktop
-        .until("TOC should hide when left gutter is too narrow", || {
+    // Three prompts have no turn rail. A compact or hidden gutter still leaves the
+    // chapter action in the answer itself. Scroll its first row into reach.
+    for width in [1180, 960] {
+        desktop
+            .platform
+            .set_viewport(
+                size(
+                    nsh_terminal::DevicePixels(width),
+                    nsh_terminal::DevicePixels(600),
+                ),
+                1.0,
+            )
+            .unwrap();
+        desktop.pump();
+        let visible_action = || {
             desktop
                 .controls("Table of contents")
-                .is_empty()
+                .into_iter()
+                .find(|bounds| bounds.top() >= px(40.) && bounds.bottom() <= px(450.))
+        };
+        desktop
+            .retry(
+                "scroll a chapter action into view",
+                || visible_action().is_some(),
+                || {
+                    use nsh_terminal::ScrollWheelEvent;
+                    desktop
+                        .platform
+                        .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
+                            position: point(px(700.), px(260.)),
+                            delta: nsh_terminal::ScrollDelta::Lines(point(0., 14.))
+                        })))
+                        .unwrap();
+                },
+            )
+            .await;
+        let action = visible_action().unwrap();
+        desktop.press_at(action.center());
+        desktop
+            .until("inline chapter action should open its headings", || {
+                (!desktop
+                    .controls("Jump to section: Turn One Overview")
+                    .is_empty()
+                    || !desktop.controls("Jump to section: Rollout Plan").is_empty()
+                    || !desktop.controls("Jump to section: Short Note").is_empty())
                 .then_some(())
-        })
-        .await;
+            })
+            .await;
+        desktop.press_at(point(px(850.), px(300.)));
+    }
 
     desktop.close().await;
     fixture.finish().await;
@@ -3567,8 +3553,13 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
             })
             .collect::<Vec<_>>()
             .join("\n\n");
+        let repeated = if chapter == 2 || chapter == 6 {
+            "## Summary\n\n"
+        } else {
+            ""
+        };
         let text = format!(
-            "# Chapter {chapter:02}\n\n<details><summary>Start {chapter:02}</summary>Chapter start.</details>\n\n{paragraphs}\n\n<details><summary>End {chapter:02}</summary>Chapter end.</details>"
+            "# Chapter {chapter:02}\n\n<details><summary>Start {chapter:02}</summary>Chapter start.</details>\n\n{paragraphs}\n\n{repeated}<details><summary>End {chapter:02}</summary>Chapter end.</details>"
         );
         reply1
             .packet(json!({
@@ -3623,6 +3614,15 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
         )
         .await;
     desktop.artifact("toc-multirow-ch7");
+
+    // The same title on two virtualized rows must land in the chosen row.
+    for (index, marker) in [(0, "▸ End 02"), (1, "▸ End 06")] {
+        let mut rows = desktop.controls("Jump to section: Summary");
+        rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+        assert_eq!(rows.len(), 2);
+        desktop.press_at(rows[index].center());
+        desktop.control(marker).await;
+    }
 
     // Clicking unmounted Chapter 01 jumps across outer rows to Start 01 and activates Chapter 01.
     desktop.press("Jump to section: Chapter 01").await;
