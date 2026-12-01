@@ -2484,7 +2484,7 @@ export function createConversationUi(
     host,
     useNativeFolderPicker: () => ownTitleBar,
     alive: () => alive,
-    blocked: () => connectionLost() || recovering() || busy(),
+    blocked: () => connectionLost() || recovering() || busy() || removingProject(),
     refresh: () => browsing.refresh(),
     expandProject: expandProjectGroup,
     openPicker: () => open({ kind: 'workspaces', sessionId: selected(), purpose: 'project' }),
@@ -2506,7 +2506,7 @@ export function createConversationUi(
   };
   const startRemoveProject = (target: SidebarProjectRemoveTarget) => {
     if (!alive || connectionLost() || recovering() || busy() || projectActionBusy()) return;
-    if (!target.project || target.project.archived || target.knownSessionCount > 0) {
+    if (target.kind !== 'project' || target.project.archived || target.knownSessionCount > 0) {
       open({ kind: 'remove_project', sessionId: selected(), target });
       return;
     }
@@ -3759,7 +3759,7 @@ export function createConversationUi(
                         const owner = handle();
                         if (owner && archivedSessions.includes(owner.sessionId))
                           await owner.refresh();
-                        if (alive && (archivedProject || !current.target.project))
+                        if (alive && (archivedProject || current.target.kind === 'path'))
                           forgetProjectGroup(current.target.key);
                         await browsing.refresh();
                       }}

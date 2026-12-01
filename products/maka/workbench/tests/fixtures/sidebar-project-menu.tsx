@@ -87,11 +87,19 @@ function Fixture() {
     makeProject('p-beta', 'Beta', '/work/beta'),
   ];
   let serverSessions: AgentSession[] = [
+    makeSession('s-bot', 'Maka Bot', '/work/alpha', { projectId: 'p-alpha' }),
+    makeSession('s-bot-worker', 'Bot task', '/work/alpha', {
+      projectId: 'p-alpha',
+      parentSessionId: 's-bot',
+    }),
     makeSession('s-pin', 'Pinned alpha', '/work/alpha', { projectId: 'p-alpha', pinned: true }),
     makeSession('s-alpha-root', 'Fix parser', '/work/alpha', { projectId: 'p-alpha' }),
     makeSession('s-alpha-child', 'Child task', '/work/alpha', {
       projectId: 'p-alpha',
       parentSessionId: 's-alpha-root',
+    }),
+    makeSession('s-unloaded', 'Pending project session', '/work/unloaded', {
+      projectId: 'p-unloaded',
     }),
     makeSession('s-wt', 'Review PR #7052', '/tmp/sub/worktree'),
   ];
@@ -186,13 +194,13 @@ function Fixture() {
   } as unknown as Host;
 
   const startRemove = (target: SidebarProjectRemoveTarget) => {
-    if (!target.project || target.project.archived || target.knownSessionCount > 0) {
+    if (target.kind !== 'project' || target.project.archived || target.knownSessionCount > 0) {
       overlay.set({ kind: 'remove', instance: ++nextOverlay, target });
       return;
     }
     const project = target.project;
     void (async () => {
-      const active = await listActiveGroupSessions(host, target, null);
+      const active = await listActiveGroupSessions(host, target, 's-bot');
       if (active.length > 0) {
         overlay.set({ kind: 'remove', instance: ++nextOverlay, target, initialSessions: active });
         return;
@@ -220,6 +228,7 @@ function Fixture() {
             selectSession={async () => true}
             create={asyncNoop}
             newConversation={noop}
+            botSession={() => 's-bot'}
             renameProject={(project) =>
               overlay.set({ kind: 'rename', instance: ++nextOverlay, project })
             }
@@ -255,6 +264,7 @@ function Fixture() {
               <ProjectRemoveDialog
                 target={current.target}
                 initialSessions={current.initialSessions}
+                botSessionId={() => 's-bot'}
                 archiveSession={async (session) => {
                   bump('archivedSessions');
                   serverSessions = serverSessions.map((s) =>

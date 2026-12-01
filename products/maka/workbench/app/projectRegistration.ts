@@ -34,6 +34,7 @@ import type {
 import type { Host } from './host';
 import { tr } from './locale';
 import type { SessionActionTarget } from './sessionLifecycle';
+import { workspaceSessions } from './sessionNesting';
 import { settingsValue } from './settingsOperations';
 import { errorMessage, errorText, message as uiMessage, renderText, UiError } from './text';
 
@@ -294,15 +295,24 @@ async function retryProjectStep(
   throw new UiError(PROJECT_ERRORS.changed);
 }
 
-export type SidebarProjectRemoveTarget = {
-  key: string;
-  name: string;
-  project: AgentProject | null;
-  path: string | null;
-  seedSessionId: string | null;
-  knownSessionCount: number;
-  maybeMore: boolean;
-};
+export type SidebarProjectRemoveTarget =
+  | {
+      kind: 'project';
+      key: string;
+      name: string;
+      project: AgentProject;
+      knownSessionCount: number;
+      maybeMore: boolean;
+    }
+  | {
+      kind: 'path';
+      key: string;
+      name: string;
+      path: string;
+      seedSessionId: string;
+      knownSessionCount: number;
+      maybeMore: boolean;
+    };
 
 /** Renames a registered project using its captured CAS revision. */
 export async function renameProject(
@@ -336,18 +346,26 @@ export async function archiveProject(
   throw new UiError(PROJECT_ERRORS[result.kind]);
 }
 
-/** Lists all active, unpinned conversations under a sidebar project or workspace path group. */
+/**
+ * Lists all active, unpinned non-Bot conversations under a sidebar project or workspace path group.
+ * When `botSessionId` is `undefined` (not yet resolved by the caller), queries `agent.botOutbox`
+ * first so Bot workers belonging to the same project are never swept into project removal.
+ */
 export async function listActiveGroupSessions(
   host: Pick<Host, 'query'>,
-  target: Pick<SidebarProjectRemoveTarget, 'project' | 'path' | 'seedSessionId'>,
+  target:
+    | { kind: 'project'; project: Pick<AgentProject, 'reference'> }
+    | { kind: 'path'; path: string; seedSessionId: string },
   botSessionId?: string | null,
 ): Promise<AgentSession[]> {
-  const scope: AgentSessionListScope | null = target.project
-    ? { kind: 'project', projectId: target.project.reference.id }
-    : target.seedSessionId
-      ? { kind: 'workspace', sessionId: target.seedSessionId }
-      : null;
-  if (!scope) return [];
+  const resolvedBotId =
+    botSessionId !== undefined
+      ? botSessionId
+      : ((await host.query('agent', 'botOutbox', { limit: 0 })).sessionId ?? null);
+  const scope: AgentSessionListScope =
+    target.kind === 'project'
+      ? { kind: 'project', projectId: target.project.reference.id }
+      : { kind: 'workspace', sessionId: target.seedSessionId };
 
   type SessionPage = ServiceMethods['agent']['list']['output'];
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -385,16 +403,6 @@ export async function listActiveGroupSessions(
       }
       revision = page.revision;
       for (const session of page.sessions) {
-        if (session.archived || session.pinned || session.id === botSessionId) continue;
-        // Workspace scope matches every conversation at the same path; keep unregistered path
-        // removal scoped strictly to conversations outside any registered project.
-        if (
-          !target.project &&
-          (session.workspace.projectId ||
-            (target.path !== null && session.workspace.path !== target.path))
-        ) {
-          continue;
-        }
         byId.set(session.id, session);
       }
       if (!page.after) break;
@@ -402,7 +410,23 @@ export async function listActiveGroupSessions(
         throw new UiError('Conversation paging did not advance. Refresh to continue.');
       position = { kind: 'after', revision, cursor: page.after };
     }
-    if (!restart) return [...byId.values()];
+    if (!restart) {
+      // Reuse the sidebar's Bot-descendant exclusion over the full group before dropping
+      // archived/pinned rows so multi-hop Bot chains still resolve when parents are filtered.
+      const nonBot = workspaceSessions([...byId.values()], resolvedBotId, 'all', true);
+      return nonBot.filter((session) => {
+        if (session.archived || session.pinned) return false;
+        // Workspace scope matches every conversation at the same path; keep unregistered path
+        // removal scoped strictly to conversations outside any registered project.
+        if (
+          target.kind === 'path' &&
+          (session.workspace.projectId || session.workspace.path !== target.path)
+        ) {
+          return false;
+        }
+        return true;
+      });
+    }
   }
   throw new UiError('Conversations changed while reading. Refresh to try again.');
 }
@@ -413,7 +437,7 @@ export async function listActiveGroupSessions(
  */
 export async function removeSidebarProject(input: {
   host: ProjectControlHost;
-  target: Pick<SidebarProjectRemoveTarget, 'project'>;
+  target: { kind: 'project'; project: AgentProject } | { kind: 'path' };
   sessions: readonly SessionActionTarget[];
   archiveSession(session: SessionActionTarget): Promise<void>;
 }): Promise<{ archivedSessions: string[]; archivedProject: AgentProject | null }> {
@@ -423,7 +447,7 @@ export async function removeSidebarProject(input: {
     archivedSessions.push(session.id);
   }
   const archivedProject =
-    input.target.project && !input.target.project.archived
+    input.target.kind === 'project' && !input.target.project.archived
       ? await archiveProject(input.host, input.target.project)
       : null;
   return { archivedSessions, archivedProject };

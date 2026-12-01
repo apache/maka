@@ -335,7 +335,7 @@ test('renameProject and archiveProject dispatch CAS mutations and surface valida
   await assert.rejects(archiveProject(invalidHost, active), /This project cannot be removed/);
 });
 
-test('listActiveGroupSessions pages all unpinned active conversations and isolates unregistered paths', async () => {
+test('listActiveGroupSessions excludes Bot descendants, resolves unknown Bot id, and isolates unregistered paths', async () => {
   const session = (id, path, opts = {}) => ({
     id,
     revision: 'r1',
@@ -343,51 +343,65 @@ test('listActiveGroupSessions pages all unpinned active conversations and isolat
     labels: [],
     archived: opts.archived ?? false,
     pinned: opts.pinned ?? false,
+    parentSessionId: opts.parent ?? null,
+    ...(opts.ancestors ? { ancestorIds: opts.ancestors } : {}),
     workspace: { path, projectId: opts.projectId ?? null },
   });
 
-  // Registered project: retries once on agent_catalog_changed, paginates, excludes pinned/archived/bot.
-  let calls = 0;
+  // Registered project with botSessionId === undefined: resolves botOutbox first, retries once on
+  // agent_catalog_changed, paginates, and excludes pinned, archived, Bot, and Bot worker descendants.
+  let listCalls = 0;
+  let botQueries = 0;
   const projectHost = makeHost({
     query: async (_ep, method, input) => {
+      if (method === 'botOutbox') {
+        botQueries++;
+        return { sessionId: 's-bot' };
+      }
       assert.equal(method, 'list');
       assert.equal(input.rootsOnly, false);
       assert.deepEqual(input.scope, { kind: 'project', projectId: 'p-1' });
-      calls++;
-      if (calls === 1) {
+      listCalls++;
+      if (listCalls === 1) {
         return {
           revision: 'rev-1',
           sessions: [session('s-root', '/work/p', { projectId: 'p-1' })],
           after: 's-root',
         };
       }
-      if (calls === 2) throw new Error('agent_catalog_changed');
-      if (calls === 3) {
+      if (listCalls === 2) throw new Error('agent_catalog_changed');
+      if (listCalls === 3) {
         return {
           revision: 'rev-2',
           sessions: [
             session('s-root', '/work/p', { projectId: 'p-1' }),
             session('s-pinned', '/work/p', { projectId: 'p-1', pinned: true }),
             session('s-bot', '/work/p', { projectId: 'p-1' }),
+            session('s-bot-worker', '/work/p', { projectId: 'p-1', parent: 's-bot' }),
           ],
-          after: 's-bot',
+          after: 's-bot-worker',
         };
       }
       return {
         revision: 'rev-2',
         sessions: [
-          session('s-child', '/work/p', { projectId: 'p-1' }),
+          session('s-child', '/work/p', { projectId: 'p-1', parent: 's-root' }),
+          session('s-bot-grandchild', '/work/p', {
+            projectId: 'p-1',
+            parent: 's-bot-worker',
+            ancestors: ['s-bot-worker', 's-bot'],
+          }),
           session('s-archived', '/work/p', { projectId: 'p-1', archived: true }),
         ],
         after: null,
       };
     },
   });
-  const listedProject = await listActiveGroupSessions(
-    projectHost,
-    { project: project('p-1', 'P', '/work/p'), path: null, seedSessionId: null },
-    's-bot',
-  );
+  const listedProject = await listActiveGroupSessions(projectHost, {
+    kind: 'project',
+    project: project('p-1', 'P', '/work/p'),
+  });
+  assert.equal(botQueries, 1);
   assert.deepEqual(
     listedProject.map((s) => s.id),
     ['s-root', 's-child'],
@@ -395,7 +409,8 @@ test('listActiveGroupSessions pages all unpinned active conversations and isolat
 
   // Unregistered path group: excludes sessions belonging to a registered project at the same path.
   const pathHost = makeHost({
-    query: async (_ep, _method, input) => {
+    query: async (_ep, method, input) => {
+      assert.equal(method, 'list');
       assert.deepEqual(input.scope, { kind: 'workspace', sessionId: 's-loose' });
       return {
         revision: 'rev-3',
@@ -409,11 +424,11 @@ test('listActiveGroupSessions pages all unpinned active conversations and isolat
       };
     },
   });
-  const listedPath = await listActiveGroupSessions(pathHost, {
-    project: null,
-    path: '/work/wt',
-    seedSessionId: 's-loose',
-  });
+  const listedPath = await listActiveGroupSessions(
+    pathHost,
+    { kind: 'path', path: '/work/wt', seedSessionId: 's-loose' },
+    null,
+  );
   assert.deepEqual(
     listedPath.map((s) => s.id),
     ['s-loose'],
@@ -433,7 +448,7 @@ test('removeSidebarProject archives sessions before project and aborts before ar
 
   const ok = await removeSidebarProject({
     host,
-    target: { project: targetProject },
+    target: { kind: 'project', project: targetProject },
     sessions: [
       {
         id: 's-1',
@@ -473,7 +488,7 @@ test('removeSidebarProject archives sessions before project and aborts before ar
   await assert.rejects(
     removeSidebarProject({
       host: failHost,
-      target: { project: targetProject },
+      target: { kind: 'project', project: targetProject },
       sessions: [
         {
           id: 's-1',
@@ -503,11 +518,11 @@ test('removeSidebarProject archives sessions before project and aborts before ar
   );
   assert.deepEqual(failSteps, ['session:s-1']);
 
-  // Unregistered path group (project: null) archives only sessions without mutating project catalog.
+  // Unregistered path group archives only sessions without mutating project catalog.
   const pathSteps = [];
   const pathResult = await removeSidebarProject({
     host: failHost,
-    target: { project: null },
+    target: { kind: 'path' },
     sessions: [
       {
         id: 's-path',

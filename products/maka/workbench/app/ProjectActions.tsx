@@ -226,7 +226,7 @@ export function ProjectRemoveDialog(props: {
         const listed = await listActiveGroupSessions(
           host,
           props.target,
-          props.botSessionId?.() ?? null,
+          props.botSessionId ? props.botSessionId() : null,
         );
         if (alive) sessions.set(listed);
       } catch (reason) {
@@ -262,11 +262,12 @@ export function ProjectRemoveDialog(props: {
       if (alive) props.close();
     } catch (reason) {
       if (archivedSessions.length > 0 && alive) {
+        // Drop confirmed archives before refreshing so retrying never replays stale revisions,
+        // even if refreshing the open conversation fails.
+        const done = new Set(archivedSessions);
+        sessions.set(active.filter((item) => !done.has(item.id)));
         try {
           await props.removed({ archivedSessions, archivedProject: null });
-          // Drop already-archived sessions from local state so retrying does not replay them.
-          const done = new Set(archivedSessions);
-          if (alive) sessions.set(active.filter((item) => !done.has(item.id)));
         } catch {
           // Keep the original removal error visible.
         }
@@ -278,13 +279,15 @@ export function ProjectRemoveDialog(props: {
     }
   };
 
+  const title = () => tr('Remove “{name}” from sidebar?', { name: props.target.name });
+
   const detail = () => {
     const active = sessions();
     if (active === null) {
       return loading() ? tr('Checking active conversations in this project…') : undefined;
     }
     const count = active.length;
-    if (props.target.project && !props.target.project.archived) {
+    if (props.target.kind === 'project' && !props.target.project.archived) {
       if (count === 0) {
         return tr(
           'This hides the project from the sidebar without deleting files on disk. You can restore it later by adding the folder again.',
@@ -299,11 +302,14 @@ export function ProjectRemoveDialog(props: {
   };
 
   return (
-    <ModalDialog size="alert" onCancel={cancel}>
-      <DialogHeader
-        title={tr('Remove “{name}” from sidebar?', { name: props.target.name })}
-        detail={detail()}
-      />
+    <ModalDialog
+      size="alert"
+      role="alertdialog"
+      accessibilityLabel={title()}
+      accessibilityDescription={detail()}
+      onCancel={cancel}
+    >
+      <DialogHeader title={title()} detail={detail()} />
       <If when={renderText(error())}>
         <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{renderText(error())}</Text>
       </If>

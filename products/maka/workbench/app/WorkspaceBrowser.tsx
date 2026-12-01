@@ -1322,7 +1322,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     <View style={{ flexDirection: 'row', height: 32 }}>
                       <Button
                         accessibilityLabel={tr('Add project')}
-                        disabled={!props.addProject || addingProject() || props.connectionLost()}
+                        disabled={
+                          !props.addProject ||
+                          addingProject() ||
+                          Boolean(props.projectActionBusy?.()) ||
+                          props.connectionLost()
+                        }
                         onPress={props.addProject ? inputAction(props.addProject, null) : undefined}
                         style={{
                           flex: 1,
@@ -1422,7 +1427,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       tooltip={textTooltip(() =>
                         addingProject() ? tr('Adding project…') : tr('Add project'),
                       )}
-                      disabled={!props.addProject || addingProject() || props.connectionLost()}
+                      disabled={
+                        !props.addProject ||
+                        addingProject() ||
+                        Boolean(props.projectActionBusy?.()) ||
+                        props.connectionLost()
+                      }
                       onPress={props.addProject ? inputAction(props.addProject, null) : undefined}
                       style={{
                         width: 32,
@@ -1529,7 +1539,34 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   Boolean(props.renameProject) &&
                   group().project !== null &&
                   !group().project!.archived;
-                const canRemove = () => projectRow() && Boolean(props.removeProject);
+                const removeTarget = (): SidebarProjectRemoveTarget | null => {
+                  const current = group();
+                  if (current.project !== null) {
+                    return {
+                      kind: 'project',
+                      key: current.key,
+                      name: current.name,
+                      project: current.project,
+                      knownSessionCount: current.sessions.length,
+                      maybeMore: browser.hasMore(),
+                    };
+                  }
+                  const seed = current.sessions[0];
+                  if (current.key.startsWith('path:') && current.path !== null && seed) {
+                    return {
+                      kind: 'path',
+                      key: current.key,
+                      name: current.name,
+                      path: current.path,
+                      seedSessionId: seed,
+                      knownSessionCount: current.sessions.length,
+                      maybeMore: browser.hasMore(),
+                    };
+                  }
+                  return null;
+                };
+                const canRemove = () =>
+                  projectRow() && Boolean(props.removeProject) && removeTarget() !== null;
                 const hasMenu = () => projectRow() && (canCreate() || canRename() || canRemove());
                 let menuOpen = false;
                 const setMenuOpen = (next: boolean) => {
@@ -1659,16 +1696,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         if (project && !project.archived) props.renameProject?.(project);
                       }}
                       onRemove={() => {
-                        const current = group();
-                        props.removeProject?.({
-                          key: current.key,
-                          name: current.name,
-                          project: current.project,
-                          path: current.path,
-                          seedSessionId: current.sessions[0] ?? null,
-                          knownSessionCount: current.sessions.length,
-                          maybeMore: browser.hasMore(),
-                        });
+                        const target = removeTarget();
+                        if (target) props.removeProject?.(target);
                       }}
                     />
                   </ContextMenu>

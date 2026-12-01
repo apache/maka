@@ -3155,6 +3155,15 @@ mod tests {
         // Pinned conversation stays intact in Pinned section.
         app.wait_for("text:Pinned alpha").unwrap();
 
+        // Unloaded project: group must not expose Remove as a loose path group.
+        app.right_click("label:Collapse unloaded").unwrap();
+        assert!(
+            !app.screen()
+                .matches("label:Remove project unloaded")
+                .unwrap()
+        );
+        app.press_key("escape").unwrap();
+
         // 4. Unregistered path group has no Rename action and archives its folder conversations.
         app.right_click("label:Collapse worktree").unwrap();
         app.wait_for("label:Remove project worktree").unwrap();
