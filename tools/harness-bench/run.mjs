@@ -52,7 +52,7 @@ const usage = [
   '      [--lanes 1] [--runs 1]',
   '  stress --suite deep-grind|burst-flood|cliff-ramp|chaos-storm|firehose|all --harnesses a,b',
   '      [--turns <n>] [--parallel <n>] [--output-bytes <n>] [--steps ' + defaultCliffSteps + ']',
-  '      [--lanes <n>] [--latency-profile instant|frontier] [--chunk-chars 16] [--wire-poison]',
+  '      [--lanes <n>] [--latency-profile instant|frontier] [--chunk-chars 4] [--wire-poison]',
   '      [--max-cluster-rss-gib <GiB>] [--timeout-ms <ms>]',
   '  The cliff RSS cap defaults to 16 GiB (32 elsewhere). Chaos timeout defaults to 90000 ms (120000 elsewhere).',
   '  All commands that run lanes accept --mock-bin <path> and --output <directory>.',
@@ -726,9 +726,9 @@ async function stress({ config, adapters, provenance, output, options, signal })
       chunkChars: suite === 'firehose' ? config.chunkChars : undefined,
       retryAfterMs: suite === 'chaos-storm' ? 80 : undefined, wirePoison: config.wirePoison || suite === 'chaos-storm',
     } : undefined;
-    const timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
+    const timeoutMs = options.timeoutMs ?? (suite === 'cliff-ramp' ? defaultTimeoutMs : 240_000);
     const maxClusterRssGib = options.maxClusterRssGib ?? (['cliff-ramp', 'deep-grind', 'burst-flood', 'chaos-storm', 'firehose'].includes(suite) ? 16 : defaultClusterRssGib);
-    const defaultLanes = { 'burst-flood': 8, 'chaos-storm': 32, firehose: 32 }[suite] ?? 1;
+    const defaultLanes = { 'deep-grind': 4, 'burst-flood': 32, 'chaos-storm': 128, firehose: 128 }[suite] ?? 1;
     const settings = { ...options, timeoutMs, maxClusterRssGib, wire, stress: {
       suite, ...workload,
       timeoutMs, rssRailGiB: maxClusterRssGib, tiers: config.steps,

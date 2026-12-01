@@ -20,9 +20,9 @@
 export const stressSuites = ['deep-grind', 'burst-flood', 'cliff-ramp', 'chaos-storm', 'firehose'];
 
 export function stressParameters(suite, {
-  turns = { 'deep-grind': 500, 'burst-flood': 12, 'cliff-ramp': 12, 'chaos-storm': 32, firehose: 40 }[suite],
+  turns = { 'deep-grind': 1000, 'burst-flood': 20, 'cliff-ramp': 24, 'chaos-storm': 48, firehose: 80 }[suite],
   parallel = suite === 'burst-flood' ? 64 : 16,
-  outputBytes = { 'deep-grind': 262_144, 'burst-flood': 1_048_576, 'chaos-storm': 262_144 }[suite] ?? 16_384,
+  outputBytes = { 'deep-grind': 524_288, 'burst-flood': 1_048_576, 'chaos-storm': 524_288, 'cliff-ramp': 131_072 }[suite] ?? 16_384,
 } = {}) {
   return { turns, parallel, outputBytes };
 }
@@ -66,19 +66,19 @@ export function generateStressScenario(suite, options) {
   const edit = (path, old, replacement) => ({ editFile: { path, old, new: replacement } });
 
   if (suite === 'burst-flood') {
-    const largePerTurn = parallel >= 16 ? 2 : 1;
+    const largePerTurn = parallel >= 16 ? 4 : 1;
     for (let turn = 1; turn <= turns; turn++) {
       const actions = Array.from({ length: largePerTurn }, () => large());
       for (let i = largePerTurn; i < parallel; i++) {
         const id = turn + '-' + i;
         if (i % 4 === 1) actions.push(file('burst-input-' + id + '.txt', 'burst-source=' + id + '\n'));
         else if (i % 4 === 2) actions.push(write('burst-output-' + id + '.txt', 'burst-result=' + id + '\n'));
-        else actions.push(shell('probe-' + id, "sleep 0.1 && printf 'burst-probe-" + id + "'"));
+        else actions.push(shell('probe-' + id, "printf 'burst-probe-" + id + "'"));
       }
       step({ parallelBatch: actions });
     }
   } else if (suite === 'firehose') {
-    const payload = '東京🦀 café \\"quoted\\" \\n '.repeat(64);
+    const payload = '東京🦀 café \\"quoted\\" \\n '.repeat(256);
     for (let turn = 1; turn <= turns; turn++) {
       step(write('firehose-' + turn + '.txt', turn + ' ' + payload + '\n'));
     }
@@ -93,6 +93,8 @@ export function generateStressScenario(suite, options) {
       } else if (suite === 'chaos-storm' && turns >= 16 && turn % 8 === 0) {
         step(large());
       } else if (suite === 'deep-grind' && turn % 5 === 0) {
+        step(large());
+      } else if (suite === 'cliff-ramp' && turn % 6 === 0) {
         step(large());
       } else if (turn === 1 || turn % (suite === 'deep-grind' ? 5 : 4) === 1) {
         path = 'state-' + turn + '.txt';
