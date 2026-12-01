@@ -3056,6 +3056,11 @@ export interface ServiceMethods {
       input: Runtime.AgentAttachmentImageRead;
       output: Runtime.AgentAttachmentImagePage;
     };
+    attachmentIsImage: {
+      mode: 'query';
+      input: Runtime.AgentAttachmentIsImageRead;
+      output: boolean;
+    };
     botOutbox: {
       mode: 'query';
       input: {

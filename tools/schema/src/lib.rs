@@ -353,6 +353,7 @@ pub fn catalog() -> Value {
         root::<maka_agent_api::contract::ToolImageRead>(&mut g),
         root::<maka_agent_api::contract::ToolImagePage>(&mut g),
         root::<maka_agent_api::contract::AttachmentImageRead>(&mut g),
+        root::<maka_agent_api::contract::AttachmentIsImageRead>(&mut g),
         root::<maka_agent_api::contract::AttachmentImageSource>(&mut g),
         root::<maka_agent_api::contract::AttachmentImagePage>(&mut g),
         root::<maka_agent_ports::session::history::Read>(&mut g),

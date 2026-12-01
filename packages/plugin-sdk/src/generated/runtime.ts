@@ -322,6 +322,7 @@ export type RuntimeProtocol =
   | AgentToolImageRead
   | AgentToolImagePage
   | AgentAttachmentImageRead
+  | AgentAttachmentIsImageRead
   | AgentAttachmentImageSource
   | AgentAttachmentImagePage
   | Read
@@ -9248,6 +9249,10 @@ export interface AgentAttachmentImageRead {
   sessionId: string;
   source: AgentAttachmentImageSource;
   offset: number;
+}
+export interface AgentAttachmentIsImageRead {
+  sessionId: string;
+  id: string;
 }
 /**
  * A stable raw-event fence prevents a window from chasing appended messages.
