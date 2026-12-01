@@ -24,7 +24,7 @@ import type {
   ConfigurationLocation,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { tr } from '../../locale';
-import { allSessions } from '../../state/sessions';
+import { hostSessions } from '../../state/sessions';
 import { changeMcp, mcpConfig, projectMcpSummary, type McpConfig } from '../../state/settings/mcp';
 import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { credentialFreeUrl } from '../../state/settings/sourceUrl';
@@ -74,9 +74,8 @@ export function McpSettingsScreen(
     const workspace = scope.workspace();
     return (
       workspace &&
-      allSessions().find(
+      hostSessions(props.rootId).find(
         (item) =>
-          item.rootId === props.rootId &&
           item.session.workspace.path === workspace.path &&
           item.session.kind === 'agent' &&
           !item.session.archived,

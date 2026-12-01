@@ -214,7 +214,8 @@ function SidebarRoomGlyph(props: { members: readonly AgentRoomMember[]; pinned: 
 
 export function createRoomWorkspace(options: {
   host: Host;
-  initial: string | null;
+  selected(): string | null;
+  selectRoom(id: string | null): boolean;
   agentSession(): string | null;
   active(): boolean;
   visible(): boolean;
@@ -227,7 +228,7 @@ export function createRoomWorkspace(options: {
 }) {
   const host = options.host;
   const browser = createBrowsing(host, 'room');
-  const selected = signal(options.initial);
+  const selected = options.selected;
   const { known, remember, rememberParticipants, name, resolveNames, searchSessions } =
     createRoomPeople(host);
   const roomMembersMap = signal(new Map<string, AgentRoomMember[]>());
@@ -278,7 +279,7 @@ export function createRoomWorkspace(options: {
       await composer?.flush();
       if (id !== null && !known().has(id)) await resolveNames([id]);
       if (!alive || generation !== navigation) return false;
-      selected.set(id);
+      if (!options.selectRoom(id)) return false;
       error.set('');
       options.closeNavigation();
       return true;
@@ -437,7 +438,7 @@ export function createRoomWorkspace(options: {
       );
       if (result.kind !== 'changed') throw new Error(result.kind);
       remember([result.session]);
-      if (action === 'archive' && selected() === session.id) selected.set(null);
+      if (alive && action === 'archive' && selected() === session.id) options.selectRoom(null);
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     } finally {
@@ -461,7 +462,7 @@ export function createRoomWorkspace(options: {
         ).reply,
       );
       if (result.kind !== 'removed') throw new Error(result.kind);
-      if (selected() === session.id) selected.set(null);
+      if (alive && selected() === session.id) options.selectRoom(null);
       const sessions = new Map(known());
       sessions.delete(session.id);
       known.set(sessions);
@@ -977,11 +978,10 @@ export function createRoomWorkspace(options: {
     </HostProvider>
   );
 
-  if (options.initial)
-    void resolveNames([options.initial]).catch((reason) => error.set(reasonText(reason)));
+  const initial = untracked(selected);
+  if (initial) void resolveNames([initial]).catch((reason) => error.set(reasonText(reason)));
 
   return {
-    selected,
     title,
     open,
     navigation: navigationView,

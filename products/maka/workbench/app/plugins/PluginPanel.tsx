@@ -59,7 +59,7 @@ export function PluginPanel(props: { docked: boolean; controller: WorkbenchPlugi
               </Button>
             </View>
             <PluginView
-              runtime={plugins.runtime}
+              runtime={current.runtime}
               contribution={current.contribution}
               sessionId={plugins.sessionId}
               input={() => current.input}

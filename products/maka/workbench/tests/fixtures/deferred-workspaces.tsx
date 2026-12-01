@@ -17,18 +17,17 @@
  * under the License.
  */
 
-import { host, mount, signal, Text, View, type JSX } from 'nsh';
+import { host, mount, signal, Text, untracked, View, type JSX } from 'nsh';
 import { Window } from 'nsh/desktop';
 import type {
   UiContext,
   UiHost,
   UiRuntime,
-} from '../../../../packages/plugin-sdk/src/workbench.js';
+} from '../../../../../packages/plugin-sdk/src/workbench.js';
 import type {
   ConversationSessionInput,
-  RoomWorkspaceHandle,
   RoomWorkspaceInput,
-} from '../../../../packages/plugin-sdk/src/workbench-views.js';
+} from '../../../../../packages/plugin-sdk/src/workbench-views.js';
 import { activate } from '../../app/App';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 
@@ -44,7 +43,7 @@ mount(() => {
   };
   let allowLeave = false;
   let capturedShell: ConversationSessionInput['shell'] | null = null;
-  let pendingRoomAttach: ((handle: RoomWorkspaceHandle) => void) | null = null;
+  let pendingRooms: RoomWorkspaceInput<JSX.Element> | null = null;
   let mountedInitialRoom: string | null = null;
   const openedRooms: (string | null)[] = [];
   const selectedRoom = signal<string | null>(null);
@@ -59,7 +58,7 @@ mount(() => {
   const sessionHandle = {
     title: () => 'Test session',
     leave: async () => allowLeave,
-    kind: async (sessionId: string) => (sessionId.startsWith('room-') ? 'room' : 'conversation'),
+    kind: async (sessionId: string) => (sessionId.startsWith('room-') ? 'room' : 'agent'),
     openBot: async () => 'bot',
   };
 
@@ -83,8 +82,8 @@ mount(() => {
         void Promise.resolve().then(() => sessionInput.attach(sessionHandle));
       } else if (id === 'rooms') {
         const roomInput = input as RoomWorkspaceInput<JSX.Element>;
-        mountedInitialRoom = roomInput.initialSessionId;
-        pendingRoomAttach = roomInput.attach;
+        mountedInitialRoom = untracked(roomInput.sessionId);
+        pendingRooms = roomInput;
       }
       void Promise.resolve().then(() => updateStatus());
       return <Text>{`view:${id}`}</Text>;
@@ -126,9 +125,9 @@ mount(() => {
     },
     runtime,
     restored: {
-      workspaceMode: 'conversations',
-      roomSessionId: 'room-saved',
-      sessionId: null,
+      selection: host.params.remoteRooms
+        ? { rootId: 'remote', sessionId: 'room-a', kind: 'room' }
+        : { rootId: 'test', sessionId: null, kind: 'agent' },
       sideSessionIds: [],
       sidebarExpanded: true,
       settings: null,
@@ -153,13 +152,13 @@ mount(() => {
     });
   });
   host.on('attachRooms', () => {
-    const attach = pendingRoomAttach;
-    pendingRoomAttach = null;
-    attach?.({
-      selected: selectedRoom,
+    const rooms = pendingRooms;
+    pendingRooms = null;
+    rooms?.attach({
       title: () => 'Rooms',
       open: async (id) => {
         openedRooms.push(id);
+        if (!rooms.selectRoom(id)) return false;
         selectedRoom.set(id);
         updateStatus(`res=${results.join(',')}`);
         return true;

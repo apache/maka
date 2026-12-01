@@ -228,6 +228,10 @@ async fn enable_stable_query_plans(conn: &mut sqlx::SqliteConnection) -> sqlx::R
 }
 
 impl Journal {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     async fn write(&self, command: write::Command) -> Result<write::Output> {
         let (reply, received) = tokio::sync::oneshot::channel();
         self.writes

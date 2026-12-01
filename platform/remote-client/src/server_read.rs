@@ -17,13 +17,16 @@
  * under the License.
  */
 
-use crate::{RegisteredRootId, ServerDirectorySnapshot};
-use maka_remote_pairing::valid_relay_bearer;
-use maka_remote_transport::TlsTrust;
+use crate::{
+    DeviceIdentity, RegisteredRootId, RemoteClientError, RemoteHostConnection, RootId,
+    ServerDirectorySnapshot, ServerHostEntry, link::Link,
+};
+use maka_remote_pairing::{RelayEndpoint, parse_peer_id, valid_relay_bearer};
+use maka_remote_transport::{PeerEndpoint, Relay, TlsTrust};
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect::Policy};
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{net::IpAddr, time::Duration};
+use std::{io, net::IpAddr, path::Path, time::Duration};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -44,8 +47,12 @@ pub enum ServerReadError {
     Http(#[source] reqwest::Error),
     #[error("invalid Maka Server JSON")]
     Json(#[from] serde_json::Error),
-    #[error("Maka Server JSON decoding task failed")]
+    #[error("Maka Server background task failed")]
     DecodeTask(#[from] tokio::task::JoinError),
+    #[error("invalid Maka Server certificate SHA-256 pin")]
+    InvalidPin,
+    #[error("could not access saved Maka Server membership")]
+    Storage(#[from] io::Error),
 }
 
 #[derive(Debug, Default)]
@@ -57,7 +64,8 @@ pub struct MirrorReadFilter<'a> {
     pub limit: Option<u32>,
 }
 
-/// Authenticated GET access to the Maka Server directory and read-only mirror.
+#[derive(Clone)]
+/// Authenticated access to the Maka Server directory and read-only mirror.
 pub struct MakaServerReadClient {
     origin: Url,
     http: Client,
@@ -191,6 +199,50 @@ impl MakaServerReadClient {
         Ok(self.http.get(url).bearer_auth(token))
     }
 
+    async fn enroll(
+        &self,
+        identity: &DeviceIdentity,
+        invite: &str,
+        display_name: &str,
+    ) -> Result<String, ServerReadError> {
+        if !valid_relay_bearer(invite) {
+            return Err(ServerReadError::InvalidToken);
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Joined {
+            device_token: String,
+        }
+        let proof = hex::encode(identity.sign_enrollment(format!("device\n{invite}").as_bytes()));
+        let url = self
+            .origin
+            .join("/api/v1/devices/join")
+            .expect("static API path");
+        let joined: Joined = Self::json(
+            self.http
+                .post(url)
+                .bearer_auth(invite)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&serde_json::json!({
+                    "peerId": identity.public_key().to_string(),
+                    "displayName": display_name,
+                    "proof": proof,
+                }))?),
+        )
+        .await?;
+        Ok(joined.device_token)
+    }
+
+    async fn relays(&self) -> Result<Vec<RelayEndpoint>, ServerReadError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Health {
+            relay_urls: Vec<RelayEndpoint>,
+        }
+        let url = self.origin.join("/api/v1/health").expect("static API path");
+        Ok(Self::json::<Health>(self.http.get(url)).await?.relay_urls)
+    }
+
     async fn json<T: DeserializeOwned + Send + 'static>(
         request: RequestBuilder,
     ) -> Result<T, ServerReadError> {
@@ -205,4 +257,252 @@ impl MakaServerReadClient {
 
 fn http_error(error: reqwest::Error) -> ServerReadError {
     ServerReadError::Http(error.without_url())
+}
+
+/// Credentials live in the private application support directory, outside
+/// both the operation journal and the UI restoration snapshot.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Membership {
+    server_url: String,
+    device_token: String,
+    cert_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerEnrollment {
+    pub server_url: String,
+    pub invite_token: String,
+    pub cert_sha256: Option<String>,
+    pub device_name: String,
+}
+
+#[derive(Clone)]
+pub struct ServerConnection {
+    client: MakaServerReadClient,
+    token: std::sync::Arc<str>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
+pub enum MirrorRequest {
+    Projects,
+    Sessions {
+        root_id: Option<RootId>,
+        repo_identity: Option<String>,
+        cursor: Option<Value>,
+    },
+    Transcript {
+        root_id: RootId,
+        session_id: String,
+        cursor: Option<Value>,
+    },
+    Search {
+        query: String,
+    },
+}
+
+pub struct ServerDirectory {
+    pub hosts: Vec<ServerHostEntry>,
+    pub revoked: Vec<RootId>,
+    relays: Vec<RelayEndpoint>,
+    relay_token: Option<String>,
+}
+
+impl ServerConnection {
+    pub async fn load(path: &Path) -> Result<Option<Self>, ServerReadError> {
+        let path = path.to_owned();
+        let membership = tokio::task::spawn_blocking(move || match std::fs::File::open(path) {
+            Ok(file) => Ok(Some(serde_json::from_reader::<_, Membership>(
+                io::BufReader::new(file),
+            )?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ServerReadError::Storage(error)),
+        })
+        .await??;
+        membership
+            .map(|membership| {
+                Ok(Self {
+                    client: client(&membership.server_url, membership.cert_sha256.as_deref())?,
+                    token: membership.device_token.into(),
+                })
+            })
+            .transpose()
+    }
+
+    pub async fn enroll(
+        path: &Path,
+        identity: &DeviceIdentity,
+        input: ServerEnrollment,
+    ) -> Result<Self, ServerReadError> {
+        let client = client(&input.server_url, input.cert_sha256.as_deref())?;
+        let token = client
+            .enroll(identity, &input.invite_token, &input.device_name)
+            .await?;
+        let membership = Membership {
+            server_url: client.origin.to_string(),
+            device_token: token.clone(),
+            cert_sha256: input.cert_sha256,
+        };
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let parent = path.parent().expect("membership path has a parent");
+            std::fs::create_dir_all(parent)?;
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            serde_json::to_writer(&mut file, &membership)?;
+            file.as_file().sync_all()?;
+            file.persist(&path).map_err(|error| error.error)?;
+            Ok::<_, ServerReadError>(())
+        })
+        .await??;
+        Ok(Self {
+            client,
+            token: token.into(),
+        })
+    }
+
+    pub async fn directory(&self) -> Result<ServerDirectory, ServerReadError> {
+        let (snapshot, relays) =
+            tokio::try_join!(self.client.directory(&self.token), self.client.relays(),)?;
+        let revoked = snapshot
+            .revoked_hosts
+            .into_iter()
+            .map(|host| RootId::from(host.root_id))
+            .collect::<Vec<_>>();
+        let hosts = snapshot
+            .hosts
+            .into_iter()
+            .filter(|host| {
+                host.revoked_at_ms.is_none()
+                    && !revoked
+                        .iter()
+                        .any(|root| root.as_str() == host.root_id.as_str())
+            })
+            .collect();
+        Ok(ServerDirectory {
+            hosts,
+            revoked,
+            relays,
+            relay_token: snapshot.relay_auth_token,
+        })
+    }
+
+    /// Return a discriminated status across the native/JS boundary so clients
+    /// can restart an expired page without parsing error messages.
+    pub async fn mirror(&self, request: MirrorRequest) -> Result<Value, ServerReadError> {
+        let result = match request {
+            MirrorRequest::Projects => self.client.mirror_projects(&self.token).await,
+            MirrorRequest::Sessions {
+                root_id,
+                repo_identity,
+                cursor,
+            } => {
+                let root = root_id
+                    .map(TryInto::try_into)
+                    .transpose()
+                    .map_err(|_| ServerReadError::InvalidSessionId)?;
+                self.client
+                    .mirror_sessions(
+                        &self.token,
+                        MirrorReadFilter {
+                            root_id: root.as_ref(),
+                            repo_identity: repo_identity.as_deref(),
+                            cursor: cursor.as_ref(),
+                            limit: Some(100),
+                        },
+                    )
+                    .await
+            }
+            MirrorRequest::Transcript {
+                root_id,
+                session_id,
+                cursor,
+            } => {
+                let root = root_id
+                    .try_into()
+                    .map_err(|_| ServerReadError::InvalidSessionId)?;
+                self.client
+                    .mirror_transcript(&self.token, &root, &session_id, cursor.as_ref(), Some(100))
+                    .await
+            }
+            MirrorRequest::Search { query } => {
+                self.client
+                    .mirror_search(&self.token, &query, Some(50))
+                    .await
+            }
+        };
+        match result {
+            Ok(value) => Ok(serde_json::json!({"kind":"ready","value":value})),
+            Err(ServerReadError::Status(StatusCode::CONFLICT)) => {
+                Ok(serde_json::json!({"kind":"changed"}))
+            }
+            Err(ServerReadError::Status(StatusCode::PAYLOAD_TOO_LARGE)) => {
+                Ok(serde_json::json!({"kind":"too_large"}))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl ServerDirectory {
+    pub async fn connect(
+        &self,
+        identity: &DeviceIdentity,
+        host: &ServerHostEntry,
+    ) -> Result<RemoteHostConnection, RemoteClientError> {
+        let dial = async {
+            let key = parse_peer_id(host.peer_id.as_str())?;
+            let relays = host
+                .relay_urls
+                .iter()
+                .map(|route| {
+                    let token = self
+                        .relays
+                        .iter()
+                        .any(|relay| relay == route)
+                        .then(|| self.relay_token.clone())
+                        .flatten();
+                    Relay::new(route, None, token).map_err(RemoteClientError::Transport)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if relays.is_empty() {
+                return Err(RemoteClientError::NoNativeRoute);
+            }
+            let endpoint = PeerEndpoint::bind(identity, &relays, false)
+                .await
+                .map_err(RemoteClientError::Transport)?;
+            let peer = endpoint
+                .connect(&key)
+                .await
+                .map_err(RemoteClientError::Transport)?;
+            RemoteHostConnection::connect(
+                Link::peer(endpoint, peer),
+                host.root_id.as_str(),
+                identity.public_key().to_string().into(),
+            )
+            .await
+        };
+        tokio::time::timeout(Duration::from_secs(5), dial)
+            .await
+            .map_err(|error| {
+                RemoteClientError::Io(io::Error::new(io::ErrorKind::TimedOut, error))
+            })?
+    }
+}
+
+fn client(url: &str, pin: Option<&str>) -> Result<MakaServerReadClient, ServerReadError> {
+    let trust = match pin {
+        Some(pin) => {
+            let mut digest = [0; 32];
+            hex::decode_to_slice(pin, &mut digest).map_err(|_| ServerReadError::InvalidPin)?;
+            TlsTrust::LeafSha256(digest)
+        }
+        None => TlsTrust::System,
+    };
+    MakaServerReadClient::new(url, trust)
 }

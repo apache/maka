@@ -2627,10 +2627,12 @@ export function createConversationUi(
   });
   void refreshControls().catch(report);
   createPendingRecovery({
-    pending: () => !recentKnown(),
+    pending: () => !recentKnown() && (shell()?.visible() ?? false),
     recover: async () => {
+      const owner = shell();
+      if (!owner?.visible()) return;
       const recent = (await host.recentWorkspaces()) as RecentWorkspace[];
-      if (!alive || recentKnown()) return;
+      if (!alive || recentKnown() || shell() !== owner || !owner.visible()) return;
       recentKnown.set(true);
       recentWorkspaces.set(recent);
       if (selected() === null && !pendingWorkspace() && overlay() === null && recent[0])

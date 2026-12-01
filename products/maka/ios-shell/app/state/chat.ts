@@ -24,6 +24,8 @@ import {
   hostMutate,
   hostQuery,
   MutationNotSubmitted,
+  MutationRejected,
+  onRecoveredSend,
   watchHost,
   type AgentBackendPreference,
   type AgentDeliveryPage,
@@ -729,7 +731,6 @@ export async function fetchGitWorkspaceDiff(
     'agent',
     'gitWorkspaceDiff',
     { sessionId, area: null, worktreePath: null },
-    undefined,
     rootId,
   );
 }
@@ -792,6 +793,7 @@ function deliverDraft(
   draft: DraftContent,
   target: SendTarget,
   delivery: SendDelivery,
+  operationId: string,
   onPrepared?: (messageId: string) => void,
 ) {
   return hostMutate<AgentSendResult>(
@@ -810,6 +812,7 @@ function deliverDraft(
     {
       rootId,
       generation,
+      operationId,
       ...(onPrepared && {
         prepareMessage: room ? 'room' : 'agent',
         onProgress: ({ value }) => {
@@ -879,6 +882,7 @@ export async function sendDraft(
         snapshot,
         { backend: selected, expectedRunId: null },
         delivery,
+        crypto.randomUUID(),
       );
     } catch (cause) {
       console.warn('Could not confirm send result', cause);
@@ -902,18 +906,28 @@ export async function sendDraft(
   }
 }
 
-type ComposerSend = {
+type ComposerSubmission = {
   id: number;
   generation: number;
   historyThrough: number;
   draft: DraftContent;
   delivery: SendDelivery;
-} & (
-  | { state: 'sending'; startsRun: boolean; messageId?: string }
-  | { state: 'queued'; startsRun: boolean; messageId: string; revision: number }
-  | { state: 'started'; messageId: string }
-  | { state: 'failed' | 'unknown'; detail: string; messageId?: string }
-);
+};
+
+type SendAttempt = {
+  operationId: string;
+  startsRun: boolean;
+  target: SendTarget;
+};
+
+type ComposerSend = ComposerSubmission &
+  (
+    | { state: 'sending'; attempt: SendAttempt; messageId?: string }
+    | { state: 'queued'; startsRun: boolean; messageId: string; revision: number }
+    | { state: 'started'; messageId: string }
+    | { state: 'failed'; detail: string; messageId?: string }
+    | { state: 'unknown'; detail: string; messageId?: string; attempt?: SendAttempt }
+  );
 
 type QueueSnapshot = { generation: number; value: AgentQueue };
 type SteeringObservation = { entry: AgentQueueEntry; historyThrough: number; withheldBy?: number };
@@ -929,6 +943,41 @@ const emptySends: readonly ComposerSend[] = [];
 // Like drafts, undelivered messages survive leaving and reopening this chat.
 const sendsByChat = signal<Record<string, readonly ComposerSend[]>>({});
 let nextSendId = 0;
+
+function settledSend(
+  { id, generation, historyThrough, draft, delivery }: ComposerSubmission,
+  startsRun: boolean,
+  result: AgentSendResult | undefined,
+): ComposerSend {
+  const send = { id, generation, historyThrough, draft, delivery };
+  if (!result) return { ...send, state: 'failed', detail: tr('Could not send the message.') };
+  if (result.kind === 'rejected' || result.kind === 'not_your_worker')
+    return { ...send, state: 'failed', detail: sendRejection(result) };
+  const { messageId } = result;
+  return result.kind === 'queued'
+    ? { ...send, state: 'queued', messageId, startsRun, revision: result.revision }
+    : { ...send, state: 'started', messageId };
+}
+
+onRecoveredSend((receipt) => {
+  const key = conversationKey(receipt.rootId, receipt.sessionId);
+  sendsByChat.update((all) => {
+    const sends = all[key];
+    if (!sends) return all;
+    const index = sends.findIndex(
+      (send) => 'attempt' in send && send.attempt?.operationId === receipt.operationId,
+    );
+    if (index < 0) return all;
+    const pending = sends[index]!;
+    if (!('attempt' in pending) || !pending.attempt) return all;
+    const settled = settledSend(
+      pending,
+      pending.attempt.startsRun,
+      'value' in receipt ? receipt.value : undefined,
+    );
+    return { ...all, [key]: sends.with(index, settled) };
+  });
+});
 
 export function sendPreview(draft: DraftContent) {
   return (
@@ -1030,7 +1079,7 @@ export function createConversationController(
     composerSends().find(
       (send) =>
         send.state === 'sending' &&
-        send.startsRun &&
+        send.attempt.startsRun &&
         !send.messageId &&
         send.generation === activeHostInfo(rootId)?.generation,
     ),
@@ -1050,7 +1099,10 @@ export function createConversationController(
   const unacknowledgedSteer = computed(() =>
     composerSends().find(
       (send) =>
-        send.state === 'sending' && !send.messageId && send.delivery === 'steer' && !send.startsRun,
+        send.state === 'sending' &&
+        !send.messageId &&
+        send.delivery === 'steer' &&
+        !send.attempt.startsRun,
     ),
   );
   const handedOff = computed(() => {
@@ -1080,7 +1132,7 @@ export function createConversationController(
   });
 
   const projectsInTranscript = (send: ComposerSend) => {
-    if (send.state === 'sending') return send.startsRun;
+    if (send.state === 'sending') return send.attempt.startsRun;
     if (send.state !== 'started' && !(send.state === 'queued' && send.startsRun)) return false;
     // A paginated tail can have advanced past an accepted send while this
     // chat was closed. Keep it in the dock while checking that delivery.
@@ -1170,7 +1222,7 @@ export function createConversationController(
       const res = await hostQuery<{
         revision: number;
         entries: AgentInteractionSummary[];
-      }>('agent', 'pendingInteractions', { sessionId }, undefined, rootId);
+      }>('agent', 'pendingInteractions', { sessionId }, rootId);
       if (disposed) return;
       const records: AgentInteractionRecord[] = [];
       for (const entry of res?.entries ?? []) {
@@ -1178,7 +1230,6 @@ export function createConversationController(
           'agent',
           'interaction',
           { sessionId, requestId: entry.requestId },
-          undefined,
           rootId,
         ).catch(() => null);
         if (disposed) return;
@@ -1201,7 +1252,6 @@ export function createConversationController(
       'agent',
       'history',
       { sessionId, through, position, includeThinking: true, view },
-      undefined,
       rootId,
     );
   const agentPage = (page: AgentHistoryPage): AgentPage => {
@@ -1448,13 +1498,7 @@ export function createConversationController(
           flight.dirty = false;
           let obs: AgentObservation;
           try {
-            obs = await hostQuery<AgentObservation>(
-              'agent',
-              'observe',
-              { sessionId },
-              undefined,
-              rootId,
-            );
+            obs = await hostQuery<AgentObservation>('agent', 'observe', { sessionId }, rootId);
             if (obs.session.id !== sessionId)
               throw new Error('Host observed a different conversation');
           } catch (cause) {
@@ -1551,20 +1595,26 @@ export function createConversationController(
       );
       if (steering.size)
         updateSends((sends) =>
-          sends.map((send) =>
-            (send.state === 'unknown' || send.state === 'sending') &&
-            send.messageId &&
-            steering.has(send.messageId)
-              ? {
-                  ...send,
-                  generation,
-                  state: 'queued',
-                  startsRun: false,
-                  messageId: send.messageId,
-                  revision: value.revision,
-                }
-              : send,
-          ),
+          sends.map((send) => {
+            if (
+              (send.state !== 'unknown' && send.state !== 'sending') ||
+              !send.messageId ||
+              !steering.has(send.messageId)
+            )
+              return send;
+            const { id, historyThrough, draft, delivery, messageId } = send;
+            return {
+              id,
+              historyThrough,
+              draft,
+              delivery,
+              messageId,
+              generation,
+              state: 'queued',
+              startsRun: false,
+              revision: value.revision,
+            };
+          }),
         );
       observedSteering.update((previous) => {
         const delivered = previous.size ? transcriptMessageIds() : null;
@@ -1591,8 +1641,7 @@ export function createConversationController(
     });
   };
 
-  const queryQueue = () =>
-    hostQuery<AgentQueue>('agent', 'queue', { sessionId }, undefined, rootId);
+  const queryQueue = () => hostQuery<AgentQueue>('agent', 'queue', { sessionId }, rootId);
   const loadQueue = async (generation: number) => applyQueue(await queryQueue(), generation);
   const refreshQueue = async (generation = activeHostInfo(rootId)?.generation) => {
     if (isRoom() || generation === undefined || !isCurrent(generation)) return;
@@ -1609,7 +1658,6 @@ export function createConversationController(
       'agent',
       'queueMessage',
       { sessionId, messageId, expectedRevision },
-      undefined,
       rootId,
     );
 
@@ -1629,6 +1677,7 @@ export function createConversationController(
       messageId,
       state: cancelled ? 'failed' : 'unknown',
       detail: cancelled ? stoppedSend() : unconfirmedSend(),
+      ...(!cancelled && send.state === 'unknown' && { attempt: send.attempt }),
     };
     batch(() => {
       forgetSteering(new Set([messageId]));
@@ -1720,12 +1769,24 @@ export function createConversationController(
               kind: 'delivered',
               historyThrough: send?.historyThrough ?? steering.get(id)?.historyThrough ?? 0,
             });
-            if (send?.state === 'unknown')
+            if (send?.state === 'unknown') {
+              const { id: sendId, generation, historyThrough, draft, delivery } = send;
               updateSends((sends) =>
                 sends.map((item) =>
-                  item === send ? { ...send, state: 'started', messageId: id } : item,
+                  item === send
+                    ? {
+                        id: sendId,
+                        generation,
+                        historyThrough,
+                        draft,
+                        delivery,
+                        state: 'started',
+                        messageId: id,
+                      }
+                    : item,
                 ),
               );
+            }
             void loadHistory();
           } else if (result.reason === 'cancelled' || queue()?.revision === check.revision) {
             recoverDelivery(id, result.reason === 'cancelled');
@@ -1863,23 +1924,27 @@ export function createConversationController(
     const { generation } = connection;
     updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: true }));
     try {
-      if (!room && (retryId !== undefined || !observation())) {
+      const original = retryId === undefined ? undefined : failedSend(retryId);
+      const pending = original?.state === 'unknown' ? original : undefined;
+      const pendingTarget = pending?.attempt?.target;
+      if (!room && !pendingTarget && (retryId !== undefined || !observation())) {
         await loadObserve(retryId !== undefined);
         if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
         if (error() || !observation()) return failPreflight(error() ?? tr('Select model'));
       }
       const run = observation()?.run;
-      const expectedRunId = run?.runId ?? null;
-      const startsRun = run == null;
+      const expectedRunId = pendingTarget ? pendingTarget.expectedRunId : (run?.runId ?? null);
+      const startsRun = pending?.attempt?.startsRun ?? run == null;
       const send = {
         id: retryId ?? ++nextSendId,
         generation,
         draft: content,
         delivery,
-        historyThrough: historyFence()?.through ?? observation()?.through ?? 0,
+        historyThrough:
+          pending?.historyThrough ?? historyFence()?.through ?? observation()?.through ?? 0,
       };
       const keep = (attempt: ComposerSend) => {
-        if (retryId !== undefined && !failedSend(retryId)) return false;
+        if (retryId !== undefined && failedSend(retryId) !== original) return false;
         batch(() => {
           if (retryId === undefined) {
             updateSends((sends) => [...sends, attempt]);
@@ -1889,7 +1954,7 @@ export function createConversationController(
         });
         return true;
       };
-      const runChanged = () => !room && run?.runId !== observation()?.run?.runId;
+      const runChanged = () => !pendingTarget && !room && run?.runId !== observation()?.run?.runId;
       const rejectChangedRun = () => {
         const detail = observation()?.run
           ? tr('The active turn changed. Your message is kept.')
@@ -1898,8 +1963,8 @@ export function createConversationController(
         return false;
       };
 
-      let backend: AgentBackendPreference | null = null;
-      if (!room && !(delivery === 'steer' && run?.backend === 'model')) {
+      let backend: AgentBackendPreference | null = pendingTarget?.backend ?? null;
+      if (!pendingTarget && !room && !(delivery === 'steer' && run?.backend === 'model')) {
         const pending = selectingModel();
         const selected = !pending || (await pending.done);
         if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
@@ -1914,7 +1979,13 @@ export function createConversationController(
       }
       if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
       if (runChanged()) return rejectChangedRun();
-      if (!keep({ ...send, state: 'sending', startsRun })) return false;
+      const attempt: SendAttempt = {
+        operationId: pending?.attempt?.operationId ?? crypto.randomUUID(),
+        startsRun,
+        target: { backend, expectedRunId },
+      };
+      let preparedMessageId = pending?.messageId;
+      if (!keep({ ...send, state: 'sending', attempt, messageId: preparedMessageId })) return false;
       const settle = (next: ComposerSend) => {
         const original = composerSends().find((item) => item.id === send.id);
         if (original?.state !== 'sending' || original.generation !== generation) return false;
@@ -1922,7 +1993,6 @@ export function createConversationController(
         return true;
       };
       let result: AgentSendResult;
-      let preparedMessageId: string | undefined;
       try {
         result = await deliverDraft(
           rootId,
@@ -1930,19 +2000,20 @@ export function createConversationController(
           generation,
           room,
           content,
-          {
-            backend,
-            expectedRunId,
-          },
+          attempt.target,
           delivery,
+          attempt.operationId,
           (messageId) => {
             preparedMessageId = messageId;
-            settle({ ...send, state: 'sending', startsRun, messageId });
+            settle({ ...send, state: 'sending', attempt, messageId });
           },
         );
       } catch (cause) {
         console.warn('Could not confirm send result', cause);
-        if (cause instanceof MutationNotSubmitted) {
+        if (
+          cause instanceof MutationRejected ||
+          (!pending && cause instanceof MutationNotSubmitted)
+        ) {
           if (settle({ ...send, state: 'failed', detail: tr('Could not send the message.') }))
             hapticNotification('error');
         } else {
@@ -1952,23 +2023,19 @@ export function createConversationController(
               state: 'unknown',
               detail: unconfirmedSend(),
               messageId: preparedMessageId,
+              attempt,
             })
           )
             hapticNotification('warning');
         }
         return false;
       }
-      if (result.kind === 'rejected' || result.kind === 'not_your_worker') {
-        if (settle({ ...send, state: 'failed', detail: sendRejection(result) }))
-          hapticNotification('error');
+      const terminal = settledSend(send, startsRun, result);
+      if (terminal.state === 'failed') {
+        if (settle(terminal)) hapticNotification('error');
         return false;
       }
-      const { messageId } = result;
-      settle(
-        result.kind === 'queued'
-          ? { ...send, state: 'queued', messageId, startsRun, revision: result.revision }
-          : { ...send, state: 'started', messageId },
-      );
+      settle(terminal);
       hapticSelection();
       if (isCurrent(generation)) {
         void loadObserve();
@@ -2040,7 +2107,8 @@ export function createConversationController(
   };
   const retryPendingSend = (id: number) => {
     const send = failedSend(id);
-    if (send?.state === 'failed') return submit(send.draft, send.delivery, id);
+    if (send?.state === 'failed' || (send?.state === 'unknown' && send.attempt && send.messageId))
+      return submit(send.draft, send.delivery, id);
   };
 
   const runTarget = computed<RunTarget | null>(() => {
@@ -2203,23 +2271,11 @@ export function createConversationController(
   };
   const continuationReady = () => (pendingContinuation() ? null : availableContinuation());
   const readExecution = (runId: ResumeSource['runId']) =>
-    hostQuery<AgentOutput<'execution'>>(
-      'agent',
-      'execution',
-      { sessionId, runId },
-      undefined,
-      rootId,
-    );
+    hostQuery<AgentOutput<'execution'>>('agent', 'execution', { sessionId, runId }, rootId);
   const matchesSource = (execution: AgentExecution, runId: ResumeSource['runId']) =>
     execution.sessionId === sessionId && execution.runId === runId && isStoppedExecution(execution);
   const modelSupportsContinuation = async (backend: ResumeSource['backend']) => {
-    const model = await hostQuery<AgentOutput<'model'>>(
-      'agent',
-      'model',
-      { backend },
-      undefined,
-      rootId,
-    );
+    const model = await hostQuery<AgentOutput<'model'>>('agent', 'model', { backend }, rootId);
     return (
       model.kind === 'ready' &&
       (backend.serviceTier == null ||
@@ -2623,7 +2679,6 @@ export function createConversationController(
             'agent',
             'continuationAvailability',
             { sessionId, runId: candidate.runId },
-            undefined,
             rootId,
           );
           if (

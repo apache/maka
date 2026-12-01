@@ -90,7 +90,6 @@ export function ReviewDetailScreen(props: {
         'agent',
         'interaction',
         { sessionId: props.item.sessionId, requestId: props.item.requestId },
-        undefined,
         props.item.rootId,
       );
       if (

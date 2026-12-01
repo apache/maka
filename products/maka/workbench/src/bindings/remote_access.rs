@@ -73,7 +73,7 @@ pub(super) async fn control(
         .with(|host| matches!(host.client, ApplicationClient::Root).then(|| host.owner.clone()))
         .ok_or("Remote Access requires the desktop's local Host")?;
     drop(this);
-    let client = owner.client.clone();
+    let client = owner.client().clone();
     execute(owner, async move {
         let request = match action {
             Action::Status { invite_id } => Request::RemoteAccessStatus { invite_id },

@@ -98,9 +98,13 @@ pub fn run() {
                 .join("Maka")
         });
     let host = HostChannel::new();
-    let bridge =
-        bridge::HostBridge::attach(host.clone(), support_dir.clone(), runtime.handle().clone())
-            .expect("start iOS Host bridge");
+    let bridge = runtime
+        .block_on(bridge::HostBridge::attach(
+            host.clone(),
+            support_dir.clone(),
+            runtime.handle().clone(),
+        ))
+        .expect("start iOS Host bridge");
     if let Ok(uri) = std::env::var("MAKA_IOS_PAIR_URI") {
         bridge.queue_pairing_uri(uri);
     }

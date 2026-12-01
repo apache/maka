@@ -9040,6 +9040,7 @@ dependencies = [
  "maka-capabilities",
  "maka-host-runtime",
  "maka-plugin-core",
+ "maka-remote-client",
  "schemars 1.2.3",
  "serde",
  "serde_json",

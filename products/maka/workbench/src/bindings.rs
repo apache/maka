@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! The application receives this already connected Host object; it cannot choose a Root.
+//! Native Workbench bindings for the local Host and explicitly connected Roots.
 
 mod app_icons;
 mod assets;
@@ -34,6 +34,7 @@ mod plugins;
 mod quick_tools;
 mod remote_access;
 mod resources;
+mod roots;
 mod system_permission;
 mod terminal;
 mod terminal_grid;
@@ -42,8 +43,12 @@ mod uploads;
 
 pub use mutation::OriginalMutation;
 pub use permission_window::{PermissionGuide, SystemPermissionWindow};
+pub use roots::{ConnectRoot, RootInfo, RootKind, RootSubscription};
 
-use maka_app_client::{Client, Subscription, SubscriptionEvent};
+use maka_app_client::{
+    Client, FleetClient, MirrorRequest, RootId, RootMutation, ServerEnrollment, Subscription,
+    SubscriptionEvent, WebSocketRoot,
+};
 use maka_plugin_core::contract::{Contract, Interface};
 use maka_plugin_core::operation::OperationResult;
 use nsh_core::prelude::*;
@@ -60,6 +65,12 @@ use uuid::Uuid;
 const AGENT: &str = "agent";
 const EDITOR: &str = "composer";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HostFilesystem {
+    Native,
+    Remote,
+}
+
 /// Own native tasks independently of a JavaScript view's lifetime.
 pub struct Bindings {
     owner: Arc<Owner>,
@@ -68,7 +79,10 @@ type RestartReply = tokio::sync::oneshot::Sender<Result<(), String>>;
 type RestartHandler = Box<dyn Fn(RestartReply) + Send + Sync>;
 struct Owner {
     restart: std::sync::OnceLock<RestartHandler>,
-    client: Client,
+    fleet: FleetClient,
+    filesystem: HostFilesystem,
+    local_root_id: String,
+    root_owners: StdMutex<HashMap<String, std::sync::Weak<Owner>>>,
     runtime: Handle,
     stopping: tokio_util::sync::CancellationToken,
     tasks: StdMutex<Option<TaskTracker>>,
@@ -106,7 +120,7 @@ enum ApplicationClient {
 impl ApplicationClient {
     async fn resolve(&self, owner: &Owner) -> Result<Client, String> {
         match self {
-            Self::Root => Ok(owner.client.clone()),
+            Self::Root => Ok(owner.client().clone()),
             Self::Ui(services) => services.client().await,
             Self::Permission(client) => Ok(client.clone()),
         }
@@ -124,8 +138,8 @@ impl ApplicationClient {
             Err(error) if !was_retired && client.binding_retired() => {
                 let fresh = match self {
                     Self::Root => {
-                        owner.client.refresh().await?;
-                        owner.client.clone()
+                        owner.client().refresh().await?;
+                        owner.client().clone()
                     }
                     Self::Ui(services) => services.client().await?,
                     Self::Permission(_) => return Err(error),
@@ -136,9 +150,23 @@ impl ApplicationClient {
         }
     }
 
+    async fn subscribe(
+        &self,
+        owner: &Owner,
+        endpoint: String,
+        method: String,
+        input: JsonValue,
+    ) -> Result<Subscription, String> {
+        self.read(owner, |client| {
+            let (endpoint, method, input) = (endpoint.clone(), method.clone(), input.clone());
+            async move { client.subscribe(&endpoint, &method, input).await }
+        })
+        .await
+    }
+
     async fn local(&self, owner: &Owner) -> Result<Client, String> {
         match self {
-            Self::Root => Ok(owner.client.clone()),
+            Self::Root => Ok(owner.client().clone()),
             Self::Ui(services) => services.local_client().await,
             Self::Permission(client) => Ok(client.clone()),
         }
@@ -146,7 +174,7 @@ impl ApplicationClient {
 
     async fn refresh(&self, owner: &Owner) -> Result<(), String> {
         match self {
-            Self::Root => owner.client.refresh().await,
+            Self::Root => owner.client().refresh().await,
             Self::Permission(_) => Err(
                 "Reopen permission setup from its conversation to adopt a new Host binding".into(),
             ),
@@ -154,7 +182,7 @@ impl ApplicationClient {
                 owner.read_ui(serde_json::json!({})).await?;
                 services.client().await?;
                 // Changed UI bindings must be adopted before recapturing public endpoints.
-                owner.client.refresh().await
+                owner.client().refresh().await
             }
         }
     }
@@ -165,7 +193,7 @@ impl ApplicationClient {
         endpoint: String,
     ) -> Result<(Client, String, JsonValue), String> {
         match self {
-            Self::Root => Ok((owner.client.clone(), endpoint, JsonValue::Null)),
+            Self::Root => Ok((owner.client().clone(), endpoint, JsonValue::Null)),
             Self::Ui(services) => services.mutation_context(&endpoint).await,
             Self::Permission(_) => Err(
                 "Permission setup uses the original human controls, not generic UI mutations"
@@ -191,9 +219,20 @@ pub struct ScopedHost {
 
 impl Bindings {
     pub fn new(client: Client, runtime: Handle) -> Self {
+        Self::with_host_filesystem(client, runtime, HostFilesystem::Native)
+    }
+
+    pub fn with_host_filesystem(
+        client: Client,
+        runtime: Handle,
+        filesystem: HostFilesystem,
+    ) -> Self {
         Self {
             owner: Arc::new(Owner {
-                client,
+                local_root_id: client.source().state_domain.clone(),
+                root_owners: Default::default(),
+                fleet: FleetClient::new(client),
+                filesystem,
                 runtime,
                 stopping: Default::default(),
                 tasks: StdMutex::new(Some(TaskTracker::new())),
@@ -253,11 +292,11 @@ impl Bindings {
     /// Fence new native tasks, close the original Host session and finish admitted IO.
     pub async fn close(&self) -> Result<(), String> {
         self.close_permission_guide();
-        self.close_with(self.owner.client.close()).await
+        self.close_with(self.owner.client().close()).await
     }
 
     pub async fn quit_ephemeral(&self) -> Result<(), String> {
-        self.close_with(self.owner.client.quit_ephemeral()).await
+        self.close_with(self.owner.client().quit_ephemeral()).await
     }
 
     async fn close_with(
@@ -266,13 +305,19 @@ impl Bindings {
     ) -> Result<(), String> {
         self.owner.stopping.cancel();
         let tasks = self.owner.tasks.lock().unwrap().take();
-        let (closed, ()) = tokio::join!(close, async move {
+        let (closed, (), ()) = tokio::join!(close, self.owner.fleet.close_remotes(), async move {
             if let Some(tasks) = tasks {
                 tasks.close();
                 tasks.wait().await;
             }
         });
-        closed
+        let journal = self.owner.fleet.close_remote_journal().await;
+        match (closed, journal) {
+            (Err(host), Err(journal)) => {
+                Err(format!("{host}; remote operation journal: {journal}"))
+            }
+            (host, journal) => host.and(journal),
+        }
     }
 }
 
@@ -318,16 +363,32 @@ pub fn ui_registry() -> Registry {
 }
 
 impl Owner {
+    fn client(&self) -> &Client {
+        self.fleet.local()
+    }
+
     async fn read_ui(&self, input: JsonValue) -> Result<JsonValue, String> {
         require_contract(
             "management",
             "readUi",
-            &self.client.describe("management").await?.contract,
+            &self.client().describe("management").await?.contract,
         )?;
-        let value = self.client.query("management", "readUi", input).await?;
+        let value = self.client().query("management", "readUi", input).await?;
         self.plugins
             .observe(serde_json::from_value(value.clone()).map_err(|error| error.to_string())?);
         Ok(value)
+    }
+
+    fn asset_owner(self: &Arc<Self>, root: &str) -> Result<Arc<Self>, String> {
+        if self.client().source().state_domain == root {
+            return Ok(self.clone());
+        }
+        self.root_owners
+            .lock()
+            .unwrap()
+            .get(root)
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| format!("Root '{root}' is no longer active in Workbench"))
     }
 
     fn spawn<T: Send + 'static>(
@@ -460,6 +521,242 @@ impl ApplicationHost {
         sys: System,
     ) -> Result<(), String> {
         app_icons::apply(this, sys.data_dir, input.id).await
+    }
+
+    /// The identity and services of the launcher-selected IPC Host.
+    pub async fn root_info(this: Instance<Self>) -> Result<RootInfo, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            Ok(RootInfo::for_shell(
+                owner.fleet.local_info().await?,
+                owner.filesystem == HostFilesystem::Native,
+            ))
+        })
+        .await
+    }
+
+    /// The local Root and the remote machines known to this shell.
+    pub async fn list_roots(this: Instance<Self>) -> Result<Vec<RootInfo>, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            Ok(owner
+                .fleet
+                .roots()
+                .await?
+                .into_iter()
+                .map(|info| RootInfo::for_shell(info, owner.filesystem == HostFilesystem::Native))
+                .collect())
+        })
+        .await
+    }
+
+    /// Bind all application services to one admitted Root.
+    pub async fn scope_root(
+        this: Instance<Self>,
+        root_id: String,
+    ) -> Result<Instance<Self>, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let id: RootId = root_id
+            .parse()
+            .map_err(|cause: maka_app_client::InvalidRootId| cause.to_string())?;
+        let scoped = execute(owner.clone(), async move {
+            let client = owner.fleet.root(&id)?.application().await?;
+            let mut owners = owner.root_owners.lock().unwrap();
+            owners.retain(|_, scope| scope.strong_count() != 0);
+            if let Some(scoped) = owners.get(&root_id).and_then(std::sync::Weak::upgrade)
+                && scoped.client().same_admission(&client)
+            {
+                return Ok(scoped);
+            }
+            let mut bindings = Bindings::with_host_filesystem(
+                client,
+                owner.runtime.clone(),
+                HostFilesystem::Remote,
+            );
+            Arc::get_mut(&mut bindings.owner)
+                .expect("new bindings owner")
+                .local_root_id
+                .clone_from(&owner.local_root_id);
+            owners.insert(root_id, Arc::downgrade(&bindings.owner));
+            Ok(bindings.owner)
+        })
+        .await?;
+        Ok(Instance::new(Self {
+            owner: scoped,
+            client: ApplicationClient::Root,
+            initial_session: None,
+        }))
+    }
+
+    pub async fn enroll_server(this: Instance<Self>, input: JsonValue) -> Result<(), String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let input: ServerEnrollment =
+            serde_json::from_value(input).map_err(|_| "Invalid Maka Server enrollment")?;
+        execute(owner.clone(), async move {
+            owner.fleet.enroll_server(input).await
+        })
+        .await
+    }
+
+    pub async fn refresh_directory(this: Instance<Self>) -> Result<(), String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            owner.fleet.refresh_directory().await
+        })
+        .await
+    }
+
+    pub async fn read_mirror(this: Instance<Self>, input: JsonValue) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let request: MirrorRequest =
+            serde_json::from_value(input).map_err(|cause| cause.to_string())?;
+        execute(
+            owner.clone(),
+            async move { owner.fleet.mirror(request).await },
+        )
+        .await
+    }
+
+    /// Admit a remote Host with a provisioned WebSocket credential.
+    pub async fn connect_root(
+        this: Instance<Self>,
+        input: ConnectRoot,
+    ) -> Result<RootInfo, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let input = WebSocketRoot {
+            root_id: input
+                .root_id
+                .parse::<RootId>()
+                .map_err(|error| error.to_string())?,
+            endpoint: input.endpoint,
+            bearer: input.bearer,
+            name: input.name,
+            client_instance: input.client_instance,
+        };
+        execute(owner.clone(), async move {
+            Ok(RootInfo::for_shell(
+                owner.fleet.connect_websocket(input).await?,
+                false,
+            ))
+        })
+        .await
+    }
+
+    pub async fn root_query(
+        this: Instance<Self>,
+        root_id: String,
+        endpoint: String,
+        method: String,
+        input: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        let root_id = root_id
+            .parse::<RootId>()
+            .map_err(|error| error.to_string())?;
+        if root_id.as_str() == owner.client().source().state_domain {
+            return Self::query(this, endpoint, method, input).await;
+        }
+        drop(this);
+        execute(owner.clone(), async move {
+            owner
+                .fleet
+                .root(&root_id)?
+                .query(&endpoint, &method, input)
+                .await
+        })
+        .await
+    }
+
+    pub async fn root_pending_writes(
+        this: Instance<Self>,
+        root_id: String,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let root_id = root_id
+            .parse::<RootId>()
+            .map_err(|error| error.to_string())?;
+        execute(owner.clone(), async move {
+            let mut writes = owner.fleet.pending_mutations(&root_id).await?;
+            writes.retain(|write| {
+                write.endpoint == "agent"
+                    && matches!(write.method.as_str(), "create" | "send" | "respond")
+            });
+            serde_json::to_value(writes).map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Repeat with the original ID and input to reconcile a remote write.
+    pub async fn root_mutate(
+        this: Instance<Self>,
+        root_id: String,
+        operation_id: String,
+        endpoint: String,
+        method: String,
+        input: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let root_id = root_id
+            .parse::<RootId>()
+            .map_err(|error| error.to_string())?;
+        let id = Uuid::parse_str(&operation_id).map_err(|error| error.to_string())?;
+        execute(owner.clone(), async move {
+            let result = owner
+                .fleet
+                .root(&root_id)?
+                .mutate(id, &endpoint, &method, input)
+                .await
+                .map_err(|error| format!("Root '{root_id}' operation {id}: {error}"))?;
+            Ok(match result {
+                RootMutation::Returned(value) => {
+                    serde_json::json!({"kind": "returned", "value": value})
+                }
+                RootMutation::Rejected(error) => {
+                    serde_json::json!({"kind": "rejected", "error": error})
+                }
+            })
+        })
+        .await
+    }
+
+    pub async fn root_subscribe(
+        this: Instance<Self>,
+        root_id: String,
+        endpoint: String,
+        method: String,
+        input: JsonValue,
+    ) -> Result<Instance<RootSubscription>, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let root_id = root_id
+            .parse::<RootId>()
+            .map_err(|error| error.to_string())?;
+        let subscription = execute(owner.clone(), async move {
+            let subscription = if root_id.as_str() == owner.client().source().state_domain {
+                ApplicationClient::Root
+                    .subscribe(&owner, endpoint, method, input)
+                    .await?
+                    .into()
+            } else {
+                owner
+                    .fleet
+                    .root(&root_id)?
+                    .subscribe(&endpoint, &method, input)
+                    .await?
+            };
+            Ok(RootSubscription::new(owner, subscription))
+        })
+        .await?;
+        Ok(Instance::new(subscription))
     }
 
     pub fn normalize_remote_relay_url(&self, url: String) -> Option<String> {
@@ -596,7 +893,7 @@ impl ApplicationHost {
     }
 
     pub fn dictation_storage_prefix(&self) -> String {
-        format!("dictation.{}.", self.owner.client.source().state_domain)
+        format!("dictation.{}.", self.owner.client().source().state_domain)
     }
 
     pub fn dictation_microphone_status(&self) -> String {
@@ -822,7 +1119,7 @@ impl ApplicationHost {
     /// Whether the shell's native folder picker yields paths valid on the Host.
     #[getter]
     pub fn local_folder_picker(&self) -> bool {
-        engine_context::<crate::RemoteHostFilesystem>().is_none()
+        self.owner.filesystem == HostFilesystem::Native
     }
 
     /// Re-layout and rasterize at the requested density, using the same input geometry.
@@ -872,6 +1169,11 @@ impl ApplicationHost {
     #[getter]
     pub fn system_locale(&self) -> String {
         maka_i18n::system_locale()
+    }
+
+    #[getter]
+    pub fn root_id(&self) -> String {
+        self.owner.client().source().state_domain.clone()
     }
 
     /// The optional session initially requested by the launcher.
@@ -1016,7 +1318,7 @@ impl ApplicationHost {
         execute(owner.clone(), async move {
             let client = source.resolve(&owner).await?;
             let snapshot = permission_settings::host(&client, None).await?;
-            let local = permission_settings::local(&client, &owner.client, &snapshot).await;
+            let local = permission_settings::local(&client, owner.client(), &snapshot).await;
             Ok(serde_json::json!({"local": local, "status": snapshot}))
         })
         .await
@@ -1036,7 +1338,7 @@ impl ApplicationHost {
             let path = if host {
                 let client = source.resolve(&owner).await?;
                 let identity = permission_settings::host(&client, Some(&[])).await?;
-                if !permission_settings::local(&client, &owner.client, &identity).await {
+                if !permission_settings::local(&client, owner.client(), &identity).await {
                     return Err("Requires local Host".into());
                 }
                 identity.bundle_path.map(std::path::PathBuf::from)
@@ -1120,16 +1422,15 @@ impl ApplicationHost {
             } else {
                 None
             };
-            if guide.is_none() {
-                if let Some(old) = owner
+            if guide.is_none()
+                && let Some(old) = owner
                     .guide
                     .lock()
                     .unwrap()
                     .as_ref()
                     .filter(|g| g.scope == services.permission_scope)
-                {
-                    old.close();
-                }
+            {
+                old.close();
             }
             let action = action.as_str();
             let application = if subject == "desktop" {
@@ -1146,7 +1447,7 @@ impl ApplicationHost {
                 }
                 let client = source.resolve(&owner).await?;
                 let snapshot = permission_settings::host(&client, Some(&[])).await?;
-                if !permission_settings::local(&client, &owner.client, &snapshot).await {
+                if !permission_settings::local(&client, owner.client(), &snapshot).await {
                     return Err("Computer permission actions require the local Host".into());
                 }
                 let application = (
@@ -1199,7 +1500,7 @@ impl ApplicationHost {
             } else {
                 let client = source.resolve(&owner).await?;
                 let snapshot = permission_settings::host(&client, Some(&[&grant])).await?;
-                if !permission_settings::local(&client, &owner.client, &snapshot).await {
+                if !permission_settings::local(&client, owner.client(), &snapshot).await {
                     guide.close();
                     return Ok(JsonValue::Null);
                 }
@@ -1326,10 +1627,7 @@ impl ApplicationHost {
                     async move { system_permission::read(&client, &session_id, &request_id).await }
                 })
                 .await?;
-            Ok(system_permission::actions(
-                &record,
-                &owner.client.source().state_domain,
-            ))
+            Ok(system_permission::actions(&record, &owner.local_root_id))
         })
         .await
     }
@@ -1345,7 +1643,7 @@ impl ApplicationHost {
         execute(owner.clone(), async move {
             let client = source.resolve(&owner).await?;
             let record = system_permission::read(&client, &session_id, &request_id).await?;
-            system_permission::perform(&record, &owner.client.source().state_domain, &action).await
+            system_permission::perform(&record, &owner.local_root_id, &action).await
         })
         .await
     }
@@ -1389,14 +1687,7 @@ impl ApplicationHost {
         let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
         drop(this);
         let subscription = execute(owner.clone(), async move {
-            let subscription = source
-                .read(&owner, |client| {
-                    let endpoint = endpoint.clone();
-                    let method = method.clone();
-                    let input = input.clone();
-                    async move { client.subscribe(&endpoint, &method, input).await }
-                })
-                .await?;
+            let subscription = source.subscribe(&owner, endpoint, method, input).await?;
             Ok(ScopedSubscription {
                 owner,
                 subscription: Arc::new(subscription),

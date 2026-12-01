@@ -188,6 +188,8 @@ impl nsh_engine::ChunkLoader for Loader {
         let id = id.to_owned();
         Box::pin(async move {
             execute(owner.clone(), async move {
+                // A discovered Host provides services to local UI packages.
+                // Its directory membership does not authorize native UI code.
                 let module = owner
                     .plugins
                     .module(&id)
@@ -248,6 +250,7 @@ pub(super) fn asset(owner: &Arc<Owner>, encoded: &str) -> Result<Vec<u8>, String
         .decode(selector)
         .map_err(|error| error.to_string())?;
     let asset: Asset = serde_json::from_slice(&decoded).map_err(|error| error.to_string())?;
+    let owner = owner.asset_owner(&asset.source.state_domain)?;
     let path = percent_encoding::percent_decode_str(path)
         .decode_utf8()
         .map_err(|error| error.to_string())?
@@ -293,7 +296,7 @@ async fn fetch_package(
     reference: &PackageRef,
 ) -> Result<Package, String> {
     let stream = owner
-        .client
+        .client()
         .subscribe(
             "management",
             "exportPackage",
