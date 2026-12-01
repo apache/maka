@@ -32,9 +32,9 @@ test('collects links and image targets in document order, excluding code', () =>
     footnotes: [{ children: [{ type: 'paragraph', content: [link('https://example.org')] }] }],
   };
   assert.deepEqual(documentTargets(document), [
-    { target: 'notes.md', label: 'Read more' },
-    { target: 'attachment:x', label: '' },
-    { target: 'https://example.org', label: 'Read more' },
+    { target: 'notes.md', label: 'Read more', kind: 'File' },
+    { target: 'attachment:x', label: 'attachment:x', kind: 'Image' },
+    { target: 'https://example.org', label: 'Read more', kind: 'Web page' },
   ]);
 });
 
@@ -44,4 +44,23 @@ test('retains the newest mention of each target and distinguishes scoped file ta
   const other = { ...file, key: '["b","notes.md"]', sessionId: 'b' };
   const latest = { ...web, at: 3, sessionId: 'b' };
   assert.deepEqual(recentLinks([latest, file, web, other]), [latest, other, file]);
+});
+
+test('derives concise names and types while retaining the verbatim destination', () => {
+  for (const [target, title, label, kind] of [
+    [
+      'https://user:pass@docs.example.org/guide?q=abc#section',
+      undefined,
+      'docs.example.org',
+      'Web page',
+    ],
+    ['https://example.org/picture.PNG?size=3#preview', undefined, 'picture.PNG', 'Image'],
+    ['https://example.org/download.pdf?q=doc', 'Design brief', 'Design brief', 'File'],
+    ['review/Design notes.md#L12-L15', undefined, 'Design notes.md', 'File'],
+  ]) {
+    const link = { type: 'link', url: target, title, content: [{ type: 'text', text: target }] };
+    assert.deepEqual(documentTargets({ blocks: [{ type: 'paragraph', content: [link] }] }), [
+      { target, label, kind },
+    ]);
+  }
 });

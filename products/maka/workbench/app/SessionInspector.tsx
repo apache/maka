@@ -18,7 +18,7 @@
  */
 
 import { formatCount } from './numberFormat';
-import { cleanup, effect, Scroll, signal, Text, untracked, View } from 'nsh';
+import { Clipboard, cleanup, effect, Scroll, signal, Text, untracked, View } from 'nsh';
 import { Button, Popover } from 'nsh/base';
 
 import type {
@@ -26,11 +26,12 @@ import type {
   WorkspaceSourceItem,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { type AnswerSource, AnswerSourceList } from './AnswerSources';
+import { toast } from './toastStore';
 import { useHost } from './host';
 import type { SessionLink } from './sessionLinks';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { createText, errorText } from './text';
+import { createText, errorText, renderText } from './text';
 import {
   basenameLabel,
   type GitHubPullSummary,
@@ -41,6 +42,7 @@ import {
 import {
   C,
   captionTextStyle,
+  IconButton,
   controlStyle,
   floatingShadow,
   floatingStyle,
@@ -309,53 +311,80 @@ export function SessionInspector(props: {
                         cleanup(() => {
                           ref = undefined;
                         });
+                        const name = () => link().label || tr(link().kind);
+                        const copy = async () => {
+                          try {
+                            await Clipboard.writeText(link().target);
+                            toast.show({ id: 'session-link.copy', message: tr('Copied') });
+                          } catch (reason) {
+                            toast.show({
+                              id: 'session-link.copy',
+                              tone: 'danger',
+                              message: renderText(
+                                errorText(reason, 'Could not copy to the clipboard.'),
+                              ),
+                            });
+                          }
+                        };
                         return (
-                          <Button
-                            ref={(node) => {
-                              ref = node;
-                            }}
-                            role="link"
-                            accessibilityLabel={link().label || link().target}
-                            tooltip={textTooltip(() => link().target)}
-                            onPress={() =>
-                              void props.openSessionLink(
-                                link().target,
-                                () => {
-                                  if (!ref) return false;
-                                  ref.focus();
-                                  return true;
-                                },
-                                link().sessionId,
-                              )
-                            }
-                            style={{ ...menuRowStyle(), paddingVertical: 4 }}
-                            hoverStyle={menuRowHoverStyle()}
-                            focusStyle={quietFocusStyle()}
-                          >
-                            <View style={{ flex: 1, minWidth: 0 }}>
-                              <Text
-                                style={[
-                                  { ...captionTextStyle, color: C.accentText },
-                                  {
-                                    numberOfLines: 1,
-                                    textOverflow: link().label ? 'ellipsis' : 'ellipsis-middle',
+                          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                            <Button
+                              ref={(node) => {
+                                ref = node;
+                              }}
+                              role="link"
+                              accessibilityLabel={name() + ', ' + tr(link().kind)}
+                              tooltip={textTooltip(() => link().target)}
+                              onPress={() =>
+                                void props.openSessionLink(
+                                  link().target,
+                                  () => {
+                                    if (!ref) return false;
+                                    ref.focus();
+                                    return true;
                                   },
-                                ]}
-                              >
-                                {link().label || link().target}
-                              </Text>
-                              <If when={Boolean(link().label) && link().label !== link().target}>
+                                  link().sessionId,
+                                )
+                              }
+                              style={{
+                                ...menuRowStyle(),
+                                flex: 1,
+                                minWidth: 0,
+                                paddingVertical: 4,
+                              }}
+                              hoverStyle={menuRowHoverStyle()}
+                              focusStyle={quietFocusStyle()}
+                            >
+                              <View style={{ flex: 1, minWidth: 0 }}>
+                                <Text
+                                  style={[
+                                    { ...captionTextStyle, color: C.accentText },
+                                    {
+                                      numberOfLines: 1,
+                                      textOverflow: 'ellipsis',
+                                    },
+                                  ]}
+                                >
+                                  {name()}
+                                </Text>
+
                                 <Text
                                   style={[
                                     { fontSize: 12, lineHeight: 16, color: C.strongText },
                                     { numberOfLines: 1, textOverflow: 'ellipsis-middle' },
                                   ]}
                                 >
-                                  {link().target}
+                                  {tr(link().kind)}
                                 </Text>
-                              </If>
-                            </View>
-                          </Button>
+                              </View>
+                            </Button>
+                            <IconButton
+                              compact
+                              label={tr('Copy link') + ' · ' + name()}
+                              icon="copy"
+                              onPress={copy}
+                            />
+                          </View>
                         );
                       }}
                     </Each>

@@ -19,7 +19,7 @@
 
 import type { TextViewBlock, TextViewDocument, TextViewInline } from 'nsh/base';
 
-export type DocumentTarget = { target: string; label: string };
+export type DocumentTarget = { target: string; label: string; kind: 'Web page' | 'Image' | 'File' };
 
 function inlineLabel(nodes: TextViewInline[]): string {
   return nodes
@@ -32,13 +32,36 @@ function inlineLabel(nodes: TextViewInline[]): string {
     .join('');
 }
 
+function describeTarget(
+  target: string,
+  label: string,
+  title: string | undefined,
+  image: boolean,
+): DocumentTarget {
+  const web = /^https?:\/\/([^/?#]*)([^?#]*)/i.exec(target);
+  const path = web ? web[2] : target.replace(/#L\d+.*$|:\d+(?::\d+)?$/, '');
+  const filename = path.split(/[\\/]/).pop() ?? '';
+  const kind =
+    image || /\.(?:png|jpe?g|gif|svg|webp|avif|bmp|tiff?|ico|heic)$/i.test(filename)
+      ? 'Image'
+      : web && !/\.(?:pdf|zip|tar|gz|docx?|xlsx?|pptx?|csv|txt|md)$/i.test(filename)
+        ? 'Web page'
+        : 'File';
+  const name = [label.trim(), title?.trim()].find(
+    (value) => value && value !== target && !/^https?:\/\//i.test(value),
+  );
+  const host = web?.[1].split('@').pop();
+  return { target, kind, label: name || (kind === 'Web page' ? host : filename) || host || '' };
+}
+
 export function documentTargets(document: TextViewDocument): DocumentTarget[] {
   const targets: DocumentTarget[] = [];
   function inlines(nodes: TextViewInline[]) {
     for (const node of nodes) {
       if (node.type === 'link')
-        targets.push({ target: node.url, label: inlineLabel(node.content) });
-      else if (node.type === 'image') targets.push({ target: node.src, label: node.alt ?? '' });
+        targets.push(describeTarget(node.url, inlineLabel(node.content), node.title, false));
+      else if (node.type === 'image')
+        targets.push(describeTarget(node.src, node.alt ?? '', node.title, true));
       if ('content' in node && node.content) inlines(node.content);
     }
   }
