@@ -11739,6 +11739,63 @@ mod replaced_antigravity_cell_recovery {
         stopped_without_authority(true).await
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_codex_first_authority_loss_waits_for_unsettled_effect() -> TestResult<()> {
+        let mut rig = Rig::new()?;
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            let seed = setup_run_with_runtimes(&mut rig, false, "codex", "antigravity").await?;
+            let (mut effects, blob) = close_external_parent(seed.task, seed.key)?;
+            let cleanup = effects.pop().unwrap();
+            let head = seed.owner.durable.frontier(seed.run).await?;
+            seed.owner
+                .durable
+                .append(
+                    &seed.claim,
+                    (&head).into(),
+                    vec![
+                        Change::new(
+                            Fact::StopRequested {
+                                requester: StopRequester::User,
+                                diagnostic: "user_requested_stop".into(),
+                            },
+                            at(),
+                        ),
+                        cleanup,
+                    ],
+                    vec![],
+                )
+                .await?;
+            drop(seed.claim);
+            // First portless drive sees no prior CurrentAuthorityUnavailable blocker yet;
+            // it must still wait for the unsettled external effect instead of failing.
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            let mid = seed.owner.durable.frontier(seed.run).await?;
+            assert!(mid.terminal.is_none(), "{:?}", mid.terminal);
+            assert!(
+                !mid.blockers
+                    .values()
+                    .any(|b| matches!(b.reason, BlockerKind::ExternalEffectUnknown { .. })),
+                "{:?}",
+                mid.blockers
+            );
+            seed.owner
+                .durable
+                .observe(seed.run, effects, vec![blob])
+                .await?;
+            drive_via_queue(&seed.owner, &seed.session, seed.run).await?;
+            assert_eq!(
+                seed.owner.durable.frontier(seed.run).await?.terminal,
+                Some(Terminal::Cancelled)
+            );
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await;
+        let cleanup = rig.finish().await;
+        result??;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        Ok(())
+    }
+
     async fn stopped_without_authority(remove_workspace: bool) -> TestResult<()> {
         let mut rig = Rig::new()?;
         let result = tokio::time::timeout(Duration::from_secs(60), async {

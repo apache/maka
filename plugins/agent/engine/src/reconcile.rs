@@ -1128,16 +1128,13 @@ fn next_action(
             {
                 // Missing ports prevent new work, but cancellation needs only
                 // canonical evidence once every original obligation is settled.
-                if unresolved(view)
-                    && (view.has_unsettled_recovery()
-                        || view.blockers.values().any(|blocker| {
-                            active(blocker)
-                                && !matches!(
-                                    blocker.reason,
-                                    BlockerKind::CurrentAuthorityUnavailable { .. }
-                                )
-                        }))
-                {
+                if view.blockers.values().any(|blocker| {
+                    active(blocker)
+                        && !matches!(
+                            blocker.reason,
+                            BlockerKind::CurrentAuthorityUnavailable { .. }
+                        )
+                }) {
                     return Action::Idle;
                 }
                 if let Some((&operation, _)) =
