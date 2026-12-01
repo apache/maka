@@ -69,7 +69,7 @@ async function isolatedEnv(directory, source, tempDirs) {
     ['XDG_CACHE_HOME', 'cache'], ['XDG_STATE_HOME', 'state'], ['XDG_RUNTIME_DIR', 'runtime'],
     ['TMPDIR', 'tmp'], ['APPDATA', 'app-data'], ['LOCALAPPDATA', 'local-app-data'],
   ].map(([name, leaf]) => [name, join(directory, leaf)]));
-  if (tempDirs && process.platform === 'darwin' && dirs.TMPDIR.length > 48) {
+  if (tempDirs && process.platform !== 'win32' && dirs.TMPDIR.length > 48) {
     dirs.TMPDIR = await mkdtemp('/tmp/hb-');
     tempDirs.add(dirs.TMPDIR);
   }
