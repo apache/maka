@@ -275,7 +275,6 @@ pub(super) async fn row(
     let (header, reference) =
         header(snapshot, message, message_ordinal, part_ordinal, stop).await?;
     let mut row = projection::Row {
-        evidence_text: projection::EvidenceText::Unmapped,
         continuation: None,
         visible: true,
         chunk: wire::Chunk {

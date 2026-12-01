@@ -149,7 +149,6 @@ fn chunk_to_entry(
     chunk: HistoryChunk,
     include_byte_bounds: bool,
     include_thinking: bool,
-    restricted_result_rows: &crate::service::history::RestrictedToolResultRows,
 ) -> Option<AgentTranscriptEntry> {
     let sliced =
         include_byte_bounds || chunk.offset > 0 || chunk.total_bytes > chunk.text.len() as u64;
@@ -249,7 +248,6 @@ fn chunk_to_entry(
                     };
                     (Some(st), tool_result_path(session_id, &res.position))
                 }
-                None if restricted_result_rows.contains(&chunk.position) => (None, None),
                 None => (
                     Some(
                         if call.is_some_and(|c| c.pending) {
@@ -297,11 +295,7 @@ fn chunk_to_entry(
                     .as_ref()
                     .and_then(|t| t.call.as_ref())
                     .map(|c| c.name.clone());
-                let result_path = if restricted_result_rows.contains(&chunk.position) {
-                    None
-                } else {
-                    tool_result_path(session_id, &chunk.position)
-                };
+                let result_path = tool_result_path(session_id, &chunk.position);
                 Some(AgentTranscriptEntry {
                     role: "tool_result".into(),
                     turn_id: chunk.turn_id,
@@ -555,12 +549,7 @@ impl Owner {
         });
         if error.is_none() && matches!(view.terminal, Some(Terminal::Failed)) {
             error = self
-                .run_result(
-                    session_id,
-                    latest_id,
-                    &Terminal::Failed,
-                    scope.identity.agent().is_some(),
-                )
+                .run_result(session_id, latest_id, &Terminal::Failed)
                 .await
                 .failure;
         }
@@ -631,10 +620,7 @@ impl Owner {
         let mut live_output_preview = None;
         if !is_room {
             if let Some(active_run) = &observed.run
-                && let Ok(Some(work)) = self
-                    .durable
-                    .work_for_reader(active_run.run_id, 0, 2048, scope.identity.agent().is_some())
-                    .await
+                && let Ok(Some(work)) = self.durable.work(active_run.run_id, 0, 2048).await
                 && !work.answer.text.is_empty()
             {
                 let mut preview: String = work.answer.text.chars().take(800).collect();
@@ -862,21 +848,20 @@ impl Owner {
                 (None, p, view, use_raw, false)
             };
 
-            let (page, restricted_result_rows) =
-                crate::service::history::read_with_result_visibility(
-                    self,
-                    scope,
-                    History {
-                        session_id: session_id.clone(),
-                        through,
-                        position: pos,
-                        include_thinking,
-                        view: hist_view,
-                        thought: None,
-                    },
-                )
-                .await
-                .map_err(humanize_agent_error)?;
+            let page = crate::service::history::read(
+                self,
+                scope,
+                History {
+                    session_id: session_id.clone(),
+                    through,
+                    position: pos,
+                    include_thinking,
+                    view: hist_view,
+                    thought: None,
+                },
+            )
+            .await
+            .map_err(humanize_agent_error)?;
 
             match page {
                 HistoryPage::Ready {
@@ -904,15 +889,7 @@ impl Owner {
                     });
                     let items = chunks
                         .into_iter()
-                        .filter_map(|c| {
-                            chunk_to_entry(
-                                &session_id,
-                                c,
-                                is_raw,
-                                include_thinking,
-                                &restricted_result_rows,
-                            )
-                        })
+                        .filter_map(|c| chunk_to_entry(&session_id, c, is_raw, include_thinking))
                         .collect();
                     Some(SessionTranscript::Agent {
                         items,
@@ -1090,21 +1067,20 @@ impl Owner {
                 let mut older_wire_cursor = None;
                 let mut effective_through = Some(pinned_through);
                 for _ in 0..6 {
-                    let (page, restricted_result_rows) =
-                        crate::service::history::read_with_result_visibility(
-                            self,
-                            scope,
-                            History {
-                                session_id: session_id.to_owned(),
-                                through: effective_through,
-                                position: pos,
-                                include_thinking: false,
-                                view: wire::HistoryView::Conversation,
-                                thought: None,
-                            },
-                        )
-                        .await
-                        .map_err(humanize_agent_error)?;
+                    let page = crate::service::history::read(
+                        self,
+                        scope,
+                        History {
+                            session_id: session_id.to_owned(),
+                            through: effective_through,
+                            position: pos,
+                            include_thinking: false,
+                            view: wire::HistoryView::Conversation,
+                            thought: None,
+                        },
+                    )
+                    .await
+                    .map_err(humanize_agent_error)?;
                     let HistoryPage::Ready {
                         through: page_through,
                         chunks,
@@ -1118,9 +1094,7 @@ impl Owner {
                     older_wire_cursor = before;
                     let mut batch: Vec<AgentTranscriptEntry> = chunks
                         .into_iter()
-                        .filter_map(|c| {
-                            chunk_to_entry(session_id, c, false, false, &restricted_result_rows)
-                        })
+                        .filter_map(|c| chunk_to_entry(session_id, c, false, false))
                         .collect();
                     batch.extend(all_entries);
                     all_entries = batch;

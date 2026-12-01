@@ -107,31 +107,7 @@ impl InputEnvelope {
 pub struct Guard {
     pub cut: HistoryCut,
     pub after: u64,
-    pub materials: Vec<Material>,
     pub background_steering_basis: Option<maka_sandbox::workspace::PermissionBasis>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Material {
-    fact: maka_agent_facts::durable::FactId,
-    ordinal: u64,
-    restricted: Vec<(u64, u64)>,
-}
-
-impl Material {
-    pub fn new(
-        fact: maka_agent_facts::durable::FactId,
-        ordinal: u64,
-        mut restricted: Vec<(u64, u64)>,
-    ) -> Self {
-        restricted.sort_unstable();
-        restricted.dedup();
-        Self {
-            fact,
-            ordinal,
-            restricted,
-        }
-    }
 }
 
 impl Guard {
@@ -155,26 +131,6 @@ impl Guard {
         };
         if !model || self.after > self.cut.through_sequence {
             return Err(invalid("memory extraction source changed"));
-        }
-        if !self.materials.is_empty() {
-            let keys: Vec<_> = self
-                .materials
-                .iter()
-                .enumerate()
-                .map(|(i, m)| (i, m.fact, m.ordinal, None))
-                .collect();
-            let mut spans = recall::indexed_spans(c, &self.cut.owner, &keys, &[])?;
-            for (i, original) in self.materials.iter().enumerate() {
-                if *original
-                    != Material::new(
-                        original.fact,
-                        original.ordinal,
-                        spans.remove(&i).unwrap_or_default(),
-                    )
-                {
-                    return Err(invalid("memory extraction source changed"));
-                }
-            }
         }
         Ok(())
     }
@@ -246,7 +202,6 @@ impl Guard {
         let mut content = c.prepare_cached(
             "SELECT maka_content_bytes(payload,encoding) FROM contents WHERE content_sha256=?",
         )?;
-        let mut keys = Vec::with_capacity(positions.len());
         while let Some(row) = rows.next()? {
             let kind: String = row.get(11)?;
             let spec: RunSpec =
@@ -326,7 +281,6 @@ impl Guard {
             let fact = uuid::Uuid::parse_str(&row.get::<_, String>(1)?)
                 .map_err(|e| invalid(e.to_string()))?;
             let fact = maka_agent_facts::durable::FactId::try_from(fact).map_err(invalid)?;
-            keys.push((page.sources.len(), fact, ordinal, None));
             page.sources.push(Source {
                 sequence,
                 ordinal,
@@ -334,21 +288,12 @@ impl Guard {
                 request: row.get(7)?,
                 text,
                 fact,
-                restricted: Vec::new(),
                 fingerprint,
             });
         }
         drop(rows);
-        if !keys.is_empty() {
-            let mut spans = recall::indexed_spans(c, &self.cut.owner, &keys, &[])?;
-            for (index, source) in page.sources.iter_mut().enumerate() {
-                source.restricted = spans.remove(&index).unwrap_or_default();
-                recall::mask(&mut source.text, 0, &source.restricted);
-            }
-            page.sources.retain(|source| !source.text.is_empty());
-            page.sources
-                .sort_unstable_by_key(|source| std::cmp::Reverse(source.position()));
-        }
+        page.sources
+            .sort_unstable_by_key(|source| std::cmp::Reverse(source.position()));
         Ok(page)
     }
 }
@@ -366,16 +311,11 @@ pub struct Source {
     ordinal: u64,
     at: i64,
     request: Option<String>,
-    restricted: Vec<(u64, u64)>,
     fact: maka_agent_facts::durable::FactId,
     fingerprint: String,
 }
 
 impl Source {
-    pub fn material(&self) -> Material {
-        Material::new(self.fact, self.ordinal, self.restricted.clone())
-    }
-
     pub fn position(&self) -> (u64, u64) {
         (self.sequence, self.ordinal)
     }
@@ -385,14 +325,8 @@ impl Source {
             return None;
         }
         let start = self.text.find(quote)?;
-        let end = start + quote.len();
         let following = start + quote.chars().next()?.len_utf8();
-        if self.text[following..].contains(quote)
-            || self
-                .restricted
-                .iter()
-                .any(|&(a, b)| a < end as u64 && b > start as u64)
-        {
+        if self.text[following..].contains(quote) {
             return None;
         }
         Some(MemoryEvidenceReference {
@@ -519,7 +453,6 @@ mod tests {
         let guard = Guard {
             cut: crate::session_history::capture_at(&db, &owner, "chat", Some(0)).unwrap(),
             after: 0,
-            materials: Vec::new(),
             background_steering_basis: None,
         };
         assert!(guard.check(&db).is_err());
@@ -586,7 +519,6 @@ mod tests {
         let guard = Guard {
             cut: crate::session_history::capture_at(&db, &owner, "chat", None).unwrap(),
             after: 0,
-            materials: Vec::new(),
             background_steering_basis: None,
         };
         let page = Page {
@@ -607,9 +539,9 @@ mod tests {
     }
 
     #[test]
-    fn original_utf8_coordinates_survive_restricted_spans_and_overlapping_quotes_fail() {
+    fn utf8_coordinates_and_overlapping_quotes_are_validated() {
         let original = "隐私 私人 偏好简短。 ababa";
-        let mut source = Source {
+        let source = Source {
             text: original.into(),
             sequence: 5,
             ordinal: 1,
@@ -617,15 +549,13 @@ mod tests {
             request: None,
             fact: maka_agent_facts::durable::FactId::new(),
             fingerprint: hex::encode(Sha256::digest(original.as_bytes())),
-            restricted: vec![(0, 6)],
         };
-        recall::mask(&mut source.text, 0, &source.restricted);
         let valid = source.reference("s", "偏好简短").unwrap();
         assert_eq!(
             &original[valid.start as usize..valid.end as usize],
             "偏好简短"
         );
-        for forbidden in ["隐私", "****** 私人", "*", "aba", ""] {
+        for forbidden in ["aba", ""] {
             assert!(source.reference("s", forbidden).is_none(), "{forbidden}");
         }
     }

@@ -406,7 +406,6 @@ impl RunAccess {
         &self,
         allow_stopped: bool,
         provider_tool: Option<maka_agent_state::ProviderToolLookup>,
-        check_memory_reads: bool,
         verify_owned: Option<ContentRef>,
     ) -> Result<
         (
@@ -443,7 +442,6 @@ impl RunAccess {
                 self.spec_ref.get().cloned(),
                 self.execution.session_id.clone(),
                 provider_tool,
-                check_memory_reads,
                 verify_owned,
             )
             .await
@@ -501,7 +499,7 @@ impl RunAccess {
     pub(super) async fn observation_configuration(
         &self,
     ) -> Result<ResolvedConfiguration, ToolError> {
-        self.live_authority_fast(true, None, false, None)
+        self.live_authority_fast(true, None, None)
             .await
             .map(|(current, _)| current)
     }
@@ -617,7 +615,6 @@ impl RunAccess {
                         attempt: link.attempt,
                         call_id: context.call.tool_call_id.clone(),
                     }),
-                    false,
                     None,
                 )
                 .await?;
@@ -1226,7 +1223,7 @@ impl Access for RunAccess {
     }
     fn live_configuration(&self) -> BoxFuture<'_, Result<ResolvedConfiguration, ToolError>> {
         Box::pin(async move {
-            self.live_authority_fast(false, None, false, None)
+            self.live_authority_fast(false, None, None)
                 .await
                 .map(|(current, _)| current)
         })

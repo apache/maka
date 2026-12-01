@@ -310,14 +310,6 @@ pub enum RecallFactSource {
     },
 }
 
-/// Archived output from these tools requires a fresh, authorized read.
-pub fn is_recall_output(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "Recall" | "RecallMore" | "RecallMaterial" | "SessionRead"
-    )
-}
-
 /// The exact assertion and management revision admitted to a Run, in projection order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -410,21 +402,5 @@ pub enum MemoryAdmission {
 impl MemoryAdmission {
     pub fn is_unknown(&self) -> bool {
         matches!(self, Self::Unknown)
-    }
-}
-
-/// Authority carried by frozen requests and by the checkpoints derived from them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryReplay {
-    #[default]
-    Unrecorded,
-    Shared,
-    Run(crate::durable::RunId),
-}
-
-impl MemoryReplay {
-    pub fn is_unrecorded(&self) -> bool {
-        matches!(self, Self::Unrecorded)
     }
 }

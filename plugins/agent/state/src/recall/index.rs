@@ -842,12 +842,8 @@ fn is_protected_from_pruning(
             return Ok(true);
         }
     }
-    let shared: bool = c
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM agent_memory_shared_fields WHERE message = ?1)",
-        )?
-        .query_row([row_id], |r| r.get(0))?;
-    Ok(shared)
+    let _ = row_id;
+    Ok(false)
 }
 
 /// Supersede an earlier same-run internal `CellEvent::Completed` Recall row when the outer
@@ -1580,21 +1576,6 @@ fn seal_live_external_segments(
     Ok(())
 }
 
-/// Resolve the target rowid for a single-hop `body_ref_sequence`.
-pub(crate) fn resolve_body_ref_target_id(
-    c: &Connection,
-    ns_id: crate::namespace::NamespaceId,
-    ref_sequence: i64,
-) -> Result<i64, StoreError> {
-    c.prepare_cached(
-        "SELECT id FROM agent_recall_messages
-         WHERE namespace_id = ?1 AND sequence = ?2 AND ordinal = 0",
-    )?
-    .query_row(params![ns_id, ref_sequence], |r| r.get(0))
-    .optional()?
-    .ok_or_else(|| invalid("body_ref target row missing; explicit rebuild required"))
-}
-
 /// Hydrate a superseded Recall row's exact original body using explicit `body_ref_*` metadata.
 pub(crate) fn resolve_body_ref(
     c: &Connection,
@@ -1728,9 +1709,6 @@ pub(crate) struct ExternalSegmentHeader {
     pub admission_sequence: u64,
     pub turn_id: String,
     pub fact: FactId,
-    /// Full segment end fact (S_last). Equals fact unless the cut straddles a sealed segment,
-    /// in which case Memory hidden spans captured after sealing are still keyed on tail_end_fact.
-    pub tail_end_fact: FactId,
     pub task: ExternalTaskId,
     pub message_id: String,
     pub is_thinking: bool,
@@ -1931,7 +1909,6 @@ pub(crate) fn unsealed_external_segment_headers(
             admission_sequence: unsigned(adm)?,
             turn_id,
             fact: eff_fact,
-            tail_end_fact: full_tail_end_fact,
             task,
             message_id,
             is_thinking,
@@ -1952,11 +1929,9 @@ pub(crate) fn hydrate_external_segment(
     header: &ExternalSegmentHeader,
     since: Option<u64>,
     until: Option<u64>,
-    restrictions: &[(u64, u64)],
 ) -> Result<Option<UnsealedExternalDelta>, StoreError> {
     let run_str = header.run.to_string();
     let mut body = String::with_capacity(usize::try_from(header.tail_bytes).unwrap_or(0));
-    let mut offset = 0u64;
     let mut kept_any = false;
     let mut last_ts = header.tail_end_at;
     let mut last_ref: Option<ContentRef> = None;
@@ -1999,13 +1974,9 @@ pub(crate) fn hydrate_external_segment(
                 }
                 _ => None,
             };
-            if let Some(mut text) = matched {
+            if let Some(text) = matched {
                 let ts = unsigned(recorded.at.0)?;
-                let chunk_len = text.len() as u64;
                 if since.is_none_or(|s| ts >= s) && until.is_none_or(|u| ts <= u) {
-                    if !restrictions.is_empty() {
-                        crate::memory::recall::mask(&mut text, offset, restrictions);
-                    }
                     body.push_str(&text);
                     kept_any = true;
                     last_ts = ts;
@@ -2014,7 +1985,6 @@ pub(crate) fn hydrate_external_segment(
                         bytes: byte_len,
                     });
                 }
-                offset = offset.saturating_add(chunk_len);
             }
         }
     }
@@ -2035,18 +2005,16 @@ pub(crate) fn hydrate_external_segment(
 }
 
 /// Slice a sealed coalesced external delta row by per-delta timestamps when `since` or `until`
-/// straddles `[tail_start_at, tail_end_at]`, preserving exact redaction span coordinates.
+/// straddles `[tail_start_at, tail_end_at]`.
 pub(crate) fn slice_sealed_external_segment(
     c: &Connection,
     ns_id: crate::namespace::NamespaceId,
     span: &SealedSegmentSpan,
     since: Option<u64>,
     until: Option<u64>,
-    restrictions: &[(u64, u64)],
 ) -> Result<Option<(String, u64)>, StoreError> {
     let run_str = span.run.to_string();
     let mut body = String::new();
-    let mut offset = 0u64;
     let mut last_kept_ts = None;
 
     let mut stmt = c.prepare_cached(
@@ -2084,17 +2052,12 @@ pub(crate) fn slice_sealed_external_segment(
                 }
                 _ => None,
             };
-            if let Some(mut text) = matched {
+            if let Some(text) = matched {
                 let ts = unsigned(recorded.at.0)?;
-                let chunk_len = text.len() as u64;
                 if since.is_none_or(|s| ts >= s) && until.is_none_or(|u| ts <= u) {
-                    if !restrictions.is_empty() {
-                        crate::memory::recall::mask(&mut text, offset, restrictions);
-                    }
                     body.push_str(&text);
                     last_kept_ts = Some(ts);
                 }
-                offset = offset.saturating_add(chunk_len);
             }
         }
     }
@@ -3198,24 +3161,6 @@ pub(crate) fn index_fact_in_batch(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn index_fact_v55(
-    c: &Connection,
-    spec: &RunSpec,
-    fact: &RecordedFact,
-    sequence: u64,
-) -> Result<(), StoreError> {
-    index_fact_with_state(
-        c,
-        spec,
-        fact,
-        sequence,
-        None,
-        MessageLayout::LegacyV55Folded,
-        None,
-    )
-}
-
 pub(super) fn index_fact_with_state(
     c: &Connection,
     spec: &RunSpec,
@@ -3755,13 +3700,6 @@ pub(super) fn rebuild_session_rows(
         rebuild_state.flush_open_deltas(c, expected_owner, session, layout)?;
     }
     Ok(())
-}
-
-pub(crate) fn has_hidden_spans(c: &Connection) -> Result<bool, StoreError> {
-    Ok(
-        c.prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_memory_hidden_spans LIMIT 1)")?
-            .query_row([], |r| r.get(0))?,
-    )
 }
 
 /// Fast read-only check: returns true when a session has authoritative

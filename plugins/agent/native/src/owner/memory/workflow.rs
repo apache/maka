@@ -82,7 +82,6 @@ impl ExtractionAuthority {
 }
 
 pub(super) struct ConversationCommand {
-    pub(super) material: stored::extraction::Material,
     pub(super) model: crate::model::AcceptedModel,
     pub(super) organize_instruction: Option<String>,
 }
@@ -159,16 +158,6 @@ impl Owner {
         {
             return Err("agent_memory_ordinary_session_required".into());
         }
-        let executor = match &config.backend {
-            Some(backend) => matches!(backend, BackendPreference::Executor { .. }),
-            None => matches!(
-                self.remembered_backend(&input.session_id).await?,
-                Some(BackendPreference::Executor { .. })
-            ),
-        };
-        if executor {
-            return Err("agent_memory_executor_unavailable".into());
-        }
         let policy = self
             .configuration
             .runtime_policy()
@@ -208,13 +197,12 @@ impl Owner {
         )
         .await
         .map_err(|e| e.to_string())?;
-        let (materials, route, instruction) = match command {
+        let (route, instruction) = match command {
             Some(command) => (
-                vec![command.material],
                 std::sync::OnceLock::from(command.model),
                 command.organize_instruction,
             ),
-            None => (Vec::new(), std::sync::OnceLock::new(), None),
+            None => (std::sync::OnceLock::new(), None),
         };
         // Older steering records identify the sender, but a former Bot's background Run
         // cannot prove it received the message during the Session's ordinary lifetime.
@@ -229,7 +217,6 @@ impl Owner {
                 history: stored::extraction::Guard {
                     cut,
                     after,
-                    materials,
                     background_steering_basis,
                 },
             },

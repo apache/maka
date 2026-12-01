@@ -324,13 +324,9 @@ async fn universal_read_and_human_symmetric_session_tools_coordinate_rooms_and_w
                 .any(|item| item["role"] == "user" && item["text"] == "Execute Read"),
             "{self_read_output}"
         );
-        let history_read_entry = self_items
-            .iter()
-            .find(|item| item["toolName"] == "Read")
-            .ok_or_else(|| format!("missing Read entry in self transcript: {self_read_output}"))?;
         assert!(
-            history_read_entry["resultPath"].is_null() && history_read_entry["status"].is_null(),
-            "stale history-resource Read results must omit resultPath/status for Agent callers: {history_read_entry}"
+            self_items.iter().any(|item| item["toolName"] == "Read"),
+            "missing Read entry in self transcript: {self_read_output}"
         );
 
         let child_agent_read = tool_round(

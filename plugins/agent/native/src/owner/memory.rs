@@ -114,8 +114,7 @@ impl Owner {
         session: &str,
         basis: &CapturedRun,
     ) -> Result<(), String> {
-        if let Some(memory) = &basis.memory {
-            let model = basis.model.as_ref().ok_or("agent_memory_executor_unavailable: executor lacks a per-provider-send revocation check")?;
+        if let (Some(memory), Some(model)) = (&basis.memory, &basis.model) {
             let catalog = self.selected_tools(session, basis, model.editing_tools)?;
             let tokens = self.tool_catalog.fixed_schema_tokens(
                 model,
@@ -433,12 +432,6 @@ impl Owner {
             if session.configuration.incognito {
                 return Err("agent_memory_incognito".into());
             }
-            if !matches!(
-                access.spec().backend,
-                maka_agent_facts::durable::BackendSpec::Model { .. }
-            ) {
-                return Err("agent_memory_executor_unavailable".into());
-            }
             if session.configuration.parent_session_id.is_some()
                 || session.configuration.tools.is_some()
                 || !matches!(
@@ -453,26 +446,6 @@ impl Owner {
         management(scope)
     }
 
-    pub(super) async fn record_memory_reads(
-        &self,
-        call: &Scope,
-        scope: stored::Scope,
-        facts: Vec<LoadedMemory>,
-    ) -> Result<(), String> {
-        if let Some(execution) = call.identity.agent()
-            && !facts.is_empty()
-        {
-            self.memory_data(call)?
-                .write(stored::reads::RecordFacts {
-                    run: execution.run_id,
-                    scope,
-                    facts,
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
     pub(crate) async fn memories(
         self: &Arc<Self>,
         input: MemoriesRead,
@@ -501,13 +474,6 @@ impl Owner {
                 } else {
                     None
                 };
-                if call.identity.agent().is_some() {
-                    let facts = records
-                        .iter()
-                        .map(|r| LoadedMemory::from_record(&scope.location, r))
-                        .collect();
-                    owner.record_memory_reads(&call, scope, facts).await?;
-                }
                 Ok(MemoryPage { records, next })
             })
         })
@@ -531,12 +497,6 @@ impl Owner {
                     })
                     .await
                     .map_err(|e| e.to_string())?;
-                if let Some(r) = &record
-                    && call.identity.agent().is_some()
-                {
-                    let fact = LoadedMemory::from_record(&scope.location, r);
-                    owner.record_memory_reads(&call, scope, vec![fact]).await?;
-                }
                 Ok(record)
             })
         })

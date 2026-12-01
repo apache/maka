@@ -833,16 +833,38 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 );
             }
             if has_runs > 0 && versions.contains(&55) {
-                for view in [
-                    "agent_memory_operation_field_source",
-                    "agent_memory_termination_receipts",
-                    "agent_memory_recall_outputs",
-                ] {
-                    let _: i64 = conn
-                        .query_row(&format!("SELECT COUNT(*) FROM {view}"), [], |row| {
-                            row.get(0)
-                        })
-                        .unwrap_or_else(|e| panic!("v55 view {view} failed on {rel}: {e}"));
+                if !versions.contains(&71) {
+                    for view in [
+                        "agent_memory_operation_field_source",
+                        "agent_memory_termination_receipts",
+                        "agent_memory_recall_outputs",
+                    ] {
+                        let _: i64 = conn
+                            .query_row(&format!("SELECT COUNT(*) FROM {view}"), [], |row| {
+                                row.get(0)
+                            })
+                            .unwrap_or_else(|e| panic!("v55 view {view} failed on {rel}: {e}"));
+                    }
+                } else {
+                    for (kind, name) in [
+                        ("table", "agent_memory_tool_inputs"),
+                        ("table", "agent_memory_run_restrictions"),
+                        ("table", "agent_memory_shared_fields"),
+                        ("view", "agent_memory_hidden_spans"),
+                        ("view", "agent_memory_operation_field_source"),
+                        ("view", "agent_memory_termination_receipts"),
+                        ("view", "agent_memory_recall_outputs"),
+                        ("index", "agent_memory_interruption_attempt"),
+                    ] {
+                        let exists: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2)",
+                                [kind, name],
+                                |row| row.get(0),
+                            )
+                            .unwrap();
+                        assert!(!exists, "v71 must drop {kind} {name} on {rel}");
+                    }
                 }
                 let ns_join = if versions.contains(&62) {
                     "m.namespace_id=h.namespace_id"
@@ -1069,20 +1091,25 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 );
             }
             if has_runs > 0 && versions.contains(&64) {
-                for view in [
-                    "agent_history_tool_metadata_source",
-                    "agent_memory_cell_accept_source",
-                    "agent_memory_cell_code_source",
-                    "agent_memory_cell_event_source",
-                    "agent_memory_cell_publication_source",
-                    "agent_memory_cell_return_source",
-                    "agent_memory_failed_terminations",
-                    "agent_memory_imported_tool_source",
-                    "agent_memory_operation_field_source",
-                    "agent_memory_recall_call_source",
-                    "agent_memory_selected_readers",
-                    "agent_memory_termination_receipts",
-                ] {
+                let views: &[&str] = if versions.contains(&71) {
+                    &["agent_history_tool_metadata_source"]
+                } else {
+                    &[
+                        "agent_history_tool_metadata_source",
+                        "agent_memory_cell_accept_source",
+                        "agent_memory_cell_code_source",
+                        "agent_memory_cell_event_source",
+                        "agent_memory_cell_publication_source",
+                        "agent_memory_cell_return_source",
+                        "agent_memory_failed_terminations",
+                        "agent_memory_imported_tool_source",
+                        "agent_memory_operation_field_source",
+                        "agent_memory_recall_call_source",
+                        "agent_memory_selected_readers",
+                        "agent_memory_termination_receipts",
+                    ]
+                };
+                for view in views {
                     let _: i64 = conn
                         .query_row(&format!("SELECT COUNT(*) FROM {view}"), [], |row| {
                             row.get(0)
