@@ -2514,7 +2514,7 @@ export function createConversationUi(
     removingProject.set(true);
     void (async () => {
       try {
-        const active = await listActiveGroupSessions(host, target, botSession());
+        const active = await listActiveGroupSessions(host, target);
         if (!alive) return;
         if (active.length > 0) {
           open({ kind: 'remove_project', sessionId: selected(), target, initialSessions: active });
@@ -3749,7 +3749,6 @@ export function createConversationUi(
                     <ProjectRemoveDialog
                       target={current.target}
                       initialSessions={current.initialSessions}
-                      botSessionId={botSession}
                       blocked={() => connectionLost() || recovering() || busy()}
                       archiveSession={async (session) => {
                         await performSessionAction(control, { kind: 'archive', session });

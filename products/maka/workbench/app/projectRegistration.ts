@@ -348,20 +348,15 @@ export async function archiveProject(
 
 /**
  * Lists all active, unpinned non-Bot conversations under a sidebar project or workspace path group.
- * When `botSessionId` is `undefined` (not yet resolved by the caller), queries `agent.botOutbox`
- * first so Bot workers belonging to the same project are never swept into project removal.
+ * Always reads the authoritative Bot session id from the Host after collecting the session snapshot
+ * so a Bot (or its workers) opened in another client is never swept into project removal.
  */
 export async function listActiveGroupSessions(
   host: Pick<Host, 'query'>,
   target:
     | { kind: 'project'; project: Pick<AgentProject, 'reference'> }
     | { kind: 'path'; path: string; seedSessionId: string },
-  botSessionId?: string | null,
 ): Promise<AgentSession[]> {
-  const resolvedBotId =
-    botSessionId !== undefined
-      ? botSessionId
-      : ((await host.query('agent', 'botOutbox', { limit: 0 })).sessionId ?? null);
   const scope: AgentSessionListScope =
     target.kind === 'project'
       ? { kind: 'project', projectId: target.project.reference.id }
@@ -411,6 +406,9 @@ export async function listActiveGroupSessions(
       position = { kind: 'after', revision, cursor: page.after };
     }
     if (!restart) {
+      if (byId.size === 0) return [];
+      const resolvedBotId =
+        (await host.query('agent', 'botOutbox', { limit: 0 })).sessionId ?? null;
       // Reuse the sidebar's Bot-descendant exclusion over the full group before dropping
       // archived/pinned rows so multi-hop Bot chains still resolve when parents are filtered.
       const nonBot = workspaceSessions([...byId.values()], resolvedBotId, 'all', true);

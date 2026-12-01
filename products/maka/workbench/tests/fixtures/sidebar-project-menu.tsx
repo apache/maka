@@ -147,6 +147,7 @@ function Fixture() {
     recoverControl: async () => ({}),
     dismissControl: asyncNoop,
     query: async (_ep: string, method: string, input: any) => {
+      if (method === 'botOutbox') return { sessionId: 's-bot' };
       if (method !== 'list') throw new Error('unexpected query ' + method);
       const listScope = input.scope;
       let matching = serverSessions.filter((s) => !s.archived);
@@ -200,7 +201,7 @@ function Fixture() {
     }
     const project = target.project;
     void (async () => {
-      const active = await listActiveGroupSessions(host, target, 's-bot');
+      const active = await listActiveGroupSessions(host, target);
       if (active.length > 0) {
         overlay.set({ kind: 'remove', instance: ++nextOverlay, target, initialSessions: active });
         return;
@@ -264,7 +265,6 @@ function Fixture() {
               <ProjectRemoveDialog
                 target={current.target}
                 initialSessions={current.initialSessions}
-                botSessionId={() => 's-bot'}
                 archiveSession={async (session) => {
                   bump('archivedSessions');
                   serverSessions = serverSessions.map((s) =>

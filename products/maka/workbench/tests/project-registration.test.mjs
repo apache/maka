@@ -335,7 +335,7 @@ test('renameProject and archiveProject dispatch CAS mutations and surface valida
   await assert.rejects(archiveProject(invalidHost, active), /This project cannot be removed/);
 });
 
-test('listActiveGroupSessions excludes Bot descendants, resolves unknown Bot id, and isolates unregistered paths', async () => {
+test('listActiveGroupSessions queries current Host Bot id, excludes Bot descendants, and isolates unregistered paths', async () => {
   const session = (id, path, opts = {}) => ({
     id,
     revision: 'r1',
@@ -348,14 +348,15 @@ test('listActiveGroupSessions excludes Bot descendants, resolves unknown Bot id,
     workspace: { path, projectId: opts.projectId ?? null },
   });
 
-  // Registered project with botSessionId === undefined: resolves botOutbox first, retries once on
-  // agent_catalog_changed, paginates, and excludes pinned, archived, Bot, and Bot worker descendants.
+  // Registered project: retries once on agent_catalog_changed, paginates, queries the current
+  // authoritative Bot id from the Host after listing, and excludes pinned, archived, Bot, and Bot workers.
   let listCalls = 0;
   let botQueries = 0;
   const projectHost = makeHost({
     query: async (_ep, method, input) => {
       if (method === 'botOutbox') {
         botQueries++;
+        assert.equal(listCalls, 4, 'botOutbox should be read after the session snapshot settles');
         return { sessionId: 's-bot' };
       }
       assert.equal(method, 'list');
@@ -407,9 +408,40 @@ test('listActiveGroupSessions excludes Bot descendants, resolves unknown Bot id,
     ['s-root', 's-child'],
   );
 
+  // A Bot opened in another client after startup is excluded without relying on cached sidebar state.
+  let activeBotId = null;
+  const crossClientHost = makeHost({
+    query: async (_ep, method) => {
+      if (method === 'botOutbox') return { sessionId: activeBotId };
+      assert.equal(method, 'list');
+      return {
+        revision: 'rev-bot',
+        sessions: activeBotId
+          ? [
+              session('s-user', '/work/p2', { projectId: 'p-2' }),
+              session(activeBotId, '/work/p2', { projectId: 'p-2' }),
+              session('s-bot-child', '/work/p2', { projectId: 'p-2', parent: activeBotId }),
+            ]
+          : [session('s-user', '/work/p2', { projectId: 'p-2' })],
+        after: null,
+      };
+    },
+  });
+  const p2 = { kind: 'project', project: project('p-2', 'P2', '/work/p2') };
+  assert.deepEqual(
+    (await listActiveGroupSessions(crossClientHost, p2)).map((s) => s.id),
+    ['s-user'],
+  );
+  activeBotId = 's-bot-other-client';
+  assert.deepEqual(
+    (await listActiveGroupSessions(crossClientHost, p2)).map((s) => s.id),
+    ['s-user'],
+  );
+
   // Unregistered path group: excludes sessions belonging to a registered project at the same path.
   const pathHost = makeHost({
     query: async (_ep, method, input) => {
+      if (method === 'botOutbox') return { sessionId: null };
       assert.equal(method, 'list');
       assert.deepEqual(input.scope, { kind: 'workspace', sessionId: 's-loose' });
       return {
@@ -424,11 +456,11 @@ test('listActiveGroupSessions excludes Bot descendants, resolves unknown Bot id,
       };
     },
   });
-  const listedPath = await listActiveGroupSessions(
-    pathHost,
-    { kind: 'path', path: '/work/wt', seedSessionId: 's-loose' },
-    null,
-  );
+  const listedPath = await listActiveGroupSessions(pathHost, {
+    kind: 'path',
+    path: '/work/wt',
+    seedSessionId: 's-loose',
+  });
   assert.deepEqual(
     listedPath.map((s) => s.id),
     ['s-loose'],
