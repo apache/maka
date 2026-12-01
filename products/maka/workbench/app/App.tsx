@@ -489,8 +489,7 @@ function App(
       pendingRoom.set({ id, resolve });
     });
   };
-  const openSession = async (id: string | null, expectedCurrent?: string): Promise<boolean> => {
-    if (expectedCurrent !== undefined && selected() !== expectedCurrent) return true;
+  const openSession = async (id: string | null): Promise<boolean> => {
     if (id !== null) {
       if ((await session()?.kind(id)) === 'room') {
         const generation = ++navigationGeneration;
