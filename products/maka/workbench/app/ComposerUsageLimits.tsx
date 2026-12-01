@@ -197,6 +197,7 @@ function ComposerUsagePopover(props: {
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: 8,
+            flexShrink: 0,
           }}
         >
           <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: '600', color: C.text }}>

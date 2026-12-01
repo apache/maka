@@ -333,10 +333,11 @@ export type SettingsRowProps = {
   strongLabel?: boolean;
   /** Compact subtext stacked under description beside `trailing`. */
   detail?: JSX.Element;
-  /** Full-width content placed under the top header row, aligned with `label`. */
+  /** Full-width content placed under the top header row, aligned with `label`. Layout checks prop-key presence (`'below' in props`), so gate dynamic visibility with `<If>` inside rather than passing `undefined`. */
   below?: JSX.Element;
   /** Something that needs action, in `warning`. */
   status?: string;
+  /** Leading icon or glyph. When `below` is used, layout checks prop-key presence (`'leading' in props`), so omit the prop rather than passing `undefined`. */
   leading?: JSX.Element;
   trailing?: JSX.Element;
   tone?: 'muted' | 'danger';
@@ -351,10 +352,11 @@ export type SettingsRowProps = {
 };
 
 function renderSettingsRow(
-  props: SettingsRowProps,
-  clickable: boolean,
+  props: Omit<SettingsRowProps, 'onPress' | 'trailing'>,
   trailing: () => JSX.Element | undefined,
+  onPress?: () => SettingsRowProps['onPress'],
 ) {
+  const clickable = Boolean(onPress?.());
   const hasBelow = 'below' in props;
   const hasLeading = 'leading' in props;
   const passThrough = clickable ? ({ pointerEvents: 'none' } as const) : undefined;
@@ -436,12 +438,12 @@ function renderSettingsRow(
       disabled={props.disabled}
       selected={props.selected}
       onPress={
-        typeof props.onPress === 'function'
+        typeof onPress?.() === 'function'
           ? () => {
               clearDraftFocus();
-              props.onPress!();
+              onPress?.()?.();
             }
-          : props.onPress
+          : onPress?.()
       }
       style={hasBelow ? belowRowStyle : { ...rowStyle, justifyContent: 'flex-start' }}
       hoverStyle={{ backgroundColor: C.cardRaised }}
@@ -465,7 +467,11 @@ function renderSettingsRow(
 }
 
 export function SettingsRow(props: SettingsRowProps) {
-  return renderSettingsRow(props, Boolean(props.onPress), () => props.trailing);
+  return renderSettingsRow(
+    props,
+    () => props.trailing,
+    () => props.onPress,
+  );
 }
 
 /** A standalone on/off switch control; only the switch itself is interactive. */
@@ -538,7 +544,7 @@ export function SettingsSwitch(props: {
   /** Overrides the switch's accessible name when the row label alone is not specific enough. */
   accessibilityLabel?: string;
 }) {
-  return renderSettingsRow(props, false, () => (
+  return renderSettingsRow(props, () => (
     <>
       {props.trailing}
       <SettingsSwitchControl
