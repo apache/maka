@@ -1,0 +1,331 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { cleanup, signal, Text } from 'nsh';
+import { Input, MenuItem, MenuSeparator } from 'nsh/base';
+import type { AgentProject, AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+import { useHost } from './host';
+import { Icon } from './Icon';
+import { tr } from './locale';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import {
+  listActiveGroupSessions,
+  removeSidebarProject,
+  renameProject,
+  type SidebarProjectRemoveTarget,
+} from './projectRegistration';
+import { sessionActionTarget, type SessionActionTarget } from './sessionLifecycle';
+import { SettingsButton } from './SettingsPage';
+import { errorText, renderText, type UiText } from './text';
+import {
+  C,
+  captionTextStyle,
+  controlDisabledStyle,
+  inputBorderRadius,
+  inputTextStyle,
+  lineWidth,
+  menuRowHoverStyle,
+  menuRowStyle,
+  menuSeparatorStyle,
+} from './ui';
+
+export function ProjectMenuItems(props: {
+  name: string;
+  canCreate: boolean;
+  canRename: boolean;
+  canRemove: boolean;
+  removeConfirms: boolean;
+  onCreate(): void;
+  onRename(): void;
+  onRemove(): void;
+}) {
+  const Item = (item: {
+    label: string;
+    text: string;
+    icon: Parameters<typeof Icon>[0]['name'];
+    danger?: boolean;
+    onSelect(): void;
+  }) => (
+    <MenuItem
+      accessibilityLabel={item.label}
+      onSelect={item.onSelect}
+      style={{ ...menuRowStyle(), minWidth: 220 }}
+      hoverStyle={menuRowHoverStyle()}
+      focusStyle={menuRowHoverStyle()}
+      disabledStyle={controlDisabledStyle}
+    >
+      <Icon name={item.icon} color={item.danger ? C.danger : C.secondary} />
+      <Text
+        accessibilityElementsHidden
+        style={{ ...captionTextStyle, color: item.danger ? C.danger : C.text }}
+      >
+        {item.text}
+      </Text>
+    </MenuItem>
+  );
+  return (
+    <>
+      <If when={props.canCreate}>
+        <Item
+          label={tr('New conversation in {name}', { name: props.name })}
+          text={tr('New conversation')}
+          icon="squarePen"
+          onSelect={props.onCreate}
+        />
+      </If>
+      <If when={props.canRename}>
+        <Item
+          label={tr('Rename project {name}', { name: props.name })}
+          text={tr('Rename…')}
+          icon="edit"
+          onSelect={props.onRename}
+        />
+      </If>
+      <If when={(props.canCreate || props.canRename) && props.canRemove}>
+        <MenuSeparator style={menuSeparatorStyle()} />
+      </If>
+      <If when={props.canRemove}>
+        <Item
+          label={tr('Remove project {name}', { name: props.name })}
+          text={props.removeConfirms ? tr('Remove project…') : tr('Remove project')}
+          icon="trash"
+          danger
+          onSelect={props.onRemove}
+        />
+      </If>
+    </>
+  );
+}
+
+export function ProjectRenameDialog(props: {
+  project: AgentProject;
+  blocked?(): boolean;
+  close(): void;
+  renamed(project: AgentProject): Promise<void> | void;
+  onSettled?(): void;
+}) {
+  const host = useHost();
+  const name = signal(props.project.name);
+  const saving = signal(false);
+  const error = signal<UiText>('');
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+
+  const cancel = () => {
+    if (!saving()) props.close();
+  };
+
+  const submit = async () => {
+    if (!alive || saving() || props.blocked?.() || !name().trim()) return;
+    saving.set(true);
+    error.set('');
+    try {
+      const updated = await renameProject(host, props.project, name());
+      if (!alive) return;
+      await props.renamed(updated);
+      if (alive) props.close();
+    } catch (reason) {
+      if (alive) error.set(errorText(reason, 'Could not rename the project.'));
+    } finally {
+      if (alive) saving.set(false);
+      props.onSettled?.();
+    }
+  };
+
+  return (
+    <ModalDialog size="form" onCancel={cancel}>
+      <DialogHeader title={tr('Rename project')} />
+      <Input
+        ref={(node) => {
+          node.focus();
+          node.setSelection(0, name().length);
+        }}
+        autoFocus
+        accessibilityLabel={tr('Project name')}
+        value={name()}
+        readonly={saving()}
+        onChange={({ value }) => name.set(value)}
+        onSubmit={() => void submit()}
+        placeholder={tr('Project name')}
+        style={{
+          height: 32,
+          color: C.text,
+          backgroundColor: C.background,
+          paddingHorizontal: 8,
+          borderWidth: lineWidth(),
+          borderColor: C.line,
+          borderRadius: inputBorderRadius(),
+          ...inputTextStyle,
+        }}
+        focusStyle={{ borderColor: C.accent }}
+      />
+      <If when={renderText(error())}>
+        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{renderText(error())}</Text>
+      </If>
+      <If when={saving()}>
+        <Text style={{ color: C.muted }}>{tr('Saving project…')}</Text>
+      </If>
+      <DialogFooter>
+        <SettingsButton label={tr('Cancel')} tone="quiet" disabled={saving()} onPress={cancel} />
+        <SettingsButton
+          label={tr('Save')}
+          accessibilityLabel={tr('Save project name')}
+          tone="primary"
+          disabled={saving() || !name().trim() || Boolean(props.blocked?.())}
+          onPress={() => void submit()}
+        />
+      </DialogFooter>
+    </ModalDialog>
+  );
+}
+
+export function ProjectRemoveDialog(props: {
+  target: SidebarProjectRemoveTarget;
+  initialSessions?: readonly AgentSession[];
+  botSessionId?(): string | null;
+  blocked?(): boolean;
+  archiveSession(session: SessionActionTarget): Promise<void>;
+  close(): void;
+  removed(result: {
+    archivedSessions: string[];
+    archivedProject: AgentProject | null;
+  }): Promise<void> | void;
+  onSettled?(): void;
+}) {
+  const host = useHost();
+  const sessions = signal<readonly AgentSession[] | null>(props.initialSessions ?? null);
+  const loading = signal(props.initialSessions === undefined);
+  const removing = signal(false);
+  const error = signal<UiText>('');
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+
+  if (props.initialSessions === undefined) {
+    void (async () => {
+      try {
+        const listed = await listActiveGroupSessions(
+          host,
+          props.target,
+          props.botSessionId?.() ?? null,
+        );
+        if (alive) sessions.set(listed);
+      } catch (reason) {
+        if (alive) error.set(errorText(reason, 'Could not load project conversations.'));
+      } finally {
+        if (alive) loading.set(false);
+      }
+    })();
+  }
+
+  const cancel = () => {
+    if (!removing()) props.close();
+  };
+
+  const confirm = async () => {
+    const active = sessions();
+    if (!alive || removing() || loading() || active === null || props.blocked?.()) return;
+    removing.set(true);
+    error.set('');
+    const archivedSessions: string[] = [];
+    try {
+      const result = await removeSidebarProject({
+        host,
+        target: props.target,
+        sessions: active.map(sessionActionTarget),
+        archiveSession: async (session) => {
+          await props.archiveSession(session);
+          archivedSessions.push(session.id);
+        },
+      });
+      if (!alive) return;
+      await props.removed(result);
+      if (alive) props.close();
+    } catch (reason) {
+      if (archivedSessions.length > 0 && alive) {
+        try {
+          await props.removed({ archivedSessions, archivedProject: null });
+          // Drop already-archived sessions from local state so retrying does not replay them.
+          const done = new Set(archivedSessions);
+          if (alive) sessions.set(active.filter((item) => !done.has(item.id)));
+        } catch {
+          // Keep the original removal error visible.
+        }
+      }
+      if (alive) error.set(errorText(reason, 'Could not remove the project.'));
+    } finally {
+      if (alive) removing.set(false);
+      props.onSettled?.();
+    }
+  };
+
+  const detail = () => {
+    const active = sessions();
+    if (active === null) {
+      return loading() ? tr('Checking active conversations in this project…') : undefined;
+    }
+    const count = active.length;
+    if (props.target.project && !props.target.project.archived) {
+      if (count === 0) {
+        return tr(
+          'This hides the project from the sidebar without deleting files on disk. You can restore it later by adding the folder again.',
+        );
+      }
+      return tr('project.remove_with_conversations', { count });
+    }
+    if (count === 0) {
+      return tr('No active conversations remain in this folder.');
+    }
+    return tr('project.remove_folder_with_conversations', { count });
+  };
+
+  return (
+    <ModalDialog size="alert" onCancel={cancel}>
+      <DialogHeader
+        title={tr('Remove “{name}” from sidebar?', { name: props.target.name })}
+        detail={detail()}
+      />
+      <If when={renderText(error())}>
+        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{renderText(error())}</Text>
+      </If>
+      <If when={removing()}>
+        <Text style={{ color: C.muted }}>{tr('Removing project…')}</Text>
+      </If>
+      <DialogFooter>
+        <SettingsButton
+          label={tr('Cancel')}
+          tone="quiet"
+          autoFocus
+          disabled={removing()}
+          onPress={cancel}
+        />
+        <SettingsButton
+          label={tr('Remove')}
+          accessibilityLabel={tr('Confirm remove project')}
+          tone="danger"
+          disabled={removing() || loading() || sessions() === null || Boolean(props.blocked?.())}
+          onPress={() => void confirm()}
+        />
+      </DialogFooter>
+    </ModalDialog>
+  );
+}

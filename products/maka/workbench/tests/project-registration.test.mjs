@@ -39,8 +39,12 @@ const hooks = registerHooks({
 });
 const {
   admitWorkspaceLocation,
+  archiveProject,
+  listActiveGroupSessions,
   locateWorkspaceDirectory,
   registerProjectDirectory,
+  removeSidebarProject,
+  renameProject,
   restoreArchivedProject,
 } = await import(new URL('projectRegistration.ts', appRoot));
 hooks.deregister();
@@ -297,4 +301,228 @@ test('restoreArchivedProject restores, binds new worktrees, and rejects changed 
     /Projects changed/,
   );
   assert.equal(swapCalls, 1);
+});
+
+test('renameProject and archiveProject dispatch CAS mutations and surface validation errors', async () => {
+  const active = project('p-app', 'App', '/work/app');
+  const renamed = project('p-app', 'New App', '/work/app', undefined, 'b');
+  const archived = project('p-app', 'New App', '/work/app', { archived: true }, 'c');
+  const controls = [];
+  const host = makeHost({
+    control: async (method, input) => {
+      controls.push([method, input]);
+      if (input.kind === 'rename') return reply({ kind: 'committed', project: renamed });
+      if (input.kind === 'archive') return reply({ kind: 'committed', project: archived });
+      throw new Error('unexpected mutation');
+    },
+  });
+
+  await assert.rejects(renameProject(host, active, '   '), /Project name cannot be empty/);
+  assert.deepEqual(await renameProject(host, active, '  New App  '), renamed);
+  assert.deepEqual(await archiveProject(host, renamed), archived);
+  assert.deepEqual(controls, [
+    ['project', { kind: 'rename', project: active.reference, name: 'New App' }],
+    ['project', { kind: 'archive', project: renamed.reference }],
+  ]);
+
+  const invalidHost = makeHost({
+    control: async () => reply({ kind: 'invalid' }),
+  });
+  await assert.rejects(
+    renameProject(invalidHost, active, 'Bad\u0000Name'),
+    /Project name is invalid/,
+  );
+  await assert.rejects(archiveProject(invalidHost, active), /This project cannot be removed/);
+});
+
+test('listActiveGroupSessions pages all unpinned active conversations and isolates unregistered paths', async () => {
+  const session = (id, path, opts = {}) => ({
+    id,
+    revision: 'r1',
+    title: id,
+    labels: [],
+    archived: opts.archived ?? false,
+    pinned: opts.pinned ?? false,
+    workspace: { path, projectId: opts.projectId ?? null },
+  });
+
+  // Registered project: retries once on agent_catalog_changed, paginates, excludes pinned/archived/bot.
+  let calls = 0;
+  const projectHost = makeHost({
+    query: async (_ep, method, input) => {
+      assert.equal(method, 'list');
+      assert.equal(input.rootsOnly, false);
+      assert.deepEqual(input.scope, { kind: 'project', projectId: 'p-1' });
+      calls++;
+      if (calls === 1) {
+        return {
+          revision: 'rev-1',
+          sessions: [session('s-root', '/work/p', { projectId: 'p-1' })],
+          after: 's-root',
+        };
+      }
+      if (calls === 2) throw new Error('agent_catalog_changed');
+      if (calls === 3) {
+        return {
+          revision: 'rev-2',
+          sessions: [
+            session('s-root', '/work/p', { projectId: 'p-1' }),
+            session('s-pinned', '/work/p', { projectId: 'p-1', pinned: true }),
+            session('s-bot', '/work/p', { projectId: 'p-1' }),
+          ],
+          after: 's-bot',
+        };
+      }
+      return {
+        revision: 'rev-2',
+        sessions: [
+          session('s-child', '/work/p', { projectId: 'p-1' }),
+          session('s-archived', '/work/p', { projectId: 'p-1', archived: true }),
+        ],
+        after: null,
+      };
+    },
+  });
+  const listedProject = await listActiveGroupSessions(
+    projectHost,
+    { project: project('p-1', 'P', '/work/p'), path: null, seedSessionId: null },
+    's-bot',
+  );
+  assert.deepEqual(
+    listedProject.map((s) => s.id),
+    ['s-root', 's-child'],
+  );
+
+  // Unregistered path group: excludes sessions belonging to a registered project at the same path.
+  const pathHost = makeHost({
+    query: async (_ep, _method, input) => {
+      assert.deepEqual(input.scope, { kind: 'workspace', sessionId: 's-loose' });
+      return {
+        revision: 'rev-3',
+        sessions: [
+          session('s-loose', '/work/wt'),
+          session('s-in-project', '/work/wt', { projectId: 'p-other' }),
+          session('s-other-path', '/work/other'),
+          session('s-pinned-loose', '/work/wt', { pinned: true }),
+        ],
+        after: null,
+      };
+    },
+  });
+  const listedPath = await listActiveGroupSessions(pathHost, {
+    project: null,
+    path: '/work/wt',
+    seedSessionId: 's-loose',
+  });
+  assert.deepEqual(
+    listedPath.map((s) => s.id),
+    ['s-loose'],
+  );
+});
+
+test('removeSidebarProject archives sessions before project and aborts before archiving project on busy session', async () => {
+  const targetProject = project('p-rm', 'Worktree', '/work/wt');
+  const archivedProject = project('p-rm', 'Worktree', '/work/wt', { archived: true }, 'b');
+  const steps = [];
+  const host = makeHost({
+    control: async (_method, input) => {
+      steps.push(`project:${input.kind}`);
+      return reply({ kind: 'committed', project: archivedProject });
+    },
+  });
+
+  const ok = await removeSidebarProject({
+    host,
+    target: { project: targetProject },
+    sessions: [
+      {
+        id: 's-1',
+        revision: 'r1',
+        title: 'One',
+        labels: [],
+        archived: false,
+        pinned: false,
+        workspace: { path: '/work/wt' },
+      },
+      {
+        id: 's-2',
+        revision: 'r1',
+        title: 'Two',
+        labels: [],
+        archived: false,
+        pinned: false,
+        workspace: { path: '/work/wt' },
+      },
+    ],
+    archiveSession: async (s) => {
+      steps.push(`session:${s.id}`);
+    },
+  });
+  assert.deepEqual(steps, ['session:s-1', 'session:s-2', 'project:archive']);
+  assert.deepEqual(ok.archivedSessions, ['s-1', 's-2']);
+  assert.deepEqual(ok.archivedProject, archivedProject);
+
+  // Busy failure stops before archiving the project.
+  const failSteps = [];
+  const failHost = makeHost({
+    control: async (_method, input) => {
+      failSteps.push(`project:${input.kind}`);
+      return reply({ kind: 'committed', project: archivedProject });
+    },
+  });
+  await assert.rejects(
+    removeSidebarProject({
+      host: failHost,
+      target: { project: targetProject },
+      sessions: [
+        {
+          id: 's-1',
+          revision: 'r1',
+          title: 'One',
+          labels: [],
+          archived: false,
+          pinned: false,
+          workspace: { path: '/work/wt' },
+        },
+        {
+          id: 's-busy',
+          revision: 'r1',
+          title: 'Busy',
+          labels: [],
+          archived: false,
+          pinned: false,
+          workspace: { path: '/work/wt' },
+        },
+      ],
+      archiveSession: async (s) => {
+        if (s.id === 's-busy') throw new Error('busy');
+        failSteps.push(`session:${s.id}`);
+      },
+    }),
+    /busy/,
+  );
+  assert.deepEqual(failSteps, ['session:s-1']);
+
+  // Unregistered path group (project: null) archives only sessions without mutating project catalog.
+  const pathSteps = [];
+  const pathResult = await removeSidebarProject({
+    host: failHost,
+    target: { project: null },
+    sessions: [
+      {
+        id: 's-path',
+        revision: 'r1',
+        title: 'Loose',
+        labels: [],
+        archived: false,
+        pinned: false,
+        workspace: { path: '/work/wt' },
+      },
+    ],
+    archiveSession: async (s) => {
+      pathSteps.push(s.id);
+    },
+  });
+  assert.deepEqual(pathSteps, ['s-path']);
+  assert.equal(pathResult.archivedProject, null);
 });
