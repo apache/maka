@@ -741,6 +741,8 @@ async fn narrowing_publication_fences_old_peers_and_leaves_idempotent_configure_
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
 
+    drop((old, duplicate, other_anchor));
+    fresh.close().await.unwrap();
     owner
         .configure(source, narrowed, configuration)
         .await
@@ -750,8 +752,6 @@ async fn narrowing_publication_fences_old_peers_and_leaves_idempotent_configure_
         "reverting a publication must not restore old authorizations"
     );
 
-    drop((old, duplicate, other_anchor));
-    fresh.close().await.unwrap();
     owner.close().await.unwrap();
     cancel.cancel();
     wait_for_server(server).await;
