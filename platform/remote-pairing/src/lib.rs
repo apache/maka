@@ -17,6 +17,7 @@
  * under the License.
  */
 
+pub mod directory;
 mod identity;
 
 pub use identity::{DeviceIdentity, DevicePublicKey, parse_peer_id};

@@ -348,6 +348,12 @@ async fn execute(
             use maka_agent_facts::read::ResourceAddress;
             cancelled(cancellation)?;
             match address {
+                ResourceAddress::RootSession(address) => {
+                    return Err(failed(format!(
+                        "Read requires a route to Root '{}' for this resource",
+                        address.root_id()
+                    )));
+                }
                 ResourceAddress::Task(id) => {
                     let canonical = ResourceAddress::Task(id)
                         .canonical_path()
