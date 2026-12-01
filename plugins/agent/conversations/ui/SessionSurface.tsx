@@ -3329,6 +3329,10 @@ export function createConversationUi(
                   fork={async (action) => {
                     await changeBrowsedSession(action, id());
                   }}
+                  changeSession={async (action) => {
+                    await changeBrowsedSession(action, id());
+                  }}
+                  besideSessionIds={() => shell()?.besideSessionIds?.() ?? []}
                   // A fork made to edit or regenerate opens in the window: a side
                   // question's card would lose it, so it offers neither.
                   edit={

@@ -3182,6 +3182,60 @@ mod tests {
     }
 
     #[test]
+    fn subagent_panel_context_menu_supports_session_actions() {
+        let mut app = headless_fixture(
+            "tests/fixtures/subagent-panel-menu.tsx",
+            Size::new(px(800.0), px(560.0)),
+            true,
+        );
+
+        app.wait_for("label:3 subagents").unwrap();
+        app.press("label:3 subagents").unwrap();
+        app.wait_for("label:Researcher, Idle").unwrap();
+        app.wait_for("label:Reviewer, Idle").unwrap();
+        app.wait_for("label:Cleaner, Idle").unwrap();
+
+        // 1. Right-click a subagent row and open it to the side; the popover closes.
+        app.right_click("label:Researcher, Idle").unwrap();
+        app.wait_for("label:Open to the side").unwrap();
+        app.wait_for("label:Archive conversation").unwrap();
+        app.wait_for("label:Delete conversation").unwrap();
+        app.press("label:Open to the side").unwrap();
+        app.wait_for("text:beside:s-1 archived: removed: opened:")
+            .unwrap();
+        assert!(!app.screen().matches("label:Reviewer, Idle").unwrap());
+
+        // 2. Reopen panel: Researcher is already beside, so Open to the side is hidden;
+        //    archiving Reviewer removes it live while keeping the panel open for bulk cleanup.
+        app.press("label:3 subagents").unwrap();
+        app.wait_for("label:Researcher, Idle").unwrap();
+        app.right_click("label:Researcher, Idle").unwrap();
+        app.wait_for("label:Archive conversation").unwrap();
+        assert!(!app.screen().matches("label:Open to the side").unwrap());
+        app.press_key("escape").unwrap();
+
+        app.right_click("label:Reviewer, Idle").unwrap();
+        app.wait_for("label:Archive conversation").unwrap();
+        app.press("label:Archive conversation").unwrap();
+        app.wait_for("text:beside:s-1 archived:s-2 removed: opened:")
+            .unwrap();
+        assert!(!app.screen().matches("label:Reviewer, Idle").unwrap());
+        // Popover stays open for immediate follow-up actions.
+        app.wait_for("label:Cleaner, Idle").unwrap();
+
+        // 3. Delete Cleaner via the row's trailing actions button + confirmation dialog.
+        app.press("label:Actions for Cleaner").unwrap();
+        app.wait_for("label:Delete conversation").unwrap();
+        app.press("label:Delete conversation").unwrap();
+        app.wait_for("text:Delete “Cleaner”?").unwrap();
+        assert!(!app.screen().matches("label:Cleaner, Idle").unwrap());
+        app.press("label:Confirm delete conversation").unwrap();
+        app.wait_for("text:beside:s-1 archived:s-2 removed:s-3 opened:")
+            .unwrap();
+        app.wait_for("label:1 subagents").unwrap();
+    }
+
+    #[test]
     fn sidebar_add_project_empty_state_alignment_and_restore_flow() {
         let mut app = headless_fixture(
             "tests/fixtures/sidebar-add-project.tsx",

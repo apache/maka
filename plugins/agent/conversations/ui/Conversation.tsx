@@ -258,7 +258,13 @@ import {
   type InlineEdit,
 } from '../../../../products/maka/workbench/app/MessageEdit';
 import { createMessageSenders } from '../../../../products/maka/workbench/app/messageSenders';
-import type { SessionAction } from '../../../../products/maka/workbench/app/sessionLifecycle';
+import { SessionActions } from '../../../../products/maka/workbench/app/SessionActions';
+import type { SessionMenuAction } from '../../../../products/maka/workbench/app/SessionMenu';
+import type {
+  SessionAction,
+  SessionActionTarget,
+} from '../../../../products/maka/workbench/app/sessionLifecycle';
+import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { createProjectMcp } from '../../../../products/maka/workbench/app/projectMcp';
 import { createSessionPermissions } from '../../../../products/maka/workbench/app/sessionPermissions';
 import { createSessionGoal } from '../../../../products/maka/workbench/app/sessionGoal';
@@ -403,6 +409,8 @@ type ConversationProps = {
   /** The Bot Session when the application knows it; `null` for none; `undefined` if unknown. */
   botSession?(): string | null | undefined;
   fork(action: Extract<SessionAction, { kind: 'fork' }>): Promise<void>;
+  changeSession?(action: SessionAction): Promise<void>;
+  besideSessionIds?(): readonly string[];
   /**
    * Edit and resend a user message, or regenerate a reply (desktop): fork before
    * the turn with its text, which the fork sends when `send` is set.
@@ -1261,6 +1269,35 @@ export function Conversation(props: ConversationProps) {
   const openWorker = (id: string) => (props.openSessionBeside ?? props.openSessionHere)?.(id);
   const openFamilySession = (id: string) =>
     (props.openSessionHere ?? props.openSessionBeside)?.(id);
+  const familyAction = signal<{
+    session: SessionActionTarget;
+    action: SessionMenuAction;
+  } | null>(null);
+  const canOpenFamilyBeside = (target: Pick<AgentSession, 'id'>) =>
+    Boolean(
+      props.openSessionBeside &&
+        target.id !== sessionId &&
+        !props.besideSessionIds?.().includes(target.id),
+    );
+  const handleFamilyAction = (target: SessionActionTarget, action: SessionMenuAction) => {
+    if (action === 'open_beside') {
+      if (canOpenFamilyBeside(target)) props.openSessionBeside?.(target.id);
+      return;
+    }
+    if (!props.changeSession) return;
+    if (action === 'pin' || action === 'unpin' || action === 'archive' || action === 'restore') {
+      void props.changeSession({ kind: action, session: target }).catch((reason) => {
+        if (!alive) return;
+        toast.show({
+          id: 'workbench.session-action-error',
+          tone: 'danger',
+          message: renderText(errorText(reason, 'Could not update the conversation.')),
+        });
+      });
+      return;
+    }
+    familyAction.set({ session: target, action });
+  };
   const stepSibling = (step: -1 | 1) => {
     if (props.compact || !parentSessionId()) return;
     const target = siblingTarget(familySiblings(), sessionId, step);
@@ -5977,6 +6014,9 @@ export function Conversation(props: ConversationProps) {
               parent={() => familyParent()!}
               siblings={familySiblings}
               openSession={openFamilySession}
+              onSessionAction={props.changeSession ? handleFamilyAction : undefined}
+              canOpenBeside={canOpenFamilyBeside}
+              disabled={props.connectionLost}
             />
           ) : undefined
         }
@@ -6027,6 +6067,9 @@ export function Conversation(props: ConversationProps) {
               children={familyChildren}
               workspacePath={() => workspace()}
               openSession={openFamilySession}
+              onSessionAction={props.changeSession ? handleFamilyAction : undefined}
+              canOpenBeside={canOpenFamilyBeside}
+              disabled={props.connectionLost}
             />
           ) : undefined
         }
@@ -6504,6 +6547,37 @@ export function Conversation(props: ConversationProps) {
           </View>
         </If>
       </View>
+      <Each of={familyAction() ? [familyAction()!] : []} key={(target) => target}>
+        {(item) => {
+          const target = item();
+          return (
+            <SessionActions
+              session={target.session}
+              action={target.action}
+              current={() => alive && familyAction() === target && props.visible()}
+              close={() => {
+                if (familyAction() === target) familyAction.set(null);
+              }}
+              notice={(msg) =>
+                toast.show({
+                  id: 'workbench.session-action-error',
+                  tone: 'danger',
+                  message: renderText(msg),
+                })
+              }
+              change={async (action) => {
+                await props.changeSession!(action);
+              }}
+              openSession={openFamilySession}
+              openBeside={
+                canOpenFamilyBeside(target.session)
+                  ? () => props.openSessionBeside?.(target.session.id)
+                  : undefined
+              }
+            />
+          );
+        }}
+      </Each>
     </View>
   );
 }
