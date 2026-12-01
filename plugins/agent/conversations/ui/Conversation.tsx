@@ -1414,7 +1414,7 @@ export function Conversation(props: ConversationProps) {
   });
   type DisplayEntry =
     | TrajectoryEntry
-    | { kind: 'summary'; key: string; turnKey: string; followedByReply?: boolean }
+    | { kind: 'summary'; key: string; turnKey: string }
     | { kind: 'sources'; key: string; sources: AnswerSource[]; citationRowIds?: string[] }
     | { kind: 'process'; key: string; group: ProcessGroup }
     | {
@@ -1574,9 +1574,6 @@ export function Conversation(props: ConversationProps) {
         // origin of its opening message; the reply can then link to the worker's record.
         const worker = sent ? reportedWorker(section.rowsById.values(), openTurn) : undefined;
         if (sent) {
-          const previous = result.at(-1);
-          if (previous?.kind === 'summary' && previous.turnKey === openTurn)
-            previous.followedByReply = true;
           result.push({
             kind: 'bot',
             key: `bot/${openTurn}`,
@@ -5362,7 +5359,7 @@ export function Conversation(props: ConversationProps) {
     return sections.items(key)[0]?.rowKey === rowId;
   };
   const transcriptSize = props.compact ? compactTranscriptSize() : undefined;
-  const entryRow = (key: () => string) => (
+  const entryRow = (key: () => string, index: () => number) => (
     <Each of={[key()]} key={(id: string) => id}>
       {(ownedKey) => {
         const rowId = ownedKey();
@@ -5460,6 +5457,16 @@ export function Conversation(props: ConversationProps) {
             const first = projectedTurn(initial.turnKey);
             if (!first) return <View />;
             const turn = () => projectedTurn(initial.turnKey) ?? first;
+            const joinsNext = computed(() => {
+              const list = historyList();
+              const nextIndex = index() + 1;
+              if (nextIndex >= list.length) return false;
+              const next = displayEntry(list.at(nextIndex));
+              if (next?.kind === 'bot') return next.turnId === initial.turnKey;
+              if (next?.kind !== 'summary') return false;
+              const nextTurn = projectedTurn(next.turnKey);
+              return nextTurn !== undefined && !turnExpanded(nextTurn);
+            });
             const groups = computed(() =>
               (projectedSection(initial.turnKey)?.entries ?? []).filter(
                 (item): item is ProcessGroup =>
@@ -5491,10 +5498,7 @@ export function Conversation(props: ConversationProps) {
               <TurnSummary
                 turn={turn}
                 state={turnState(initial.turnKey)}
-                followedByReply={(() => {
-                  const current = entry();
-                  return current.kind === 'summary' && current.followedByReply;
-                })()}
+                joinsNext={joinsNext()}
                 groups={groups}
                 row={currentRow}
                 expanded={() => turnExpanded(turn())}
