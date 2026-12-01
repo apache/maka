@@ -276,27 +276,214 @@ pub(super) enum CallEntry {
 }
 impl<'de> Deserialize<'de> for CallEntry {
     fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
-        use serde::de::Error as _;
-        let raw = Value::deserialize(decoder)?;
-        if raw["execution"] == "client" && raw["provider_executed"] == true
-            || raw["execution"] == "server" && raw["provider_executed"] == false
-        {
-            return Err(D::Error::custom("conflicting tool execution owners"));
+        use serde::de::{Error as _, MapAccess, Visitor};
+
+        enum ExecutionOwner {
+            Client,
+            Server,
+            Other(Value),
         }
-        if raw["execution"] == "server" || raw["provider_executed"] == true {
-            return serde_json::from_value(raw)
-                .map(Self::Server)
-                .map_err(D::Error::custom);
+
+        enum BoolOrValue {
+            Bool(bool),
+            Other(Value),
         }
-        if raw
-            .get("type")
-            .is_some_and(|v| !v.is_null() && v != "function")
-        {
-            return Err(D::Error::custom("unsupported client tool call type"));
+
+        enum TypeField {
+            Null,
+            Function,
+            String(String),
+            Other,
         }
-        serde_json::from_value(raw)
-            .map(Self::Local)
-            .map_err(D::Error::custom)
+
+        struct CallEntryVisitor;
+
+        impl<'de> Visitor<'de> for CallEntryVisitor {
+            type Value = CallEntry;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a tool call object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut id: Option<Option<String>> = None;
+                let mut tool_call_id: Option<Option<String>> = None;
+                let mut index: Option<Option<f64>> = None;
+                let mut function: Option<Function> = None;
+                let mut function_raw: Option<Value> = None;
+                let mut extra_content: Option<Option<ExtraContent>> = None;
+                let mut kind: Option<TypeField> = None;
+                let mut execution: Option<ExecutionOwner> = None;
+                let mut provider_executed: Option<BoolOrValue> = None;
+                let mut extra_fields: Option<serde_json::Map<String, Value>> = None;
+
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "id" => {
+                            if extra_fields.is_some() && id.is_some() {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            } else {
+                                id = Some(map.next_value()?);
+                            }
+                        }
+                        "tool_call_id" => {
+                            let value: Option<String> = map.next_value()?;
+                            tool_call_id = Some(value);
+                        }
+                        "index" => {
+                            let value: Value = match execution {
+                                Some(ExecutionOwner::Server) => map.next_value()?,
+                                _ if matches!(provider_executed, Some(BoolOrValue::Bool(true))) => {
+                                    map.next_value()?
+                                }
+                                _ => {
+                                    index = Some(map.next_value()?);
+                                    continue;
+                                }
+                            };
+                            extra_fields
+                                .get_or_insert_with(serde_json::Map::new)
+                                .insert("index".into(), value);
+                        }
+                        "function" => {
+                            if matches!(execution, Some(ExecutionOwner::Server))
+                                || matches!(provider_executed, Some(BoolOrValue::Bool(true)))
+                            {
+                                function_raw = Some(map.next_value()?);
+                            } else {
+                                function = Some(map.next_value()?);
+                            }
+                        }
+                        "extra_content" => {
+                            if matches!(execution, Some(ExecutionOwner::Server))
+                                || matches!(provider_executed, Some(BoolOrValue::Bool(true)))
+                            {
+                                let value: Value = map.next_value()?;
+                                extra_fields
+                                    .get_or_insert_with(serde_json::Map::new)
+                                    .insert("extra_content".into(), value);
+                            } else {
+                                extra_content = Some(map.next_value()?);
+                            }
+                        }
+                        "type" => {
+                            let value: Value = map.next_value()?;
+                            kind = Some(match value {
+                                Value::Null => TypeField::Null,
+                                Value::String(s) if s == "function" => TypeField::Function,
+                                Value::String(s) => TypeField::String(s),
+                                _ => TypeField::Other,
+                            });
+                        }
+                        "execution" => {
+                            let value: Value = map.next_value()?;
+                            execution = Some(match value {
+                                Value::String(s) if s == "client" => ExecutionOwner::Client,
+                                Value::String(s) if s == "server" => ExecutionOwner::Server,
+                                other => ExecutionOwner::Other(other),
+                            });
+                        }
+                        "provider_executed" => {
+                            let value: Value = map.next_value()?;
+                            provider_executed = Some(match value {
+                                Value::Bool(b) => BoolOrValue::Bool(b),
+                                other => BoolOrValue::Other(other),
+                            });
+                        }
+                        _ => {
+                            let value: Value = map.next_value()?;
+                            extra_fields
+                                .get_or_insert_with(serde_json::Map::new)
+                                .insert(key.into_owned(), value);
+                        }
+                    }
+                }
+
+                let is_client_exec = matches!(execution, Some(ExecutionOwner::Client));
+                let is_server_exec = matches!(execution, Some(ExecutionOwner::Server));
+                let is_provider_true = matches!(provider_executed, Some(BoolOrValue::Bool(true)));
+                let is_provider_false = matches!(provider_executed, Some(BoolOrValue::Bool(false)));
+
+                if (is_client_exec && is_provider_true) || (is_server_exec && is_provider_false) {
+                    return Err(A::Error::custom("conflicting tool execution owners"));
+                }
+
+                if is_server_exec || is_provider_true {
+                    let mut fields = extra_fields.unwrap_or_default();
+                    if let Some(index) = index {
+                        fields.insert("index".into(), index.map_or(Value::Null, |v| json!(v)));
+                    }
+                    if let Some(function_raw) = function_raw {
+                        fields.insert("function".into(), function_raw);
+                    } else if let Some(function) = function {
+                        let mut obj = serde_json::Map::new();
+                        if let Some(name) = function.name {
+                            obj.insert("name".into(), Value::String(name));
+                        }
+                        if let Some(arguments) = function.arguments {
+                            obj.insert("arguments".into(), Value::String(arguments));
+                        }
+                        fields.insert("function".into(), Value::Object(obj));
+                    }
+                    if let Some(extra_content) = extra_content {
+                        fields.insert(
+                            "extra_content".into(),
+                            serde_json::to_value(extra_content).map_err(A::Error::custom)?,
+                        );
+                    }
+                    if let Some(execution) = execution {
+                        fields.insert(
+                            "execution".into(),
+                            match execution {
+                                ExecutionOwner::Client => Value::String("client".into()),
+                                ExecutionOwner::Server => Value::String("server".into()),
+                                ExecutionOwner::Other(v) => v,
+                            },
+                        );
+                    }
+                    if let Some(provider_executed) = provider_executed {
+                        fields.insert(
+                            "provider_executed".into(),
+                            match provider_executed {
+                                BoolOrValue::Bool(b) => Value::Bool(b),
+                                BoolOrValue::Other(v) => v,
+                            },
+                        );
+                    }
+                    let server_kind = match kind {
+                        None | Some(TypeField::Null) => None,
+                        Some(TypeField::Function) => Some("function".into()),
+                        Some(TypeField::String(s)) => Some(s),
+                        Some(TypeField::Other) => {
+                            return Err(A::Error::custom("invalid executed tool type"));
+                        }
+                    };
+                    let server_id = id.flatten().or_else(|| tool_call_id.flatten());
+                    return Ok(CallEntry::Server(ExecutedTool {
+                        id: server_id,
+                        kind: server_kind,
+                        fields,
+                    }));
+                }
+
+                if matches!(kind, Some(TypeField::String(_) | TypeField::Other)) {
+                    return Err(A::Error::custom("unsupported client tool call type"));
+                }
+
+                let function = function.ok_or_else(|| A::Error::missing_field("function"))?;
+                Ok(CallEntry::Local(ToolDelta {
+                    id: id.flatten(),
+                    index: index.flatten(),
+                    function,
+                    extra_content: extra_content.flatten(),
+                }))
+            }
+        }
+
+        decoder.deserialize_map(CallEntryVisitor)
     }
 }
 
@@ -409,6 +596,46 @@ pub(super) struct Envelope {
     pub created: Option<f64>,
     pub choices: Vec<Choice>,
     pub usage: Option<Usage>,
+}
+
+/// Fast-path streaming envelope that borrows frame metadata directly from the
+/// SSE slice and skips DOM allocation unless `usage` is present.
+#[derive(Debug, Deserialize)]
+pub(super) struct StreamEnvelope<'a> {
+    #[serde(borrow)]
+    pub id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    pub model: Option<std::borrow::Cow<'a, str>>,
+    pub created: Option<f64>,
+    pub choices: Vec<Choice>,
+    pub usage: Option<Value>,
+}
+
+impl StreamEnvelope<'_> {
+    pub fn parse_str<'a>(record: &'a str) -> Option<(StreamEnvelope<'a>, Option<Usage>)> {
+        let envelope: StreamEnvelope<'a> = serde_json::from_str(record).ok()?;
+        for choice in &envelope.choices {
+            let Some(message) = choice.delta.as_ref() else {
+                continue;
+            };
+            if message
+                .role
+                .as_deref()
+                .is_some_and(|v| v != "assistant" && !v.is_empty())
+            {
+                return None;
+            }
+        }
+        let usage = match envelope.usage.as_ref() {
+            Some(raw_usage) => Some(Usage::deserialize(raw_usage).ok()?),
+            None => None,
+        };
+        Some((envelope, usage))
+    }
+
+    pub fn timestamp(&self) -> Option<f64> {
+        self.created.filter(|v| *v != 0.0)
+    }
 }
 pub(super) fn decode<T: serde::de::DeserializeOwned>(raw: Value) -> Result<T> {
     serde_json::from_value(raw.clone())

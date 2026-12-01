@@ -18,8 +18,11 @@
  */
 
 use super::{
-    response::{self, Annotation, CallEntry, Envelope, TextSpan, ToolDelta, UrlCitation, Usage},
-    tools::Tracker,
+    response::{
+        self, Annotation, CallEntry, Envelope, StreamEnvelope, TextSpan, ToolDelta, UrlCitation,
+        Usage,
+    },
+    tools::{Tracker, index_key},
 };
 use crate::{
     Error, Result,
@@ -122,10 +125,7 @@ struct ErrorDetail {
     #[serde(default, skip_serializing_if = "crate::Field::is_missing")]
     code: crate::Field<Value>,
 }
-/// Transport-independent Chat Completions decoding. Every incoming record is
-/// parsed here, including error frames; hosts receive only native events.
-pub struct Stream {
-    decoder: sse::Decoder,
+struct StreamState {
     namespace: String,
     raw: bool,
     observe_reasoning: bool,
@@ -136,40 +136,49 @@ pub struct Stream {
     finish: Option<(Stop, Option<String>)>,
     usage: Option<(Usage, Value)>,
     pending: Vec<(f64, ToolDelta)>,
-    forwarded: HashSet<String>,
+    forwarded: HashSet<u64>,
     reported: response::ReportedCalls,
     tools: Tracker,
+}
+
+/// Transport-independent Chat Completions decoding. Every incoming record is
+/// parsed here, including error frames; hosts receive only native events.
+pub struct Stream {
+    decoder: sse::Decoder,
+    state: StreamState,
 }
 impl Stream {
     pub fn new(namespace: String) -> Self {
         Self {
             decoder: Default::default(),
-            namespace,
-            raw: false,
-            observe_reasoning: false,
-            phase: Phase::Receiving,
-            metadata_emitted: false,
-            prose: Prose::default(),
-            pending_annotations: Vec::new(),
-            finish: None,
-            usage: None,
-            pending: vec![],
-            forwarded: HashSet::new(),
-            reported: Default::default(),
-            tools: Tracker::default(),
+            state: StreamState {
+                namespace,
+                raw: false,
+                observe_reasoning: false,
+                phase: Phase::Receiving,
+                metadata_emitted: false,
+                prose: Prose::default(),
+                pending_annotations: Vec::new(),
+                finish: None,
+                usage: None,
+                pending: vec![],
+                forwarded: HashSet::new(),
+                reported: Default::default(),
+                tools: Tracker::default(),
+            },
         }
     }
     /// Preserve the carrier and explicit empty reasoning fields for replay.
     pub fn with_reasoning_observations(mut self, enabled: bool) -> Self {
-        self.observe_reasoning = enabled;
+        self.state.observe_reasoning = enabled;
         self
     }
     pub fn with_raw_records(mut self, enabled: bool) -> Self {
-        self.raw = enabled;
+        self.state.raw = enabled;
         self
     }
     pub fn terminal(&self) -> bool {
-        self.phase != Phase::Receiving
+        self.state.phase != Phase::Receiving
     }
     pub fn push(
         &mut self,
@@ -180,51 +189,31 @@ impl Stream {
         if self.terminal() {
             return Ok(events);
         }
-        for record in self.decoder.push(bytes)? {
-            if record == "[DONE]" {
-                self.phase = Phase::TransportEnded;
-                break;
-            }
-            let raw: Value = match serde_json::from_str(&record) {
-                Ok(value) => value,
-                Err(error) => {
-                    if self.raw {
-                        events.push(Event::Raw(json!(record)));
-                    }
-                    self.finish = Some((Stop::Error, None));
-                    events.push(Event::Error(Error::json(&record, error)));
-                    continue;
-                }
-            };
-            if self.raw {
-                events.push(Event::Raw(raw.clone()));
-            }
-            // A normal chunk wins if a provider includes an unrelated error
-            // extension. Otherwise a complete error envelope is a protocol event.
-            let envelope = match Envelope::parse(&raw, true) {
-                Ok(value) => value,
-                Err(error) => {
-                    self.finish = Some((Stop::Error, None));
-                    if let Ok(error) = serde_json::from_value::<ErrorBody>(raw.clone()) {
-                        let data =
-                            serde_json::to_value(&error.error).expect("error fields are JSON");
-                        events.push(Event::ProviderError {
-                            usage: None,
-                            error: ProviderError {
-                                message: Some(error.error.message),
-                                kind: data["type"].as_str().map(str::to_owned),
-                                code: data.get("code").cloned(),
-                                status: None,
-                                retryable: None,
-                                data,
-                            },
-                        });
-                    } else {
-                        events.push(Event::Error(error));
-                    }
-                    continue;
-                }
-            };
+        let state = &mut self.state;
+        self.decoder.push_each(bytes, |record| {
+            state.handle_record(record, generate_id, &mut events)
+        })?;
+        Ok(events)
+    }
+    pub fn finish(&mut self, generate_id: &mut dyn FnMut() -> String) -> Result<Vec<Event>> {
+        self.state.finish(generate_id)
+    }
+}
+
+impl StreamState {
+    fn handle_record(
+        &mut self,
+        record: &str,
+        generate_id: &mut dyn FnMut() -> String,
+        events: &mut Vec<Event>,
+    ) -> Result<bool> {
+        if record == "[DONE]" {
+            self.phase = Phase::TransportEnded;
+            return Ok(false);
+        }
+        if !self.raw
+            && let Some((envelope, parsed_usage)) = StreamEnvelope::parse_str(record)
+        {
             let timestamp = envelope.timestamp();
             if !self.metadata_emitted
                 && (timestamp.is_some()
@@ -232,80 +221,147 @@ impl Stream {
                     || envelope.model.as_ref().is_some_and(|v| !v.is_empty()))
             {
                 events.push(Event::Response {
-                    id: envelope.id,
-                    model: envelope.model,
+                    id: envelope.id.map(std::borrow::Cow::into_owned),
+                    model: envelope.model.map(std::borrow::Cow::into_owned),
                     created_at_unix_seconds: timestamp,
                 });
                 self.metadata_emitted = true;
             }
-            if let Some(usage) = envelope.usage {
-                self.usage = Some((usage, raw["usage"].clone()));
+            if let (Some(usage), Some(raw_usage)) = (parsed_usage, envelope.usage) {
+                self.usage = Some((usage, raw_usage));
             }
+            self.process_choices(envelope.choices, generate_id, events)?;
+            return Ok(true);
+        }
 
-            let Some(choice) = envelope.choices.into_iter().next() else {
-                continue;
-            };
-            if let Some(reason) = choice.finish_reason {
-                self.finish = Some((response::stop(Some(&reason)), Some(reason)));
-            }
-            let Some(delta) = choice.delta else {
-                continue;
-            };
-            let reasoning = delta
-                .reasoning_content
-                .map(|text| (ReasoningField::Content, text))
-                .or_else(|| {
-                    delta
-                        .reasoning
-                        .map(|text| (ReasoningField::Reasoning, text))
-                });
-            if let Some((field, text)) = reasoning {
-                self.prose.append(
-                    TextKind::Reasoning,
-                    text,
-                    self.observe_reasoning.then_some(field),
-                    &mut events,
-                );
-            }
-            for (kind, text) in delta.content.into_iter().flat_map(|v| v.text()) {
-                self.prose.append(kind, text, None, &mut events);
-            }
-            for annotation in delta.annotations.into_iter().flatten() {
-                if let Annotation::UrlCitation { url_citation } = annotation {
-                    let visible_end = self.prose.visible.last().map_or(0, |span| span.end);
-                    if url_citation.end_index.is_some_and(|end| end > visible_end) {
-                        self.pending_annotations.push(url_citation);
-                    } else {
-                        let (source, anchor) =
-                            url_citation.source(&self.prose.visible, generate_id);
-                        events.push(Event::Source { source, anchor });
-                    }
+        let raw: Value = match serde_json::from_str(record) {
+            Ok(value) => value,
+            Err(error) => {
+                if self.raw {
+                    events.push(Event::Raw(json!(record)));
                 }
+                self.finish = Some((Stop::Error, None));
+                events.push(Event::Error(Error::json(record, error)));
+                return Ok(true);
             }
-            if delta.tool_calls.as_ref().is_some_and(|v| !v.is_empty())
-                && self.prose.active == Some(TextKind::Reasoning)
-            {
-                self.prose.close(&mut events);
+        };
+        if self.raw {
+            events.push(Event::Raw(raw.clone()));
+        }
+        // A normal chunk wins if a provider includes an unrelated error
+        // extension. Otherwise a complete error envelope is a protocol event.
+        let envelope = match Envelope::parse(&raw, true) {
+            Ok(value) => value,
+            Err(error) => {
+                self.finish = Some((Stop::Error, None));
+                if let Ok(error) = serde_json::from_value::<ErrorBody>(raw.clone()) {
+                    let data = serde_json::to_value(&error.error).expect("error fields are JSON");
+                    events.push(Event::ProviderError {
+                        usage: None,
+                        error: ProviderError {
+                            message: Some(error.error.message),
+                            kind: data["type"].as_str().map(str::to_owned),
+                            code: data.get("code").cloned(),
+                            status: None,
+                            retryable: None,
+                            data,
+                        },
+                    });
+                } else {
+                    events.push(Event::Error(error));
+                }
+                return Ok(true);
             }
-            for entry in delta.tool_calls.into_iter().flatten().chain(
+        };
+        let timestamp = envelope.timestamp();
+        if !self.metadata_emitted
+            && (timestamp.is_some()
+                || envelope.id.as_ref().is_some_and(|v| !v.is_empty())
+                || envelope.model.as_ref().is_some_and(|v| !v.is_empty()))
+        {
+            events.push(Event::Response {
+                id: envelope.id,
+                model: envelope.model,
+                created_at_unix_seconds: timestamp,
+            });
+            self.metadata_emitted = true;
+        }
+        if let Some(usage) = envelope.usage {
+            self.usage = Some((usage, raw["usage"].clone()));
+        }
+        self.process_choices(envelope.choices, generate_id, events)?;
+        Ok(true)
+    }
+
+    fn process_choices(
+        &mut self,
+        choices: Vec<response::Choice>,
+        generate_id: &mut dyn FnMut() -> String,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
+        let Some(choice) = choices.into_iter().next() else {
+            return Ok(());
+        };
+        if let Some(reason) = choice.finish_reason {
+            self.finish = Some((response::stop(Some(&reason)), Some(reason)));
+        }
+        let Some(delta) = choice.delta else {
+            return Ok(());
+        };
+        let reasoning = delta
+            .reasoning_content
+            .map(|text| (ReasoningField::Content, text))
+            .or_else(|| {
                 delta
-                    .executed_tools
-                    .into_iter()
-                    .flatten()
-                    .map(CallEntry::Server),
-            ) {
-                match entry {
-                    CallEntry::Local(tool) => self.tool(tool, generate_id, &mut events)?,
-                    CallEntry::Server(tool) => {
-                        let (call, result) = self.reported.observe(tool);
-                        events.extend(call.map(Event::ToolCall));
-                        events.extend(result.map(Event::ToolResult));
-                    }
+                    .reasoning
+                    .map(|text| (ReasoningField::Reasoning, text))
+            });
+        if let Some((field, text)) = reasoning {
+            self.prose.append(
+                TextKind::Reasoning,
+                text,
+                self.observe_reasoning.then_some(field),
+                events,
+            );
+        }
+        for (kind, text) in delta.content.into_iter().flat_map(|v| v.text()) {
+            self.prose.append(kind, text, None, events);
+        }
+        for annotation in delta.annotations.into_iter().flatten() {
+            if let Annotation::UrlCitation { url_citation } = annotation {
+                let visible_end = self.prose.visible.last().map_or(0, |span| span.end);
+                if url_citation.end_index.is_some_and(|end| end > visible_end) {
+                    self.pending_annotations.push(url_citation);
+                } else {
+                    let (source, anchor) = url_citation.source(&self.prose.visible, generate_id);
+                    events.push(Event::Source { source, anchor });
                 }
             }
         }
-        Ok(events)
+        if delta.tool_calls.as_ref().is_some_and(|v| !v.is_empty())
+            && self.prose.active == Some(TextKind::Reasoning)
+        {
+            self.prose.close(events);
+        }
+        for entry in delta.tool_calls.into_iter().flatten().chain(
+            delta
+                .executed_tools
+                .into_iter()
+                .flatten()
+                .map(CallEntry::Server),
+        ) {
+            match entry {
+                CallEntry::Local(tool) => self.tool(tool, generate_id, events)?,
+                CallEntry::Server(tool) => {
+                    let (call, result) = self.reported.observe(tool);
+                    events.extend(call.map(Event::ToolCall));
+                    events.extend(result.map(Event::ToolResult));
+                }
+            }
+        }
+        Ok(())
     }
+
     fn tool(
         &mut self,
         delta: ToolDelta,
@@ -314,9 +370,10 @@ impl Stream {
     ) -> Result<()> {
         let Some(index) = delta
             .index
-            .filter(|i| !self.forwarded.contains(&i.to_string()))
+            .filter(|&i| !self.forwarded.contains(&index_key(i)))
         else {
-            events.extend(self.tools.push(&delta, &self.namespace, generate_id)?);
+            self.tools
+                .push(&delta, &self.namespace, generate_id, events)?;
             return Ok(());
         };
         let position = if let Some(p) = self.pending.iter().position(|(i, _)| *i == index) {
@@ -346,12 +403,14 @@ impl Stream {
         if delta.function.name.is_some() {
             pending.function.name = delta.function.name;
             let (_, pending) = self.pending.remove(position);
-            events.extend(self.tools.push(&pending, &self.namespace, generate_id)?);
-            self.forwarded.insert(index.to_string());
+            self.tools
+                .push(&pending, &self.namespace, generate_id, events)?;
+            self.forwarded.insert(index_key(index));
         }
         Ok(())
     }
-    pub fn finish(&mut self, generate_id: &mut dyn FnMut() -> String) -> Result<Vec<Event>> {
+
+    fn finish(&mut self, generate_id: &mut dyn FnMut() -> String) -> Result<Vec<Event>> {
         if self.phase == Phase::Finished {
             return Ok(vec![]);
         }
@@ -363,7 +422,8 @@ impl Stream {
             events.push(Event::Source { source, anchor });
         }
         for (_, pending) in self.pending.drain(..) {
-            events.extend(self.tools.push(&pending, &self.namespace, generate_id)?);
+            self.tools
+                .push(&pending, &self.namespace, generate_id, &mut events)?;
         }
         events.extend(self.tools.finish());
         let (reason, raw_reason) = self.finish.take().unwrap_or_else(|| {

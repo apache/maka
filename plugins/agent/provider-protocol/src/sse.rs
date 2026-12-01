@@ -23,8 +23,9 @@ use serde_json::Value;
 // Only one unfinished JSON/SSE record is buffered. Keep a generous bound for
 // atomic tool/media/text records (including the >32 MiB regression fixture),
 // while an unterminated provider record cannot grow without limit. Completed
-// records release their backing storage; total response size is unrestricted.
+// records release oversized backing storage; total response size is unrestricted.
 pub const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+const RETAINED_BUFFER_CAP: usize = 64 * 1024;
 
 /// Raw byte accounting includes comments, field names and separators. Memory
 /// belongs to one incomplete record, not to the complete response stream.
@@ -42,31 +43,65 @@ pub struct Decoder {
 impl Decoder {
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>> {
         let mut result = Vec::new();
-        for &byte in bytes {
+        self.push_each(bytes, |record| {
+            result.push(record.to_owned());
+            Ok(true)
+        })?;
+        Ok(result)
+    }
+
+    pub fn push_each(
+        &mut self,
+        mut rest: &[u8],
+        mut on_record: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<()> {
+        while !rest.is_empty() {
             if self.after_cr {
                 self.after_cr = false;
-                if byte == b'\n' {
+                if rest[0] == b'\n' {
                     // A CRLF is one delimiter but two bytes on the wire. The
                     // CR may already have completed and reset the record.
                     Self::check_size(self.bytes_at_cr + 1)?;
                     if self.record_bytes != 0 {
                         self.record_bytes += 1;
                     }
+                    rest = &rest[1..];
                     continue;
                 }
             }
-            self.record_bytes += 1;
-            Self::check_size(self.record_bytes)?;
-            match byte {
-                b'\r' | b'\n' => {
-                    self.bytes_at_cr = self.record_bytes;
-                    self.finish_line(&mut result);
-                    self.after_cr = byte == b'\r';
+            match rest.iter().position(|&b| b == b'\r' || b == b'\n') {
+                None => {
+                    self.record_bytes += rest.len();
+                    Self::check_size(self.record_bytes)?;
+                    self.line.extend_from_slice(rest);
+                    break;
                 }
-                _ => self.line.push(byte),
+                Some(pos) => {
+                    let chunk = &rest[..pos];
+                    let delim = rest[pos];
+                    self.record_bytes += pos + 1;
+                    Self::check_size(self.record_bytes)?;
+                    self.bytes_at_cr = self.record_bytes;
+                    self.after_cr = delim == b'\r';
+                    rest = &rest[pos + 1..];
+                    let keep_going = if self.line.is_empty() {
+                        self.finish_line_slice(chunk, &mut on_record)?
+                    } else {
+                        self.line.extend_from_slice(chunk);
+                        let keep = self.finish_buffered_line(&mut on_record)?;
+                        self.line.clear();
+                        if self.line.capacity() > RETAINED_BUFFER_CAP {
+                            self.line.shrink_to(0);
+                        }
+                        keep
+                    };
+                    if !keep_going {
+                        break;
+                    }
+                }
             }
         }
-        Ok(result)
+        Ok(())
     }
 
     fn check_size(bytes: usize) -> Result<()> {
@@ -80,28 +115,51 @@ impl Decoder {
         }
     }
 
-    fn finish_line(&mut self, result: &mut Vec<String>) {
-        let mut line = std::mem::take(&mut self.line);
+    fn finish_buffered_line(
+        &mut self,
+        on_record: &mut impl FnMut(&str) -> Result<bool>,
+    ) -> Result<bool> {
+        let line = std::mem::take(&mut self.line);
+        let result = self.finish_line_slice(&line, on_record);
+        self.line = line;
+        result
+    }
+
+    fn finish_line_slice(
+        &mut self,
+        mut line: &[u8],
+        on_record: &mut impl FnMut(&str) -> Result<bool>,
+    ) -> Result<bool> {
         if !self.seen_line {
             self.seen_line = true;
-            if line.starts_with(&[0xef, 0xbb, 0xbf]) {
-                line.drain(..3);
+            if let Some(stripped) = line.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+                line = stripped;
             }
         }
         if line.is_empty() {
-            if self.has_data {
+            let keep_going = if self.has_data {
                 if self.data.last() == Some(&b'\n') {
                     self.data.pop();
                 }
-                let data = std::mem::take(&mut self.data);
-                result.push(String::from_utf8(data).unwrap_or_else(|error| {
-                    String::from_utf8_lossy(error.as_bytes()).into_owned()
-                }));
-            }
+                match std::str::from_utf8(&self.data) {
+                    Ok(text) => on_record(text)?,
+                    Err(_) => {
+                        let lossy = String::from_utf8_lossy(&self.data);
+                        on_record(&lossy)?
+                    }
+                }
+            } else {
+                true
+            };
             self.data.clear();
+            if self.data.capacity() > RETAINED_BUFFER_CAP {
+                self.data.shrink_to(0);
+            }
             self.has_data = false;
             self.record_bytes = 0;
-        } else if line == b"data" || line.starts_with(b"data:") {
+            return Ok(keep_going);
+        }
+        if line == b"data" || line.starts_with(b"data:") {
             let mut value = if line.len() > 4 { &line[5..] } else { &[] };
             if value.first() == Some(&b' ') {
                 value = &value[1..];
@@ -110,6 +168,7 @@ impl Decoder {
             self.data.push(b'\n');
             self.has_data = true;
         }
+        Ok(true)
     }
 }
 

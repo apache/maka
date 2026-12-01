@@ -95,6 +95,15 @@ impl Arguments {
     }
 }
 
+#[inline]
+pub(super) fn index_key(index: f64) -> u64 {
+    if index == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        index.to_bits()
+    }
+}
+
 struct Call {
     id: String,
     index: Option<f64>,
@@ -107,7 +116,7 @@ struct Call {
 pub(super) struct Tracker {
     calls: Vec<Call>,
     by_id: HashMap<String, Vec<usize>>,
-    by_index: HashMap<String, Vec<usize>>,
+    by_index: HashMap<u64, Vec<usize>>,
     used_ids: HashSet<String>,
     next_suffix: HashMap<String, usize>,
 }
@@ -147,7 +156,15 @@ impl Tracker {
         start: bool,
         empty: bool,
     ) -> Resolution {
-        let indexed = index.and_then(|i| self.by_index.get(&i.to_string()));
+        let indexed = index.and_then(|i| self.by_index.get(&index_key(i)));
+        if id.is_none()
+            && name.is_none()
+            && !start
+            && let Some(indexed) = indexed
+            && indexed.len() == 1
+        {
+            return Resolution::Existing(indexed[0]);
+        }
         let matches: Vec<_> = indexed
             .into_iter()
             .flatten()
@@ -232,7 +249,8 @@ impl Tracker {
         delta: &ToolDelta,
         key: &str,
         generate_id: &mut dyn FnMut() -> String,
-    ) -> Result<Vec<Event>> {
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
         let wire_name = delta.function.name.as_deref();
         let id = delta.id.as_deref().filter(|v| !v.trim().is_empty());
         let name = wire_name.filter(|v| !v.trim().is_empty());
@@ -247,12 +265,11 @@ impl Tracker {
             start,
             args.is_none_or(|v| v.trim().is_empty()),
         );
-        let mut events = vec![];
         let position = match resolved {
-            Resolution::Ambiguous => return Ok(events),
+            Resolution::Ambiguous => return Ok(()),
             Resolution::New => {
                 if wire_name.is_some_and(|v| v.trim().is_empty()) {
-                    return Ok(events);
+                    return Ok(());
                 }
                 let name = name.ok_or_else(|| {
                     Error::invalid(
@@ -300,19 +317,25 @@ impl Tracker {
                 position
             }
         };
-        if let Some(id) = delta.id.as_deref().filter(|v| !v.trim().is_empty()) {
-            let indices = self.by_id.entry(id.into()).or_default();
-            if !indices.contains(&position) {
-                indices.push(position);
-            }
+        if let Some(id) = delta.id.as_deref().filter(|v| !v.trim().is_empty())
+            && !self
+                .by_id
+                .get(id)
+                .is_some_and(|indices| indices.contains(&position))
+        {
+            self.by_id.entry(id.into()).or_default().push(position);
         }
         if let Some(index) = index {
-            let indices = self.by_index.entry(index.to_string()).or_default();
-            if !indices.contains(&position) {
-                indices.push(position);
+            let key = index_key(index);
+            if !self
+                .by_index
+                .get(&key)
+                .is_some_and(|indices| indices.contains(&position))
+            {
+                self.by_index.entry(key).or_default().push(position);
             }
         }
-        Ok(events)
+        Ok(())
     }
     pub(super) fn finish(&mut self) -> Vec<Event> {
         let mut order: Vec<_> = (0..self.calls.len()).collect();

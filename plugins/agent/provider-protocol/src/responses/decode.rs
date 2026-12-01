@@ -976,6 +976,83 @@ impl Decoder {
     pub fn push(&mut self, value: Value) -> Result<Vec<OutputEvent>> {
         self.push_with_terminal_usage(value, |_| {})
     }
+    /// Zero-DOM fast path for high-frequency Responses streaming delta frames.
+    /// Returns `Ok(Some(events))` when `frame` is a recognized delta frame and
+    /// `Ok(None)` when the caller should decode `frame` as a full JSON `Value`.
+    pub fn try_push_delta_str(&mut self, frame: &str) -> Result<Option<Vec<OutputEvent>>> {
+        #[derive(Deserialize)]
+        struct FastDelta<'a> {
+            #[serde(rename = "type", borrow)]
+            kind: std::borrow::Cow<'a, str>,
+            #[serde(borrow)]
+            item_id: Option<std::borrow::Cow<'a, str>>,
+            delta: Option<String>,
+            #[serde(default)]
+            summary_index: usize,
+        }
+
+        if self.finished {
+            return Err(Self::invalid("event after Responses completion"));
+        }
+        let Ok(parsed) = serde_json::from_str::<FastDelta<'_>>(frame) else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        match parsed.kind.as_ref() {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                let (Some(item_id), Some(delta)) = (parsed.item_id, parsed.delta) else {
+                    return Ok(None);
+                };
+                self.delta(item_id.into_owned(), delta, TextKind::Text, None, &mut out)?;
+                Ok(Some(out))
+            }
+            "response.reasoning_summary_text.delta" => {
+                let (Some(item_id), Some(delta)) = (parsed.item_id, parsed.delta) else {
+                    return Ok(None);
+                };
+                if self.reasoning != ReasoningMode::PlaintextContent {
+                    self.delta(
+                        item_id.into_owned(),
+                        delta,
+                        TextKind::Reasoning,
+                        Some(parsed.summary_index),
+                        &mut out,
+                    )?;
+                }
+                Ok(Some(out))
+            }
+            "response.reasoning_text.delta" => {
+                let (Some(item_id), Some(delta)) = (parsed.item_id, parsed.delta) else {
+                    return Ok(None);
+                };
+                if self.reasoning == ReasoningMode::PlaintextContent {
+                    self.delta(
+                        item_id.into_owned(),
+                        delta,
+                        TextKind::Reasoning,
+                        None,
+                        &mut out,
+                    )?;
+                }
+                Ok(Some(out))
+            }
+            "response.function_call_arguments.delta" => {
+                let (Some(item_id), Some(delta)) = (parsed.item_id, parsed.delta) else {
+                    return Ok(None);
+                };
+                self.input_delta(&item_id, delta, false, &mut out)?;
+                Ok(Some(out))
+            }
+            "response.custom_tool_call_input.delta" => {
+                let (Some(item_id), Some(delta)) = (parsed.item_id, parsed.delta) else {
+                    return Ok(None);
+                };
+                self.input_delta(&item_id, delta, true, &mut out)?;
+                Ok(Some(out))
+            }
+            _ => Ok(None),
+        }
+    }
     pub fn push_with_terminal_usage(
         &mut self,
         value: Value,
