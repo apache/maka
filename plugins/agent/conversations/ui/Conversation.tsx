@@ -5457,16 +5457,16 @@ export function Conversation(props: ConversationProps) {
             const first = projectedTurn(initial.turnKey);
             if (!first) return <View />;
             const turn = () => projectedTurn(initial.turnKey) ?? first;
-            const joinsNext = () => {
+            const joinsNext = computed(() => {
               const list = historyList();
               const nextIndex = index() + 1;
               if (nextIndex >= list.length) return false;
               const next = displayEntry(list.at(nextIndex));
               if (next?.kind === 'bot') return next.turnId === initial.turnKey;
-              if (next?.kind !== 'summary' || inlineSections(next.key)) return false;
+              if (next?.kind !== 'summary') return false;
               const nextTurn = projectedTurn(next.turnKey);
               return nextTurn !== undefined && !turnExpanded(nextTurn);
-            };
+            });
             const groups = computed(() =>
               (projectedSection(initial.turnKey)?.entries ?? []).filter(
                 (item): item is ProcessGroup =>
