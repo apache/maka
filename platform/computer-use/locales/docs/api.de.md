@@ -8,6 +8,28 @@ Unter WSL ist standardmäßig der Windows-Host ausgewählt; Shell-Befehle laufen
 
 Ein neues REPL hat keine gebundenen Ziele. Die folgenden Einstiegspunkte geben die API-Dokumentation sowie das Inventar oder den Anfangszustand des Ziels aus. Browser-IDs stammen von konfigurierten CDP-Anbietern und verbundenen Extension-Browser-Anbietern. Exakte IDs haben Vorrang; nur ohne exakten Treffer wählen `maka` und `chatgpt` einen eindeutigen aktuellen Extension-Endpunkt aus. Ist keines von beiden verfügbar, verwenden Sie native Browserfenster über `getApp`. Die API stellt keine Treiberadministration wie `start_session` bereit.
 
+Einstiegspunkte (Auswahl gibt den Anfangszustand aus):
+- `await cua.getState({emit?})`: Inventar der Anwendungen und verfügbaren Browser einschließlich Inventarfehlern.
+- `await cua.listApps({emit?})`, `await cua.listWindows({pid?, emit?})`.
+  Übergeben Sie eine beobachtete App-PID, um unter macOS deren schwebende Panels einzubeziehen.
+  Fenstereinträge enthalten `pid` und `bindable`. Wählen Sie ein Fenster mit `bindable: true`.
+  Eine nicht verfügbare Bindung enthält `bindingError`. Bindbare macOS-Einträge enthalten zusätzlich `applicationId` und `appPath`. App-Einwilligung und Live-Identität werden beim Binden geprüft.
+- `const app = await cua.getApp("Name / bundle ID / app path")` oder `getApp({windowId})`.
+  macOS startet eine fehlende App. Unter Windows wählt `getApp` ein bereits geöffnetes Fenster aus; verwenden Sie `await cua.computer.launch_app({app: appId})` mit einer ID aus `cua.listApps()`, aktualisieren Sie dann das Inventar und wählen Sie das exakte Fenster.
+  Wählen Sie bei mehrdeutigen Namen ein exaktes Fenster. Linux setzt voraus, dass die Anwendung bereits geöffnet ist.
+- `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
+- `const browser = await cua.getBrowser({id? , url?})`: Auswahl ohne einen Tab zu öffnen.
+  Eine vorgesehene URL muss noch nicht geöffnet sein. Wählen Sie eine ID aus, wenn mehrere Anbieter verfügbar sind.
+- `const tab = await cua.getTab("tab ID", {browser?})` oder `getTab({url}, {browser?})`.
+- `await cua.createBrowserTab(browserId, url?)`: Öffnet im Profil des ausgewählten Anbieters.
+  Hier wie in `getBrowser` verwenden URLs ohne Schema HTTPS.
+  Die Erstellung beginnt mit einem eigenen leeren Tab; eine explizite URL fordert anschließend eine Navigation an.
+  Eine abgelehnte Navigation hinterlässt diesen leeren Tab für die Turn-Bereinigung.
+  Nicht verfügbare Anbieter, Tab-Erwähnungen und nicht unterstützte Erstellungsoptionen werfen Fehler.
+- `await browser.tabs.list()`, `await browser.tabs.get(id)`, `await browser.tabs.new()`:
+  Listet Tabs auf, bindet einen exakten Tab oder erstellt einen leeren temporären Tab in diesem Browser. Diese Methoden geben Daten zurück, ohne sie auszugeben; `get`/`new` geben Tab-Objekte ohne initiale AX-Beobachtung zurück.
+  Rufen Sie `getAXState` auf, bevor Sie beobachtete Ziele verwenden. `await tab.title()` und `await tab.url()` liefern aktuelle Metadaten, ohne die Barrierefreiheitsbeobachtung zu verändern.
+
 App- und Tab-Beobachtungen:
 - `getAXState({emit?, disableDiffing?})` gibt Text zurück. Tabs und macOS-Apps verwenden standardmäßig einen Diff; Windows- und Linux-Apps liefern den vollständigen Zustand.
 - `getScreenshot({emit?})` gibt ein `Uint8Array` zurück und gibt das Bild aus.
@@ -20,17 +42,7 @@ Schlägt eine native AX-Beobachtung fehl, während eine App beschäftigt ist, ak
 `nodeRepl.write(value)` gibt Text/JSON aus. `await nodeRepl.emitImage(bytes | dataUrl | {bytes, mimeType})` gibt ein Bild aus. Datei-/HTTP-Bild-URLs, Node sowie beliebige Dateisystem- und Netzwerk-APIs sind nicht verfügbar. `cua.rewriteDocumentation()` gibt diese Referenz erneut aus.
 <!-- /doc -->
 
-<!-- doc: desktop -->
-Einstiegspunkte (Auswahl gibt den Anfangszustand aus):
-- `await cua.getState({emit?})`: Inventar der Anwendungen und verfügbaren Browser einschließlich Inventarfehlern.
-- `await cua.listApps({emit?})`, `await cua.listWindows({pid?, emit?})`.
-  Übergeben Sie eine beobachtete App-PID, um unter macOS deren schwebende Panels einzubeziehen.
-  Fenstereinträge enthalten `pid` und `bindable`. Wählen Sie ein Fenster mit `bindable: true`.
-  Eine nicht verfügbare Bindung enthält `bindingError`. Bindbare macOS-Einträge enthalten zusätzlich `applicationId` und `appPath`. App-Einwilligung und Live-Identität werden beim Binden geprüft.
-- `const app = await cua.getApp("Name / bundle ID / app path")` oder `getApp({windowId})`.
-  macOS startet eine fehlende App. Unter Windows wählt `getApp` ein bereits geöffnetes Fenster aus; verwenden Sie `await cua.computer.launch_app({app: appId})` mit einer ID aus `cua.listApps()`, aktualisieren Sie dann das Inventar und wählen Sie das exakte Fenster.
-  Wählen Sie bei mehrdeutigen Namen ein exaktes Fenster. Linux setzt voraus, dass die Anwendung bereits geöffnet ist.
-
+<!-- doc: actions desktop -->
 App- und Tab-Aktionen:
 - `await app.bringToFront()` aktiviert das exakt gebundene native Fenster dauerhaft. Es sendet weder Tastatur- noch Zeigereingaben und meldet ein unbekanntes Ergebnis, falls der Desktop die Aktivierung nicht bestätigen kann.
 - `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y])`.
@@ -88,19 +100,6 @@ Native Inventare und Zustandsstrukturen unterscheiden sich je nach Plattform; ve
 <!-- /doc -->
 
 <!-- doc: browser -->
-- `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
-- `const browser = await cua.getBrowser({id? , url?})`: Auswahl ohne einen Tab zu öffnen.
-  Eine vorgesehene URL muss noch nicht geöffnet sein. Wählen Sie eine ID aus, wenn mehrere Anbieter verfügbar sind.
-- `const tab = await cua.getTab("tab ID", {browser?})` oder `getTab({url}, {browser?})`.
-- `await cua.createBrowserTab(browserId, url?)`: Öffnet im Profil des ausgewählten Anbieters.
-  Hier wie in `getBrowser` verwenden URLs ohne Schema HTTPS.
-  Die Erstellung beginnt mit einem eigenen leeren Tab; eine explizite URL fordert anschließend eine Navigation an.
-  Eine abgelehnte Navigation hinterlässt diesen leeren Tab für die Turn-Bereinigung.
-  Nicht verfügbare Anbieter, Tab-Erwähnungen und nicht unterstützte Erstellungsoptionen werfen Fehler.
-- `await browser.tabs.list()`, `await browser.tabs.get(id)`, `await browser.tabs.new()`:
-  Listet Tabs auf, bindet einen exakten Tab oder erstellt einen leeren temporären Tab in diesem Browser. Diese Methoden geben Daten zurück, ohne sie auszugeben; `get`/`new` geben Tab-Objekte ohne initiale AX-Beobachtung zurück.
-  Rufen Sie `getAXState` auf, bevor Sie beobachtete Ziele verwenden. `await tab.title()` und `await tab.url()` liefern aktuelle Metadaten, ohne die Barrierefreiheitsbeobachtung zu verändern.
-
 Eine installierte ChatGPT-Erweiterung mit ihrem ursprünglichen nativen Host wird in Chrome oder Chromium automatisch erkannt. `listBrowsers()` meldet sie als `on_demand`; durch Auswahl wird die Steuerung übernommen, bis `browser.release()` oder die Turn-Bereinigung den ursprünglichen Host wiederherstellt. Es sind weder ein Einrichtungsbefehl noch ein Debug-Port oder das Starten der ChatGPT-Desktop-App erforderlich. Bevorzugen Sie für Websites diese Browser-Verbindung gegenüber nativen Browserfenster-Eingaben.
 
 Die ChatGPT-Kompatibilität erfolgt nach Best-Effort-Prinzip. Exakte IDs und bestehende Handles wechseln niemals den Anbieter.

@@ -139,17 +139,10 @@ impl PendingClick {
         cancellation: CancellationToken,
     ) -> Result<Box<Self>, ToolError> {
         check_admission(&focus, &cancellation)?;
-        target.verify()?;
-        if target.elements.is_empty() {
-            return Err(failed("stale_element: read getAXState first"));
-        }
-        let element = u64::try_from(input.index)
-            .ok()
-            .and_then(|index| target.elements.get(&index))
-            .cloned()
-            .ok_or_else(|| {
-                crate::macos::server_error(format_args!("{} is an invalid element ID", input.index))
-            })?;
+        let index = u64::try_from(input.index).map_err(|_| {
+            crate::macos::server_error(format_args!("{} is an invalid element ID", input.index))
+        })?;
+        let element = target.retained_element(index)?;
         let permit = focus.input_permit()?;
         Ok(Box::new(Self {
             pid,

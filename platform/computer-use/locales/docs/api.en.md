@@ -16,6 +16,33 @@ A fresh REPL has no bound targets. The entry points below emit API documentation
 and inventory or initial target state. Browser IDs come from configured CDP providers and connected Extension browser
 providers. Exact IDs take precedence; only without an exact match do `maka` and `chatgpt` select a unique current Extension endpoint. If neither is available, use native browser windows through getApp. The API does not expose driver administration such as start_session.
 
+Entry points (selection emits initial state):
+- `await cua.getState({emit?})`: app and available browser inventory, including inventory errors.
+- `await cua.listApps({emit?})`, `await cua.listWindows({pid?, emit?})`.
+  Pass an observed app PID to include its floating panels on macOS.
+  Window entries include `pid` and `bindable`. Select a window with `bindable: true`.
+  An unavailable binding includes `bindingError`. Bindable macOS entries also include
+  `applicationId` and `appPath`. App consent and live identity are checked when binding.
+- `const app = await cua.getApp("Name / bundle ID / app path")` or `getApp({windowId})`.
+  macOS launches a missing app. Windows getApp selects an already open window;
+  use `await cua.computer.launch_app({app: appId})` with an ID from cua.listApps(),
+  then refresh inventory and select its exact window.
+  Select an exact window when names are ambiguous. Linux requires the app to be open already.
+- `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
+- `const browser = await cua.getBrowser({id? , url?})`: select without opening a tab.
+  A prospective URL need not be open already. Select an ID when multiple providers are available.
+- `const tab = await cua.getTab("tab ID", {browser?})` or `getTab({url}, {browser?})`.
+- `await cua.createBrowserTab(browserId, url?)`: open in the selected provider's profile.
+  Here and in getBrowser, URLs without a scheme use HTTPS.
+  Creation starts with an owned blank tab; an explicit URL then requests navigation.
+  Refused navigation leaves that blank tab for turn cleanup.
+  Unavailable providers, tab mentions and unsupported creation options throw.
+- `await browser.tabs.list()`, `await browser.tabs.get(id)`, `await browser.tabs.new()`:
+  list, bind an exact tab, or create a blank temporary tab in that browser. These methods
+  return data without emitting it; get/new return Tab objects without an initial AX observation.
+  Call getAXState before using observed targets. `await tab.title()` and `await tab.url()`
+  return current metadata without changing the accessibility observation.
+
 App and Tab observations:
 - `getAXState({emit?, disableDiffing?})` returns text. Tabs and macOS apps use a diff by default;
   Windows and Linux apps return the complete state.
@@ -42,20 +69,7 @@ when the app responds again. Failed observations invalidate old indices and coor
 and network APIs are unavailable. `cua.rewriteDocumentation()` reprints this reference.
 <!-- /doc -->
 
-<!-- doc: desktop -->
-Entry points (selection emits initial state):
-- `await cua.getState({emit?})`: app and available browser inventory, including inventory errors.
-- `await cua.listApps({emit?})`, `await cua.listWindows({pid?, emit?})`.
-  Pass an observed app PID to include its floating panels on macOS.
-  Window entries include `pid` and `bindable`. Select a window with `bindable: true`.
-  An unavailable binding includes `bindingError`. Bindable macOS entries also include
-  `applicationId` and `appPath`. App consent and live identity are checked when binding.
-- `const app = await cua.getApp("Name / bundle ID / app path")` or `getApp({windowId})`.
-  macOS launches a missing app. Windows getApp selects an already open window;
-  use `await cua.computer.launch_app({app: appId})` with an ID from cua.listApps(),
-  then refresh inventory and select its exact window.
-  Select an exact window when names are ambiguous. Linux requires the app to be open already.
-
+<!-- doc: actions desktop -->
 App and Tab actions:
 - `await app.bringToFront()` persistently activates the exact bound native window. It sends no key or pointer input and reports an unknown outcome if the desktop cannot confirm activation.
 - `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y])`.
@@ -147,21 +161,6 @@ Native inventories and state shapes differ by platform; reuse returned IDs and s
 <!-- /doc -->
 
 <!-- doc: browser -->
-- `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
-- `const browser = await cua.getBrowser({id? , url?})`: select without opening a tab.
-  A prospective URL need not be open already. Select an ID when multiple providers are available.
-- `const tab = await cua.getTab("tab ID", {browser?})` or `getTab({url}, {browser?})`.
-- `await cua.createBrowserTab(browserId, url?)`: open in the selected provider's profile.
-  Here and in getBrowser, URLs without a scheme use HTTPS.
-  Creation starts with an owned blank tab; an explicit URL then requests navigation.
-  Refused navigation leaves that blank tab for turn cleanup.
-  Unavailable providers, tab mentions and unsupported creation options throw.
-- `await browser.tabs.list()`, `await browser.tabs.get(id)`, `await browser.tabs.new()`:
-  list, bind an exact tab, or create a blank temporary tab in that browser. These methods
-  return data without emitting it; get/new return Tab objects without an initial AX observation.
-  Call getAXState before using observed targets. `await tab.title()` and `await tab.url()`
-  return current metadata without changing the accessibility observation.
-
 An installed ChatGPT extension with its original native host is discovered automatically in Chrome or Chromium. `listBrowsers()` reports it as `on_demand`; selecting it takes control until `browser.release()` or turn cleanup restores the original host. No setup command, debug port or ChatGPT desktop launch is needed. Prefer this browser connection for websites before native browser-window input.
 
 ChatGPT compatibility is best effort. Exact IDs and existing handles never switch providers.

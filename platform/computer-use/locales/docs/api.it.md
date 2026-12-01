@@ -16,6 +16,33 @@ Un nuovo REPL non ha target associati. I punti di ingresso seguenti emettono la 
 e l'inventario o lo stato iniziale del target. Gli ID dei browser provengono dai provider CDP configurati e dai provider browser tramite estensione
 connessi. Gli ID esatti hanno la precedenza; solo in assenza di corrispondenza esatta `maka` e `chatgpt` selezionano un singolo endpoint estensione corrente. Se nessuno dei due è disponibile, usa le finestre native del browser tramite getApp. L'API non espone l'amministrazione dei driver come start_session.
 
+Punti di ingresso (la selezione emette lo stato iniziale):
+- `await cua.getState({emit?})`: inventario di app e browser disponibili, inclusi eventuali errori di inventario.
+- `await cua.listApps({emit?})`, `await cua.listWindows({pid?, emit?})`.
+  Passa il PID di un'app osservata per includere i suoi pannelli mobili su macOS.
+  Le voci delle finestre includono `pid` e `bindable`. Seleziona una finestra con `bindable: true`.
+  Un'associazione non disponibile include `bindingError`. Le voci associabili su macOS includono anche
+  `applicationId` e `appPath`. Il consenso dell'app e l'identità attiva vengono verificati al momento dell'associazione.
+- `const app = await cua.getApp("Name / bundle ID / app path")` o `getApp({windowId})`.
+  macOS avvia un'app non ancora aperta. Su Windows getApp seleziona una finestra già aperta;
+  usa `await cua.computer.launch_app({app: appId})` con un ID da cua.listApps(),
+  poi aggiorna l'inventario e seleziona la sua finestra esatta.
+  Seleziona una finestra esatta quando i nomi sono ambigui. Linux richiede che l'app sia già aperta.
+- `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
+- `const browser = await cua.getBrowser({id? , url?})`: seleziona senza aprire una scheda.
+  Un URL previsto non deve essere necessariamente già aperto. Seleziona un ID quando sono disponibili più provider.
+- `const tab = await cua.getTab("tab ID", {browser?})` o `getTab({url}, {browser?})`.
+- `await cua.createBrowserTab(browserId, url?)`: apre nel profilo del provider selezionato.
+  Qui e in getBrowser, gli URL privi di schema usano HTTPS.
+  La creazione inizia con una scheda vuota di proprietà della sessione; un URL esplicito richiede quindi la navigazione.
+  Una navigazione rifiutata lascia quella scheda vuota per la pulizia del turno.
+  Provider non disponibili, menzioni di schede e opzioni di creazione non supportate generano un'eccezione.
+- `await browser.tabs.list()`, `await browser.tabs.get(id)`, `await browser.tabs.new()`:
+  elenca, associa una scheda esatta o crea una scheda temporanea vuota in quel browser. Questi metodi
+  restituiscono dati senza emetterli; get/new restituiscono oggetti Tab senza un'osservazione AX iniziale.
+  Chiama getAXState prima di usare target osservati. `await tab.title()` e `await tab.url()`
+  restituiscono i metadati correnti senza modificare l'osservazione di accessibilità.
+
 Osservazioni di App e Tab:
 - `getAXState({emit?, disableDiffing?})` restituisce testo. Le schede e le app macOS usano un diff per impostazione predefinita;
   le app Windows e Linux restituiscono lo stato completo.
@@ -42,20 +69,7 @@ quando l'app risponde di nuovo. Le osservazioni fallite invalidano vecchi indici
 e API di rete non sono disponibili. `cua.rewriteDocumentation()` ristampa questo riferimento.
 <!-- /doc -->
 
-<!-- doc: desktop -->
-Punti di ingresso (la selezione emette lo stato iniziale):
-- `await cua.getState({emit?})`: inventario di app e browser disponibili, inclusi eventuali errori di inventario.
-- `await cua.listApps({emit?})`, `await cua.listWindows({pid?, emit?})`.
-  Passa il PID di un'app osservata per includere i suoi pannelli mobili su macOS.
-  Le voci delle finestre includono `pid` e `bindable`. Seleziona una finestra con `bindable: true`.
-  Un'associazione non disponibile include `bindingError`. Le voci associabili su macOS includono anche
-  `applicationId` e `appPath`. Il consenso dell'app e l'identità attiva vengono verificati al momento dell'associazione.
-- `const app = await cua.getApp("Name / bundle ID / app path")` o `getApp({windowId})`.
-  macOS avvia un'app non ancora aperta. Su Windows getApp seleziona una finestra già aperta;
-  usa `await cua.computer.launch_app({app: appId})` con un ID da cua.listApps(),
-  poi aggiorna l'inventario e seleziona la sua finestra esatta.
-  Seleziona una finestra esatta quando i nomi sono ambigui. Linux richiede che l'app sia già aperta.
-
+<!-- doc: actions desktop -->
 Azioni di App e Tab:
 - `await app.bringToFront()` attiva in modo persistente l'esatta finestra nativa associata. Non invia input di tastiera o puntatore e segnala un esito sconosciuto se il desktop non riesce a confermare l'attivazione.
 - `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y])`.
@@ -147,21 +161,6 @@ Gli inventari nativi e le forme dello stato differiscono per piattaforma; riutil
 <!-- /doc -->
 
 <!-- doc: browser -->
-- `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
-- `const browser = await cua.getBrowser({id? , url?})`: seleziona senza aprire una scheda.
-  Un URL previsto non deve essere necessariamente già aperto. Seleziona un ID quando sono disponibili più provider.
-- `const tab = await cua.getTab("tab ID", {browser?})` o `getTab({url}, {browser?})`.
-- `await cua.createBrowserTab(browserId, url?)`: apre nel profilo del provider selezionato.
-  Qui e in getBrowser, gli URL privi di schema usano HTTPS.
-  La creazione inizia con una scheda vuota di proprietà della sessione; un URL esplicito richiede quindi la navigazione.
-  Una navigazione rifiutata lascia quella scheda vuota per la pulizia del turno.
-  Provider non disponibili, menzioni di schede e opzioni di creazione non supportate generano un'eccezione.
-- `await browser.tabs.list()`, `await browser.tabs.get(id)`, `await browser.tabs.new()`:
-  elenca, associa una scheda esatta o crea una scheda temporanea vuota in quel browser. Questi metodi
-  restituiscono dati senza emetterli; get/new restituiscono oggetti Tab senza un'osservazione AX iniziale.
-  Chiama getAXState prima di usare target osservati. `await tab.title()` e `await tab.url()`
-  restituiscono i metadati correnti senza modificare l'osservazione di accessibilità.
-
 Un'estensione ChatGPT installata con il suo host nativo originale viene rilevata automaticamente in Chrome o Chromium. `listBrowsers()` la segnala come `on_demand`; selezionarla assume il controllo finché `browser.release()` o la pulizia del turno non ripristina l'host originale. Non sono necessari comandi di configurazione, porte di debug né l'avvio dell'app desktop ChatGPT. Preferisci questa connessione browser per i siti web prima di ricorrere all'input nativo sulla finestra del browser.
 
 La compatibilità con ChatGPT è di tipo best effort. Gli ID esatti e gli handle esistenti non cambiano mai provider.

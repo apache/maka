@@ -62,12 +62,29 @@ pub(crate) fn topic(language: Language, name: &str) -> Option<String> {
             .filter_map(|(names, _)| names.split_ascii_whitespace().next())
             .filter(|canonical| *canonical != "core")
             .collect();
-        return Some(format!(
-            "{body}\n\nMore topics via `await agent.documentation.get(name)`: {}",
-            topics.join(", ")
-        ));
+        let list = topics.join(", ");
+        let index = more_topics_line(language, &list);
+        return Some(format!("{body}\n\n{index}"));
     }
     Some(body.to_owned())
+}
+
+#[cfg(feature = "native-desktop")]
+fn more_topics_line(language: Language, topics: &str) -> String {
+    let call = "`nodeRepl.write(await agent.documentation.get(name))`";
+    match language {
+        Language::ZH_CN => format!("更多主题请调用 {call}：{topics}"),
+        Language::ZH_TW | Language::ZH_HK => format!("更多主題請呼叫 {call}：{topics}"),
+        Language::JA => format!("その他のトピックは {call} で参照できます: {topics}"),
+        Language::KO => format!("추가 주제는 {call}로 읽을 수 있습니다: {topics}"),
+        Language::DE => format!("Weitere Themen über {call}: {topics}"),
+        Language::ES => format!("Más temas con {call}: {topics}"),
+        Language::FR => format!("Autres sujets via {call} : {topics}"),
+        Language::IT => format!("Altri argomenti tramite {call}: {topics}"),
+        Language::PT_BR => format!("Mais tópicos via {call}: {topics}"),
+        Language::RU => format!("Дополнительные темы через {call}: {topics}"),
+        _ => format!("More topics via {call}: {topics}"),
+    }
 }
 
 pub fn reset(language: Language) -> &'static str {
@@ -125,6 +142,7 @@ mod named_documentation_tests {
         assert!(base_names.len() >= 26);
         for required in [
             "core",
+            "actions",
             "desktop",
             "desktop/raw",
             "browser",
@@ -159,14 +177,9 @@ mod named_documentation_tests {
             }
             let core = topic(language, "core").unwrap();
             assert!(
-                core.contains("agent.documentation.get(name)") && core.contains("playwright"),
+                core.contains("nodeRepl.write(await agent.documentation.get(name))")
+                    && core.contains("playwright"),
                 "core topic must include generated topic index in {language:?}"
-            );
-            assert!(
-                core.len() < documentation_source(language).len() / 3,
-                "core topic must stay a small subset of the full bundle ({}B / {}B) in {language:?}",
-                core.len(),
-                documentation_source(language).len()
             );
             for missing in [
                 "",

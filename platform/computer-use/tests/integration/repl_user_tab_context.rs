@@ -107,6 +107,7 @@ async fn get_tab_context_keeps_document_bytes_and_never_binds_the_user_tab() {
             "getBrowser",
             "readDocumentation",
             "readDocumentation",
+            "readDocumentation",
             "browserUserGetTabContext",
         ],
         "context must not claim, focus, bind or observe a user tab"
@@ -140,7 +141,7 @@ async fn app_bring_to_front_uses_only_the_bound_window() {
         [
             json!({"method":"getApp","target":{"windowId":17}}),
             json!({"method":"readDocumentation","name":"core"}),
-            json!({"method":"readDocumentation","name":"desktop"}),
+            json!({"method":"readDocumentation","name":"actions"}),
             json!({"method":"action","handle":{"kind":"app","id":"bound-window"},"action":{"kind":"bringToFront"}}),
         ]
     );
@@ -154,7 +155,7 @@ async fn app_bring_to_front_uses_only_the_bound_window() {
         .collect();
     assert_eq!(
         emitted,
-        ["Owned window", "doc:core", "doc:desktop"],
+        ["Owned window", "doc:core", "doc:actions"],
         "observation state must be emitted before progressive documentation topics"
     );
 }

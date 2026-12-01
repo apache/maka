@@ -8,6 +8,28 @@ Sous WSL, il utilise par défaut l'hôte Windows ; les commandes shell peuvent m
 
 Un REPL neuf n'a aucune cible liée. Les points d'entrée ci-dessous émettent la documentation API ainsi que l'inventaire ou l'état initial de la cible. Les ID de navigateur proviennent des fournisseurs CDP configurés et des fournisseurs de navigateur Extension connectés. Les ID exacts ont la priorité ; ce n'est qu'en l'absence de correspondance exacte que `maka` et `chatgpt` sélectionnent un point de terminaison Extension actuel unique. Si aucun n'est disponible, utilisez les fenêtres de navigateur natives via `getApp`. L'API n'expose pas l'administration du pilote telle que `start_session`.
 
+Points d'entrée (la sélection émet l'état initial) :
+- `await cua.getState({emit?})` : inventaire des applications et des navigateurs disponibles, y compris les erreurs d'inventaire.
+- `await cua.listApps({emit?})`, `await cua.listWindows({pid?, emit?})`.
+  Passez le PID d'une application observée pour inclure ses panneaux flottants sur macOS.
+  Les entrées de fenêtre incluent `pid` et `bindable`. Sélectionnez une fenêtre avec `bindable: true`.
+  Une liaison indisponible inclut `bindingError`. Les entrées macOS pouvant être liées incluent également `applicationId` et `appPath`. Le consentement de l'application et son identité en direct sont vérifiés lors de la liaison.
+- `const app = await cua.getApp("Name / bundle ID / app path")` ou `getApp({windowId})`.
+  macOS lance une application absente. Sous Windows, `getApp` sélectionne une fenêtre déjà ouverte ; utilisez `await cua.computer.launch_app({app: appId})` avec un ID issu de `cua.listApps()`, puis actualisez l'inventaire et sélectionnez sa fenêtre exacte.
+  Sélectionnez une fenêtre exacte lorsque les noms sont ambigus. Linux exige que l'application soit déjà ouverte.
+- `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
+- `const browser = await cua.getBrowser({id? , url?})` : sélectionne sans ouvrir d'onglet.
+  Une URL envisagée n'a pas besoin d'être déjà ouverte. Sélectionnez un ID lorsque plusieurs fournisseurs sont disponibles.
+- `const tab = await cua.getTab("tab ID", {browser?})` ou `getTab({url}, {browser?})`.
+- `await cua.createBrowserTab(browserId, url?)` : ouvre dans le profil du fournisseur sélectionné.
+  Ici comme dans `getBrowser`, les URL sans schéma utilisent HTTPS.
+  La création commence par un onglet vierge géré ; une URL explicite demande ensuite une navigation.
+  Une navigation refusée laisse cet onglet vierge pour le nettoyage de fin de tour.
+  Les fournisseurs indisponibles, les mentions d'onglet et les options de création non prises en charge lèvent une exception.
+- `await browser.tabs.list()`, `await browser.tabs.get(id)`, `await browser.tabs.new()` :
+  liste, lie un onglet exact ou crée un onglet temporaire vierge dans ce navigateur. Ces méthodes retournent des données sans les émettre ; `get`/`new` retournent des objets Tab sans observation AX initiale.
+  Appelez `getAXState` avant d'utiliser des cibles observées. `await tab.title()` et `await tab.url()` retournent les métadonnées actuelles sans modifier l'observation d'accessibilité.
+
 Observations App et Tab :
 - `getAXState({emit?, disableDiffing?})` retourne du texte. Les onglets et les applications macOS utilisent un diff par défaut ; les applications Windows et Linux retournent l'état complet.
 - `getScreenshot({emit?})` retourne un `Uint8Array` et émet l'image.
@@ -20,17 +42,7 @@ Si une observation AX native échoue alors qu'une application est occupée, actu
 `nodeRepl.write(value)` émet du texte/JSON. `await nodeRepl.emitImage(bytes | dataUrl | {bytes, mimeType})` émet une image. Les URL d'image fichier/HTTP, Node, l'accès arbitraire au système de fichiers et les API réseau sont indisponibles. `cua.rewriteDocumentation()` réaffiche cette référence.
 <!-- /doc -->
 
-<!-- doc: desktop -->
-Points d'entrée (la sélection émet l'état initial) :
-- `await cua.getState({emit?})` : inventaire des applications et des navigateurs disponibles, y compris les erreurs d'inventaire.
-- `await cua.listApps({emit?})`, `await cua.listWindows({pid?, emit?})`.
-  Passez le PID d'une application observée pour inclure ses panneaux flottants sur macOS.
-  Les entrées de fenêtre incluent `pid` et `bindable`. Sélectionnez une fenêtre avec `bindable: true`.
-  Une liaison indisponible inclut `bindingError`. Les entrées macOS pouvant être liées incluent également `applicationId` et `appPath`. Le consentement de l'application et son identité en direct sont vérifiés lors de la liaison.
-- `const app = await cua.getApp("Name / bundle ID / app path")` ou `getApp({windowId})`.
-  macOS lance une application absente. Sous Windows, `getApp` sélectionne une fenêtre déjà ouverte ; utilisez `await cua.computer.launch_app({app: appId})` avec un ID issu de `cua.listApps()`, puis actualisez l'inventaire et sélectionnez sa fenêtre exacte.
-  Sélectionnez une fenêtre exacte lorsque les noms sont ambigus. Linux exige que l'application soit déjà ouverte.
-
+<!-- doc: actions desktop -->
 Actions App et Tab :
 - `await app.bringToFront()` active de manière persistante la fenêtre native exactement liée. Elle n'envoie aucune saisie clavier ou pointeur et signale un résultat inconnu si le bureau ne peut pas confirmer l'activation.
 - `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y])`.
@@ -88,19 +100,6 @@ Les inventaires natifs et les structures d'état diffèrent selon la plateforme 
 <!-- /doc -->
 
 <!-- doc: browser -->
-- `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
-- `const browser = await cua.getBrowser({id? , url?})` : sélectionne sans ouvrir d'onglet.
-  Une URL envisagée n'a pas besoin d'être déjà ouverte. Sélectionnez un ID lorsque plusieurs fournisseurs sont disponibles.
-- `const tab = await cua.getTab("tab ID", {browser?})` ou `getTab({url}, {browser?})`.
-- `await cua.createBrowserTab(browserId, url?)` : ouvre dans le profil du fournisseur sélectionné.
-  Ici comme dans `getBrowser`, les URL sans schéma utilisent HTTPS.
-  La création commence par un onglet vierge géré ; une URL explicite demande ensuite une navigation.
-  Une navigation refusée laisse cet onglet vierge pour le nettoyage de fin de tour.
-  Les fournisseurs indisponibles, les mentions d'onglet et les options de création non prises en charge lèvent une exception.
-- `await browser.tabs.list()`, `await browser.tabs.get(id)`, `await browser.tabs.new()` :
-  liste, lie un onglet exact ou crée un onglet temporaire vierge dans ce navigateur. Ces méthodes retournent des données sans les émettre ; `get`/`new` retournent des objets Tab sans observation AX initiale.
-  Appelez `getAXState` avant d'utiliser des cibles observées. `await tab.title()` et `await tab.url()` retournent les métadonnées actuelles sans modifier l'observation d'accessibilité.
-
 Une extension ChatGPT installée avec son hôte natif d'origine est détectée automatiquement dans Chrome ou Chromium. `listBrowsers()` la signale comme `on_demand` ; la sélectionner en prend le contrôle jusqu'à ce que `browser.release()` ou le nettoyage de fin de tour restaure l'hôte d'origine. Aucune commande de configuration, aucun port de débogage ni aucun lancement de l'application de bureau ChatGPT n'est nécessaire. Privilégiez cette connexion de navigateur pour les sites web avant toute saisie sur une fenêtre de navigateur native.
 
 La compatibilité ChatGPT est fournie au mieux (best effort). Les ID exacts et les handles existants ne changent jamais de fournisseur.

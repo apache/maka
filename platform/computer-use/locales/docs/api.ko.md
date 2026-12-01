@@ -7,6 +7,20 @@ Computer Use는 독립적인 영구 JavaScript REPL입니다. `cua_repl`을 직�
 
 새로 시작된 REPL에는 바인딩된 대상이 없습니다. 아래 진입점들은 API 문서와 목록 또는 초기 대상 상태를 자동으로 출력합니다. 브라우저 ID는 구성된 CDP 제공자와 연결된 확장 프로그램(Extension) 브라우저 제공자에서 가져옵니다. 정확한 ID가 우선하며, 정확히 일치하는 항목이 없을 때만 `maka`와 `chatgpt`가 현재 유일한 확장 프로그램 엔드포인트를 선택합니다. 둘 다 사용할 수 없는 경우 `getApp`을 통해 네이티브 브라우저 창을 사용하세요. 이 API는 `start_session` 같은 드라이버 관리 기능은 노출하지 않습니다.
 
+진입점(대상을 선택하면 초기 상태가 자동으로 출력됨):
+- `await cua.getState({emit?})`: 목록 오류를 포함한 앱 및 사용 가능한 브라우저 목록.
+- `await cua.listApps({emit?})`, `await cua.listWindows({pid?, emit?})`.
+  macOS에서 관찰된 앱 PID를 전달하면 해당 앱의 플로팅 패널도 포함됩니다.
+  창 항목에는 `pid`와 `bindable`이 포함됩니다. `bindable: true`인 창을 선택하세요.
+  바인딩할 수 없는 항목에는 `bindingError`가 포함됩니다. 바인딩 가능한 macOS 항목에는 `applicationId`와 `appPath`도 포함됩니다. 바인딩 시 앱 동의 여부와 실시간 신원이 확인됩니다.
+- `const app = await cua.getApp("Name / bundle ID / app path")` 또는 `getApp({windowId})`.
+  macOS에서는 실행되지 않은 앱을 자동으로 실행합니다. Windows의 `getApp`은 이미 열려 있는 창을 선택합니다. 앱을 실행하려면 `cua.listApps()`에서 얻은 ID로 `await cua.computer.launch_app({app: appId})`를 호출한 뒤 목록을 새로고침하여 정확한 창을 선택하세요. 이름이 모호할 때는 정확한 창을 선택하세요. Linux에서는 앱이 이미 열려 있어야 합니다.
+- `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
+- `const browser = await cua.getBrowser({id? , url?})`: 탭을 열지 않고 브라우저만 선택합니다. 이동할 URL이 이미 열려 있을 필요는 없습니다. 여러 제공자가 있을 때는 ID를 지정하세요.
+- `const tab = await cua.getTab("tab ID", {browser?})` 또는 `getTab({url}, {browser?})`.
+- `await cua.createBrowserTab(browserId, url?)`: 선택한 제공자의 프로필에서 탭을 엽니다. 이 메서드와 `getBrowser`에서 스킴이 없는 URL은 HTTPS를 사용합니다. 생성 시 먼저 이 세션 소유의 빈 탭을 만든 다음, 명시된 URL이 있으면 탐색을 요청합니다. 탐색이 거부되더라도 해당 빈 탭은 턴 정리 대상으로 남습니다. 사용할 수 없는 제공자, 탭 멘션, 지원되지 않는 생성 옵션은 예외를 발생시킵니다.
+- `await browser.tabs.list()`, `await browser.tabs.get(id)`, `await browser.tabs.new()`: 해당 브라우저에서 탭을 나열하거나, 정확한 탭을 바인딩하거나, 빈 임시 탭을 생성합니다. 이 메서드들은 결과를 자동 출력하지 않고 데이터만 반환하며, `get`/`new`는 초기 AX 관찰 없이 Tab 객체를 반환합니다. 관찰 대상을 사용하기 전에 `getAXState`를 호출하세요. `await tab.title()`과 `await tab.url()`은 접근성 관찰 상태를 변경하지 않고 현재 메타데이터를 반환합니다.
+
 App 및 Tab 관찰:
 - `getAXState({emit?, disableDiffing?})`는 텍스트를 반환합니다. 탭과 macOS 앱은 기본적으로 diff를 사용하며, Windows와 Linux 앱은 전체 상태를 반환합니다.
 - `getScreenshot({emit?})`는 Uint8Array를 반환하고 이미지를 출력합니다.
@@ -19,16 +33,7 @@ App 및 Tab 관찰:
 `nodeRepl.write(value)`는 텍스트/JSON을 출력합니다. `await nodeRepl.emitImage(bytes | dataUrl | {bytes, mimeType})`는 이미지를 출력합니다. 파일/HTTP 이미지 URL, Node, 임의의 파일시스템 및 네트워크 API는 사용할 수 없습니다. `cua.rewriteDocumentation()`은 이 참고 문서를 다시 출력합니다.
 <!-- /doc -->
 
-<!-- doc: desktop -->
-진입점(대상을 선택하면 초기 상태가 자동으로 출력됨):
-- `await cua.getState({emit?})`: 목록 오류를 포함한 앱 및 사용 가능한 브라우저 목록.
-- `await cua.listApps({emit?})`, `await cua.listWindows({pid?, emit?})`.
-  macOS에서 관찰된 앱 PID를 전달하면 해당 앱의 플로팅 패널도 포함됩니다.
-  창 항목에는 `pid`와 `bindable`이 포함됩니다. `bindable: true`인 창을 선택하세요.
-  바인딩할 수 없는 항목에는 `bindingError`가 포함됩니다. 바인딩 가능한 macOS 항목에는 `applicationId`와 `appPath`도 포함됩니다. 바인딩 시 앱 동의 여부와 실시간 신원이 확인됩니다.
-- `const app = await cua.getApp("Name / bundle ID / app path")` 또는 `getApp({windowId})`.
-  macOS에서는 실행되지 않은 앱을 자동으로 실행합니다. Windows의 `getApp`은 이미 열려 있는 창을 선택합니다. 앱을 실행하려면 `cua.listApps()`에서 얻은 ID로 `await cua.computer.launch_app({app: appId})`를 호출한 뒤 목록을 새로고침하여 정확한 창을 선택하세요. 이름이 모호할 때는 정확한 창을 선택하세요. Linux에서는 앱이 이미 열려 있어야 합니다.
-
+<!-- doc: actions desktop -->
 App 및 Tab 작업:
 - `await app.bringToFront()`는 정확히 바인딩된 네이티브 창을 영구적으로 활성화합니다. 키나 포인터 입력을 보내지 않으며, 데스크톱이 활성화를 확인할 수 없는 경우 결과 불확실(unknown outcome)을 보고합니다.
 - `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y])`.
@@ -81,12 +86,6 @@ nodeRepl.write(await (native.list_windows ? native.list_windows() : native.list_
 <!-- /doc -->
 
 <!-- doc: browser -->
-- `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
-- `const browser = await cua.getBrowser({id? , url?})`: 탭을 열지 않고 브라우저만 선택합니다. 이동할 URL이 이미 열려 있을 필요는 없습니다. 여러 제공자가 있을 때는 ID를 지정하세요.
-- `const tab = await cua.getTab("tab ID", {browser?})` 또는 `getTab({url}, {browser?})`.
-- `await cua.createBrowserTab(browserId, url?)`: 선택한 제공자의 프로필에서 탭을 엽니다. 이 메서드와 `getBrowser`에서 스킴이 없는 URL은 HTTPS를 사용합니다. 생성 시 먼저 이 세션 소유의 빈 탭을 만든 다음, 명시된 URL이 있으면 탐색을 요청합니다. 탐색이 거부되더라도 해당 빈 탭은 턴 정리 대상으로 남습니다. 사용할 수 없는 제공자, 탭 멘션, 지원되지 않는 생성 옵션은 예외를 발생시킵니다.
-- `await browser.tabs.list()`, `await browser.tabs.get(id)`, `await browser.tabs.new()`: 해당 브라우저에서 탭을 나열하거나, 정확한 탭을 바인딩하거나, 빈 임시 탭을 생성합니다. 이 메서드들은 결과를 자동 출력하지 않고 데이터만 반환하며, `get`/`new`는 초기 AX 관찰 없이 Tab 객체를 반환합니다. 관찰 대상을 사용하기 전에 `getAXState`를 호출하세요. `await tab.title()`과 `await tab.url()`은 접근성 관찰 상태를 변경하지 않고 현재 메타데이터를 반환합니다.
-
 원래 네이티브 호스트가 유지된 상태로 Chrome 또는 Chromium에 설치된 ChatGPT 확장 프로그램은 자동으로 검색됩니다. `listBrowsers()`는 이를 `on_demand`로 보고하며, 선택하면 제어권을 가져오고 `browser.release()` 호출이나 턴 정리 시 원래 호스트를 복원합니다. 설정 명령, 디버그 포트, ChatGPT 데스크톱 실행이 필요하지 않습니다. 웹사이트에는 네이티브 브라우저 창 입력보다 이 브라우저 연결을 우선 사용하세요.
 
 ChatGPT 호환성은 최선 노력(best effort)으로 제공됩니다. 정확한 ID와 기존 핸들은 제공자를 전환하지 않습니다.

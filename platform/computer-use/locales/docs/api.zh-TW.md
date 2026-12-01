@@ -7,6 +7,21 @@ Computer Use 是獨立且持久的 JavaScript REPL，直接呼叫 cua_repl；無
 
 全新 REPL 沒有綁定目標。以下入口會輸出 API 文件及清單或目標初始狀態。瀏覽器 ID 來自已設定的 CDP 提供者和已連線的 Extension 瀏覽器提供方；精確 ID 優先；沒有精確匹配時，`maka` 和 `chatgpt` 才選擇唯一的目前 Extension 端點。兩者都無法使用時，透過 getApp 操作原生瀏覽器視窗。API 不提供 start_session 等驅動程式管理操作。
 
+入口（選擇目標時自動輸出初始狀態）：
+- `await cua.getState({emit?})`：應用程式和可用瀏覽器清單，包括清單錯誤。
+- `await cua.listApps({emit?})`、`await cua.listWindows({pid?, emit?})`。
+  macOS 傳入已觀察的 app PID 時，會包含該 app 的浮動面板。
+  視窗項目包含 `pid` 和 `bindable`，請選擇 `bindable: true` 的視窗。無法繫結的項目包含
+  `bindingError`。macOS 可繫結視窗另提供 `applicationId` 和 `appPath`，繫結時會檢查目前視窗身分和應用程式授權。
+- `const app = await cua.getApp("Name / bundle ID / app path")` 或 `getApp({windowId})`。
+  macOS 會啟動缺少的應用程式。Windows getApp 選擇已開啟的視窗；先使用來自 cua.listApps() 的 ID 呼叫 `await cua.computer.launch_app({app: appId})`，再重新整理清單並選擇確切視窗。名稱有歧義時選擇確切視窗。Linux 要求應用程式已開啟。
+- `await cua.listBrowsers({emit?})`、`await cua.listTabs({browser?, emit?})`。
+- `const browser = await cua.getBrowser({id? , url?})`：只選擇，不開啟分頁。目標 URL 無需已開啟；有多個可用提供者時指定 ID。
+- `const tab = await cua.getTab("tab ID", {browser?})` 或 `getTab({url}, {browser?})`。
+- `await cua.createBrowserTab(browserId, url?)`：在所選提供者的設定檔中開啟。這裡和 getBrowser 中未帶 scheme 的 URL 使用 HTTPS。無法使用的提供者、分頁提及和不支援的建立選項會擲出錯誤。
+  先建立歸目前 turn 管理的空白頁，再導覽至明確提供的網址。拒絕導覽後，空白頁仍由 turn 結束時清理。
+- `await browser.tabs.list()`、`await browser.tabs.get(id)`、`await browser.tabs.new()`：列出、綁定確切分頁或在該瀏覽器建立空白暫時分頁。它們傳回資料而不自動輸出；get/new 傳回 Tab 物件，不進行初始 AX 觀察。使用觀察目標前呼叫 getAXState。`await tab.title()` 和 `await tab.url()` 傳回目前中繼資料，不改變輔助使用觀察。
+
 App 和 Tab 觀察：
 - `getAXState({emit?, disableDiffing?})` 傳回文字。分頁和 macOS 應用程式預設傳回差異；Windows 和 Linux 應用程式傳回完整狀態。
 - `getScreenshot({emit?})` 傳回 Uint8Array 並輸出影像。
@@ -18,16 +33,7 @@ App 和 Tab 觀察：
 `nodeRepl.write(value)` 輸出文字/JSON。`await nodeRepl.emitImage(bytes | dataUrl | {bytes, mimeType})` 輸出影像。不提供檔案/HTTP 影像 URL、Node、任意檔案系統和網路 API。`cua.rewriteDocumentation()` 重新輸出此參考文件。
 <!-- /doc -->
 
-<!-- doc: desktop -->
-入口（選擇目標時自動輸出初始狀態）：
-- `await cua.getState({emit?})`：應用程式和可用瀏覽器清單，包括清單錯誤。
-- `await cua.listApps({emit?})`、`await cua.listWindows({pid?, emit?})`。
-  macOS 傳入已觀察的 app PID 時，會包含該 app 的浮動面板。
-  視窗項目包含 `pid` 和 `bindable`，請選擇 `bindable: true` 的視窗。無法繫結的項目包含
-  `bindingError`。macOS 可繫結視窗另提供 `applicationId` 和 `appPath`，繫結時會檢查目前視窗身分和應用程式授權。
-- `const app = await cua.getApp("Name / bundle ID / app path")` 或 `getApp({windowId})`。
-  macOS 會啟動缺少的應用程式。Windows getApp 選擇已開啟的視窗；先使用來自 cua.listApps() 的 ID 呼叫 `await cua.computer.launch_app({app: appId})`，再重新整理清單並選擇確切視窗。名稱有歧義時選擇確切視窗。Linux 要求應用程式已開啟。
-
+<!-- doc: actions desktop -->
 App 和 Tab 操作：
 - `await app.bringToFront()` 將綁定的原生視窗置前並保持前台，不傳送按鍵或指標輸入。桌面無法確認目標已置前時，回報結果未知。
 - `click(index | [x,y], {mouseButton?, clickCount?})`、`drag([x,y], [x,y])`。
@@ -72,13 +78,6 @@ nodeRepl.write(await (native.list_windows ? native.list_windows() : native.list_
 <!-- /doc -->
 
 <!-- doc: browser -->
-- `await cua.listBrowsers({emit?})`、`await cua.listTabs({browser?, emit?})`。
-- `const browser = await cua.getBrowser({id? , url?})`：只選擇，不開啟分頁。目標 URL 無需已開啟；有多個可用提供者時指定 ID。
-- `const tab = await cua.getTab("tab ID", {browser?})` 或 `getTab({url}, {browser?})`。
-- `await cua.createBrowserTab(browserId, url?)`：在所選提供者的設定檔中開啟。這裡和 getBrowser 中未帶 scheme 的 URL 使用 HTTPS。無法使用的提供者、分頁提及和不支援的建立選項會擲出錯誤。
-  先建立歸目前 turn 管理的空白頁，再導覽至明確提供的網址。拒絕導覽後，空白頁仍由 turn 結束時清理。
-- `await browser.tabs.list()`、`await browser.tabs.get(id)`、`await browser.tabs.new()`：列出、綁定確切分頁或在該瀏覽器建立空白暫時分頁。它們傳回資料而不自動輸出；get/new 傳回 Tab 物件，不進行初始 AX 觀察。使用觀察目標前呼叫 getAXState。`await tab.title()` 和 `await tab.url()` 傳回目前中繼資料，不改變輔助使用觀察。
-
 Chrome 或 Chromium 中已安裝、且保留原生宿主註冊的 ChatGPT 擴充功能會自動被發現。`listBrowsers()` 將其標為 `on_demand`；選取時接管，`browser.release()` 或本輪清理時歸還原宿主，無需安裝命令、除錯連接埠或啟動 ChatGPT 桌面應用程式。網頁優先使用這個連線，再考慮原生瀏覽器視窗操作。
 
 ChatGPT 依實際能力盡力相容。精確 ID 和既有控制代碼不會切換提供者。

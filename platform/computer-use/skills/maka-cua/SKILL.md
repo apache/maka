@@ -41,10 +41,10 @@ none is configured, browser windows remain accessible through `cua.getApp`.
 Desktop selection and browser endpoints come from configuration.
 
 Discovery and selection emit the observation first, followed by compact
-surface-scoped API reference topics (`core`, plus `desktop` or `browser` once
-per REPL). Read additional topics on demand with
-`await agent.documentation.get(name)` (e.g. `desktop/raw`, `playwright`,
-`browser/pointer`, `downloads`, `files`, `audio`, `permissions`). Use
+surface-scoped API reference topics (`core`, plus `actions` and `browser` once
+per REPL as needed). Read additional topics on demand with
+`nodeRepl.write(await agent.documentation.get(name))` (e.g. `desktop/raw`,
+`playwright`, `browser/pointer`, `downloads`, `files`, `audio`, `permissions`). Use
 `await cua.sleep(ms)` for short waits within the remaining execution timeout.
 On tabs, `typeText`, `paste` and `pressKey` take an observed element index or
 `null` for current focus. Secondary actions use names listed in the native

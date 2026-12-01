@@ -356,20 +356,23 @@ impl Target {
             Action::SetValue { .. } | Action::SelectText { .. } | Action::Secondary { .. }
         )
     }
-    fn element(&self, index: u64) -> Result<AXUIElementRef, ToolError> {
+    pub(in crate::macos) fn retained_element(
+        &self,
+        index: u64,
+    ) -> Result<RetainedElement, ToolError> {
         self.verify()?;
-        let element = self
+        let retained = self
             .elements
             .get(&index)
-            .ok_or_else(|| failed("stale_element: read getAXState first"))?
-            .as_ptr() as AXUIElementRef;
+            .ok_or_else(|| failed("stale_element: read getAXState first"))?;
+        let element = retained.as_ptr() as AXUIElementRef;
         if unsafe { element_window_id(element) }.is_none()
             && unsafe { in_application_menu(self.pid, element) }
         {
             if unsafe { copy_bool_attr(element, "AXEnabled") } == Some(false) {
                 return Err(failed("element is disabled"));
             }
-            return Ok(element);
+            return Ok(retained.clone());
         }
         // SAFETY: `elements` retains this AX object through the whole operation.
         let facts = gather_background_facts(self.pid, self.window_id, Some(element as usize));
@@ -389,7 +392,11 @@ impl Target {
         if unsafe { copy_bool_attr(element, "AXEnabled") } == Some(false) {
             return Err(failed("element is disabled"));
         }
-        Ok(element)
+        Ok(retained.clone())
+    }
+    fn element(&self, index: u64) -> Result<AXUIElementRef, ToolError> {
+        self.retained_element(index)?;
+        Ok(self.elements[&index].as_ptr() as AXUIElementRef)
     }
     pub(crate) fn action(
         &mut self,

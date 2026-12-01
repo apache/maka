@@ -636,10 +636,15 @@ const showTopics = async (topics) => {
   const emitted = [];
   for (const name of topics) {
     if (shownTopics.has(name)) continue;
-    const text = await invoke('readDocumentation', { name });
     shownTopics.add(name);
-    write(text);
-    emitted.push(text);
+    try {
+      const text = await invoke('readDocumentation', { name });
+      write(text);
+      emitted.push(text);
+    } catch (error) {
+      shownTopics.delete(name);
+      throw error;
+    }
   }
   return emitted.join('\n\n');
 };
@@ -647,12 +652,12 @@ const observationTopics = (method) => {
   switch (method) {
     case 'listApps':
     case 'listWindows':
-      return ['core', 'desktop'];
+      return ['core', 'actions'];
     case 'listBrowsers':
     case 'listTabs':
-      return ['core', 'browser'];
+      return ['core', 'actions', 'browser'];
     case 'cursorState':
-      return ['core', 'cursor'];
+      return ['core', 'permissions'];
     default:
       return ['core'];
   }
@@ -1117,7 +1122,8 @@ const bind = async (method, args, document = true) => {
   }
   if (result.kind === 'tab') target.capabilities = tabCapabilities(result, handle);
   if (result.state !== undefined) write(result.state);
-  if (document) await showTopics(result.kind === 'app' ? ['core', 'desktop'] : ['core', 'browser']);
+  if (document)
+    await showTopics(result.kind === 'app' ? ['core', 'actions'] : ['core', 'actions', 'browser']);
   return Object.freeze(target);
 };
 Object.defineProperty(globalThis, 'nodeRepl', {
@@ -1774,7 +1780,7 @@ Object.defineProperty(globalThis, 'cua', {
         }
         browser = await browsers.getForUrl(normalized);
       } else browser = await browsers.getDefault();
-      await showTopics(['core', 'browser']);
+      await showTopics(['core', 'actions', 'browser']);
       return browser;
     },
     getTab: (reference, options = {}) => bind('getTab', { reference, options }),

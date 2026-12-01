@@ -7,6 +7,21 @@ Computer Use は独立した永続的な JavaScript REPL です。cua_repl を�
 
 新しい REPL にはバインド済みターゲットがありません。以下のエントリーポイントは API ドキュメントと一覧またはターゲットの初期状態を出力します。ブラウザー ID は設定済みの CDP プロバイダーおよび接続済みの Extension ブラウザープロバイダーから取得されます。正確な ID が優先され、完全一致がない場合に限り `maka` と `chatgpt` が現在利用可能な単一の Extension エンドポイントを選択します。どちらも利用できない場合は、getApp を通じてネイティブのブラウザーウィンドウを使用してください。API は start_session などのドライバー管理操作を公開していません。
 
+エントリーポイント（選択時に初期状態を自動出力）:
+- `await cua.getState({emit?})`: アプリおよび利用可能なブラウザーの一覧（一覧取得エラーを含む）。
+- `await cua.listApps({emit?})`、`await cua.listWindows({pid?, emit?})`。
+  macOS で観察済みのアプリ PID を渡すと、そのアプリのフローティングパネルも含まれます。
+  ウィンドウ項目には `pid` と `bindable` が含まれます。`bindable: true` のウィンドウを選択してください。
+  バインド不可の項目には `bindingError` が含まれます。macOS のバインド可能な項目には `applicationId` と `appPath` も含まれます。バインド時にはアプリの承認と現在のウィンドウ実体が確認されます。
+- `const app = await cua.getApp("Name / bundle ID / app path")` または `getApp({windowId})`。
+  macOS では未起動のアプリを起動します。Windows の getApp はすでに開いているウィンドウを選択します。未起動の場合は cua.listApps() の ID を使って `await cua.computer.launch_app({app: appId})` を呼び出し、一覧を更新してから正確なウィンドウを選択してください。名前が曖昧な場合は正確なウィンドウを指定してください。Linux ではアプリがすでに開いている必要があります。
+- `await cua.listBrowsers({emit?})`、`await cua.listTabs({browser?, emit?})`。
+- `const browser = await cua.getBrowser({id? , url?})`: タブを開かずに選択のみ行います。対象 URL はすでに開いている必要はありません。複数のプロバイダーが利用可能な場合は ID を指定してください。
+- `const tab = await cua.getTab("tab ID", {browser?})` または `getTab({url}, {browser?})`。
+- `await cua.createBrowserTab(browserId, url?)`: 選択したプロバイダーのプロファイル内でタブを開きます。ここおよび getBrowser では、スキームなしの URL に HTTPS が適用されます。
+  作成時はまずこのターンが所有する空のタブを開き、明示的な URL が指定されている場合にナビゲーションを要求します。ナビゲーションが拒否された場合、その空のタブはターンクリーンアップの対象として残ります。利用不可のプロバイダー、タブメンション、未対応の作成オプションはエラーを投げます。
+- `await browser.tabs.list()`、`await browser.tabs.get(id)`、`await browser.tabs.new()`: そのブラウザーで一覧取得、正確なタブのバインド、または空の一時タブの作成を行います。これらのメソッドは自動出力せずにデータを返します。get/new は初期 AX 観察を行わずに Tab オブジェクトを返します。観察対象を使う前に getAXState を呼び出してください。`await tab.title()` と `await tab.url()` はアクセシビリティ観察を変更せずに現在のメタデータを返します。
+
 App および Tab の観察:
 - `getAXState({emit?, disableDiffing?})` はテキストを返します。タブと macOS アプリはデフォルトで差分を返し、Windows と Linux アプリは完全な状態を返します。
 - `getScreenshot({emit?})` は Uint8Array を返し、画像を出力します。
@@ -18,16 +33,7 @@ App および Tab の観察:
 `nodeRepl.write(value)` はテキスト/JSON を出力します。`await nodeRepl.emitImage(bytes | dataUrl | {bytes, mimeType})` は画像を出力します。ファイル/HTTP 画像 URL、Node、任意のファイルシステムおよびネットワーク API は利用できません。`cua.rewriteDocumentation()` はこのリファレンスを再出力します。
 <!-- /doc -->
 
-<!-- doc: desktop -->
-エントリーポイント（選択時に初期状態を自動出力）:
-- `await cua.getState({emit?})`: アプリおよび利用可能なブラウザーの一覧（一覧取得エラーを含む）。
-- `await cua.listApps({emit?})`、`await cua.listWindows({pid?, emit?})`。
-  macOS で観察済みのアプリ PID を渡すと、そのアプリのフローティングパネルも含まれます。
-  ウィンドウ項目には `pid` と `bindable` が含まれます。`bindable: true` のウィンドウを選択してください。
-  バインド不可の項目には `bindingError` が含まれます。macOS のバインド可能な項目には `applicationId` と `appPath` も含まれます。バインド時にはアプリの承認と現在のウィンドウ実体が確認されます。
-- `const app = await cua.getApp("Name / bundle ID / app path")` または `getApp({windowId})`。
-  macOS では未起動のアプリを起動します。Windows の getApp はすでに開いているウィンドウを選択します。未起動の場合は cua.listApps() の ID を使って `await cua.computer.launch_app({app: appId})` を呼び出し、一覧を更新してから正確なウィンドウを選択してください。名前が曖昧な場合は正確なウィンドウを指定してください。Linux ではアプリがすでに開いている必要があります。
-
+<!-- doc: actions desktop -->
 App および Tab の操作:
 - `await app.bringToFront()` はバインド済みの正確なネイティブウィンドウを最前面に表示し、フォアグラウンド状態を維持します。キー入力やポインター入力は送信せず、デスクトップがアクティブ化を確認できない場合は結果不明として報告します。
 - `click(index | [x,y], {mouseButton?, clickCount?})`、`drag([x,y], [x,y])`。
@@ -75,13 +81,6 @@ nodeRepl.write(await (native.list_windows ? native.list_windows() : native.list_
 <!-- /doc -->
 
 <!-- doc: browser -->
-- `await cua.listBrowsers({emit?})`、`await cua.listTabs({browser?, emit?})`。
-- `const browser = await cua.getBrowser({id? , url?})`: タブを開かずに選択のみ行います。対象 URL はすでに開いている必要はありません。複数のプロバイダーが利用可能な場合は ID を指定してください。
-- `const tab = await cua.getTab("tab ID", {browser?})` または `getTab({url}, {browser?})`。
-- `await cua.createBrowserTab(browserId, url?)`: 選択したプロバイダーのプロファイル内でタブを開きます。ここおよび getBrowser では、スキームなしの URL に HTTPS が適用されます。
-  作成時はまずこのターンが所有する空のタブを開き、明示的な URL が指定されている場合にナビゲーションを要求します。ナビゲーションが拒否された場合、その空のタブはターンクリーンアップの対象として残ります。利用不可のプロバイダー、タブメンション、未対応の作成オプションはエラーを投げます。
-- `await browser.tabs.list()`、`await browser.tabs.get(id)`、`await browser.tabs.new()`: そのブラウザーで一覧取得、正確なタブのバインド、または空の一時タブの作成を行います。これらのメソッドは自動出力せずにデータを返します。get/new は初期 AX 観察を行わずに Tab オブジェクトを返します。観察対象を使う前に getAXState を呼び出してください。`await tab.title()` と `await tab.url()` はアクセシビリティ観察を変更せずに現在のメタデータを返します。
-
 元のネイティブホスト登録を保持したインストール済みの ChatGPT 拡張機能は、Chrome または Chromium で自動検出されます。`listBrowsers()` では `on_demand` として報告され、選択すると制御を引き継ぎ、`browser.release()` またはターンクリーンアップ時に元のホストへ戻します。セットアップコマンド、デバッグポート、ChatGPT デスクトップアプリの起動は不要です。ウェブサイト操作では、ネイティブのブラウザーウィンドウ入力よりも先にこのブラウザー接続を優先してください。
 
 ChatGPT の互換性はベストエフォートです。正確な ID や既存のハンドルが別のプロバイダーへ切り替わることはありません。
