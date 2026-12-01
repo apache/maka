@@ -465,7 +465,11 @@ impl Target {
                             focus.enforce(self.focus_window())?;
                         }
                         check(set_string_attr(element, "AXValue", &value))?;
-                        if copy_string_attr(element, "AXValue").as_deref() != Some(&value) {
+                        let secure = copy_string_attr(element, "AXSubrole").as_deref()
+                            == Some("AXSecureTextField");
+                        if !secure
+                            && copy_string_attr(element, "AXValue").as_deref() != Some(&value)
+                        {
                             return Err(failed("AX value read-back did not match"));
                         }
                     }
