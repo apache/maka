@@ -22,7 +22,7 @@
 //! finished run is reported to it once, even across restarts.
 use super::*;
 use crate::owner::notifications::NotificationBackend;
-use maka_agent_facts::durable::{ExecutionIdentity, RunId, Terminal};
+use maka_agent_facts::durable::{BackendSpec, ExecutionIdentity, RunId, Terminal};
 
 const WATCH_PREFIX: &str = "watch/";
 const POLL: Duration = Duration::from_secs(2);
@@ -50,7 +50,9 @@ impl Bot {
     async fn watch_mutation(
         &self,
         worker: &str,
-        route: crate::owner::notifications::ReturnRoute,
+        backend: NotificationBackend,
+        workspace: Workspace,
+        binding: maka_sandbox::workspace::BindingStamp,
     ) -> Result<Mutation, StoreError> {
         let key = watch_key(worker);
         // Read the record itself: one an earlier build wrote may no longer decode, and a
@@ -62,9 +64,9 @@ impl Bot {
             .and_then(|value| serde_json::from_value::<Watch>(value).ok())
             .and_then(|watch| watch.notified);
         let watch = Watch {
-            backend: route.backend,
-            workspace: route.workspace.clone(),
-            binding: route.binding,
+            backend,
+            workspace,
+            binding,
             notified,
         };
         Self::mutation(key, revision, &watch)
@@ -148,10 +150,48 @@ impl Owner {
         }
         let route = self.return_route(source).await?;
         self.bot
-            .watch_mutation(worker, route)
+            .watch_mutation(worker, route.backend, route.workspace, route.binding)
             .await
             .map(|mutation| vec![mutation])
             .map_err(|error| error.to_string())
+    }
+
+    /// The backend the Bot last ran with. A watch that no longer decodes has no usable
+    /// stored route, and the Bot is normally idle when it wakes, so its latest Run is
+    /// the only remaining source for one.
+    async fn bot_backend(&self, bot: &str) -> Result<NotificationBackend, String> {
+        let run = self
+            .durable
+            .latest_run(bot.to_owned())
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("notification_backend_unavailable")?;
+        let view = self
+            .durable
+            .frontier(run)
+            .await
+            .map_err(|error| error.to_string())?;
+        match &view.spec.backend {
+            BackendSpec::Model { descriptor, .. } => {
+                let bytes = self
+                    .durable
+                    .content(run, descriptor.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let model = crate::model::AcceptedModel::from_backend(&view.spec.backend, &bytes)
+                    .map_err(public_error)?;
+                Ok(NotificationBackend::Model {
+                    model: model.selection(),
+                    thinking_level: model.thinking_level,
+                })
+            }
+            BackendSpec::Executor { selection, .. } if selection.executor == "external" => {
+                Ok(NotificationBackend::Executor {
+                    selection: selection.clone(),
+                })
+            }
+            _ => Err("notification_backend_unavailable".into()),
+        }
     }
 
     /// Native workers inherit the Bot's admitted model; an explicitly selected
@@ -246,8 +286,12 @@ impl Owner {
         let Some(bot) = self.bot.session() else {
             return Ok(());
         };
+        let watches = self.bot.watches().await.map_err(|e| e.to_string())?;
+        let mut bot_session = None;
+        let mut bot_missing = false;
+        let mut fallback_backend = None;
         let mut unreadable = Vec::new();
-        for (worker, revision, watch) in self.bot.watches().await.map_err(|e| e.to_string())? {
+        for (worker, revision, watch) in watches {
             let stored = self
                 .store
                 .get_session::<StoredSessionConfiguration>(&worker)
@@ -263,12 +307,63 @@ impl Owner {
                     .map_err(|e| e.to_string())?;
                 continue;
             };
-            // A worker that is gone was retired above without decoding anything. For a live
-            // one an unreadable watch is reported, and the worker's next refresh replaces it.
+            // Every watch has to name the Bot's current route: a workspace rebind after
+            // the worker was created makes the recorded one stale.
+            if !bot_missing && bot_session.is_none() {
+                match self.session(&bot).await {
+                    Ok(session) => bot_session = Some(session),
+                    // A deleted Bot cannot report anything, but the pass still retires
+                    // watches whose worker is gone.
+                    Err(error) if error == "agent_session_unavailable" => bot_missing = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            let Some(bot_session) = bot_session.as_ref() else {
+                continue;
+            };
+            // A worker that is gone was retired above without decoding anything. A live one
+            // keeps its watch: an unreadable or stale record is replaced with the Bot's
+            // current route instead of waiting for a refresh that no longer exists.
             let watch = match watch {
-                Ok(watch) => watch,
-                Err(error) => {
-                    unreadable.push(format!("watch for {worker}: {error}"));
+                Ok(watch)
+                    if watch.workspace == bot_session.configuration.workspace
+                        && watch.binding == bot_session.configuration.binding =>
+                {
+                    watch
+                }
+                stale => {
+                    let backend = match stale {
+                        Ok(watch) => watch.backend,
+                        Err(error) => {
+                            if fallback_backend.is_none() {
+                                fallback_backend = Some(self.bot_backend(&bot).await);
+                            }
+                            match fallback_backend.as_ref().expect("backend read above") {
+                                Ok(backend) => backend.clone(),
+                                Err(reason) => {
+                                    unreadable
+                                        .push(format!("watch for {worker}: {error}; {reason}"));
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    let change = self
+                        .bot
+                        .watch_mutation(
+                            &worker,
+                            backend,
+                            bot_session.configuration.workspace.clone(),
+                            bot_session.configuration.binding,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    match self.bot.storage.batch(vec![change]).await {
+                        Ok(_) => {}
+                        // The next pass reads whichever refresh won.
+                        Err(StoreError::Conflict { .. }) => {}
+                        Err(error) => return Err(error.to_string()),
+                    }
                     continue;
                 }
             };
