@@ -1218,15 +1218,25 @@ export function createConversationUi(
     else open({ kind: 'workspaces', sessionId });
   };
   const removeSelected = async (sessionId: string) => {
-    if (pendingCreated() === sessionId) {
-      updatePending({ target: null });
+    if (alive) {
+      if (pendingCreated() === sessionId) {
+        updatePending({ target: null });
+      }
+      const scope = browsing.scope();
+      if (scope.kind === 'workspace' && scope.sessionId === sessionId)
+        browsing.setScope({ kind: 'all' });
     }
-    const scope = browsing.scope();
-    if (scope.kind === 'workspace' && scope.sessionId === sessionId)
-      browsing.setScope({ kind: 'all' });
+    const surface = shell();
+    if (surface?.sessionRemoved) {
+      if (!(await surface.sessionRemoved(sessionId)))
+        throw new UiError(
+          'The conversation was deleted, but its latest draft is not saved. Return to the draft to check its status.',
+        );
+      return;
+    }
     const owner = handle();
     if (!alive || selected() !== sessionId || owner?.sessionId !== sessionId) return;
-    if (!(await shell()!.openSession(null)))
+    if (!(await surface!.openSession(null)))
       throw new UiError(
         'The conversation was deleted, but its latest draft is not saved. Return to the draft to check its status.',
       );
@@ -1530,32 +1540,43 @@ export function createConversationUi(
     if (!alive || selected() !== origin || switching() || busy())
       throw new UiError('This conversation action is no longer current.');
     const owner = handle();
-    if (
-      action.kind === 'remove' &&
-      owner?.sessionId === action.session.id &&
-      !(await owner.flushDraft())
-    )
-      throw new UiError(
-        'The draft is not ready to save. Return to the conversation before deleting it.',
-      );
+    if (action.kind === 'remove') {
+      const surface = shell();
+      const flushed = surface?.flushSessionDraft
+        ? await surface.flushSessionDraft(action.session.id)
+        : owner?.sessionId === action.session.id
+          ? await owner.flushDraft()
+          : true;
+      if (!flushed)
+        throw new UiError(
+          'The draft is not ready to save. Return to the conversation before deleting it.',
+        );
+    }
     if (!alive || selected() !== origin || handle() !== owner)
       throw new UiError('This conversation action is no longer current.');
     const source = { sessionId: origin, instance: overlay()?.instance ?? null };
     const result = await performSessionAction(control, action);
+    if (result.kind === 'removed') {
+      await removeSelected(result.sessionId);
+      if (alive) await browsing.refresh();
+      return false;
+    }
+    if (result.kind === 'updated') {
+      if (shell()?.sessionChanged) await shell()!.sessionChanged!(result.session.id);
+      else if (alive && handle()?.sessionId === result.session.id) await handle()!.refresh();
+      if (alive) await browsing.refresh();
+      return false;
+    }
     if (!alive) return false;
-    let opened = false;
-    if (result.kind === 'removed') await removeSelected(result.sessionId);
-    else if (result.kind === 'forked') {
-      if (prefill !== undefined) prefills.set(result.session.id, prefill);
-      opened = await switchSession(result.session.id, source);
-      if (!opened) prefills.delete(result.session.id);
-      else
-        forkNotice.set({
-          id: result.session.id,
-          source: action.session.id,
-          title: action.session.title || tr('Untitled conversation'),
-        });
-    } else if (handle()?.sessionId === result.session.id) await handle()!.refresh();
+    if (prefill !== undefined) prefills.set(result.session.id, prefill);
+    const opened = await switchSession(result.session.id, source);
+    if (!opened) prefills.delete(result.session.id);
+    else
+      forkNotice.set({
+        id: result.session.id,
+        source: action.session.id,
+        title: action.session.title || tr('Untitled conversation'),
+      });
     await browsing.refresh();
     return opened;
   };
@@ -2776,6 +2797,14 @@ export function createConversationUi(
       const stripped = stripSessionReference(draft, sessionId);
       if (stripped !== draft) owner.changeDraft(stripped);
     },
+    async flushDraft() {
+      const owner = handle();
+      return owner ? owner.flushDraft() : true;
+    },
+    async refreshSession(sessionId) {
+      const owner = handle();
+      if (owner?.sessionId === sessionId) await owner.refresh();
+    },
     floatingComposer: () =>
       selected() === null ? null : (
         <StageFloatingComposer
@@ -3329,6 +3358,12 @@ export function createConversationUi(
                   fork={async (action) => {
                     await changeBrowsedSession(action, id());
                   }}
+                  changeSession={async (action) => {
+                    await changeBrowsedSession(action, id());
+                  }}
+                  sessionActionBusy={() => switching() || busy()}
+                  openBeside={shell()?.openBeside}
+                  besideSessionIds={() => shell()?.besideSessionIds?.() ?? []}
                   // A fork made to edit or regenerate opens in the window: a side
                   // question's card would lose it, so it offers neither.
                   edit={
