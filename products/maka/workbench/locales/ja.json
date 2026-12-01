@@ -2935,6 +2935,7 @@
   "dictation.error.app_bundle_required": "音声入力を使うには Maka.app から起動してください。",
   "dictation.error.chat_window_required": "先にチャットウィンドウを開いてください。",
   "dictation.error.macos_required": "音声入力には macOS が必要です。",
+  "dictation.permission.required": "メッセージを音声入力するには、マイクへのアクセスを許可してください。",
   "dictation.error.microphone_permission_denied": "システム設定で Maka のマイクアクセスを許可してください。",
   "dictation.error.microphone_start_failed": "マイクを開始できませんでした。",
   "dictation.error.model_connection_required": "先に設定で DeepSeek モデル接続を選択してください。",

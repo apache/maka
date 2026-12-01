@@ -2935,6 +2935,7 @@
   "dictation.error.app_bundle_required": "請從 Maka.app 開啟聽寫。",
   "dictation.error.chat_window_required": "請先開啟聊天視窗。",
   "dictation.error.macos_required": "聽寫需要 macOS。",
+  "dictation.permission.required": "允許 Maka 使用麥克風後，即可聽寫訊息。",
   "dictation.error.microphone_permission_denied": "請在系統設定中允許 Maka 使用麥克風。",
   "dictation.error.microphone_start_failed": "無法啟動麥克風。",
   "dictation.error.model_connection_required": "請先在設定中選擇 DeepSeek 模型連線。",
