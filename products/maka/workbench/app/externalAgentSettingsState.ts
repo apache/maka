@@ -198,55 +198,54 @@ export function createExternalAgentSettings(
       refreshQueued = true;
       return refreshLoop;
     }
-    const loop = (async (): Promise<boolean> => {
-      try {
-        while (alive) {
-          refreshQueued = false;
-          const token = ++refreshToken;
-          const enabledToCheck = queuedEnabledRuntime;
-          queuedEnabledRuntime = undefined;
-          batch(() => {
-            binding.set({ kind: 'refreshing' });
-            readFailure.set(null);
-            invalidate();
-          });
-          try {
-            await host.refresh();
-          } catch (error) {
-            if (!alive) return false;
-            if (refreshQueued) continue;
-            binding.set({ kind: 'failed', message: errorMessage(error) });
-            return false;
-          }
+    const runLoop = async (): Promise<boolean> => {
+      while (alive) {
+        refreshQueued = false;
+        const token = ++refreshToken;
+        const enabledToCheck = queuedEnabledRuntime;
+        queuedEnabledRuntime = undefined;
+        batch(() => {
+          binding.set({ kind: 'refreshing' });
+          readFailure.set(null);
+          invalidate();
+        });
+        try {
+          await host.refresh();
+        } catch (error) {
           if (!alive) return false;
           if (refreshQueued) continue;
-          invalidateExternalUsageLimits(host);
-          let loaded: Promise<boolean> | undefined;
-          batch(() => {
-            binding.set({ kind: 'current' });
-            loaded = load();
-          });
-          if (enabledToCheck && loaded) {
-            void loaded.then((ok) => {
-              if (
-                !ok ||
-                !alive ||
-                !active() ||
-                token !== refreshToken ||
-                binding().kind !== 'current'
-              )
-                return;
-              const runtimeStatus = statuses().find((item) => item.id === enabledToCheck);
-              if (runtimeStatus?.installation.kind === 'available') onEnabled?.(enabledToCheck);
-            });
-          }
-          return true;
+          binding.set({ kind: 'failed', message: errorMessage(error) });
+          return false;
         }
-        return false;
-      } finally {
-        if (refreshLoop === loop) refreshLoop = null;
+        if (!alive) return false;
+        if (refreshQueued) continue;
+        invalidateExternalUsageLimits(host);
+        let loaded: Promise<boolean> | undefined;
+        batch(() => {
+          binding.set({ kind: 'current' });
+          loaded = load();
+        });
+        if (enabledToCheck && loaded) {
+          void loaded.then((ok) => {
+            if (
+              !ok ||
+              !alive ||
+              !active() ||
+              token !== refreshToken ||
+              binding().kind !== 'current'
+            )
+              return;
+            const runtimeStatus = statuses().find((item) => item.id === enabledToCheck);
+            if (runtimeStatus?.installation.kind === 'available') onEnabled?.(enabledToCheck);
+          });
+        }
+        return true;
       }
-    })();
+      return false;
+    };
+    const loop = runLoop().finally(() => {
+      if (refreshLoop === loop) refreshLoop = null;
+    });
     refreshLoop = loop;
     return loop;
   };
