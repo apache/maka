@@ -247,6 +247,7 @@ impl Session {
                     input::finite(input.get("to_x"), "to_x")?,
                     input::finite(input.get("to_y"), "to_y")?,
                 ],
+                options: DragOptions::default(),
             },
             NativeComputerMethod::Scroll => Action::Scroll {
                 target: position()?,
@@ -409,6 +410,7 @@ impl Session {
                     invocation.session(),
                     cancellation,
                     language,
+                    invocation,
                 )
                 .await?;
             }

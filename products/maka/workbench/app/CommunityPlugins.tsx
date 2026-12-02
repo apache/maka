@@ -32,7 +32,14 @@ import {
   settingsInset,
 } from './SettingsPage';
 import { Button } from 'nsh/base';
-import { C, captionTextStyle, controlFocusStyle, controlHoverStyle, radius } from './ui';
+import {
+  C,
+  captionTextStyle,
+  controlFocusStyle,
+  controlHoverStyle,
+  radius,
+  fontWeights,
+} from './ui';
 import { currentLocale, tr } from './locale';
 
 import type { PluginSettingsOwner } from './pluginSettingsState';
@@ -195,7 +202,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                     style={{
                       ...captionTextStyle,
                       color: selected() ? C.text : C.secondary,
-                      fontWeight: '500',
+                      fontWeight: fontWeights.medium,
                     }}
                   >
                     {label()}

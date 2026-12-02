@@ -60,8 +60,9 @@ import {
   computeTextDigest,
   formatPrKey,
   formatGitHubThreadPrompt,
-  formatReviewBatch,
-  formatReviewNote,
+  reviewBatchPayload,
+  reviewNoteToQuote,
+  type ReviewPromptPayload,
   type GitCompare,
   type GitCompareSpec,
   type GitHubPullDetail,
@@ -96,6 +97,9 @@ import {
   quietHoverStyle,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  menuDetailTextStyle,
 } from './ui';
 import type { WorkspaceFileTarget } from './workspaceFileState';
 
@@ -251,7 +255,7 @@ export function ChangesStudio(props: {
   sessionId: string;
   reviewStore: ReviewStore;
   canPrompt(): boolean;
-  deliverPrompt(text: string, mode: 'insert' | 'send'): boolean;
+  deliverPrompt(payload: ReviewPromptPayload, mode: 'insert' | 'send'): boolean;
   openFile(target: WorkspaceFileTarget): void;
   prDetail?: GitHubPullDetail;
   focusFilePath?: string | null;
@@ -944,7 +948,7 @@ export function ChangesStudio(props: {
               excerpt: dCur.excerpt,
               comment: comment.trim(),
             };
-            if (props.deliverPrompt(formatReviewNote(tempNote), 'insert')) {
+            if (props.deliverPrompt({ quotes: [reviewNoteToQuote(tempNote)] }, 'insert')) {
               if (dCur.editingNoteId) {
                 props.reviewStore.removeNote(props.sessionId, dCur.editingNoteId);
               }
@@ -967,7 +971,7 @@ export function ChangesStudio(props: {
               excerpt: dCur.excerpt,
               comment: comment.trim(),
             };
-            if (props.deliverPrompt(formatReviewBatch([tempNote]), 'send')) {
+            if (props.deliverPrompt({ quotes: [reviewNoteToQuote(tempNote)] }, 'send')) {
               if (dCur.editingNoteId) {
                 props.reviewStore.removeNote(props.sessionId, dCur.editingNoteId);
               }
@@ -1019,7 +1023,7 @@ export function ChangesStudio(props: {
           }}
           onRemove={() => props.reviewStore.removeNote(props.sessionId, note.id)}
           onSendNow={() => {
-            if (props.deliverPrompt(formatReviewBatch([note]), 'send')) {
+            if (props.deliverPrompt({ quotes: [reviewNoteToQuote(note)] }, 'send')) {
               props.reviewStore.removeNote(props.sessionId, note.id);
             }
           }}
@@ -1164,7 +1168,13 @@ export function ChangesStudio(props: {
             <If when={Boolean(dir)}>
               <Text
                 style={[
-                  { ...codeTextStyle, fontSize: 12, color: C.muted, flexShrink: 2, minWidth: 0 },
+                  {
+                    ...codeTextStyle,
+                    fontSize: fontSizes.small,
+                    color: C.muted,
+                    flexShrink: 2,
+                    minWidth: 0,
+                  },
                   { numberOfLines: 1 },
                 ]}
               >
@@ -1175,9 +1185,9 @@ export function ChangesStudio(props: {
               style={[
                 {
                   ...codeTextStyle,
-                  fontSize: 12,
+                  fontSize: fontSizes.small,
                   color: C.text,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                   flexShrink: 1,
                 },
                 { numberOfLines: 1 },
@@ -1186,7 +1196,7 @@ export function ChangesStudio(props: {
               {base}
             </Text>
             <If when={Boolean(file.oldPath)}>
-              <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted, marginLeft: 8 }}>
+              <Text style={{ ...menuDetailTextStyle, color: C.muted, marginLeft: 8 }}>
                 {`← ${basenameLabel(file.oldPath!)}`}
               </Text>
             </If>
@@ -1195,15 +1205,20 @@ export function ChangesStudio(props: {
 
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           <If when={file.added > 0 || file.deleted > 0}>
-            <Text style={{ fontSize: 12, lineHeight: 16, color: C.success, fontWeight: '500' }}>
+            <Text
+              style={{
+                ...menuDetailTextStyle,
+                color: C.success,
+                fontWeight: fontWeights.medium,
+              }}
+            >
               {`+${formatCount(file.added)}`}
             </Text>
             <Text
               style={{
-                fontSize: 12,
-                lineHeight: 16,
+                ...menuDetailTextStyle,
                 color: C.danger,
-                fontWeight: '500',
+                fontWeight: fontWeights.medium,
                 marginRight: 4,
               }}
             >
@@ -1384,7 +1399,7 @@ export function ChangesStudio(props: {
                 {tr('{count} files', { count: allFileRows().length })}
               </Text>
               <If when={viewedCount() > 0}>
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                   {tr('{viewed} / {total} viewed', {
                     viewed: viewedCount(),
                     total: allFileRows().length,
@@ -1428,7 +1443,9 @@ export function ChangesStudio(props: {
                   hoverStyle={{ backgroundColor: C.cardRaised }}
                   focusStyle={quietFocusStyle()}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '500' }}>
+                  <Text
+                    style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
+                  >
                     {sourceTabLabel(sourceTab())}
                   </Text>
                   <Icon name="down" size={12} color={C.muted} />
@@ -1473,10 +1490,22 @@ export function ChangesStudio(props: {
 
             <If when={totalStats().added > 0 || totalStats().deleted > 0}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.success, fontWeight: '500' }}>
+                <Text
+                  style={{
+                    ...menuDetailTextStyle,
+                    color: C.success,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
                   {`+${formatCount(totalStats().added)}`}
                 </Text>
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.danger, fontWeight: '500' }}>
+                <Text
+                  style={{
+                    ...menuDetailTextStyle,
+                    color: C.danger,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
                   {`-${formatCount(totalStats().deleted)}`}
                 </Text>
               </View>
@@ -1567,7 +1596,7 @@ export function ChangesStudio(props: {
                       <View
                         style={{ paddingHorizontal: 12, paddingVertical: 12, alignItems: 'center' }}
                       >
-                        <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                           {tr('No matching branches')}
                         </Text>
                       </View>
@@ -1694,7 +1723,7 @@ export function ChangesStudio(props: {
                       <View
                         style={{ paddingHorizontal: 12, paddingVertical: 12, alignItems: 'center' }}
                       >
-                        <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                           {tr('No matching commits')}
                         </Text>
                       </View>
@@ -1723,7 +1752,7 @@ export function ChangesStudio(props: {
                               <Text
                                 style={{
                                   ...codeTextStyle,
-                                  fontSize: 12,
+                                  fontSize: fontSizes.small,
                                   color: C.muted,
                                   width: 56,
                                   flexShrink: 0,
@@ -1778,7 +1807,11 @@ export function ChangesStudio(props: {
               >
                 <Icon name="note" size={13} color={C.accentText} />
                 <Text
-                  style={{ fontSize: 12, lineHeight: 16, color: C.accentText, fontWeight: '500' }}
+                  style={{
+                    ...menuDetailTextStyle,
+                    color: C.accentText,
+                    fontWeight: fontWeights.medium,
+                  }}
                 >
                   {formatCount(sessionNotes().length)}
                 </Text>
@@ -1790,8 +1823,7 @@ export function ChangesStudio(props: {
                 <Button
                   accessibilityLabel={tr('Send review')}
                   onPress={() => {
-                    const batchText = formatReviewBatch(sessionNotes());
-                    if (props.deliverPrompt(batchText, 'send')) {
+                    if (props.deliverPrompt(reviewBatchPayload(sessionNotes()), 'send')) {
                       props.reviewStore.clearNotes(props.sessionId);
                       notesMenuOpen.set(false);
                     }
@@ -1806,8 +1838,7 @@ export function ChangesStudio(props: {
                 <Button
                   accessibilityLabel={tr('Add all to prompt')}
                   onPress={() => {
-                    const batchText = formatReviewBatch(sessionNotes());
-                    if (props.deliverPrompt(batchText, 'insert')) {
+                    if (props.deliverPrompt(reviewBatchPayload(sessionNotes()), 'insert')) {
                       props.reviewStore.clearNotes(props.sessionId);
                       notesMenuOpen.set(false);
                     }
@@ -2033,7 +2064,12 @@ export function ChangesStudio(props: {
             hoverStyle={{ backgroundColor: C.cardRaised }}
             focusStyle={quietFocusStyle()}
           >
-            <Icon name="panelRight" size={13} color={fileTreeOpen() ? C.text : C.secondary} />
+            <Icon
+              name="panelRight"
+              size={13}
+              color={fileTreeOpen() ? C.text : C.secondary}
+              filled={fileTreeOpen()}
+            />
           </Button>
         </View>
       </View>
@@ -2097,7 +2133,13 @@ export function ChangesStudio(props: {
                     >
                       <Icon name="diff" size={20} color={C.muted} />
                     </View>
-                    <Text style={{ ...bodyTextStyle, color: C.secondary, fontWeight: '500' }}>
+                    <Text
+                      style={{
+                        ...bodyTextStyle,
+                        color: C.secondary,
+                        fontWeight: fontWeights.medium,
+                      }}
+                    >
                       {tr('No file changes yet')}
                     </Text>
                     <If
@@ -2123,7 +2165,13 @@ export function ChangesStudio(props: {
                         activeStyle={quietActiveStyle()}
                         focusStyle={quietFocusStyle()}
                       >
-                        <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '500' }}>
+                        <Text
+                          style={{
+                            ...captionTextStyle,
+                            color: C.text,
+                            fontWeight: fontWeights.medium,
+                          }}
+                        >
                           {tr('View branch diff')}
                         </Text>
                       </Button>
@@ -2144,7 +2192,7 @@ export function ChangesStudio(props: {
                       gap: 8,
                     }}
                   >
-                    <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted, flex: 1 }}>
+                    <Text style={{ ...menuDetailTextStyle, color: C.muted, flex: 1 }}>
                       {tr('Large diff — showing one file at a time')}
                     </Text>
                     <Button
@@ -2166,7 +2214,7 @@ export function ChangesStudio(props: {
                     >
                       <Icon name="back" size={13} color={C.secondary} />
                     </Button>
-                    <Text style={{ fontSize: 12, lineHeight: 16, color: C.secondary }}>
+                    <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
                       {`${formatCount(clampedFileIndex() + 1)} / ${formatCount(filteredFileRows().length)}`}
                     </Text>
                     <Button
@@ -2223,7 +2271,7 @@ export function ChangesStudio(props: {
                     patch={displayedPatch()}
                     layout={studio().diffLayout}
                     softWrap={studio().softWrap}
-                    fontSize={13}
+                    fontSize={fontSizes.secondary}
                     lineHeight={20}
                     renderFileHeader={renderFileHeader}
                     annotations={annotations()}
@@ -2289,16 +2337,15 @@ export function ChangesStudio(props: {
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Text
                   style={{
-                    fontSize: 12,
-                    lineHeight: 16,
-                    fontWeight: '500',
+                    ...menuDetailTextStyle,
+                    fontWeight: fontWeights.medium,
                     color: C.secondary,
                     flex: 1,
                   }}
                 >
                   {tr('Changed files')}
                 </Text>
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                   {viewedCount() > 0
                     ? `${formatCount(viewedCount())}/${formatCount(allFileRows().length)}`
                     : formatCount(allFileRows().length)}
@@ -2384,16 +2431,16 @@ export function ChangesStudio(props: {
                         <Icon name="check" size={12} color={C.success} />
                       </If>
                       <If when={(row()?.added ?? 0) > 0}>
-                        <Text style={{ fontSize: 11, color: C.success }}>
+                        <Text style={{ fontSize: fontSizes.caption, color: C.success }}>
                           {`+${formatCount(row()?.added ?? 0)}`}
                         </Text>
                       </If>
                       <If when={(row()?.deleted ?? 0) > 0}>
-                        <Text style={{ fontSize: 11, color: C.danger }}>
+                        <Text style={{ fontSize: fontSizes.caption, color: C.danger }}>
                           {`−${formatCount(row()?.deleted ?? 0)}`}
                         </Text>
                       </If>
-                      <Text style={{ fontSize: 11, color: row()?.statusColor }}>
+                      <Text style={{ fontSize: fontSizes.caption, color: row()?.statusColor }}>
                         {gitMark(row()?.status)}
                       </Text>
                     </View>

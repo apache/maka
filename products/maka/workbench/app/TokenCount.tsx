@@ -28,7 +28,7 @@ export function TokenCount(props: {
   label?: string;
   prefix?: string;
   format?: (count: string) => string;
-  style?: typeof bodyTextStyle & { color?: string };
+  style?: { fontSize?: number; lineHeight?: number; color?: string };
 }) {
   const exact = signal(false);
   const interactive = () => formatCompactCount(props.value) !== formatCount(props.value);

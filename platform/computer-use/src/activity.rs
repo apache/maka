@@ -44,9 +44,7 @@ pub(crate) fn command(command: &Command, bound_target: Option<&str>) -> Text {
     type Label = fn(BuiltinLocale) -> &'static str;
     let (label, target): (Label, Option<&str>) = match command {
         Command::NativeComputer { .. } => (copy::use_native_computer, None),
-        Command::Documentation | Command::ReadDocumentation { .. } => {
-            (copy::read_instructions, None)
-        }
+        Command::ReadDocumentation { .. } => (copy::read_instructions, None),
         Command::StartAudioRecording { .. } => (copy::start_audio_recording, None),
         Command::StopAudioRecording => (copy::stop_audio_recording, None),
         Command::ConfigureCursor { .. } => (copy::configure_cursor, None),

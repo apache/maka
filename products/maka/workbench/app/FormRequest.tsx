@@ -36,6 +36,7 @@ import {
   inputBorderRadius,
   inputTextStyle,
   lineWidth,
+  fontWeights,
 } from './ui';
 
 type Change = Partial<FormDraft>;
@@ -91,7 +92,7 @@ export function FormRequest(props: {
       <View style={{ gap: 4 }}>
         <Text
           style={[
-            { ...bodyTextStyle, color: C.secondary, fontWeight: '500' },
+            { ...bodyTextStyle, color: C.secondary, fontWeight: fontWeights.medium },
             { userSelect: 'text' },
           ]}
         >
@@ -128,7 +129,7 @@ export function FormRequest(props: {
             <View style={{ gap: 8, paddingTop: 16, borderTopWidth: 1, borderTopColor: C.line }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                  <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: '600' }}>
+                  <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
                     {field().label}
                   </Text>
                   <Text style={{ ...captionTextStyle, color: C.muted }}>

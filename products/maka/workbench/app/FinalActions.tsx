@@ -44,6 +44,8 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   textTooltip,
+  fontSizes,
+  menuDetailTextStyle,
 } from './ui';
 
 type Target = {
@@ -76,11 +78,11 @@ export function FinalActions(props: {
   compact?: boolean;
   /** Quotes this reply or its selected passage into the current conversation's draft. */
   quote?(quote: QuoteRef): boolean;
+  /** Quotes a selected passage and focuses its inline comment editor. */
+  comment?(quote: QuoteRef): boolean;
   /** Asks a side question beside this reply. */
   side?: {
     ask(row: Row, passage: string | null): void;
-    /** Keeps a passage to ask about together with others. */
-    gather(row: Row, passage: string): void;
   };
 }) {
   const host = useHost();
@@ -163,22 +165,7 @@ export function FinalActions(props: {
         return () => askBeside(passage);
       },
     });
-  if (props.side)
-    props.menu?.add({
-      kind: 'sideQuote',
-      label: () => tr('Quote for a side question'),
-      busy: () => false,
-      action: () => {
-        if (target() === null) return null;
-        const passage = props.selection?.current() ?? null;
-        return passage
-          ? () => {
-              props.side?.gather(props.row(), passage);
-              props.selection?.clear();
-            }
-          : null;
-      },
-    });
+
   if (props.fork)
     props.menu?.add({
       kind: 'fork',
@@ -208,6 +195,7 @@ export function FinalActions(props: {
         menu={props.menu}
         selection={props.selection}
         quote={props.quote}
+        comment={props.comment}
       />
     ) : null;
   if (props.compact)
@@ -284,21 +272,21 @@ export function FinalActions(props: {
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}>
+              <Text style={{ color: C.muted, ...menuDetailTextStyle }}>
                 {replyDetails(props.row()) ||
                   tr(reportedUsage() ? 'Turn usage' : 'Main model usage')}
               </Text>
             </Button>
           }
         >
-          <Text style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}>
+          <Text style={{ color: C.muted, ...menuDetailTextStyle }}>
             {replyDetails(props.row()) || tr('Duration and token usage were not recorded.')}
           </Text>
         </If>
         <If when={reportedUsage()}>
           <ExecutorTokenCounts
             usage={reportedUsage()!}
-            style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}
+            style={{ color: C.muted, ...menuDetailTextStyle }}
           />
         </If>
       </View>

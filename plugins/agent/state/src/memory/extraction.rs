@@ -495,6 +495,7 @@ mod tests {
             label: None,
             text: "quoted material".repeat(6000),
             source: None,
+            note: None,
         }]);
         let blob = crate::store::ContentBlob::json(&RunInput::Message {
             content,

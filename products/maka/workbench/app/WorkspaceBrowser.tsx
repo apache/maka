@@ -18,7 +18,16 @@
  */
 
 import { LoadingIndicator, SidebarListSkeleton } from './Loading';
-import { radius, SidebarTitleRow, textTooltip } from './ui';
+import {
+  radius,
+  SidebarTitleRow,
+  textTooltip,
+  fontSizes,
+  fontWeights,
+  sectionHeaderTextStyle,
+  bodyTextStyle,
+  menuDetailTextStyle,
+} from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { message, renderText } from './text';
 import { toast } from './toastStore';
@@ -54,7 +63,6 @@ import {
   controlDisabledStyle,
   floatingStyle,
   isDark,
-  menuDetailTextStyle,
   quietFocusStyle,
 } from './ui';
 import { Icon } from './Icon';
@@ -164,13 +172,6 @@ const guideInset = 10;
 const nestInset = 16;
 // 16pt folderOpen icon + 8pt gap inside a project group row.
 const projectIndent = 24;
-// Unified 14pt rail section heading (semibold secondary vs 14pt medium primary rows).
-const sectionHeaderTextStyle = () => ({
-  fontSize: 14,
-  lineHeight: 20,
-  fontWeight: '600' as const,
-  color: C.secondary,
-});
 // The line runs on past a row, or bends into the last one of its family.
 function GuideLine(props: { last(): boolean; height(): number; offset?: () => number }) {
   return (
@@ -269,7 +270,7 @@ function ConversationSortSwitch(props: {
                 style={[
                   {
                     ...menuDetailTextStyle,
-                    fontWeight: '500',
+                    fontWeight: fontWeights.medium,
                     color: selected() ? C.text : C.secondary,
                   },
                   { numberOfLines: 1 },
@@ -296,9 +297,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const navIcon = () => (platform.idiom === 'terminal' ? C.secondary : C.muted);
   const navText = () => (platform.idiom === 'terminal' ? C.text : C.secondary);
   const selectedNavText = (selected: boolean) => ({
-    fontSize: 14,
+    fontSize: fontSizes.body,
     color: selected && platform.idiom !== 'terminal' ? C.text : navText(),
-    fontWeight: selected && platform.idiom !== 'terminal' ? ('500' as const) : undefined,
+    fontWeight: selected && platform.idiom !== 'terminal' ? fontWeights.medium : undefined,
   });
   const botSelected = () =>
     props.botSession?.() != null && props.selected() === props.botSession?.();
@@ -773,7 +774,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           }}
         >
           <Image src={logo} style={[{ width: 24, height: 24 }, { objectFit: 'contain' }]} />
-          <Text style={{ color: C.text, fontSize: 14, lineHeight: 24, fontWeight: '600', flex: 1 }}>
+          <Text
+            style={{ color: C.text, ...bodyTextStyle, fontWeight: fontWeights.medium, flex: 1 }}
+          >
             Maka
           </Text>
         </View>
@@ -810,7 +813,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           disabledStyle={controlDisabledStyle}
         >
           <Icon name="squarePen" color={navIcon()} />
-          <Text style={{ color: navText(), fontSize: 14 }}>{tr('New conversation')}</Text>
+          <Text style={{ color: navText(), fontSize: fontSizes.body }}>
+            {tr('New conversation')}
+          </Text>
         </Button>
         <If when={platform.idiom === 'terminal'}>
           <Button
@@ -825,7 +830,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             focusStyle={{ backgroundColor: C.pressed }}
           >
             <Icon name="folder" color={C.secondary} />
-            <Text style={[{ color: C.secondary, flex: 1, fontSize: 13 }, { numberOfLines: 1 }]}>
+            <Text
+              style={[
+                { color: C.secondary, flex: 1, fontSize: fontSizes.secondary },
+                { numberOfLines: 1 },
+              ]}
+            >
               {scopeLabel()}
             </Text>
             <Icon name="down" color={C.secondary} />
@@ -856,12 +866,22 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           <If
             when={platform.idiom === 'terminal'}
             else={
-              <Text style={[{ color: navText(), flex: 1, fontSize: 14 }, { numberOfLines: 1 }]}>
+              <Text
+                style={[
+                  { color: navText(), flex: 1, fontSize: fontSizes.body },
+                  { numberOfLines: 1 },
+                ]}
+              >
                 {tr('Search conversations')}
               </Text>
             }
           >
-            <Text style={[{ color: C.muted, flex: 1, fontSize: 13 }, { numberOfLines: 1 }]}>
+            <Text
+              style={[
+                { color: C.muted, flex: 1, fontSize: fontSizes.secondary },
+                { numberOfLines: 1 },
+              ]}
+            >
               {tr('Search titles and messages…')}
             </Text>
           </If>
@@ -926,7 +946,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 >
                   <Text
                     style={[
-                      { color: navText(), fontSize: 13, flex: 1, minWidth: 0 },
+                      { color: navText(), fontSize: fontSizes.secondary, flex: 1, minWidth: 0 },
                       { numberOfLines: 1 },
                     ]}
                   >
@@ -989,7 +1009,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             disabledStyle={controlDisabledStyle}
           >
             <Icon name="activity" color={navIcon()} />
-            <Text style={{ color: navText(), flex: 1, fontSize: 14 }}>{tr('Automations')}</Text>
+            <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.body }}>
+              {tr('Automations')}
+            </Text>
           </Button>
         </If>
         <If when={showRoomsNav()}>
@@ -1011,7 +1033,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             disabledStyle={controlDisabledStyle}
           >
             <Icon name="rooms" color={navIcon()} />
-            <Text style={{ color: navText(), flex: 1, fontSize: 14 }}>{tr('Rooms')}</Text>
+            <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.body }}>
+              {tr('Rooms')}
+            </Text>
           </Button>
         </If>
         <If when={platform.idiom === 'terminal' && browser.filter() !== 'archived'}>
@@ -1073,15 +1097,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 focusStyle={controlFocusStyle()}
               >
                 <Icon name="mosaic" color={C.muted} />
-                <Text style={{ color: C.muted, flex: 1, fontSize: 14 }}>{tr('More features')}</Text>
+                <Text style={{ color: C.muted, flex: 1, fontSize: fontSizes.body }}>
+                  {tr('More features')}
+                </Text>
               </Button>
             }
           >
             <Text
               style={{
-                ...captionTextStyle,
-                color: C.muted,
-                fontWeight: '500',
+                ...sectionHeaderTextStyle(),
                 paddingHorizontal: 8,
                 paddingVertical: 6,
               }}
@@ -1110,7 +1134,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     disabledStyle={controlDisabledStyle}
                   >
                     <Icon name={item().icon} color={C.muted} />
-                    <Text style={[{ color: C.text, flex: 1, fontSize: 14 }, { numberOfLines: 1 }]}>
+                    <Text
+                      style={[
+                        { color: C.text, flex: 1, fontSize: fontSizes.body },
+                        { numberOfLines: 1 },
+                      ]}
+                    >
                       {item().label}
                     </Text>
                   </Button>
@@ -1232,7 +1261,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           focusStyle={controlFocusStyle()}
         >
           <Icon name="back" color={C.secondary} />
-          <Text style={{ color: C.text, fontWeight: '600' }}>{tr('Archived')}</Text>
+          <Text style={{ color: C.text, fontWeight: fontWeights.medium }}>{tr('Archived')}</Text>
         </Button>
       </If>
       <If when={platform.idiom !== 'terminal'}>
@@ -1611,9 +1640,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         style={[
                           projectRow()
                             ? {
-                                fontSize: 14,
+                                fontSize: fontSizes.body,
                                 lineHeight: 20,
-                                fontWeight: '500',
+                                fontWeight: fontWeights.medium,
                                 color: C.text,
                                 flex: 1,
                                 minWidth: 0,
@@ -1925,7 +1954,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       }
                                     : {
                                         color: C.text,
-                                        fontWeight: current() ? '500' : undefined,
+                                        fontWeight: current() ? fontWeights.medium : undefined,
                                         flex: 1,
                                       },
                                   { numberOfLines: 1 },
@@ -1939,7 +1968,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                     {
                                       ...captionTextStyle,
                                       color: C.accentText,
-                                      fontWeight: '500',
+                                      fontWeight: fontWeights.medium,
                                       flexShrink: 0,
                                     },
                                     { numberOfLines: 1 },
@@ -1968,7 +1997,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             <If when={platform.idiom === 'terminal'}>
                               <Text
                                 style={[
-                                  { color: C.muted, fontSize: 12, lineHeight: 16 },
+                                  { color: C.muted, ...menuDetailTextStyle },
                                   { numberOfLines: 1 },
                                 ]}
                               >

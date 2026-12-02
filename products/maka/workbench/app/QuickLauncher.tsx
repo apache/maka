@@ -117,6 +117,9 @@ import {
   menuSeparatorStyle,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  secondaryTextStyle,
 } from './ui';
 
 const MAX_HEIGHT = 560;
@@ -280,8 +283,8 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
           <Each of={props.value?.fields ?? []} key={(f: QuickPreview['fields'][number]) => f.label}>
             {(field) => (
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
-                <Text style={{ fontSize: 12, color: C.muted }}>{field().label}</Text>
-                <Text style={{ fontSize: 12, color: C.text }}>{field().value}</Text>
+                <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{field().label}</Text>
+                <Text style={{ fontSize: fontSizes.small, color: C.text }}>{field().value}</Text>
               </View>
             )}
           </Each>
@@ -333,7 +336,13 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
         </Button>
         <Text
           style={[
-            { ...bodyTextStyle, flex: 1, minWidth: 0, fontWeight: '600', color: C.text },
+            {
+              ...bodyTextStyle,
+              flex: 1,
+              minWidth: 0,
+              fontWeight: fontWeights.semibold,
+              color: C.text,
+            },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
           ]}
         >
@@ -347,7 +356,7 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
             style={{ paddingVertical: 4, paddingHorizontal: 10, borderRadius: radius(6) }}
             hoverStyle={controlHoverStyle()}
           >
-            <Text style={{ fontSize: 13, lineHeight: 18, color: C.accentText }}>
+            <Text style={{ fontSize: fontSizes.secondary, lineHeight: 18, color: C.accentText }}>
               {action()!.label}
             </Text>
           </Button>
@@ -453,8 +462,9 @@ export function Launcher(props: {
       }),
   );
   const input = signal<InputRef | undefined>(undefined);
+  const syncedValue = signal<string | null>(null);
   const refocus = () => input()?.focus();
-  // Entering or leaving a tool redraws the bar around the query, which takes the keyboard away.
+  // A tool can be entered from a result row while the query does not have focus.
   effect(() => {
     props.scope();
     untracked(refocus);
@@ -899,9 +909,7 @@ export function Launcher(props: {
     <View style={frameStyle()}>
       <If
         when={props.page() === null}
-        else={
-          <QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />
-        }
+        else={<QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />}
       >
         <View style={quickBarStyle}>
           <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
@@ -911,8 +919,7 @@ export function Launcher(props: {
             <View style={{ height: 24, marginTop: 8, justifyContent: 'center' }}>
               <Text
                 style={{
-                  fontSize: 13,
-                  lineHeight: 20,
+                  ...secondaryTextStyle,
                   paddingHorizontal: 8,
                   borderRadius: radius(6),
                   backgroundColor: C.raised,
@@ -923,60 +930,61 @@ export function Launcher(props: {
               </Text>
             </View>
           </If>
-          {/* A new field per tool: a field keeps the placeholder it was made with. */}
-          <Each of={[props.scope()?.key ?? '']} key={(key: string) => key}>
-            {() => (
-              <Input
-                ref={input.set}
-                onLayout={() => {
-                  if (!returningFromSettings) return;
-                  returningFromSettings = false;
-                  popup.focus();
-                  refocus();
-                }}
-                submitBehavior="submit"
-                autoFocus
-                accessibilityLabel={placeholder()}
-                placeholder={placeholder()}
-                value={query()}
-                onSelectionChange={({ start, end }) => voiceRange.set({ start, end })}
-                onCompositionChange={(event) => {
-                  composing.set(event.composing);
-                  if (event.composing) cancelVoice();
-                }}
-                onChange={({ value }) => {
-                  if (value !== query()) cancelVoice();
-                  if (menuOpen()) setMenu(false);
-                  cursor = { index: -1, draft: '', text: '' };
-                  failure.set(null);
-                  if (!props.scope()) {
-                    const prefix = /^\s*(\S+)\s([\s\S]*)$/u.exec(value);
-                    if (prefix) {
-                      const word = prefix[1]!.toLowerCase();
-                      const searchable = entries().filter(({ entry }) => !entry.run);
-                      const row =
-                        searchable.find((row) => row.alias === word) ??
-                        searchable.find(
-                          (row) => entryMatch(word, undefined, row.entry.keywords) !== null,
-                        );
-                      if (row) {
-                        props.enter(row.item, prefix[2]!);
-                        return;
-                      }
+          <Input
+            ref={input.set}
+            onLayout={() => {
+              if (!returningFromSettings) return;
+              returningFromSettings = false;
+              popup.focus();
+              refocus();
+            }}
+            submitBehavior="submit"
+            autoFocus
+            accessibilityLabel={placeholder()}
+            placeholder={placeholder()}
+            value={syncedValue() ?? query()}
+            onSelectionChange={({ start, end }) => voiceRange.set({ start, end })}
+            onCompositionChange={(event) => {
+              composing.set(event.composing);
+              if (event.composing) cancelVoice();
+            }}
+            onChange={({ value }) => {
+              if (value !== query()) cancelVoice();
+              if (menuOpen()) setMenu(false);
+              cursor = { index: -1, draft: '', text: '' };
+              failure.set(null);
+              if (!props.scope()) {
+                const prefix = /^\s*(\S+)\s([\s\S]*)$/u.exec(value);
+                if (prefix) {
+                  const word = prefix[1]!.toLowerCase();
+                  const searchable = entries().filter(({ entry }) => !entry.run);
+                  const row =
+                    searchable.find((row) => row.alias === word) ??
+                    searchable.find(
+                      (row) => entryMatch(word, undefined, row.entry.keywords) !== null,
+                    );
+                  if (row) {
+                    const rest = prefix[2]!;
+                    if (rest === query()) {
+                      // Reusing the native field leaves `value` on screen if `query` stays equal.
+                      syncedValue.set(value);
+                      syncedValue.set(null);
                     }
+                    props.enter(row.item, rest);
+                    return;
                   }
-                  selection.set(null);
-                  query.set(value);
-                }}
-                onSubmit={() => {
-                  if (confirm() || composing()) return;
-                  if (voice.phase() !== 'idle') useVoice();
-                  else activate();
-                }}
-                style={{ ...quickInputStyle(), flex: 1, minWidth: 0, marginTop: 8 }}
-              />
-            )}
-          </Each>
+                }
+              }
+              selection.set(null);
+              query.set(value);
+            }}
+            onSubmit={() => {
+              if (confirm() || composing()) return;
+              if (voice.phase() !== 'idle') useVoice();
+              else activate();
+            }}
+            style={{ ...quickInputStyle(), flex: 1, minWidth: 0, marginTop: 8 }}
+          />
           <If when={voiceAvailable()}>
             <Button
               accessibilityLabel={voiceLabel()}
@@ -998,7 +1006,9 @@ export function Launcher(props: {
                 color={voice.phase() === 'recording' ? C.danger : C.secondary}
               />
               <If when={voice.phase() !== 'idle'}>
-                <Text style={{ color: C.secondary, fontSize: 12 }}>{voiceLabel()}</Text>
+                <Text style={{ color: C.secondary, fontSize: fontSizes.small }}>
+                  {voiceLabel()}
+                </Text>
               </If>
             </Button>
           </If>
@@ -1010,7 +1020,7 @@ export function Launcher(props: {
               onPress={() => conversationCommands()?.askQuestion?.(query().trim())}
               style={{ height: QUICK_BAR_SLOT, justifyContent: 'center', paddingHorizontal: 8 }}
             >
-              <Text style={{ color: C.secondary, fontSize: 12 }}>
+              <Text style={{ color: C.secondary, fontSize: fontSizes.small }}>
                 {keymap.label('mod+enter')} {tr('Quick question')}
               </Text>
             </Button>
@@ -1143,7 +1153,7 @@ export function Launcher(props: {
                     accessibilityLabel={tr('Launcher actions')}
                     style={{ paddingHorizontal: 8, justifyContent: 'center', height: 28 }}
                   >
-                    <Text style={{ color: C.secondary, fontSize: 12 }}>
+                    <Text style={{ color: C.secondary, fontSize: fontSizes.small }}>
                       {tr('Launcher actions')} {keymap.label('mod+k')}
                     </Text>
                   </Button>
@@ -1166,7 +1176,8 @@ export function Launcher(props: {
                     }}
                     onCompositionChange={({ composing }) => actionComposing.set(composing)}
                     onSubmit={() => {
-                      if (!actionComposing()) selectAction(visibleActions()[activeAction()]?.action);
+                      if (!actionComposing())
+                        selectAction(visibleActions()[activeAction()]?.action);
                     }}
                     style={{
                       ...inputTextStyle,
@@ -1247,7 +1258,7 @@ function QuickEditor(props: { editor: QuickTextEditor; back(): void }) {
     <View style={[frameStyle(), { height: 380, padding: 14, gap: 10 }]}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
         <SettingsButton label={tr('Back')} onPress={props.back} />
-        <Text style={{ color: C.text, fontSize: 16 }}>{props.editor.title}</Text>
+        <Text style={{ color: C.text, fontSize: fontSizes.title }}>{props.editor.title}</Text>
       </View>
       <SettingsEditor
         autoFocus

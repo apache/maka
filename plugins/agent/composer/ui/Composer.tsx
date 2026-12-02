@@ -18,6 +18,10 @@
  */
 
 import {
+  actionFocusStyle,
+  displayTextStyle,
+  fontSizes,
+  fontWeights,
   lineWidth,
   radius,
   raisedShadow,
@@ -84,7 +88,7 @@ import {
 import { createComposerPaste } from '../../../../products/maka/workbench/app/composerPaste';
 import { SkillInput } from '../../../../products/maka/workbench/app/SkillInput';
 import type { ComposerEditor } from '../../../../products/maka/workbench/app/ComposerEditor';
-import { MakaMark } from '../../../../products/maka/workbench/app/QuickBar';
+import { HeroMark } from '../../../../products/maka/workbench/app/QuickBar';
 import logo from '../../../../products/maka/workbench/app/assets/maka.png';
 
 let nextComposerToastOwner = 1;
@@ -458,13 +462,13 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       }
       style={{
         ...composerIconSlot,
-        backgroundColor: C.accent,
+        backgroundColor: C.action,
         borderRadius: composerIconSlot.height / 2,
         ...raisedShadow(),
       }}
-      hoverStyle={{ backgroundColor: C.accentHover }}
-      focusStyle={{ backgroundColor: C.accentHover }}
-      activeStyle={{ backgroundColor: C.accent }}
+      hoverStyle={{ backgroundColor: C.actionHover }}
+      focusStyle={actionFocusStyle()}
+      activeStyle={{ backgroundColor: C.action }}
       disabledStyle={{ backgroundColor: C.pressed }}
     >
       <If
@@ -473,7 +477,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           <Icon
             name={stopPrimary() ? 'stop' : continuationSource() !== null ? 'play' : 'send'}
             size={composerToolbarIconSize}
-            color={primaryDisabled() ? C.muted : C.onAccent}
+            color={primaryDisabled() ? C.muted : C.onAction}
           />
         }
       >
@@ -580,11 +584,11 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           {/* The completion menu opens over the greeting: it steps aside rather than show cut. */}
           <View
             style={{
-              flexDirection: 'row',
+              flexDirection: platform.idiom === 'terminal' ? 'row' : 'column',
               flexWrap: 'wrap',
               alignItems: 'center',
               justifyContent: 'center',
-              gap: 12,
+              gap: platform.idiom === 'terminal' ? 12 : compact() ? 12 : 20,
               paddingVertical: compact() ? 8 : 16,
               ...(platform.idiom === 'terminal'
                 ? {}
@@ -599,16 +603,20 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
               {platform.idiom === 'terminal' ? (
                 <Image src={logo} style={[{ width: 32, height: 32 }, { objectFit: 'contain' }]} />
               ) : (
-                <MakaMark size={compact() ? 20 : 26} />
+                <HeroMark size={compact() ? 36 : 56} />
               )}
             </If>
             <Text
-              style={{
-                color: C.text,
-                fontSize: compact() ? 20 : 26,
-                lineHeight: 32,
-                fontWeight: '500',
-              }}
+              style={
+                platform.idiom === 'terminal'
+                  ? { color: C.text, fontSize: 26, lineHeight: 32, fontWeight: fontWeights.medium }
+                  : {
+                      ...displayTextStyle,
+                      ...(compact() ? { fontSize: fontSizes.heading, lineHeight: 28 } : {}),
+                      color: C.text,
+                      textAlign: 'center',
+                    }
+              }
             >
               {tr('Make something remarkable.')}
             </Text>
@@ -637,7 +645,9 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                 hoverStyle={{ backgroundColor: C.card }}
                 focusStyle={{ backgroundColor: C.raised }}
               >
-                <Text style={{ color: C.muted, fontSize: 13 }}>{tr('Connections & models')}</Text>
+                <Text style={{ color: C.muted, fontSize: fontSizes.secondary }}>
+                  {tr('Connections & models')}
+                </Text>
               </Button>
             </View>
           </If>
@@ -651,22 +661,22 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 8,
-                backgroundColor: C.accent,
+                backgroundColor: C.action,
               }}
-              hoverStyle={{ backgroundColor: C.accentHover }}
-              focusStyle={{ backgroundColor: C.accentHover }}
+              hoverStyle={{ backgroundColor: C.actionHover }}
+              focusStyle={actionFocusStyle()}
             >
               <Text
                 style={{
-                  color: C.onAccent,
-                  fontSize: 13,
-                  fontWeight: '600',
+                  color: C.onAction,
+                  fontSize: fontSizes.secondary,
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 {tr('Add a model connection')}
               </Text>
             </Button>
-            <Text style={{ color: C.muted, fontSize: 13, textAlign: 'center' }}>
+            <Text style={{ color: C.muted, fontSize: fontSizes.secondary, textAlign: 'center' }}>
               {tr(
                 'Conversations need a model. Add a connection with your API key or account first.',
               )}
@@ -848,7 +858,13 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                   >
                     <If when={owner !== null}>
                       <DraftAttachments draft={owner!.attachments} preview={owner!.previewImage} />
-                      <DraftQuotes owner={owner!} focusEditor={focusEditor} />
+                      <DraftQuotes
+                        owner={owner!}
+                        focusEditor={focusEditor}
+                        send={() => {
+                          if (!listening()) completion.submit(owner!, { text: owner!.draft() });
+                        }}
+                      />
                     </If>
                     <If when={local !== null}>
                       <StagedAttachments
@@ -1258,12 +1274,17 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         <If when={platform.idiom === 'terminal'}>
           <View style={{ minHeight: 24, paddingTop: 8 }}>
             <If when={props.session()?.connected() && warning()}>
-              <Text style={{ color: C.warning, fontSize: 12, lineHeight: 16 }}>{warning()}</Text>
+              <Text style={{ color: C.warning, ...menuDetailTextStyle }}>{warning()}</Text>
             </If>
           </View>
         </If>
         <If when={platform.idiom === 'terminal' && props.session()?.metrics()}>
-          <Text style={[{ color: C.muted, fontSize: 12, paddingTop: 4 }, { numberOfLines: 1 }]}>
+          <Text
+            style={[
+              { color: C.muted, fontSize: fontSizes.small, paddingTop: 4 },
+              { numberOfLines: 1 },
+            ]}
+          >
             {props.session()?.metrics()}
           </Text>
         </If>

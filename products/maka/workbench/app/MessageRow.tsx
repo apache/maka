@@ -19,7 +19,7 @@
 
 import { messageDateTime, messageTime, tr } from './locale';
 import { CompactionDivider, NoteDivider } from './CompactionDivider';
-import { cleanup, Clipboard, computed, inputAction, signal, Text, View } from 'nsh';
+import { cleanup, Clipboard, computed, effect, inputAction, signal, Text, View } from 'nsh';
 import type { JSX, Signal } from 'nsh';
 import { platform, reduceMotion } from 'nsh';
 import { ContextMenu, MenuItem, TextView } from 'nsh/base';
@@ -45,6 +45,8 @@ import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './Compac
 import { replyDetails, replyMetrics } from './replyDetails';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
 import {
+  durations,
+  easeOut,
   chatBodyTextStyle,
   C,
   captionTextStyle,
@@ -61,6 +63,8 @@ import {
   secondaryTextStyle,
   textTooltip,
   raisedShadow,
+  fontSizes,
+  menuDetailTextStyle,
 } from './ui';
 import { HistoryAttachments } from './Attachments';
 import type { ToolActivity } from './toolActivity';
@@ -68,6 +72,7 @@ import { ToolCard } from './ToolCard';
 import { MessageQuotes } from './MessageQuotes';
 import { MessageCopy, readOriginal, type OriginalMessage } from './MessageCopy';
 import { MessageQuote } from './MessageQuote';
+import { SelectionToolbar } from './SelectionToolbar';
 import type { ImagePreview } from './ImageThumbnail';
 import type { InlineEdit } from './MessageEdit';
 import { LoadingIndicator, ThinkingPeek } from './Loading';
@@ -201,6 +206,9 @@ export function MessageRow({
   sideMarks,
   openSide,
   quoteMessage,
+  commentMessage,
+  askSelection,
+  scrollTick,
   editMessage,
   messageEditor,
   failureActions,
@@ -244,6 +252,12 @@ export function MessageRow({
   openSide?(sessionId: string): void;
   /** Quotes a user message or its selected passage into the current draft. */
   quoteMessage?(quote: QuoteRef): boolean;
+  /** Quotes a selected passage and focuses its inline comment editor. */
+  commentMessage?(quote: QuoteRef): boolean;
+  /** Starts a side question from a selected passage of an assistant reply. */
+  askSelection?(row: Row, passage: string): boolean | void;
+  /** Monotonic counter bumped when the transcript scrolls, dismissing stale floating overlays. */
+  scrollTick?(): number;
   /** An action on a user message, beside its copy button. */
   editMessage?(row: () => Row, ownerKey: () => string, menu?: MessageMenu): JSX.Element;
   /** What takes a user message's place while `viewState.edit` holds an edit of it. */
@@ -546,6 +560,16 @@ export function MessageRow({
         // the keyboard focus is in them; its context menu has the same commands.
         const menu = platform.idiom === 'terminal' || compact() ? undefined : createMessageMenu();
         const selection = createMessageSelection();
+        if (scrollTick) {
+          let lastTick = scrollTick();
+          effect(() => {
+            const nextTick = scrollTick();
+            if (nextTick !== lastTick) {
+              lastTick = nextTick;
+              selection.dismissFloating();
+            }
+          });
+        }
         const revealed = menu && 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100';
         const toggleSource = () =>
           inputAction(setSourceMode, { sessionId, key: rowKey(row()), value: !sourceMode() });
@@ -637,9 +661,13 @@ export function MessageRow({
                             else={(() => {
                               const plain = (
                                 <View
+                                  ref={(node) => selection.bindArea('plain', node)}
                                   selectable
-                                  onSelectionChange={(event: { text: string }) =>
-                                    selection.set(event.text, 'plain')
+                                  onSelectionChange={(event) =>
+                                    selection.set(event.text, 'plain', {
+                                      pageBounds: event.pageBounds,
+                                      dragging: event.dragging,
+                                    })
                                   }
                                 >
                                   <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
@@ -670,9 +698,13 @@ export function MessageRow({
                         {(() => {
                           const sourceBody = (
                             <View
+                              ref={(node) => selection.bindArea('source', node)}
                               selectable
-                              onSelectionChange={(event: { text: string }) =>
-                                selection.set(event.text, 'source')
+                              onSelectionChange={(event) =>
+                                selection.set(event.text, 'source', {
+                                  pageBounds: event.pageBounds,
+                                  dragging: event.dragging,
+                                })
                               }
                             >
                               <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
@@ -895,7 +927,7 @@ export function MessageRow({
                     <View
                       class={
                         highlighted && !reduceMotion()
-                          ? 'transition-colors duration-300'
+                          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
                           : undefined
                       }
                       style={{
@@ -969,7 +1001,7 @@ export function MessageRow({
                                 )
                               : undefined
                           }
-                          style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}
+                          style={{ color: C.muted, ...menuDetailTextStyle }}
                         >
                           {timestamp()}
                         </Text>
@@ -997,6 +1029,7 @@ export function MessageRow({
                                 menu={menu}
                                 selection={selection}
                                 quote={quoteMessage!}
+                                comment={commentMessage}
                               />
                             </If>
                           </>
@@ -1011,6 +1044,48 @@ export function MessageRow({
               >
                 {messageEditor?.(row, () => rowKey(row()))}
               </If>
+            </If>
+            <If
+              when={
+                row().field === 'body' &&
+                row().position !== undefined &&
+                (row().role === 'user' ||
+                  (row().role === 'assistant' &&
+                    (row().finalOutput || row().position!.kind !== 'live')))
+              }
+            >
+              <SelectionToolbar
+                selection={selection}
+                onQuote={
+                  quoteMessage
+                    ? (passage) => {
+                        const current = row();
+                        return quoteMessage({
+                          text: passage,
+                          ...(current.messageId ? { sourceMessageId: current.messageId } : {}),
+                          ...(current.turnId ? { sourceTurnId: current.turnId } : {}),
+                        });
+                      }
+                    : undefined
+                }
+                onComment={
+                  commentMessage
+                    ? (passage) => {
+                        const current = row();
+                        return commentMessage({
+                          text: passage,
+                          ...(current.messageId ? { sourceMessageId: current.messageId } : {}),
+                          ...(current.turnId ? { sourceTurnId: current.turnId } : {}),
+                        });
+                      }
+                    : undefined
+                }
+                onAsk={
+                  askSelection && row().role === 'assistant'
+                    ? (passage) => askSelection(row(), passage)
+                    : undefined
+                }
+              />
             </If>
           </View>
         );

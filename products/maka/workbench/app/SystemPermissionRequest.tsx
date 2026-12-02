@@ -19,7 +19,7 @@
 import { cleanup, effect, signal, Text, View } from 'nsh';
 import { tr } from './locale';
 import { errorText, renderText } from './text';
-import { bodyTextStyle, C } from './ui';
+import { bodyTextStyle, C, fontWeights } from './ui';
 import { useHost } from './host';
 import { computerPermissionClient } from './computerPermissionClient';
 import { ComputerPermissionSetup } from './ComputerPermissionSetup';
@@ -77,7 +77,7 @@ export function SystemPermissionRequest(props: {
       }
     >
       <View class="gap-3">
-        <Text style={{ ...bodyTextStyle, fontWeight: '600', color: C.text }}>
+        <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
           {tr('permissionSetup.waiting')}
         </Text>
         <Text style={{ ...bodyTextStyle, color: C.secondary }}>

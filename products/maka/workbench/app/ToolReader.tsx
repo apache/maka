@@ -31,6 +31,7 @@ import {
   isDark,
   quietFocusStyle,
   radius,
+  fontWeights,
 } from './ui';
 import { Icon } from './Icon';
 import { codePieces, foldCodeLines } from './codePieces';
@@ -654,7 +655,7 @@ function Sections(props: {
                   >
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.secondary, fontWeight: '500' },
+                        { ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium },
                         { userSelect: 'none' },
                       ]}
                     >

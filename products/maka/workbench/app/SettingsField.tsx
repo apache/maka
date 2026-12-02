@@ -21,7 +21,17 @@ import { Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import { windowSize } from 'nsh';
 import { draftFieldFocus } from './SettingsPage';
-import { C, compact, inputBorderRadius, inputTextStyle, lineWidth, raisedShadow } from './ui';
+import {
+  C,
+  compact,
+  inputBorderRadius,
+  inputTextStyle,
+  lineWidth,
+  raisedShadow,
+  fontSizes,
+  fontWeights,
+  menuDetailTextStyle,
+} from './ui';
 
 type SettingsInputProps = {
   label: string;
@@ -81,7 +91,15 @@ export function SettingsField(
   const focus = draftFieldFocus(() => !props.readonly && !props.disabled);
   return (
     <View style={{ gap: 8 }}>
-      <Text style={{ color: C.secondary, fontSize: 13, fontWeight: '500' }}>{props.label}</Text>
+      <Text
+        style={{
+          color: C.secondary,
+          fontSize: fontSizes.secondary,
+          fontWeight: fontWeights.medium,
+        }}
+      >
+        {props.label}
+      </Text>
       <Input
         {...focus}
         accessibilityLabel={props.label}
@@ -105,10 +123,10 @@ export function SettingsField(
         focusStyle={{ borderColor: C.accent }}
       />
       <If when={props.error}>
-        <Text style={{ color: C.danger, fontSize: 12, lineHeight: 16 }}>{props.error}</Text>
+        <Text style={{ color: C.danger, ...menuDetailTextStyle }}>{props.error}</Text>
       </If>
       <If when={props.hint}>
-        <Text style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}>{props.hint}</Text>
+        <Text style={{ color: C.muted, ...menuDetailTextStyle }}>{props.hint}</Text>
       </If>
     </View>
   );

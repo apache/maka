@@ -339,6 +339,10 @@ export type RuntimeProtocol =
  */
 export type CaptureTime = number;
 /**
+ * Non-empty user comment attached to a quoted excerpt.
+ */
+export type QuoteNote = string;
+/**
  * Hierarchical, stable source keys. Display aliases never become data identities.
  */
 export type InstanceId = string[];
@@ -5295,6 +5299,7 @@ export interface QuoteRef {
   label?: string | null;
   sourceTurnId?: string | null;
   source?: SessionQuoteSource | null;
+  note?: QuoteNote | null;
 }
 /**
  * Display provenance of an immutable excerpt, never authority to read its source.
@@ -8989,6 +8994,14 @@ export interface HistoryQuote {
   text: string;
   label?: string | null;
   truncated: boolean;
+  note?: HistoryNote | null;
+}
+/**
+ * Bounded display preview of a user comment attached to a quote.
+ */
+export interface HistoryNote {
+  text: string;
+  truncated?: boolean;
 }
 /**
  * Duration of a successfully adopted context checkpoint, in recorded milliseconds.

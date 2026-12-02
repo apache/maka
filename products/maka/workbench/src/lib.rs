@@ -421,6 +421,43 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_composer_annotates_quote_inline_and_sends_without_typed_text() {
+        let mut app = fixture("stage-quotes.tsx");
+        app.wait_for("text:First selected passage").unwrap();
+        app.press("role:button[Comment] >> nth=0").unwrap();
+        app.wait_for("label:Comment on quote").unwrap();
+        app.type_text("label:Comment on quote", "Tighten this invariant")
+            .unwrap();
+        app.press("role:button[Send message]").unwrap();
+        app.wait_for(
+            "text:Sent First selected passage [Tighten this invariant], Second selected passage",
+        )
+        .unwrap();
+        assert!(!app.screen().matches("role:button[Remove quote]").unwrap());
+    }
+
+    #[test]
+    fn fullscreen_composer_reverts_rejected_quote_note_and_gates_ask_beside() {
+        let mut app = fixture("stage-quotes.tsx");
+        app.wait_for("text:First selected passage").unwrap();
+        // Without a fork anchor, Ask beside stays hidden; once an anchor exists, it appears.
+        assert!(!app.screen().matches("role:button[Ask beside]").unwrap());
+        app.press("role:button[Toggle ask beside]").unwrap();
+        app.wait_for("role:button[Ask beside]").unwrap();
+
+        // Rejected note edits (e.g. restore union cap) revert the focused input immediately.
+        app.press("role:button[Toggle reject notes]").unwrap();
+        app.press("role:button[Comment] >> nth=0").unwrap();
+        app.wait_for("label:Comment on quote").unwrap();
+        app.type_text("label:Comment on quote", "Rejected text")
+            .unwrap();
+        assert_eq!(
+            app.screen().input_text("label:Comment on quote").unwrap(),
+            Some("")
+        );
+    }
+
+    #[test]
     fn turn_usage_shows_coverage_for_each_partially_reported_field() {
         let mut app = headless_fixture(
             "tests/fixtures/turn-usage.tsx",
@@ -2871,6 +2908,67 @@ mod tests {
         assert!(app.screen().selected("label:Open Alpha Two Alpha").unwrap());
         app.press_key("x").unwrap();
         assert_eq!(app.screen().input_text(input).unwrap(), Some("Alphax"));
+    }
+
+    #[test]
+    fn launcher_keeps_the_search_field_and_updates_its_hint_when_switching_tools() {
+        use std::{
+            collections::HashMap,
+            sync::{Arc, Mutex},
+        };
+
+        let mut app = fixture("quick-settings.tsx");
+        app.set_viewport(Size::new(px(680.0), px(650.0))).unwrap();
+        let hints = Arc::new(Mutex::new(HashMap::new()));
+        let seen = hints.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let nsh_core::MountItem::Input { id, config } = item {
+                    seen.lock().unwrap().insert(*id, config.placeholder.clone());
+                }
+            }
+        });
+        app.press_key("f8").unwrap();
+        let home = "label:Search tools or ask Maka";
+        let input = app.screen().id(home).unwrap();
+        for tool in ["Alpha", "Beta"] {
+            app.press_key("mod+a").unwrap();
+            app.press_key("backspace").unwrap();
+            app.type_text(home, tool).unwrap();
+            app.press_key("down").unwrap();
+            let row = format!("label:Open {tool} Two {tool}");
+            assert!(app.screen().selected(&row).unwrap());
+            app.press_key("enter").unwrap();
+            let hint = format!("Search {tool} Two");
+            let entered = format!("label:{hint}");
+            app.wait_for(&entered).unwrap();
+            assert_eq!(app.screen().id(&entered).unwrap(), input);
+            assert_eq!(hints.lock().unwrap().get(&input), Some(&hint));
+            assert_eq!(app.screen().input_text(&entered).unwrap(), Some(""));
+            app.press_key("x").unwrap();
+            assert_eq!(app.screen().input_text(&entered).unwrap(), Some("x"));
+            app.press_key("escape").unwrap();
+            assert_eq!(app.screen().id(home).unwrap(), input);
+            assert_eq!(
+                hints.lock().unwrap().get(&input).map(String::as_str),
+                Some("Search tools or ask Maka")
+            );
+            assert_eq!(app.screen().input_text(home).unwrap(), Some(tool));
+            assert!(app.screen().selected(&row).unwrap());
+        }
+        // A pasted/single-edit prefix into an empty query keeps rest === query() (""),
+        // so reusing the input must still clear the native field text.
+        app.press_key("mod+a").unwrap();
+        app.press_key("backspace").unwrap();
+        assert_eq!(app.screen().input_text(home).unwrap(), Some(""));
+        app.paste(home, &nsh_core::PasteEvent::new("One ")).unwrap();
+        let scoped = "label:Search Alpha One";
+        app.wait_for(scoped).unwrap();
+        assert_eq!(app.screen().id(scoped).unwrap(), input);
+        assert_eq!(app.screen().input_text(scoped).unwrap(), Some(""));
+        app.press_key("escape").unwrap();
+        assert_eq!(app.screen().id(home).unwrap(), input);
+        assert_eq!(app.screen().input_text(home).unwrap(), Some(""));
     }
 
     #[test]

@@ -24,7 +24,15 @@ import { Button } from 'nsh/base';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr, type MessageKey } from './locale';
-import { C, composerIconSlot, textTooltip } from './ui';
+import {
+  actionFocusStyle,
+  C,
+  composerIconSlot,
+  quietFocusStyle,
+  quietHoverStyle,
+  textTooltip,
+  fontSizes,
+} from './ui';
 import type { ComposerEditor } from './ComposerEditor';
 import { dictateIntoDraft, speechEndpoint } from './composerDictation';
 
@@ -322,10 +330,18 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
       style={{
         ...composerIconSlot,
         borderRadius: composerIconSlot.height / 2,
-        backgroundColor: name === 'close' ? undefined : name === 'send' ? C.text : C.pressed,
+        backgroundColor: name === 'close' ? undefined : name === 'send' ? C.action : C.pressed,
       }}
+      hoverStyle={
+        name === 'send'
+          ? { backgroundColor: C.actionHover }
+          : name === 'close'
+            ? quietHoverStyle()
+            : { backgroundColor: C.raised }
+      }
+      focusStyle={name === 'send' ? actionFocusStyle() : quietFocusStyle()}
     >
-      <Icon name={name} color={name === 'send' ? C.surface : C.secondary} size={15} />
+      <Icon name={name} color={name === 'send' ? C.onAction : C.secondary} size={15} />
     </Button>
   );
   return (
@@ -343,16 +359,16 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
         <If when={s.phase() === 'recording'}>
           <View
             testID="recording-dot"
-            style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: '#e66c68' }}
+            style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: C.danger }}
           />
         </If>
         <If when={s.phase() === 'upload' || s.phase() === 'starting'}>
           <LoadingIndicator size={14} label={label()} />
         </If>
       </View>
-      <Text style={{ fontSize: 13, color: C.secondary }}>{label()}</Text>
+      <Text style={{ fontSize: fontSizes.secondary, color: C.secondary }}>{label()}</Text>
       <If when={s.phase() === 'recording' || s.phase() === 'paused'}>
-        <Text style={{ fontSize: 12, color: C.muted }}>{seconds()}</Text>
+        <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{seconds()}</Text>
         <View
           style={{
             flexDirection: 'row',
@@ -384,7 +400,7 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
             flex: 1,
             minWidth: 0,
             color: C.muted,
-            fontSize: 12,
+            fontSize: fontSizes.small,
             numberOfLines: 1,
             textOverflow: 'ellipsis',
           }}

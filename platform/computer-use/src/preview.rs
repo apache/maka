@@ -112,7 +112,7 @@ pub enum PresentationResult {
     },
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewKind {
     App,
@@ -280,6 +280,15 @@ impl PreviewRegistry {
     ) {
         let mut state = self.state.lock().unwrap();
         if state.closed || !state.epochs.contains_key(&epoch) {
+            return;
+        }
+        if let Some(last) = state.entries.last()
+            && last.epoch == epoch
+            && last.key == key
+            && last.target.kind == kind
+            && last.target.label == label
+            && capture.same_source(last.capture.as_ref())
+        {
             return;
         }
         let previous = state

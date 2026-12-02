@@ -72,6 +72,7 @@ import {
   radius,
   shortcut,
   textTooltip,
+  fontWeights,
 } from '../../../../products/maka/workbench/app/ui';
 import { WorkspaceFiles } from '../../../../products/maka/workbench/app/WorkspaceFiles';
 import type { Resources, StageSectionTab } from './resources';
@@ -308,7 +309,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                           {
                             ...captionTextStyle,
                             color: selected() ? C.text : C.secondary,
-                            fontWeight: selected() ? '500' : undefined,
+                            fontWeight: selected() ? fontWeights.medium : undefined,
                             flexShrink: 1,
                             minWidth: 0,
                           },
@@ -403,7 +404,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                           {
                             ...captionTextStyle,
                             color: selected() ? C.text : C.secondary,
-                            fontWeight: selected() ? '500' : undefined,
+                            fontWeight: selected() ? fontWeights.medium : undefined,
                             flexShrink: 1,
                             minWidth: 0,
                           },
@@ -524,7 +525,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             focusStyle={quietFocusStyle()}
           >
             <Icon name="minimize" size={13} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '500' }}>
+            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
               {tr('Exit fullscreen')}
             </Text>
           </Button>
@@ -595,7 +596,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               style={{
                 ...captionTextStyle,
                 color: personal() ? C.text : C.secondary,
-                fontWeight: personal() ? '500' : undefined,
+                fontWeight: personal() ? fontWeights.medium : undefined,
               }}
             >
               {tr('Terminal')}
@@ -623,7 +624,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               style={{
                 ...captionTextStyle,
                 color: agent() ? C.text : C.secondary,
-                fontWeight: agent() ? '500' : undefined,
+                fontWeight: agent() ? fontWeights.medium : undefined,
               }}
             >
               Agent
@@ -636,7 +637,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                 style={{
                   ...captionTextStyle,
                   color: C.accentText,
-                  fontWeight: '600',
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 {resources.runningAgentTerminals().length}
@@ -801,7 +802,7 @@ function OriginalImage(props: {
   });
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-      <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: '500' }}>
+      <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium }}>
         {tr('Image preview')}
       </Text>
       <If

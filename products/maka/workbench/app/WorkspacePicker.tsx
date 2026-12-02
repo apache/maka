@@ -17,7 +17,14 @@
  * under the License.
  */
 
-import { textTooltip } from './ui';
+import {
+  actionFocusStyle,
+  textTooltip,
+  fontSizes,
+  fontWeights,
+  captionTextStyle,
+  menuDetailTextStyle,
+} from './ui';
 import { createText, errorText, message, UiError } from './text';
 import { tr } from './locale';
 import { batch, cleanup, computed, effect, inputAction, signal, Text, View, List } from 'nsh';
@@ -319,17 +326,17 @@ export function WorkspacePicker(props: {
               else={
                 <View style={{ gap: 8, padding: 12 }}>
                   <If when={awaitingRoots()}>
-                    <Text style={{ color: C.muted, fontSize: 13, lineHeight: 16 }}>
+                    <Text style={{ color: C.muted, ...captionTextStyle }}>
                       {tr('Locations saved. Waiting for the Host to apply them…')}
                     </Text>
                   </If>
                   <If when={loading() && !awaitingRoots()}>
-                    <Text style={{ color: C.muted, fontSize: 13, lineHeight: 16 }}>
+                    <Text style={{ color: C.muted, ...captionTextStyle }}>
                       {tr('Loading folders…')}
                     </Text>
                   </If>
                   <If when={!awaitingRoots() && !loading() && !error() && !matches().length}>
-                    <Text style={{ color: C.muted, fontSize: 13, lineHeight: 16 }}>
+                    <Text style={{ color: C.muted, ...captionTextStyle }}>
                       {query()
                         ? tr('No matching folders.')
                         : read.trail.length
@@ -389,9 +396,9 @@ export function WorkspacePicker(props: {
                   style={{
                     flex: 1,
                     color: C.text,
-                    fontSize: 18,
+                    fontSize: fontSizes.title,
                     lineHeight: 24,
-                    fontWeight: '600',
+                    fontWeight: fontWeights.semibold,
                   }}
                 >
                   {props.purpose === 'project' ? tr('Add project') : tr('Choose workspace')}
@@ -427,7 +434,9 @@ export function WorkspacePicker(props: {
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name="back" color={C.secondary} />
-                  <Text style={{ color: C.secondary, fontSize: 13 }}>{tr('Parent')}</Text>
+                  <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>
+                    {tr('Parent')}
+                  </Text>
                 </Button>
                 <Button
                   disabled={!read.trail.length}
@@ -439,7 +448,9 @@ export function WorkspacePicker(props: {
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name="folder" color={C.secondary} />
-                  <Text style={{ color: C.secondary, fontSize: 13 }}>{tr('Locations')}</Text>
+                  <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>
+                    {tr('Locations')}
+                  </Text>
                 </Button>
                 <Button
                   accessibilityLabel={tr('Manage workspace locations')}
@@ -453,7 +464,7 @@ export function WorkspacePicker(props: {
                   focusStyle={controlFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
-                  <Text style={{ color: C.accentText, fontSize: 13 }}>
+                  <Text style={{ color: C.accentText, fontSize: fontSizes.secondary }}>
                     {tr('Manage locations')}
                   </Text>
                 </Button>
@@ -474,7 +485,7 @@ export function WorkspacePicker(props: {
                     disabledStyle={controlDisabledStyle}
                   >
                     <Icon name="folder" color={C.accentText} />
-                    <Text style={{ color: C.accentText, fontSize: 13 }}>
+                    <Text style={{ color: C.accentText, fontSize: fontSizes.secondary }}>
                       {picking() ? tr('Opening folder…') : tr('Choose folder…')}
                     </Text>
                   </Button>
@@ -520,7 +531,7 @@ export function WorkspacePicker(props: {
                     backgroundColor: C.background,
                     borderRadius: inputBorderRadius(),
                     paddingHorizontal: 12,
-                    fontSize: 14,
+                    fontSize: fontSizes.body,
                   }}
                 />
               </View>
@@ -534,17 +545,14 @@ export function WorkspacePicker(props: {
                 header={() => (
                   <View style={{ gap: 4, paddingHorizontal: 16, paddingBottom: 12 }}>
                     <Text
-                      style={{ color: C.text, fontSize: 13, lineHeight: 16, fontWeight: '600' }}
+                      style={{ color: C.text, ...captionTextStyle, fontWeight: fontWeights.medium }}
                     >
                       {read.trail.length
                         ? tr('Folder · {name}', { name: read.trail.at(-1)!.name })
                         : tr('Workspace locations')}
                     </Text>
                     <Text
-                      style={[
-                        { color: C.muted, fontSize: 12, lineHeight: 16 },
-                        { userSelect: 'text' },
-                      ]}
+                      style={[{ color: C.muted, ...menuDetailTextStyle }, { userSelect: 'text' }]}
                     >
                       {currentDirectory(read)?.path ??
                         read.trail.at(-1)?.path ??
@@ -599,7 +607,12 @@ export function WorkspacePicker(props: {
                     disabledStyle={controlDisabledStyle}
                   >
                     <Icon name="folder" color={C.muted} />
-                    <Text style={[{ flex: 1, color: C.text, fontSize: 13 }, { numberOfLines: 1 }]}>
+                    <Text
+                      style={[
+                        { flex: 1, color: C.text, fontSize: fontSizes.secondary },
+                        { numberOfLines: 1 },
+                      ]}
+                    >
                       {entry().name}
                     </Text>
                     <Icon name="right" color={C.muted} />
@@ -637,17 +650,16 @@ export function WorkspacePicker(props: {
                         })
                       : undefined
                   }
-                  style={{ ...controlStyle(), backgroundColor: C.accent }}
-                  hoverStyle={{ backgroundColor: C.accentHover }}
-                  focusStyle={{ backgroundColor: C.accentHover }}
+                  style={{ ...controlStyle(), backgroundColor: C.action }}
+                  hoverStyle={{ backgroundColor: C.actionHover }}
+                  focusStyle={actionFocusStyle()}
                   disabledStyle={{ ...controlDisabledStyle, backgroundColor: C.pressed }}
                 >
                   <Text
                     style={{
-                      color: currentDirectory(read) && !error() ? C.onAccent : C.muted,
-                      fontSize: 13,
-                      lineHeight: 16,
-                      fontWeight: '600',
+                      color: currentDirectory(read) && !error() ? C.onAction : C.muted,
+                      ...captionTextStyle,
+                      fontWeight: fontWeights.medium,
                     }}
                   >
                     {props.purpose === 'project' ? tr('Add project') : tr('Use this folder')}

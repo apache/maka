@@ -17,7 +17,11 @@
  * under the License.
  */
 
-import type { AgentAttachmentImageRead, AgentToolImageRead } from './generated/runtime.js';
+import type {
+  AgentAttachmentImageRead,
+  AgentToolImageRead,
+  QuoteRef,
+} from './generated/runtime.js';
 import { defineUiViewContract } from './workbench.js';
 
 export interface WorkspaceFocusTarget {
@@ -88,7 +92,10 @@ export interface WorkspaceViewInput {
   sessions(): readonly string[];
   blocked(): boolean;
   directory(sessionId: string): string | undefined;
-  prompt?(sessionId: string, input: { text: string; mode: 'insert' | 'send' }): boolean;
+  prompt?(
+    sessionId: string,
+    input: { text?: string; quotes?: QuoteRef[]; mode: 'insert' | 'send' },
+  ): boolean;
   readonly surface: 'pane' | 'overlays';
   readonly docked: boolean;
   report(reason: unknown): void;

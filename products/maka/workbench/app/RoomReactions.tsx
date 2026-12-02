@@ -54,6 +54,8 @@ import { tr } from './locale';
 import { roomAvatarColor, roomAvatarInitial } from './roomMessage';
 import { motionEnabled, popupMotionProps, ROOM_SPRING } from './roomMotion';
 import {
+  durations,
+  easeOut,
   C,
   captionTextStyle,
   controlFocusStyle,
@@ -63,6 +65,9 @@ import {
   menuRowStyle,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  sectionHeaderTextStyle,
 } from './ui';
 
 const RECENT_KEY = 'maka.room.reactions.recent';
@@ -171,7 +176,7 @@ export function RoomReactionBurst(props: { emoji: string; onDone(): void }) {
 
   effect(() => {
     let alive = true;
-    void p.timing(1, { duration: 420, easing: Easing.out(Easing.cubic) }).then(() => {
+    void p.timing(1, { duration: 420, easing: Easing.bezier(...easeOut) }).then(() => {
       if (alive) props.onDone();
     });
     cleanup(() => {
@@ -369,7 +374,7 @@ export function RoomEmojiPickerPopover(props: {
       margin={10}
       popupClass={
         motionEnabled()
-          ? 'transition-all duration-150 ease-[cubic-bezier(0.18,0.82,0.24,1)]'
+          ? `transition-all duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
           : undefined
       }
       {...popupMotionProps('up')}
@@ -419,11 +424,11 @@ export function RoomEmojiPickerPopover(props: {
           borderRadius: radius(8),
           backgroundColor: C.surface,
         }}
-        searchStyle={{ flex: 1, fontSize: 13, color: C.text }}
+        searchStyle={{ flex: 1, fontSize: fontSizes.secondary, color: C.text }}
         listStyle={{ flex: 1, marginTop: 4 }}
         rowStyle={{ paddingHorizontal: 8 }}
         groupStyle={{ paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}
-        itemClass={`size-9 items-center justify-center rounded-md text-[20px] transition-colors duration-100 motion-reduce:transition-none hover:bg-[${C.raised}] focus:bg-[${C.raised}] active:scale-90`}
+        itemClass={`size-9 items-center justify-center rounded-md text-[20px] transition-colors duration-${durations.fast} motion-reduce:transition-none hover:bg-[${C.raised}] focus:bg-[${C.raised}] active:scale-90`}
         searchPrefix={<Icon name="search" size={13} color={C.muted} />}
         searchSuffix={
           <Button
@@ -438,7 +443,7 @@ export function RoomEmojiPickerPopover(props: {
             }}
             hoverStyle={{ backgroundColor: C.raised }}
           >
-            <Text style={{ fontSize: 14 }}>
+            <Text style={{ fontSize: fontSizes.body }}>
               {SKIN_TONES.find((t) => t.tone === tone())?.hand ?? '✋'}
             </Text>
           </Button>
@@ -474,7 +479,7 @@ export function RoomEmojiPickerPopover(props: {
                   }}
                   hoverStyle={{ backgroundColor: C.surface }}
                 >
-                  <Text style={{ fontSize: 14 }}>{g().glyph}</Text>
+                  <Text style={{ fontSize: fontSizes.body }}>{g().glyph}</Text>
                 </Button>
               )}
             </Each>
@@ -500,7 +505,7 @@ export function RoomEmojiPickerPopover(props: {
             >
               {(entry) => (
                 <>
-                  <Text style={{ fontSize: 18 }}>{entry().emoji}</Text>
+                  <Text style={{ fontSize: fontSizes.title }}>{entry().emoji}</Text>
                   <Text
                     style={[
                       { ...captionTextStyle, color: C.secondary, flex: 1 },
@@ -519,9 +524,7 @@ export function RoomEmojiPickerPopover(props: {
             <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No emoji found')}</Text>
           </View>
         }
-        renderGroup={(g: EmojiGroup) => (
-          <Text style={{ fontSize: 11, fontWeight: '600', color: C.muted }}>{g.label}</Text>
-        )}
+        renderGroup={(g: EmojiGroup) => <Text style={sectionHeaderTextStyle()}>{g.label}</Text>}
       />
     </Popover>
   );
@@ -573,7 +576,11 @@ export function RoomQuickReactBar(props: {
                   recordRecentReaction(emoji());
                   props.onReact(emoji());
                 }}
-                class={motionEnabled() ? 'transition-transform duration-120 ease-out' : undefined}
+                class={
+                  motionEnabled()
+                    ? `transition-transform duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
+                    : undefined
+                }
                 style={{
                   width: 24,
                   height: 24,
@@ -592,7 +599,7 @@ export function RoomQuickReactBar(props: {
                 activeStyle={motionEnabled() ? { transform: [{ scale: 0.9 }] } : undefined}
                 focusStyle={controlFocusStyle()}
               >
-                <Text style={{ fontSize: 13 }}>{emoji()}</Text>
+                <Text style={{ fontSize: fontSizes.secondary }}>{emoji()}</Text>
               </Button>
             }
           >
@@ -696,7 +703,7 @@ function MiniActorAvatar(props: {
       <Text
         style={{
           fontSize: Math.max(8, Math.round(size * 0.6)),
-          fontWeight: '600',
+          fontWeight: fontWeights.semibold,
           color: '#FFFFFF',
         }}
       >
@@ -760,7 +767,7 @@ function RoomReactionPill(props: {
       if (motionEnabled()) {
         scale.stop();
         scale.set(0.92);
-        void scale.timing(1, { duration: 110, easing: Easing.out(Easing.quad) });
+        void scale.timing(1, { duration: durations.fast, easing: Easing.bezier(...easeOut) });
       }
     } else if (nextCount > prevCount && nextMine === prevMine) {
       // Passive remote reaction from an Agent or another client: gentle spring pop without particle burst.
@@ -769,7 +776,7 @@ function RoomReactionPill(props: {
     if (nextCount !== prevCount && nextCount >= 3 && motionEnabled()) {
       countSlide.stop();
       countSlide.set(nextCount > prevCount ? 6 : -6);
-      void countSlide.timing(0, { duration: 140, easing: Easing.out(Easing.quad) });
+      void countSlide.timing(0, { duration: durations.fast, easing: Easing.bezier(...easeOut) });
     }
     prevMine = nextMine;
     prevCount = nextCount;
@@ -820,7 +827,7 @@ function RoomReactionPill(props: {
       >
         <Text
           style={{
-            fontSize: 13,
+            fontSize: fontSizes.secondary,
             transform: [
               {
                 rotate: tilt.interpolate({
@@ -839,8 +846,8 @@ function RoomReactionPill(props: {
             <View style={{ overflow: 'hidden', height: 15, justifyContent: 'center' }}>
               <Text
                 style={{
-                  fontSize: 11.5,
-                  fontWeight: mine() ? '600' : '500',
+                  fontSize: fontSizes.small,
+                  fontWeight: fontWeights.medium,
                   color: mine() ? C.accentText : C.secondary,
                   transform: [{ translateY: countSlide }],
                 }}
@@ -877,7 +884,7 @@ function RoomReactionPill(props: {
       margin={8}
       popupClass={
         motionEnabled()
-          ? 'transition-all duration-150 ease-[cubic-bezier(0.18,0.82,0.24,1)]'
+          ? `transition-all duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
           : undefined
       }
       {...popupMotionProps('up')}
@@ -891,7 +898,7 @@ function RoomReactionPill(props: {
       trigger={pillButton}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-        <Text style={{ fontSize: 18 }}>{props.reaction().emoji}</Text>
+        <Text style={{ fontSize: fontSizes.title }}>{props.reaction().emoji}</Text>
         <Text style={{ ...captionTextStyle, color: C.muted }}>{String(count())}</Text>
       </View>
       <View style={{ gap: 4 }}>

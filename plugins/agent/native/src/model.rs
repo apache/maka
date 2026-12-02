@@ -492,7 +492,6 @@ impl Source {
             options: model.provider_options,
             context: Some(request_context),
             main_output_limit: model.main_output_limit,
-            supports_vision: capabilities.vision.unwrap_or(false),
             revision: self.revision.clone(),
         })
     }

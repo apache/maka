@@ -110,7 +110,6 @@ pub enum Command {
     NativeComputer {
         call: NativeComputerCall,
     },
-    Documentation,
     ReadDocumentation {
         name: String,
     },
@@ -440,7 +439,7 @@ impl BrowserEvaluateOptions {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeliveryMode {
     #[default]
@@ -517,6 +516,20 @@ pub struct CreateTabOptions {
 pub enum Position {
     Element(u64),
     Point(#[serde(deserialize_with = "deserialize_numbers")] [f64; 2]),
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DragOptions {
+    #[serde(default, rename = "deliveryMode")]
+    pub delivery_mode: DeliveryMode,
+    #[serde(default)]
+    pub button: Option<MouseButton>,
+    #[serde(default)]
+    pub modifier: Vec<String>,
+    #[serde(default, rename = "durationMs")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub steps: Option<u64>,
 }
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -618,6 +631,8 @@ pub enum Action {
         from: [f64; 2],
         #[serde(deserialize_with = "deserialize_numbers")]
         to: [f64; 2],
+        #[serde(default)]
+        options: DragOptions,
     },
     Scroll {
         target: Position,
@@ -816,5 +831,40 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn drag_action_supports_optional_drag_options() {
+        let bare: Action =
+            serde_json::from_str(r#"{"kind":"drag","from":[10,20],"to":[30,40]}"#).unwrap();
+        match bare {
+            Action::Drag { from, to, options } => {
+                assert_eq!(from, [10.0, 20.0]);
+                assert_eq!(to, [30.0, 40.0]);
+                assert_eq!(options.delivery_mode, DeliveryMode::Background);
+                assert!(options.button.is_none());
+                assert!(options.modifier.is_empty());
+                assert!(options.duration_ms.is_none());
+                assert!(options.steps.is_none());
+            }
+            _ => panic!("expected drag action"),
+        }
+
+        let fg: Action = serde_json::from_str(
+            r#"{"kind":"drag","from":[10.5,20.5],"to":[300,400],"options":{"deliveryMode":"foreground","button":"left","modifier":["shift"],"durationMs":250,"steps":12}}"#,
+        )
+        .unwrap();
+        match fg {
+            Action::Drag { from, to, options } => {
+                assert_eq!(from, [10.5, 20.5]);
+                assert_eq!(to, [300.0, 400.0]);
+                assert_eq!(options.delivery_mode, DeliveryMode::Foreground);
+                assert!(matches!(options.button, Some(MouseButton::Left)));
+                assert_eq!(options.modifier, vec!["shift"]);
+                assert_eq!(options.duration_ms, Some(250));
+                assert_eq!(options.steps, Some(12));
+            }
+            _ => panic!("expected drag action"),
+        }
     }
 }

@@ -18,6 +18,7 @@
  */
 
 use super::{InventoryClient, append, invalid, names, normalize, rows, strip_suffix};
+use crate::catalog::token_limit;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use maka_agent_facts::configuration::ModelCapabilities;
 use maka_agent_facts::configuration::ModelInfo;
@@ -215,11 +216,4 @@ async fn fetch_pages(
         }
         token = Some(next.clone());
     }
-}
-
-fn token_limit(value: Option<&Value>) -> Option<u64> {
-    value?
-        .as_f64()
-        .filter(|n| (1.0..=9_007_199_254_740_991.0).contains(n) && n.fract() == 0.0)
-        .map(|n| n as u64)
 }

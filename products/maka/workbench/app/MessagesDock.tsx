@@ -59,7 +59,10 @@ function hasContent(edit: Editing): boolean {
 
 function quotePreview(quotes: Review['quotes']): string {
   return quotes
-    .map(({ text }) => (text.length > 240 ? text.slice(0, 240) + '…' : text))
+    .map(({ text, note }) => {
+      const excerpt = text.length > 240 ? text.slice(0, 240) + '…' : text;
+      return note ? `> ${excerpt}\n${note}` : excerpt;
+    })
     .join('\n\n');
 }
 const actionStyle = () =>

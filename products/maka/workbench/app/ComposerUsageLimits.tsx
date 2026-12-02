@@ -31,6 +31,8 @@ import {
   floatingStyle,
   menuDetailTextStyle,
   textTooltip,
+  fontSizes,
+  fontWeights,
 } from './ui';
 import {
   usageLabel,
@@ -155,9 +157,7 @@ function ComposerUsagePopover(props: {
                 cx.stroke();
               }}
             />
-            <Text
-              style={[{ fontSize: 12, lineHeight: 16, color: toneColor() }, { numberOfLines: 1 }]}
-            >
+            <Text style={[{ ...menuDetailTextStyle, color: toneColor() }, { numberOfLines: 1 }]}>
               {`${windowSummary()?.remainingPercent ?? 0}%`}
             </Text>
           </If>
@@ -181,9 +181,7 @@ function ComposerUsagePopover(props: {
                 }}
               />
             </View>
-            <Text
-              style={[{ fontSize: 12, lineHeight: 16, color: toneColor() }, { numberOfLines: 1 }]}
-            >
+            <Text style={[{ ...menuDetailTextStyle, color: toneColor() }, { numberOfLines: 1 }]}>
               {windowWideText()}
             </Text>
           </If>
@@ -200,7 +198,7 @@ function ComposerUsagePopover(props: {
             flexShrink: 0,
           }}
         >
-          <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: '600', color: C.text }}>
+          <Text style={{ ...menuDetailTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
             {props.sourceName()}
           </Text>
           <If when={props.refreshFailed()}>

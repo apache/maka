@@ -41,7 +41,7 @@ import { appIcons, supportsAppIcon } from './appIcons';
 import { initializeAppearance } from './appearance';
 import { initializeComposerToolbar } from './composerToolbar';
 import { initializeSidebarPreferences } from './sidebarPreferences';
-import { C, controlFocusStyle, controlHoverStyle, controlStyle, lineWidth } from './ui';
+import { C, controlFocusStyle, controlHoverStyle, controlStyle, lineWidth, fontSizes } from './ui';
 import { LOADING_DELAY_MS, LoadingState } from './Loading';
 import { nativeDesktop } from './nativeDesktop';
 
@@ -126,7 +126,7 @@ function Bootstrap() {
             <BrandBootState />
           </If>
           <If when={plugins.runtime.updateError() !== null || plugins.runtime.ready()}>
-            <Text style={{ fontSize: 14, lineHeight: 20, color: C.secondary }}>
+            <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.secondary }}>
               {plugins.runtime.updateError() !== null
                 ? renderText(
                     errorText(

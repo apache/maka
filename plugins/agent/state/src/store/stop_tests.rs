@@ -146,7 +146,7 @@ async fn committed_agent_changes_wake_only_their_session() {
     assert!(pin!(changes[1].changed()).poll(&mut context).is_pending());
 }
 
-pub(super) async fn open(base: &Path, initialize: bool) -> (RootStore, Store) {
+pub(crate) async fn open(base: &Path, initialize: bool) -> (RootStore, Store) {
     open_through(base, initialize, i64::MAX).await
 }
 

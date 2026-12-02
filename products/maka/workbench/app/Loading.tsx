@@ -30,6 +30,7 @@ import {
   View,
   type JSX,
   type ViewRef,
+  Easing,
 } from 'nsh';
 import { appearance } from './appearance';
 import { delayed } from './delayed';
@@ -44,7 +45,7 @@ import {
   strokeAt,
   thoughtTail,
 } from './thinkingMark';
-import { C, captionTextStyle } from './ui';
+import { durations, easeOut, C, captionTextStyle } from './ui';
 import { Icon } from './Icon';
 
 export function LoadingIndicator(props: { label?: string; size?: number; color?: string }) {
@@ -435,10 +436,10 @@ export function FadingText(props: {
     leaving.set(current);
     // What follows the title glides to where the new one ends. Only that: an
     // animation of the whole turn would also delay the list following its end.
-    root?.animateLayout({ type: 'easeInEaseOut', duration: 200 });
+    root?.animateLayout({ type: 'bezier', bezier: [...easeOut], duration: durations.base });
     const mine = ++change;
     mix.set(0);
-    void mix.timing(1, { duration: 240, easing: 'easeOut' }).then(() => {
+    void mix.timing(1, { duration: durations.base, easing: Easing.bezier(...easeOut) }).then(() => {
       if (mine === change) leaving.set(null);
     });
   });
@@ -582,7 +583,8 @@ const PEEK_LINES = 3;
  */
 export function ThinkingPeek(props: { text(): string; inset?: number }) {
   const shown = createAnimatedValue(reduceMotion() ? 1 : 0);
-  if (!reduceMotion()) void shown.timing(1, { duration: 220 });
+  if (!reduceMotion())
+    void shown.timing(1, { duration: durations.base, easing: Easing.bezier(...easeOut) });
   // New lines push the text up; it slides there instead of jumping.
   const pushed = createAnimatedValue(0);
   let height = 0;
@@ -634,7 +636,12 @@ export function ThinkingPeek(props: { text(): string; inset?: number }) {
           const reach = Math.max(reached(), Math.min(height, window));
           if (reach !== reached()) {
             // Only the window and what it pushes: the list keeps following at once.
-            if (!reduceMotion()) frame?.animateLayout({ type: 'easeInEaseOut', duration: 200 });
+            if (!reduceMotion())
+              frame?.animateLayout({
+                type: 'bezier',
+                bezier: [...easeOut],
+                duration: durations.base,
+              });
             reached.set(reach);
           }
           overflowing.set(over > 0);
@@ -646,7 +653,7 @@ export function ThinkingPeek(props: { text(): string; inset?: number }) {
           const moved = over - before;
           if (moved <= 0 || moved > window || reduceMotion()) return;
           pushed.set(moved);
-          void pushed.timing(0, { duration: 260, easing: 'easeOut' });
+          void pushed.timing(0, { duration: durations.slow, easing: Easing.bezier(...easeOut) });
         }}
       >
         <Text

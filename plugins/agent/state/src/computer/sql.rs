@@ -486,7 +486,10 @@ fn fold(c: &Connection, sequence: i64, view: &RunView, fact: &Fact) -> Result<()
                     sequence
                 ],
             )?;
-            c.execute("INSERT INTO agent_computer_activities VALUES(?,?,?,?) ON CONFLICT(run,target) DO UPDATE SET operation=excluded.operation,sequence=excluded.sequence",params![view.run.to_string(),json(&s.activity.target)?,s.activity.operation_id,sequence])?;
+            // Keep an already-authorized activity pinned so subsequent SubjectObserved
+            // facts before their AppAuthorized commit never flicker the app out of
+            // ComputerApps (which otherwise unmounts/remounts the ComposerDetails shelf).
+            c.execute("INSERT INTO agent_computer_activities VALUES(?,?,?,?) ON CONFLICT(run,target) DO UPDATE SET operation=excluded.operation,sequence=excluded.sequence WHERE NOT EXISTS(SELECT 1 FROM agent_computer_authorizations auth WHERE auth.run=agent_computer_activities.run AND auth.operation=agent_computer_activities.operation)",params![view.run.to_string(),json(&s.activity.target)?,s.activity.operation_id,sequence])?;
         }
         Fact::AppStopRequested { source_operation } => {
             let s = subject_for_run(c, view.run, source_operation)?;
@@ -508,6 +511,16 @@ fn fold(c: &Connection, sequence: i64, view: &RunView, fact: &Fact) -> Result<()
             request,
             basis,
         } => {
+            let s = subject_for_run(c, view.run, source_operation)?;
+            c.execute(
+                "INSERT INTO agent_computer_activities VALUES(?,?,?,?) ON CONFLICT(run,target) DO UPDATE SET operation=excluded.operation WHERE NOT EXISTS(SELECT 1 FROM agent_computer_authorizations auth WHERE auth.run=agent_computer_activities.run AND auth.operation=agent_computer_activities.operation)",
+                params![
+                    view.run.to_string(),
+                    json(&s.activity.target)?,
+                    source_operation,
+                    sequence
+                ],
+            )?;
             c.execute(
                 "INSERT OR IGNORE INTO agent_computer_authorizations VALUES(?,?,?,?)",
                 params![

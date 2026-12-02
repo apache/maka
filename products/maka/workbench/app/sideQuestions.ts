@@ -18,8 +18,7 @@
  */
 
 import type { AgentSession, HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
-import { signal } from 'nsh';
-import { sameHistoryRow, type Row } from './history';
+import { sameHistoryRow } from './history';
 import { tr } from './locale';
 
 /** A side question to underline in the reply it was asked beside. */
@@ -70,40 +69,3 @@ export function sideQuestionsAt<T extends Pick<AgentSession, 'branch'>>(
     })
     .reverse();
 }
-
-/** A passage of a reply, kept to ask about together with others. */
-export type GatheredPassage = { position: HistoryRowAddress; turnId?: string; text: string };
-
-const maxGathered = 8;
-const gathered = signal<ReadonlyMap<string, readonly GatheredPassage[]>>(new Map());
-
-export const gatheredPassages = (sessionId: string) => gathered().get(sessionId) ?? [];
-
-function setGathered(sessionId: string, passages: readonly GatheredPassage[]) {
-  const next = new Map(gathered());
-  if (passages.length > 0) next.set(sessionId, passages);
-  else next.delete(sessionId);
-  gathered.set(next);
-}
-
-/** False when the passage is already gathered or eight are. */
-export function gatherPassage(sessionId: string, passage: GatheredPassage) {
-  const current = gatheredPassages(sessionId);
-  if (
-    current.length >= maxGathered ||
-    current.some(
-      (old) => sameHistoryRow(old.position, passage.position) && old.text === passage.text,
-    )
-  )
-    return false;
-  setGathered(sessionId, [...current, passage]);
-  return true;
-}
-
-export const dropGathered = (sessionId: string, index: number) =>
-  setGathered(
-    sessionId,
-    gatheredPassages(sessionId).filter((_, at) => at !== index),
-  );
-
-export const clearGathered = (sessionId: string) => setGathered(sessionId, []);

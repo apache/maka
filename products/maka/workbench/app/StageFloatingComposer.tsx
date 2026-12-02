@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { signal, Text, View, windowSize, type JSX } from 'nsh';
+import { effect, signal, Text, View, windowSize, type JSX } from 'nsh';
 import { Button, Input } from 'nsh/base';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
@@ -26,18 +26,20 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import { toast } from './toastStore';
 import {
+  actionFocusStyle,
   bodyTextStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
-  floatingShadow,
+  floatingElevation,
   lineWidth,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
   textTooltip,
+  fontWeights,
 } from './ui';
 
 const MAX_INPUT_HEIGHT = 88;
@@ -57,6 +59,9 @@ export function StageFloatingComposer(props: {
   const expanded = signal(false);
   const minimized = signal(false);
   const inputHeight = signal(20);
+  effect(() => {
+    if (props.session()?.focusedQuote?.() != null) minimized.set(false);
+  });
 
   const running = () => (props.session()?.run() ?? null) !== null;
   const draft = () => props.session()?.draft() ?? '';
@@ -95,7 +100,7 @@ export function StageFloatingComposer(props: {
         backgroundColor: C.floating,
         borderWidth: lineWidth(),
         borderColor: C.line,
-        boxShadow: floatingShadow(`0 8px 24px ${C.shadow}`),
+        boxShadow: floatingElevation(),
         overflow: 'hidden',
       }}
     >
@@ -165,7 +170,7 @@ export function StageFloatingComposer(props: {
               {
                 ...captionTextStyle,
                 color: C.text,
-                fontWeight: '500',
+                fontWeight: fontWeights.medium,
                 flexShrink: 1,
                 minWidth: 0,
               },
@@ -217,7 +222,11 @@ export function StageFloatingComposer(props: {
 
       <If when={!minimized() && (props.session()?.quotes().length ?? 0) > 0}>
         <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>
-          <DraftQuotes owner={props.session()!} focusEditor={() => followupInput?.focus()} />
+          <DraftQuotes
+            owner={props.session()!}
+            focusEditor={() => followupInput?.focus()}
+            send={send}
+          />
         </View>
       </If>
 
@@ -297,16 +306,16 @@ export function StageFloatingComposer(props: {
               borderRadius: 14,
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: running() ? C.text : canSend() ? C.accent : C.raised,
+              backgroundColor: running() || canSend() ? C.action : C.raised,
             }}
-            hoverStyle={{ opacity: 0.9 }}
-            focusStyle={quietFocusStyle()}
+            hoverStyle={{ backgroundColor: running() || canSend() ? C.actionHover : C.raised }}
+            focusStyle={actionFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
             <Icon
               name={running() ? 'stop' : 'send'}
               size={14}
-              color={running() ? C.chrome : canSend() ? C.onAccent : C.muted}
+              color={running() || canSend() ? C.onAction : C.muted}
             />
           </Button>
         </View>

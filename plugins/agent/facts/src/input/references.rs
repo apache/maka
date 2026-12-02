@@ -25,6 +25,36 @@ pub struct DirectoryReference {
     pub host_id: String,
     pub path: String,
 }
+/// Non-empty user comment attached to a quoted excerpt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+#[schemars(with = "String")]
+pub struct QuoteNote(String);
+
+impl QuoteNote {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for QuoteNote {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.trim().is_empty() {
+            Err("quote note cannot be blank")
+        } else {
+            Ok(Self(value))
+        }
+    }
+}
+
+impl From<QuoteNote> for String {
+    fn from(value: QuoteNote) -> Self {
+        value.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QuoteRef {
@@ -37,6 +67,8 @@ pub struct QuoteRef {
     pub source_turn_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SessionQuoteSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<QuoteNote>,
 }
 
 /// Display provenance of an immutable excerpt, never authority to read its source.
@@ -237,7 +269,25 @@ pub fn render_quotes(
         if index != 0 {
             text.push('\n');
         }
-        text.push_str("<quoted_excerpt");
+        let Some(note) = &quote.note else {
+            text.push_str("<quoted_excerpt");
+            if let Some(label) = &quote.label {
+                text.push_str(" label=\"");
+                append_escaped_quote(&mut text, label, true);
+                text.push('"');
+            }
+            text.push_str(">\n");
+            if let Some(source) = &quote.source {
+                let provenance = serde_json::to_string(source).map_err(|e| e.to_string())?;
+                text.push_str(crate::i18n::session::quote_provenance_prefix(language));
+                escape_xml_json(&provenance, &mut text);
+                text.push('\n');
+            }
+            append_escaped_quote(&mut text, &quote.text, false);
+            text.push_str("\n</quoted_excerpt>");
+            continue;
+        };
+        text.push_str("<annotated_excerpt");
         if let Some(label) = &quote.label {
             text.push_str(" label=\"");
             append_escaped_quote(&mut text, label, true);
@@ -250,8 +300,11 @@ pub fn render_quotes(
             escape_xml_json(&provenance, &mut text);
             text.push('\n');
         }
+        text.push_str("<excerpt>\n");
         append_escaped_quote(&mut text, &quote.text, false);
-        text.push_str("\n</quoted_excerpt>");
+        text.push_str("\n</excerpt>\n<user_comment>\n");
+        append_escaped_quote(&mut text, note.as_str(), false);
+        text.push_str("\n</user_comment>\n</annotated_excerpt>");
     }
     Ok(text)
 }
@@ -305,6 +358,7 @@ mod tests {
             source_message_id: None,
             source_turn_id: None,
             source: None,
+            note: None,
         };
         assert_eq!(
             render_quotes(&[quote], crate::language::Language::EN).unwrap(),
@@ -312,6 +366,34 @@ mod tests {
                 "<quoted_excerpt label=\"&quot;A&amp;B&quot;&#10;&lt;status&gt;\">\n",
                 "Received &lt;/quoted_excerpt&gt; &amp; \"done\"\n",
                 "</quoted_excerpt>"
+            )
+        );
+    }
+
+    #[test]
+    fn annotated_quote_escapes_excerpt_and_comment_and_rejects_blank_notes() {
+        assert!(QuoteNote::try_from("   \n\t ".to_owned()).is_err());
+        let note = QuoteNote::try_from("Fix </user_comment> & keep trailing ".to_owned()).unwrap();
+        assert_eq!(note.as_str(), "Fix </user_comment> & keep trailing ");
+        let quote = QuoteRef {
+            text: "Use </excerpt> here".into(),
+            label: Some("reply".into()),
+            source_message_id: None,
+            source_turn_id: None,
+            source: None,
+            note: Some(note),
+        };
+        assert_eq!(
+            render_quotes(&[quote], crate::language::Language::EN).unwrap(),
+            concat!(
+                "<annotated_excerpt label=\"reply\">\n",
+                "<excerpt>\n",
+                "Use &lt;/excerpt&gt; here\n",
+                "</excerpt>\n",
+                "<user_comment>\n",
+                "Fix &lt;/user_comment&gt; &amp; keep trailing \n",
+                "</user_comment>\n",
+                "</annotated_excerpt>"
             )
         );
     }

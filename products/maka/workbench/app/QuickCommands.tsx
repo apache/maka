@@ -45,7 +45,7 @@ import { SettingsButton, SettingsInlineInput, SettingsRow, SettingsSection } fro
 import { SettingsAnchor } from './SettingsAnchor';
 import { createSettingsList } from './settingsList';
 import type { InputRef } from 'nsh';
-import { C, lineWidth, radius } from './ui';
+import { C, lineWidth, radius, fontSizes } from './ui';
 
 const KEY = 'maka.quick-launcher.commands';
 const LAUNCHER_KEY = 'maka.quick-launcher.shortcut';
@@ -176,7 +176,7 @@ function ShortcutRecorder(props: {
       >
         <Text
           style={{
-            fontSize: 13,
+            fontSize: fontSizes.secondary,
             lineHeight: 18,
             color: props.recording || props.shortcut === undefined ? C.muted : C.text,
           }}

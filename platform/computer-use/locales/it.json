@@ -114,6 +114,7 @@
     "closed": "\nQuesto REPL è chiuso. Chiama cua_reset e associa nuovamente i target. L'input già inviato potrebbe aver già avuto effetto.",
     "inactive": "La sessione Computer Use non è attiva. Chiama cua_reset e associa nuovamente i target.",
     "javascript_error": "Errore JavaScript di Cua: {message}",
+    "more_topics": "Altri argomenti tramite {call}: {topics}",
     "partial_observations": "\nOsservazioni emesse prima dell'errore (le azioni potrebbero essere già state completate):\n",
     "reset": "REPL Computer Use reimpostato. Associa nuovamente i target."
   }

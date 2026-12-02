@@ -57,6 +57,8 @@ import {
   quietHoverStyle,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
 } from './ui';
 
 export interface RegionFeedbackAction {
@@ -123,7 +125,7 @@ function CompactFeedbackButton(props: {
       <Text
         style={{
           ...captionTextStyle,
-          fontWeight: props.primary ? '500' : '400',
+          fontWeight: props.primary ? fontWeights.medium : fontWeights.regular,
           color: props.primary ? C.accentText : C.secondary,
         }}
       >
@@ -312,7 +314,7 @@ export function Toaster(props: {
         <If when={Boolean(item().title)}>
           <Text
             style={[
-              { ...captionTextStyle, fontWeight: '500', color: C.text },
+              { ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text },
               { numberOfLines: 1 },
             ]}
           >
@@ -338,7 +340,9 @@ export function Toaster(props: {
             flexShrink: 0,
           }}
         >
-          <Text style={{ fontSize: 11, lineHeight: 14, color: C.muted }}>+{hiddenCount()}</Text>
+          <Text style={{ fontSize: fontSizes.caption, lineHeight: 14, color: C.muted }}>
+            +{hiddenCount()}
+          </Text>
         </View>
       </If>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
@@ -384,7 +388,14 @@ export function Toaster(props: {
             }
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Text style={{ ...captionTextStyle, fontWeight: '500', color: C.text, flex: 1 }}>
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  fontWeight: fontWeights.medium,
+                  color: C.text,
+                  flex: 1,
+                }}
+              >
                 {tr('Diagnostic details')}
               </Text>
               <Button
@@ -700,7 +711,7 @@ export function RegionEmptyError(props: {
           {
             ...(compact() ? captionTextStyle : bodyTextStyle),
             color: C.text,
-            fontWeight: '500',
+            fontWeight: fontWeights.medium,
             textAlign: 'center',
             maxWidth: compact() ? 220 : 380,
           },
@@ -774,7 +785,7 @@ export function RegionEmptyError(props: {
               <Text
                 style={{
                   ...captionTextStyle,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                   color: primaryAction()!.primary === false ? C.secondary : C.accentText,
                 }}
               >

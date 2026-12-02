@@ -1,267 +1,160 @@
 // Canvas drawing adapted from NSH Gallery icons.tsx (Apache-2.0).
 // Copyright 2026 Longbridge <https://longbridge.com>.
-// Lucide geometry is ISC / Feather MIT; see LICENSE.
+// Material Symbols geometry is Apache-2.0 (Google LLC); Lucide geometry is ISC / Feather MIT; see LICENSE.
 
 import { Canvas, Path2D, Text, type CanvasRenderingContext2D } from 'nsh';
 import { platform } from 'nsh';
 import { lucide, type LucideElement } from './lucide';
+import { materialSymbols } from './materialSymbols';
 
 const icons = {
-  book: { lucide: 'book', glyph: '📖' },
-  back: { lucide: 'chevron-left', glyph: '‹' },
-  sidebar: { lucide: 'panel-left', glyph: '◫' },
-  split: { lucide: 'columns-2', glyph: '◫' },
-  sidebarCollapse: { lucide: 'panel-left-close', glyph: '◁' },
-  sidebarExpand: { lucide: 'panel-left-open', glyph: '▷' },
-  plus: { lucide: 'plus', glyph: '+' },
-  minus: { lucide: 'minus', glyph: '−' },
-  send: { lucide: 'arrow-up', glyph: '↑' },
-  stop: { lucide: 'square', glyph: '■' },
-  pause: { lucide: 'pause', glyph: 'Ⅱ' },
-  play: { lucide: 'play', glyph: '▶' },
-  close: { lucide: 'x', glyph: '×' },
-  down: { lucide: 'chevron-down', glyph: '⌄' },
-  up: { lucide: 'chevron-up', glyph: '⌃' },
-  right: { lucide: 'chevron-right', glyph: '›' },
-  search: { lucide: 'search', glyph: '⌕' },
-  settings: { lucide: 'settings', glyph: '⚙' },
-  folder: { lucide: 'folder', glyph: '📁' },
-  refresh: { lucide: 'refresh-cw', glyph: '↻' },
-  file: { lucide: 'file', glyph: '📄' },
-  terminal: { lucide: 'square-terminal', glyph: '⌁' },
-  command: { lucide: 'command', glyph: '⌘' },
-  copy: { lucide: 'copy', glyph: '⧉' },
-  archive: { lucide: 'archive', glyph: '▤' },
-  pin: { lucide: 'pin', glyph: '📌' },
-  trash: { lucide: 'trash', glyph: '⌫' },
-  wrap: { lucide: 'text-wrap', glyph: '↵' },
-  nowrap: { lucide: 'move-right', glyph: '→' },
-  code: { lucide: 'code', glyph: '⌘' },
-  markdown: { lucide: 'markdown', glyph: 'M' },
-  check: { lucide: 'check', glyph: '✓' },
-  more: { lucide: 'ellipsis', glyph: '⋯' },
-  latest: { lucide: 'arrow-down', glyph: '↓' },
-  paperclip: { lucide: 'paperclip', glyph: '📎' },
-  queue: { lucide: 'list-end', glyph: '≡' },
-  edit: { lucide: 'pencil', glyph: '✎' },
-  image: { lucide: 'image', glyph: '▧' },
-  expand: { lucide: 'maximize', glyph: '⛶' },
-  fork: { lucide: 'git-fork', glyph: '⑂' },
-  goal: { lucide: 'goal', glyph: '◎' },
-  children: { lucide: 'list-tree', glyph: '⊢' },
-  compaction: { lucide: 'fold-vertical', glyph: '⇕' },
-  readOnly: { lucide: 'eye', glyph: '◉' },
-  workspaceWrite: { lucide: 'file-pen', glyph: '✎' },
-  sandboxOff: { lucide: 'shield-off', glyph: '◇' },
-  approval: { lucide: 'hand', glyph: '✋' },
-  shield: { lucide: 'shield', glyph: '◇' },
-  lock: { lucide: 'lock', glyph: '▣' },
-  activity: { lucide: 'clock', glyph: '◌' },
-  bot: { lucide: 'bot', glyph: '◌' },
-  conversation: { lucide: 'message-square', glyph: '▱' },
-  user: { lucide: 'user-round', glyph: '●' },
-  inbox: { lucide: 'inbox', glyph: '?' },
-  thinking: { lucide: 'brain', glyph: '◌' },
-  statusRecorded: { lucide: 'circle-dot', glyph: '●' },
-  statusSuccess: { lucide: 'circle-check', glyph: '✓' },
-  statusError: { lucide: 'circle-x', glyph: '×' },
-  statusUnknown: { lucide: 'circle-question-mark', glyph: '?' },
-  statusStopped: { lucide: 'circle-pause', glyph: 'Ⅱ' },
-  statusDispatched: { lucide: 'circle-arrow-up', glyph: '↑' },
-  statusPending: { lucide: 'circle', glyph: '○' },
-  loader: { lucide: 'loader-circle', glyph: '◌' },
-  unread: { lucide: 'circle', glyph: '●' },
-  app: { lucide: 'app-window', glyph: '▢' },
-  calculator: { lucide: 'calculator', glyph: '=' },
-  mic: { lucide: 'mic', glyph: '🎙' },
-  camera: { lucide: 'camera', glyph: '◉' },
-  clipboard: { lucide: 'clipboard-list', glyph: '▤' },
-  link: { lucide: 'link', glyph: '∞' },
-  note: { lucide: 'sticky-note', glyph: '▭' },
-  snippet: { lucide: 'text-quote', glyph: '❝' },
-  symbol: { lucide: 'hash', glyph: '#' },
-  rectangle: { lucide: 'square', glyph: '□' },
-  ellipse: { lucide: 'circle', glyph: '○' },
-  arrow: { lucide: 'move-up-right', glyph: '↗' },
-  pen: { lucide: 'pencil', glyph: '✎' },
-  marker: { lucide: 'highlighter', glyph: '▌' },
-  text: { lucide: 'type', glyph: 'T' },
-  mosaic: { lucide: 'grid-3x3', glyph: '▦' },
-  number: { lucide: 'list-ordered', glyph: '①' },
-  undo: { lucide: 'undo-2', glyph: '↶' },
-  redo: { lucide: 'redo-2', glyph: '↷' },
-  download: { lucide: 'download', glyph: '↓' },
-  cpu: { custom: 'cpu', glyph: '▣' },
-  panelRight: { custom: 'panelRight', glyph: '◫' },
-  panelRightClose: { custom: 'panelRightClose', glyph: '▷' },
-  panelRightOpen: { custom: 'panelRightOpen', glyph: '◁' },
-  inspector: { custom: 'inspector', glyph: '▤' },
-  pullRequest: { custom: 'pullRequest', glyph: '⊶' },
-  gitBranch: { custom: 'gitBranch', glyph: '⑂' },
-  gitCommit: { custom: 'gitCommit', glyph: '●' },
-  diff: { custom: 'diff', glyph: '±' },
-  minimize: { custom: 'minimize', glyph: '⤡' },
-  globe: { custom: 'globe', glyph: '⊕' },
-  eye: { lucide: 'eye', glyph: '◉' },
-  eyeOff: { custom: 'eyeOff', glyph: '◌' },
-  rooms: { custom: 'rooms', glyph: '◎' },
-  smilePlus: { custom: 'smilePlus', glyph: '☺' },
-  reply: { custom: 'reply', glyph: '↩' },
-  warning: { custom: 'warning', glyph: '!' },
-  info: { custom: 'info', glyph: 'i' },
-  ask: { custom: 'ask', glyph: '❝' },
-  folderOpen: { custom: 'folderOpen', glyph: '□' },
-  squarePen: { custom: 'squarePen', glyph: '✎' },
+  book: { material: 'menu_book', glyph: '📖' },
+  back: { material: 'keyboard_arrow_left', glyph: '‹' },
+  sidebar: { material: 'dock_to_right', glyph: '◫' },
+  split: { material: 'view_column_2', glyph: '◫' },
+  sidebarCollapse: { material: 'left_panel_close', glyph: '◁' },
+  sidebarExpand: { material: 'left_panel_open', glyph: '▷' },
+  plus: { material: 'add', glyph: '+' },
+  minus: { material: 'remove', glyph: '−' },
+  send: { material: 'arrow_upward', glyph: '↑' },
+  stop: { material: 'stop', glyph: '■' },
+  pause: { material: 'pause', glyph: 'Ⅱ' },
+  play: { material: 'play_arrow', glyph: '▶' },
+  close: { material: 'close', glyph: '×' },
+  down: { material: 'keyboard_arrow_down', glyph: '⌄' },
+  up: { material: 'keyboard_arrow_up', glyph: '⌃' },
+  right: { material: 'keyboard_arrow_right', glyph: '›' },
+  search: { material: 'search', glyph: '⌕' },
+  settings: { material: 'settings', glyph: '⚙' },
+  folder: { material: 'folder', glyph: '📁' },
+  refresh: { material: 'refresh', glyph: '↻' },
+  file: { material: 'draft', glyph: '📄' },
+  terminal: { material: 'terminal', glyph: '⌁' },
+  command: { material: 'keyboard_command_key', glyph: '⌘' },
+  copy: { material: 'content_copy', glyph: '⧉' },
+  archive: { material: 'archive', glyph: '▤' },
+  pin: { material: 'keep', glyph: '📌' },
+  trash: { material: 'delete', glyph: '⌫' },
+  wrap: { material: 'wrap_text', glyph: '↵' },
+  nowrap: { material: 'arrow_right_alt', glyph: '→' },
+  code: { material: 'code', glyph: '⌘' },
+  markdown: { material: 'markdown', glyph: 'M' },
+  check: { material: 'check', glyph: '✓' },
+  more: { material: 'more_horiz', glyph: '⋯' },
+  latest: { material: 'arrow_downward', glyph: '↓' },
+  paperclip: { material: 'attach_file', glyph: '📎' },
+  queue: { material: 'playlist_add', glyph: '≡' },
+  edit: { material: 'edit', glyph: '✎' },
+  image: { material: 'image', glyph: '▧' },
+  expand: { material: 'open_in_full', glyph: '⛶' },
+  fork: { material: 'fork_right', glyph: '⑂' },
+  goal: { material: 'flag', glyph: '◎' },
+  children: { material: 'account_tree', glyph: '⊢' },
+  compaction: { material: 'unfold_less', glyph: '⇕' },
+  readOnly: { material: 'visibility', glyph: '◉' },
+  workspaceWrite: { material: 'edit_document', glyph: '✎' },
+  sandboxOff: { material: 'remove_moderator', glyph: '◇' },
+  approval: { material: 'back_hand', glyph: '✋' },
+  shield: { material: 'shield', glyph: '◇' },
+  lock: { material: 'lock', glyph: '▣' },
+  activity: { material: 'schedule', glyph: '◌' },
+  bot: { material: 'smart_toy', glyph: '◌' },
+  conversation: { material: 'chat_bubble', glyph: '▱' },
+  user: { material: 'person', glyph: '●' },
+  inbox: { material: 'inbox', glyph: '?' },
+  thinking: { material: 'psychology', glyph: '◌' },
+  statusRecorded: { material: 'radio_button_checked', glyph: '●' },
+  statusSuccess: { material: 'check_circle', glyph: '✓' },
+  statusError: { material: 'cancel', glyph: '×' },
+  statusUnknown: { material: 'help', glyph: '?' },
+  statusStopped: { material: 'pause_circle', glyph: 'Ⅱ' },
+  statusDispatched: { material: 'arrow_circle_up', glyph: '↑' },
+  statusPending: { material: 'radio_button_unchecked', glyph: '○' },
+  loader: { material: 'progress_activity', glyph: '◌' },
+  // Drawn as a small solid dot below; the Material circle is only its fallback.
+  unread: { material: 'circle', glyph: '●' },
+  app: { material: 'web_asset', glyph: '▢' },
+  calculator: { material: 'calculate', glyph: '=' },
+  mic: { material: 'mic', glyph: '🎙' },
+  camera: { material: 'photo_camera', glyph: '◉' },
+  clipboard: { material: 'assignment', glyph: '▤' },
+  link: { material: 'link', glyph: '∞' },
+  note: { material: 'sticky_note_2', glyph: '▭' },
+  snippet: { material: 'format_quote', glyph: '❝' },
+  symbol: { material: 'tag', glyph: '#' },
+  rectangle: { material: 'rectangle', glyph: '□' },
+  ellipse: { material: 'circle', glyph: '○' },
+  arrow: { material: 'north_east', glyph: '↗' },
+  pen: { material: 'draw', glyph: '✎' },
+  marker: { material: 'ink_highlighter', glyph: '▌' },
+  text: { material: 'title', glyph: 'T' },
+  mosaic: { material: 'grid_on', glyph: '▦' },
+  number: { material: 'counter_1', glyph: '①' },
+  undo: { material: 'undo', glyph: '↶' },
+  redo: { material: 'redo', glyph: '↷' },
+  download: { material: 'download', glyph: '↓' },
+  cpu: { material: 'memory', glyph: '▣' },
+  panelRight: { material: 'dock_to_left', glyph: '◫' },
+  panelRightClose: { material: 'right_panel_close', glyph: '▷' },
+  panelRightOpen: { material: 'right_panel_open', glyph: '◁' },
+  inspector: { material: 'list_alt', glyph: '▤' },
+  pullRequest: { material: 'pull_request', glyph: '⊶' },
+  // Material Symbols has no Git branch; keep Lucide's, stroked at the Material weight.
+  gitBranch: { lucide: 'git-branch', glyph: '⑂' },
+  gitCommit: { material: 'commit', glyph: '●' },
+  diff: { material: 'difference', glyph: '±' },
+  minimize: { material: 'close_fullscreen', glyph: '⤡' },
+  globe: { material: 'language', glyph: '⊕' },
+  eye: { material: 'visibility', glyph: '◉' },
+  eyeOff: { material: 'visibility_off', glyph: '◌' },
+  rooms: { material: 'group', glyph: '◎' },
+  smilePlus: { material: 'add_reaction', glyph: '☺' },
+  reply: { material: 'reply', glyph: '↩' },
+  warning: { material: 'warning', glyph: '!' },
+  info: { material: 'info', glyph: 'i' },
+  ask: { material: 'contact_support', glyph: '❝' },
+  folderOpen: { material: 'folder_open', glyph: '□' },
+  squarePen: { material: 'edit_square', glyph: '✎' },
 } satisfies Record<
   string,
+  | { material: keyof typeof materialSymbols; glyph: string }
   | { lucide: keyof typeof lucide; glyph: string }
-  | { custom: keyof typeof customIcons; glyph: string }
 >;
 
-const customIcons = {
-  cpu: [
-    { tag: 'rect', x: 5, y: 5, width: 14, height: 14, rx: 2 },
-    { tag: 'rect', x: 9, y: 9, width: 6, height: 6, rx: 1 },
-    { tag: 'path', d: 'M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3' },
-  ],
-  panelRight: [
-    { tag: 'rect', x: 3, y: 3, width: 18, height: 18, rx: 2 },
-    { tag: 'path', d: 'M15 3v18' },
-  ],
-  panelRightClose: [
-    { tag: 'rect', x: 3, y: 3, width: 18, height: 18, rx: 2 },
-    { tag: 'path', d: 'M15 3v18' },
-    { tag: 'path', d: 'm8 9 3 3-3 3' },
-  ],
-  panelRightOpen: [
-    { tag: 'rect', x: 3, y: 3, width: 18, height: 18, rx: 2 },
-    { tag: 'path', d: 'M15 3v18' },
-    { tag: 'path', d: 'm10 15-3-3 3-3' },
-  ],
-  inspector: [
-    { tag: 'rect', x: 3, y: 4, width: 18, height: 16, rx: 2 },
-    { tag: 'path', d: 'M7 9h5' },
-    { tag: 'path', d: 'M7 13h7' },
-    { tag: 'path', d: 'M16 9h1' },
-    { tag: 'path', d: 'M16 13h1' },
-  ],
-  pullRequest: [
-    { tag: 'circle', cx: 6, cy: 6, r: 3 },
-    { tag: 'circle', cx: 18, cy: 18, r: 3 },
-    { tag: 'path', d: 'M13 6h3a2 2 0 0 1 2 2v7' },
-    { tag: 'line', x1: 6, y1: 9, x2: 6, y2: 21 },
-  ],
-  gitBranch: [
-    { tag: 'line', x1: 6, y1: 3, x2: 6, y2: 15 },
-    { tag: 'circle', cx: 18, cy: 6, r: 3 },
-    { tag: 'circle', cx: 6, cy: 18, r: 3 },
-    { tag: 'path', d: 'M18 9a9 9 0 0 1-9 9' },
-  ],
-  gitCommit: [
-    { tag: 'circle', cx: 12, cy: 12, r: 3 },
-    { tag: 'line', x1: 3, y1: 12, x2: 9, y2: 12 },
-    { tag: 'line', x1: 15, y1: 12, x2: 21, y2: 12 },
-  ],
-  diff: [
-    { tag: 'path', d: 'M12 4v10' },
-    { tag: 'path', d: 'M7 9h10' },
-    { tag: 'path', d: 'M7 19h10' },
-  ],
-  minimize: [
-    { tag: 'path', d: 'M4 14h6v6' },
-    { tag: 'path', d: 'M20 10h-6V4' },
-    { tag: 'path', d: 'm14 10 7-7' },
-    { tag: 'path', d: 'm3 21 7-7' },
-  ],
-  globe: [
-    { tag: 'circle', cx: 12, cy: 12, r: 10 },
-    { tag: 'path', d: 'M2 12h20' },
-    {
-      tag: 'path',
-      d: 'M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z',
-    },
-  ],
-  eyeOff: [
-    { tag: 'path', d: 'M9.88 9.88a3 3 0 1 0 4.24 4.24' },
-    {
-      tag: 'path',
-      d: 'M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68',
-    },
-    { tag: 'path', d: 'M6.61 6.61A13.52 13.52 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61' },
-    { tag: 'line', x1: 2, y1: 2, x2: 22, y2: 22 },
-  ],
-  rooms: [
-    { tag: 'path', d: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2' },
-    { tag: 'circle', cx: 9, cy: 7, r: 4 },
-    { tag: 'path', d: 'M22 21v-2a4 4 0 0 0-3-3.87' },
-    { tag: 'path', d: 'M16 3.13a4 4 0 0 1 0 7.75' },
-  ],
-  smilePlus: [
-    { tag: 'path', d: 'M22 11v1a10 10 0 1 1-9-10' },
-    { tag: 'path', d: 'M8 14s1.5 2 4 2 4-2 4-2' },
-    { tag: 'line', x1: 9, y1: 9, x2: 9.01, y2: 9 },
-    { tag: 'line', x1: 15, y1: 9, x2: 15.01, y2: 9 },
-    { tag: 'path', d: 'M16 5h6' },
-    { tag: 'path', d: 'M19 2v6' },
-  ],
-  ask: [
-    {
-      tag: 'path',
-      d: 'M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z',
-    },
-    { tag: 'path', d: 'M14 13a2 2 0 0 0 2-2V9h-2' },
-    { tag: 'path', d: 'M8 13a2 2 0 0 0 2-2V9H8' },
-  ],
-  reply: [
-    { tag: 'polyline', points: '9 17 4 12 9 7' },
-    { tag: 'path', d: 'M20 18v-2a4 4 0 0 0-4-4H4' },
-  ],
-  warning: [
-    { tag: 'path', d: 'm21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3' },
-    { tag: 'path', d: 'M12 9v4' },
-    { tag: 'path', d: 'M12 17h.01' },
-  ],
-  info: [
-    { tag: 'circle', cx: 12, cy: 12, r: 10 },
-    { tag: 'path', d: 'M12 16v-4' },
-    { tag: 'path', d: 'M12 8h.01' },
-  ],
-  folderOpen: [
-    {
-      tag: 'path',
-      d: 'm6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2',
-    },
-  ],
-  squarePen: [
-    { tag: 'path', d: 'M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7' },
-    {
-      tag: 'path',
-      d: 'M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z',
-    },
-  ],
-} satisfies Record<string, LucideElement[]>;
+/** Transport controls retain their filled affordance. */
+const alwaysFilled = new Set<string>(['play', 'stop', 'pause']);
+
+/** Stroke width matching Material Symbols weight 300 (about 45/960) on Lucide's 24-point grid. */
+const lucideLineWidth = 1.125;
 
 const paths = new Map<string, Path2D>();
-const pointLists = new Map<string, number[]>();
-for (const elements of [...Object.values(lucide), ...Object.values(customIcons)]) {
-  for (const el of elements as LucideElement[]) {
-    if (el.tag === 'path') paths.set(el.d, new Path2D(el.d));
-    if (el.tag === 'polygon' || el.tag === 'polyline') pointLists.set(el.points, points(el.points));
+function path(d: string): Path2D {
+  let cached = paths.get(d);
+  if (!cached) {
+    cached = new Path2D(d);
+    paths.set(d, cached);
   }
+  return cached;
 }
 
+const pointLists = new Map<string, number[]>();
 function points(list: string): number[] {
-  return list
-    .trim()
-    .split(/[\s,]+/)
-    .map(Number);
+  let cached = pointLists.get(list);
+  if (!cached) {
+    cached = list
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number);
+    pointLists.set(list, cached);
+  }
+  return cached;
 }
 
 /** Draws one element as Lucide's SVG does: stroked, never filled. */
 function draw(cx: CanvasRenderingContext2D, el: LucideElement) {
   switch (el.tag) {
     case 'path':
-      cx.stroke(paths.get(el.d)!);
+      cx.stroke(path(el.d));
       return;
     case 'circle':
       cx.beginPath();
@@ -282,7 +175,7 @@ function draw(cx: CanvasRenderingContext2D, el: LucideElement) {
       break;
     case 'polyline':
     case 'polygon': {
-      const p = pointLists.get(el.points)!;
+      const p = points(el.points);
       cx.beginPath();
       cx.moveTo(p[0], p[1]);
       for (let i = 2; i < p.length; i += 2) cx.lineTo(p[i], p[i + 1]);
@@ -293,7 +186,13 @@ function draw(cx: CanvasRenderingContext2D, el: LucideElement) {
   cx.stroke();
 }
 
-export function Icon(props: { name: keyof typeof icons; color: string; size?: number }) {
+export type IconName = keyof typeof icons;
+
+/**
+ * Material Symbols Rounded (weight 300) icon. `filled` draws the filled variant, used
+ * for selected and active states.
+ */
+export function Icon(props: { name: IconName; color: string; size?: number; filled?: boolean }) {
   if (platform.idiom === 'terminal')
     return (
       <Text
@@ -321,33 +220,29 @@ export function Icon(props: { name: keyof typeof icons; color: string; size?: nu
         { pointerEvents: 'none' },
       ]}
       draw={(cx) => {
-        cx.scale((props.size ?? 16) / 24, (props.size ?? 16) / 24);
-        cx.strokeStyle = props.color;
+        const size = props.size ?? 16;
         cx.fillStyle = props.color;
-        cx.lineWidth = 2;
-        cx.lineCap = 'round';
-        cx.lineJoin = 'round';
+        cx.strokeStyle = props.color;
         if (props.name === 'unread') {
+          cx.scale(size / 24, size / 24);
           cx.beginPath();
           cx.arc(12, 12, 3.75, 0, Math.PI * 2);
           cx.fill();
           return;
         }
         const spec = icons[props.name];
-        const elements = (
-          'lucide' in spec ? lucide[spec.lucide] : customIcons[spec.custom]
-        ) as LucideElement[];
-        for (const el of elements) {
-          if (props.name === 'play' || props.name === 'stop' || props.name === 'pause') {
-            // Transport controls retain their filled affordance.
-            if (el.tag === 'path') cx.fill(paths.get(el.d)!);
-            else if (el.tag === 'rect') {
-              cx.beginPath();
-              cx.roundRect(el.x, el.y, el.width, el.height, el.rx ?? 0);
-              cx.fill();
-            }
-          } else draw(cx, el);
+        if ('lucide' in spec) {
+          cx.scale(size / 24, size / 24);
+          cx.lineWidth = lucideLineWidth;
+          cx.lineCap = 'round';
+          cx.lineJoin = 'round';
+          for (const el of lucide[spec.lucide] as LucideElement[]) draw(cx, el);
+          return;
         }
+        const symbol = materialSymbols[spec.material];
+        cx.scale(size / 960, size / 960);
+        cx.translate(0, 960);
+        cx.fill(path(props.filled || alwaysFilled.has(props.name) ? symbol.fill : symbol.outline));
       }}
     />
   );

@@ -144,7 +144,62 @@ impl Target {
             failed("paste requires an observable selection; use typeText or browser tab input")
         })?;
         check_cancelled(cancellation)?;
+        // Plain-text paste: try background AXSelectedText replacement first so
+        // we neither steal foreground focus nor disturb the user's clipboard.
+        if !html {
+            let selected_before = unsafe { copy_string_attr(pointer, "AXSelectedText") };
+            let ax_ok = unsafe {
+                let attr = CFString::new("AXSelectedText");
+                let value = CFString::new(text);
+                AXUIElementSetAttributeValue(
+                    pointer,
+                    attr.as_concrete_TypeRef(),
+                    value.as_concrete_TypeRef().cast(),
+                ) == kAXErrorSuccess
+            };
+            if ax_ok {
+                let changed = unsafe { copy_string_attr(pointer, "AXValue") }
+                    .is_some_and(|after| after != before);
+                if changed
+                    || (text.is_empty() && selection.1 == 0)
+                    || selected_before.as_deref() == Some(text)
+                {
+                    return Ok(true);
+                }
+            }
+        }
         let restore = pasteboard::replace(text, html)?;
+        if let Err(error) = check_cancelled(cancellation) {
+            restore.restore()?;
+            return Err(error);
+        }
+        // Try background Cmd+V to the exact window before stealing foreground.
+        let mut consumed = false;
+        if platform_macos::input::skylight::activate_without_raise_with(
+            self.pid,
+            self.window_id,
+            false,
+        ) {
+            let _ = unsafe { write_range(pointer, selection) };
+            if platform_macos::input::keyboard::press_key(self.pid, "v", &["cmd"]).is_ok() {
+                let bg_deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while std::time::Instant::now() < bg_deadline {
+                    if unsafe { copy_string_attr(pointer, "AXValue") }
+                        .is_some_and(|after| after != before)
+                    {
+                        consumed = true;
+                        break;
+                    }
+                    if check_cancelled(cancellation).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        if consumed {
+            return restore.restore();
+        }
         if let Err(error) = check_cancelled(cancellation) {
             restore.restore()?;
             return Err(error);
@@ -175,7 +230,6 @@ impl Target {
             },
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let mut consumed = false;
         while posted.is_ok() && std::time::Instant::now() < deadline {
             if unsafe { copy_string_attr(pointer, "AXValue") }.is_some_and(|after| after != before)
             {
@@ -353,29 +407,26 @@ impl Target {
     pub(crate) fn handles(action: &Action) -> bool {
         matches!(
             action,
-            Action::SetValue { .. }
-                | Action::SelectText { .. }
-                | Action::Secondary { .. }
-                | Action::Click {
-                    target: Position::Element(_),
-                    ..
-                }
+            Action::SetValue { .. } | Action::SelectText { .. } | Action::Secondary { .. }
         )
     }
-    fn element(&self, index: u64) -> Result<AXUIElementRef, ToolError> {
+    pub(in crate::macos) fn retained_element(
+        &self,
+        index: u64,
+    ) -> Result<RetainedElement, ToolError> {
         self.verify()?;
-        let element = self
+        let retained = self
             .elements
             .get(&index)
-            .ok_or_else(|| failed("stale_element: read getAXState first"))?
-            .as_ptr() as AXUIElementRef;
+            .ok_or_else(|| failed("stale_element: read getAXState first"))?;
+        let element = retained.as_ptr() as AXUIElementRef;
         if unsafe { element_window_id(element) }.is_none()
             && unsafe { in_application_menu(self.pid, element) }
         {
             if unsafe { copy_bool_attr(element, "AXEnabled") } == Some(false) {
                 return Err(failed("element is disabled"));
             }
-            return Ok(element);
+            return Ok(retained.clone());
         }
         // SAFETY: `elements` retains this AX object through the whole operation.
         let facts = gather_background_facts(self.pid, self.window_id, Some(element as usize));
@@ -395,7 +446,11 @@ impl Target {
         if unsafe { copy_bool_attr(element, "AXEnabled") } == Some(false) {
             return Err(failed("element is disabled"));
         }
-        Ok(element)
+        Ok(retained.clone())
+    }
+    fn element(&self, index: u64) -> Result<AXUIElementRef, ToolError> {
+        self.retained_element(index)?;
+        Ok(self.elements[&index].as_ptr() as AXUIElementRef)
     }
     pub(crate) fn action(
         &mut self,
@@ -424,51 +479,6 @@ impl Target {
         // target and ancestry; the Session serializes actions and retirement.
         unsafe {
             match action {
-                Action::Click {
-                    target: Position::Element(index),
-                    options,
-                } => {
-                    if options.click_count.unwrap_or(1) != 1 {
-                        return Err(failed(
-                            "native semantic clicks support one click; use screenshot coordinates for multiple clicks",
-                        ));
-                    }
-                    let element = self.element(index)?;
-                    if let Some(focus) = focus {
-                        self.prepare_native_menu(element)?;
-                        check_cancelled(cancellation)?;
-                        focus.enforce(self.focus_window())?;
-                    } else {
-                        self.prepare_menu(element, cancellation)?;
-                    }
-                    let actions = copy_action_names(element);
-                    let action = match options.mouse_button.unwrap_or(MouseButton::Left) {
-                        MouseButton::Left => "AXPress",
-                        MouseButton::Right => "AXShowMenu",
-                        MouseButton::Middle => {
-                            return Err(failed("native semantic middle click unavailable"));
-                        }
-                    };
-                    if actions.iter().any(|a| a == action) {
-                        if cancellation.is_cancelled() {
-                            return Err(failed(
-                                "Computer Use cancelled before accessibility input dispatch",
-                            ));
-                        }
-                        check(perform_action(element, action))?;
-                    } else if action == "AXPress" && is_attribute_settable(element, "AXFocused") {
-                        if cancellation.is_cancelled() {
-                            return Err(failed(
-                                "Computer Use cancelled before accessibility input dispatch",
-                            ));
-                        }
-                        check(set_bool_attr_true(element, "AXFocused"))?;
-                    } else {
-                        return Err(failed(
-                            "element has no requested click action; use its screenshot geometry",
-                        ));
-                    }
-                }
                 Action::Secondary { index, action } => {
                     let element = self.element(index)?;
                     if let Some(focus) = focus {
@@ -516,7 +526,11 @@ impl Target {
                             focus.enforce(self.focus_window())?;
                         }
                         check(set_string_attr(element, "AXValue", &value))?;
-                        if copy_string_attr(element, "AXValue").as_deref() != Some(&value) {
+                        let secure = copy_string_attr(element, "AXSubrole").as_deref()
+                            == Some("AXSecureTextField");
+                        if !secure
+                            && copy_string_attr(element, "AXValue").as_deref() != Some(&value)
+                        {
                             return Err(failed("AX value read-back did not match"));
                         }
                     }

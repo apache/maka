@@ -61,11 +61,12 @@ import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from './I
 import { toast } from './toastStore';
 import { tr } from './locale';
 import { formatCount } from './numberFormat';
-import { formatReviewNote, InlineReviewComposer, InlineReviewNoteCard } from './ReviewComposer';
+import { reviewNoteToQuote, InlineReviewComposer, InlineReviewNoteCard } from './ReviewComposer';
 import type {
   CodeDefinitionResult as AgentCodeDefinitionResult,
   CodeHoverResult as AgentCodeHoverResult,
   ReviewNote,
+  ReviewPromptPayload,
   ReviewStore,
 } from './reviewState';
 import {
@@ -95,6 +96,7 @@ import {
   quietHoverStyle,
   radius,
   textTooltip,
+  fontSizes,
 } from './ui';
 import type { WorkspaceFileAnchor, WorkspaceFileTarget } from './workspaceFileState';
 
@@ -132,7 +134,7 @@ export type CurrentFileModel = {
 export type FileCodeNavigation = {
   store: ReviewStore;
   canPrompt: boolean;
-  deliverPrompt(text: string, mode: 'insert' | 'send'): boolean;
+  deliverPrompt(payload: ReviewPromptPayload, mode: 'insert' | 'send'): boolean;
   checkDefinition(position: EditorPosition): Promise<AgentCodeDefinitionResult | null>;
   goToDefinition(position: EditorPosition): Promise<void>;
   findReferences(position: EditorPosition): Promise<void>;
@@ -1042,7 +1044,9 @@ function SourceEditorView(props: {
             hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
-            <Text style={{ ...codeTextStyle, fontSize: 11, color: C.secondary }}>Aa</Text>
+            <Text style={{ ...codeTextStyle, fontSize: fontSizes.caption, color: C.secondary }}>
+              Aa
+            </Text>
           </Button>
           <Button
             accessibilityLabel={tr('Whole word')}
@@ -1058,7 +1062,9 @@ function SourceEditorView(props: {
             hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
-            <Text style={{ ...codeTextStyle, fontSize: 11, color: C.secondary }}>W</Text>
+            <Text style={{ ...codeTextStyle, fontSize: fontSizes.caption, color: C.secondary }}>
+              W
+            </Text>
           </Button>
           <Button
             accessibilityLabel={tr('Previous match')}
@@ -1121,8 +1127,8 @@ function SourceEditorView(props: {
           }}
           onInsertPrompt={(comment) => {
             const cur = draftNote()!;
-            const text = formatReviewNote(buildNoteInput(cur, comment));
-            if (props.navigation!.deliverPrompt(text, 'insert')) {
+            const quote = reviewNoteToQuote(buildNoteInput(cur, comment));
+            if (props.navigation!.deliverPrompt({ quotes: [quote] }, 'insert')) {
               if (cur.editId)
                 props.navigation!.store.removeNote(model.target.sessionId, cur.editId);
               draftNote.set(null);
@@ -1130,8 +1136,8 @@ function SourceEditorView(props: {
           }}
           onSendNow={(comment) => {
             const cur = draftNote()!;
-            const text = formatReviewNote(buildNoteInput(cur, comment));
-            if (props.navigation!.deliverPrompt(text, 'send')) {
+            const quote = reviewNoteToQuote(buildNoteInput(cur, comment));
+            if (props.navigation!.deliverPrompt({ quotes: [quote] }, 'send')) {
               if (cur.editId)
                 props.navigation!.store.removeNote(model.target.sessionId, cur.editId);
               draftNote.set(null);
@@ -1158,8 +1164,8 @@ function SourceEditorView(props: {
                 }
                 onRemove={() => props.navigation!.store.removeNote(note().sessionId, note().id)}
                 onSendNow={() => {
-                  const text = formatReviewNote(note());
-                  if (props.navigation!.deliverPrompt(text, 'send')) {
+                  const quote = reviewNoteToQuote(note());
+                  if (props.navigation!.deliverPrompt({ quotes: [quote] }, 'send')) {
                     props.navigation!.store.removeNote(note().sessionId, note().id);
                   }
                 }}

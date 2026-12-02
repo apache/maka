@@ -44,7 +44,7 @@ import {
   captionTextStyle,
   IconButton,
   controlStyle,
-  floatingShadow,
+  floatingElevation,
   floatingStyle,
   lineWidth,
   menuRowHoverStyle,
@@ -54,6 +54,10 @@ import {
   quietHoverStyle,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  sectionHeaderTextStyle,
+  menuDetailTextStyle,
 } from './ui';
 import { compactHomePath, WorktreePicker } from './WorktreePicker';
 
@@ -248,12 +252,7 @@ export function SessionInspector(props: {
   };
 
   const panelColor = () => (props.floating ? C.floating : C.card);
-  const sectionTitleStyle = () => ({
-    fontSize: 12,
-    lineHeight: 16,
-    fontWeight: '500' as const,
-    color: C.muted,
-  });
+  const sectionTitleStyle = sectionHeaderTextStyle;
   const divider = () => (
     <View style={{ height: 1, backgroundColor: C.line, marginHorizontal: 12 }} />
   );
@@ -351,8 +350,7 @@ export function SessionInspector(props: {
                         </Text>
                         <Text
                           style={{
-                            fontSize: 12,
-                            lineHeight: 16,
+                            ...menuDetailTextStyle,
                             flexShrink: 0,
                             color: C.secondary,
                           }}
@@ -412,7 +410,7 @@ export function SessionInspector(props: {
           ? {
               borderWidth: lineWidth(),
               borderColor: C.line,
-              boxShadow: floatingShadow(`0 8px 24px ${C.shadow}`),
+              boxShadow: floatingElevation(),
             }
           : {}),
         overflow: 'hidden',
@@ -470,7 +468,7 @@ export function SessionInspector(props: {
                     <Text
                       tooltip={textTooltip(() => effectivePath())}
                       style={[
-                        { fontSize: 12, lineHeight: 16, color: C.text, minWidth: 0 },
+                        { ...menuDetailTextStyle, color: C.text, minWidth: 0 },
                         { numberOfLines: 1, userSelect: 'text' },
                       ]}
                     >
@@ -478,7 +476,7 @@ export function SessionInspector(props: {
                     </Text>
                     <Text
                       style={[
-                        { fontSize: 12, lineHeight: 16, color: C.muted, minWidth: 0 },
+                        { ...menuDetailTextStyle, color: C.muted, minWidth: 0 },
                         { numberOfLines: 1 },
                       ]}
                     >
@@ -501,7 +499,7 @@ export function SessionInspector(props: {
                 <Text
                   tooltip={textTooltip(() => effectivePath())}
                   style={[
-                    { fontSize: 12, lineHeight: 16, color: C.muted, minWidth: 0 },
+                    { ...menuDetailTextStyle, color: C.muted, minWidth: 0 },
                     { numberOfLines: 1, userSelect: 'text' },
                   ]}
                 >
@@ -612,12 +610,20 @@ export function SessionInspector(props: {
                 >
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
                     <Text
-                      style={{ fontSize: 12, lineHeight: 16, color: C.success, fontWeight: '500' }}
+                      style={{
+                        ...menuDetailTextStyle,
+                        color: C.success,
+                        fontWeight: fontWeights.medium,
+                      }}
                     >
                       {`+${formatCount(diffStats()!.added)}`}
                     </Text>
                     <Text
-                      style={{ fontSize: 12, lineHeight: 16, color: C.danger, fontWeight: '500' }}
+                      style={{
+                        ...menuDetailTextStyle,
+                        color: C.danger,
+                        fontWeight: fontWeights.medium,
+                      }}
                     >
                       {`-${formatCount(diffStats()!.deleted)}`}
                     </Text>
@@ -631,7 +637,7 @@ export function SessionInspector(props: {
                     diffStats()!.files > 0
                   }
                 >
-                  <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                  <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                     {tr('{count} files', { count: diffStats()!.files })}
                   </Text>
                 </If>
@@ -650,7 +656,7 @@ export function SessionInspector(props: {
               <If
                 when={pulls().length > 0}
                 else={
-                  <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                  <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                     {tr('No open pull requests.')}
                   </Text>
                 }
@@ -696,7 +702,7 @@ export function SessionInspector(props: {
                       >
                         {pr().title}
                       </Text>
-                      <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                         {`#${pr().number}`}
                       </Text>
                     </Button>
@@ -742,7 +748,7 @@ export function SessionInspector(props: {
             <If
               when={openSources().length > 0}
               else={
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                   {tr('No open files')}
                 </Text>
               }
@@ -808,9 +814,7 @@ export function SessionInspector(props: {
                 hoverStyle={{ backgroundColor: C.cardRaised }}
                 focusStyle={quietFocusStyle()}
               >
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
-                  {tr('View all')}
-                </Text>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('View all')}</Text>
               </Button>
             </If>
           </View>

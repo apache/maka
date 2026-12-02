@@ -880,3 +880,65 @@ fn persistent_repl_does_not_starve_host_blocking_work() {
     });
     runtime.shutdown_timeout(Duration::from_secs(5));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repl_sleep_checks_remaining_budget_without_terminating_the_repl() {
+    let bootstrap = format!(
+        "{BOOTSTRAP}
+Object.defineProperty(globalThis, 'waitMs', {{ value: (ms) => sleep(ms) }});"
+    );
+    let repl = Repl::new(&bootstrap, CellLimits::default()).unwrap();
+
+    let ctx = context();
+    let first = repl
+        .evaluate(
+            r#"
+            let kept = "alive";
+            await waitMs(15);
+            let caught = null;
+            try {
+                await waitMs(10_000);
+            } catch (error) {
+                caught = String(error);
+            }
+            write({ kept, caught });
+            "#
+            .into(),
+            Arc::new(Fixture(0)),
+            CancellationToken::new(),
+            ctx.clone(),
+            Duration::from_millis(400),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(first, CellResult::Success { .. }), "{first:?}");
+    let out = ctx.take_output();
+    let [CellOutput::Text { text }] = out.as_slice() else {
+        panic!("expected single text output, got {out:?}");
+    };
+    let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["kept"], "alive");
+    assert!(
+        parsed["caught"]
+            .as_str()
+            .is_some_and(|m| m.contains("exceeds remaining execution timeout")),
+        "unexpected caught error: {parsed:?}"
+    );
+
+    let ctx2 = context();
+    let second = repl
+        .evaluate(
+            "write(kept);".into(),
+            Arc::new(Fixture(0)),
+            CancellationToken::new(),
+            ctx2.clone(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(second, CellResult::Success { .. }), "{second:?}");
+    assert!(
+        matches!(ctx2.take_output().as_slice(), [CellOutput::Text { text }] if text == r#""alive""#)
+    );
+    repl.close().await.unwrap();
+}

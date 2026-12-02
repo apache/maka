@@ -131,7 +131,7 @@ impl ClickablePoint {
             return Ok(Some(point));
         }
         prepare(&self.element)?;
-        normal_point(&self.element, cancellation)
+        visible_point(&self.element, cancellation)
     }
 
     /// Return the original global logical point, which may be absent. Absence
@@ -147,7 +147,7 @@ impl ClickablePoint {
         {
             return Ok(Some(point));
         }
-        normal_point(&self.element, cancellation)
+        visible_point(&self.element, cancellation)
     }
 }
 
@@ -156,6 +156,41 @@ pub(crate) fn center_is_visible(
     cancellation: &CancellationToken,
 ) -> Result<bool, ToolError> {
     normal_point(element, cancellation).map(|point| point.is_some())
+}
+
+/// Prefer the element's geometric center when visible inside its clipped
+/// window/scroll-area bounds; for tall document views (e.g. an 80-line
+/// AXTextArea inside an AXScrollArea) whose full center sits below the
+/// viewport, fall back to the center of the visible intersection so indexed
+/// scroll and click still target the visible portion of the element.
+fn visible_point(
+    element: &RetainedElement,
+    cancellation: &CancellationToken,
+) -> Result<Option<[f64; 2]>, ToolError> {
+    let frame: Rect = frame_attribute(element)?
+        .ok_or_else(|| failed("page element has no AXFrame for its clickable point"))?
+        .into();
+    let Some(clipped) = clipped_frame(element, cancellation)? else {
+        return Ok(None);
+    };
+    let full_center = center(frame);
+    // SAFETY: these are by-value CoreGraphics geometry values.
+    if unsafe {
+        CGRectContainsPoint(
+            clipped,
+            Point {
+                x: full_center[0],
+                y: full_center[1],
+            },
+        )
+    } {
+        return Ok(Some(full_center));
+    }
+    let intersection = unsafe { CGRectIntersection(frame, clipped) };
+    if unsafe { CGRectIsEmpty(intersection) || CGRectIsNull(intersection) } {
+        return Ok(None);
+    }
+    Ok(Some(center(intersection)))
 }
 
 fn normal_point(
