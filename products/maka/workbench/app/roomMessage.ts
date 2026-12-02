@@ -254,15 +254,17 @@ export function roomTextNeedsMarkdown(text: string): boolean {
   return /[#*_~`\[\]<>!\\&@$]|^(?: {4}|\t)|^\s*(?:[-+=]|\d+[.)])|https?:|www\./i.test(text);
 }
 
+// One lightness and a moderate chroma (OKLCH L 0.54, C 0.08) around the hue wheel, so no
+// avatar shouts over the cool neutrals; white initials read at >= 4.8:1 on each.
 const AVATAR_PALETTE = [
-  '#4F7CAC',
-  '#7A68C8',
-  '#3D8B74',
-  '#C47D3B',
-  '#B65A7D',
-  '#4E8899',
-  '#7D8B3D',
-  '#9A63B5',
+  '#49729c', // blue
+  '#65699d', // indigo
+  '#3c7d63', // green
+  '#8f653a', // amber
+  '#905b79', // plum
+  '#287b88', // teal
+  '#985c57', // clay
+  '#7d6192', // violet
 ] as const;
 
 /** Deterministic accent color for an Agent session avatar in Rooms. */

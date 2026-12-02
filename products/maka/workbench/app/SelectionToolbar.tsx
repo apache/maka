@@ -22,7 +22,15 @@ import { Button } from 'nsh/base';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
-import { C, captionTextStyle, floatingStyle, quietFocusStyle, quietHoverStyle, radius } from './ui';
+import {
+  C,
+  captionTextStyle,
+  floatingStyle,
+  quietFocusStyle,
+  quietHoverStyle,
+  radius,
+  fontWeights,
+} from './ui';
 
 function ToolbarAction(props: {
   icon: IconName;
@@ -52,7 +60,9 @@ function ToolbarAction(props: {
       {...press}
     >
       <Icon name={props.icon} size={13} color={C.secondary} />
-      <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '500' }}>{props.label}</Text>
+      <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+        {props.label}
+      </Text>
     </Button>
   );
 }

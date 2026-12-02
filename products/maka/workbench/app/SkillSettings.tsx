@@ -37,7 +37,7 @@ import {
   SettingsSection,
   settingsInset,
 } from './SettingsPage';
-import { C } from './ui';
+import { C, fontSizes, captionTextStyle } from './ui';
 
 export function SkillSettings(props: { owner: SkillSettingsOwner }) {
   const owner = props.owner;
@@ -86,7 +86,7 @@ function Library(props: { owner: SkillSettingsOwner }) {
                   tone={entry().shadowedBy || !entry().preference.enabled ? 'muted' : undefined}
                   trailing={
                     <If when={entry().shadowedBy || !entry().preference.enabled}>
-                      <Text style={{ fontSize: 13, lineHeight: 16, color: C.muted }}>
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
                         {entry().shadowedBy ? tr('Overridden') : tr('Disabled')}
                       </Text>
                     </If>
@@ -216,7 +216,7 @@ function Detail(props: { owner: SkillSettingsOwner }) {
                     style={[
                       {
                         fontFamily: 'monospace',
-                        fontSize: 13,
+                        fontSize: fontSizes.secondary,
                         lineHeight: platform.idiom === 'terminal' ? 16 : 20,
                         color: C.text,
                       },

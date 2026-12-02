@@ -96,6 +96,7 @@ import {
   quietHoverStyle,
   radius,
   textTooltip,
+  fontSizes,
 } from './ui';
 import type { WorkspaceFileAnchor, WorkspaceFileTarget } from './workspaceFileState';
 
@@ -1043,7 +1044,9 @@ function SourceEditorView(props: {
             hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
-            <Text style={{ ...codeTextStyle, fontSize: 11, color: C.secondary }}>Aa</Text>
+            <Text style={{ ...codeTextStyle, fontSize: fontSizes.caption, color: C.secondary }}>
+              Aa
+            </Text>
           </Button>
           <Button
             accessibilityLabel={tr('Whole word')}
@@ -1059,7 +1062,9 @@ function SourceEditorView(props: {
             hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
-            <Text style={{ ...codeTextStyle, fontSize: 11, color: C.secondary }}>W</Text>
+            <Text style={{ ...codeTextStyle, fontSize: fontSizes.caption, color: C.secondary }}>
+              W
+            </Text>
           </Button>
           <Button
             accessibilityLabel={tr('Previous match')}

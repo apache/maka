@@ -19,7 +19,7 @@
 
 import { sameHistoryRow } from './history';
 import { createPendingRecovery } from './pendingRecovery';
-import { lineWidth, radius, textTooltip } from './ui';
+import { actionFocusStyle, lineWidth, radius, textTooltip, fontWeights } from './ui';
 import {
   createText,
   UiError,
@@ -113,13 +113,13 @@ export function InteractionAction(props: {
         alignItems: 'center',
         gap: 8,
         backgroundColor: primaryFill()
-          ? C.accentText
+          ? C.action
           : props.selected || (props.primary && props.disabled)
             ? C.cardRaised
             : C.card,
       }}
-      hoverStyle={{ backgroundColor: props.primary ? C.accentHover : C.cardRaised }}
-      focusStyle={props.primary ? { backgroundColor: C.accentHover } : cardFocusStyle()}
+      hoverStyle={{ backgroundColor: props.primary ? C.actionHover : C.cardRaised }}
+      focusStyle={props.primary ? actionFocusStyle() : cardFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
       <If when={props.kind}>
@@ -128,7 +128,7 @@ export function InteractionAction(props: {
       <If when={props.icon}>
         <Icon
           name={props.icon!}
-          color={primaryFill() ? C.onAccent : terminalDisabled() ? C.muted : C.secondary}
+          color={primaryFill() ? C.onAction : terminalDisabled() ? C.muted : C.secondary}
         />
       </If>
       <If when={!props.iconOnly}>
@@ -136,8 +136,8 @@ export function InteractionAction(props: {
           style={{
             ...bodyTextStyle,
             flexShrink: 1,
-            color: primaryFill() ? C.onAccent : terminalDisabled() ? C.muted : C.text,
-            fontWeight: props.primary ? '600' : '400',
+            color: primaryFill() ? C.onAction : terminalDisabled() ? C.muted : C.text,
+            fontWeight: props.primary ? fontWeights.medium : fontWeights.regular,
           }}
         >
           {props.label}
@@ -767,7 +767,9 @@ export function InteractionComposer({
           >
             <Icon name="shield" color={C.secondary} />
           </If>
-          <Text style={{ ...bodyTextStyle, flex: 1, color: C.text, fontWeight: '600' }}>
+          <Text
+            style={{ ...bodyTextStyle, flex: 1, color: C.text, fontWeight: fontWeights.semibold }}
+          >
             {title()}
           </Text>
         </View>
@@ -811,7 +813,7 @@ export function InteractionComposer({
                   <View style={{ gap: 4 }}>
                     <Text
                       style={[
-                        { ...bodyTextStyle, color: C.text, fontWeight: '600' },
+                        { ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium },
                         { userSelect: 'text' },
                       ]}
                     >
@@ -941,7 +943,7 @@ export function InteractionComposer({
                       <View style={{ gap: 8 }}>
                         <Text
                           style={[
-                            { ...bodyTextStyle, color: C.text, fontWeight: '600' },
+                            { ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium },
                             { userSelect: 'text' },
                           ]}
                         >{`${index() + 1}. ${question().question}`}</Text>
@@ -1112,7 +1114,7 @@ export function InteractionComposer({
                       flex: 1,
                       minWidth: 0,
                       color: C.text,
-                      fontWeight: '600',
+                      fontWeight: fontWeights.medium,
                     },
                     { userSelect: 'text' },
                   ]}

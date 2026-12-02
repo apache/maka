@@ -220,7 +220,7 @@ export function createBotTranscriptCore(
         changed();
         return;
       }
-      for (let reconnects = 0; alive;) {
+      for (let reconnects = 0; alive; ) {
         let opened: Awaited<ReturnType<Subscribe>> | null = null;
         try {
           opened = await host.subscribe('agent', 'watchBotOutbox', { limit: 0 });

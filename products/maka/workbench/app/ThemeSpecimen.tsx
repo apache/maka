@@ -20,7 +20,7 @@
 import { Text, View } from 'nsh';
 import { tr } from './locale';
 import type { Look } from './look';
-import { codeTextStyle, lookColors, lookShape, secondaryTextStyle } from './ui';
+import { codeTextStyle, lookColors, lookShape, secondaryTextStyle, fontWeights } from './ui';
 
 /** A piece of a conversation in a look, in the appearance in effect or the one `dark` names:
  * what the settings page has none of.
@@ -96,7 +96,7 @@ export function Specimen(props: { look(): Look | null; compact?: boolean; dark?:
               ...raisedShadow(),
             }}
           >
-            {line(tr('Send'), C.onAccent, { fontWeight: '600' })}
+            {line(tr('Send'), C.onAccent, { fontWeight: fontWeights.medium })}
           </View>
           <If when={!props.compact}>
             <View

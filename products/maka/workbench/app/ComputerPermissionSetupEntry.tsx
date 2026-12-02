@@ -32,7 +32,7 @@ import {
   systemPermissionName,
 } from './ComputerPermissionSetup';
 import type { SystemPermissionRequest } from './computerPermissionSetupState';
-import { C, captionTextStyle } from './ui';
+import { C, captionTextStyle, fontWeights, fontSizes } from './ui';
 
 function ComputerPermissionSetupEntry() {
   const params = shell.params as {
@@ -69,7 +69,9 @@ function ComputerPermissionSetupEntry() {
         titleBar={{ style: 'hidden', height: 0 }}
       >
         <View class="flex-1 p-3 gap-1" style={{ backgroundColor: C.surface }}>
-          <Text style={{ fontSize: 15, fontWeight: '600', color: C.text }}>
+          <Text
+            style={{ fontSize: fontSizes.title, fontWeight: fontWeights.semibold, color: C.text }}
+          >
             {systemPermissionName(grant) + ' · ' + application}
           </Text>
           <View class="flex-row items-center gap-3">

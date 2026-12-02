@@ -232,7 +232,7 @@ test("a theme block fills from its preset, and the skill's example reads whole",
 test('changed main colors derive optional colors for that appearance only', () => {
   const pale = look.readThemeBlock({
     base: 'default',
-    cssVars: { light: { background: '#d8e6f3' }, dark: { primary: '#8AB8F8' } },
+    cssVars: { light: { background: '#d8e6f3' }, dark: { primary: '#6CBCF0' } },
   }).look;
   const light = look.lookTokens(pale.cssVars.light);
   const dark = look.lookTokens(pale.cssVars.dark);
@@ -240,7 +240,7 @@ test('changed main colors derive optional colors for that appearance only', () =
   assert.ok(look.contrast(light.muted, '#d8e6f3') >= 4.5);
   assert.equal(light.sidebar, light.surface);
   assert.equal(light.line, light.pressed);
-  assert.equal(dark.muted, '#969ba4');
+  assert.equal(dark.muted, '#8e97a2');
 
   const terminal = look.readThemeBlock({
     base: 'terminal',
@@ -298,7 +298,36 @@ test('every preset reads in both appearances', () => {
         assert.ok(look.contrast(tokens.text, tokens[step]) >= 4.5, `${at} text on ${step}`);
       assert.ok(look.contrast(tokens.accentText, content) >= 4.5, `${at} accent text`);
       assert.ok(look.contrast(tokens.onAccent, tokens.accent) >= 4.5, `${at} text on accent`);
+      assert.ok(look.contrast(tokens.onAction, tokens.action) >= 4.5, `${at} action label`);
+      assert.ok(look.contrast(tokens.onAction, tokens.actionHover) >= 4.5, `${at} hovered action`);
     }
+});
+
+test('an action button keeps its label readable at rest, hovered and focused in any look', () => {
+  // A palette the editor accepts (foreground at 4.5:1 or more) must not fade the label when the
+  // button is hovered or focused: the reported case was white on a mid blue at 4.54:1 falling
+  // to 3.41:1 once the fill stepped toward the background.
+  const palettes = [
+    { background: '#ffffff', foreground: '#2f6fb0', primary: '#2f6fb0' },
+    { background: '#ffffff', foreground: '#767676', primary: '#0a0a0a' },
+    { background: '#f6f1e5', foreground: '#6b5a3c', primary: '#b5392a' },
+    { background: '#121317', foreground: '#8c94a0', primary: '#8ab8f8' },
+    { background: '#0c0f0a', foreground: '#b8f5b0', primary: '#ffb000' },
+  ];
+  for (const colors of palettes) {
+    assert.ok(look.contrast(colors.foreground, colors.background) >= 4.5, colors.foreground);
+    const tokens = look.lookTokens(colors);
+    // The label is the best-reading of the background, white and near black on the ink.
+    for (const candidate of [colors.background, '#ffffff', '#111111'])
+      assert.ok(
+        look.contrast(tokens.onAction, tokens.action) >= look.contrast(candidate, tokens.action),
+      );
+    for (const fill of ['action', 'actionHover'])
+      assert.ok(
+        look.contrast(tokens.onAction, tokens[fill]) >= 4.5,
+        `${colors.foreground} on ${colors.background}: ${fill}`,
+      );
+  }
 });
 
 test('latest selections persist after a delayed failed write without blocking the owner', async (t) => {

@@ -73,7 +73,7 @@ export const richTooltipStyle = () => ({
   maxWidth: TOOLTIP_MAX_WIDTH,
 });
 export const tooltipTextStyle = () => ({
-  fontSize: 12,
+  fontSize: fontSizes.small,
   lineHeight: 16,
   color: C.text,
   numberOfLines: 4,
@@ -87,55 +87,69 @@ export function textTooltip(text: () => string | undefined): JSX.Element {
   );
 }
 
+// The default look: cool, nearly colorless neutrals, ink for the one action a view asks for,
+// and the logo's blue only where something is focused, selected or a link.
 const DARK = {
-  background: '#161719',
-  surface: '#202123',
-  raised: '#2a2b2e',
-  text: '#f0f1f3',
-  secondary: '#c6c9ce',
-  muted: '#969ba4',
-  accent: '#8ab8f8',
-  accentHover: '#b6d3ff',
+  background: '#111418',
+  surface: '#181b20',
+  raised: '#21252b',
+  text: '#eef1f5',
+  secondary: '#c3c9d1',
+  muted: '#8e97a2',
+  accent: '#6cbcf0',
+  accentHover: '#9ad3f7',
   /** The accent as text on the window's surfaces (links, a selected item's label). */
-  accentText: '#8ab8f8',
+  accentText: '#6cbcf0',
   /** Text and icons on an accent fill. */
-  onAccent: '#161719',
+  onAccent: '#0f1215',
+  /** The fill of the one action a view leads with (Send, a dialog's confirm): ink, not a hue. */
+  action: '#eef1f5',
+  /** `action` hovered or pressed. */
+  actionHover: '#d3d9e1',
+  /** Text and icons on an `action` fill. */
+  onAction: '#12161c',
+  /** Maka's own mark: the logo's blue. */
+  brand: '#47a3e2',
   warning: '#e7b86b',
   danger: '#f48a8a',
-  line: '#37393e',
+  line: '#2b3037',
   /** A fill one step above `raised`: a control pressed or hovered there. Never a look's lines. */
-  pressed: '#37393e',
+  pressed: '#2b3037',
   /** The sidebar's fill. */
-  sidebar: '#161719',
+  sidebar: '#0f1215',
   success: '#9bd5a5',
-  added: '#203527',
-  removed: '#382528',
+  added: '#1d3326',
+  removed: '#3a2428',
   /** Behind a dialog. */
   scrim: '#00000099',
   /** Under what floats: menus and popovers. */
-  shadow: '#00000073',
+  shadow: '#00000099',
 };
 const LIGHT: typeof DARK = {
   background: '#ffffff',
-  surface: '#f5f5f6',
-  raised: '#ebebed',
-  text: '#1c1d1f',
-  secondary: '#45484e',
-  muted: '#6c7079',
-  accent: '#2f6bd8',
-  accentHover: '#1f56b8',
-  accentText: '#2f6bd8',
+  surface: '#f0f3f7',
+  raised: '#e7ebf0',
+  text: '#12161c',
+  secondary: '#3d444e',
+  muted: '#5f6772',
+  accent: '#1a6aa8',
+  accentHover: '#155a90',
+  accentText: '#1a6aa8',
   onAccent: '#ffffff',
+  action: '#12161c',
+  actionHover: '#2d343e',
+  onAction: '#ffffff',
+  brand: '#47a3e2',
   warning: '#9a5b00',
   danger: '#c43c3c',
-  line: '#dcdde0',
-  pressed: '#dcdde0',
-  sidebar: '#f5f5f6',
+  line: '#e1e5eb',
+  pressed: '#dde2e8',
+  sidebar: '#f6f8fa',
   success: '#1f7a3a',
-  added: '#e3f3e7',
-  removed: '#fbe8e9',
-  scrim: '#00000040',
-  shadow: '#0000001f',
+  added: '#e2f3e6',
+  removed: '#fbe7e8',
+  scrim: '#0c121c40',
+  shadow: '#0c121c29',
 };
 /** The default palette's colors in one appearance. */
 export const defaultColors = (dark: boolean) => (dark ? DARK : LIGHT);
@@ -149,6 +163,14 @@ const darkLook = (look: Look | null) => {
 };
 /** Whether the interface is dark. */
 export const isDark = () => darkLook(appearance.look());
+/** Categorical series colors: the accent, then teal, violet, amber, rose and slate at one
+ * lightness per appearance, each >= 3:1 on a card. Status colors stay for status. */
+export const chartColors = () => [
+  C.accent,
+  ...(isDark()
+    ? ['#68c4b8', '#b6a3f0', '#daa75d', '#ec93a8', '#a3b3c4']
+    : ['#167f75', '#7460a7', '#93640c', '#a35166', '#627080']),
+];
 /** The shape of `look` (null for the default look) in the appearance in effect, or the one
  * `dark` names; terminals keep their own. */
 export function lookShape(look: () => Look | null, dark?: boolean) {
@@ -255,8 +277,64 @@ export function lookColors(look: () => Look | null, appearanceDark?: boolean): C
 /** The interface's colors, in the appearance and palette in effect: read them where they are drawn. */
 export const C = lookColors(() => appearance.look());
 
+/** The type scale: every text size the desktop draws. Badges and counters use `micro`, captions
+ * and metadata `caption`/`small`, secondary rows `secondary`, reading text `body`, a pane's or
+ * card's title `title`, a page heading `heading`, and the one greeting a view may lead with
+ * `display`. */
+export const fontSizes = {
+  micro: 10,
+  caption: 11,
+  small: 12,
+  secondary: 13,
+  body: 14,
+  /** A third-level heading in a reply: between reading text and a title. */
+  subtitle: 15,
+  title: 17,
+  heading: 22,
+  display: 28,
+} as const;
+/** The weights the interface uses; text carries no other. Text is light by default: `medium`
+ * marks emphasis (a selected row, a control's label), `semibold` only a dialog's or page's
+ * title, and section headers stay `regular` in `muted`. */
+export const fontWeights = {
+  regular: '400',
+  medium: '500',
+  semibold: '600',
+  bold: '700',
+} as const;
+/** The greeting a new conversation leads with: large, tight, regular weight. */
+export const displayTextStyle = {
+  fontSize: fontSizes.display,
+  lineHeight: 34,
+  letterSpacing: -0.6,
+  fontWeight: fontWeights.regular,
+};
+/** A section header in a list or rail (`Projects`, `Pinned`): small, regular and muted, so the
+ * rows under it lead. */
+export const sectionHeaderTextStyle = () => ({
+  fontSize: fontSizes.secondary,
+  lineHeight: 20,
+  fontWeight: fontWeights.regular,
+  color: C.muted,
+});
+/** A pane's, card's or dialog's title. */
+export const titleTextStyle = {
+  fontSize: fontSizes.title,
+  lineHeight: 24,
+  letterSpacing: -0.1,
+  fontWeight: fontWeights.semibold,
+};
+/** How long motion takes: `fast` for press and hover feedback, `base` for what appears or
+ * moves in place, `slow` for what crosses the window. */
+export const durations = { fast: 150, base: 200, slow: 300 } as const;
+/** The one curve the interface moves on: a quick start that settles (ease-out-quart). */
+export const easeOut = [0.165, 0.84, 0.44, 1] as const;
+
 // Cells have a fixed 16-point row; native pixels retain the prose leading.
-export const bodyTextStyle = { fontSize: 14, lineHeight: platform.idiom === 'terminal' ? 16 : 24 };
+export const bodyTextStyle = {
+  fontSize: fontSizes.body,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 24,
+};
 export const chatBodyTextStyle = () =>
   platform.idiom !== 'terminal' && appearance.chatLineSpacing() === 'compact'
     ? { ...bodyTextStyle, lineHeight: 22 }
@@ -268,14 +346,17 @@ export const readingTextStyle = () => {
   return spacing ? { ...body, letterSpacing: spacing } : body;
 };
 export const secondaryTextStyle = {
-  fontSize: 13,
+  fontSize: fontSizes.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
 };
-export const inputTextStyle = { fontSize: 14, lineHeight: platform.idiom === 'terminal' ? 16 : 20 };
-export const captionTextStyle = { fontSize: 13, lineHeight: 16 };
+export const inputTextStyle = {
+  fontSize: fontSizes.body,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+};
+export const captionTextStyle = { fontSize: fontSizes.secondary, lineHeight: 16 };
 export const codeTextStyle = {
   fontFamily: 'monospace',
-  fontSize: 13,
+  fontSize: fontSizes.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
 };
 // Rounded Input clipping rasterizes the editor on a cell surface.
@@ -355,6 +436,22 @@ export const quietFocusStyle = () =>
         outlineOffset: -2,
       };
 export const quietHoverStyle = () => ({ backgroundColor: C.card });
+/** Keyboard focus on an `action` button: a ring outside it in the accent, the fill and its label
+ * unchanged, so focus reads apart from hover and never costs the label contrast. */
+export const actionFocusStyle = () =>
+  platform.idiom === 'terminal'
+    ? { backgroundColor: C.actionHover }
+    : {
+        outlineStyle: 'solid' as const,
+        outlineWidth: 2,
+        outlineColor: C.accent,
+        outlineOffset: 2,
+      };
+/** The one shadow under what floats (menus, popovers, a floating composer): large, soft and
+ * pulled in at its edges so it reads as lift, not as a border. */
+export const floatingElevation = () => floatingShadow(`0 12px 32px -6px ${C.shadow}`);
+/** A modal dialog's shadow: the floating one, farther. */
+export const dialogElevation = () => floatingShadow(`0 24px 56px -12px ${C.shadow}`);
 /** The surface every menu, select, context menu and popover shares. Its inset
  * keeps its rows' radius (8) concentric with its own (12). */
 export const floatingStyle = () => ({
@@ -365,7 +462,7 @@ export const floatingStyle = () => ({
   borderWidth: lineWidth(),
   borderColor: C.line,
   borderRadius: radius(12),
-  ...(platform.idiom === 'terminal' ? {} : { boxShadow: floatingShadow(`0 8px 24px ${C.shadow}`) }),
+  ...(platform.idiom === 'terminal' ? {} : { boxShadow: floatingElevation() }),
 });
 /** A menu row: a 16-point icon lane at 12 points from the surface's edge, the
  * text lane at 36, and a trailing lane for the check, shortcut or chevron. */
@@ -381,11 +478,9 @@ export const menuRowStyle = () => ({
 });
 /** Hover and keyboard focus look alike in a menu: one row is current. */
 export const menuRowHoverStyle = () => ({ backgroundColor: C.floatingRaised });
-export const menuDetailTextStyle = { fontSize: 12, lineHeight: 16 };
+export const menuDetailTextStyle = { fontSize: fontSizes.small, lineHeight: 16 };
 export const menuLabelStyle = () => ({
-  ...menuDetailTextStyle,
-  fontWeight: '500' as const,
-  color: C.muted,
+  ...sectionHeaderTextStyle(),
   paddingHorizontal: 8,
   paddingTop: 8,
   paddingBottom: 4,
@@ -432,7 +527,11 @@ export function IconButton(props: {
       focusStyle={quietFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
-      <Icon name={props.icon} color={props.selected ? C.accentText : C.muted} />
+      <Icon
+        name={props.icon}
+        color={props.selected ? C.accentText : C.muted}
+        filled={props.selected}
+      />
     </Button>
   );
 }
@@ -445,7 +544,10 @@ export const disclosureTitleStyle = { ...captionTextStyle, flex: 1, minWidth: 0 
  */
 export function animateDisclosure() {
   if (!reduceMotion())
-    LayoutAnimation.configureNext({ duration: 200, update: { type: 'easeInEaseOut' } });
+    LayoutAnimation.configureNext({
+      duration: durations.base,
+      update: { type: 'bezier', bezier: [...easeOut] },
+    });
 }
 export function DisclosureChevron(props: { open: boolean; size?: number; color?: string }) {
   const color = () => props.color ?? C.secondary;
@@ -649,7 +751,7 @@ export function ViewSegment(props: { label: string; selected: boolean; onPress: 
         style={{
           ...captionTextStyle,
           color: props.selected ? C.text : C.secondary,
-          fontWeight: props.selected ? '500' : undefined,
+          fontWeight: props.selected ? fontWeights.medium : undefined,
         }}
       >
         {props.label}
@@ -753,8 +855,8 @@ export function Header(props: {
           <Text
             style={[
               desktop
-                ? { color: C.text, flexShrink: 1, minWidth: 0, fontWeight: '600' }
-                : { color: C.text, flex: 1, minWidth: 0, fontWeight: '500' },
+                ? { color: C.text, flexShrink: 1, minWidth: 0, fontWeight: fontWeights.semibold }
+                : { color: C.text, flex: 1, minWidth: 0, fontWeight: fontWeights.medium },
               { numberOfLines: 1 },
             ]}
           >
@@ -876,7 +978,12 @@ export function Header(props: {
           activeStyle={quietActiveStyle()}
           focusStyle={quietFocusStyle()}
         >
-          <Icon name="inspector" size={15} color={props.inspector!.open ? C.text : C.muted} />
+          <Icon
+            name="inspector"
+            size={15}
+            color={props.inspector!.open ? C.text : C.muted}
+            filled={props.inspector!.open}
+          />
         </Button>
       </If>
       {props.views}
@@ -906,7 +1013,12 @@ export function Header(props: {
             style={[{ width: 15, height: 15 }, { pointerEvents: 'none' }]}
           >
             <View class="group-hover/stage-toggle:opacity-0">
-              <Icon name="panelRight" size={15} color={props.stage!.open ? C.text : C.muted} />
+              <Icon
+                name="panelRight"
+                size={15}
+                color={props.stage!.open ? C.text : C.muted}
+                filled={props.stage!.open}
+              />
             </View>
             <View
               class="opacity-0 group-hover/stage-toggle:opacity-100"
@@ -916,6 +1028,7 @@ export function Header(props: {
                 name={props.stage!.open ? 'panelRightClose' : 'panelRightOpen'}
                 size={15}
                 color={props.stage!.open ? C.text : C.muted}
+                filled={props.stage!.open}
               />
             </View>
           </View>

@@ -24,7 +24,7 @@ import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { providerLabel } from './settingsLabels';
 import { SettingsButton, SettingsRow, SettingsSection } from './SettingsPage';
-import { C } from './ui';
+import { C, fontWeights, fontSizes } from './ui';
 
 export function ConnectionLogin(props: { owner: ModelSettingsOwner; disabled: boolean }) {
   const owner = props.owner;
@@ -98,9 +98,9 @@ export function ConnectionLogin(props: { owner: ModelSettingsOwner; disabled: bo
                   style={[
                     {
                       color: C.text,
-                      fontSize: 18,
+                      fontSize: fontSizes.title,
                       lineHeight: 24,
-                      fontWeight: '600',
+                      fontWeight: fontWeights.medium,
                       fontFamily: 'monospace',
                     },
                     { userSelect: 'text' },

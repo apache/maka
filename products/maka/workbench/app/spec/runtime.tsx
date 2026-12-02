@@ -63,6 +63,7 @@ import {
   controlHoverStyle,
   controlStyle,
   lineWidth,
+  fontWeights,
 } from '../ui';
 import type { SpecSession } from './session.ts';
 
@@ -573,7 +574,7 @@ export function SpecRenderer(props: {
                       pendingConfirm()!.resolved.confirm!.variant === 'danger'
                         ? C.background
                         : C.onAccent,
-                    fontWeight: '600',
+                    fontWeight: fontWeights.medium,
                   }}
                 >
                   {pendingConfirm()!.resolved.confirm!.confirmLabel ?? tr('Confirm')}

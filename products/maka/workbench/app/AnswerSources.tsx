@@ -28,6 +28,7 @@ import {
   radius,
   secondaryTextStyle,
   textTooltip,
+  fontSizes,
 } from './ui';
 
 export type { AnswerSource } from './answerCitations';
@@ -75,7 +76,7 @@ function SourceLink(props: { source(): AnswerSource; chip?: boolean; openLink: O
       <Text
         style={
           props.chip
-            ? { fontSize: 11, lineHeight: 16, color: C.secondary }
+            ? { fontSize: fontSizes.caption, lineHeight: 16, color: C.secondary }
             : { ...secondaryTextStyle, color: C.accentText }
         }
       >

@@ -66,7 +66,16 @@ import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { LoadingIndicator } from './Loading';
 import { readSettingsModels, settingsModelKey } from './settings';
 import { accessLabel } from './SessionPermissionsSelect';
-import { bodyTextStyle, C, captionTextStyle, radius, textTooltip, toolbarControlStyle } from './ui';
+import {
+  bodyTextStyle,
+  C,
+  captionTextStyle,
+  radius,
+  textTooltip,
+  toolbarControlStyle,
+  fontWeights,
+  fontSizes,
+} from './ui';
 import { sameValue } from '../../../../plugins/shared/value';
 
 type Props = {
@@ -723,9 +732,9 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             role="header"
             style={{
               color: C.text,
-              fontSize: platform.idiom === 'terminal' ? 14 : 20,
+              fontSize: platform.idiom === 'terminal' ? 14 : fontSizes.title,
               lineHeight: platform.idiom === 'terminal' ? 16 : 28,
-              fontWeight: '600',
+              fontWeight: fontWeights.semibold,
             }}
           >
             {tr(editingPlan() ? 'Edit discovery plan title' : 'New discovery plan title')}
@@ -764,7 +773,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
           <View
             style={{ padding: 10, borderRadius: radius(8), backgroundColor: C.background, gap: 6 }}
           >
-            <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: '500' }}>
+            <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
               {tr(state())}
             </Text>
             <Text style={{ ...captionTextStyle, color: C.secondary }}>

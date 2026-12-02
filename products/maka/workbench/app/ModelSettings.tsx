@@ -83,6 +83,8 @@ import {
   quietHoverStyle,
   radius,
   textTooltip,
+  fontWeights,
+  fontSizes,
 } from './ui';
 
 const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
@@ -490,7 +492,7 @@ export function ModelSettings(props: {
                 flexShrink: 1,
                 ...captionTextStyle,
                 lineHeight: terminal ? 16 : 20,
-                fontWeight: contributed()?.key === item().key ? '500' : undefined,
+                fontWeight: contributed()?.key === item().key ? fontWeights.medium : undefined,
                 color: contributed()?.key === item().key ? C.text : C.secondary,
               },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -678,8 +680,8 @@ export function ModelSettings(props: {
                   flex: 1,
                   minWidth: 0,
                   color: C.text,
-                  fontWeight: '600',
-                  fontSize: 18,
+                  fontWeight: fontWeights.semibold,
+                  fontSize: fontSizes.title,
                   lineHeight: terminal ? 16 : 24,
                 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },

@@ -41,6 +41,10 @@ import {
   quietFocusStyle,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  sectionHeaderTextStyle,
+  menuDetailTextStyle,
 } from './ui';
 import { orderWorktrees } from './WorktreePicker';
 import type { WorkspaceFileTarget } from './workspaceFileState';
@@ -411,7 +415,7 @@ export function StageLaunchpad(props: {
                     >
                       {pr().title}
                     </Text>
-                    <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                    <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                       {`#${pr().number}`}
                     </Text>
                   </Button>
@@ -438,7 +442,7 @@ export function StageLaunchpad(props: {
                     <Icon name="gitBranch" size={14} color={C.secondary} />
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.text, fontWeight: '500' },
+                        { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
                         { numberOfLines: 1 },
                       ]}
                     >
@@ -447,7 +451,7 @@ export function StageLaunchpad(props: {
                     <If when={Boolean(w().branch)}>
                       <Text
                         style={[
-                          { fontSize: 12, lineHeight: 16, color: C.muted, flex: 1, minWidth: 0 },
+                          { ...menuDetailTextStyle, color: C.muted, flex: 1, minWidth: 0 },
                           { numberOfLines: 1 },
                         ]}
                       >
@@ -480,7 +484,7 @@ export function StageLaunchpad(props: {
                       <Icon name="file" size={14} color={C.muted} />
                       <Text
                         style={[
-                          { ...captionTextStyle, color: C.text, fontWeight: '500' },
+                          { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
                           { numberOfLines: 1 },
                         ]}
                       >
@@ -488,7 +492,7 @@ export function StageLaunchpad(props: {
                       </Text>
                       <Text
                         style={[
-                          { fontSize: 12, lineHeight: 16, color: C.muted, flex: 1, minWidth: 0 },
+                          { ...menuDetailTextStyle, color: C.muted, flex: 1, minWidth: 0 },
                           { numberOfLines: 1 },
                         ]}
                       >
@@ -504,9 +508,7 @@ export function StageLaunchpad(props: {
 
         {/* New 4-Card Grid */}
         <View style={{ gap: 8 }}>
-          <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: '500', color: C.muted }}>
-            {tr('New')}
-          </Text>
+          <Text style={sectionHeaderTextStyle()}>{tr('New')}</Text>
           <View
             style={{
               flexDirection: 'row',
@@ -534,7 +536,9 @@ export function StageLaunchpad(props: {
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name={card().icon} size={16} color={C.secondary} />
-                  <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '500' }}>
+                  <Text
+                    style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
+                  >
                     {card().label}
                   </Text>
                 </Button>
@@ -546,9 +550,7 @@ export function StageLaunchpad(props: {
         {/* Suggested Pull Requests & Linked Worktrees */}
         <If when={hasSuggestions()}>
           <View style={{ gap: 8 }}>
-            <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: '500', color: C.muted }}>
-              {tr('Suggested')}
-            </Text>
+            <Text style={sectionHeaderTextStyle()}>{tr('Suggested')}</Text>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
               <Each of={pulls().slice(0, 4)} key={(pr) => `pr:${pr.number}`}>
                 {(pr) => (
@@ -586,13 +588,13 @@ export function StageLaunchpad(props: {
                           pr().draft ? C.muted : pr().state === 'closed' ? C.accentText : C.success
                         }
                       />
-                      <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                      <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                         {`PR #${pr().number}`}
                       </Text>
                     </View>
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.text, fontWeight: '500' },
+                        { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
                         { numberOfLines: 2 },
                       ]}
                     >
@@ -636,7 +638,7 @@ export function StageLaunchpad(props: {
                         <Icon name="gitBranch" size={14} color={C.secondary} />
                         <Text
                           style={[
-                            { fontSize: 12, lineHeight: 16, color: C.muted, flex: 1, minWidth: 0 },
+                            { ...menuDetailTextStyle, color: C.muted, flex: 1, minWidth: 0 },
                             { numberOfLines: 1 },
                           ]}
                         >
@@ -645,7 +647,12 @@ export function StageLaunchpad(props: {
                       </View>
                       <Text
                         style={[
-                          { ...captionTextStyle, color: C.text, fontWeight: '500', width: '100%' },
+                          {
+                            ...captionTextStyle,
+                            color: C.text,
+                            fontWeight: fontWeights.medium,
+                            width: '100%',
+                          },
                           { numberOfLines: 1 },
                         ]}
                       >

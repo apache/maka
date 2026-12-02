@@ -30,7 +30,7 @@ import {
 } from '../../../products/maka/workbench/app/SettingsPage';
 import { SettingsField } from '../../../products/maka/workbench/app/SettingsField';
 import { tr } from '../../../products/maka/workbench/app/locale';
-import { C } from '../../../products/maka/workbench/app/ui';
+import { C, fontSizes } from '../../../products/maka/workbench/app/ui';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
 import {
   websiteUrl,
@@ -228,7 +228,7 @@ export function LibrarySettings(props: {
                 style={{
                   flex: 1,
                   minWidth: 0,
-                  fontSize: 12,
+                  fontSize: fontSizes.small,
                   lineHeight: 18,
                   color: C.danger,
                   userSelect: 'text',

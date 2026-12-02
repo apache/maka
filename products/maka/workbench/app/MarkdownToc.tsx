@@ -35,7 +35,15 @@ import {
 import { Button, Popover, Tooltip } from 'nsh/base';
 import { tr } from './locale';
 import type { TocHeadingItem, TocLayoutMode } from './markdownTocModel';
-import { C, captionTextStyle, floatingStyle, radius, tooltipStyle, tooltipTextStyle } from './ui';
+import {
+  C,
+  captionTextStyle,
+  floatingStyle,
+  radius,
+  tooltipStyle,
+  tooltipTextStyle,
+  fontWeights,
+} from './ui';
 
 const ROW_HEIGHT = platform.idiom === 'terminal' ? 16 : 26;
 const FADE_HEIGHT = 24;
@@ -228,7 +236,7 @@ function TocHeadingList(props: {
                     flex: 1,
                     minWidth: 0,
                     color: isActive() ? C.text : C.muted,
-                    fontWeight: isActive() ? '500' : '400',
+                    fontWeight: isActive() ? fontWeights.medium : fontWeights.regular,
                   },
                   { numberOfLines: 1, textOverflow: 'ellipsis' },
                 ]}
