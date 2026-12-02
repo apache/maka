@@ -179,6 +179,10 @@ struct CapsuleManifest {
     #[serde(default)]
     script_task_id: Option<String>,
     #[serde(default)]
+    goal_id: Option<String>,
+    #[serde(default)]
+    goal_objective: Option<String>,
+    #[serde(default)]
     execution_authority: Option<execution_compat::Capsule>,
     migrations: BTreeMap<String, Vec<i64>>,
     #[serde(default)]
@@ -1500,7 +1504,7 @@ async fn produce_capsule(
                 "title": format!("Compat Primary {nonce}"),
                 "automaticTitle": false,
                 "labels": ["compat"],
-                "tools": ["Shell"],
+                "tools": ["Shell", "GoalStatus"],
                 "workspace": {"kind": "directory", "path": dirs.workspace},
                 "backend": {
                     "kind": "model",
@@ -1774,6 +1778,48 @@ async fn produce_capsule(
         assert_eq!(script["kind"], "committed", "{script}");
         let script_task_id = script["taskId"].as_str().unwrap().to_owned();
         wait_successful_script_check(&client, &script_task_id).await;
+
+        let forked_obs = call(
+            &client,
+            "agent",
+            "observe",
+            json!({"sessionId": forked_session_id}),
+            Attachments::new(),
+        )
+        .await;
+        let forked_session = &forked_obs["session"];
+        let goal_objective = format!("Compat persisted goal {nonce}");
+        let goal_created = call(
+            &client,
+            "agent",
+            "changeGoal",
+            json!({
+                "kind": "create",
+                "sessionId": forked_session_id,
+                "objective": goal_objective,
+                "tokenBudget": 100_000,
+                "start": false,
+                "approval": {
+                    "target": {
+                        "sessionId": forked_session_id,
+                        "workspace": forked_session["workspace"],
+                        "permissions": forked_session["permissions"],
+                        "binding": forked_session["binding"],
+                        "boundaryRevision": forked_session["boundaryRevision"],
+                    },
+                    "backend": {
+                        "kind": "model",
+                        "connectionId": connection_id,
+                        "modelId": "gpt-4.1",
+                        "thinkingLevel": null,
+                    }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(goal_created["kind"], "committed", "{goal_created}");
+        let goal_id = goal_created["goalId"].as_str().unwrap().to_owned();
         let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
         let legacy_pairing_revision = if force_bundle_update {
@@ -1849,6 +1895,8 @@ async fn produce_capsule(
             session_data_key: "compat_capsule_state".into(),
             operation_ref,
             script_task_id: Some(script_task_id),
+            goal_id: Some(goal_id),
+            goal_objective: Some(goal_objective),
             execution_authority,
             migrations,
             host_peer_id: Some(host_peer_id),
@@ -2149,6 +2197,74 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             )
             .await;
             assert_eq!(observed["session"]["branch"]["side"], true, "{observed}");
+        }
+
+        // Persisted Goal sweep + live budget/cancel control after upgrade.
+        if let Some(goal_id) = &manifest.goal_id {
+            let goal_view = call(
+                &client,
+                "agent",
+                "goal",
+                json!({"sessionId": manifest.forked_session_id}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(goal_view["enabled"], true, "{goal_view}");
+            let current = &goal_view["current"];
+            assert_eq!(current["id"].as_str(), Some(goal_id.as_str()), "{goal_view}");
+            assert_eq!(
+                current["objective"].as_str(),
+                manifest.goal_objective.as_deref(),
+                "{goal_view}"
+            );
+            assert_eq!(current["status"], "armed", "{goal_view}");
+            assert_eq!(current["tokenBudget"], 100_000, "{goal_view}");
+            let rev = current["revision"].as_u64().unwrap();
+
+            let budgeted = call(
+                &client,
+                "agent",
+                "changeGoal",
+                json!({
+                    "kind": "control",
+                    "sessionId": manifest.forked_session_id,
+                    "goalId": goal_id,
+                    "revision": rev,
+                    "action": "set_budget",
+                    "budget": { "tokenBudget": 200_000 }
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(budgeted["kind"], "committed", "{budgeted}");
+            let rev = budgeted["revision"].as_u64().unwrap();
+
+            let cancelled = call(
+                &client,
+                "agent",
+                "changeGoal",
+                json!({
+                    "kind": "control",
+                    "sessionId": manifest.forked_session_id,
+                    "goalId": goal_id,
+                    "revision": rev,
+                    "action": "cancel"
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(cancelled["kind"], "committed", "{cancelled}");
+
+            let updated = call(
+                &client,
+                "agent",
+                "goal",
+                json!({"sessionId": manifest.forked_session_id}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(updated["current"]["status"], "cancelled", "{updated}");
+            assert_eq!(updated["current"]["tokenBudget"], 200_000, "{updated}");
         }
 
         // Presets sweep.
