@@ -38,12 +38,20 @@ pub(super) struct CaptureBudget {
     pub _guard: Option<Arc<dyn AdmissionGuard>>,
 }
 
+pub(super) enum QueuedBudget {
+    Ready(Option<Arc<dyn AdmissionGuard>>),
+    Limited,
+}
+
+pub(super) const GOAL_ALLOWANCE_CHANGED: &str = "goal_allowance_changed";
+
 /// Observed domain policy for the admission transaction, never execution authority.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum BudgetBasis {
     Interactive,
     Goal {
+        // Preserve the original on-disk evidence; admission never reuses its allowance.
         goal_id: Uuid,
         message_id: String,
         revision: u64,
@@ -138,15 +146,13 @@ impl Owner {
                 let goal = &saved.goal;
                 check_goal(goal, *id, session, message_id)?;
                 check_background(basis, &goal.arm.grant)?;
-                let meter = self.goal_meter(session).await?;
-                budget.tokens = goal_tokens(goal, &meter)?;
                 BudgetBasis::Goal {
                     goal_id: *id,
                     message_id: message_id.into(),
                     revision: saved.revision,
                     approved_tokens: goal.arm.token_budget,
                     baseline: goal.baseline.clone(),
-                    meter,
+                    meter: self.goal_meter(session).await?,
                     approval: goal.arm.grant.clone(),
                 }
             }
@@ -176,12 +182,13 @@ impl Owner {
         })
     }
 
-    pub(super) fn restore_budget_guard(
+    // The caller holds the Goal gate (for Goal requests) and Session order.
+    pub(super) async fn prepare_queued_budget(
         &self,
-        spec: &RunSpec,
+        spec: &mut RunSpec,
         bytes: Option<Vec<u8>>,
         message_id: &str,
-    ) -> Result<Option<Arc<dyn AdmissionGuard>>, String> {
+    ) -> Result<QueuedBudget, String> {
         match (&spec.budget_basis, bytes) {
             (None, None)
                 if matches!(
@@ -192,7 +199,7 @@ impl Owner {
                         | Trigger::ContextCompact
                 ) =>
             {
-                Ok(None)
+                Ok(QueuedBudget::Ready(None))
             }
             (Some(reference), Some(bytes)) => {
                 let source: BudgetBasis =
@@ -202,8 +209,43 @@ impl Owner {
                     return Err("budget_basis_content_changed".into());
                 }
                 check_source(&source, spec, message_id)?;
-                self.bound_budget_guard(&spec.session_id, spec.budget.clone(), source, blob)
-                    .map(Some)
+                if let BudgetBasis::Goal {
+                    goal_id,
+                    baseline,
+                    approval,
+                    ..
+                } = &source
+                {
+                    if !self.settings.goals {
+                        return Err("background_budget_source_unavailable".into());
+                    }
+                    let session = &spec.session_id;
+                    let mut saved = self
+                        .goals
+                        .repository
+                        .read(session)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .ok_or("goal_missing")?;
+                    let goal = &mut saved.goal;
+                    check_goal(goal, *goal_id, session, message_id)?;
+                    check_goal_grant(goal, baseline, approval)
+                        .map_err(|error| error.to_string())?;
+                    if goal.arm.token_budget.is_some() {
+                        goal.meter(self.goal_meter(session).await?)?;
+                    }
+                    spec.budget.tokens = match goal.token_allowance() {
+                        Ok(tokens) => tokens,
+                        Err(_) => {
+                            // Goal reconciliation retracts the original queue request.
+                            self.goals.save(saved).await?;
+                            return Ok(QueuedBudget::Limited);
+                        }
+                    };
+                }
+                let guard =
+                    self.bound_budget_guard(&spec.session_id, spec.budget.clone(), source, blob)?;
+                Ok(QueuedBudget::Ready(Some(guard)))
             }
             _ => Err("background_budget_basis_missing".into()),
         }
@@ -266,27 +308,19 @@ fn check_goal(
     }
     Ok(())
 }
-fn goal_tokens(
+fn check_goal_grant(
     goal: &maka_goal::goal::Goal<BackgroundGrant>,
-    meter: &Meter,
-) -> Result<Option<u64>, String> {
-    let Some(ceiling) = goal.arm.token_budget else {
-        return Ok(None);
-    };
-    if meter.missing != 0 {
-        return Err("goal_budget_inexact".into());
+    baseline: &Meter,
+    approval: &BackgroundGrant,
+) -> Result<(), StoreError> {
+    if goal.baseline != *baseline
+        || serde_json::to_value(&goal.arm.grant)? != serde_json::to_value(approval)?
+    {
+        return Err(invalid("goal_budget_source_changed"));
     }
-    let consumed = meter
-        .known
-        .checked_sub(goal.baseline.known)
-        .ok_or("goal_meter_regressed")?
-        .max(goal.consumed.known);
-    ceiling
-        .checked_sub(consumed)
-        .filter(|remaining| *remaining != 0)
-        .map(Some)
-        .ok_or_else(|| "goal_budget_exhausted".into())
+    Ok(())
 }
+
 fn check_source(source: &BudgetBasis, spec: &RunSpec, message_id: &str) -> Result<(), String> {
     let approval = match (source, &spec.trigger) {
         (
@@ -355,11 +389,9 @@ impl AdmissionGuard for BudgetGuard {
             BudgetBasis::Goal {
                 goal_id,
                 message_id,
-                revision,
-                approved_tokens,
                 baseline,
-                meter,
                 approval,
+                ..
             } => {
                 check_source(&self.source, spec, message_id).map_err(invalid)?;
                 let record = self
@@ -370,10 +402,7 @@ impl AdmissionGuard for BudgetGuard {
                         &self.data,
                     )?
                     .ok_or_else(|| invalid("goal_missing"))?;
-                if record.revision != *revision {
-                    return Err(invalid("goal_revision_changed"));
-                }
-                let goal: maka_goal::goal::Goal<BackgroundGrant> = serde_json::from_value(
+                let mut goal: maka_goal::goal::Goal<BackgroundGrant> = serde_json::from_value(
                     record
                         .data
                         .value()
@@ -381,33 +410,29 @@ impl AdmissionGuard for BudgetGuard {
                         .ok_or_else(|| invalid("goal_removed"))?,
                 )?;
                 check_goal(&goal, *goal_id, &self.session, message_id).map_err(invalid)?;
-                if goal.arm.token_budget != *approved_tokens
-                    || goal.baseline != *baseline
-                    || serde_json::to_value(&goal.arm.grant)? != serde_json::to_value(approval)?
-                {
-                    return Err(invalid("goal_budget_source_changed"));
+                check_goal_grant(&goal, baseline, approval)?;
+                if goal.arm.token_budget.is_some() {
+                    let usage = self.usage.session_totals_in_transaction(
+                        connection,
+                        self.owner.clone(),
+                        &self.session,
+                    )?;
+                    let current = Meter {
+                        known: usage
+                            .input
+                            .known
+                            .checked_add(usage.output.known)
+                            .ok_or_else(|| invalid("goal_usage_overflow"))?,
+                        missing: usage
+                            .input
+                            .missing
+                            .checked_add(usage.output.missing)
+                            .ok_or_else(|| invalid("goal_missing_overflow"))?,
+                    };
+                    goal.meter(current).map_err(invalid)?;
                 }
-                let usage = self.usage.session_totals_in_transaction(
-                    connection,
-                    self.owner.clone(),
-                    &self.session,
-                )?;
-                let current = Meter {
-                    known: usage
-                        .input
-                        .known
-                        .checked_add(usage.output.known)
-                        .ok_or_else(|| invalid("goal_usage_overflow"))?,
-                    missing: usage
-                        .input
-                        .missing
-                        .checked_add(usage.output.missing)
-                        .ok_or_else(|| invalid("goal_missing_overflow"))?,
-                };
-                if current != *meter
-                    || goal_tokens(&goal, &current).map_err(invalid)? != self.budget.tokens
-                {
-                    return Err(invalid("goal_meter_changed"));
+                if goal.token_allowance().ok() != Some(spec.budget.tokens) {
+                    return Err(invalid(GOAL_ALLOWANCE_CHANGED));
                 }
             }
             BudgetBasis::Schedule(source) => {

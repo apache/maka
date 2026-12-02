@@ -226,6 +226,12 @@ pub struct IterationFailure {
     /// Waiting cannot fix it, for example rejected credentials or an exhausted quota.
     pub needs_user: bool,
 }
+
+pub enum BudgetLimit {
+    Inexact,
+    Exhausted,
+}
+
 impl<A> Goal<A> {
     pub fn keeps_host_awake(&self) -> bool {
         !self.authority_blocked
@@ -290,8 +296,7 @@ impl<A> Goal<A> {
             }
             _ => {}
         }
-        self.meter(total);
-        Ok(())
+        self.meter(total)
     }
     pub fn display_note(&self) -> &str {
         self.pause_reason.as_deref().unwrap_or(&self.note)
@@ -366,22 +371,46 @@ impl<A> Goal<A> {
             missing: total.missing.saturating_sub(self.baseline.missing),
         }
     }
-    pub fn meter(&mut self, total: Meter) {
-        self.consumed = self.observed_usage(total);
+    pub fn meter(&mut self, total: Meter) -> Result<(), String> {
+        if self.arm.token_budget.is_some() && total.known < self.baseline.known {
+            return Err("goal_meter_regressed".into());
+        }
+        let mut consumed = self.observed_usage(total);
+        consumed.known = consumed.known.max(self.consumed.known);
+        self.consumed = consumed;
         self.limit_budget();
+        Ok(())
     }
-    fn limit_budget(&mut self) {
-        if let Some(limit) = self.arm.token_budget
-            && self.status == Status::Active
-            && (self.consumed.missing > 0 || self.consumed.known >= limit)
-        {
-            self.status = Status::BudgetLimited;
-            self.note = if self.consumed.missing > 0 {
+    pub fn token_allowance(&self) -> Result<Option<u64>, BudgetLimit> {
+        let Some(limit) = self.arm.token_budget else {
+            return Ok(None);
+        };
+        if self.consumed.missing > 0 {
+            return Err(BudgetLimit::Inexact);
+        }
+        limit
+            .checked_sub(self.consumed.known)
+            .filter(|remaining| *remaining > 0)
+            .map(Some)
+            .ok_or(BudgetLimit::Exhausted)
+    }
+    fn budget_limited(&mut self, limit: BudgetLimit) {
+        self.status = Status::BudgetLimited;
+        self.note = match limit {
+            BudgetLimit::Inexact => {
                 maka_agent_facts::i18n::goal::budget_incomplete_usage(self.arm.language)
-            } else {
+            }
+            BudgetLimit::Exhausted => {
                 maka_agent_facts::i18n::goal::budget_reached(self.arm.language)
             }
-            .into();
+        }
+        .into();
+    }
+    fn limit_budget(&mut self) {
+        if self.status == Status::Active
+            && let Err(limit) = self.token_allowance()
+        {
+            self.budget_limited(limit);
         }
     }
 }
