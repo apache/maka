@@ -135,6 +135,13 @@ pub(super) async fn supervise(
                 let _ = reply.send(result);
             }
             RemoteAccessCommand::Join { request, reply } => {
+                if matches!(routing, ActiveRouting::Override(_)) {
+                    let _ = reply.send(Err(
+                        "relay settings are controlled by the Host command line; restart without --relay before joining Maka Server"
+                            .into(),
+                    ));
+                    continue;
+                }
                 let membership =
                     match enroll(host.root_owner(), host.device_identity(), request).await {
                         Ok(membership) => membership,
