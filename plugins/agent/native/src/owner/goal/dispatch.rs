@@ -204,11 +204,7 @@ impl Owner {
                                 saved.goal.pending = None;
                                 return self.goals.save(saved).await;
                             }
-                            let grant = &saved.goal.arm.grant;
-                            let basis = match self
-                                .prepare_background(grant, BackgroundKind::Goal(saved.goal.id))
-                                .await
-                            {
+                            let basis = match self.prepare_goal_continuation(&saved.goal).await {
                                 Ok(basis) => basis,
                                 Err(error) => {
                                     tracing::info!(cause = %error, "Goal is awaiting updated conversation settings");
@@ -217,7 +213,6 @@ impl Owner {
                                     return self.goals.save(saved).await;
                                 }
                             };
-                            self.check_goal_tools(&basis)?;
                             let message = request.content;
                             let source = RootSourceMessage {
                                 message: DeliveredMessage {
@@ -307,10 +302,7 @@ impl Owner {
         }
         saved.goal.meter(self.goal_meter(&session).await?);
         if saved.goal.status == Status::Active {
-            if let Err(error) = self
-                .prepare_background(&saved.goal.arm.grant, BackgroundKind::Goal(saved.goal.id))
-                .await
-            {
+            if let Err(error) = self.prepare_goal_continuation(&saved.goal).await {
                 tracing::info!(cause = %error, "Goal is awaiting updated conversation settings");
                 saved.goal.pause_for_settings();
                 return self.goals.save(saved).await;
@@ -320,6 +312,16 @@ impl Owner {
             }
         }
         self.goals.save(saved).await
+    }
+    async fn prepare_goal_continuation(
+        &self,
+        goal: &maka_goal::goal::Goal<BackgroundGrant>,
+    ) -> Result<CapturedRun, String> {
+        let basis = self
+            .prepare_background(&goal.arm.grant, BackgroundKind::Goal(goal.id))
+            .await?;
+        self.check_goal_tools(&basis)?;
+        Ok(basis)
     }
 }
 
