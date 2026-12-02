@@ -292,7 +292,7 @@ export const fontSizes = {
   title: 17,
   heading: 22,
   display: 28,
-};
+} as const;
 /** The weights the interface uses; text carries no other. Text is light by default: `medium`
  * marks emphasis (a selected row, a control's label), `semibold` only a dialog's or page's
  * title, and section headers stay `regular` in `muted`. */
