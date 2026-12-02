@@ -1608,6 +1608,10 @@ impl Slot {
             }
         }
     }
+
+    fn accepts_element_click(&self, epoch: NativeEpochId) -> bool {
+        self.epoch() == epoch && self.element_click_target().is_ok()
+    }
 }
 
 struct PendingIndexed {
@@ -1989,6 +1993,7 @@ impl WorkerState {
                 Ok(Response::Geometry(target.geometry()?))
             }
             Command::Observe { slot } => {
+                self.cancel_element_clicks(|_, current, _| current == slot);
                 let target = &mut self.slot_mut(slot)?.target;
                 match target.observe() {
                     Ok(observed) => Ok(Response::Observed(observed)),
@@ -2002,12 +2007,15 @@ impl WorkerState {
                 self.slot(slot)?.target.cursor_point(index)?,
             )),
             Command::Clear { slot } => {
+                self.windows.clear_menu_for_slot(slot);
+                self.cancel_element_clicks(|_, current, _| current == slot);
                 if let Some(window) = self.slots.get_mut(&slot) {
                     window.window_mut()?.target.clear();
                 }
                 Ok(Response::Unit)
             }
             Command::ReleaseWindow { slot } => {
+                self.windows.clear_menu_for_slot(slot);
                 self.cancel_element_clicks(|_, current, _| current == slot);
                 if let Some(window) = self.slots.get(&slot) {
                     window.window()?;
@@ -2181,11 +2189,12 @@ impl WorkerState {
                 slot,
                 preparation,
             } => {
-                let valid = self.slots.get(&slot).is_some_and(|current| {
-                    current.epoch() == epoch && matches!(current, Slot::Application(_))
-                });
+                let valid = self
+                    .slots
+                    .get(&slot)
+                    .is_some_and(|current| current.accepts_element_click(epoch));
                 if !valid {
-                    return Err(preparation.fail(failed("native element application has retired")));
+                    return Err(preparation.fail(failed("native element target has retired")));
                 }
                 Ok((epoch, slot, preparation))
             }
