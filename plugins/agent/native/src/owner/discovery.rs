@@ -36,6 +36,7 @@ use maka_scheduler::{
     plan::Fire,
     task::{Outcome, Run},
 };
+use maka_tool_catalog::input::ToolRequest;
 use std::sync::Weak;
 pub(super) const COMPLETE: &str = "DiscoveryComplete";
 pub(super) const MEMORY: &str = "DiscoveryMemory";
@@ -287,7 +288,7 @@ impl scheduler::Scheduler {
             definition: ToolDefinition {
                 provider: None, name: COMPLETE.into(),
                 description: "Finish this investigation. Both no_report and report accept optional notes, an array of {text, references} objects with concise new observations and source references. Use report for findings worth notifying the user about. This stores the result and ends the Turn.".into(),
-                input_schema: serde_json::to_value(schemars::schema_for!(Report)).expect("discovery schema"),
+                input_schema: serde_json::to_value(schemars::schema_for!(ToolRequest<Report>)).expect("discovery schema"),
                 output_schema: None, freeform: None,
             },
             nesting: ToolNesting::DirectOnly,
@@ -307,10 +308,11 @@ impl scheduler::Scheduler {
             if cancellation.is_cancelled() {
                 return Err(ToolRejection::Cancelled);
             }
-            let report: Report =
-                serde_json::from_value(input).map_err(|e| ToolRejection::InvalidInput {
+            let report = serde_json::from_value::<ToolRequest<Report>>(input)
+                .map_err(|e| ToolRejection::InvalidInput {
                     message: e.to_string(),
-                })?;
+                })?
+                .request;
             let (text, notes) = match &report {
                 Report::NoReport { note, notes } => (note, notes),
                 Report::Report { text, notes } => (text, notes),
