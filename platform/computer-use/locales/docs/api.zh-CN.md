@@ -36,7 +36,7 @@ App 和 Tab 观察：
 <!-- doc: actions desktop -->
 App 和 Tab 操作：
 - `await app.bringToFront()` 将绑定的原生窗口置前并保持前台，不发送按键或指针输入。桌面无法确认目标已置前时，返回结果未知。
-- `click(index | [x,y], {mouseButton?, clickCount?})`、`drag([x,y], [x,y])`。
+- `click(index | [x,y], {mouseButton?, clickCount?})`、`drag([x,y], [x,y], {deliveryMode?, button?, modifier?, durationMs?, steps?})`。
 - `scroll(index | [x,y], "up" | "down" | "left" | "right", distance?)`。
 - 原生应用也接受鼠标按钮 `l/r/m` 和方向 `u/d/l/r`。macOS 会去除名称两端空白并忽略大小写，也接受按钮 `0/1/2` 分别表示左键、右键和中键。
 - `setValue(index, string)`；Linux 原生应用不提供此操作。
@@ -45,7 +45,7 @@ App 和 Tab 操作：
 
 App 输入：`typeText(text)`、`paste(text, {format?})`、`pressKey(key)`。
 Tab 输入：`typeText(index|null, text)`、`paste(index|null, text, {format?})`、`pressKey(index|null, key)`。给定索引会先聚焦已观察的字段，`null` 表示当前焦点。按键示例：`Return`、`Tab`、`super+a`、`shift+Left`。
-粘贴格式：`text`（默认）、`md`（将 Markdown 源码作为纯文本）和 `html`。Linux 和 Windows 原生应用仅支持 `text`。原生 HTML 粘贴仅支持 macOS，需要可读的可编辑值和选区；它会临时激活确切窗口、保留选区，并恢复原剪贴板，除非用户已复制更新的内容。值未改变会报告为不确定。浏览器 HTML 粘贴需要已观察的 contenteditable 元素。
+粘贴格式：`text`（默认）、`md`（将 Markdown 源码作为纯文本）和 `html`。Linux 和 Windows 原生应用仅支持 `text`。原生 macOS 粘贴需要可读的可编辑值和选区：纯文本粘贴会优先通过无障碍接口在后台直接替换，剪贴板粘贴也会优先向确切窗口后台投递，必要时才临时激活窗口、保留选区并恢复原剪贴板（除非用户已复制更新的内容）。原生 HTML 粘贴仅支持 macOS。值未改变会报告为不确定。浏览器 HTML 粘贴需要已观察的 contenteditable 元素。
 
 CDP 页数接受有限数字，包括小数、零和负数。一页使用目标内容的宽或高，最小为 100 CSS 像素；坐标目标使用视口尺寸。CDP 的 `{pixels:n}` 扩展接受正的有限像素增量。
 Linux 拒绝数字页数。Linux X11 默认使用 `{pixels:800}`，接受 1 到 65535 的整数像素距离，并发送 `max(round(pixels/100),1)` 个滚轮步进；实际内容移动量由应用决定。Linux Wayland 目前拒绝像素输入。
@@ -53,8 +53,8 @@ Linux 拒绝数字页数。Linux X11 默认使用 `{pixels:800}`，接受 1 到 
 macOS 滚动使用正的有限数字页数，默认一页，并拒绝 `{pixels}`。支持小数页数。Windows 要求坐标点和正的有限 `{pixels:500}`，拒绝省略距离及数字页数；坐标和按方向取正负后的距离使用 JavaScript `Math.round`，舍入结果须在有符号 32 位整数范围内。原生滚轮每轴增量限制在 [-32768,32767]，指针停留在目标点；内容移动量由应用决定。原生索引滚动保留选定的无障碍目标。在 macOS 上，索引点击（`app.click(index, {mouseButton?, clickCount?})` 与 `cua.computer.click`）共用同一路径：左键/右键单击优先走语义无障碍动作，多次点击、中键或无语义动作的控件自动回退到模拟鼠标事件。
 
 输入派发成功不代表已经确定应用的结果状态。
-浏览器坐标操作使用 CSS 视口坐标，无需先截图；截图不缩放坐标。Linux 窗口局部坐标无需先截图即可使用。Linux/Windows 原生截图映射在输入操作后继续有效，直到下一次观察替换；仅 AX 观察会清除图像映射，Windows 此后按坐标操作需要重新截图。窗口几何变化会使已保存的映射失效。macOS 当前仍要求在操作后重新截图再按坐标输入。原生语义操作使用保留的无障碍元素。应用菜单仅限所属进程和确切绑定窗口，关闭菜单的内容不会显示。菜单交互可能激活绑定窗口，并在菜单打开时保持激活。
-原生坐标和键盘输入默认向绑定的确切窗口后台投递。不支持后台投递时会报告原因，不会自动改为前台重发；未验证的操作可能已经投递。网页优先使用浏览器 Tab 操作，避免桌面焦点和指针输入。原生文本优先使用 `typeText` 或 `setValue`；macOS `paste` 会使用系统剪贴板和前台按键，原生菜单也可能激活窗口。部分坐标路径可能移动系统指针，投递元数据会报告实际路径。需要时可明确调用原生 `app.pressKey(key, {deliveryMode:"foreground"})` 或 `app.typeText(text, {deliveryMode:"foreground"})` 请求前台投递，默认是 `"background"`。不要自动重试未验证的输入或静默切换模式。
+浏览器坐标操作使用 CSS 视口坐标，无需先截图；截图不缩放坐标。Linux 窗口局部坐标无需先截图即可使用。原生截图映射（macOS、Linux、Windows）在输入操作后继续有效，直到下一次观察替换或窗口几何/缩放变化；仅 AX 观察会清除图像映射，而仅截图观察会保留 macOS 已缓存的无障碍元素并打印像素尺寸（`Screenshot: WxH px`）。原生语义操作使用保留的无障碍元素。应用菜单仅限所属进程和确切绑定窗口，关闭菜单的内容不会显示。菜单交互可能激活绑定窗口，并在菜单打开时保持激活。
+原生坐标和键盘输入默认向绑定的确切窗口后台投递。不支持后台投递时会报告原因，不会自动改为前台重发；未验证的操作可能已经投递。网页优先使用浏览器 Tab 操作，避免桌面焦点和指针输入。原生文本优先使用 `typeText` 或 `setValue`；macOS `paste` 会优先后台投递，仅在必要时回退到前台剪贴板粘贴；原生菜单也可能激活窗口。部分坐标路径可能移动系统指针，投递元数据会报告实际路径。需要时可明确调用原生 `app.pressKey(key, {deliveryMode:"foreground"})`、`app.typeText(text, {deliveryMode:"foreground"})` 或 `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` 请求前台投递（例如拖动标题栏、调整窗口大小或跨窗口拖拽），默认是 `"background"`。不要自动重试未验证的输入或静默切换模式。
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->
