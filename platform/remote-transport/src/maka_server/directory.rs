@@ -1,0 +1,663 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::wire::*;
+use crate::Result;
+use maka_event_log::{
+    migration::{Migration, run},
+    root::FileLease,
+};
+use maka_remote_pairing::RelayEndpoint;
+use rusqlite::{
+    Connection, OptionalExtension, Row, Transaction, TransactionBehavior::Immediate, params,
+    types::Type,
+};
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
+use std::{
+    fmt,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+use uuid::Uuid;
+
+const ONLINE_FOR_MS: u64 = 90_000;
+const MIGRATIONS: &[Migration] = &[Migration::sql(
+    1,
+    "create server directory",
+    include_str!("../../migrations/0001_directory.sql"),
+)];
+
+type TransactionWork = Box<dyn FnOnce(&mut Connection) + Send>;
+
+#[derive(Clone)]
+pub(super) struct Store(mpsc::Sender<TransactionWork>);
+
+#[derive(Debug)]
+pub(super) enum Error {
+    Unauthorized,
+    Forbidden,
+    Conflict(&'static str),
+    Invalid(&'static str),
+    Unavailable(&'static str),
+    Internal(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthorized => f.write_str("invalid or expired Bearer token"),
+            Self::Forbidden => f.write_str("credential does not grant this operation"),
+            Self::Conflict(reason) | Self::Invalid(reason) | Self::Unavailable(reason) => {
+                f.write_str(reason)
+            }
+            Self::Internal(_) => f.write_str("directory operation failed"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Internal(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Internal(error.into())
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Internal(error.into())
+    }
+}
+
+type DbResult<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy)]
+pub(super) struct TokenHash([u8; 32]);
+
+impl TokenHash {
+    pub(super) fn new(token: &str) -> Self {
+        Self(Sha256::digest(token.as_bytes()).into())
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+enum Principal {
+    Admin,
+    Host,
+    Device(ServerDeviceRole),
+}
+
+fn random_token(prefix: &str) -> String {
+    format!(
+        "maka_{prefix}_{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    )
+}
+
+fn now_ms() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
+}
+
+impl Store {
+    pub(super) async fn open(
+        state_dir: &Path,
+        admin_token: Option<String>,
+    ) -> Result<(Self, JoinHandle<Result<()>>, Option<String>)> {
+        let directory = state_dir.to_owned();
+        let (jobs, mut work) = mpsc::channel::<TransactionWork>(1);
+        let (ready, started) = oneshot::channel();
+        // The blocking worker owns the connection and lease through SQLite close.
+        let worker = tokio::task::spawn_blocking(move || {
+            let _lease = FileLease::acquire(&directory.join("server.lock"))?;
+            let mut db = Connection::open(directory.join("server.sqlite"))?;
+            db.pragma_update(None, "journal_mode", "WAL")?;
+            let tx = db.transaction_with_behavior(Immediate)?;
+            run(&tx, MIGRATIONS)?;
+            let initialized = tx.query_row("SELECT EXISTS(SELECT 1 FROM meta)", [], |row| {
+                row.get::<_, bool>(0)
+            })?;
+            let (token, generated) = match (admin_token, initialized) {
+                (Some(token), _) => (Some(token), false),
+                (None, false) => (Some(random_token("admin")), true),
+                (None, true) => (None, false),
+            };
+            if let Some(token) = &token {
+                tx.execute(
+                    "INSERT INTO meta (singleton, admin_token_hash) VALUES (1, ?1)
+                     ON CONFLICT (singleton) DO UPDATE SET admin_token_hash = excluded.admin_token_hash",
+                    [TokenHash::new(token).bytes()],
+                )?;
+            }
+            tx.commit()?;
+            if ready.send(token.filter(|_| generated)).is_ok() {
+                while let Some(job) = work.blocking_recv() {
+                    job(&mut db);
+                }
+            }
+            db.close().map_err(|(_, error)| error)?;
+            Ok(())
+        });
+        match started.await {
+            Ok(token) => Ok((Self(jobs), worker, token)),
+            Err(error) => {
+                worker.await??;
+                Err(error.into())
+            }
+        }
+    }
+
+    pub(super) async fn transaction<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Transaction<'_>, u64) -> DbResult<T> + Send + 'static,
+    ) -> DbResult<T> {
+        let (reply, received) = oneshot::channel();
+        self.0
+            .send(Box::new(move |db| {
+                let result = (|| {
+                    let tx = db.transaction()?;
+                    let now = now_ms().map_err(Error::Internal)?;
+                    let output = work(&tx, now)?;
+                    tx.commit()?;
+                    Ok(output)
+                })();
+                let _ = reply.send(result);
+            }))
+            .await
+            .map_err(|_| Error::Internal("directory worker stopped".into()))?;
+        received
+            .await
+            .map_err(|error| Error::Internal(error.into()))?
+    }
+}
+
+pub(super) fn revision(db: &Connection) -> rusqlite::Result<u64> {
+    db.query_row("SELECT directory_revision FROM meta", [], |row| row.get(0))
+}
+
+fn advance(db: &Connection) -> rusqlite::Result<u64> {
+    db.query_row(
+        "UPDATE meta SET directory_revision = directory_revision + 1 RETURNING directory_revision",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn authenticate(db: &Connection, token: TokenHash) -> DbResult<Principal> {
+    let admin: Vec<u8> = db.query_row("SELECT admin_token_hash FROM meta", [], |row| row.get(0))?;
+    if bool::from(admin.ct_eq(token.bytes())) {
+        return Ok(Principal::Admin);
+    }
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL)",
+        [token.bytes()],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(Principal::Host);
+    }
+    db.query_row(
+        "SELECT role FROM devices WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
+        [token.bytes()],
+        |row| device_role(row, 0).map(Principal::Device),
+    )
+    .optional()?
+    .ok_or(Error::Unauthorized)
+}
+
+pub(super) fn require_host(db: &Connection, token: TokenHash) -> DbResult<()> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL)",
+        [token.bytes()],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
+pub(super) fn invite(
+    db: &Connection,
+    admin: Option<TokenHash>,
+    request: InviteRequest,
+    now: u64,
+) -> DbResult<(String, u64)> {
+    if let Some(admin) = admin
+        && !matches!(authenticate(db, admin)?, Principal::Admin)
+    {
+        return Err(Error::Forbidden);
+    }
+    let expires = request
+        .ttl_secs
+        .checked_mul(1000)
+        .and_then(|ttl| now.checked_add(ttl))
+        .filter(|&expiry| expiry > now && expiry <= i64::MAX as u64)
+        .ok_or(Error::Invalid("invalid invite lifetime"))?;
+    if request.max_uses == 0 {
+        return Err(Error::Invalid("invite maxUses must be positive"));
+    }
+    if request.control && request.role == InviteRole::Host {
+        return Err(Error::Invalid("control requires a device invitation"));
+    }
+    let token = random_token("join");
+    db.execute(
+        "INSERT INTO join_tokens
+         (token_hash, role, label, expires_at_ms, max_uses, created_at_ms, control)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            TokenHash::new(&token).bytes(),
+            request.role.as_str(),
+            request.label,
+            expires,
+            request.max_uses,
+            now,
+            request.control
+        ],
+    )?;
+    Ok((token, expires))
+}
+
+fn consume_invite(
+    db: &Connection,
+    token: TokenHash,
+    role: InviteRole,
+    now: u64,
+) -> DbResult<ServerDeviceRole> {
+    let control: bool = db
+        .query_row(
+            "UPDATE join_tokens SET used_count = used_count + 1
+         WHERE token_hash = ?1 AND (role = ?2 OR role = 'any')
+         AND expires_at_ms > ?3 AND used_count < max_uses RETURNING control",
+            params![token.bytes(), role.as_str(), now],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Unauthorized)?;
+    Ok(if control {
+        ServerDeviceRole::Control
+    } else {
+        ServerDeviceRole::Device
+    })
+}
+
+pub(super) fn join_host(
+    db: &Connection,
+    request: HostJoinRequest,
+    invite: TokenHash,
+    member: TokenHash,
+    relays: &[RelayEndpoint],
+    now: u64,
+) -> DbResult<()> {
+    let root = request.root_id.as_str();
+    let peer = request.peer_id.as_str();
+    let existing = db
+        .query_row(
+            "SELECT root_id, peer_id, token_hash, revoked_at_ms IS NOT NULL FROM hosts WHERE root_id = ?1 OR peer_id = ?2",
+            params![root, peer],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((registered_root, registered_peer, token, revoked)) = existing {
+        if registered_root != root || registered_peer != peer {
+            return Err(Error::Conflict("Host identity is already registered"));
+        }
+        if revoked {
+            return Err(Error::Forbidden);
+        }
+        if bool::from(token.ct_eq(member.bytes())) {
+            return Ok(());
+        }
+    }
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices WHERE peer_id = ?1)",
+        [peer],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(Error::Conflict(
+            "peer identity is already registered as a device",
+        ));
+    }
+    consume_invite(db, invite, InviteRole::Host, now)?;
+    let revision = advance(db)?;
+    db.execute(
+        "INSERT INTO hosts (root_id, peer_id, token_hash, display_name, relay_urls_json, capabilities_json, joined_at_ms, revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, '[]', ?6, ?7)
+         ON CONFLICT (root_id) DO UPDATE SET token_hash = excluded.token_hash,
+         display_name = excluded.display_name, relay_urls_json = excluded.relay_urls_json,
+         capabilities_json = '[]', last_heartbeat_at_ms = NULL, revision = excluded.revision",
+        params![root, peer, member.bytes(), request.display_name, serde_json::to_string(relays)?, now, revision],
+    )?;
+    Ok(())
+}
+
+pub(super) fn heartbeat(
+    db: &Connection,
+    token: TokenHash,
+    request: HeartbeatRequest,
+    now: u64,
+    relay_urls: Vec<RelayEndpoint>,
+    relay_auth_token: Option<String>,
+) -> DbResult<Heartbeat> {
+    let routes = serde_json::to_string(&request.relay_urls)?;
+    let caps = serde_json::to_string(&request.capabilities)?;
+    let changed: bool = db.query_row(
+        "SELECT relay_urls_json != ?2 OR capabilities_json != ?3 FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
+        params![token.bytes(), routes, caps],
+        |row| row.get(0),
+    ).optional()?.ok_or(Error::Unauthorized)?;
+    let previous_revision = revision(db)?;
+    let directory_revision = if changed {
+        let next = advance(db)?;
+        db.execute(
+            "UPDATE hosts SET last_heartbeat_at_ms = ?2, relay_urls_json = ?3, capabilities_json = ?4, revision = ?5 WHERE token_hash = ?1",
+            params![token.bytes(), now, routes, caps, next],
+        )?;
+        next
+    } else {
+        db.execute(
+            "UPDATE hosts SET last_heartbeat_at_ms = ?2 WHERE token_hash = ?1",
+            params![token.bytes(), now],
+        )?;
+        previous_revision
+    };
+    // A cursor from a different database generation requests a complete snapshot.
+    let cursor = request
+        .since_revision
+        .filter(|&since| since <= previous_revision);
+    let (update_kind, since) = match cursor {
+        Some(since) => (DirectoryUpdateKind::Delta, since),
+        None => (DirectoryUpdateKind::Snapshot, 0),
+    };
+    let (authorized_devices, revoked_peers) = devices(db, since)?;
+    let authorized_hosts = db.prepare_cached(
+        "SELECT peer_id FROM hosts WHERE revision > ?1 AND revoked_at_ms IS NULL AND token_hash <> ?2 ORDER BY revision",
+    )?.query_map(params![since, token.bytes()], |row| peer_id(row, 0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let revoked_hosts = revoked_hosts(db, since)?;
+    Ok(Heartbeat {
+        update_kind,
+        directory_revision,
+        authorized_devices,
+        authorized_hosts,
+        revoked_peers,
+        revoked_hosts,
+        relay_urls,
+        relay_auth_token,
+    })
+}
+
+pub(super) fn join_device(
+    db: &Connection,
+    request: DeviceJoinRequest,
+    invite: TokenHash,
+    member: TokenHash,
+    now: u64,
+) -> DbResult<()> {
+    let peer = request.peer_id.as_str();
+    let existing = db
+        .query_row(
+            "SELECT token_hash, revoked_at_ms IS NOT NULL FROM devices WHERE peer_id = ?1",
+            [peer],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    if let Some((token, revoked)) = existing {
+        if revoked {
+            return Err(Error::Forbidden);
+        }
+        if bool::from(token.ct_eq(member.bytes())) {
+            return Ok(());
+        }
+    }
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hosts WHERE peer_id = ?1)",
+        [peer],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(Error::Conflict(
+            "peer identity is already registered as a Host",
+        ));
+    }
+    let role = consume_invite(db, invite, InviteRole::Device, now)?;
+    let revision = advance(db)?;
+    db.execute(
+        "INSERT INTO devices (peer_id, display_name, role, token_hash, joined_at_ms, revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (peer_id) DO UPDATE SET display_name = excluded.display_name,
+         role = excluded.role, token_hash = excluded.token_hash, revision = excluded.revision",
+        params![
+            peer,
+            request.display_name,
+            match role {
+                ServerDeviceRole::Device => "device",
+                ServerDeviceRole::Control => "control",
+            },
+            member.bytes(),
+            now,
+            revision
+        ],
+    )?;
+    Ok(())
+}
+
+fn require_control(db: &Connection, token: TokenHash) -> DbResult<()> {
+    if !matches!(
+        authenticate(db, token)?,
+        Principal::Admin | Principal::Device(ServerDeviceRole::Control)
+    ) {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+
+pub(super) fn revoke_host(
+    db: &Connection,
+    token: TokenHash,
+    request: RevokeHostRequest,
+    now: u64,
+) -> DbResult<Revoked> {
+    require_control(db, token)?;
+    let root = request.root_id.as_str();
+    let changed = db.execute(
+        "UPDATE hosts SET revoked_at_ms = ?2, last_heartbeat_at_ms = NULL
+         WHERE root_id = ?1 AND revoked_at_ms IS NULL",
+        params![root, now],
+    )? != 0;
+    let directory_revision = if changed {
+        let revision = advance(db)?;
+        db.execute(
+            "UPDATE hosts SET revision = ?2 WHERE root_id = ?1",
+            params![root, revision],
+        )?;
+        revision
+    } else {
+        revision(db)?
+    };
+    Ok(Revoked {
+        directory_revision,
+        revoked: changed,
+    })
+}
+
+pub(super) fn revoke_device(
+    db: &Connection,
+    token: TokenHash,
+    request: RevokeDeviceRequest,
+    now: u64,
+) -> DbResult<Revoked> {
+    require_control(db, token)?;
+    let peer = request.peer_id.as_str();
+    let changed = db.execute(
+        "UPDATE devices SET revoked_at_ms = ?2 WHERE peer_id = ?1 AND revoked_at_ms IS NULL",
+        params![peer, now],
+    )? != 0;
+    let directory_revision = if changed {
+        let revision = advance(db)?;
+        db.execute(
+            "UPDATE devices SET revision = ?2 WHERE peer_id = ?1",
+            params![peer, revision],
+        )?;
+        revision
+    } else {
+        revision(db)?
+    };
+    Ok(Revoked {
+        directory_revision,
+        revoked: changed,
+    })
+}
+
+pub(super) fn snapshot(
+    db: &Connection,
+    token: Option<TokenHash>,
+    now: u64,
+    relay_auth_token: Option<String>,
+) -> DbResult<ServerDirectorySnapshot> {
+    if let Some(token) = token {
+        authenticate(db, token)?;
+    }
+    let hosts = db.prepare_cached(
+        "SELECT root_id, peer_id, display_name, relay_urls_json, capabilities_json, last_heartbeat_at_ms, joined_at_ms, revision
+         FROM hosts WHERE revoked_at_ms IS NULL ORDER BY root_id",
+    )?.query_map([], |row| {
+        let last_heartbeat_at_ms = row.get(5)?;
+        Ok(ServerHostEntry {
+            root_id: root_id(row, 0)?,
+            peer_id: peer_id(row, 1)?,
+            display_name: row.get(2)?,
+            relay_urls: json_column(row, 3)?,
+            capabilities: json_column(row, 4)?,
+            last_heartbeat_at_ms,
+            joined_at_ms: row.get(6)?,
+            revoked_at_ms: None,
+            revision: row.get(7)?,
+            online: last_heartbeat_at_ms.is_some_and(|last| now.saturating_sub(last) < ONLINE_FOR_MS),
+        })
+    })?.collect::<rusqlite::Result<_>>()?;
+    let (devices, revoked_peers) = devices(db, 0)?;
+    Ok(ServerDirectorySnapshot {
+        directory_revision: revision(db)?,
+        hosts,
+        devices,
+        revoked_peers,
+        revoked_hosts: revoked_hosts(db, 0)?,
+        relay_auth_token,
+    })
+}
+
+fn devices(
+    db: &Connection,
+    since: u64,
+) -> rusqlite::Result<(Vec<ServerDeviceEntry>, Vec<RevokedPeer>)> {
+    let mut query = db.prepare_cached(
+        "SELECT peer_id, display_name, role, joined_at_ms, revision, revoked_at_ms IS NOT NULL
+         FROM devices WHERE revision > ?1 ORDER BY revision",
+    )?;
+    let mut rows = query.query([since])?;
+    let mut authorized = Vec::new();
+    let mut revoked = Vec::new();
+    while let Some(row) = rows.next()? {
+        let peer_id = peer_id(row, 0)?;
+        if row.get::<_, bool>(5)? {
+            revoked.push(peer_id);
+        } else {
+            authorized.push(ServerDeviceEntry {
+                peer_id,
+                display_name: row.get(1)?,
+                role: device_role(row, 2)?,
+                joined_at_ms: row.get(3)?,
+                revoked_at_ms: None,
+                revision: row.get(4)?,
+            });
+        }
+    }
+    Ok((authorized, revoked))
+}
+
+fn revoked_hosts(db: &Connection, since: u64) -> rusqlite::Result<Vec<RevokedHost>> {
+    db.prepare_cached(
+        "SELECT root_id, peer_id, revoked_at_ms, revision FROM hosts
+         WHERE revision > ?1 AND revoked_at_ms IS NOT NULL ORDER BY revision",
+    )?
+    .query_map([since], |row| {
+        Ok(RevokedHost {
+            root_id: root_id(row, 0)?,
+            peer_id: peer_id(row, 1)?,
+            revoked_at_ms: row.get(2)?,
+            revision: row.get(3)?,
+        })
+    })?
+    .collect()
+}
+
+fn root_id(row: &Row<'_>, index: usize) -> rusqlite::Result<RegisteredRootId> {
+    row.get::<_, String>(index)?.try_into().map_err(
+        |error: maka_remote_pairing::directory::InvalidRegisteredRootId| {
+            conversion(index, error.into())
+        },
+    )
+}
+
+fn peer_id(row: &Row<'_>, index: usize) -> rusqlite::Result<ServerPeerId> {
+    row.get::<_, String>(index)?
+        .try_into()
+        .map_err(|error: maka_remote_pairing::PairingError| conversion(index, error.into()))
+}
+
+fn device_role(row: &Row<'_>, index: usize) -> rusqlite::Result<ServerDeviceRole> {
+    match row.get_ref(index)?.as_str()? {
+        "control" => Ok(ServerDeviceRole::Control),
+        "device" => Ok(ServerDeviceRole::Device),
+        _ => Err(conversion(index, "invalid device role".into())),
+    }
+}
+
+fn json_column<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
+    serde_json::from_str(row.get_ref(index)?.as_str()?)
+        .map_err(|error| conversion(index, error.into()))
+}
+
+fn conversion(index: usize, error: Box<dyn std::error::Error + Send + Sync>) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(index, Type::Text, error)
+}

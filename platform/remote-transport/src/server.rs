@@ -60,6 +60,89 @@ impl RelayTls {
         })
     }
 
+    /// Reuse an existing self-signed certificate and key across Maka Server restarts.
+    pub async fn persistent_self_signed(
+        state_dir: std::path::PathBuf,
+        sans: Vec<String>,
+    ) -> Result<Self> {
+        use serde::{Deserialize, Serialize};
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        use std::{
+            fs,
+            io::{self, Write},
+        };
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Stored {
+            sans: Vec<String>,
+            cert_der: String,
+            key_der: String,
+        }
+
+        let load = |path: &std::path::Path,
+                    metadata: fs::Metadata,
+                    sans: &[String]|
+         -> Result<Self> {
+            if !metadata.is_file() {
+                return Err("server-tls.json must be a regular file".into());
+            }
+            #[cfg(unix)]
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err("server-tls.json contains a private key and must be accessible only to the owner".into());
+            }
+            let stored: Stored = serde_json::from_slice(&fs::read(path)?)?;
+            if stored.sans != sans {
+                return Err("the requested TLS SANs differ from server-tls.json".into());
+            }
+            Ok(Self {
+                chain: vec![CertificateDer::from(hex::decode(stored.cert_der)?)],
+                key: PrivateKeyDer::try_from(hex::decode(stored.key_der)?)?,
+            })
+        };
+        tokio::task::spawn_blocking(move || {
+            let state_dir = maka_event_log::root::prepare_directory(&state_dir)?;
+            let path = state_dir.join("server-tls.json");
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => return load(&path, metadata, &sans),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            let credentials = Self::self_signed(sans.clone())?;
+            let stored = Stored {
+                sans,
+                cert_der: hex::encode(credentials.certificate_der()),
+                key_der: hex::encode(credentials.key.secret_der()),
+            };
+            #[cfg(unix)]
+            let mut file = {
+                let private = fs::Permissions::from_mode(0o600);
+                let file = tempfile::Builder::new()
+                    .permissions(private.clone())
+                    .tempfile_in(&state_dir)?;
+                file.as_file().set_permissions(private)?;
+                file
+            };
+            #[cfg(not(unix))]
+            let mut file = tempfile::NamedTempFile::new_in(&state_dir)?;
+            file.write_all(&serde_json::to_vec(&stored)?)?;
+            file.as_file().sync_all()?;
+            match file.persist_noclobber(&path) {
+                Ok(_) => {
+                    #[cfg(unix)]
+                    fs::File::open(state_dir)?.sync_all()?;
+                    Ok(credentials)
+                }
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    load(&path, fs::symlink_metadata(&path)?, &stored.sans)
+                }
+                Err(error) => Err(error.into()),
+            }
+        })
+        .await?
+    }
+
     pub fn certificate_der(&self) -> &[u8] {
         self.chain[0].as_ref()
     }
@@ -68,7 +151,7 @@ impl RelayTls {
         Sha256::digest(self.certificate_der()).into()
     }
 
-    fn config(
+    pub(crate) fn config(
         &self,
         versions: &[&'static rustls::SupportedProtocolVersion],
     ) -> Result<RustlsConfig> {
@@ -98,6 +181,7 @@ impl AccessControl for BearerDigest {
 
 pub struct RelayServer {
     server: Server,
+    supervisor_joined: bool,
     cert_sha256: Option<[u8; 32]>,
     http_addr: Option<SocketAddr>,
     plain_listener: JoinSet<Result<()>>,
@@ -176,6 +260,7 @@ impl RelayServer {
         };
         Ok(Self {
             server,
+            supervisor_joined: false,
             cert_sha256: credentials.map(RelayTls::cert_sha256),
             http_addr,
             plain_listener,
@@ -199,15 +284,24 @@ impl RelayServer {
     }
 
     pub async fn join(&mut self) -> Result<()> {
+        if self.supervisor_joined {
+            return Err("relay supervisor has already exited".into());
+        }
         tokio::select! {
-            result = self.server.join() => { result??; Ok(()) }
+            result = self.server.join() => {
+                self.supervisor_joined = true;
+                result??;
+                Ok(())
+            }
             Some(result) = self.plain_listener.join_next() => result?,
         }
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
         self.plain_listener.shutdown().await;
-        self.server.shutdown().await?;
+        if !self.supervisor_joined {
+            self.server.shutdown().await?;
+        }
         Ok(())
     }
 }

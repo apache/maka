@@ -25,9 +25,22 @@ publish.workspace = true
 [features]
 default = []
 host = ["dep:maka-host-runtime", "dep:tokio-util", "dep:tracing"]
-relay-server = ["iroh-relay/server", "dep:rcgen", "dep:subtle"]
+relay-server = [
+    "iroh-relay/server", "dep:axum", "dep:hyper", "dep:hyper-util",
+    "dep:maka-event-log", "dep:rcgen", "dep:reqwest", "dep:rusqlite",
+    "dep:serde", "dep:serde_json", "dep:subtle", "dep:tempfile", "dep:tokio-util", "dep:tracing", "dep:uuid",
+]
 
 [dependencies]
+axum = { version = "=0.8.9", default-features = false, features = ["json"], optional = true }
+hyper = { version = "1.13.0", features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1.21", features = ["service", "tokio"], optional = true }
+maka-event-log = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["json"], optional = true }
+rusqlite = { workspace = true, features = ["fallible_uint"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 hex.workspace = true
 httparse = "1.10.1"
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "portmapper", "unstable-net-report"] }
@@ -38,6 +51,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sha2.workspace = true
 subtle = { version = "2.6.1", optional = true }
+tempfile = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["net"] }
 tokio-rustls = { version = "0.26.4", default-features = false }
 tokio-tungstenite = { workspace = true, features = ["__rustls-tls"] }

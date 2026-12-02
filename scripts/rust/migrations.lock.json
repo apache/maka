@@ -329,6 +329,10 @@
       "plugins/settings/store/migrations/0006_host_remote_transport.sql": {
         "version": 6,
         "sha384": "6fdcab10a6ca4165160470ce05f92ade2703fdb6df2cf13fd254bd1caf7ae24db1b7cbee215ed0f6b7a7b8b20933bf49"
+      },
+      "plugins/settings/store/migrations/0007_peer_access_directory.sql": {
+        "version": 7,
+        "sha384": "a07174500acde4fea1381f922eb8e253ec451ab401600367e534db0d6d53f79fbfc0c268d27ab6c2911d79a35eb8bc74"
       }
     },
     "deployment": {
@@ -339,6 +343,12 @@
       "products/maka/cli/migrations/deployment/0002_retire_rust_preview_policy.sql": {
         "version": 2,
         "sha384": "5164908f4ff688042c2b7c0735593d84704359e3c4010288d2a7b74e5bbee0a0466385ccce3e6122929290ef1b2003bb"
+      }
+    },
+    "maka-server": {
+      "platform/remote-transport/migrations/0001_directory.sql": {
+        "version": 1,
+        "sha384": "d3f90f2e13c9344a6d7a5d46cf1924c9d68285430b39ba8677a98fac2b9f6f7e0f2f587e1e06b5aba88a936baeba01c6"
       }
     }
   }

@@ -64,6 +64,16 @@ impl HostClient {
         })
         .await?
     }
+    pub async fn join_server(
+        &self,
+        request: maka_host_runtime::application::host::remote_access::JoinServer,
+    ) -> Result<maka_host_runtime::application::host::remote_access::JoinedServer, HostError> {
+        Ok(
+            Client::join_server(&self.discovery.endpoint, self.discovery.host_epoch, request)
+                .await?,
+        )
+    }
+
     pub async fn anchor(&self) -> Result<Client, HostError> {
         Ok(tokio::time::timeout(
             Duration::from_secs(5),
