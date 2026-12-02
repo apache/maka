@@ -144,6 +144,7 @@ test('missing agy: going Back waits for the write receipt, not Host refresh or R
   let finishRefresh;
   let writes = 0;
   let refreshes = 0;
+  let reads = 0;
   const runtime = { id, name };
   const identity = {
     packageId: 'maka.providers',
@@ -184,8 +185,10 @@ test('missing agy: going Back waits for the write receipt, not Host refresh or R
       return { reply: returned({ status: 'committed' }) };
     },
     query: async (endpoint, method, input) => {
-      if (endpoint === 'management' && method === 'read')
+      if (endpoint === 'management' && method === 'read') {
+        reads++;
         return { source: { reference: makeDeploymentRef(enabled ? 4 : 3) } };
+      }
       if (endpoint === 'agent' && method === 'externalAgents')
         return input.inspect ? { ...status(), state: { kind: 'enabled' } } : status();
       if (endpoint === 'authentication' && method === 'provider')
@@ -242,6 +245,10 @@ test('missing agy: going Back waits for the write receipt, not Host refresh or R
   await flush();
   assert.ok(releaseMutation);
   assert.equal(operations.navigationBusy(), true);
+  const readsDuringWrite = reads;
+  owner.refresh();
+  await flush();
+  assert.equal(reads, readsDuringWrite, 'window refocus refresh skips active write');
   models.back();
   assert.equal(models.page(), 'connection', 'do not leave mid-write');
 
@@ -253,6 +260,12 @@ test('missing agy: going Back waits for the write receipt, not Host refresh or R
   assert.equal(operations.busy(), false, 'Host refresh is not part of write settlement');
   assert.equal(owner.loading(), true, 'no anonymous Retry while binding adoption is in flight');
   assert.equal(owner.failure(), null);
+  assert.deepEqual(owner.runtimes(), []);
+  assert.equal(
+    owner.runtimeOptions().some((item) => item.id === id),
+    true,
+    'read-only runtimeOptions stay available for catalog callers during Host refresh',
+  );
   models.back();
   assert.equal(models.page(), 'providers', 'Back returns to Add connection while refresh is hung');
 
@@ -260,6 +273,12 @@ test('missing agy: going Back waits for the write receipt, not Host refresh or R
   await flush();
   assert.match(owner.failure(), /Could not adopt Host binding/);
   assert.equal(owner.disabled(), true, 'a failed refresh cannot make the old basis writable');
+  assert.deepEqual(owner.runtimes(), []);
+  assert.equal(
+    owner.runtimeOptions().some((item) => item.id === id),
+    true,
+    'read-only runtimeOptions stay available after a failed Host refresh',
+  );
   owner.reload(owner.action());
   assert.equal(refreshes, 2);
   finishRefresh.resolve();
@@ -271,8 +290,8 @@ test('missing agy: going Back waits for the write receipt, not Host refresh or R
   assert.deepEqual(enabledCallbacks, []);
 });
 
-test('enabling an external runtime invokes onEnabled only when installation did not fail', async () => {
-  const runCase = async (installationKind) => {
+test('enabling an external runtime invokes onEnabled only when installation is available', async () => {
+  const runCase = async (mode) => {
     let revision = 3;
     let enabled = false;
     const host = {
@@ -301,7 +320,21 @@ test('enabling an external runtime invokes onEnabled only when installation did 
               state: { kind: 'enabled' },
             };
           }
-          if (installationKind === 'available') return readyStatus(enabled, 5);
+          if (mode === 'available') return readyStatus(enabled, 5);
+          if (mode === 'workspace_required')
+            return {
+              target,
+              configured: true,
+              runtimes: makeRuntimes(enabled),
+              state: { kind: 'workspace_required' },
+            };
+          if (mode === 'unavailable')
+            return {
+              target,
+              configured: true,
+              runtimes: makeRuntimes(enabled),
+              state: { kind: 'unavailable', message: 'External agents unavailable' },
+            };
           return {
             target,
             configured: true,
@@ -351,9 +384,106 @@ test('enabling an external runtime invokes onEnabled only when installation did 
   assert.equal(missing.owner.status('antigravity')?.installation.kind, 'not_found');
   assert.deepEqual(missing.enabledCallbacks, []);
 
+  const workspaceRequired = await runCase('workspace_required');
+  assert.equal(workspaceRequired.owner.catalog()?.state.kind, 'workspace_required');
+  assert.deepEqual(workspaceRequired.enabledCallbacks, []);
+
+  const unavailable = await runCase('unavailable');
+  assert.equal(unavailable.owner.catalog()?.state.kind, 'unavailable');
+  assert.deepEqual(unavailable.enabledCallbacks, []);
+
   const ready = await runCase('available');
   assert.equal(ready.owner.status('antigravity')?.installation.kind, 'available');
   assert.deepEqual(ready.enabledCallbacks, ['antigravity']);
+});
+
+test('refreshDeployment coalesces concurrent refreshes, reports outcome, and invalidates cold-start usage limits', async () => {
+  let refreshes = 0;
+  const pendingRefreshes = [];
+  const usageCalls = [];
+  const host = {
+    pendingSettings: async () => [],
+    query: async (endpoint, method, input) => {
+      if (endpoint === 'management' && method === 'read')
+        return { source: { reference: makeDeploymentRef(3) } };
+      if (endpoint === 'agent' && method === 'externalAgents')
+        return input.inspect
+          ? { target, configured: true, runtimes: makeRuntimes(true), state: { kind: 'enabled' } }
+          : readyStatus(true, 5);
+      if (endpoint === 'agent' && method === 'externalUsageLimits') {
+        usageCalls.push(input);
+        return { kind: 'ready', limits: [] };
+      }
+      throw new Error(`Unexpected query ${endpoint}.${method}`);
+    },
+    refresh: () => {
+      refreshes++;
+      return new Promise((resolve, reject) => pendingRefreshes.push({ resolve, reject }));
+    },
+  };
+
+  const stopWatch = watchUsageLimits(host, { kind: 'external', runtime: 'antigravity' }, () => {});
+  await flush();
+  assert.equal(usageCalls.length, 1);
+
+  const owner = createExternalAgentSettings(host, createSettingsOperations(host), () => false);
+  const p1 = owner.refreshDeployment();
+  assert.equal(refreshes, 1);
+  const p2 = owner.refreshDeployment();
+  assert.equal(p2, p1);
+
+  pendingRefreshes.shift().resolve();
+  await flush();
+  assert.equal(refreshes, 2, 'concurrent refreshDeployment queues a follow-up host.refresh()');
+  pendingRefreshes.shift().resolve();
+  assert.equal(await p1, true);
+  await flush();
+  assert.deepEqual(usageCalls.at(-1), { runtime: 'antigravity', refresh: true });
+
+  const pFail = owner.refreshDeployment();
+  assert.equal(refreshes, 3);
+  pendingRefreshes.shift().reject(new Error('Rebind failed'));
+  assert.equal(await pFail, false);
+  assert.match(owner.failure(), /Rebind failed/);
+  stopWatch();
+});
+
+test('save clears a stale readFailure before reporting a non-conflict write error', async () => {
+  const host = {
+    pendingSettings: async () => [],
+    settingsMutation: async () => ({
+      reply: returned({ status: 'rejected', diagnostic: 'Denied by policy' }),
+    }),
+    query: async (endpoint, method, input) => {
+      if (endpoint === 'management' && method === 'read')
+        return { source: { reference: makeDeploymentRef(3) } };
+      if (endpoint === 'agent' && method === 'externalAgents') {
+        if (input.inspect)
+          return {
+            target,
+            configured: true,
+            runtimes: makeRuntimes(true),
+            state: { kind: 'enabled' },
+          };
+        throw new Error('Probe timed out');
+      }
+      throw new Error(`Unexpected query ${endpoint}.${method}`);
+    },
+    refresh: async () => {},
+  };
+
+  const operations = createSettingsOperations(host);
+  const owner = createExternalAgentSettings(host, operations, () => true);
+  owner.activate();
+  await flush();
+  await flush();
+
+  assert.ok(owner.basis());
+  assert.equal(owner.failure(), 'Probe timed out');
+
+  await owner.disable({ ...owner.action(), runtime: 'antigravity' });
+  assert.equal(owner.failure(), null);
+  assert.match(operations.error(), /Denied by policy/);
 });
 
 test('disabling a runtime during a slow status probe keeps controls visible with committed state', async () => {

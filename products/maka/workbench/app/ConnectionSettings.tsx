@@ -129,7 +129,11 @@ function ConnectionList(props: {
     !props.externalAgents?.loading() &&
     !props.externalAgents?.runtimes().some((r) => r.enabled);
   const popular = computed(() =>
-    popularCatalogEntries(owner.providers(), currentLocale(), props.externalAgents?.runtimes()),
+    popularCatalogEntries(
+      owner.providers(),
+      currentLocale(),
+      props.externalAgents?.runtimeOptions(),
+    ),
   );
   return (
     <SettingsBody>

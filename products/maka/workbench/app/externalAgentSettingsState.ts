@@ -26,7 +26,11 @@ import type {
   ManagementResultForDeploymentRef,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { Host } from './host';
-import { invalidateUsageLimits, isExternalUsageRuntime } from './usageLimitsReading';
+import {
+  invalidateExternalUsageLimits,
+  invalidateUsageLimits,
+  isExternalUsageRuntime,
+} from './usageLimitsReading';
 import type { SettingsOperations } from './settingsOperations';
 import { errorMessage, UiError } from './text';
 import { tr } from './locale';
@@ -180,41 +184,71 @@ export function createExternalAgentSettings(
       }
     }
   };
+  let refreshLoop: Promise<boolean> | null = null;
+  let refreshQueued = false;
+  let queuedEnabledRuntime: string | undefined;
+  let refreshToken = 0;
+
   // The journal owns the write. Rebinding and probing observe its result; neither
   // is part of settling the original mutation or depends on a mounted page.
-  const refreshDeployment = async (enabledRuntime?: string) => {
-    if (!alive || binding().kind === 'refreshing') return;
-    batch(() => {
-      binding.set({ kind: 'refreshing' });
-      readFailure.set(null);
-      invalidate();
-    });
-    try {
-      await host.refresh();
-    } catch (error) {
-      if (alive) binding.set({ kind: 'failed', message: errorMessage(error) });
-      return;
+  const refreshDeployment = (enabledRuntime?: string): Promise<boolean> => {
+    if (!alive) return Promise.resolve(false);
+    if (enabledRuntime) queuedEnabledRuntime = enabledRuntime;
+    if (refreshLoop) {
+      refreshQueued = true;
+      return refreshLoop;
     }
-    if (!alive) return;
-    for (const runtime of runtimeOptions()) {
-      if (runtime.usageLimits && isExternalUsageRuntime(runtime.id))
-        invalidateUsageLimits(host, { kind: 'external', runtime: runtime.id });
-    }
-    let loaded: Promise<boolean> | undefined;
-    batch(() => {
-      binding.set({ kind: 'current' });
-      loaded = load();
-    });
-    if (enabledRuntime && loaded && (await loaded) && alive && active()) {
-      const runtimeStatus = statuses().find((item) => item.id === enabledRuntime);
-      const installation = runtimeStatus?.installation.kind;
-      if (
-        installation !== 'not_found' &&
-        installation !== 'unsupported' &&
-        installation !== 'error'
-      )
-        onEnabled?.(enabledRuntime);
-    }
+    const loop = (async (): Promise<boolean> => {
+      try {
+        while (alive) {
+          refreshQueued = false;
+          const token = ++refreshToken;
+          const enabledToCheck = queuedEnabledRuntime;
+          queuedEnabledRuntime = undefined;
+          batch(() => {
+            binding.set({ kind: 'refreshing' });
+            readFailure.set(null);
+            invalidate();
+          });
+          try {
+            await host.refresh();
+          } catch (error) {
+            if (!alive) return false;
+            if (refreshQueued) continue;
+            binding.set({ kind: 'failed', message: errorMessage(error) });
+            return false;
+          }
+          if (!alive) return false;
+          if (refreshQueued) continue;
+          invalidateExternalUsageLimits(host);
+          let loaded: Promise<boolean> | undefined;
+          batch(() => {
+            binding.set({ kind: 'current' });
+            loaded = load();
+          });
+          if (enabledToCheck && loaded) {
+            void loaded.then((ok) => {
+              if (
+                !ok ||
+                !alive ||
+                !active() ||
+                token !== refreshToken ||
+                binding().kind !== 'current'
+              )
+                return;
+              const runtimeStatus = statuses().find((item) => item.id === enabledToCheck);
+              if (runtimeStatus?.installation.kind === 'available') onEnabled?.(enabledToCheck);
+            });
+          }
+          return true;
+        }
+        return false;
+      } finally {
+        if (refreshLoop === loop) refreshLoop = null;
+      }
+    })();
+    refreshLoop = loop;
+    return loop;
   };
   const failBasis = (error: BasisMismatchError) =>
     batch(() => {
@@ -247,6 +281,7 @@ export function createExternalAgentSettings(
       return;
     if (!original.target.runtimes.some((item) => item.id === runtime)) return;
     return operations.run(async () => {
+      readFailure.set(null);
       if (!(await verify(original, request))) return;
       const { instance, configured } = original.target;
       const changes: SettingChange[] = [];
@@ -353,7 +388,7 @@ export function createExternalAgentSettings(
     reload,
     refreshDeployment,
     refresh() {
-      if (!confirmation()) void load(false);
+      if (!confirmation() && !busy()) void load(false);
     },
     enable: (request: ExternalAgentAction) => save(request, confirmation()?.runtime ?? '', true),
     disable: (request: ExternalAgentAction & { runtime: string }) =>

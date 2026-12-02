@@ -230,6 +230,20 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     });
     return <HostProvider value={host}>{render()}</HostProvider>;
   };
+  let recoveredRefresh: Promise<boolean> | null = null;
+  const refreshRecoveredDeployment = () => {
+    const next = externalAgents.refreshDeployment();
+    if (recoveredRefresh === next) return;
+    recoveredRefresh = next;
+    void next.then((ok) => {
+      if (recoveredRefresh === next) recoveredRefresh = null;
+      if (ok) plugins.reset();
+      else if (active('plugins')() || active('marketplace')()) {
+        const detail = externalAgents.failure();
+        if (detail) operations.report(new Error(detail));
+      }
+    });
+  };
   const recover = () =>
     operations.recover(async (original, value) => {
       if (original.endpoint === 'agent' && original.method === 'updateGlobalInstructions')
@@ -249,8 +263,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       else if (original.endpoint === 'agent' && original.method === 'selectWorkspace')
         configurationWorkspace.recovered(value);
       else if (original.endpoint === 'management') {
-        if (original.method === 'configureBatch')
-          void externalAgents.refreshDeployment().then(() => plugins.reset());
+        if (original.method === 'configureBatch') refreshRecoveredDeployment();
         else {
           plugins.reset();
           externalAgents.reset();
