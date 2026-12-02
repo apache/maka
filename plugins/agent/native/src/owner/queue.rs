@@ -18,7 +18,7 @@
  */
 
 mod controls;
-use super::capture_budget::{GOAL_METER_CHANGED, QueuedBudget};
+use super::capture_budget::{GOAL_ALLOWANCE_CHANGED, QueuedBudget};
 use super::*;
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use maka_agent_facts::durable::*;
@@ -377,9 +377,8 @@ impl Owner {
         };
         let at = UnixMillis(now() as i64);
         let mut queued = entry.request.clone();
-        let mut contents = Vec::new();
         let guard = match self
-            .prepare_queued_budget(&mut queued.spec, basis, &queued.message_id, &mut contents)
+            .prepare_queued_budget(&mut queued.spec, basis, &queued.message_id)
             .await?
         {
             QueuedBudget::Ready(guard) => guard,
@@ -450,6 +449,7 @@ impl Owner {
             } else {
                 queue.revision
             };
+            let mut contents = Vec::new();
             let mut guard = guard;
             use maka_agent_facts::memory::MemoryAdmission;
             if queued.spec.budget_basis.is_none()
@@ -513,7 +513,7 @@ impl Owner {
                         if matches!(
                             error.underlying(),
                             maka_event_log::StoreError::InvalidTransition(reason)
-                                if reason == GOAL_METER_CHANGED
+                                if reason == GOAL_ALLOWANCE_CHANGED
                         ) =>
                     {
                         // An auxiliary write raced the observation. Re-read the

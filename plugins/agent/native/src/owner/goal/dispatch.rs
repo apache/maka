@@ -129,10 +129,7 @@ impl Owner {
             errors,
         ))
     }
-    pub(in crate::owner) async fn tick_goal(
-        self: &Arc<Self>,
-        mut saved: Saved<BackgroundGrant>,
-    ) -> Result<(), String> {
+    async fn tick_goal(self: &Arc<Self>, mut saved: Saved<BackgroundGrant>) -> Result<(), String> {
         let session = saved.goal.session_id.clone();
         if let Some(pending) = saved.goal.pending.clone() {
             let (run, managed) = match pending {
@@ -194,6 +191,11 @@ impl Owner {
                             return Ok(());
                         }
                         MessageResolution::Missing => {
+                            if saved.goal.status == Status::Active
+                                && saved.goal.arm.token_budget.is_some()
+                            {
+                                saved.goal.meter(self.goal_meter(&session).await?)?;
+                            }
                             if saved.goal.status != Status::Active {
                                 saved.goal.pending = None;
                                 return self.goals.save(saved).await;
@@ -299,7 +301,7 @@ impl Owner {
         if saved.goal.status != Status::Active || !self.goal_session_idle(&session).await? {
             return Ok(());
         }
-        saved.goal.meter(self.goal_meter(&session).await?);
+        saved.goal.meter(self.goal_meter(&session).await?)?;
         if saved.goal.status == Status::Active {
             if let Err(error) = self
                 .prepare_background(&saved.goal.arm.grant, BackgroundKind::Goal(saved.goal.id))

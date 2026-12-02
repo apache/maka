@@ -379,17 +379,21 @@ async fn queue_goal_admission_refreshes_only_the_guarded_token_budget() {
     };
     let fresh = ContentBlob::json(&"current goal budget").unwrap();
     let mut refreshed = original.spec;
-    refreshed.budget_basis = Some(fresh.reference().clone());
     refreshed.budget.tokens = Some(70);
     let mut altered = refreshed.clone();
     altered.budget.deadline = Some(UnixMillis(100));
     let unguarded =
-        Admission::new(refreshed, UnixMillis(2), vec![fresh.clone()]).with_queue(cut.clone());
+        Admission::new(refreshed.clone(), UnixMillis(2), vec![]).with_queue(cut.clone());
     assert!(store.admit(unguarded.clone()).await.is_err());
-    let wrong_input = Admission::new(altered, UnixMillis(2), vec![fresh])
-        .with_queue(cut)
+    let wrong_input = Admission::new(altered, UnixMillis(2), vec![])
+        .with_queue(cut.clone())
         .with_guard(Arc::new(Guard));
     assert!(store.admit(wrong_input).await.is_err());
+    refreshed.budget_basis = Some(fresh.reference().clone());
+    let wrong_basis = Admission::new(refreshed, UnixMillis(2), vec![fresh])
+        .with_queue(cut)
+        .with_guard(Arc::new(Guard));
+    assert!(store.admit(wrong_basis).await.is_err());
     assert_eq!(resolution(&store, "goal").await, MessageResolution::Pending);
     let admitted = unguarded.with_guard(Arc::new(Guard));
     store.admit(admitted.clone()).await.unwrap();

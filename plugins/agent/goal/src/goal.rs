@@ -281,8 +281,7 @@ impl<A> Goal<A> {
             }
             _ => {}
         }
-        self.meter(total);
-        Ok(())
+        self.meter(total)
     }
     pub fn display_note(&self) -> &str {
         self.pause_reason.as_deref().unwrap_or(&self.note)
@@ -357,11 +356,30 @@ impl<A> Goal<A> {
             missing: total.missing.saturating_sub(self.baseline.missing),
         }
     }
-    pub fn meter(&mut self, total: Meter) {
-        self.consumed = self.observed_usage(total);
+    pub fn meter(&mut self, total: Meter) -> Result<(), String> {
+        if self.arm.token_budget.is_some() && total.known < self.baseline.known {
+            return Err("goal_meter_regressed".into());
+        }
+        let mut consumed = self.observed_usage(total);
+        consumed.known = consumed.known.max(self.consumed.known);
+        self.consumed = consumed;
         self.limit_budget();
+        Ok(())
     }
-    pub fn budget_limited(&mut self, limit: BudgetLimit) {
+    pub fn token_allowance(&self) -> Result<Option<u64>, BudgetLimit> {
+        let Some(limit) = self.arm.token_budget else {
+            return Ok(None);
+        };
+        if self.consumed.missing > 0 {
+            return Err(BudgetLimit::Inexact);
+        }
+        limit
+            .checked_sub(self.consumed.known)
+            .filter(|remaining| *remaining > 0)
+            .map(Some)
+            .ok_or(BudgetLimit::Exhausted)
+    }
+    fn budget_limited(&mut self, limit: BudgetLimit) {
         self.status = Status::BudgetLimited;
         self.note = match limit {
             BudgetLimit::Inexact => {
@@ -374,15 +392,10 @@ impl<A> Goal<A> {
         .into();
     }
     fn limit_budget(&mut self) {
-        if let Some(limit) = self.arm.token_budget
-            && self.status == Status::Active
-            && (self.consumed.missing > 0 || self.consumed.known >= limit)
+        if self.status == Status::Active
+            && let Err(limit) = self.token_allowance()
         {
-            self.budget_limited(if self.consumed.missing > 0 {
-                BudgetLimit::Inexact
-            } else {
-                BudgetLimit::Exhausted
-            });
+            self.budget_limited(limit);
         }
     }
 }

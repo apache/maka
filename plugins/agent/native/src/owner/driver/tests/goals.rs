@@ -716,12 +716,15 @@ async fn background_wakeups_and_continuation_preserve_inherited_skill_catalog() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_goal_reconciles_usage_before_admission() -> TestResult<()> {
-    for (cap, revised_cap, usage, remaining) in [
-        (None, None, None, Some(None)),
-        (Some(100), None, Some(30), Some(Some(70))),
-        (Some(100), Some(90), Some(30), Some(Some(60))),
-        (Some(100), None, Some(100), None),
-        (Some(100), None, None, None),
+    use UsageTiming::*;
+    for (timing, cap, revised_cap, usage, remaining) in [
+        (AfterEnqueue, None, None, None, Some(None)),
+        (AfterEnqueue, Some(100), None, Some(30), Some(Some(70))),
+        (AfterEnqueue, Some(100), Some(90), Some(30), Some(Some(60))),
+        (AfterEnqueue, Some(100), None, Some(100), None),
+        (AfterEnqueue, Some(100), None, None, None),
+        (BeforeGoal, Some(100), None, None, Some(Some(100))),
+        (BeforeEnqueue, Some(100), None, Some(100), None),
     ] {
         let mut rig = Rig::new()?;
         let listener = tokio::net::TcpListener::from_std(rig.model_listener.try_clone()?)?;
@@ -731,7 +734,7 @@ async fn queued_goal_reconciles_usage_before_admission() -> TestResult<()> {
             .await?;
         let outcome = AssertUnwindSafe(tokio::time::timeout(
             Duration::from_secs(15),
-            queued_goal_case(&mut rig, cap, revised_cap, usage, remaining),
+            queued_goal_case(&mut rig, timing, cap, revised_cap, usage, remaining),
         ))
         .catch_unwind()
         .await;
@@ -739,15 +742,23 @@ async fn queued_goal_reconciles_usage_before_admission() -> TestResult<()> {
         server.shutdown().await;
         assert!(
             matches!(&outcome, Ok(Ok(Ok(())))),
-            "cap={cap:?}, revised_cap={revised_cap:?}, usage={usage:?}: {outcome:?}"
+            "{timing:?}: cap={cap:?}, revised_cap={revised_cap:?}, usage={usage:?}: {outcome:?}"
         );
         assert!(cleanup.is_empty(), "{cleanup:?}");
     }
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageTiming {
+    BeforeGoal,
+    BeforeEnqueue,
+    AfterEnqueue,
+}
+
 async fn queued_goal_case(
     rig: &mut Rig,
+    timing: UsageTiming,
     cap: Option<u64>,
     revised_cap: Option<u64>,
     usage: Option<u64>,
@@ -775,16 +786,59 @@ async fn queued_goal_case(
     let prior_run = execution.run_id;
     let approval = model_grant(&owner, driver, &session).await?;
     let binding = approval.accepted_model.binding.clone();
-    rig.append(
-        vec![Fact::RunTerminated {
-            terminal: Terminal::Cancelled,
-            diagnostic: None,
-        }],
-        vec![],
-    )
-    .await?;
+    let account = async {
+        let (journal, started) = owner.durable.usage().auxiliary(
+            AuxiliarySpec {
+                schema_version: 1,
+                owner: owner.run_owner(),
+                session: session.clone(),
+                source: AuxiliarySource::Agent {
+                    execution,
+                    operation_id: "late-auxiliary".into(),
+                },
+                accounting: ModelEvidence {
+                    model_id: binding.model.clone(),
+                    binding,
+                    purpose: ModelPurpose::Main,
+                    quote: None,
+                },
+                language: Language::EN,
+            },
+            at(),
+        )?;
+        journal.append(started).await?;
+        if let Some(tokens) = usage {
+            journal
+                .append(journal.usage(
+                    ModelUsage {
+                        input_tokens: Some(tokens),
+                        output_tokens: Some(0),
+                        ..Default::default()
+                    },
+                    at(),
+                ))
+                .await?;
+        }
+        journal
+            .append(journal.settlement(Outcome::Aborted, at()))
+            .await?;
+        assert_eq!(
+            owner.goal_meter(&session).await?,
+            Meter {
+                known: usage.unwrap_or(0),
+                missing: if usage.is_some() { 0 } else { 2 },
+            }
+        );
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    };
+    tokio::pin!(account);
+    if timing == UsageTiming::BeforeGoal {
+        account.as_mut().await?;
+    }
+    let baseline = owner.goal_meter(&session).await?;
 
-    // Freeze the actual dispatch before auxiliary accounting gets another write.
+    // Reserve the outbox while the prior Run is still active. The real Goal
+    // producer can enqueue it, but the Session cannot admit it yet.
     let gate = owner.goals.gate.lock().await;
     owner
         .goals
@@ -799,7 +853,7 @@ async fn queued_goal_case(
                 start: true,
                 language: Language::EN,
             },
-            Meter::default(),
+            baseline,
         )
         .await?;
     let mut saved = owner
@@ -814,79 +868,54 @@ async fn queued_goal_case(
     };
     let message = format!("m_{}", request.operation_id);
     owner.goals.save(saved).await?;
-    owner
-        .tick_goal(
-            owner
+    if timing == UsageTiming::BeforeEnqueue {
+        account.as_mut().await?;
+    }
+    let queue = owner.durable.queue();
+    let mut changes = owner.durable.subscribe()?;
+    drop(gate);
+
+    let frozen = if timing == UsageTiming::BeforeEnqueue {
+        None
+    } else {
+        let frozen = loop {
+            changes.borrow_and_update();
+            if let Some(entry) = queue
+                .read(session.clone())
+                .await?
+                .entries
+                .into_iter()
+                .find(|entry| entry.request.message_id == message)
+            {
+                break entry.request;
+            }
+            changes.changed().await?;
+        };
+        assert!(frozen.spec.budget.tokens.is_none());
+        if revised_cap.is_some() {
+            let _gate = owner.goals.gate.lock().await;
+            let mut saved = owner
                 .goals
                 .repository
                 .read(&session)
                 .await?
-                .ok_or("Goal missing")?,
-        )
-        .await?;
-
-    let queue = owner.durable.queue();
-    assert!(matches!(
-        queue
-            .resolve_message(session.clone(), message.clone())
-            .await?,
-        MessageResolution::Pending
-    ));
-    let frozen = queue.read(session.clone()).await?.entries.remove(0).request;
-    if revised_cap.is_some() {
-        let mut saved = owner
-            .goals
-            .repository
-            .read(&session)
-            .await?
-            .ok_or("Goal missing")?;
-        saved.goal.arm.token_budget = revised_cap;
-        owner.goals.save(saved).await?;
-    }
-    let (journal, started) = owner.durable.usage().auxiliary(
-        AuxiliarySpec {
-            schema_version: 1,
-            owner: owner.run_owner(),
-            session: session.clone(),
-            source: AuxiliarySource::Agent {
-                execution,
-                operation_id: "late-auxiliary".into(),
-            },
-            accounting: ModelEvidence {
-                model_id: binding.model.clone(),
-                binding,
-                purpose: ModelPurpose::Main,
-                quote: None,
-            },
-            language: Language::EN,
-        },
-        at(),
-    )?;
-    journal.append(started).await?;
-    if let Some(tokens) = usage {
-        journal
-            .append(journal.usage(
-                ModelUsage {
-                    input_tokens: Some(tokens),
-                    output_tokens: Some(0),
-                    ..Default::default()
-                },
-                at(),
-            ))
-            .await?;
-    }
-    journal
-        .append(journal.settlement(Outcome::Aborted, at()))
-        .await?;
-    assert_eq!(
-        owner.goal_meter(&session).await?,
-        Meter {
-            known: usage.unwrap_or(0),
-            missing: if usage.is_some() { 0 } else { 2 },
+                .ok_or("Goal missing")?;
+            saved.goal.arm.token_budget = revised_cap;
+            owner.goals.save(saved).await?;
         }
-    );
-    let mut changes = owner.durable.subscribe()?;
-    drop(gate);
+        if timing == UsageTiming::AfterEnqueue {
+            account.as_mut().await?;
+        }
+        Some(frozen)
+    };
+    rig.append(
+        vec![Fact::RunTerminated {
+            terminal: Terminal::Cancelled,
+            diagnostic: None,
+        }],
+        vec![],
+    )
+    .await?;
 
     loop {
         changes.borrow_and_update();
@@ -897,10 +926,10 @@ async fn queued_goal_case(
                 .await?,
         ) {
             (Some(tokens), MessageResolution::Delivered { run, shared: false }) => {
-                assert_eq!(
-                    owner.durable.frontier(run).await?.spec.budget.tokens,
-                    tokens
-                );
+                let spec = owner.durable.frontier(run).await?.spec;
+                let frozen = frozen.as_ref().ok_or("Goal enqueued past its limit")?;
+                assert_eq!(spec.budget.tokens, tokens);
+                assert_eq!(spec.budget_basis, frozen.spec.budget_basis);
                 let history = owner
                     .durable
                     .session_history(owner.run_owner(), session.clone());
@@ -917,11 +946,11 @@ async fn queued_goal_case(
                         .first()
                         .ok_or("queue source missing")?
                         .request,
-                    frozen
+                    *frozen
                 );
                 return Ok(());
             }
-            (None, MessageResolution::Cancelled) => {
+            (None, MessageResolution::Cancelled) if timing != UsageTiming::BeforeEnqueue => {
                 let saved = owner
                     .goals
                     .repository
@@ -930,6 +959,22 @@ async fn queued_goal_case(
                     .ok_or("Goal missing")?;
                 assert_eq!(saved.goal.status, Status::BudgetLimited);
                 if saved.goal.pending.is_none() {
+                    assert_eq!(
+                        owner.durable.latest_run(session.clone()).await?,
+                        Some(prior_run)
+                    );
+                    return Ok(());
+                }
+            }
+            (None, MessageResolution::Missing) if timing == UsageTiming::BeforeEnqueue => {
+                let saved = owner
+                    .goals
+                    .repository
+                    .read(&session)
+                    .await?
+                    .ok_or("Goal missing")?;
+                if saved.goal.pending.is_none() {
+                    assert_eq!(saved.goal.status, Status::BudgetLimited);
                     assert_eq!(
                         owner.durable.latest_run(session.clone()).await?,
                         Some(prior_run)

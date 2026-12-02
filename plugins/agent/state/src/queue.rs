@@ -72,7 +72,6 @@ impl PreparedRequest {
             && admitted.budget_basis.is_some()
         {
             admitted.budget.tokens = self.spec.budget.tokens;
-            admitted.budget_basis.clone_from(&self.spec.budget_basis);
         }
         admitted == self.spec
     }
