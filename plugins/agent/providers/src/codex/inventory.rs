@@ -94,31 +94,9 @@ pub fn decode_model_inventory(bytes: &[u8]) -> Result<Vec<ModelInfo>, Error> {
             .context_window
             .filter(|n| (1.0..=9_007_199_254_740_991.0).contains(n) && n.fract() == 0.0)
             .map(|n| n as u64);
-        if let Some(advertised) = row.supported_reasoning_levels {
-            use maka_agent_facts::execution::ThinkingLevel::*;
-            info.thinking_levels = Some(
-                [
-                    (Off, "none"),
-                    (Minimal, "minimal"),
-                    (Low, "low"),
-                    (Medium, "medium"),
-                    (High, "high"),
-                    (Xhigh, "xhigh"),
-                    (Max, "max"),
-                    (Ultra, "ultra"),
-                ]
-                .into_iter()
-                .filter_map(|(level, name)| {
-                    advertised
-                        .iter()
-                        .any(|entry| {
-                            entry.effort == name || (level == Off && entry.effort == "off")
-                        })
-                        .then_some(level)
-                })
-                .collect(),
-            );
-        }
+        info.thinking_levels = row.supported_reasoning_levels.map(|advertised| {
+            crate::metadata::thinking_levels(advertised.iter().map(|entry| entry.effort.as_str()))
+        });
         info.supports_reasoning_summary = row
             .supports_reasoning_summary_parameter
             .or(row.supports_reasoning_summaries);
