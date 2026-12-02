@@ -20,16 +20,26 @@
 //! Remote Maka Host access without linking the Host runtime.
 
 mod client;
+mod fleet;
+mod journal;
 mod link;
 mod pairing;
+mod root;
+mod server_read;
 mod store;
 
 pub use client::{
     Attachments, PreparedMutation, ReadResource, RemoteCallHandle, RemoteClientError,
     RemoteDeploymentRef, RemoteHostConnection, RemoteSubscription,
 };
+pub use fleet::{FleetRouter, PreparedRootMutation, RootTransport};
+pub use journal::{OperationState, PendingOperation, PendingOperationJournal};
 pub use pairing::{PendingPairing, RedeemedPairing, RelayAuthorization};
+pub use root::{InvalidRootId, RootId};
+pub use server_read::{MakaServerReadClient, MirrorReadFilter, ServerReadError};
 pub use store::{HostProfile, SavedHosts};
 
-pub use maka_remote_pairing::{DeviceIdentity, PairingNameError, validate_pairing_name};
+pub use maka_remote_pairing::{
+    DeviceIdentity, PairingNameError, directory::*, validate_pairing_name,
+};
 pub use maka_remote_transport::{PathSummary, TlsTrust};
