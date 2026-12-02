@@ -44,6 +44,9 @@ import {
   quietFocusStyle,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  menuDetailTextStyle,
 } from './ui';
 
 const ROW_HEIGHT = 44;
@@ -152,7 +155,7 @@ export function WorktreePicker(props: {
                     {
                       ...captionTextStyle,
                       color: C.text,
-                      fontWeight: '500',
+                      fontWeight: fontWeights.medium,
                       flexShrink: 1,
                       minWidth: 0,
                     },
@@ -164,7 +167,7 @@ export function WorktreePicker(props: {
                 <If when={selectedEntry()?.isCurrent === true}>
                   <Text
                     style={{
-                      fontSize: 11,
+                      fontSize: fontSizes.caption,
                       lineHeight: 16,
                       color: C.muted,
                       flexShrink: 0,
@@ -176,7 +179,7 @@ export function WorktreePicker(props: {
               </View>
               <Text
                 style={[
-                  { fontSize: 12, lineHeight: 16, color: C.muted, minWidth: 0 },
+                  { ...menuDetailTextStyle, color: C.muted, minWidth: 0 },
                   { numberOfLines: 1 },
                 ]}
               >
@@ -184,7 +187,7 @@ export function WorktreePicker(props: {
               </Text>
             </View>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-              <Text style={{ fontSize: 11, lineHeight: 16, color: C.muted }}>
+              <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
                 {formatCount(ordered().length)}
               </Text>
               <Icon name="down" size={12} color={C.muted} />
@@ -215,7 +218,7 @@ export function WorktreePicker(props: {
                 {
                   ...captionTextStyle,
                   color: C.text,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                   flexShrink: 1,
                   minWidth: 0,
                 },
@@ -228,8 +231,7 @@ export function WorktreePicker(props: {
               <Text
                 style={[
                   {
-                    fontSize: 12,
-                    lineHeight: 16,
+                    ...menuDetailTextStyle,
                     color: C.muted,
                     flexShrink: 2,
                     minWidth: 0,
@@ -396,7 +398,9 @@ function WorktreeMenu(props: {
             placeholderColor: C.muted,
           }}
         />
-        <Text style={{ fontSize: 11, lineHeight: 16, color: C.muted, flexShrink: 0 }}>
+        <Text
+          style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted, flexShrink: 0 }}
+        >
           {query().trim().length > 0
             ? `${formatCount(filtered().length)}/${formatCount(props.entries().length)}`
             : formatCount(props.entries().length)}
@@ -435,7 +439,7 @@ function WorktreeMenu(props: {
         when={filtered().length > 0}
         else={
           <View style={{ paddingHorizontal: 12, paddingVertical: 16, alignItems: 'center' }}>
-            <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
               {tr('No matching worktrees')}
             </Text>
           </View>
@@ -516,7 +520,7 @@ function WorktreeMenu(props: {
                               {
                                 ...captionTextStyle,
                                 color: C.text,
-                                fontWeight: '500',
+                                fontWeight: fontWeights.medium,
                                 flexShrink: 1,
                                 minWidth: 0,
                               },
@@ -528,7 +532,7 @@ function WorktreeMenu(props: {
                           <If when={wt().isCurrent}>
                             <Text
                               style={{
-                                fontSize: 11,
+                                fontSize: fontSizes.caption,
                                 lineHeight: 16,
                                 color: C.muted,
                                 flexShrink: 0,
@@ -540,7 +544,7 @@ function WorktreeMenu(props: {
                           <If when={wt().isMain && !wt().isCurrent}>
                             <Text
                               style={{
-                                fontSize: 11,
+                                fontSize: fontSizes.caption,
                                 lineHeight: 16,
                                 color: C.muted,
                                 flexShrink: 0,
@@ -552,7 +556,7 @@ function WorktreeMenu(props: {
                         </View>
                         <Text
                           style={[
-                            { fontSize: 12, lineHeight: 16, color: C.muted, minWidth: 0 },
+                            { ...menuDetailTextStyle, color: C.muted, minWidth: 0 },
                             { numberOfLines: 1 },
                           ]}
                         >

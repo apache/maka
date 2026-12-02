@@ -59,6 +59,8 @@ import {
   secondaryTextStyle,
   tooltipStyle,
   tooltipTextStyle,
+  fontSizes,
+  fontWeights,
 } from '../ui';
 import {
   MiniSparkline,
@@ -186,7 +188,9 @@ function renderCard(ctx: SpecElementRenderContext): JSX.Element {
       <If when={title() || description() || ctx.hasSlot('header')}>
         <View style={{ gap: 4 }}>
           <If when={title()}>
-            <Text style={{ ...bodyTextStyle, fontWeight: '600', color: C.text }}>{title()}</Text>
+            <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+              {title()}
+            </Text>
           </If>
           <If when={description()}>
             <Text style={{ ...captionTextStyle, color: C.muted }}>{description()}</Text>
@@ -373,13 +377,13 @@ function renderHeading(ctx: SpecElementRenderContext): JSX.Element {
     if (terminal) return 14;
     switch (level()) {
       case 'h1':
-        return 20;
+        return fontSizes.heading;
       case 'h2':
-        return 17;
+        return fontSizes.title;
       case 'h3':
-        return 15;
+        return fontSizes.subtitle;
       default:
-        return 14;
+        return fontSizes.body;
     }
   };
   return (
@@ -388,7 +392,7 @@ function renderHeading(ctx: SpecElementRenderContext): JSX.Element {
       style={{
         fontSize: size(),
         lineHeight: terminal ? 16 : size() + 6,
-        fontWeight: '700',
+        fontWeight: fontWeights.semibold,
         color: C.text,
       }}
     >
@@ -425,7 +429,7 @@ function renderText(ctx: SpecElementRenderContext): JSX.Element {
       case 'code':
         return codeTextStyle;
       case 'lead':
-        return { fontSize: terminal ? 14 : 16, lineHeight: terminal ? 16 : 24 };
+        return bodyTextStyle;
       default:
         return secondaryTextStyle;
     }
@@ -437,7 +441,7 @@ function renderText(ctx: SpecElementRenderContext): JSX.Element {
         {
           ...base(),
           color: color(),
-          fontWeight: p().bold ? '600' : undefined,
+          fontWeight: p().bold ? fontWeights.semibold : undefined,
           fontStyle: p().italic ? 'italic' : undefined,
           textAlign: (p().align as 'left' | 'center' | 'right') ?? undefined,
           ...(p().variant === 'code'
@@ -551,7 +555,7 @@ function renderBadge(ctx: SpecElementRenderContext): JSX.Element {
         borderColor: tone().border,
       }}
     >
-      <Text style={{ ...captionTextStyle, fontSize: 12, fontWeight: '500', color: tone().fg }}>
+      <Text style={{ ...menuDetailTextStyle, fontWeight: fontWeights.medium, color: tone().fg }}>
         {String(p().text ?? '')}
       </Text>
     </View>
@@ -616,7 +620,7 @@ function renderAlert(ctx: SpecElementRenderContext): JSX.Element {
         borderRadius: terminal ? 0 : radius(10),
       }}
     >
-      <Text style={{ ...secondaryTextStyle, fontWeight: '600', color: accentColor() }}>
+      <Text style={{ ...secondaryTextStyle, fontWeight: fontWeights.medium, color: accentColor() }}>
         {String(p().title ?? '')}
       </Text>
       <If when={typeof p().description === 'string' && p().description}>
@@ -656,7 +660,7 @@ function renderCallout(ctx: SpecElementRenderContext): JSX.Element {
       }}
     >
       <If when={typeof p().title === 'string' && p().title}>
-        <Text style={{ ...captionTextStyle, fontWeight: '600', color: stripe() }}>
+        <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: stripe() }}>
           {String(p().title)}
         </Text>
       </If>
@@ -707,16 +711,18 @@ function renderMetric(ctx: SpecElementRenderContext): JSX.Element {
           <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
             <Text
               style={{
-                fontSize: terminal ? 14 : 22,
+                fontSize: terminal ? 14 : fontSizes.heading,
                 lineHeight: terminal ? 16 : 28,
-                fontWeight: '700',
+                fontWeight: fontWeights.bold,
                 color: C.text,
               }}
             >
               {String(p().value ?? '')}
             </Text>
             <If when={typeof p().change === 'string' && p().change}>
-              <Text style={{ ...captionTextStyle, fontWeight: '600', color: trendColor() }}>
+              <Text
+                style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: trendColor() }}
+              >
                 {String(p().change)}
               </Text>
             </If>
@@ -875,7 +881,13 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
                   when={colSortable()}
                   else={
                     <View style={cellStyle()}>
-                      <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.text }}>
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          fontWeight: fontWeights.medium,
+                          color: C.text,
+                        }}
+                      >
                         {col().header}
                       </Text>
                     </View>
@@ -896,7 +908,9 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
                     hoverStyle={quietHoverStyle()}
                     focusStyle={quietFocusStyle()}
                   >
-                    <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.text }}>
+                    <Text
+                      style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text }}
+                    >
                       {col().header}
                     </Text>
                     <If when={sortCol() === idx()}>
@@ -997,7 +1011,7 @@ function renderListItem(ctx: SpecElementRenderContext): JSX.Element {
         </Text>
       </If>
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <Text style={{ ...secondaryTextStyle, color: C.text, fontWeight: '500' }}>
+        <Text style={{ ...secondaryTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
           {String(p().title ?? '')}
         </Text>
         <If when={typeof p().subtitle === 'string' && p().subtitle}>
@@ -1090,7 +1104,9 @@ function renderTimeline(ctx: SpecElementRenderContext): JSX.Element {
               />
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
-                  <Text style={{ ...secondaryTextStyle, fontWeight: '600', color: C.text }}>
+                  <Text
+                    style={{ ...secondaryTextStyle, fontWeight: fontWeights.medium, color: C.text }}
+                  >
                     {it().title}
                   </Text>
                   <If when={it().time}>
@@ -1276,7 +1292,7 @@ function renderTabs(ctx: SpecElementRenderContext): JSX.Element {
                     style={{
                       ...captionTextStyle,
                       color: selected() ? C.text : C.secondary,
-                      fontWeight: selected() ? '600' : undefined,
+                      fontWeight: selected() ? fontWeights.medium : undefined,
                     }}
                   >
                     {tab().label}
@@ -1371,7 +1387,14 @@ function renderAccordion(ctx: SpecElementRenderContext): JSX.Element {
                 hoverStyle={quietHoverStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Text style={{ ...secondaryTextStyle, fontWeight: '500', color: C.text, flex: 1 }}>
+                <Text
+                  style={{
+                    ...secondaryTextStyle,
+                    fontWeight: fontWeights.medium,
+                    color: C.text,
+                    flex: 1,
+                  }}
+                >
                   {item().title}
                 </Text>
                 <Icon name={isOpen() ? 'down' : 'right'} color={C.muted} />
@@ -1428,7 +1451,9 @@ function renderCollapsible(ctx: SpecElementRenderContext): JSX.Element {
         hoverStyle={quietHoverStyle()}
         focusStyle={quietFocusStyle()}
       >
-        <Text style={{ ...secondaryTextStyle, fontWeight: '500', color: C.text, flex: 1 }}>
+        <Text
+          style={{ ...secondaryTextStyle, fontWeight: fontWeights.medium, color: C.text, flex: 1 }}
+        >
           {String(p().title ?? '')}
         </Text>
         <Icon name={open() ? 'down' : 'right'} color={C.muted} />
@@ -1574,7 +1599,7 @@ function renderCarousel(ctx: SpecElementRenderContext): JSX.Element {
       <If when={items().length > 0} else={ctx.children()}>
         <View style={{ gap: 4 }}>
           <If when={items()[current()]?.title}>
-            <Text style={{ ...secondaryTextStyle, fontWeight: '600', color: C.text }}>
+            <Text style={{ ...secondaryTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
               {items()[current()]?.title}
             </Text>
           </If>
@@ -1712,7 +1737,7 @@ function renderAvatar(ctx: SpecElementRenderContext): JSX.Element {
         flexShrink: 0,
       }}
     >
-      <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.accentText }}>
+      <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.accentText }}>
         {initials() || '?'}
       </Text>
     </View>
@@ -1770,7 +1795,7 @@ function renderEmptyState(ctx: SpecElementRenderContext): JSX.Element {
         borderRadius: terminal ? 0 : radius(10),
       }}
     >
-      <Text style={{ ...secondaryTextStyle, fontWeight: '600', color: C.text }}>
+      <Text style={{ ...secondaryTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
         {String(p().title ?? '')}
       </Text>
       <If when={typeof p().description === 'string' && p().description}>
@@ -1802,7 +1827,7 @@ function renderTextField(ctx: SpecElementRenderContext, multiline: boolean): JSX
   return (
     <View style={{ width: '100%', gap: 4 }}>
       <If when={label()}>
-        <Text style={{ ...captionTextStyle, fontWeight: '500', color: C.secondary }}>
+        <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.secondary }}>
           {label()}
         </Text>
       </If>
@@ -1915,7 +1940,7 @@ function renderNumberInput(ctx: SpecElementRenderContext): JSX.Element {
   return (
     <View style={{ gap: 4 }}>
       <If when={label()}>
-        <Text style={{ ...captionTextStyle, fontWeight: '500', color: C.secondary }}>
+        <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.secondary }}>
           {label()}
         </Text>
       </If>
@@ -2018,7 +2043,7 @@ function renderSelect(ctx: SpecElementRenderContext): JSX.Element {
   return (
     <View style={{ width: '100%', gap: 4 }}>
       <If when={label()}>
-        <Text style={{ ...captionTextStyle, fontWeight: '500', color: C.secondary }}>
+        <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.secondary }}>
           {label()}
         </Text>
       </If>
@@ -2132,7 +2157,7 @@ function renderMultiSelect(ctx: SpecElementRenderContext): JSX.Element {
     <View style={{ width: '100%', gap: 6 }}>
       <If when={label()}>
         <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
-          <Text style={{ ...captionTextStyle, fontWeight: '500', color: C.secondary }}>
+          <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.secondary }}>
             {label()}
           </Text>
           <Text style={{ ...captionTextStyle, color: C.muted }}>
@@ -2237,7 +2262,7 @@ function renderRadio(ctx: SpecElementRenderContext): JSX.Element {
   return (
     <View style={{ gap: 6 }}>
       <If when={typeof p().label === 'string' && p().label}>
-        <Text style={{ ...captionTextStyle, fontWeight: '500', color: C.secondary }}>
+        <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.secondary }}>
           {String(p().label)}
         </Text>
       </If>
@@ -2345,10 +2370,10 @@ function renderSlider(ctx: SpecElementRenderContext): JSX.Element {
   return (
     <View style={{ width: '100%', gap: 6 }}>
       <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
-        <Text style={{ ...captionTextStyle, fontWeight: '500', color: C.secondary }}>
+        <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.secondary }}>
           {label()}
         </Text>
-        <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '600' }}>
+        <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
           {`${val()}${unit()}`}
         </Text>
       </View>
@@ -2425,7 +2450,7 @@ function renderButton(ctx: SpecElementRenderContext): JSX.Element {
         style={{
           ...captionTextStyle,
           color: look().fg,
-          fontWeight: variant() === 'primary' || variant() === 'danger' ? '600' : '500',
+          fontWeight: fontWeights.medium,
         }}
       >
         {String(p().label ?? '')}
@@ -2483,7 +2508,7 @@ function renderButtonGroup(ctx: SpecElementRenderContext): JSX.Element {
                 style={{
                   ...captionTextStyle,
                   color: isCurrent() ? C.onAccent : C.text,
-                  fontWeight: isCurrent() ? '600' : undefined,
+                  fontWeight: isCurrent() ? fontWeights.medium : undefined,
                 }}
               >
                 {btn().label}
@@ -2532,7 +2557,7 @@ function renderToggle(ctx: SpecElementRenderContext): JSX.Element {
         style={{
           ...captionTextStyle,
           color: pressed() ? C.accentText : C.secondary,
-          fontWeight: pressed() ? '600' : undefined,
+          fontWeight: pressed() ? fontWeights.medium : undefined,
         }}
       >
         {String(p().label ?? '')}
@@ -2597,7 +2622,7 @@ function renderToggleGroup(ctx: SpecElementRenderContext): JSX.Element {
                 style={{
                   ...captionTextStyle,
                   color: active() ? C.accentText : C.secondary,
-                  fontWeight: active() ? '600' : undefined,
+                  fontWeight: active() ? fontWeights.medium : undefined,
                 }}
               >
                 {it().label}
@@ -2798,7 +2823,7 @@ function renderConfirmInput(ctx: SpecElementRenderContext): JSX.Element {
           hoverStyle={{ opacity: 0.9 }}
           focusStyle={controlFocusStyle()}
         >
-          <Text style={{ ...captionTextStyle, color: C.onAccent, fontWeight: '600' }}>
+          <Text style={{ ...captionTextStyle, color: C.onAccent, fontWeight: fontWeights.medium }}>
             {confirmLabel()}
           </Text>
         </Button>

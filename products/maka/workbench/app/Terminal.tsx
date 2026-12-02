@@ -18,7 +18,7 @@
  */
 
 import { FloatingNoticeCapsule, RegionEmptyError } from './Feedback';
-import { radius, textTooltip } from './ui';
+import { radius, textTooltip, fontSizes, fontWeights } from './ui';
 import { errorText, renderText } from './text';
 import { toast } from './toastStore';
 import {
@@ -88,26 +88,28 @@ type Frame = {
 const SURFACE = defaultColors(true);
 const FONT = 'monospace';
 const textTerminal = platform.idiom === 'terminal';
-const FONT_SIZE = textTerminal ? 16 : 13;
+const FONT_SIZE = textTerminal ? 16 : fontSizes.secondary;
 const LINE = textTerminal ? 16 : 19;
 const TERMINAL_FONT = { fontFamily: FONT, fontSize: FONT_SIZE, lineHeight: LINE };
+// Black and white sit on the dark neutrals (black is the pressed step, white the secondary
+// text, bright white the text); every other entry reads at >= 7:1 on the surface.
 const ANSI = [
-  '#2c2c2e',
+  '#2b3037',
   '#f48a8a',
   '#a3d7a5',
   '#e7b86b',
   '#7aaaff',
   '#cf9ee8',
   '#8dd7d2',
-  '#cfd3d6',
-  '#6d737c',
+  '#c3c9d1',
+  '#8e97a2',
   '#ff9999',
   '#b3e5b0',
   '#f2cf86',
   '#9cbdff',
   '#dfb6f4',
   '#a6e8e3',
-  '#f9fafb',
+  '#eef1f5',
 ];
 function color(value: Color, palette: [number, number[]][], foreground: boolean): string {
   let rgb: number[] | undefined;
@@ -560,7 +562,10 @@ export function Terminal(props: { model: TerminalModel }) {
                                       color: run().style.flags & 1 ? background() : foreground(),
                                       backgroundColor:
                                         run().style.flags & 1 ? foreground() : background(),
-                                      fontWeight: run().style.flags & 2 ? '700' : '400',
+                                      fontWeight:
+                                        run().style.flags & 2
+                                          ? fontWeights.bold
+                                          : fontWeights.regular,
                                       fontStyle: run().style.flags & 4 ? 'italic' : 'normal',
                                       textDecorationLine:
                                         run().style.flags & 512

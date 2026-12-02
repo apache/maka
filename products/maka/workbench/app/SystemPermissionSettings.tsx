@@ -36,7 +36,7 @@ import {
   SettingsProblem,
   SettingsButton,
 } from './SettingsPage';
-import { C, captionTextStyle } from './ui';
+import { C, captionTextStyle, fontWeights } from './ui';
 import { SettingsSkeleton } from './Loading';
 import { tr, type MessageKey } from './locale';
 import {
@@ -199,7 +199,7 @@ export function SystemPermissionSettings({
                 <Text
                   style={{
                     ...captionTextStyle,
-                    fontWeight: '500',
+                    fontWeight: fontWeights.medium,
                     lineHeight: 20,
                     color:
                       value() === true || value() === 'granted'

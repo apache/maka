@@ -40,7 +40,7 @@ import {
   SettingsSwitch,
   settingsInset,
 } from './SettingsPage';
-import { C, lineWidth, radius } from './ui';
+import { C, lineWidth, radius, fontSizes, fontWeights, menuDetailTextStyle } from './ui';
 
 function widgetLabel(widget: ComposerToolbarWidget): string {
   switch (widget) {
@@ -190,10 +190,10 @@ export function ComposerToolbarSettings() {
           }}
         >
           <View style={{ gap: 2 }}>
-            <Text style={{ fontSize: 14, lineHeight: 20, color: C.text }}>
+            <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.text }}>
               {tr('Toolbar layout')}
             </Text>
-            <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
               {tr('Drag widgets to change their order or move them across the spacer.')}
             </Text>
           </View>
@@ -257,7 +257,7 @@ export function ComposerToolbarSettings() {
                         <Text
                           style={[
                             {
-                              fontSize: 11,
+                              fontSize: fontSizes.caption,
                               lineHeight: 14,
                               color: drag()?.overSpacer ? C.accentText : C.muted,
                               flexShrink: 1,
@@ -322,9 +322,8 @@ export function ComposerToolbarSettings() {
                       <Text
                         style={[
                           {
-                            fontSize: 12,
-                            lineHeight: 16,
-                            fontWeight: '500',
+                            ...menuDetailTextStyle,
+                            fontWeight: fontWeights.medium,
                             color: isOff(widget) ? C.muted : C.text,
                             flexShrink: 1,
                             minWidth: 0,
@@ -366,10 +365,7 @@ export function ComposerToolbarSettings() {
             }}
           >
             <Text
-              style={[
-                { fontSize: 12, lineHeight: 16, color: C.muted, flex: 1 },
-                { numberOfLines: 1 },
-              ]}
+              style={[{ ...menuDetailTextStyle, color: C.muted, flex: 1 }, { numberOfLines: 1 }]}
             >
               {selectionNote()}
             </Text>

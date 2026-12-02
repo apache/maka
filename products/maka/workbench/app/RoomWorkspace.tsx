@@ -51,6 +51,8 @@ import { Icon } from './Icon';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 import { tr, currentLocale } from './locale';
 import {
+  durations,
+  easeOut,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -65,6 +67,8 @@ import {
   radius,
   SidebarTitleRow,
   type BrowserHeader,
+  fontWeights,
+  fontSizes,
 } from './ui';
 import { ownTitleBar } from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
@@ -192,7 +196,7 @@ function SidebarRoomGlyph(props: { members: readonly AgentRoomMember[]; pinned: 
                 justifyContent: 'center',
               }}
             >
-              <Text style={{ fontSize: 8, fontWeight: '600', color: '#FFFFFF' }}>
+              <Text style={{ fontSize: 8, fontWeight: fontWeights.semibold, color: '#FFFFFF' }}>
                 {roomAvatarInitial(member().title)}
               </Text>
             </View>
@@ -1075,7 +1079,7 @@ export function RoomTimeline(props: {
   const fade = createAnimatedValue(motionEnabled() ? 0.92 : 1);
   if (motionEnabled()) {
     void rise.spring(0, ROOM_SPRING.roomSwitch);
-    void fade.timing(1, { duration: 160, easing: Easing.out(Easing.cubic) });
+    void fade.timing(1, { duration: durations.fast, easing: Easing.bezier(...easeOut) });
   }
 
   const liveAddedIds = new Set<string>();
@@ -1756,7 +1760,13 @@ export function RoomTimeline(props: {
           >
             <Icon name="latest" size={14} color={unseenCount() > 0 ? C.accentText : C.secondary} />
             <If when={unseenCount() > 0}>
-              <Text style={{ fontSize: 11.5, fontWeight: '600', color: C.accentText }}>
+              <Text
+                style={{
+                  fontSize: fontSizes.small,
+                  fontWeight: fontWeights.medium,
+                  color: C.accentText,
+                }}
+              >
                 {String(unseenCount())}
               </Text>
             </If>

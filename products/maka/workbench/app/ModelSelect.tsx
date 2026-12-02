@@ -74,6 +74,7 @@ import {
   menuSeparatorStyle,
   shortcut,
   textTooltip,
+  fontSizes,
 } from './ui';
 
 type SelectionAction = {
@@ -188,7 +189,7 @@ export function ModelSelect(props: {
             style={[
               {
                 color: owner.backend() ? C.secondary : C.warning,
-                fontSize: 13,
+                fontSize: fontSizes.secondary,
                 minWidth: 0,
                 flexShrink: 1,
               },

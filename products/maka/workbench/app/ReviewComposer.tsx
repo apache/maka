@@ -60,6 +60,8 @@ import {
   quietHoverStyle,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
 } from './ui';
 
 export function lineRangeText(startLine: number, endLine: number): string {
@@ -170,7 +172,7 @@ export function InlineReviewComposer(props: {
             ...captionTextStyle,
             flex: 1,
             color: C.secondary,
-            fontWeight: '500',
+            fontWeight: fontWeights.medium,
           }}
         >
           {displayRange()}
@@ -223,7 +225,7 @@ export function InlineReviewComposer(props: {
         }}
       />
       <If when={props.prHunkNotice !== undefined}>
-        <Text style={{ ...captionTextStyle, fontSize: 11, color: C.muted }}>
+        <Text style={{ ...captionTextStyle, fontSize: fontSizes.caption, color: C.muted }}>
           {props.prHunkNotice}
         </Text>
       </If>
@@ -301,7 +303,7 @@ export function InlineReviewComposer(props: {
                 style={{
                   ...captionTextStyle,
                   color: props.onAddPrComment ? C.text : C.onAccent,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 {tr('Send now')}
@@ -335,7 +337,7 @@ export function InlineReviewComposer(props: {
               style={{
                 ...captionTextStyle,
                 color: C.onAccent,
-                fontWeight: '500',
+                fontWeight: fontWeights.medium,
               }}
             >
               {props.prCommentMode ? tr('Save PR comment') : tr('Add PR comment')}
@@ -382,7 +384,7 @@ export function InlineReviewNoteCard(props: {
             ...captionTextStyle,
             flex: 1,
             color: C.secondary,
-            fontWeight: '500',
+            fontWeight: fontWeights.medium,
           }}
         >
           {rangeLabel()}
@@ -468,7 +470,7 @@ export function PendingPrCommentCard(props: {
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
         <Icon name="conversation" size={14} color={C.accentText} />
-        <Text style={{ ...captionTextStyle, color: C.accentText, fontWeight: '500' }}>
+        <Text style={{ ...captionTextStyle, color: C.accentText, fontWeight: fontWeights.medium }}>
           {tr('Pending PR comment')}
         </Text>
         <Text style={{ ...captionTextStyle, flex: 1, color: C.muted }}>{rangeLabel()}</Text>
@@ -568,7 +570,7 @@ export function GitHubThreadCard(props: {
                 style={{
                   ...captionTextStyle,
                   color: C.text,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 @{comment().author}
@@ -587,7 +589,7 @@ export function GitHubThreadCard(props: {
                     backgroundColor: C.card,
                   }}
                 >
-                  <Text style={{ fontSize: 11, lineHeight: 14, color: C.muted }}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 14, color: C.muted }}>
                     {tr('Outdated')}
                   </Text>
                 </View>
@@ -713,7 +715,7 @@ export function GitHubThreadCard(props: {
                 style={{
                   ...captionTextStyle,
                   color: C.onAccent,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 {submitting() ? tr('Sending…') : tr('Reply')}
@@ -785,7 +787,7 @@ export function ReviewBatchBar(props: {
                           {
                             ...captionTextStyle,
                             color: C.secondary,
-                            fontWeight: '500',
+                            fontWeight: fontWeights.medium,
                           },
                           { numberOfLines: 1 },
                         ]}
@@ -847,7 +849,7 @@ export function ReviewBatchBar(props: {
             focusStyle={quietFocusStyle()}
           >
             <Icon name={expanded() ? 'down' : 'up'} size={14} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '500' }}>
+            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
               {tr('review.notes_count', { count: notes().length })}
             </Text>
           </Button>
@@ -906,7 +908,7 @@ export function ReviewBatchBar(props: {
                 style={{
                   ...captionTextStyle,
                   color: C.onAccent,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 {tr('Send review')}
@@ -956,7 +958,7 @@ export function SymbolLocationsDrawer(props: {
         <Icon name="symbol" size={14} color={C.accentText} />
         <Text
           style={[
-            { ...captionTextStyle, flex: 1, color: C.text, fontWeight: '500' },
+            { ...captionTextStyle, flex: 1, color: C.text, fontWeight: fontWeights.medium },
             { numberOfLines: 1 },
           ]}
         >
@@ -1015,7 +1017,7 @@ export function SymbolLocationsDrawer(props: {
                   {
                     ...captionTextStyle,
                     color: C.secondary,
-                    fontWeight: '500',
+                    fontWeight: fontWeights.medium,
                     flexShrink: 1,
                   },
                   { numberOfLines: 1 },
@@ -1026,7 +1028,10 @@ export function SymbolLocationsDrawer(props: {
             </View>
             <If when={loc().preview.length > 0}>
               <Text
-                style={[{ ...codeTextStyle, fontSize: 12, color: C.muted }, { numberOfLines: 1 }]}
+                style={[
+                  { ...codeTextStyle, fontSize: fontSizes.small, color: C.muted },
+                  { numberOfLines: 1 },
+                ]}
               >
                 {loc().preview}
               </Text>

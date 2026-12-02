@@ -39,6 +39,7 @@ import {
   controlHoverStyle,
   floatingShadow,
   radius,
+  fontSizes,
 } from '../../../../products/maka/workbench/app/ui';
 import { errorMessage } from '../../../../products/maka/workbench/app/text';
 import type {
@@ -347,7 +348,9 @@ export function ComputerStage(props: {
                   backgroundColor: C.raised,
                 }}
               >
-                <Text style={{ fontSize: 11, color: error() ? C.warning : C.secondary }}>
+                <Text
+                  style={{ fontSize: fontSizes.caption, color: error() ? C.warning : C.secondary }}
+                >
                   {tr(
                     stage.hidden()
                       ? 'computer.title'
@@ -357,7 +360,7 @@ export function ComputerStage(props: {
                   )}
                 </Text>
                 <If when={!stage.hidden() && error()}>
-                  <Text style={{ fontSize: 10, color: C.secondary, numberOfLines: 3 }}>
+                  <Text style={{ fontSize: fontSizes.micro, color: C.secondary, numberOfLines: 3 }}>
                     {error()}
                   </Text>
                 </If>
@@ -377,7 +380,7 @@ export function ComputerStage(props: {
             <If when={!stage.hidden() && presented() !== null}>
               <Text
                 style={{
-                  fontSize: 10,
+                  fontSize: fontSizes.micro,
                   color: C.secondary,
                   maxWidth: 120,
                   flexShrink: 1,

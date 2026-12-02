@@ -36,6 +36,7 @@ import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
 import {
+  actionFocusStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
@@ -53,6 +54,9 @@ import {
   radius,
   raisedShadow,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  sectionHeaderTextStyle,
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
@@ -105,7 +109,7 @@ const belowRowStyle = {
   alignItems: 'stretch',
   justifyContent: 'center',
 } as const;
-const labelStyle = { fontSize: 14, lineHeight: terminal ? 16 : 20 };
+const labelStyle = { fontSize: fontSizes.body, lineHeight: terminal ? 16 : 20 };
 const textGap = terminal ? 0 : 2;
 export const cardRaisedHoverStyle = () =>
   !terminal && isDark() ? { opacity: 0.82 } : { backgroundColor: C.pressed };
@@ -232,10 +236,8 @@ export function SettingsSection(props: {
               <View style={{ minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Text
                   style={{
-                    ...captionTextStyle,
+                    ...sectionHeaderTextStyle(),
                     lineHeight: terminal ? 16 : 20,
-                    fontWeight: '600',
-                    color: C.secondary,
                   }}
                 >
                   {props.title ?? ''}
@@ -366,7 +368,7 @@ function renderSettingsRow(
         style={[
           {
             ...labelStyle,
-            fontWeight: props.strongLabel ? '600' : undefined,
+            fontWeight: props.strongLabel ? fontWeights.medium : undefined,
             color: props.tone === 'danger' ? C.danger : props.tone === 'muted' ? C.muted : C.text,
           },
           { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -1124,7 +1126,7 @@ export function SettingsTextArea(props: {
   const text = () => ({
     ...inputTextStyle,
     lineHeight,
-    ...(props.monospace ? { fontFamily: 'monospace', fontSize: 13 } : {}),
+    ...(props.monospace ? { fontFamily: 'monospace', fontSize: fontSizes.secondary } : {}),
   });
   return (
     <View style={{ gap: 4, padding: inset }}>
@@ -1237,26 +1239,26 @@ export function SettingsButton(props: {
         alignItems: 'center',
         gap: 6,
         flexShrink: 0,
-        backgroundColor: primaryFill() ? C.accent : quiet() ? undefined : C.cardRaised,
+        backgroundColor: primaryFill() ? C.action : quiet() ? undefined : C.cardRaised,
         ...(primaryFill() ? raisedShadow() : {}),
       }}
       hoverStyle={
         primary()
-          ? { backgroundColor: C.accentHover }
+          ? { backgroundColor: C.actionHover }
           : quiet()
             ? { backgroundColor: C.cardRaised }
             : cardRaisedHoverStyle()
       }
       activeStyle={
         primary()
-          ? { backgroundColor: C.accentHover }
+          ? { backgroundColor: C.actionHover }
           : quiet()
             ? { backgroundColor: C.pressed }
             : cardRaisedActiveStyle()
       }
       focusStyle={
         primary()
-          ? { backgroundColor: C.accentHover }
+          ? actionFocusStyle()
           : terminal && !quiet()
             ? { backgroundColor: C.pressed }
             : quietFocusStyle()
@@ -1266,7 +1268,7 @@ export function SettingsButton(props: {
       <If when={props.icon}>
         <Icon
           name={props.icon!}
-          color={primaryFill() ? C.onAccent : terminalDisabled() ? C.muted : C.secondary}
+          color={primaryFill() ? C.onAction : terminalDisabled() ? C.muted : C.secondary}
           size={14}
         />
       </If>
@@ -1275,9 +1277,9 @@ export function SettingsButton(props: {
           style={{
             ...captionTextStyle,
             lineHeight: terminal ? 16 : 20,
-            fontWeight: primary() ? '500' : undefined,
+            fontWeight: primary() ? fontWeights.medium : undefined,
             color: primaryFill()
-              ? C.onAccent
+              ? C.onAction
               : terminalDisabled()
                 ? C.muted
                 : props.tone === 'danger'

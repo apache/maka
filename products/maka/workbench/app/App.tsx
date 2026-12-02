@@ -79,7 +79,16 @@ import { Toaster } from './Feedback';
 import { ConversationSkeleton, SidebarListSkeleton } from './Loading';
 import { currentLocale, tr } from './locale';
 import { toast } from './toastStore';
-import { bodyTextStyle, C, controlFocusStyle, controlHoverStyle, controlStyle, radius } from './ui';
+import {
+  durations,
+  bodyTextStyle,
+  C,
+  controlFocusStyle,
+  controlHoverStyle,
+  controlStyle,
+  radius,
+  fontSizes,
+} from './ui';
 
 type Configuration = {
   navigation: UiTarget;
@@ -702,7 +711,10 @@ function App(
             focusStyle={controlFocusStyle()}
           >
             <Text
-              style={{ fontSize: 12, color: workspaceMode() === mode() ? C.text : C.secondary }}
+              style={{
+                fontSize: fontSizes.small,
+                color: workspaceMode() === mode() ? C.text : C.secondary,
+              }}
             >
               {mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
             </Text>
@@ -1006,7 +1018,7 @@ function App(
 function WorkspaceSurface(props: { visible(): boolean; children: JSX.Element }) {
   const opacity = createAnimatedValue(props.visible() ? 1 : 0);
   effect(() => {
-    void opacity.timing(props.visible() ? 1 : 0, { duration: reduceMotion() ? 0 : 160 });
+    void opacity.timing(props.visible() ? 1 : 0, { duration: reduceMotion() ? 0 : durations.fast });
   });
   return (
     <View

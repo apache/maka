@@ -21,7 +21,7 @@ import { Text, View } from 'nsh';
 import type { InteractionRequest } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { bodyTextStyle, C, captionTextStyle, codeTextStyle, radius } from './ui';
+import { bodyTextStyle, C, captionTextStyle, codeTextStyle, radius, fontWeights } from './ui';
 
 type Request = Extract<InteractionRequest, { kind: 'client_capability' }>;
 // The Agent's response gate accepts these exact producer-owned Computer capabilities.
@@ -71,7 +71,7 @@ export function CapabilityRequest(props: {
       >
         <Icon name="shield" color={C.warning} />
         <View style={{ flex: 1, minWidth: 0, gap: 8 }}>
-          <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: '600' }}>
+          <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
             {computerCapability(props.request)
               ? props.request.target.capability === 'computer_audio'
                 ? tr('Computer output audio for this session')

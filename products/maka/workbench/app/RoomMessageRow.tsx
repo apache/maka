@@ -54,6 +54,8 @@ import {
   raisedShadow,
   readingTextStyle,
   textTooltip,
+  fontSizes,
+  fontWeights,
 } from './ui';
 
 export function RoomDayDivider(props: { label: string }) {
@@ -291,7 +293,7 @@ export function RoomMessageRow(props: {
                 hoverStyle={{ backgroundColor: C.surface }}
                 focusStyle={{ backgroundColor: C.surface }}
               >
-                <Text style={{ fontSize: 15 }}>{emoji()}</Text>
+                <Text style={{ fontSize: fontSizes.title }}>{emoji()}</Text>
               </MenuItem>
             )}
           </Each>
@@ -444,7 +446,7 @@ export function RoomMessageRow(props: {
                               ? undefined
                               : 'opacity-0 group-hover:opacity-100'
                           }
-                          style={{ fontSize: 10, color: C.muted }}
+                          style={{ fontSize: fontSizes.micro, color: C.muted }}
                         >
                           {props.timeLabel}
                         </Text>
@@ -469,7 +471,13 @@ export function RoomMessageRow(props: {
                       hoverStyle={{ opacity: 0.9 }}
                       focusStyle={controlFocusStyle()}
                     >
-                      <Text style={{ fontSize: 12, fontWeight: '600', color: '#FFFFFF' }}>
+                      <Text
+                        style={{
+                          fontSize: fontSizes.small,
+                          fontWeight: fontWeights.medium,
+                          color: '#FFFFFF',
+                        }}
+                      >
                         {roomAvatarInitial(props.name(authorId()!))}
                       </Text>
                     </Button>
@@ -485,17 +493,21 @@ export function RoomMessageRow(props: {
                         >
                           <Text
                             style={{
-                              fontSize: 13,
-                              fontWeight: '600',
+                              fontSize: fontSizes.secondary,
+                              fontWeight: fontWeights.medium,
                               color: isInspected() ? C.accentText : C.text,
                             }}
                           >
                             {props.name(authorId()!)}
                           </Text>
                         </Button>
-                        <Text style={{ fontSize: 11, color: C.muted }}>{props.timeLabel}</Text>
+                        <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                          {props.timeLabel}
+                        </Text>
                         <If when={Boolean(props.message().editedAt) && !isDeleted()}>
-                          <Text style={{ fontSize: 11, color: C.muted }}>{tr('Edited')}</Text>
+                          <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                            {tr('Edited')}
+                          </Text>
                         </If>
                         <If when={props.message().pinned}>
                           <Icon name="pin" size={11} color={C.accentText} />
@@ -557,9 +569,13 @@ export function RoomMessageRow(props: {
                       <Icon name="pin" size={11} color={C.accentText} />
                     </If>
                     <If when={Boolean(props.message().editedAt) && !isDeleted()}>
-                      <Text style={{ fontSize: 10.5, color: C.muted }}>{tr('Edited')}</Text>
+                      <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                        {tr('Edited')}
+                      </Text>
                     </If>
-                    <Text style={{ fontSize: 10.5, color: C.muted }}>{props.timeLabel}</Text>
+                    <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                      {props.timeLabel}
+                    </Text>
                   </View>
                   <View
                     style={{

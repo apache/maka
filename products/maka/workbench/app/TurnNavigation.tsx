@@ -18,7 +18,7 @@
  */
 
 import type { HistoryRowAddress, HistoryOrder } from '../../../../packages/plugin-sdk/src/index.js';
-import { lineWidth, radius, textTooltip } from './ui';
+import { durations, easeOut, lineWidth, radius, textTooltip, fontWeights } from './ui';
 import {
   Canvas,
   cleanup,
@@ -120,7 +120,7 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
             class={
               reduceMotion()
                 ? undefined
-                : 'transition-transform duration-160 ease-[cubic-bezier(.18,.82,.24,1)]'
+                : `transition-transform duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
             }
             style={{
               width: 26,
@@ -263,7 +263,9 @@ function NavigationMark(props: {
   cleanup(keep);
   const content = () => (
     <View>
-      <Text style={[{ ...tooltipTextStyle(), fontWeight: '500' }, { numberOfLines: 3 }]}>
+      <Text
+        style={[{ ...tooltipTextStyle(), fontWeight: fontWeights.medium }, { numberOfLines: 3 }]}
+      >
         {previewText() || props.item().label || tr('Recorded turn')}
       </Text>
       <If when={reply()}>
