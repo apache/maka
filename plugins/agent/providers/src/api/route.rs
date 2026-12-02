@@ -117,10 +117,8 @@ pub(crate) fn resolve<'a>(
             path
         };
         format!("{root}/v1")
-    } else if selected.wire == Wire::OpenaiResponses
-        && path.to_ascii_lowercase().ends_with("/responses")
-    {
-        path[..path.len() - 10].to_owned()
+    } else if selected.wire == Wire::OpenaiResponses {
+        responses_base(path).to_owned()
     } else {
         path.to_owned()
     };
@@ -150,4 +148,15 @@ pub(crate) fn resolve<'a>(
         base_url: url.to_string(),
         adapter: selected.adapter,
     })
+}
+
+/// Inference, probes and model discovery share the configured Responses API
+/// base; a pasted `/responses` endpoint reduces to that base.
+pub(super) fn responses_base(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
+    if path.to_ascii_lowercase().ends_with("/responses") {
+        &path[..path.len() - "/responses".len()]
+    } else {
+        path
+    }
 }
