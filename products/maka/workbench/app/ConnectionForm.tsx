@@ -190,19 +190,10 @@ export function ConnectionForm(props: {
   const variants = computed(() =>
     form().baseline ? [] : providerVendorVariants(form().provider.identity, o.providers()),
   );
-  let cached: { id: string; name: string } | null = null;
   const ext = () => {
     const id = !form().baseline ? providerExternalRuntimeId(form().provider.identity) : null;
-    if (!id) return (cached = null);
-    const hit = extOwner?.runtimes().find((r) => r.id === id);
-    if (hit) return (cached = { id: hit.id, name: hit.name });
-    const keep =
-      extOwner?.loading() ||
-      blocked(o) ||
-      o.selectedExternal() === id ||
-      !!extOwner?.failure() ||
-      !extOwner?.basis();
-    return cached?.id === id && keep ? cached : null;
+    if (!id) return null;
+    return extOwner?.runtimeOptions().find((r) => r.id === id) ?? null;
   };
   const activeExt = () => (ext() && o.selectedExternal() === ext()!.id ? ext() : null);
   const mode = () => providerVendorMode(form().provider.identity);

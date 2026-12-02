@@ -2807,7 +2807,7 @@ mod tests {
             0
         );
 
-        // Host configureBatch conflict clears basis; header owns message, section offers Retry to reload.
+        // Host configureBatch conflict clears basis; section owns message and Retry to reload.
         app.press_key("f11").unwrap();
         app.press("role:switch[Codex]").unwrap();
         app.wait_for("text:/These settings changed elsewhere/")
