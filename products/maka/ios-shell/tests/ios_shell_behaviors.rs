@@ -927,6 +927,272 @@ async fn detached_engine_subscriptions_do_not_reach_the_replacement_engine() {
     .unwrap();
 }
 
+const SERVER_INVITE: &str = "maka://server/v1?url=https%3A%2F%2Ffleet.example&invite=fixture";
+
+fn server_enrollment_fixture(configured: bool) -> (EngineConfig, mpsc::UnboundedReceiver<Value>) {
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", move |call| {
+        call.resolve(
+            json!({"revision":1,"hosts":[],"connections":{},"serverConfigured":configured}),
+        )
+    });
+    let (joined, receipts) = mpsc::unbounded_channel();
+    channel.handle("ios.enrollServer", move |mut call| {
+        joined.send(call.take_data()).unwrap();
+        call.resolve(Value::Null);
+    });
+    channel.handle("ios.refreshServer", |call| {
+        call.resolve(json!({"revision":2,"hosts":[],"connections":{},"serverConfigured":true}))
+    });
+    let mut config = engine_config(channel, tokio::runtime::Handle::current());
+    config.viewport = Size::new(px(390.), px(844.));
+    config.environment.os = Os::Ios;
+    config.environment.reduce_motion = true;
+    (config, receipts)
+}
+
+#[tokio::test]
+async fn server_enrollment_accepts_a_pasted_link_or_manual_fields() {
+    for manual in [false, true] {
+        let (config, mut receipts) = server_enrollment_fixture(false);
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("label:Join Maka Server").unwrap();
+        app.press("label:Join Maka Server").unwrap();
+        app.wait_for("label:Paste invitation link").unwrap();
+        assert!(!app.screen().matches("label:Maka Server URL").unwrap());
+        assert!(!app.screen().enabled("label:Join Maka Server").unwrap());
+        if manual {
+            app.press("label:Manual setup").unwrap();
+            app.type_text("label:Maka Server URL", "https://fleet.example")
+                .unwrap();
+            app.type_text("label:Server invite token", "fixture")
+                .unwrap();
+        } else {
+            app.type_text("label:Paste invitation link", "not a link")
+                .unwrap();
+            app.press("label:Join Maka Server").unwrap();
+            app.wait_for("text:Enter a valid Maka Server invitation link.")
+                .unwrap();
+            app.clear("label:Paste invitation link").unwrap();
+            app.type_text("label:Paste invitation link", SERVER_INVITE)
+                .unwrap();
+        }
+        app.press("label:Join Maka Server").unwrap();
+        app.wait_for("label:Search across computers").unwrap();
+        assert_eq!(
+            receipts.try_recv().unwrap(),
+            json!({
+                "serverUrl":"https://fleet.example","inviteToken":"fixture","deviceName":"Maka iPhone"
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn server_invitation_from_scanner_or_deep_link_waits_for_confirmation() {
+    use nsh_core::{EventKind, EventPayload, MountItem};
+
+    for entry in ["deep-link", "onboarding", "settings"] {
+        let settings = entry == "settings";
+        let scan = entry != "deep-link";
+        let (config, mut receipts) = server_enrollment_fixture(settings);
+        let mut app = if scan {
+            Headless::start(config).unwrap()
+        } else {
+            Headless::start_with_link(config, SERVER_INVITE).unwrap()
+        };
+        if scan {
+            let (mounted, mut scanner) = mpsc::unbounded_channel();
+            app.observe(move |_, batch| {
+                for item in &batch.items {
+                    if let MountItem::Component { id, name } = item
+                        && name.as_ref() == "MakaCodeScanner"
+                    {
+                        mounted.send(*id).unwrap();
+                    }
+                }
+            });
+            if settings {
+                app.wait_for("label:Search across computers").unwrap();
+                app.send_url_scheme("maka://settings");
+                app.wait_for("label:Maka Server").unwrap();
+                app.press("label:Maka Server").unwrap();
+            } else {
+                app.wait_for("label:Join Maka Server").unwrap();
+                app.press("label:Join Maka Server").unwrap();
+            }
+            app.press("label:Scan QR Code").unwrap();
+            let id = scanner.try_recv().expect("scanner mounted");
+            app.engine().control().dispatch_event(
+                id,
+                EventKind::NativeEvent,
+                EventPayload::Native {
+                    name: "scan".into(),
+                    data: json!({"format":"qr","value":SERVER_INVITE}),
+                },
+            );
+        }
+        app.wait_for("text:https://fleet.example").unwrap();
+        assert!(!app.screen().matches("label:Paste invitation link").unwrap());
+        assert!(receipts.try_recv().is_err());
+        app.press("label:Join Maka Server").unwrap();
+        if settings {
+            app.wait_for("label:Maka Server").unwrap();
+            assert!(!app.screen().matches("label:Paste invitation link").unwrap());
+            assert!(!app.screen().matches("label:Join Maka Server").unwrap());
+        } else {
+            app.wait_for("label:Search across computers").unwrap();
+        }
+        assert_eq!(
+            receipts.try_recv().unwrap(),
+            json!({
+                "serverUrl":"https://fleet.example","inviteToken":"fixture","deviceName":"Maka iPhone"
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn paired_phone_confirms_a_server_invitation_received_before_bootstrap() {
+    let (config, mut receipts) = server_enrollment_fixture(false);
+    let (bootstrap_started, mut bootstrap) = mpsc::unbounded_channel();
+    config.host.handle("ios.bootstrap", move |call| {
+        bootstrap_started.send(call.into_reply().unwrap()).unwrap();
+    });
+    let mut app = Headless::start_with_link(config, SERVER_INVITE).unwrap();
+    assert!(app.settle());
+    assert!(!app.screen().matches("label:Join Maka Server").unwrap());
+    bootstrap
+        .try_recv()
+        .unwrap()
+        .resolve(side_host_state(1, None));
+
+    app.wait_for("text:https://fleet.example").unwrap();
+    app.wait_for("label:Join Maka Server").unwrap();
+    assert!(receipts.try_recv().is_err());
+    app.press("label:Join Maka Server").unwrap();
+    assert_eq!(
+        receipts.try_recv().unwrap(),
+        json!({
+            "serverUrl":"https://fleet.example","inviteToken":"fixture","deviceName":"Maka iPhone"
+        })
+    );
+    app.wait_for_gone("label:Join Maka Server", Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("label:Search across computers").unwrap();
+}
+
+#[tokio::test]
+async fn cross_computer_search_preserves_the_chat_route_through_reconnect_and_back() {
+    fn state(revision: u64, connected: bool) -> Value {
+        let mut value = side_host_state(revision, connected.then_some(revision));
+        value["hosts"][0]["mirrored"] = json!(true);
+        value["serverConfigured"] = json!(true);
+        value
+    }
+
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| call.resolve(state(1, true)));
+    channel.handle("ios.refreshServer", |call| call.resolve(state(1, true)));
+    let session = json!({
+        "id":"room","title":"Live Room","kind":"room","activity":"idle","revision":1,
+        "workspace":{"path":"/work"},
+    });
+    channel.handle("ios.hostQuery", move |mut call| {
+        let data = call.take_data();
+        let value = match data["method"].as_str().unwrap() {
+            "list" => json!({"sessions":[],"revision":"head","needsYouCount":0}),
+            "observe" => {
+                assert_eq!(data["input"]["sessionId"], "room");
+                json!({"session":session,"through":1,"run":null})
+            }
+            "history" => json!({"kind":"room","page":{"items":[{
+                "id":"live","sequence":1,"content":{"text":"Live room message","attachments":[]},
+                "author":{"kind":"human"},"createdAt":0,
+            }],"through":1,"before":null,"after":null}}),
+            "botOutbox" => json!({"isBot":false}),
+            method => panic!("unexpected query: {method}"),
+        };
+        call.resolve(json!({"value":value}));
+    });
+    channel.handle("ios.subscribe", |mut call| {
+        let data = call.take_data();
+        call.resolve(json!({
+            "rootId":"root","generation":data["generation"],"subscriptionId":data["subscriptionId"],
+        }));
+    });
+    channel.handle("ios.unsubscribe", |call| {
+        call.resolve(json!({"cancelled":true}))
+    });
+    let (transcript, mut reads) = mpsc::unbounded_channel();
+    channel.handle("ios.readMirror", move |mut call| {
+        let input = call.take_data();
+        let value = match input["kind"].as_str().unwrap() {
+            "projects" => json!({"projects":[]}),
+            "sessions" => json!({"sessions":[],"coverage":[],"nextCursor":null}),
+            "search" => {
+                assert_eq!(input["query"], "fixture");
+                json!({"hits":[{
+                    "rootId":"root","sessionId":"room","kind":"room",
+                    "title":"Room from search","snippet":"fixture",
+                }]})
+            }
+            "transcript" => {
+                transcript.send(input.clone()).unwrap();
+                json!({
+                    "rootId":"root","sessionId":"room","kind":"room","title":"Offline Room",
+                    "lastSyncedAtMs":1,"nextCursor":null,
+                    "messages":[{
+                        "messageId":"mirror","role":"user","bodyText":"Mirrored room message",
+                        "createdAtMs":1
+                    }],
+                    "pendingApprovals":[{
+                        "requestId":"approval","summary":"Approve filesystem change","createdAtMs":1
+                    }],
+                })
+            }
+            kind => panic!("unexpected mirror read: {kind}"),
+        };
+        call.resolve(json!({"kind":"ready","value":value}));
+    });
+    let mut config = engine_config(channel, tokio::runtime::Handle::current());
+    config.viewport = Size::new(px(390.), px(844.));
+    config.environment.os = Os::Ios;
+    config.environment.reduce_motion = true;
+    let mut app = Headless::start(config).unwrap();
+
+    app.wait_for("label:Search across computers").unwrap();
+    app.press("label:Search across computers").unwrap();
+    app.wait_for("label:Search…").unwrap();
+    app.type_text("label:Search…", "fixture").unwrap();
+    app.submit("label:Search…").unwrap();
+    app.wait_for("label:Room from search").unwrap();
+    app.press("label:Room from search").unwrap();
+    app.wait_for("text:Live room message").unwrap();
+    assert!(reads.try_recv().is_err());
+
+    app.send_host_event("ios.hostState", state(2, false))
+        .unwrap();
+    app.wait_for("text:Mirrored room message").unwrap();
+    app.wait_for("text:Approve filesystem change").unwrap();
+    assert!(!app.screen().enabled("label:Host is offline").unwrap());
+    assert_eq!(reads.try_recv().unwrap()["sessionId"], "room");
+    app.press("label:Back").unwrap();
+
+    app.wait_for("label:Room from search").unwrap();
+    app.press("label:Room from search").unwrap();
+    app.wait_for("text:Mirrored room message").unwrap();
+    assert_eq!(reads.try_recv().unwrap()["sessionId"], "room");
+    app.send_host_event("ios.hostState", state(3, true))
+        .unwrap();
+    app.wait_for("text:Live room message").unwrap();
+    app.press("label:Back").unwrap();
+    app.wait_for("label:Room from search").unwrap();
+    app.press("label:Chats").unwrap();
+    app.wait_for_gone("label:Room from search", Duration::from_secs(3))
+        .unwrap();
+}
+
 #[tokio::test]
 async fn pairing_uses_simplified_and_traditional_device_locale() {
     for (language, label) in [("zh-CN", "连接并核对"), ("zh-TW", "連接並核對")] {

@@ -485,12 +485,15 @@ pub(in crate::maka_server) fn logical_projects(
     })
 }
 
+fn session_kind(value: u8) -> rusqlite::Result<MirrorSessionKind> {
+    match value {
+        0 => Ok(MirrorSessionKind::Agent),
+        1 => Ok(MirrorSessionKind::Room),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
 fn session(row: &Row<'_>, index: usize) -> rusqlite::Result<MirrorSession> {
-    let kind = match row.get::<_, u8>(index + 3)? {
-        0 => MirrorSessionKind::Agent,
-        1 => MirrorSessionKind::Room,
-        _ => return Err(rusqlite::Error::InvalidQuery),
-    };
     let activity = match row.get::<_, u8>(index + 4)? {
         0 => MirrorActivity::Idle,
         1 => MirrorActivity::Working,
@@ -501,7 +504,7 @@ fn session(row: &Row<'_>, index: usize) -> rusqlite::Result<MirrorSession> {
         session_id: row.get(index)?,
         project_id: row.get(index + 1)?,
         title: row.get(index + 2)?,
-        kind,
+        kind: session_kind(row.get(index + 3)?)?,
         activity,
         archived: row.get(index + 5)?,
         pending_approvals_count: row.get(index + 6)?,
@@ -630,7 +633,7 @@ pub(in crate::maka_server) fn search(
     let mut hits = Vec::new();
     if !literal.is_empty() {
         let mut statement = db.prepare_cached(
-            "SELECT f.root_id,f.session_id,s.title,snippet(mirror_messages_fts,-1,'[',']','…',24)
+            "SELECT f.root_id,f.session_id,s.kind,s.title,snippet(mirror_messages_fts,-1,'[',']','…',24)
              FROM mirror_messages_fts f JOIN mirror_sessions s USING(root_id,session_id)
              WHERE mirror_messages_fts MATCH ?1
              ORDER BY rank,f.rowid LIMIT ?2",
@@ -642,8 +645,9 @@ pub(in crate::maka_server) fn search(
                 hits.push(MirrorSearchHit {
                     root_id: source.root_id.clone(),
                     session_id: row.get(1)?,
-                    title: row.get(2)?,
-                    snippet: row.get(3)?,
+                    kind: session_kind(row.get(2)?)?,
+                    title: row.get(3)?,
+                    snippet: row.get(4)?,
                 });
             }
         }

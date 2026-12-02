@@ -252,6 +252,7 @@ pub struct MirrorTranscript {
 pub struct MirrorSearchHit {
     pub root_id: RegisteredRootId,
     pub session_id: String,
+    pub kind: MirrorSessionKind,
     pub title: String,
     pub snippet: String,
 }

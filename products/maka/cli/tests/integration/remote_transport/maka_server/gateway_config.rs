@@ -71,6 +71,158 @@ fn command(sandbox: &Sandbox, process: &str) -> Command {
     )
 }
 
+#[tokio::test]
+async fn invite_cli_prints_an_enrollable_link_and_preserves_the_receipt() {
+    let sandbox = Sandbox::new().await.unwrap();
+    let server = Server::start(&sandbox, None).await;
+    let mut invite = command(&sandbox, "invite");
+    invite.args([
+        "server",
+        "invite",
+        "--server",
+        server.control.server_url(),
+        "--admin-token",
+        &server.admin,
+        "--role",
+        "device",
+        "--max-uses",
+        "2",
+        "--cert-sha256",
+        &server.pin,
+    ]);
+    let result = invite.output().await.unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = std::str::from_utf8(&result.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1);
+    let receipt: Value = serde_json::from_str(stdout).unwrap();
+    let existing: super::Invite = serde_json::from_value(receipt.clone()).unwrap();
+    assert_eq!(existing.server_url, server.control.server_url());
+    assert_eq!(existing.cert_sha256.as_deref(), Some(server.pin.as_str()));
+    assert_eq!(existing.max_uses, 2);
+    assert!(matches!(existing.role, InviteRole::Device));
+    let printed = receipt["inviteLink"].as_str().unwrap();
+    assert!(printed.starts_with("maka://server/v1?url=https%3A%2F%2F"));
+    let link = reqwest::Url::parse(printed).unwrap();
+    assert_eq!(
+        link.query_pairs().into_owned().collect::<Vec<_>>(),
+        [
+            ("url".into(), existing.server_url),
+            ("invite".into(), existing.token),
+            ("pin".into(), server.pin),
+        ],
+    );
+    stop(server.child).await;
+}
+
+#[tokio::test]
+async fn private_ca_invite_cli_pins_the_leaf_for_device_enrollment() {
+    let sandbox = Sandbox::new().await.unwrap();
+    let state = sandbox.directory.path().join("private-ca");
+    tokio::fs::create_dir(&state).await.unwrap();
+    let ca_der = state.join("ca.der");
+    let cert_pem = state.join("leaf.pem");
+    let key_pem = state.join("leaf.key");
+    let mut ca_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Maka test CA");
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".into(), "localhost".into()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+    tokio::fs::write(&ca_der, ca.der()).await.unwrap();
+    tokio::fs::write(&cert_pem, leaf.pem()).await.unwrap();
+    tokio::fs::write(&key_pem, leaf_key.serialize_pem())
+        .await
+        .unwrap();
+
+    let mut server = command(&sandbox, "s");
+    server
+        .args([
+            "server",
+            "up",
+            "--http",
+            "127.0.0.1:0",
+            "--api-https",
+            "127.0.0.1:0",
+            "--advertise-host",
+            "localhost",
+            "--state-dir",
+        ])
+        .arg(&state)
+        .arg("--tls-cert")
+        .arg(&cert_pem)
+        .arg("--tls-key")
+        .arg(&key_pem);
+    let (child, ready) = spawn_ready(server, Stdio::inherit()).await;
+    let mut admin_url = reqwest::Url::parse(ready["serverUrl"].as_str().unwrap()).unwrap();
+    admin_url.set_host(Some("127.0.0.1")).unwrap();
+    let admin_token = ready["adminToken"].as_str().unwrap();
+    let admin =
+        MakaServerClient::new(admin_url.as_str(), TlsTrust::CaDer(ca.der().to_vec())).unwrap();
+    let api_invite = admin
+        .invite(admin_token, &invite_request(InviteRole::Device))
+        .await
+        .unwrap();
+    assert_eq!(api_invite.cert_sha256, None);
+
+    let result = command(&sandbox, "invite")
+        .args([
+            "server",
+            "invite",
+            "--server",
+            admin_url.as_str(),
+            "--admin-token",
+            admin_token,
+            "--role",
+            "device",
+            "--ca-der",
+        ])
+        .arg(&ca_der)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let link = reqwest::Url::parse(receipt["inviteLink"].as_str().unwrap()).unwrap();
+    let query: std::collections::HashMap<_, _> = link.query_pairs().collect();
+    assert_eq!(query["url"], ready["serverUrl"].as_str().unwrap());
+    assert_eq!(query["pin"], hex::encode(Sha256::digest(leaf.der())));
+    assert_eq!(receipt["certSha256"], query["pin"].as_ref());
+
+    let pin = hex::decode(query["pin"].as_bytes())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let phone = MakaServerClient::new(&query["url"], TlsTrust::LeafSha256(pin)).unwrap();
+    let identity = DeviceIdentity::generate().unwrap();
+    let joined = phone
+        .join_device(&query["invite"], &identity, "Fixture iPhone".into())
+        .await
+        .unwrap();
+    let directory = phone.directory(&joined.device_token).await.unwrap();
+    assert_eq!(directory.devices.len(), 1);
+    assert_eq!(directory.devices[0].display_name, "Fixture iPhone");
+    assert_eq!(
+        directory.devices[0].peer_id.as_str(),
+        identity.public_key().to_string()
+    );
+    stop(child).await;
+}
+
 impl Server {
     async fn start(sandbox: &Sandbox, web: Option<&[&str]>) -> Self {
         let state = sandbox.directory.path().join("server");

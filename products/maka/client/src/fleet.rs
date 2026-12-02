@@ -60,6 +60,7 @@ pub struct RootInfo {
     pub name: String,
     pub kind: RootKind,
     pub connected: bool,
+    pub connecting: bool,
     pub mirrored: bool,
     pub admission: Option<String>,
     pub endpoints: Vec<String>,
@@ -87,6 +88,7 @@ pub struct FleetClient {
 
 struct Registration {
     server_peer: Option<ServerPeerId>,
+    online: bool,
     name: String,
     endpoints: Vec<String>,
     connection: Option<Arc<RemoteRoot>>,
@@ -99,6 +101,7 @@ impl Registration {
             name: self.name.clone(),
             kind: RootKind::Remote,
             connected: self.connection.is_some(),
+            connecting: self.online && self.connection.is_none(),
             mirrored: self.server_peer.is_some(),
             admission: self
                 .connection
@@ -288,6 +291,7 @@ impl FleetClient {
             name: default_host_name(),
             kind: RootKind::Local,
             connected: true,
+            connecting: false,
             mirrored: false,
             admission: None,
             endpoints: endpoints.into_keys().collect(),
@@ -401,6 +405,7 @@ impl FleetClient {
                 let root = roots.entry(id.clone()).or_insert_with(|| Registration {
                     name: host.display_name.clone(),
                     server_peer: Some(host.peer_id.clone()),
+                    online: host.online,
                     endpoints: Vec::new(),
                     connection: None,
                 });
@@ -411,6 +416,7 @@ impl FleetClient {
                 }
                 root.name.clone_from(&host.display_name);
                 root.server_peer = Some(host.peer_id.clone());
+                root.online = host.online;
                 if host.online && root.connection.is_none() {
                     to_dial.push((id, host.clone()));
                 }
@@ -441,7 +447,15 @@ impl FleetClient {
                 Ok(connection) => {
                     self.register_remote(id, Some(name), connection)?;
                 }
-                Err(error) => eprintln!("Connect to Maka Server Root {id}: {error}"),
+                Err(error) => {
+                    let mut roots = self.remotes.lock().unwrap();
+                    if let Some(root) = roots.get_mut(&id)
+                        && root.connection.is_none()
+                    {
+                        root.online = false;
+                    }
+                    eprintln!("Connect to Maka Server Root {id}: {error}");
+                }
             }
         }
         Ok(())
@@ -510,6 +524,7 @@ impl FleetClient {
             server_peer: remotes
                 .get(&root_id)
                 .and_then(|old| old.server_peer.clone()),
+            online: true,
             name: name
                 .filter(|name| !name.trim().is_empty())
                 .or_else(|| remotes.get(&root_id).map(|root| root.name.clone()))
@@ -539,6 +554,7 @@ impl FleetClient {
                         .is_some_and(|root| root.session == session)
                 {
                     root.connection = None;
+                    root.online = false;
                 }
             }
             stop.cancel();

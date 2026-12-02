@@ -2970,7 +2970,7 @@ export function createConversationUi(
         <WorkspaceBrowser
           {...browserProps}
           openRooms={input.openRooms}
-          navigationMore={input.navigationMore}
+          openComputers={input.openComputers}
           pinSidebar={input.pinSidebar}
           suppressSidebarHover={input.suppressSidebarHover}
           holdSidebarHover={input.holdSidebarHover}

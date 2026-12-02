@@ -25,7 +25,7 @@ import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import { ServerEnrollmentScreen, ServerMirror } from './screens/ServerScreens';
-import type { SessionRef } from '../../../../plugins/shared/makaServer';
+import type { ServerInvite, SessionRef } from '../../../../plugins/shared/makaServer';
 import { DiffScreen } from './screens/chats/DiffScreen';
 import { ProjectFilesScreen } from './screens/chats/ProjectFilesScreen';
 import { InboxScreen } from './screens/inbox/InboxScreen';
@@ -93,23 +93,27 @@ import {
   type ScopedSession,
 } from './state/sessions';
 import { type } from './theme/tokens';
-import { BannerNotice } from './ui';
+import { BannerNotice, ScreenHeader } from './ui';
 
 type OnboardingRoute =
   | { name: 'welcome' }
-  | { name: 'scan' }
+  | { name: 'scan'; purpose: 'pair' | 'server' }
   | { name: 'confirm' }
-  | { name: 'server' };
+  | { name: 'server'; invitation?: ServerInvite };
+type MirrorDetail = { name: 'mirrorDetail'; ref: SessionRef };
 type ChatsRoute =
   | { name: 'list' }
-  | { name: 'mirror'; rootId?: string; ref?: SessionRef }
+  | { name: 'server'; invitation: ServerInvite }
+  | { name: 'mirror'; rootId?: string }
+  | MirrorDetail
   | { name: 'chat'; item: ScopedSession; main?: ScopedSession }
   | { name: 'sideDraft'; request: SideDraftRequest }
   | { name: 'files'; item: ScopedSession }
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
 type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
 type SettingsRoute =
-  | { name: 'server' }
+  | { name: 'server'; invitation?: ServerInvite }
+  | { name: 'scan'; purpose: 'server' }
   | { name: 'preset'; rootId: string; presetId: string | null }
   | { name: 'plugin'; rootId: string; instance: string[] }
   | { name: 'mcpServer'; rootId: string; target: McpTarget }
@@ -149,11 +153,17 @@ function OnboardingFlow(props: { isModal: boolean }) {
 
   effect(() => {
     const link = currentDeepLink();
-    if (link?.target === 'scan') {
+    if (link?.target === 'server' && !props.isModal) {
+      clearDeepLink();
+      const confirmation = { name: 'server', invitation: link.invitation } as const;
+      const current = nav.routes().at(-1)?.name;
+      if (current === 'scan' || current === 'server') nav.replace(confirmation);
+      else nav.push(confirmation);
+    } else if (link?.target === 'scan') {
       clearDeepLink();
       const routes = nav.routes();
       if (routes[routes.length - 1]?.name !== 'scan') {
-        nav.push({ name: 'scan' });
+        nav.push({ name: 'scan', purpose: 'pair' });
       }
     }
   });
@@ -165,6 +175,8 @@ function OnboardingFlow(props: { isModal: boolean }) {
           if (route.name === 'server') {
             return (
               <ServerEnrollmentScreen
+                invitation={route.invitation}
+                scan={() => nav.push({ name: 'scan', purpose: 'server' })}
                 close={() => {
                   nav.popToRoot();
                   if (props.isModal) closeAddComputerFlow();
@@ -173,7 +185,26 @@ function OnboardingFlow(props: { isModal: boolean }) {
             );
           }
           if (route.name === 'scan') {
-            return <ScanScreen onBack={() => nav.pop()} onTicketReady={pushConfirm} />;
+            if (route.purpose === 'server') {
+              return (
+                <ScanScreen
+                  mode="server"
+                  onBack={() => nav.pop()}
+                  onPasteInvitation={() => nav.pop()}
+                  onServerInvite={(invitation) =>
+                    nav.setRoutes([...nav.routes().slice(0, -2), { name: 'server', invitation }])
+                  }
+                />
+              );
+            }
+            return (
+              <ScanScreen
+                mode="pair"
+                onBack={() => nav.pop()}
+                onTicketReady={pushConfirm}
+                onServerInvite={(invitation) => nav.replace({ name: 'server', invitation })}
+              />
+            );
           }
           if (route.name === 'confirm') {
             return (
@@ -185,7 +216,7 @@ function OnboardingFlow(props: { isModal: boolean }) {
           }
           return (
             <WelcomeScreen
-              onStartScan={() => nav.push({ name: 'scan' })}
+              onStartScan={() => nav.push({ name: 'scan', purpose: 'pair' })}
               onServer={() => nav.push({ name: 'server' })}
               onCloseModal={props.isModal ? closeAddComputerFlow : undefined}
             />
@@ -234,7 +265,15 @@ function MainTabShell() {
     const link = currentDeepLink();
     if (!link || link.target === 'scan') return;
     clearDeepLink();
-    if (link.target === 'chats') selectTab(0);
+    if (link.target === 'server') {
+      untracked(() => {
+        if (isPairingModalOpen()) closeAddComputerFlow();
+        const confirmation = { name: 'server', invitation: link.invitation } as const;
+        if (chatsNav.routes().at(-1)?.name === 'server') chatsNav.replace(confirmation);
+        else chatsNav.push(confirmation);
+        selectTab(0);
+      });
+    } else if (link.target === 'chats') selectTab(0);
     else if (link.target === 'pending') selectTab(1);
     else if (link.target === 'settings') selectTab(2);
   });
@@ -271,6 +310,7 @@ function MainTabShell() {
     known: ScopedSession | undefined,
     pending?: InboxRoute,
     stillSelected?: () => boolean,
+    replaceMirror?: MirrorDetail,
   ) => {
     const request = ++openRequest;
     const routes = chatsNav.routes();
@@ -307,14 +347,30 @@ function MainTabShell() {
       }
       if (!current()) return;
       chatsNav.setRoutes([
-        ...(pending ? routes.slice(0, 1) : routes),
-        ...(main ? [{ name: 'chat', item: main } as const] : []),
+        ...(pending ? routes.slice(0, 1) : replaceMirror ? routes.slice(0, -1) : routes),
+        ...(main && !replaceMirror ? [{ name: 'chat', item: main } as const] : []),
         { name: 'chat', item, main },
       ]);
       selectTab(0);
     })().catch((cause) => {
       if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
     });
+  };
+
+  const openMirrorSession = (ref: SessionRef, replace?: MirrorDetail) => {
+    if (activeHostInfo(ref.rootId)) {
+      openConversation(
+        ref.rootId,
+        ref.sessionId,
+        hostById(ref.rootId)?.hostName ?? ref.rootId,
+        undefined,
+        undefined,
+        replace && (() => chatsNav.routes().at(-1) === replace),
+        replace,
+      );
+    } else if (!replace) {
+      chatsNav.push({ name: 'mirrorDetail', ref });
+    }
   };
 
   const wireSide = (main: ScopedSession, session: AgentSession): ChatsRoute => ({
@@ -338,6 +394,14 @@ function MainTabShell() {
       >
         <NavStack state={chatsNav} style={{ flex: 1 }}>
           {(route) => {
+            if (route.name === 'server') {
+              return (
+                <ServerEnrollmentScreen
+                  invitation={route.invitation}
+                  close={() => chatsNav.remove(route)}
+                />
+              );
+            }
             if (route.name === 'sideDraft') {
               const { request } = route;
               return (
@@ -367,24 +431,16 @@ function MainTabShell() {
                 />
               );
             }
-            if (route.name === 'mirror') {
+            if (route.name === 'mirror' || route.name === 'mirrorDetail') {
               return (
                 <MirrorPage
-                  ref={route.ref}
-                  rootId={route.rootId}
+                  ref={route.name === 'mirrorDetail' ? route.ref : undefined}
+                  rootId={route.name === 'mirrorDetail' ? route.ref.rootId : route.rootId}
                   active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
                   back={() => chatsNav.pop()}
-                  open={(ref) => chatsNav.push({ name: 'mirror', rootId: ref.rootId, ref })}
+                  open={openMirrorSession}
                   live={(ref) => {
-                    const name = hostById(ref.rootId)?.hostName ?? ref.rootId;
-                    void openConversation(
-                      ref.rootId,
-                      ref.sessionId,
-                      name,
-                      undefined,
-                      undefined,
-                      () => chatsNav.routes().at(-1) === route,
-                    );
+                    if (route.name === 'mirrorDetail') openMirrorSession(ref, route);
                   }}
                 />
               );
@@ -426,13 +482,21 @@ function MainTabShell() {
                     />
                   }
                 >
-                  <NavPage title={route.item.session.title}>
+                  <NavPage
+                    title={route.item.session.title}
+                    hidesBottomBarWhenPushed
+                    header={
+                      <ScreenHeader
+                        title={route.item.session.title}
+                        backLabel={chatsNav.routes().indexOf(route) > 1 ? tr('Back') : tr('Chats')}
+                        onBack={() => chatsNav.pop()}
+                      />
+                    }
+                  >
                     <ServerMirror
                       rootId={ref.rootId}
                       session={() => ref}
-                      open={(next) =>
-                        chatsNav.push({ name: 'mirror', rootId: next.rootId, ref: next })
-                      }
+                      open={openMirrorSession}
                     />
                   </NavPage>
                 </If>
@@ -527,8 +591,28 @@ function MainTabShell() {
       >
         <NavStack state={settingsNav} style={{ flex: 1 }}>
           {(route) => {
+            if (route.name === 'scan')
+              return (
+                <ScanScreen
+                  mode={route.purpose}
+                  onBack={() => settingsNav.pop()}
+                  onPasteInvitation={() => settingsNav.pop()}
+                  onServerInvite={(invitation) =>
+                    settingsNav.setRoutes([
+                      ...settingsNav.routes().slice(0, -2),
+                      { name: 'server', invitation },
+                    ])
+                  }
+                />
+              );
             if (route.name === 'server')
-              return <ServerEnrollmentScreen close={() => settingsNav.pop()} />;
+              return (
+                <ServerEnrollmentScreen
+                  invitation={route.invitation}
+                  scan={() => settingsNav.push({ name: 'scan', purpose: 'server' })}
+                  close={() => settingsNav.pop()}
+                />
+              );
 
             if (route.name === 'computer') {
               return (
@@ -855,16 +939,21 @@ function MirrorPage(props: {
 }) {
   effect(() => {
     const ref = props.ref;
-    if (ref && props.active() && activeHostInfo(ref.rootId)) props.live(ref);
+    if (ref && props.active() && activeHostInfo(ref.rootId)) untracked(() => props.live(ref));
   });
   return (
-    <NavPage title={tr('Maka Server')}>
-      <ServerMirror
-        rootId={props.rootId}
-        session={() => props.ref ?? null}
-        open={props.open}
-        back={props.back}
-      />
+    <NavPage
+      title={tr('Maka Server')}
+      hidesBottomBarWhenPushed
+      header={
+        <ScreenHeader
+          title={tr('Maka Server')}
+          backLabel={props.ref ? tr('Back') : tr('Chats')}
+          onBack={props.back}
+        />
+      }
+    >
+      <ServerMirror rootId={props.rootId} session={() => props.ref ?? null} open={props.open} />
     </NavPage>
   );
 }

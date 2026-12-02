@@ -17,12 +17,105 @@
  * under the License.
  */
 
+export type TextStyleSpec = {
+  fontSize: number;
+  lineHeight: number;
+  fontWeight?: '400' | '500' | '600' | '700';
+  letterSpacing?: number;
+};
+
+export type ServerUiTheme<Element = unknown> = {
+  colors: {
+    action: string;
+    onAction: string;
+    actionHover: string;
+    accent: string;
+    accentText: string;
+    card: string;
+    field: string;
+    raised: string;
+    pressed: string;
+    line: string;
+    text: string;
+    secondary: string;
+    muted: string;
+    danger: string;
+    warning: string;
+  };
+  radius(n: number): number;
+  lineWidth: number;
+  type: {
+    title: TextStyleSpec;
+    body: TextStyleSpec;
+    secondary: TextStyleSpec;
+    caption: TextStyleSpec;
+    section: TextStyleSpec;
+  };
+  chevron(open: boolean): Element;
+};
+
 export type ServerEnrollment = {
   serverUrl: string;
   inviteToken: string;
   certSha256?: string;
   deviceName: string;
 };
+
+export type ServerInvite = Omit<ServerEnrollment, 'deviceName'>;
+
+const invitePrefix = 'maka://server/v1?';
+
+export function parseServerInviteLink(raw: string): ServerInvite {
+  const link = raw.trim();
+  if (!link.startsWith(invitePrefix)) {
+    throw new Error('Invalid Maka Server invitation link.');
+  }
+  const params = new URLSearchParams(link.slice(invitePrefix.length));
+  const serverUrl = params.get('url')?.trim() ?? '';
+  const inviteToken = params.get('invite')?.trim() ?? '';
+  const certSha256 = params.get('pin')?.trim() || undefined;
+  if (!serverUrl || !inviteToken) {
+    throw new Error('Invalid Maka Server invitation link.');
+  }
+  return certSha256 ? { serverUrl, inviteToken, certSha256 } : { serverUrl, inviteToken };
+}
+
+export function formatCompactTime(timestampMs: number, nowMs = Date.now()): string {
+  const date = new Date(timestampMs);
+  const now = new Date(nowMs);
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) {
+    return date.toLocaleTimeString(undefined, {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  }
+  return date.toLocaleString(undefined, {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+export function snippetRuns(snippet: string): { text: string; matched: boolean }[] {
+  const runs: { text: string; matched: boolean }[] = [];
+  const pattern = /\[([^\]]+)\]/gu;
+  let last = 0;
+  for (const match of snippet.matchAll(pattern)) {
+    const start = match.index ?? 0;
+    if (start > last) runs.push({ text: snippet.slice(last, start), matched: false });
+    runs.push({ text: match[1]!, matched: true });
+    last = start + match[0].length;
+  }
+  if (last < snippet.length) runs.push({ text: snippet.slice(last), matched: false });
+  return runs;
+}
 
 export type MirrorRequest =
   | { kind: 'projects' }
@@ -41,9 +134,16 @@ export type MirroredSession = SessionRef & {
   title: string;
   projectId: string | null;
 };
-export type MirrorMessage = { messageId: string; role: string; bodyText: string };
+export type MirrorMessage = {
+  messageId: string;
+  role: string;
+  bodyText: string;
+  createdAtMs: number | null;
+};
+export type MirrorApproval = { requestId: string; summary: string; createdAtMs: number };
 export type MirrorTranscript = MirroredSession & {
   messages: MirrorMessage[];
+  pendingApprovals: MirrorApproval[];
   nextCursor: unknown | null;
   lastSyncedAtMs: number;
 };
@@ -64,7 +164,7 @@ export type MirrorProjects = {
   }[];
 };
 export type MirrorSearch = {
-  hits: { rootId: string; sessionId: string; title: string; snippet: string }[];
+  hits: (SessionRef & { title: string; snippet: string })[];
 };
 
 export async function mirrorPage(

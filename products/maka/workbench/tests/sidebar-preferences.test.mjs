@@ -69,10 +69,10 @@ test('normalizes pinned features, supports empty selection, and persists across 
 
   assert.deepEqual(root.normalizePinnedSidebarFeatures('invalid'), ['bot', 'automations']);
   assert.deepEqual(root.normalizePinnedSidebarFeatures([]), []);
-  assert.deepEqual(root.normalizePinnedSidebarFeatures(['rooms', 'bogus', 'rooms', 'bot']), [
-    'bot',
-    'rooms',
-  ]);
+  assert.deepEqual(
+    root.normalizePinnedSidebarFeatures(['computers', 'rooms', 'bogus', 'rooms', 'bot']),
+    ['bot', 'rooms', 'computers'],
+  );
   assert.equal(root.normalizeSidebarSortMode('time'), 'time');
   assert.equal(root.normalizeSidebarSortMode('unknown'), 'project');
 

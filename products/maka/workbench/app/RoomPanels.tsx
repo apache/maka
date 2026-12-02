@@ -30,6 +30,7 @@ import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbenc
 import type { Host, Output } from './host';
 import { Icon } from './Icon';
 import { LoadingIndicator, ShimmerText } from './Loading';
+import { InteractionAction } from './InteractionComposer';
 import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
 import { tr } from './locale';
 import {
@@ -650,7 +651,7 @@ export function RoomWorkingFooter(props: {
               const pulse = useBreathingStyle(false);
               return (
                 <Button
-                  accessibilityLabel={member().title}
+                  accessibilityLabel={member().title || tr('Untitled conversation')}
                   onPress={() => props.onOpenAgent(roomMemberId(member()))}
                   style={[
                     {
@@ -733,8 +734,8 @@ export function RoomEmptySeating(props: {
           <Each of={active().slice(0, 6)} key={roomMemberId}>
             {(member) => (
               <Button
-                accessibilityLabel={member().title}
-                tooltip={textTooltip(() => member().title)}
+                accessibilityLabel={member().title || tr('Untitled conversation')}
+                tooltip={textTooltip(() => member().title || tr('Untitled conversation'))}
                 onPress={() => props.onOpenAgent(roomMemberId(member()))}
                 style={{
                   width: 38,
@@ -1137,14 +1138,7 @@ export function RoomMembersModal(props: {
         </If>
       </View>
       <DialogFooter>
-        <Button
-          accessibilityLabel={tr('Close')}
-          onPress={props.onClose}
-          disabled={busy()}
-          style={controlStyle()}
-        >
-          <Text style={{ color: C.secondary }}>{tr('Close')}</Text>
-        </Button>
+        <InteractionAction label={tr('Close')} disabled={busy()} onPress={props.onClose} />
       </DialogFooter>
     </ModalDialog>
   );

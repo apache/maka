@@ -139,7 +139,11 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
     name: (id: string) => {
       const remote = qualifiedRoomSession(id);
       if (remote) {
-        const title = known().get(id)?.title ?? remote.sessionId;
+        const p = participants().get(id);
+        const title =
+          known().get(id)?.title ||
+          (p ? (p.unavailable ? tr('Deleted session') : p.title) : '') ||
+          tr('Untitled conversation');
         return title + ' · ' + roomRootLabel(directory?.roots() ?? [], remote.rootId);
       }
       const p = participants().get(id);
