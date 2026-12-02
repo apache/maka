@@ -17,7 +17,14 @@
  * under the License.
  */
 
-import { textTooltip, fontSizes, fontWeights, captionTextStyle, menuDetailTextStyle } from './ui';
+import {
+  actionFocusStyle,
+  textTooltip,
+  fontSizes,
+  fontWeights,
+  captionTextStyle,
+  menuDetailTextStyle,
+} from './ui';
 import { createText, errorText, message, UiError } from './text';
 import { tr } from './locale';
 import { batch, cleanup, computed, effect, inputAction, signal, Text, View, List } from 'nsh';
@@ -645,7 +652,7 @@ export function WorkspacePicker(props: {
                   }
                   style={{ ...controlStyle(), backgroundColor: C.action }}
                   hoverStyle={{ backgroundColor: C.actionHover }}
-                  focusStyle={{ backgroundColor: C.actionHover }}
+                  focusStyle={actionFocusStyle()}
                   disabledStyle={{ ...controlDisabledStyle, backgroundColor: C.pressed }}
                 >
                   <Text

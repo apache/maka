@@ -61,6 +61,7 @@ import { SkillInput } from './SkillInput';
 import type { ComposerEditor } from './ComposerEditor';
 import { Icon } from './Icon';
 import {
+  actionFocusStyle,
   durations,
   easeOut,
   bodyTextStyle,
@@ -1152,7 +1153,7 @@ export function RoomComposer(props: {
                 backgroundColor: canSend() ? C.action : C.surface,
               }}
               activeStyle={motionEnabled() ? { transform: [{ scale: 0.92 }] } : undefined}
-              focusStyle={controlFocusStyle()}
+              focusStyle={actionFocusStyle()}
             >
               <If
                 when={busy()}

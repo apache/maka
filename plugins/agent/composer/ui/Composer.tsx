@@ -18,6 +18,7 @@
  */
 
 import {
+  actionFocusStyle,
   displayTextStyle,
   fontSizes,
   fontWeights,
@@ -466,7 +467,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         ...raisedShadow(),
       }}
       hoverStyle={{ backgroundColor: C.actionHover }}
-      focusStyle={{ backgroundColor: C.actionHover }}
+      focusStyle={actionFocusStyle()}
       activeStyle={{ backgroundColor: C.action }}
       disabledStyle={{ backgroundColor: C.pressed }}
     >
@@ -663,7 +664,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                 backgroundColor: C.action,
               }}
               hoverStyle={{ backgroundColor: C.actionHover }}
-              focusStyle={{ backgroundColor: C.actionHover }}
+              focusStyle={actionFocusStyle()}
             >
               <Text
                 style={{

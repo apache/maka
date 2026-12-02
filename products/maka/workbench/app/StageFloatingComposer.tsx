@@ -26,6 +26,7 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import { toast } from './toastStore';
 import {
+  actionFocusStyle,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -308,7 +309,7 @@ export function StageFloatingComposer(props: {
               backgroundColor: running() || canSend() ? C.action : C.raised,
             }}
             hoverStyle={{ backgroundColor: running() || canSend() ? C.actionHover : C.raised }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={actionFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
             <Icon

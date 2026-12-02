@@ -36,6 +36,7 @@ import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
 import {
+  actionFocusStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
@@ -1257,7 +1258,7 @@ export function SettingsButton(props: {
       }
       focusStyle={
         primary()
-          ? { backgroundColor: C.actionHover }
+          ? actionFocusStyle()
           : terminal && !quiet()
             ? { backgroundColor: C.pressed }
             : quietFocusStyle()

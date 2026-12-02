@@ -19,7 +19,7 @@
 
 import { sameHistoryRow } from './history';
 import { createPendingRecovery } from './pendingRecovery';
-import { lineWidth, radius, textTooltip, fontWeights } from './ui';
+import { actionFocusStyle, lineWidth, radius, textTooltip, fontWeights } from './ui';
 import {
   createText,
   UiError,
@@ -113,13 +113,13 @@ export function InteractionAction(props: {
         alignItems: 'center',
         gap: 8,
         backgroundColor: primaryFill()
-          ? C.accentText
+          ? C.action
           : props.selected || (props.primary && props.disabled)
             ? C.cardRaised
             : C.card,
       }}
-      hoverStyle={{ backgroundColor: props.primary ? C.accentHover : C.cardRaised }}
-      focusStyle={props.primary ? { backgroundColor: C.accentHover } : cardFocusStyle()}
+      hoverStyle={{ backgroundColor: props.primary ? C.actionHover : C.cardRaised }}
+      focusStyle={props.primary ? actionFocusStyle() : cardFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
       <If when={props.kind}>
@@ -128,7 +128,7 @@ export function InteractionAction(props: {
       <If when={props.icon}>
         <Icon
           name={props.icon!}
-          color={primaryFill() ? C.onAccent : terminalDisabled() ? C.muted : C.secondary}
+          color={primaryFill() ? C.onAction : terminalDisabled() ? C.muted : C.secondary}
         />
       </If>
       <If when={!props.iconOnly}>
@@ -136,7 +136,7 @@ export function InteractionAction(props: {
           style={{
             ...bodyTextStyle,
             flexShrink: 1,
-            color: primaryFill() ? C.onAccent : terminalDisabled() ? C.muted : C.text,
+            color: primaryFill() ? C.onAction : terminalDisabled() ? C.muted : C.text,
             fontWeight: props.primary ? fontWeights.medium : fontWeights.regular,
           }}
         >

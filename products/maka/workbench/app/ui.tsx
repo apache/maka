@@ -436,6 +436,17 @@ export const quietFocusStyle = () =>
         outlineOffset: -2,
       };
 export const quietHoverStyle = () => ({ backgroundColor: C.card });
+/** Keyboard focus on an `action` button: a ring outside it in the accent, the fill and its label
+ * unchanged, so focus reads apart from hover and never costs the label contrast. */
+export const actionFocusStyle = () =>
+  platform.idiom === 'terminal'
+    ? { backgroundColor: C.actionHover }
+    : {
+        outlineStyle: 'solid' as const,
+        outlineWidth: 2,
+        outlineColor: C.accent,
+        outlineOffset: 2,
+      };
 /** The one shadow under what floats (menus, popovers, a floating composer): large, soft and
  * pulled in at its edges so it reads as lift, not as a border. */
 export const floatingElevation = () => floatingShadow(`0 12px 32px -6px ${C.shadow}`);

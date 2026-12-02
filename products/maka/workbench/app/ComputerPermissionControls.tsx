@@ -19,6 +19,7 @@
 import { Text, View, type ViewRef } from 'nsh';
 import { Button } from 'nsh/base';
 import {
+  actionFocusStyle,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -53,13 +54,17 @@ export function PermissionButton(props: {
       }}
       hoverStyle={{ backgroundColor: props.primary ? C.actionHover : C.raised }}
       activeStyle={{ backgroundColor: props.primary ? C.actionHover : C.raised, opacity: 0.8 }}
-      focusStyle={{
-        outlineStyle: 'solid',
-        outlineWidth: 2,
-        outlineOffset: -2,
-        outlineColor: C.accent,
-        borderColor: props.primary ? C.text : C.accent,
-      }}
+      focusStyle={
+        props.primary
+          ? actionFocusStyle()
+          : {
+              outlineStyle: 'solid',
+              outlineWidth: 2,
+              outlineOffset: -2,
+              outlineColor: C.accent,
+              borderColor: C.accent,
+            }
+      }
       disabledStyle={controlDisabledStyle}
     >
       <Text

@@ -40,7 +40,7 @@ The [NSH design guide](third-party/nsh/website/docs/design-guides.md) sets the f
 
 - The default palette is monochrome-first: cool, nearly colorless neutrals (`sidebar` < `background`/`surface` < `raised` < `pressed`) carry the hierarchy, and color is spent only where it means something.
 - Foreground hierarchy uses `text`, `secondary`, and `muted`, reinforced by size, weight, and spacing. `muted` and `accentText` stay at or above 4.5:1 on every surface step, `raised` included.
-- `action` (ink: `text` in each appearance) fills the one action a view leads with—Send, a dialog's or settings page's primary button, an update prompt—with `onAction` for its label and `actionHover` for hover and press. A view has at most one.
+- `action` (ink: `text` in each appearance) fills the one action a view leads with—Send, a dialog's or settings page's primary button, an update prompt—with `onAction` for its label and `actionHover` for hover and press. Keyboard focus never changes its fill: `actionFocusStyle()` draws a `2 pt` accent ring `2 pt` outside it, so focus reads apart from hover and the label keeps its contrast in every look. A view has at most one.
 - `accent`, derived from the logo's blue, marks focus, current selection, links, switches that are on and unread dots. It does not fill primary buttons.
 - `brand` is the logo's own blue (`#47a3e2`) for Maka's mark; looks use their accent.
 - Semantic status colors (`warning`, `danger`, `success`) appear only to communicate actual state. Charts draw categorical series from `chartColors()`, never from status colors, unless the series means a status.

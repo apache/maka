@@ -317,6 +317,11 @@ test('an action button keeps its label readable at rest, hovered and focused in 
   for (const colors of palettes) {
     assert.ok(look.contrast(colors.foreground, colors.background) >= 4.5, colors.foreground);
     const tokens = look.lookTokens(colors);
+    // The label is the best-reading of the background, white and near black on the ink.
+    for (const candidate of [colors.background, '#ffffff', '#111111'])
+      assert.ok(
+        look.contrast(tokens.onAction, tokens.action) >= look.contrast(candidate, tokens.action),
+      );
     for (const fill of ['action', 'actionHover'])
       assert.ok(
         look.contrast(tokens.onAction, tokens[fill]) >= 4.5,

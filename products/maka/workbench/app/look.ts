@@ -556,16 +556,14 @@ function deriveTokens(colors: LookColors): LookTokens {
   };
 }
 
-/** The action fill (`text`), its label and its hover/focus fill, each pair at least 4.5:1: the
- * label is the background where that reads on the ink, else black or white. The hover steps toward
- * the background, as the default's does, unless that would fade the label; then it steps away. */
+/** The action fill (`text`), its label and its hover fill, each pair at least 4.5:1. The label is
+ * whichever of the background, white and near black reads best on the ink. The hover steps toward
+ * the background, as the default's does, unless that would fade the label; then it steps away.
+ * Keyboard focus never changes the fill: it draws `actionFocusStyle()`'s ring. */
 function actionTokens(text: string, content: string) {
-  const onAction =
-    contrast(content, text) >= 4.5
-      ? content
-      : contrast('#ffffff', text) >= contrast('#111111', text)
-        ? '#ffffff'
-        : '#111111';
+  const onAction = [content, '#ffffff', '#111111'].reduce((best, color) =>
+    contrast(color, text) > contrast(best, text) ? color : best,
+  );
   let actionHover = mix(text, content, 0.16);
   if (contrast(onAction, actionHover) < 4.5) {
     const away =

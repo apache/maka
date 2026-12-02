@@ -40,6 +40,7 @@ import {
 } from './reviewState';
 import { errorText, renderText } from './text';
 import {
+  actionFocusStyle,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -513,7 +514,7 @@ export function PullRequestTab(props: {
                   hoverStyle={{
                     backgroundColor: pendingDrafts().length > 0 ? C.actionHover : C.raised,
                   }}
-                  focusStyle={quietFocusStyle()}
+                  focusStyle={actionFocusStyle()}
                 >
                   <Text
                     style={{
@@ -611,7 +612,7 @@ export function PullRequestTab(props: {
                     justifyContent: 'center',
                   }}
                   hoverStyle={{ backgroundColor: C.actionHover }}
-                  focusStyle={quietFocusStyle()}
+                  focusStyle={actionFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Text
@@ -727,7 +728,7 @@ export function PullRequestTab(props: {
                       justifyContent: 'center',
                     }}
                     hoverStyle={{ backgroundColor: C.actionHover }}
-                    focusStyle={quietFocusStyle()}
+                    focusStyle={actionFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
                     <Text
@@ -1089,7 +1090,7 @@ export function PullRequestTab(props: {
                             backgroundColor: C.action,
                           }}
                           hoverStyle={{ backgroundColor: C.actionHover }}
-                          focusStyle={quietFocusStyle()}
+                          focusStyle={actionFocusStyle()}
                           disabledStyle={controlDisabledStyle}
                         >
                           <Text

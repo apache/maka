@@ -24,6 +24,7 @@ import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import {
+  actionFocusStyle,
   C,
   captionTextStyle,
   controlHoverStyle,
@@ -122,7 +123,7 @@ export function SidebarUpdateButton(props: {
               backgroundColor: C.action,
             }}
             hoverStyle={{ backgroundColor: C.actionHover }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={actionFocusStyle()}
             activeStyle={{ opacity: 0.85 }}
           >
             <If when={installing()} else={<Icon name="download" size={15} color={C.onAction} />}>
@@ -206,7 +207,7 @@ export function SidebarUpdateButton(props: {
               backgroundColor: C.action,
             }}
             hoverStyle={{ backgroundColor: C.actionHover }}
-            focusStyle={quietFocusStyle()}
+            focusStyle={actionFocusStyle()}
             activeStyle={{ opacity: 0.85 }}
           >
             <Text
