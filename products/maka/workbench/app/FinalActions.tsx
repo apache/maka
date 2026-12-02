@@ -147,10 +147,10 @@ export function FinalActions(props: {
     }
   };
   const askLabel = () =>
-    props.selection?.current() ? tr('Ask about the selection beside') : tr('Ask beside');
+    props.selection?.current()?.trim() ? tr('Ask about the selection beside') : tr('Ask beside');
   const askBeside = (passage: string | null) => {
     if (target() === null) return;
-    props.side?.ask(props.row(), passage);
+    props.side?.ask(props.row(), passage?.trim() ? passage : null);
     props.selection?.clear();
   };
   if (props.side)

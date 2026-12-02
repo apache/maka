@@ -17,11 +17,10 @@
  * under the License.
  */
 
-import { Clipboard, cleanup, signal, computed, Text, View, type JSX } from 'nsh';
+import { cleanup, signal, computed, Text, View, type JSX } from 'nsh';
 import { formatDuration } from './duration';
 import { tr, messageDateTime, messageTime } from './locale';
-import { errorText, renderText } from './text';
-import { toast } from './toastStore';
+import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import type { replyMetrics } from './replyDetails';
 import { C, IconButton, captionTextStyle, textTooltip } from './ui';
 
@@ -79,7 +78,7 @@ export function LocalMessageCopy(props: { text(): string; user?: boolean }) {
   });
   const copy = async () => {
     try {
-      await Clipboard.writeText(props.text());
+      await writeClipboardText(props.text());
       if (alive) {
         copied.set(true);
         if (resetTimer !== null) clearTimeout(resetTimer);
@@ -91,11 +90,7 @@ export function LocalMessageCopy(props: { text(): string; user?: boolean }) {
     } catch (reason) {
       if (alive) {
         copied.set(false);
-        toast.show({
-          id: 'message.copy',
-          tone: 'danger',
-          message: renderText(errorText(reason, 'Could not copy to the clipboard.')),
-        });
+        reportClipboardError(reason);
       }
     }
   };

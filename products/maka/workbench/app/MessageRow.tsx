@@ -19,7 +19,7 @@
 
 import { messageDateTime, messageTime, tr } from './locale';
 import { CompactionDivider, NoteDivider } from './CompactionDivider';
-import { cleanup, Clipboard, computed, effect, inputAction, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, inputAction, signal, Text, View } from 'nsh';
 import type { JSX, Signal } from 'nsh';
 import { platform, reduceMotion } from 'nsh';
 import { ContextMenu, MenuItem, TextView } from 'nsh/base';
@@ -70,7 +70,13 @@ import { HistoryAttachments } from './Attachments';
 import type { ToolActivity } from './toolActivity';
 import { ToolCard } from './ToolCard';
 import { MessageQuotes } from './MessageQuotes';
-import { MessageCopy, readOriginal, type OriginalMessage } from './MessageCopy';
+import {
+  MessageCopy,
+  readOriginal,
+  reportClipboardError,
+  writeClipboardText,
+  type OriginalMessage,
+} from './MessageCopy';
 import { MessageQuote } from './MessageQuote';
 import { SelectionToolbar } from './SelectionToolbar';
 import type { ImagePreview } from './ImageThumbnail';
@@ -589,7 +595,9 @@ export function MessageRow({
         // The passage selected as the menu opened; the selection may go as it opens.
         const copySelection = () => {
           const passage = selection.current();
-          return passage ? () => void Clipboard.writeText(passage) : null;
+          return passage
+            ? () => void writeClipboardText(passage).catch(reportClipboardError)
+            : null;
         };
         const marks = () => (sideMarks && !user() ? sideMarks(row()) : []);
         // The side questions whose passage TextView underlined in the reply.
