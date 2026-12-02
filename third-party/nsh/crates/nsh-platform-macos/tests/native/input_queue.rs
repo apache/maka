@@ -31,7 +31,7 @@ use nsh_platform_macos::{
     objc2::{MainThreadMarker, MainThreadOnly},
     objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
-        NSEventModifierFlags, NSEventType, NSWindow, NSWindowStyleMask,
+        NSEventModifierFlags, NSEventType, NSTextView, NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
 };
@@ -93,7 +93,7 @@ pub(super) fn run() {
     }
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.finishLaunching();
     // SAFETY: the main thread retains the window until it closes.
     let main = unsafe {
@@ -130,16 +130,29 @@ pub(super) fn run() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let popup = loop {
         pump();
-        if let Some(popup) = app
-            .windows()
-            .iter()
-            .find(|w| w.title().to_string() == "NSH queued input probe" && w.isVisible())
-            && reports.lock().unwrap().contains(&json!(["focused", 0]))
+        if let Some(popup) = app.windows().iter().find(|w| {
+            w.title().to_string() == "NSH queued input probe"
+                && w.isVisible()
+                && w.firstResponder()
+                    .is_some_and(|r| r.downcast_ref::<NSTextView>().is_some())
+        }) && reports.lock().unwrap().contains(&json!(["focused", 0]))
         {
             break popup;
         }
-        assert!(Instant::now() < deadline, "popup input never focused");
+        assert!(
+            Instant::now() < deadline,
+            "popup never acquired a native text editor"
+        );
     };
+    app.deactivate();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.isActive() || app.keyWindow().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "app never released its key window"
+        );
+        pump();
+    }
     let send = |code, characters: &str| {
         let characters = NSString::from_str(characters);
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
