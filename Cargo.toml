@@ -48,6 +48,7 @@ members = [
     "products/maka/client",
     "products/maka/terminal-shell",
     "products/maka/updater",
+    "products/maka/web",
     "products/maka/workbench",
     "products/maka/wsl-bridge",
     "platform/computer-use",
@@ -203,6 +204,7 @@ maka-i18n = { path = "platform/i18n" }
 maka-i18n-build = { path = "tools/i18n-build" }
 maka-ui-support = { path = "platform/ui-support" }
 maka-web = { path = "plugins/workspace/workspace-web/native" }
+maka-server-web = { path = "products/maka/web" }
 maka-workbench = { path = "products/maka/workbench" }
 maka-wsl-bridge = { path = "products/maka/wsl-bridge" }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }

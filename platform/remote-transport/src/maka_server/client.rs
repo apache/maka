@@ -32,9 +32,23 @@ use uuid::Uuid;
 pub struct MakaServerClient {
     origin: Url,
     http: Client,
+    allow_insecure_http: bool,
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 pub(super) fn origin(input: &str) -> Result<Url> {
+    origin_with_policy(input, false)
+}
+
+pub(super) fn origin_with_policy(input: &str, allow_insecure_http: bool) -> Result<Url> {
     let url = Url::parse(input)?;
     if url.host().is_none()
         || !url.username().is_empty()
@@ -47,17 +61,11 @@ pub(super) fn origin(input: &str) -> Result<Url> {
     }
     match url.scheme() {
         "https" => Ok(url),
-        "http"
-            if match url.host() {
-                Some(url::Host::Domain(name)) => name == "localhost",
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                None => false,
-            } =>
-        {
-            Ok(url)
-        }
-        _ => Err("Maka Server requires HTTPS except on loopback".into()),
+        "http" if allow_insecure_http || is_loopback_host(&url) => Ok(url),
+        _ => Err(
+            "Maka Server requires HTTPS except on loopback (pass --allow-insecure-http to opt in on private networks)"
+                .into(),
+        ),
     }
 }
 
@@ -114,7 +122,17 @@ impl MakaServerClient {
     }
 
     pub fn new(server_url: &str, trust: TlsTrust) -> Result<Self> {
-        let origin = origin(server_url)?;
+        Self::new_with_insecure_http(server_url, trust, false)
+    }
+
+    /// Opt in to plaintext HTTP on non-loopback hosts (for example over an
+    /// already-encrypted Tailscale/WireGuard network).
+    pub fn new_with_insecure_http(
+        server_url: &str,
+        trust: TlsTrust,
+        allow_insecure_http: bool,
+    ) -> Result<Self> {
+        let origin = origin_with_policy(server_url, allow_insecure_http)?;
         let mut builder = Client::builder()
             .redirect(Policy::none())
             .no_proxy()
@@ -128,6 +146,7 @@ impl MakaServerClient {
         Ok(Self {
             origin,
             http: builder.build()?,
+            allow_insecure_http,
         })
     }
 
@@ -210,6 +229,8 @@ impl MakaServerClient {
 
     pub fn supports_web_host_streams(&self) -> bool {
         self.origin.scheme() == "https"
+            || (self.origin.scheme() == "http"
+                && (self.allow_insecure_http || is_loopback_host(&self.origin)))
     }
 
     pub async fn web_host_control(&self, token: &str) -> Result<reqwest::Upgraded> {
@@ -223,7 +244,7 @@ impl MakaServerClient {
 
     async fn web_host_upgrade(&self, endpoint: &str, token: &str) -> Result<reqwest::Upgraded> {
         if !self.supports_web_host_streams() {
-            return Err("Host Web streams require HTTPS".into());
+            return Err("Host Web streams require HTTPS or explicit --allow-insecure-http".into());
         }
         validate_bearer(token)?;
         let response = self
@@ -483,4 +504,35 @@ pub(super) fn host_join_request(
         root_id,
         display_name,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_web_host_streams_respects_https_loopback_and_explicit_opt_in() {
+        for allowed in [
+            "https://maka.example.com/",
+            "https://192.168.1.5:8444/",
+            "http://127.0.0.1:8444/",
+            "http://localhost:8444/",
+            "http://[::1]:8444/",
+        ] {
+            let client = MakaServerClient::new(allowed, TlsTrust::System).unwrap();
+            assert!(
+                client.supports_web_host_streams(),
+                "expected allowed: {allowed}"
+            );
+        }
+        assert!(MakaServerClient::new("http://100.64.0.10:8444/", TlsTrust::System).is_err());
+
+        let opt_in = MakaServerClient::new_with_insecure_http(
+            "http://100.64.0.10:8444/",
+            TlsTrust::System,
+            true,
+        )
+        .unwrap();
+        assert!(opt_in.supports_web_host_streams());
+    }
 }

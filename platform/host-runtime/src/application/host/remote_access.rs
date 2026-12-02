@@ -58,6 +58,8 @@ pub struct JoinServer {
     pub no_mirror: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_config_sync: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Serialize, Deserialize)]

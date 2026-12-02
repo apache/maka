@@ -72,6 +72,8 @@ async fn start(
         limits: Default::default(),
         web_origins: Vec::new(),
         web_limits: Default::default(),
+        web_ui: None,
+        allow_insecure_http: false,
     })
     .await
     .unwrap();

@@ -100,3 +100,33 @@ pub struct WebStreamOffer {
     pub id: Uuid,
     pub principal: WebPrincipal,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallerRole {
+    Admin,
+    Control,
+    Device,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhoAmI {
+    pub role: CallerRole,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<ServerPeerId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub server_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cert_sha256: Option<String>,
+    pub web_gateway: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WebAsset {
+    pub path: &'static str,
+    pub content_type: &'static str,
+    pub bytes: &'static [u8],
+    pub immutable: bool,
+}

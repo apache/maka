@@ -50,6 +50,8 @@ pub(crate) struct Membership {
     pub(crate) no_mirror: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) no_config_sync: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) allow_insecure_http: bool,
     trust: ServerTrust,
 }
 
@@ -64,7 +66,11 @@ impl Membership {
     }
 
     pub(crate) fn client(&self) -> Result<MakaServerClient, HostError> {
-        MakaServerClient::new(&self.server_url, tls_trust(&self.trust))
+        MakaServerClient::new_with_insecure_http(
+            &self.server_url,
+            tls_trust(&self.trust),
+            self.allow_insecure_http,
+        )
     }
 
     pub(crate) async fn disable_mirror_if_requested(&self) -> Result<(), HostError> {
@@ -187,7 +193,11 @@ pub(crate) async fn enroll(
     identity: &DeviceIdentity,
     request: JoinServer,
 ) -> Result<Membership, HostError> {
-    let client = MakaServerClient::new(&request.server_url, tls_trust(&request.trust))?;
+    let client = MakaServerClient::new_with_insecure_http(
+        &request.server_url,
+        tls_trust(&request.trust),
+        request.allow_insecure_http,
+    )?;
     let root_id: RegisteredRootId = owner.root_id().parse()?;
     let peer_id = identity.public_key().to_string();
     if let Some(existing) = Membership::load(owner.canonical_path().to_owned()).await? {
@@ -211,6 +221,7 @@ pub(crate) async fn enroll(
     );
     membership.no_mirror = request.no_mirror;
     membership.no_config_sync = request.no_config_sync;
+    membership.allow_insecure_http = request.allow_insecure_http;
     membership.relays()?;
     Ok(membership)
 }
@@ -228,6 +239,7 @@ pub(super) async fn join_local(
     server: &MakaServer,
     server_url: &str,
     trust: ServerTrust,
+    allow_insecure_http: bool,
 ) -> Result<RootOwner, HostError> {
     let identity = identity(&owner).await?;
     let root_id: RegisteredRootId = owner.root_id().parse()?;
@@ -246,8 +258,9 @@ pub(super) async fn join_local(
             root_name(owner.canonical_path()),
         )
         .await?;
-    let membership =
+    let mut membership =
         Membership::from_enrollment(root_id, peer_id.try_into()?, server_url, trust, joined);
+    membership.allow_insecure_http = allow_insecure_http;
     membership.persist(owner).await
 }
 
@@ -268,6 +281,7 @@ impl Membership {
             relay_auth_token: joined.directory.relay_auth_token,
             no_mirror: false,
             no_config_sync: false,
+            allow_insecure_http: false,
             trust,
         }
     }

@@ -143,6 +143,7 @@ export const suites = {
         inputs: sharedProductContractInputs,
         packages: [
           ...productConsumers,
+          'maka-server-web',
           'maka-i18n',
           'maka-agent-facts',
           'maka-computer-use',
@@ -221,6 +222,7 @@ export const suites = {
       'products/maka/ios-shell/app',
       'products/maka/ios-shell/locales',
       'products/maka/terminal-shell/tests/real_host',
+      'products/maka/web',
       'skills/maka-plugin-authoring/assets',
     ],
   },
