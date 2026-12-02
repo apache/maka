@@ -256,6 +256,7 @@ fn desktop_residency_keeps_draft_and_work_across_close_reopen_and_ui_changes() {
 #[test]
 fn macos_tray_layout_can_hide_the_window_and_restore_the_default_menu() {
     let (mut app, exits) = start(Os::MacOs, Idiom::Desktop, false);
+    app.send_host_event("icon", "line".into()).unwrap();
     let event = "menuBar.trayChanged";
     app.send_host_event(
         event,
