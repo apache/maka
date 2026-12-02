@@ -5286,21 +5286,17 @@ async fn receive(
     let mut can_steer = !private_summary && observation.contract.is_some();
     let steering = pending_steering(log, &observation.state, observation.run);
     tokio::pin!(steering);
+    let flush = tokio::time::sleep(std::time::Duration::from_millis(25));
+    tokio::pin!(flush);
     loop {
         // Only poll steering between complete event observations. Dropping a
         // partially published item could leave its tool or replay proof orphaned.
-        // If parts were buffered for coalesced closure and the stream pauses for
-        // >25ms (slow streaming response or mid-stream interruption), flush them
-        // durably so partial output remains crash-recoverable and live-observable.
+        // Flush buffered parts at most 25ms after the first one completed, even
+        // when later stream events arrive faster than the batching delay.
         let has_buffered = !pending.is_empty();
         let next = tokio::select! {
             biased;
-            next = stream.next() => next,
-            result = &mut steering, if can_steer => {
-                result?;
-                return Ok(ReceiveOutcome::Steered);
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(25)), if has_buffered => {
+            _ = &mut flush, if has_buffered => {
                 if let Some(first_at) = pending_first_token.take() {
                     let fact = observation.witness.first_token(first_at).await?;
                     emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
@@ -5311,7 +5307,17 @@ async fn receive(
                         .await?;
                     emitted += 1;
                 }
+                if !pending.is_empty() {
+                    flush.as_mut().reset(
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(25),
+                    );
+                }
                 continue;
+            }
+            next = stream.next() => next,
+            result = &mut steering, if can_steer => {
+                result?;
+                return Ok(ReceiveOutcome::Steered);
             }
         };
         let Some(next) = next else { break };
@@ -5403,10 +5409,16 @@ async fn receive(
             }
         }
         if item_acceptance && !private_summary && !finished {
+            let was_empty = pending.is_empty();
             for event in observations {
                 if let RawObservation::Part(record) = event {
                     pending.insert(record.ordinal, record.part.as_ref().clone());
                 }
+            }
+            if was_empty && !pending.is_empty() {
+                flush
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + std::time::Duration::from_millis(25));
             }
             if saw_provider_tool {
                 if let Some(first_at) = pending_first_token.take() {
@@ -5418,6 +5430,11 @@ async fn receive(
                         .part(part, emitted, writer, send, cancellation)
                         .await?;
                     emitted += 1;
+                }
+                if !pending.is_empty() {
+                    flush
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + std::time::Duration::from_millis(25));
                 }
             }
         }
