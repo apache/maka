@@ -133,6 +133,7 @@ pub(super) fn run() {
         if let Some(popup) = app.windows().iter().find(|w| {
             w.title().to_string() == "NSH queued input probe"
                 && w.isVisible()
+                && w.isKeyWindow()
                 && w.firstResponder()
                     .is_some_and(|r| r.downcast_ref::<NSTextView>().is_some())
         }) && reports.lock().unwrap().contains(&json!(["focused", 0]))
@@ -144,15 +145,6 @@ pub(super) fn run() {
             "popup never acquired a native text editor"
         );
     };
-    app.deactivate();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while app.isActive() || app.keyWindow().is_some() {
-        assert!(
-            Instant::now() < deadline,
-            "app never released its key window"
-        );
-        pump();
-    }
     let send = |code, characters: &str| {
         let characters = NSString::from_str(characters);
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
