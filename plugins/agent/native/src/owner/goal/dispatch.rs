@@ -129,7 +129,10 @@ impl Owner {
             errors,
         ))
     }
-    async fn tick_goal(self: &Arc<Self>, mut saved: Saved<BackgroundGrant>) -> Result<(), String> {
+    pub(in crate::owner) async fn tick_goal(
+        self: &Arc<Self>,
+        mut saved: Saved<BackgroundGrant>,
+    ) -> Result<(), String> {
         let session = saved.goal.session_id.clone();
         if let Some(pending) = saved.goal.pending.clone() {
             let (run, managed) = match pending {

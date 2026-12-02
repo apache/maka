@@ -18,6 +18,7 @@
  */
 
 mod controls;
+use super::capture_budget::{GOAL_METER_CHANGED, QueuedBudget};
 use super::*;
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use maka_agent_facts::durable::*;
@@ -336,11 +337,8 @@ impl Owner {
                 return Ok(());
             }
         }
-        if let Trigger::Goal { goal_id } = &original.request.spec.trigger {
-            if goal.is_none() {
-                return Err("agent_goal_admission_source_changed".into());
-            }
-            self.check_goal_background(session, *goal_id).await?;
+        if matches!(original.request.spec.trigger, Trigger::Goal { .. }) && goal.is_none() {
+            return Err("agent_goal_admission_source_changed".into());
         }
         let queue = self
             .durable
@@ -377,10 +375,16 @@ impl Owner {
             ),
             None => None,
         };
-        let guard =
-            self.restore_budget_guard(&entry.request.spec, basis, &entry.request.message_id)?;
         let at = UnixMillis(now() as i64);
         let mut queued = entry.request.clone();
+        let mut contents = Vec::new();
+        let guard = match self
+            .prepare_queued_budget(&mut queued.spec, basis, &queued.message_id, &mut contents)
+            .await?
+        {
+            QueuedBudget::Ready(guard) => guard,
+            QueuedBudget::Limited => return Ok(()),
+        };
         let replacement = match &mut queued.spec.backend {
             BackendSpec::Executor {
                 selection,
@@ -446,7 +450,6 @@ impl Owner {
             } else {
                 queue.revision
             };
-            let mut contents = Vec::new();
             let mut guard = guard;
             use maka_agent_facts::memory::MemoryAdmission;
             if queued.spec.budget_basis.is_none()
@@ -506,6 +509,18 @@ impl Owner {
             for retry in [false, true] {
                 let error = match state.admit(admission.clone()).await {
                     Ok(_) => return Ok(Some(run)),
+                    Err(error)
+                        if matches!(
+                            error.underlying(),
+                            maka_event_log::StoreError::InvalidTransition(reason)
+                                if reason == GOAL_METER_CHANGED
+                        ) =>
+                    {
+                        // An auxiliary write raced the observation. Re-read the
+                        // budget on the next pass, including any newly hit limit.
+                        self.wake_notify.notify_one();
+                        return Ok(None);
+                    }
                     Err(error)
                         if matches!(
                             error.underlying(),

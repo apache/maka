@@ -18,6 +18,7 @@
  */
 
 use super::*;
+use crate::owner::{notifications::BackgroundApproval, scheduler::BackgroundGrant};
 use maka_agent_api::contract::{GoalDetail, GoalView, ScheduledTarget};
 use maka_event_log::{
     StoreError,
@@ -110,18 +111,16 @@ async fn current(rig: &Rig, session: &str) -> TestResult<GoalDetail> {
     view.current.ok_or_else(|| "goal missing".into())
 }
 
-/// Arm a Goal that observes the Rig's current Run as its first iteration.
-async fn arm(
-    owner: &Arc<Owner>,
+async fn model_grant(
+    owner: &Owner,
     driver: &NativeDriver,
     session: &str,
-    observed: RunId,
-) -> TestResult<()> {
+) -> TestResult<BackgroundApproval> {
     let NativeBackend::Model { model, .. } = &driver.backend else {
         unreachable!()
     };
     let config = owner.mutable_session(session).await?.configuration;
-    let grant = super::super::super::notifications::BackgroundApproval {
+    Ok(BackgroundApproval {
         target: ScheduledTarget {
             session_id: session.into(),
             workspace: config.workspace,
@@ -138,7 +137,17 @@ async fn arm(
         thinking_level: None,
         language: Language::EN,
         sandbox_ceiling: None,
-    };
+    })
+}
+
+/// Arm a Goal that observes the Rig's current Run as its first iteration.
+async fn arm(
+    owner: &Arc<Owner>,
+    driver: &NativeDriver,
+    session: &str,
+    observed: RunId,
+) -> TestResult<()> {
+    let grant = model_grant(owner, driver, session).await?;
     let _gate = owner.goals.gate.lock().await;
     owner
         .goals
@@ -148,7 +157,7 @@ async fn arm(
             Arm {
                 operation_id: Uuid::new_v4(),
                 objective: "keep working".into(),
-                grant: crate::owner::scheduler::BackgroundGrant::Model(grant),
+                grant: BackgroundGrant::Model(grant),
                 token_budget: None,
                 start: true,
                 language: Language::EN,
@@ -703,4 +712,239 @@ async fn background_wakeups_and_continuation_preserve_inherited_skill_catalog() 
     }
     assert!(cleanup.is_empty(), "{cleanup:?}");
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_goal_reconciles_usage_before_admission() -> TestResult<()> {
+    for (cap, revised_cap, usage, remaining) in [
+        (None, None, None, Some(None)),
+        (Some(100), None, Some(30), Some(Some(70))),
+        (Some(100), Some(90), Some(30), Some(Some(60))),
+        (Some(100), None, Some(100), None),
+        (Some(100), None, None, None),
+    ] {
+        let mut rig = Rig::new()?;
+        let listener = tokio::net::TcpListener::from_std(rig.model_listener.try_clone()?)?;
+        let server = MockAiBuilder::new()
+            .handler_fn(|_, _| TurnPlan::new().push(TurnEvent::Stall))
+            .start_with_listener(listener)
+            .await?;
+        let outcome = AssertUnwindSafe(tokio::time::timeout(
+            Duration::from_secs(15),
+            queued_goal_case(&mut rig, cap, revised_cap, usage, remaining),
+        ))
+        .catch_unwind()
+        .await;
+        let cleanup = rig.finish().await;
+        server.shutdown().await;
+        assert!(
+            matches!(&outcome, Ok(Ok(Ok(())))),
+            "cap={cap:?}, revised_cap={revised_cap:?}, usage={usage:?}: {outcome:?}"
+        );
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+    }
+    Ok(())
+}
+
+async fn queued_goal_case(
+    rig: &mut Rig,
+    cap: Option<u64>,
+    revised_cap: Option<u64>,
+    usage: Option<u64>,
+    remaining: Option<Option<u64>>,
+) -> TestResult<()> {
+    use maka_agent_facts::{
+        accounting::{AuxiliarySource, ModelEvidence, Outcome},
+        context::ModelPurpose,
+        model::ModelUsage,
+    };
+    use maka_agent_state::{queue::MessageResolution, usage::AuxiliarySpec};
+
+    let session = rig
+        .start_configured(None, |config| config["goals"] = json!(true))
+        .await?;
+    rig.assemble(&session).await?;
+    let owner = rig
+        .captured
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("owner missing")?;
+    let driver = rig.driver.as_ref().ok_or("driver missing")?;
+    let execution = driver.access.execution().clone();
+    let prior_run = execution.run_id;
+    let approval = model_grant(&owner, driver, &session).await?;
+    let binding = approval.accepted_model.binding.clone();
+    rig.append(
+        vec![Fact::RunTerminated {
+            terminal: Terminal::Cancelled,
+            diagnostic: None,
+        }],
+        vec![],
+    )
+    .await?;
+
+    // Freeze the actual dispatch before auxiliary accounting gets another write.
+    let gate = owner.goals.gate.lock().await;
+    owner
+        .goals
+        .repository
+        .arm(
+            &session,
+            Arm {
+                operation_id: Uuid::new_v4(),
+                objective: "keep working".into(),
+                grant: BackgroundGrant::Model(approval),
+                token_budget: cap,
+                start: true,
+                language: Language::EN,
+            },
+            Meter::default(),
+        )
+        .await?;
+    let mut saved = owner
+        .goals
+        .repository
+        .read(&session)
+        .await?
+        .ok_or("Goal missing")?;
+    assert!(saved.goal.reserve()?);
+    let Some(Pending::Dispatch { request }) = &saved.goal.pending else {
+        return Err("Goal did not reserve its dispatch".into());
+    };
+    let message = format!("m_{}", request.operation_id);
+    owner.goals.save(saved).await?;
+    owner
+        .tick_goal(
+            owner
+                .goals
+                .repository
+                .read(&session)
+                .await?
+                .ok_or("Goal missing")?,
+        )
+        .await?;
+
+    let queue = owner.durable.queue();
+    assert!(matches!(
+        queue
+            .resolve_message(session.clone(), message.clone())
+            .await?,
+        MessageResolution::Pending
+    ));
+    let frozen = queue.read(session.clone()).await?.entries.remove(0).request;
+    if revised_cap.is_some() {
+        let mut saved = owner
+            .goals
+            .repository
+            .read(&session)
+            .await?
+            .ok_or("Goal missing")?;
+        saved.goal.arm.token_budget = revised_cap;
+        owner.goals.save(saved).await?;
+    }
+    let (journal, started) = owner.durable.usage().auxiliary(
+        AuxiliarySpec {
+            schema_version: 1,
+            owner: owner.run_owner(),
+            session: session.clone(),
+            source: AuxiliarySource::Agent {
+                execution,
+                operation_id: "late-auxiliary".into(),
+            },
+            accounting: ModelEvidence {
+                model_id: binding.model.clone(),
+                binding,
+                purpose: ModelPurpose::Main,
+                quote: None,
+            },
+            language: Language::EN,
+        },
+        at(),
+    )?;
+    journal.append(started).await?;
+    if let Some(tokens) = usage {
+        journal
+            .append(journal.usage(
+                ModelUsage {
+                    input_tokens: Some(tokens),
+                    output_tokens: Some(0),
+                    ..Default::default()
+                },
+                at(),
+            ))
+            .await?;
+    }
+    journal
+        .append(journal.settlement(Outcome::Aborted, at()))
+        .await?;
+    assert_eq!(
+        owner.goal_meter(&session).await?,
+        Meter {
+            known: usage.unwrap_or(0),
+            missing: if usage.is_some() { 0 } else { 2 },
+        }
+    );
+    let mut changes = owner.durable.subscribe()?;
+    drop(gate);
+
+    loop {
+        changes.borrow_and_update();
+        match (
+            remaining,
+            queue
+                .resolve_message(session.clone(), message.clone())
+                .await?,
+        ) {
+            (Some(tokens), MessageResolution::Delivered { run, shared: false }) => {
+                assert_eq!(
+                    owner.durable.frontier(run).await?.spec.budget.tokens,
+                    tokens
+                );
+                let history = owner
+                    .durable
+                    .session_history(owner.run_owner(), session.clone());
+                let cut = history.capture().await?;
+                let admitted = owner.durable.history(run, 0, 1).await?.remove(0);
+                let sequence = history
+                    .fact_sequence(&cut, run, admitted.id)
+                    .await?
+                    .ok_or("admission missing from session history")?;
+                let sources = history.sources(&cut, sequence, None, 1).await?;
+                assert_eq!(
+                    sources
+                        .sources
+                        .first()
+                        .ok_or("queue source missing")?
+                        .request,
+                    frozen
+                );
+                return Ok(());
+            }
+            (None, MessageResolution::Cancelled) => {
+                let saved = owner
+                    .goals
+                    .repository
+                    .read(&session)
+                    .await?
+                    .ok_or("Goal missing")?;
+                assert_eq!(saved.goal.status, Status::BudgetLimited);
+                if saved.goal.pending.is_none() {
+                    assert_eq!(
+                        owner.durable.latest_run(session.clone()).await?,
+                        Some(prior_run)
+                    );
+                    return Ok(());
+                }
+            }
+            (_, MessageResolution::Pending) => {}
+            (None, MessageResolution::Delivered { .. }) => {
+                return Err("ineligible Goal admitted".into());
+            }
+            (_, state) => {
+                return Err(format!("unexpected original message resolution: {state:?}").into());
+            }
+        }
+        changes.changed().await?;
+    }
 }

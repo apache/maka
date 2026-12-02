@@ -212,6 +212,12 @@ pub struct IterationFailure {
     /// Waiting cannot fix it, for example rejected credentials or an exhausted quota.
     pub needs_user: bool,
 }
+
+pub enum BudgetLimit {
+    Inexact,
+    Exhausted,
+}
+
 impl<A> Goal<A> {
     pub fn keeps_host_awake(&self) -> bool {
         !self.authority_blocked
@@ -355,18 +361,28 @@ impl<A> Goal<A> {
         self.consumed = self.observed_usage(total);
         self.limit_budget();
     }
+    pub fn budget_limited(&mut self, limit: BudgetLimit) {
+        self.status = Status::BudgetLimited;
+        self.note = match limit {
+            BudgetLimit::Inexact => {
+                maka_agent_facts::i18n::goal::budget_incomplete_usage(self.arm.language)
+            }
+            BudgetLimit::Exhausted => {
+                maka_agent_facts::i18n::goal::budget_reached(self.arm.language)
+            }
+        }
+        .into();
+    }
     fn limit_budget(&mut self) {
         if let Some(limit) = self.arm.token_budget
             && self.status == Status::Active
             && (self.consumed.missing > 0 || self.consumed.known >= limit)
         {
-            self.status = Status::BudgetLimited;
-            self.note = if self.consumed.missing > 0 {
-                maka_agent_facts::i18n::goal::budget_incomplete_usage(self.arm.language)
+            self.budget_limited(if self.consumed.missing > 0 {
+                BudgetLimit::Inexact
             } else {
-                maka_agent_facts::i18n::goal::budget_reached(self.arm.language)
-            }
-            .into();
+                BudgetLimit::Exhausted
+            });
         }
     }
 }
