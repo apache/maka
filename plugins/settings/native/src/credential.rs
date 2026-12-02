@@ -289,9 +289,12 @@ async fn enroll(
     };
     let transport = if interactive {
         let network = ticket.network_configuration();
-        let policy =
-            maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-                .map_err(|_| "settings_network_unavailable")?;
+        let policy = maka_network::Policy::capture_from_host_settings(
+            &network.proxy,
+            network.password.as_deref(),
+        )
+        .await
+        .map_err(|_| "settings_network_unavailable")?;
         maka_model::provider_transport(&policy).map_err(|_| "settings_network_unavailable")?
     } else {
         provider::no_network_transport()

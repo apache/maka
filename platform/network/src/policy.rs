@@ -122,17 +122,40 @@ impl Policy {
             return Self::from_settings(settings, password);
         }
         let environment = Environment::capture(|name| std::env::var(name))?;
-        let route = match environment
-            .is_empty()
-            .then(System::capture)
-            .transpose()?
-            .flatten()
-        {
+        let system = if environment.is_empty() {
+            System::capture()?
+        } else {
+            None
+        };
+        Ok(Self::captured(environment, system))
+    }
+
+    /// Capture current Host routing without blocking the async worker on OS discovery.
+    /// Only Linux GNOME system settings can be up to one second old at capture.
+    pub async fn capture_from_host_settings(
+        settings: &NetworkProxy,
+        password: Option<&str>,
+    ) -> Result<Self, Error> {
+        if settings.enabled {
+            return Self::from_settings(settings, password);
+        }
+        let environment = Environment::capture(|name| std::env::var(name))?;
+        let system = if environment.is_empty() {
+            System::capture_async().await?
+        } else {
+            None
+        };
+        Ok(Self::captured(environment, system))
+    }
+
+    fn captured(environment: Environment, system: Option<System>) -> Self {
+        let route = match system {
             Some(system) => Route::System(system),
             None => Route::Environment(environment),
         };
-        Ok(Self(Some(Arc::new(route))))
+        Self(Some(Arc::new(route)))
     }
+
     pub fn from_settings(settings: &NetworkProxy, password: Option<&str>) -> Result<Self, Error> {
         if !settings.enabled {
             return Ok(Self::default());

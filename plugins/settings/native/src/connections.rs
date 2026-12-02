@@ -165,9 +165,12 @@ pub(crate) async fn transcribe(
         return Err("Invalid WAV recording".into());
     }
     let network = &observation.network;
-    let policy =
-        maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-            .map_err(|_| "Invalid network configuration")?;
+    let policy = maka_network::Policy::capture_from_host_settings(
+        &network.proxy,
+        network.password.as_deref(),
+    )
+    .await
+    .map_err(|_| "Invalid network configuration")?;
     let file = reqwest::multipart::Part::bytes(wav)
         .file_name("speech.wav")
         .mime_str("audio/wav")
@@ -238,9 +241,12 @@ pub(crate) async fn usage_limits(
         }
     };
     let network = &observation.network;
-    let policy =
-        maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-            .map_err(|_| "settings_network_unavailable")?;
+    let policy = maka_network::Policy::capture_from_host_settings(
+        &network.proxy,
+        network.password.as_deref(),
+    )
+    .await
+    .map_err(|_| "settings_network_unavailable")?;
     let transport =
         maka_model::provider_transport(&policy).map_err(|_| "settings_network_unavailable")?;
     let cancellation = cancellation.child_token();

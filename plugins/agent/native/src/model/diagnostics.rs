@@ -171,6 +171,7 @@ pub(super) fn model(stage: &'static str, error: &ModelError, connection_id: &str
 pub(super) fn network(stage: &'static str, error: &maka_network::Error, connection_id: &str) {
     let cause = match error {
         maka_network::Error::InvalidProxy => "proxy_invalid",
+        maka_network::Error::ProxyDiscovery(_) => "system_proxy_discovery_failed",
         maka_network::Error::MissingCredentials => "proxy_credentials_missing",
         maka_network::Error::InvalidUpgrade => "network_invalid_upgrade",
         maka_network::Error::InvalidHeaders => "network_invalid_headers",

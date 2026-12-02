@@ -65,6 +65,17 @@ impl System {
         Ok(blocking(platform::capture)?.map(|config| Self(Arc::new(config))))
     }
 
+    pub(super) async fn capture_async() -> Result<Option<Self>, Error> {
+        #[cfg(target_os = "linux")]
+        let config = platform::capture_async().await?;
+        #[cfg(not(target_os = "linux"))]
+        let config = tokio::task::spawn_blocking(platform::capture)
+            .await
+            .map_err(discovery_task_error)??
+            .map(Arc::new);
+        Ok(config.map(Self))
+    }
+
     pub(super) fn proxy_for(&self, scheme: &str, host: &str, port: u16) -> Option<Url> {
         let host = host.trim_matches(['[', ']']);
         if is_loopback(host) {
@@ -79,6 +90,10 @@ impl System {
         // The platform resolvers cache PAC scripts and results themselves.
         blocking(|| platform::resolve(&self.0, &target))
     }
+}
+
+fn discovery_task_error(error: tokio::task::JoinError) -> Error {
+    Error::ProxyDiscovery(std::io::Error::other(error).into())
 }
 
 /// PAC downloads, WPAD discovery and desktop queries may block; keep them off

@@ -51,10 +51,11 @@ impl Managed {
         let closed = store.close().await;
         let configuration = configuration.map_err(|error| error.to_string())?;
         closed.map_err(|error| error.to_string())?;
-        maka_network::Policy::from_host_settings(
+        maka_network::Policy::capture_from_host_settings(
             &configuration.proxy,
             configuration.password.as_deref(),
         )
+        .await
         .map_err(|error| error.to_string())
     }
     fn lock(&self) -> Result<FileLease, String> {

@@ -83,8 +83,12 @@ impl Authority for Access {
                 .network_configuration()
                 .await
                 .map_err(|e| Error::Failed(message(e)))?;
-            maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-                .map_err(|e| Error::Failed(message(e)))
+            maka_network::Policy::capture_from_host_settings(
+                &network.proxy,
+                network.password.as_deref(),
+            )
+            .await
+            .map_err(|e| Error::Failed(message(e)))
         })
     }
     fn check<'a>(

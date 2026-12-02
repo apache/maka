@@ -494,9 +494,12 @@ async fn refresh(
         return Ok(Refreshed::Superseded);
     };
     let network = ticket.network_configuration();
-    let policy =
-        maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-            .map_err(|_| "network_policy")?;
+    let policy = maka_network::Policy::capture_from_host_settings(
+        &network.proxy,
+        network.password.as_deref(),
+    )
+    .await
+    .map_err(|_| "network_policy")?;
     let transport = credentials
         .executor
         .transport(&policy)
