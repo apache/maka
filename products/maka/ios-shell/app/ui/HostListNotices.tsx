@@ -58,6 +58,18 @@ export function HostListNotices(props: {
             ? connection.error
             : undefined;
         };
+        const showOfflineNotice = () => {
+          if (progress()) return false;
+          const connection = state();
+          return (
+            connection.status !== 'connected' &&
+            !(
+              host().mirrored &&
+              connection.status === 'offline' &&
+              connection.autoReconnect !== false
+            )
+          );
+        };
         const syncError = () => {
           const status = sync();
           return status.kind === 'failed' ? status.error : undefined;
@@ -83,17 +95,7 @@ export function HostListNotices(props: {
                 />
               )}
             </If>
-            <If
-              when={
-                !progress() &&
-                state().status !== 'connected' &&
-                !(
-                  host().mirrored &&
-                  state().status === 'offline' &&
-                  state().autoReconnect !== false
-                )
-              }
-            >
+            <If when={showOfflineNotice()}>
               <BannerNotice
                 tone="warning"
                 title={tr('{name} is offline', { name: host().hostName })}
