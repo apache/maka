@@ -35,7 +35,9 @@ const hook = registerHooks({
       : next(specifier, context);
   },
 });
-const { createPermissionSettings, statusLabel } = await import('../app/permissionSettingsState.ts');
+const { createNotificationPermissionRow, createPermissionSettings, statusLabel } = await import(
+  '../app/permissionSettingsState.ts'
+);
 hook.deregister();
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -297,4 +299,116 @@ test('an old guide finishes closing before the same grant opens again', async ()
   );
   owner.deactivate();
   finish();
+});
+
+test('notification settings open calls desktop open without polling or optimistic grant, and falls back on error', async () => {
+  const { owner, client, calls } = setup();
+  let notificationStatus = 'denied';
+  let permissionReads = 0;
+  let requestCalls = 0;
+  const row = createNotificationPermissionRow(owner, {
+    permission: async () => {
+      permissionReads += 1;
+      return notificationStatus;
+    },
+    requestPermission: async () => {
+      requestCalls += 1;
+      return notificationStatus;
+    },
+  });
+
+  owner.activate();
+  await flush();
+  await row.update();
+
+  assert.equal(row.status(), 'denied');
+  assert.equal(row.statusKey(), 'Denied');
+  assert.equal(row.descriptionKey(), 'permissionSettings.notificationsDenied');
+  assert.equal(row.requestable(), false);
+  assert.equal(row.blocked(), true);
+  assert.equal(row.canOpenSettings(), true);
+  assert.equal(row.settingsTone(), 'primary');
+
+  calls.length = 0;
+  await row.openSettings();
+  assert.deepEqual(calls, [['desktop', 'open', 'notifications'], 'desktop', 'host']);
+  assert.equal(row.status(), 'denied');
+  assert.equal(requestCalls, 0);
+  assert.equal(owner.actionError(), '');
+
+  // Ignore unsupported host/request actions for notifications.
+  calls.length = 0;
+  await owner.act('host', 'open', 'notifications');
+  await owner.act('desktop', 'request', 'notifications');
+  assert.deepEqual(calls, []);
+
+  // Re-reading after the user grants notifications in System Settings updates the row.
+  notificationStatus = 'granted';
+  await row.update();
+  assert.equal(permissionReads, 2);
+  assert.equal(row.status(), 'granted');
+  assert.equal(row.statusKey(), 'Allowed');
+  assert.equal(row.descriptionKey(), 'permissionSettings.notificationsPurpose');
+  assert.equal(row.settingsTone(), 'quiet');
+
+  // Opening System Settings failure surfaces the Notifications manual path.
+  client.performPermissionSetting = async () => {
+    throw Error('open failed');
+  };
+  await row.openSettings();
+  assert.equal(owner.actionError(), 'Open System Settings → Notifications.');
+  owner.deactivate();
+});
+
+test('notification row states align button visibility and hide macOS Settings link when unsupported', async () => {
+  const { owner, client, calls } = setup();
+  let current = 'default';
+  let requested = 0;
+  const row = createNotificationPermissionRow(owner, {
+    permission: async () => current,
+    requestPermission: async () => {
+      requested += 1;
+      current = 'denied';
+      return current;
+    },
+  });
+
+  owner.activate();
+  await flush();
+
+  // Default (not requested): primary Allow in slot 1, quiet Settings in slot 2.
+  await row.update();
+  assert.equal(row.requestable(), true);
+  assert.equal(row.blocked(), false);
+  assert.equal(row.canOpenSettings(), true);
+  assert.equal(row.settingsTone(), 'quiet');
+
+  // Pressing Allow invokes Notifications.requestPermission and transitions to denied.
+  await row.update(true);
+  assert.equal(requested, 1);
+  assert.equal(row.status(), 'denied');
+  assert.equal(row.requestable(), false);
+  assert.equal(row.blocked(), true);
+  assert.equal(row.settingsTone(), 'primary');
+
+  // Unavailable on macOS: status text + quiet Settings link.
+  current = 'unavailable';
+  await row.update();
+  assert.equal(row.statusKey(), 'Unavailable');
+  assert.equal(row.requestable(), false);
+  assert.equal(row.canOpenSettings(), true);
+  assert.equal(row.settingsTone(), 'quiet');
+
+  // Non-macOS desktop (supported: false): hide Settings link and ignore openSettings().
+  client.desktopPermissionSettings = async () => ({ supported: false });
+  await owner.refresh();
+  calls.length = 0;
+  for (const state of ['default', 'denied', 'granted', 'unavailable']) {
+    current = state;
+    await row.update();
+    assert.equal(row.canOpenSettings(), false);
+    await row.openSettings();
+  }
+  assert.deepEqual(calls, []);
+  owner.deactivate();
 });
