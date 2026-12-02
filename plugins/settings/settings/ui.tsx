@@ -173,8 +173,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     host,
     operations,
     active('connections'),
-    () => {
-      if (connections.page() !== 'connections') connections.reset();
+    (runtime) => {
+      if (connections.page() === 'connection' && connections.selectedExternal() === runtime)
+        connections.reset();
     },
   );
   const modelsOwner: PageOwner = {
@@ -193,7 +194,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     },
     refresh() {
       connections.refresh();
-      if (connections.page() === 'connections') externalAgents.refresh();
+      externalAgents.refresh();
     },
   };
   const presets = createPresetSettings(host, operations, restored?.presets);
@@ -248,9 +249,12 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       else if (original.endpoint === 'agent' && original.method === 'selectWorkspace')
         configurationWorkspace.recovered(value);
       else if (original.endpoint === 'management') {
-        if (original.method === 'configureBatch') await host.refresh();
-        plugins.reset();
-        externalAgents.reset();
+        if (original.method === 'configureBatch')
+          void externalAgents.refreshDeployment().then(() => plugins.reset());
+        else {
+          plugins.reset();
+          externalAgents.reset();
+        }
       } else if (original.method === 'updateAssistantPreferences') general.reset();
       else if (original.method === 'updateNetwork') network.reset();
       else {

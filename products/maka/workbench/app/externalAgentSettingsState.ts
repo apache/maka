@@ -38,15 +38,20 @@ type Target = {
   runtimes: AgentExternalAgents['runtimes'];
 };
 type Basis = { source: DeploymentRef; target: Target };
+type Binding = { kind: 'current' | 'refreshing' } | { kind: 'failed'; message: string };
 class BasisMismatchError extends UiError {}
 export type ExternalAgentAction = { view: number };
 export function createExternalAgentSettings(
   host: Host,
   operations: SettingsOperations,
   active: () => boolean,
-  onEnabled?: () => void,
+  onEnabled?: (runtime: string) => void,
 ) {
-  const basis = signal<Basis | null>(null);
+  const configuration = signal<{ basis: Basis; current: boolean } | null>(null);
+  const basis = () => {
+    const observed = configuration();
+    return observed?.current ? observed.basis : null;
+  };
   const catalog = signal<AgentExternalAgents | null>(null);
   const confirmation = signal<{
     basis: Basis;
@@ -54,8 +59,14 @@ export function createExternalAgentSettings(
     name: string;
     acknowledged: boolean;
   } | null>(null);
-  const failure = signal<string | null>(null);
-  const loading = signal(false);
+  const binding = signal<Binding>({ kind: 'current' });
+  const readFailure = signal<string | null>(null);
+  const reading = signal(false);
+  const failure = () => {
+    const state = binding();
+    return state.kind === 'failed' ? state.message : readFailure();
+  };
+  const loading = () => reading() || binding().kind === 'refreshing';
   const checking = signal(false);
   let alive = true;
   const view = signal(0);
@@ -68,7 +79,7 @@ export function createExternalAgentSettings(
   const current = (request: ExternalAgentAction) => alive && active() && request.view === view();
   const busy = () =>
     operations.busy() || !operations.pendingKnown() || operations.pending().length > 0;
-  const disabled = () => (loading() && !basis()) || busy();
+  const disabled = () => !basis() || busy();
   const source = async () => (await host.query('management', 'read', {})).source.reference;
   const observeBasis = async (): Promise<Basis> => {
     const before = await source();
@@ -98,34 +109,37 @@ export function createExternalAgentSettings(
   };
   const clearView = () => {
     view.set(view() + 1);
-    basis.set(null);
+    const observed = configuration();
+    if (observed?.current) configuration.set({ basis: observed.basis, current: false });
     confirmation.set(null);
     catalog.set(null);
   };
   const invalidate = () => {
     read += 1;
-    loading.set(false);
+    reading.set(false);
     checking.set(false);
     clearView();
   };
-  const load = async (forceRefresh = false, retried = false): Promise<void> => {
-    if (!alive || !active()) return;
-    if (!forceRefresh && !retried && (loading() || checking())) return;
+  const load = async (forceRefresh = false, retried = false): Promise<boolean> => {
+    if (!alive || !active() || binding().kind !== 'current') return false;
+    if (!forceRefresh && !retried && (loading() || checking())) return false;
     const generation = ++read;
     const hasBasis = basis() !== null;
     if (!hasBasis) {
-      loading.set(true);
+      reading.set(true);
       view.set(view() + 1);
     }
-    failure.set(null);
+    readFailure.set(null);
     confirmation.set(null);
     try {
       const next = await observeBasis();
-      if (!alive || !active() || generation !== read) return;
+      if (!alive || !active() || generation !== read) return false;
       const hasEnabled = next.target.runtimes.some((runtime) => runtime.enabled);
       batch(() => {
-        basis.set(next);
-        loading.set(false);
+        const previous = basis();
+        configuration.set({ basis: next, current: true });
+        if (!previous || !sameValue(previous.source, next.source)) catalog.set(null);
+        reading.set(false);
         if (!hasEnabled) {
           catalog.set(null);
           checking.set(false);
@@ -133,59 +147,95 @@ export function createExternalAgentSettings(
           checking.set(true);
         }
       });
-      if (!hasEnabled) return;
+      if (!hasEnabled) return true;
       const status = await host.query(
         'agent',
         'externalAgents',
         forceRefresh ? { refresh: true } : {},
       );
-      if (!alive || !active() || generation !== read) return;
+      if (!alive || !active() || generation !== read) return false;
       const latest = await source();
-      if (!alive || !active() || generation !== read) return;
+      if (!alive || !active() || generation !== read) return false;
       if (!sameValue(next.source, latest)) {
         if (!retried) {
           checking.set(false);
-          await load(forceRefresh, true);
-          return;
+          return await load(forceRefresh, true);
         }
         throw new BasisMismatchError(
           'These settings changed elsewhere. Reload before saving again.',
         );
       }
       catalog.set(status);
+      return true;
     } catch (error) {
       if (alive && active() && generation === read) {
         if (error instanceof BasisMismatchError) clearView();
-        failure.set(errorMessage(error));
+        readFailure.set(errorMessage(error));
       }
+      return false;
     } finally {
       if (alive && generation === read) {
-        loading.set(false);
+        reading.set(false);
         checking.set(false);
       }
     }
   };
-  const verify = async (original: Basis, request: ExternalAgentAction) => {
-    let observed: Basis;
+  // The journal owns the write. Rebinding and probing observe its result; neither
+  // is part of settling the original mutation or depends on a mounted page.
+  const refreshDeployment = async (enabledRuntime?: string) => {
+    if (!alive || binding().kind === 'refreshing') return;
+    batch(() => {
+      binding.set({ kind: 'refreshing' });
+      readFailure.set(null);
+      invalidate();
+    });
     try {
-      observed = await observeBasis();
+      await host.refresh();
+    } catch (error) {
+      if (alive) binding.set({ kind: 'failed', message: errorMessage(error) });
+      return;
+    }
+    if (!alive) return;
+    for (const runtime of runtimeOptions()) {
+      if (runtime.usageLimits && isExternalUsageRuntime(runtime.id))
+        invalidateUsageLimits(host, { kind: 'external', runtime: runtime.id });
+    }
+    let loaded: Promise<boolean> | undefined;
+    batch(() => {
+      binding.set({ kind: 'current' });
+      loaded = load();
+    });
+    if (enabledRuntime && loaded && (await loaded) && alive && active()) {
+      const runtimeStatus = statuses().find((item) => item.id === enabledRuntime);
+      const installation = runtimeStatus?.installation.kind;
+      if (
+        installation !== 'not_found' &&
+        installation !== 'unsupported' &&
+        installation !== 'error'
+      )
+        onEnabled?.(enabledRuntime);
+    }
+  };
+  const failBasis = (error: BasisMismatchError) =>
+    batch(() => {
+      invalidate();
+      readFailure.set(error.message);
+    });
+  const changed = () =>
+    new BasisMismatchError('These settings changed elsewhere. Reload before saving again.');
+  const verify = async (original: Basis, request: ExternalAgentAction) => {
+    try {
+      const observed = await observeBasis();
+      if (!current(request)) return false;
+      if (!sameValue(original, observed)) throw changed();
+      return true;
     } catch (error) {
       if (!current(request)) return false;
-      if (error instanceof BasisMismatchError) invalidate();
-      throw error;
+      if (!(error instanceof BasisMismatchError)) throw error;
+      failBasis(error);
+      return false;
     }
-    if (!current(request)) return false;
-    if (!sameValue(original, observed)) {
-      invalidate();
-      throw new UiError('These settings changed elsewhere. Reload before saving again.');
-    }
-    return true;
   };
-  const run = (operation: () => Promise<void>) =>
-    operations.run(async () => {
-      failure.set(null);
-      await operation();
-    });
   const save = (request: ExternalAgentAction, runtime: string, enabled: boolean) => {
     if (!current(request) || disabled()) return;
     const original = enabled ? confirmation()?.basis : basis();
@@ -196,7 +246,7 @@ export function createExternalAgentSettings(
     )
       return;
     if (!original.target.runtimes.some((item) => item.id === runtime)) return;
-    return run(async () => {
+    return operations.run(async () => {
       if (!(await verify(original, request))) return;
       const { instance, configured } = original.target;
       const changes: SettingChange[] = [];
@@ -219,18 +269,13 @@ export function createExternalAgentSettings(
       );
       if (result.status !== 'committed') {
         if (result.status === 'conflict') {
-          invalidate();
-          throw new UiError('These settings changed elsewhere. Reload before saving again.');
+          failBasis(changed());
+          return;
         }
         if (result.diagnostic) throw new UiError('Error: {detail}', { detail: result.diagnostic });
         throw new UiError('The Host rejected this service change. Reload and review it.');
       }
-      invalidate();
-      await host.refresh();
-      if (isExternalUsageRuntime(runtime))
-        invalidateUsageLimits(host, { kind: 'external', runtime });
-      await load();
-      if (enabled) onEnabled?.();
+      void refreshDeployment(enabled ? runtime : undefined);
     });
   };
   const requestEnable = (request: ExternalAgentAction & { runtime: string }) => {
@@ -250,17 +295,23 @@ export function createExternalAgentSettings(
     confirmation.set({ ...confirmation()!, acknowledged: request.value });
   };
   const cancel = (request: ExternalAgentAction) => {
-    if (!current(request) || disabled()) return;
+    if (!current(request) || disabled() || !confirmation()) return;
     view.set(view() + 1);
     confirmation.set(null);
   };
   const runtimes = (): AgentExternalAgents['runtimes'] => basis()?.target.runtimes ?? [];
+  // The editor can still switch methods while the last configuration is not writable.
+  const runtimeOptions = () => configuration()?.basis.target.runtimes ?? [];
   const statuses = (): AgentExternalRuntime[] => {
     const state = catalog()?.state;
     return state?.kind === 'ready' ? state.runtimes : [];
   };
   const reload = (request: ExternalAgentAction) => {
-    if (!current(request) || busy()) return;
+    if (!current(request) || loading() || busy()) return;
+    if (binding().kind === 'failed') {
+      void refreshDeployment();
+      return;
+    }
     for (const runtime of runtimes()) {
       if (runtime.enabled && runtime.usageLimits && isExternalUsageRuntime(runtime.id)) {
         invalidateUsageLimits(host, { kind: 'external', runtime: runtime.id });
@@ -268,20 +319,19 @@ export function createExternalAgentSettings(
     }
     void load(true);
   };
-  const reloadConflict = (request: ExternalAgentAction) => {
-    if (!current(request) || busy()) return;
-    operations.error.set('');
-    void load(true);
-  };
   const deactivate = () => {
     read += 1;
-    loading.set(false);
+    reading.set(false);
     checking.set(false);
     confirmation.set(null);
     view.set(view() + 1);
   };
   const reset = () => {
     invalidate();
+    if (binding().kind === 'failed') {
+      if (active()) void refreshDeployment();
+      return;
+    }
     if (active()) void load(false);
   };
   return {
@@ -293,15 +343,17 @@ export function createExternalAgentSettings(
     loading,
     checking,
     disabled,
+    writeBlocked: busy,
     action,
     runtimes,
+    runtimeOptions,
     requestEnable,
     acknowledge,
     cancel,
     reload,
-    reloadConflict,
+    refreshDeployment,
     refresh() {
-      if (!confirmation() && !busy()) void load(false);
+      if (!confirmation()) void load(false);
     },
     enable: (request: ExternalAgentAction) => save(request, confirmation()?.runtime ?? '', true),
     disable: (request: ExternalAgentAction & { runtime: string }) =>

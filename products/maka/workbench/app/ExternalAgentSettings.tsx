@@ -171,11 +171,12 @@ export function ExternalAgentSection(props: {
       <If when={unavailable()}>
         <SettingsProblem
           message={unavailable()!}
-          retry={inputAction(owner.reload, owner.action())}
+          retry={
+            owner.loading() || owner.writeBlocked()
+              ? undefined
+              : inputAction(owner.reload, owner.action())
+          }
         />
-      </If>
-      <If when={!owner.loading() && !owner.basis() && !unavailable()}>
-        <SettingsProblem retry={inputAction(owner.reloadConflict, owner.action())} />
       </If>
     </>
   );

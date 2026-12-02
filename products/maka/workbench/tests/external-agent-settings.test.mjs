@@ -25,6 +25,10 @@ const appRoot = new URL('../app/', import.meta.url);
 const native = {
   nsh: `export const signal = initial => { let value = initial; const read = () => value; read.set = next => { value = next; }; return read; };
 export const cleanup = () => {};
+export const computed = fn => fn;
+export const browser = {};
+export const openUrl = async () => {};
+export const Clipboard = {};
 export const batch = fn => fn();`,
   locale: `export const tr = (key, values) => values ? key.replace(/\\{(\\w+)\\}/g, (_, name) => values[name]) : key;`,
 };
@@ -63,6 +67,8 @@ const { createExternalAgentSettings } = await import(
 const { peekUsageLimits, watchUsageLimits } = await import(
   new URL('usageLimitsReading.ts', appRoot)
 );
+const { createSettingsOperations } = await import(new URL('settingsOperations.ts', appRoot));
+const { createModelSettings } = await import(new URL('settings.ts', appRoot));
 hooks.deregister();
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -122,6 +128,233 @@ function createOperations(onMutate) {
     mutate: onMutate ?? (async () => ({ status: 'committed' })),
   };
 }
+
+const returned = (value) => ({
+  receipt: {
+    kind: 'recorded',
+    outcome: { kind: 'returned', result: { kind: 'success', value } },
+  },
+});
+
+test('missing agy: going Back waits for the write receipt, not Host refresh or Retry', async () => {
+  const id = 'antigravity';
+  const name = 'Antigravity';
+  let enabled = false;
+  let releaseMutation;
+  let finishRefresh;
+  let writes = 0;
+  let refreshes = 0;
+  const runtime = { id, name };
+  const identity = {
+    packageId: 'maka.providers',
+    entryId: 'maka.providers',
+    scope: 'profile',
+    name: 'google',
+  };
+  const status = () => ({
+    target,
+    configured: true,
+    runtimes: [{ ...runtime, enabled, usageLimits: false }],
+    state: {
+      kind: 'ready',
+      runtimes: enabled
+        ? [
+            {
+              ...runtime,
+              installation: { kind: 'not_found' },
+              authentication: { kind: 'unknown' },
+              models: { kind: 'unavailable' },
+            },
+          ]
+        : [],
+    },
+  });
+  const host = {
+    pendingSettings: async () => [],
+    settingsMutation: async (_, method, input) => {
+      assert.equal(method, 'configureBatch');
+      assert.deepEqual(input.edits[0].changes, [
+        { path: ['external', 'runtimes', id], value: { kind: 'boolean', value: true } },
+      ]);
+      writes++;
+      await new Promise((resolve) => {
+        releaseMutation = resolve;
+      });
+      enabled = true;
+      return { reply: returned({ status: 'committed' }) };
+    },
+    query: async (endpoint, method, input) => {
+      if (endpoint === 'management' && method === 'read')
+        return { source: { reference: makeDeploymentRef(enabled ? 4 : 3) } };
+      if (endpoint === 'agent' && method === 'externalAgents')
+        return input.inspect ? { ...status(), state: { kind: 'enabled' } } : status();
+      if (endpoint === 'authentication' && method === 'provider')
+        return {
+          identity: input,
+          descriptor: {
+            label: 'API provider',
+            authentication: [{ id: 'api-key', interactive: false, label: 'API key' }],
+            configurationDefaults: {},
+            configurationSchema: { properties: {} },
+          },
+        };
+      if (method === 'providers') return { providers: [], next: null };
+      if (method === 'connections')
+        return { kind: 'page', connections: [], revision: 1, next: null, defaultTarget: null };
+      if (method === 'models')
+        return {
+          kind: 'ready',
+          revision: 1,
+          choices: [],
+          defaultModel: { kind: 'none' },
+          next: null,
+        };
+      throw new Error(`Unexpected query ${endpoint}.${method}`);
+    },
+    refresh: () => {
+      refreshes++;
+      return new Promise((resolve, reject) => {
+        finishRefresh = { resolve, reject };
+      });
+    },
+  };
+
+  const enabledCallbacks = [];
+  const operations = createSettingsOperations(host);
+  const owner = createExternalAgentSettings(
+    host,
+    operations,
+    () => true,
+    (rt) => enabledCallbacks.push(rt),
+  );
+  const models = createModelSettings(host, operations, () => true);
+  owner.activate();
+  await flush();
+  models.newConnection();
+  await flush();
+  await models.chooseProvider(identity, 'providers', id);
+  assert.equal(models.page(), 'connection');
+  assert.equal(models.selectedExternal(), id);
+
+  owner.requestEnable({ ...owner.action(), runtime: id });
+  owner.acknowledge({ ...owner.action(), value: true });
+  const write = owner.enable(owner.action());
+  await flush();
+  assert.ok(releaseMutation);
+  assert.equal(operations.navigationBusy(), true);
+  models.back();
+  assert.equal(models.page(), 'connection', 'do not leave mid-write');
+
+  releaseMutation();
+  await write;
+  assert.ok(finishRefresh);
+  assert.equal(operations.error(), '');
+  assert.deepEqual(operations.pending(), []);
+  assert.equal(operations.busy(), false, 'Host refresh is not part of write settlement');
+  assert.equal(owner.loading(), true, 'no anonymous Retry while binding adoption is in flight');
+  assert.equal(owner.failure(), null);
+  models.back();
+  assert.equal(models.page(), 'providers', 'Back returns to Add connection while refresh is hung');
+
+  finishRefresh.reject(new Error('Could not adopt Host binding'));
+  await flush();
+  assert.match(owner.failure(), /Could not adopt Host binding/);
+  assert.equal(owner.disabled(), true, 'a failed refresh cannot make the old basis writable');
+  owner.reload(owner.action());
+  assert.equal(refreshes, 2);
+  finishRefresh.resolve();
+  await flush();
+  assert.equal(owner.failure(), null);
+  assert.equal(owner.runtimes().find((item) => item.id === id)?.enabled, true);
+  assert.equal(owner.status(id)?.installation.kind, 'not_found');
+  assert.equal(writes, 1, 'Retry observes the commit without replaying it');
+  assert.deepEqual(enabledCallbacks, []);
+});
+
+test('enabling an external runtime invokes onEnabled only when installation did not fail', async () => {
+  const runCase = async (installationKind) => {
+    let revision = 3;
+    let enabled = false;
+    const host = {
+      pendingSettings: async () => [],
+      settingsMutation: async (_, method, input) => {
+        assert.equal(method, 'configureBatch');
+        assert.deepEqual(input.edits[0].changes, [
+          {
+            path: ['external', 'runtimes', 'antigravity'],
+            value: { kind: 'boolean', value: true },
+          },
+        ]);
+        revision = 4;
+        enabled = true;
+        return { reply: returned({ status: 'committed' }) };
+      },
+      query: async (endpoint, method, input) => {
+        if (endpoint === 'management' && method === 'read')
+          return { source: { reference: makeDeploymentRef(revision) } };
+        if (endpoint === 'agent' && method === 'externalAgents') {
+          if (input.inspect) {
+            return {
+              target,
+              configured: true,
+              runtimes: makeRuntimes(enabled),
+              state: { kind: 'enabled' },
+            };
+          }
+          if (installationKind === 'available') return readyStatus(enabled, 5);
+          return {
+            target,
+            configured: true,
+            runtimes: makeRuntimes(enabled),
+            state: {
+              kind: 'ready',
+              runtimes: enabled
+                ? [
+                    {
+                      id: 'antigravity',
+                      name: 'Antigravity',
+                      installation: { kind: 'not_found' },
+                      authentication: { kind: 'unknown' },
+                      models: { kind: 'unavailable' },
+                    },
+                  ]
+                : [],
+            },
+          };
+        }
+        throw new Error(`Unexpected query ${endpoint}.${method}`);
+      },
+      refresh: async () => {},
+    };
+
+    const enabledCallbacks = [];
+    const operations = createSettingsOperations(host);
+    const owner = createExternalAgentSettings(
+      host,
+      operations,
+      () => true,
+      (runtime) => enabledCallbacks.push(runtime),
+    );
+    owner.activate();
+    await flush();
+    await flush();
+
+    owner.requestEnable({ ...owner.action(), runtime: 'antigravity' });
+    owner.acknowledge({ ...owner.action(), value: true });
+    await owner.enable(owner.action());
+    await flush();
+    await flush();
+    return { owner, enabledCallbacks };
+  };
+
+  const missing = await runCase('not_found');
+  assert.equal(missing.owner.status('antigravity')?.installation.kind, 'not_found');
+  assert.deepEqual(missing.enabledCallbacks, []);
+
+  const ready = await runCase('available');
+  assert.equal(ready.owner.status('antigravity')?.installation.kind, 'available');
+  assert.deepEqual(ready.enabledCallbacks, ['antigravity']);
+});
 
 test('disabling a runtime during a slow status probe keeps controls visible with committed state', async () => {
   let revision = 3;
