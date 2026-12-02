@@ -3251,7 +3251,6 @@
   "appIcon.help.hazard": "黑底黄标，这组里对比最高",
   "appIcon.help.forest": "雪顶山峰，苍绿底",
   "appIcon.title": "应用图标",
-  "appIcon.description": "选择在 Dock 中显示的 Maka 图标。",
   "appIcon.split": "浅色和深色用不同图标",
   "appIcon.import": "导入图片…",
   "appIcon.importHelp": "支持 PNG 和 JPEG。方形图片效果最佳。",

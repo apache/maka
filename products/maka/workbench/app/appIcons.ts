@@ -60,9 +60,16 @@ function createAppIcons() {
   }
   async function apply(value: Choices) {
     const id = value[mode] ?? value.light;
-    if (applied !== id) {
+    if (applied === id) return;
+    try {
       await host.applyAppIcon({ id });
       applied = id;
+    } catch (error) {
+      if (!id.startsWith('custom:') || id === defaults.light) throw error;
+      if (applied !== defaults.light) {
+        await host.applyAppIcon({ id: defaults.light });
+        applied = defaults.light;
+      }
     }
   }
   async function save(next: Choices) {

@@ -33,6 +33,8 @@ const BUILT_INS: &[(&str, &[u8], &[u8])] = &[];
 #[cfg(target_os = "macos")]
 const BUILT_INS: &[(&str, &[u8], &[u8])] = include!(concat!(env!("OUT_DIR"), "/app-icons.rs"));
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(any(target_os = "macos", test))]
+const FALLBACK_ID: &str = "sky";
 
 #[derive(Clone, JsObject)]
 pub struct Preview {
@@ -194,6 +196,47 @@ pub fn remove(dir: &Path, id: &str) -> Result<(), Error> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn fallback_png<'a>(
+    built_ins: &[(&str, &'a [u8], &'a [u8])],
+) -> Result<std::borrow::Cow<'a, [u8]>, Error> {
+    built_ins
+        .iter()
+        .find(|(name, _, _)| *name == FALLBACK_ID)
+        .map(|(_, png, _)| std::borrow::Cow::Borrowed(*png))
+        .ok_or_else(|| format!("Missing built-in app icon {FALLBACK_ID}").into())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_dock_png<'a>(
+    built_ins: &[(&str, &'a [u8], &'a [u8])],
+    dir: &Path,
+    id: &str,
+) -> Result<std::borrow::Cow<'a, [u8]>, Error> {
+    if let Some((_, png, _)) = built_ins.iter().find(|(name, _, _)| *name == id) {
+        return Ok(std::borrow::Cow::Borrowed(*png));
+    }
+    match custom_path(dir, id) {
+        Ok(path) => match read_capped(&path).and_then(|bytes| {
+            decode(&bytes)?;
+            Ok(bytes)
+        }) {
+            Ok(bytes) => Ok(std::borrow::Cow::Owned(bytes)),
+            Err(error) => {
+                eprintln!(
+                    "maka-workbench: falling back to {FALLBACK_ID} for app icon {id}: {error}"
+                );
+                fallback_png(built_ins)
+            }
+        },
+        Err(error) if id.starts_with("custom:") => Err(error),
+        Err(_) => {
+            eprintln!("maka-workbench: falling back to {FALLBACK_ID} for unknown app icon {id}");
+            fallback_png(built_ins)
+        }
+    }
+}
+
 pub async fn apply(
     this: Instance<ApplicationHost>,
     data_dir: Option<PathBuf>,
@@ -208,12 +251,12 @@ pub async fn apply(
 
         let png = match BUILT_INS.iter().find(|(name, _, _)| *name == id) {
             Some((_, png, _)) => Cow::Borrowed(*png),
-            None => Cow::Owned(
+            None => {
                 run(this, data_dir, move |dir| {
-                    read_capped(&custom_path(&dir, &id)?)
+                    resolve_dock_png(BUILT_INS, &dir, &id)
                 })
-                .await?,
-            ),
+                .await?
+            }
         };
         run_on_main_thread(move || {
             let main = MainThreadMarker::new().ok_or("Dock icon requires the main thread")?;
@@ -318,6 +361,57 @@ mod tests {
     }
 
     #[test]
+    fn falls_back_to_sky_for_missing_corrupt_or_unknown_icons() -> Result<(), Error> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("app-icons");
+        fs::create_dir(&dir)?;
+        let built_ins: &[(&str, &[u8], &[u8])] = &[
+            ("sky", b"sky-png", b"sky-thumb"),
+            ("ink", b"ink-png", b"ink-thumb"),
+        ];
+        assert_eq!(
+            resolve_dock_png(built_ins, &dir, "ink")?.as_ref(),
+            b"ink-png"
+        );
+
+        let valid_id = "custom:00112233445566778899aabbccddeeff";
+        let valid_path = custom_path(&dir, valid_id)?;
+        RgbImage::new(128, 128).save_with_format(&valid_path, ImageFormat::Png)?;
+        let valid_bytes = fs::read(&valid_path)?;
+        assert_eq!(
+            resolve_dock_png(built_ins, &dir, valid_id)?.as_ref(),
+            valid_bytes.as_slice()
+        );
+
+        let missing_id = "custom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(
+            resolve_dock_png(built_ins, &dir, missing_id)?.as_ref(),
+            b"sky-png"
+        );
+
+        let corrupt_id = "custom:00000000000000000000000000000000";
+        fs::write(custom_path(&dir, corrupt_id)?, b"corrupt")?;
+        assert_eq!(
+            resolve_dock_png(built_ins, &dir, corrupt_id)?.as_ref(),
+            b"sky-png"
+        );
+
+        let oversized_id = "custom:ffffffffffffffffffffffffffffffff";
+        fs::File::create(custom_path(&dir, oversized_id)?)?.set_len(MAX_BYTES + 1)?;
+        assert_eq!(
+            resolve_dock_png(built_ins, &dir, oversized_id)?.as_ref(),
+            b"sky-png"
+        );
+
+        assert_eq!(
+            resolve_dock_png(built_ins, &dir, "retired-preset")?.as_ref(),
+            b"sky-png"
+        );
+        assert!(resolve_dock_png(built_ins, &dir, "custom:../input").is_err());
+        Ok(())
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn ships_the_official_dock_catalog_with_thumbnails() -> Result<(), Error> {
         let tmp = tempfile::tempdir()?;
@@ -328,6 +422,20 @@ mod tests {
             assert_eq!(image::load_from_memory(art)?.dimensions(), (1024, 1024));
             assert_eq!(image::load_from_memory(thumb)?.dimensions(), (96, 96));
         }
+        let sky = BUILT_INS
+            .iter()
+            .find(|(id, _, _)| *id == FALLBACK_ID)
+            .map(|(_, art, _)| *art)
+            .unwrap();
+        assert_eq!(
+            resolve_dock_png(
+                BUILT_INS,
+                &tmp.path().join("empty"),
+                "custom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )?
+            .as_ref(),
+            sky
+        );
         Ok(())
     }
 }

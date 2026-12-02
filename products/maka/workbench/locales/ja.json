@@ -3251,7 +3251,6 @@
   "appIcon.help.hazard": "黒地に黄色で、シリーズで最も鮮明なコントラスト",
   "appIcon.help.forest": "緑で描いた雪山",
   "appIcon.title": "アプリアイコン",
-  "appIcon.description": "Dock に表示する Maka のアイコンを選びます。",
   "appIcon.split": "ダークモードで別のアイコンを使う",
   "appIcon.import": "画像を読み込む…",
   "appIcon.importHelp": "PNG または JPEG を選んでください。正方形の画像がおすすめです。",

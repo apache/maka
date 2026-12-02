@@ -158,3 +158,22 @@ test('a startup failure is visible in settings and a later selection clears it',
   await icons.choose('light', 'forest');
   assert.equal(icons.problem(), '');
 });
+
+test('missing custom icon falls back to sky across startup, mode switches, and split toggle', async (t) => {
+  const { icons, fixture, events } = await setup(t, JSON.stringify({ light: 'custom:missing' }));
+  fixture.applyAppIcon = async ({ id }) => {
+    if (id === 'custom:missing') throw Error('No such file or directory');
+    events.push(['apply', id]);
+  };
+  await icons.follow('light');
+  assert.equal(icons.problem(), '');
+  await icons.split(true);
+  assert.equal(icons.problem(), '');
+  assert.deepEqual(icons.choices(), { light: 'custom:missing', dark: 'ink' });
+  await icons.follow('dark');
+  await icons.follow('light');
+  assert.deepEqual(
+    events.filter(([kind]) => kind === 'apply').map(([, id]) => id),
+    ['sky', 'ink', 'sky'],
+  );
+});

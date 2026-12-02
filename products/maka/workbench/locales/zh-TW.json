@@ -3251,7 +3251,6 @@
   "appIcon.help.hazard": "黑底黃色標誌，是本組對比最高的款式",
   "appIcon.help.forest": "綠色背景上的雪頂山峰",
   "appIcon.title": "應用程式圖示",
-  "appIcon.description": "選擇在 Dock 中顯示的 Maka 圖示。",
   "appIcon.split": "淺色與深色使用不同圖示",
   "appIcon.import": "匯入圖片…",
   "appIcon.importHelp": "支援 PNG 和 JPEG。方形圖片效果最佳。",

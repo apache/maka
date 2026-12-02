@@ -362,10 +362,22 @@ export const suites = {
   },
   'macos-desktop': {
     workspace: 'root',
-    packages: ['maka-desktop-shell'],
-    cargoArgs: ['--locked', '-p', 'maka-desktop-shell'],
-    targetArgs: ['--bin', 'maka-desktop-shell', '--test', 'open_directly'],
-    filter: 'package(=maka-desktop-shell)',
+    packages: ['maka-desktop-shell', 'maka-workbench'],
+    cargoArgs: [
+      '--locked',
+      '-p',
+      'maka-desktop-shell',
+      '-p',
+      'maka-workbench',
+      '--lib',
+      '--bin',
+      'maka-desktop-shell',
+      '--test',
+      'open_directly',
+    ],
+    targetArgs: ['--lib', '--bin', 'maka-desktop-shell', '--test', 'open_directly'],
+    filter:
+      'package(=maka-desktop-shell) | (package(=maka-workbench) & test(~bindings::app_icons::tests::))',
     extraInputs: [...productInputs, 'products/maka/cli/src/application/command_line.rs'],
   },
   'windows-desktop': {

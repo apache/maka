@@ -3251,7 +3251,6 @@
   "appIcon.help.hazard": "Amarillo sobre negro para el mayor contraste de la colección",
   "appIcon.help.forest": "Un pico nevado en tonos verdes",
   "appIcon.title": "Icono de la aplicación",
-  "appIcon.description": "Elige el icono de Maka que aparecerá en el Dock.",
   "appIcon.split": "Usar otro icono en modo oscuro",
   "appIcon.import": "Importar imagen…",
   "appIcon.importHelp": "Elige una imagen PNG o JPEG. Las imágenes cuadradas quedan mejor.",

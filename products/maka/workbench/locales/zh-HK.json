@@ -486,7 +486,6 @@
   "appIcon.help.mono-white": "純黑底配白色標誌",
   "appIcon.help.hazard": "黑底配黃色標誌，是整組中對比最高的款式",
   "appIcon.help.forest": "綠色調的雪峰",
-  "appIcon.description": "選擇在 Dock 顯示的 Maka 圖示。",
   "appIcon.split": "在深色模式使用另一個圖示",
   "appIcon.importHelp": "請選擇 PNG 或 JPEG 圖片，正方形圖片效果最佳。",
   "appIcon.label.custom": "已匯入的圖示",

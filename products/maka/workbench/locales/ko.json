@@ -3251,7 +3251,6 @@
   "appIcon.help.hazard": "검은 바탕에 노란색으로 이 모음에서 대비가 가장 뚜렷합니다",
   "appIcon.help.forest": "초록빛으로 그린 눈 덮인 봉우리",
   "appIcon.title": "앱 아이콘",
-  "appIcon.description": "Dock에 표시할 Maka 아이콘을 선택하세요.",
   "appIcon.split": "다크 모드에서 다른 아이콘 사용",
   "appIcon.import": "이미지 가져오기…",
   "appIcon.importHelp": "PNG 또는 JPEG 이미지를 선택하세요. 정사각형 이미지가 가장 잘 어울립니다.",

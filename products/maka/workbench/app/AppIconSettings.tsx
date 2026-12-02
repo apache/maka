@@ -55,7 +55,7 @@ function groupIcons(options: Preview[]) {
 
 export function AppIconSettings() {
   const groups = signal<ReturnType<typeof groupIcons>>([]);
-  const target = signal<IconMode>('light');
+  const target = signal<IconMode>(colorScheme() === 'dark' ? 'dark' : 'light');
   const split = () => appIcons.choices().dark !== undefined;
   const selected = () => appIcons.choices()[split() ? target() : 'light'];
   const busy = signal(false);
@@ -116,6 +116,7 @@ export function AppIconSettings() {
         </If>
         <SettingsRow
           label={tr('appIcon.import')}
+          description={tr('appIcon.importHelp')}
           disabled={busy()}
           onPress={importIcon}
           trailing={<Icon name="plus" size={16} color={C.secondary} />}

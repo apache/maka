@@ -3251,7 +3251,6 @@
   "appIcon.help.hazard": "Yellow on black, the highest contrast in the set",
   "appIcon.help.forest": "A snow-capped peak in green",
   "appIcon.title": "App icon",
-  "appIcon.description": "Choose the Maka icon shown in your Dock.",
   "appIcon.split": "Use a different icon in dark mode",
   "appIcon.import": "Import image…",
   "appIcon.importHelp": "Choose a PNG or JPEG. Square images work best.",

@@ -136,13 +136,16 @@ fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path) {
     icons.sort_by_cached_key(|path| (path.file_stem().unwrap() != "default", path.clone()));
     let mut catalog = String::from("&[\n");
     for path in icons {
+        println!("cargo:rerun-if-changed={}", path.display());
         let id = path.file_stem().unwrap().to_str().unwrap();
         let thumb = output.join(format!("app-icon-{id}.png"));
-        image::open(&path)
-            .expect("valid app icon")
-            .thumbnail(96, 96)
-            .save(&thumb)
-            .expect("write app icon preview");
+        if !is_up_to_date(&path, &thumb) {
+            image::open(&path)
+                .expect("valid app icon")
+                .thumbnail(96, 96)
+                .save(&thumb)
+                .expect("write app icon preview");
+        }
         catalog.push_str(&format!(
             "({id:?}, include_bytes!({path:?}), include_bytes!({thumb:?})),\n"
         ));
@@ -150,4 +153,17 @@ fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path) {
     catalog.push(']');
     maka_ui_build::write_if_changed(&output.join("app-icons.rs"), catalog.as_bytes())
         .expect("write app icon catalog");
+}
+
+fn is_up_to_date(source: &std::path::Path, target: &std::path::Path) -> bool {
+    let Ok(src_mtime) = std::fs::metadata(source).and_then(|meta| meta.modified()) else {
+        return false;
+    };
+    let Ok(dst_meta) = std::fs::metadata(target) else {
+        return false;
+    };
+    dst_meta.len() > 0
+        && dst_meta
+            .modified()
+            .is_ok_and(|dst_mtime| dst_mtime >= src_mtime)
 }
