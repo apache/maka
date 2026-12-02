@@ -599,12 +599,23 @@ impl Transport {
         Ok(())
     }
     async fn request(&mut self, request: Request) -> Result<Response, ToolError> {
-        if let Some(error) = &self.last_error {
+        #[cfg(target_os = "macos")]
+        let metadata_only = matches!(
+            request,
+            Request::Geometry { .. } | Request::MacMetadata { .. }
+        );
+        #[cfg(not(target_os = "macos"))]
+        let metadata_only = false;
+        if let Some(error) = &self.last_error
+            && (!metadata_only || matches!(error, ToolError::CleanupUnconfirmed(_)))
+        {
             return Err(error.clone());
         }
         let starting = self.process.is_none();
         if let Err(error) = self.start().await {
-            self.last_error = Some(error.clone());
+            if !metadata_only || matches!(error, ToolError::CleanupUnconfirmed(_)) {
+                self.last_error = Some(error.clone());
+            }
             return Err(error);
         }
         let process = self
@@ -703,7 +714,9 @@ impl Transport {
         match result {
             Ok(value) => Ok(value),
             Err(error) => {
-                self.last_error = Some(error.clone());
+                if !metadata_only || matches!(error, ToolError::CleanupUnconfirmed(_)) {
+                    self.last_error = Some(error.clone());
+                }
                 match self.stop().await {
                     Ok(()) => Err(error),
                     Err(cleanup) => {
@@ -960,6 +973,78 @@ done
             .unwrap();
         assert!(matches!(healthy.status, RenderStatus::Ready));
         assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 2);
+        host.stop().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn metadata_queries_are_not_poisoned_by_visual_cursor_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("renderer");
+        let failure = serde_json::to_string(&Response::Render {
+            state: RenderState::unavailable("cursor renderer did not acknowledge arrival"),
+        })
+        .unwrap();
+        let geometry = serde_json::to_string(&Response::Geometry {
+            result: Ok(platform_macos::geometry::NativeWindowGeometry {
+                window_id: 7,
+                pid: 42,
+                layer: 0,
+                bounds: platform_macos::windows::WindowBounds {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 800.0,
+                    height: 600.0,
+                },
+                native_scale: 2.0,
+            }),
+        })
+        .unwrap();
+        std::fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r request; do
+    case "$request" in
+        *'"kind":"geometry"'*)
+            printf '%s
+' '{}'
+            ;;
+        *)
+            printf '%s
+' '{}'
+            ;;
+    esac
+done
+"#,
+                geometry, failure,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut host = Host::with_executable(executable);
+        let cursor = Spec::default();
+
+        // A visual cursor failure latches for subsequent cursor updates...
+        let first = host
+            .update(&cursor, None, cursor_overlay::CursorAction::Idle, None)
+            .await
+            .unwrap_err();
+        assert!(first.to_string().contains("did not acknowledge arrival"));
+
+        // ...but read-only metadata queries (used by observe) must NOT be poisoned by it.
+        let geo = host.window_geometry(42, 7).await.unwrap();
+        assert_eq!((geo.pid, geo.window_id), (42, 7));
+
+        // Visual cursor updates still require explicit recovery.
+        let repeated = host
+            .update(&cursor, None, cursor_overlay::CursorAction::Idle, None)
+            .await
+            .unwrap_err();
+        assert_eq!(repeated.to_string(), first.to_string());
+
         host.stop().await.unwrap();
     }
 

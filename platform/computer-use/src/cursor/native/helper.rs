@@ -259,17 +259,26 @@ fn serve() -> Result<(), String> {
                 if let Some([x, y]) = point
                     && entries[&id].spec.enabled
                 {
-                    // The renderer owns arrival. A queued MoveTo or a visible
-                    // cursor does not acknowledge completion of its glide.
-                    runtime.block_on(async {
+                    // The renderer owns arrival. If the decorative glide misses
+                    // its budget (e.g. display sleep or heavy WindowServer load),
+                    // snap the cursor in place rather than crashing the shared
+                    // helper process and poisoning subsequent operations.
+                    let arrived = runtime.block_on(async {
                         #[cfg(target_os = "linux")]
                         let movement = platform::animate_cursor_to_for(id.clone(), x, y);
                         #[cfg(not(target_os = "linux"))]
                         let movement = platform::animate_cursor_to(id.clone(), x, y);
                         tokio::time::timeout(Duration::from_secs(2), movement)
                             .await
-                            .map_err(|_| "cursor renderer did not acknowledge arrival".to_owned())
-                    })?;
+                            .is_ok()
+                    });
+                    if !arrived {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "Maka cursor: arrival acknowledgement timed out; snapping cursor"
+                        );
+                        send(&id, cursor_overlay::track_pointer_command(x, y));
+                    }
                 }
                 send(
                     &id,
