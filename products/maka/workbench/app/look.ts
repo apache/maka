@@ -154,19 +154,19 @@ export const presetLooks: Record<LookId, Look> = {
     'default',
     {
       background: '#ffffff',
-      foreground: '#1c1d1f',
-      primary: '#2f6bd8',
-      card: '#f5f5f6',
-      border: '#dcdde0',
-      'muted-foreground': '#6c7079',
+      foreground: '#12161c',
+      primary: '#1a6aa8',
+      card: '#f6f8fa',
+      border: '#e1e5eb',
+      'muted-foreground': '#5f6772',
     },
     {
-      background: '#202123',
-      foreground: '#f0f1f3',
-      primary: '#8ab8f8',
-      card: '#161719',
-      border: '#37393e',
-      'muted-foreground': '#969ba4',
+      background: '#181b20',
+      foreground: '#eef1f5',
+      primary: '#6cbcf0',
+      card: '#0f1215',
+      border: '#2b3037',
+      'muted-foreground': '#8e97a2',
     },
   ),
   mono: look(
@@ -510,6 +510,10 @@ export type LookTokens = {
   accentHover: string;
   accentText: string;
   onAccent: string;
+  action: string;
+  actionHover: string;
+  onAction: string;
+  brand: string;
 };
 
 // A look's colors are never changed in place, so each set is derived once however many views
@@ -546,5 +550,10 @@ function deriveTokens(colors: LookColors): LookTokens {
     accentHover: lighten(accent, dark ? 0.08 : -0.07),
     accentText: readable(accent, content, 4.5),
     onAccent: contrast('#ffffff', accent) >= contrast('#111111', accent) ? '#ffffff' : '#111111',
+    // A look leads with its ink, as the default does, and marks itself with its own accent.
+    action: text,
+    actionHover: mix(text, content, 0.16),
+    onAction: content,
+    brand: accent,
   };
 }

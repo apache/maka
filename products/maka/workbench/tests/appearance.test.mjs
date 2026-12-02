@@ -232,7 +232,7 @@ test("a theme block fills from its preset, and the skill's example reads whole",
 test('changed main colors derive optional colors for that appearance only', () => {
   const pale = look.readThemeBlock({
     base: 'default',
-    cssVars: { light: { background: '#d8e6f3' }, dark: { primary: '#8AB8F8' } },
+    cssVars: { light: { background: '#d8e6f3' }, dark: { primary: '#6CBCF0' } },
   }).look;
   const light = look.lookTokens(pale.cssVars.light);
   const dark = look.lookTokens(pale.cssVars.dark);
@@ -240,7 +240,7 @@ test('changed main colors derive optional colors for that appearance only', () =
   assert.ok(look.contrast(light.muted, '#d8e6f3') >= 4.5);
   assert.equal(light.sidebar, light.surface);
   assert.equal(light.line, light.pressed);
-  assert.equal(dark.muted, '#969ba4');
+  assert.equal(dark.muted, '#8e97a2');
 
   const terminal = look.readThemeBlock({
     base: 'terminal',
