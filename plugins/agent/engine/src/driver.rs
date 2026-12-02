@@ -1514,14 +1514,19 @@ impl Engine {
                     Action::Accept(key, outcome) => {
                         let mut accepted_keys = HashSet::new();
                         accepted_keys.insert(tool_key(&key));
-                        let (mut facts, first_result) =
+                        let (first_facts, first_result) =
                             self.tool_acceptance(&view, key, outcome).await?;
-                        let mut contents = vec![first_result];
-                        let mut seen_digests = HashSet::new();
-                        seen_digests.insert(contents[0].reference().digest.clone());
-                        let single_plain = facts.len() == 1
-                            && matches!(facts.first(), Some(Fact::ToolResultAccepted { .. }));
-                        if single_plain && !view.stopped {
+                        let single_plain = first_facts.len() == 1
+                            && matches!(first_facts.first(), Some(Fact::ToolResultAccepted { .. }));
+                        if !single_plain || view.stopped {
+                            self.publish(Some(&claim), &view, first_facts, vec![first_result], now)
+                                .await?;
+                        } else {
+                            let first_fact = first_facts
+                                .into_iter()
+                                .next()
+                                .expect("single plain acceptance fact");
+                            let mut items = vec![(first_fact, first_result)];
                             for tool in view.tools.values() {
                                 let k = tool_key(&tool.key);
                                 if accepted_keys.contains(&k)
@@ -1537,9 +1542,15 @@ impl Engine {
                                 if matches!(next_outcome, AcceptedResult::CellRecovered { .. }) {
                                     continue;
                                 }
-                                let (next_facts, next_result) = self
+                                // Preserve the already-prepared prefix if preparing a later
+                                // sibling fails; the next loop iteration will surface its error
+                                // after the prefix commits.
+                                let Ok((next_facts, next_result)) = self
                                     .tool_acceptance(&view, tool.key.clone(), next_outcome)
-                                    .await?;
+                                    .await
+                                else {
+                                    break;
+                                };
                                 if next_facts.len() != 1
                                     || !matches!(
                                         next_facts.first(),
@@ -1549,14 +1560,71 @@ impl Engine {
                                     continue;
                                 }
                                 accepted_keys.insert(k);
-                                facts.extend(next_facts);
-                                if seen_digests.insert(next_result.reference().digest.clone()) {
-                                    contents.push(next_result);
+                                let next_fact = next_facts
+                                    .into_iter()
+                                    .next()
+                                    .expect("single plain sibling acceptance fact");
+                                items.push((next_fact, next_result));
+                            }
+                            if items.len() == 1 {
+                                let (fact, result) =
+                                    items.into_iter().next().expect("primary acceptance");
+                                self.publish(Some(&claim), &view, vec![fact], vec![result], now)
+                                    .await?;
+                            } else {
+                                let mut batch_facts = Vec::with_capacity(items.len());
+                                let mut batch_contents = Vec::with_capacity(items.len());
+                                let mut seen_digests = HashSet::with_capacity(items.len());
+                                for (fact, result) in &items {
+                                    batch_facts.push(fact.clone());
+                                    if seen_digests.insert(result.reference().digest.clone()) {
+                                        batch_contents.push(result.clone());
+                                    }
+                                }
+                                match self
+                                    .publish(Some(&claim), &view, batch_facts, batch_contents, now)
+                                    .await
+                                {
+                                    Ok(_) => {}
+                                    Err(error @ RunError::PublicationUncertain { .. }) => {
+                                        return Err(error);
+                                    }
+                                    Err(_) => {
+                                        // The batched transaction is known to have aborted; commit
+                                        // the successful prefix item-by-item so a failure isolated
+                                        // to a later sibling does not stall earlier acceptances.
+                                        let control_version = view.control_version;
+                                        let mut refreshed = None;
+                                        for (index, (fact, result)) in items.into_iter().enumerate()
+                                        {
+                                            if index > 0 {
+                                                let next =
+                                                    self.store.driver_frontier(&claim).await?;
+                                                if next.stopped
+                                                    || next.control_version != control_version
+                                                {
+                                                    break;
+                                                }
+                                                refreshed = Some(next);
+                                            }
+                                            let current = refreshed.as_ref().unwrap_or(&view);
+                                            if !self
+                                                .publish(
+                                                    Some(&claim),
+                                                    current,
+                                                    vec![fact],
+                                                    vec![result],
+                                                    now,
+                                                )
+                                                .await?
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                        self.publish(Some(&claim), &view, facts, contents, now)
-                            .await?;
                     }
                     Action::SelectTransport(attempt, phase) => {
                         if let Err(error) = ports

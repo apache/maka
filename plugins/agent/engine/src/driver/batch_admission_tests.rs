@@ -1967,3 +1967,401 @@ async fn approved_only_fallback_batch_aborts_on_physical_cancellation_before_com
     }
     Ok(())
 }
+
+async fn setup_two_completed_local_tools(
+    extra_migrations: &[maka_event_log::migration::Migration],
+    tool_discovery: bool,
+    result_a: ContentBlob,
+    result_b: ContentBlob,
+) -> TestResult<(tempfile::TempDir, RootStore, Store, DriverClaim)> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().to_path_buf();
+    let owner = tokio::task::spawn_blocking(move || {
+        RootOwner::create(
+            &base.join("root"),
+            &RootNamespaces {
+                ownership: base.join("owners"),
+                control: base.join("control"),
+            },
+        )
+    })
+    .await??;
+    let mut migrations = maka_event_log::ROOT_MIGRATIONS.to_vec();
+    migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+    migrations.extend_from_slice(extra_migrations);
+    let root = RootStore::open(Arc::new(owner), &migrations).await?;
+    let data = root.data_writer()?;
+    let store = Store::new(data.clone(), DriverDomain::new(data)?)?;
+
+    let mut policy = policy_view(None);
+    policy.spec.tool_discovery = tool_discovery;
+    let empty = ContentBlob::new(vec![]);
+    let tool_selection = ContentBlob::json(&serde_json::json!({
+        "definitions": [], "directOnly": [], "services": [], "internalBindings": {}
+    }))?;
+    let input = ContentBlob::json(&RunInput::Message {
+        content: "batched acceptance fixture".to_string().into(),
+        request_fingerprint: None,
+        source_messages: vec![],
+    })?;
+    policy.spec.tool_selection = tool_selection.reference().clone();
+    policy.spec.input = input.reference().clone();
+    let spec = ContentBlob::json(&policy.spec)?;
+    apply_policy_fact(
+        &mut policy,
+        Fact::RunAdmitted {
+            spec: spec.reference().clone(),
+        },
+    );
+    let (_, mut request, attempt) = model_closure(
+        policy.clone(),
+        ModelPurpose::Main,
+        ModelFinishReason::ToolCalls,
+        Outcome::Success,
+        false,
+    );
+    let admission = Admission::new(
+        policy.spec,
+        UnixMillis(1),
+        vec![empty, tool_selection, input],
+    );
+    let run = admission.run();
+    store.admit(admission).await?;
+    let claim = store.claim(run).await?;
+    let provenance = ContentBlob::json(&serde_json::json!({
+        "estimatedInputTokens": 0,
+        "breakdown": maka_agent_facts::context::PreparedContextBreakdown::default(),
+        "modelContext": null,
+        "previousCheckpointId": null,
+    }))?;
+    let surface = ContentBlob::json(&maka_agent_facts::composition::CompositionSurface {
+        system_prompt: None,
+        tools: vec![],
+        sources: vec![],
+    })?;
+    request.composition.surface = surface.reference().clone();
+    request.provenance = provenance.reference().clone();
+    let encoded = ContentBlob::json(&request)?;
+    let view = store.frontier(run).await?;
+    store
+        .append(
+            &claim,
+            (&view).into(),
+            vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step: request.step,
+                        request: encoded.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    UnixMillis(2),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared {
+                        attempt,
+                        step: request.step,
+                    },
+                    UnixMillis(2),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt,
+                        upstream: serde_json::json!({"typed": "mock-model"}),
+                    },
+                    UnixMillis(2),
+                ),
+            ],
+            vec![encoded, provenance, surface],
+        )
+        .await?;
+
+    let witness = ModelWitness::new(store.clone(), claim.clone(), attempt);
+    let parts = ["call_a", "call_b"]
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            (
+                index as u64,
+                ModelPart::ToolCall {
+                    call: ModelToolCall {
+                        id: (*id).to_string(),
+                        name: "read".into(),
+                        input: ToolInput::Json(serde_json::json!({"index": index})),
+                        provider_options: None,
+                        provider_executed: false,
+                    },
+                },
+                None,
+            )
+        })
+        .collect();
+    let protocol = serde_json::to_value(ModelClosureProtocol {
+        model_time_ms: Some(10),
+        finish_reason: ModelFinishReason::ToolCalls,
+        provider_options: None,
+        cache_read_reported: None,
+        response_id: Some("resp-accept".into()),
+        model: Some("test".into()),
+        timestamp: None,
+        compaction: None,
+        summary: None,
+    })?;
+    witness
+        .closed_with_all(
+            Some(UnixMillis(3)),
+            parts,
+            Outcome::Success,
+            None,
+            ModelUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(10),
+                ..Default::default()
+            },
+            protocol,
+            Some(OperationCleanup::Confirmed),
+            UnixMillis(3),
+        )
+        .await?;
+
+    let input_a = ContentBlob::json(&serde_json::json!({"index": 0}))?;
+    let input_b = ContentBlob::json(&serde_json::json!({"index": 1}))?;
+    let key_a = ToolKey {
+        attempt,
+        call: "call_a".into(),
+    };
+    let key_b = ToolKey {
+        attempt,
+        call: "call_b".into(),
+    };
+    let view = store.frontier(run).await?;
+    store
+        .append(
+            &claim,
+            (&view).into(),
+            vec![
+                Change::new(
+                    Fact::ToolDecided {
+                        tool: key_a.clone(),
+                        decision: ToolDecision::Approved {
+                            semantics: ToolSemantics::Parallel,
+                            input: input_a.reference().clone(),
+                            resources: vec![],
+                            approval: None,
+                            display: Default::default(),
+                        },
+                    },
+                    UnixMillis(4),
+                ),
+                Change::new(
+                    Fact::ToolAdmitted {
+                        tool: key_a.clone(),
+                    },
+                    UnixMillis(4),
+                ),
+                Change::new(
+                    Fact::LocalToolReturned {
+                        tool: key_a,
+                        settlement: maka_agent_facts::tool_call::ToolSettlement::Returned,
+                        result: result_a.reference().clone(),
+                        is_error: false,
+                        cell_observation: None,
+                    },
+                    UnixMillis(4),
+                ),
+                Change::new(
+                    Fact::ToolDecided {
+                        tool: key_b.clone(),
+                        decision: ToolDecision::Approved {
+                            semantics: ToolSemantics::Parallel,
+                            input: input_b.reference().clone(),
+                            resources: vec![],
+                            approval: None,
+                            display: Default::default(),
+                        },
+                    },
+                    UnixMillis(4),
+                ),
+                Change::new(
+                    Fact::ToolAdmitted {
+                        tool: key_b.clone(),
+                    },
+                    UnixMillis(4),
+                ),
+                Change::new(
+                    Fact::LocalToolReturned {
+                        tool: key_b,
+                        settlement: maka_agent_facts::tool_call::ToolSettlement::Returned,
+                        result: result_b.reference().clone(),
+                        is_error: false,
+                        cell_observation: None,
+                    },
+                    UnixMillis(4),
+                ),
+            ],
+            vec![input_a, input_b, result_a, result_b],
+        )
+        .await?;
+    Ok((temp, root, store, claim))
+}
+
+#[tokio::test]
+async fn batched_tool_acceptance_preserves_first_when_second_sqlite_write_fails() -> TestResult<()>
+{
+    const FAIL_SECOND_ACCEPT_TRIGGER: maka_event_log::migration::Migration =
+        maka_event_log::migration::Migration {
+            version: 9999,
+            description: "inject failure only when accepting call_b",
+            sql: "
+                CREATE TRIGGER fail_call_b_accept_ins
+                BEFORE INSERT ON agent_tools
+                WHEN NEW.key LIKE '%call_b%' AND json_extract(NEW.body, '$.accepted') IS NOT NULL
+                BEGIN
+                    SELECT RAISE(ABORT, 'injected second tool acceptance failure');
+                END;
+                CREATE TRIGGER fail_call_b_accept_upd
+                BEFORE UPDATE ON agent_tools
+                WHEN NEW.key LIKE '%call_b%' AND json_extract(NEW.body, '$.accepted') IS NOT NULL
+                BEGIN
+                    SELECT RAISE(ABORT, 'injected second tool acceptance failure');
+                END;
+            ",
+            configure: None,
+            data: None,
+        };
+    let canonical_return = |label: &str| -> TestResult<ContentBlob> {
+        let body = maka_agent_facts::tool_output::StoredToolResult::from_local(
+            maka_agent_facts::tool_output::ToolOutput::Json(serde_json::json!({"ok": label})),
+            None,
+            maka_agent_facts::tool_output::DurableToolProjection::Text {
+                text: label.to_string(),
+            },
+            false,
+            BTreeSet::new(),
+            None,
+        );
+        Ok(ContentBlob::json(
+            &maka_agent_facts::artifact::ToolReturn {
+                schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
+                artifacts: vec![],
+                body,
+            },
+        )?)
+    };
+    let result_a = canonical_return("a")?;
+    let result_b = canonical_return("b")?;
+    let (_temp, root, store, claim) =
+        setup_two_completed_local_tools(&[FAIL_SECOND_ACCEPT_TRIGGER], false, result_a, result_b)
+            .await?;
+    let run = claim.run();
+    let cancel = CancellationToken::new();
+    let ports = Arc::new(MockDirectPorts::new(BTreeMap::new(), 0, cancel.clone()));
+    let res = AssertUnwindSafe(async {
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            Engine::new(store.clone()).drive(claim, ports, cancel),
+        )
+        .await?
+        .expect_err("expected injected SQLite failure on call_b acceptance");
+        assert!(
+            matches!(err, RunError::Store(_))
+                && err
+                    .to_string()
+                    .contains("injected second tool acceptance failure"),
+            "unexpected error: {err:?}"
+        );
+        let history = store.history(run, 0, 200).await?;
+        let accepted: Vec<String> = history
+            .iter()
+            .filter_map(|record| match &record.fact {
+                Fact::ToolResultAccepted { tool, .. } => Some(tool.call.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            accepted,
+            vec!["call_a".to_string()],
+            "first independent tool acceptance must persist when second sibling write aborts"
+        );
+        let returned: Vec<String> = history
+            .iter()
+            .filter_map(|record| match &record.fact {
+                Fact::LocalToolReturned { tool, .. } => Some(tool.call.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(returned, vec!["call_a".to_string(), "call_b".to_string()]);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    drop(store);
+    root.close().await?;
+    match res {
+        Ok(r) => r?,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn batched_tool_acceptance_preserves_first_when_second_prepare_fails() -> TestResult<()> {
+    let result_a = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+        schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
+        artifacts: vec![],
+        body: maka_agent_facts::tool_output::StoredToolResult::from_local(
+            maka_agent_facts::tool_output::ToolOutput::Json(serde_json::json!({"ok": "a"})),
+            None,
+            maka_agent_facts::tool_output::DurableToolProjection::Text {
+                text: "a".to_string(),
+            },
+            false,
+            BTreeSet::new(),
+            None,
+        ),
+    })?;
+    let result_b = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+        schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
+        artifacts: vec![],
+        body: serde_json::json!({"is_error": false}),
+    })?;
+    let (_temp, root, store, claim) =
+        setup_two_completed_local_tools(&[], true, result_a, result_b).await?;
+    let run = claim.run();
+    let cancel = CancellationToken::new();
+    let ports = Arc::new(MockDirectPorts::new(BTreeMap::new(), 0, cancel.clone()));
+    let res = AssertUnwindSafe(async {
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            Engine::new(store.clone()).drive(claim, ports, cancel),
+        )
+        .await?
+        .expect_err("expected prepare failure on malformed call_b return");
+        assert!(
+            matches!(err, RunError::InvalidInput(_)),
+            "unexpected error: {err:?}"
+        );
+        let history = store.history(run, 0, 200).await?;
+        let accepted: Vec<String> = history
+            .iter()
+            .filter_map(|record| match &record.fact {
+                Fact::ToolResultAccepted { tool, .. } => Some(tool.call.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            accepted,
+            vec!["call_a".to_string()],
+            "first independent tool acceptance must persist when second sibling fails to prepare"
+        );
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    drop(store);
+    root.close().await?;
+    match res {
+        Ok(r) => r?,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+    Ok(())
+}
