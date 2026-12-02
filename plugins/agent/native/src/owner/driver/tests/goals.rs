@@ -166,7 +166,9 @@ async fn background_grant(
     driver: &NativeDriver,
     session: &str,
 ) -> TestResult<BackgroundGrant> {
-    Ok(BackgroundGrant::Model(model_grant(owner, driver, session).await?))
+    Ok(BackgroundGrant::Model(
+        model_grant(owner, driver, session).await?,
+    ))
 }
 
 /// Arm a Goal with the given pending iteration.
