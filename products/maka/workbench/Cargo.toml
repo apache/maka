@@ -28,7 +28,7 @@ build = "build.rs"
 zstd.workspace = true
 base64 = "0.23.1"
 clipboard-rs = { version = "0.3.5", features = ["wayland"] }
-image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png"] }
 open = "5.4.5"
 percent-encoding = "2.3.2"
 url = "2.5.9"
@@ -67,10 +67,11 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 [target.'cfg(target_os = "macos")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["tiff"] }
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSBitmapImageRep", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "libc"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSBitmapImageRep", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "NSResponder", "libc"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSArray", "NSData", "NSDictionary", "NSGeometry", "NSString", "NSURL"] }
 
 [build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 zstd.workspace = true
 cc = "1"
 maka-ui-build.workspace = true
