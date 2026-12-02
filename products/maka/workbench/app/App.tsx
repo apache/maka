@@ -592,6 +592,7 @@ function App(
     blocked,
     connectionLost: () => runtime.updateError() !== null,
     openSession,
+    openRooms: () => switchWorkspace('rooms'),
     openSettings(model, page) {
       if (!alive || blocked()) return;
       if (settingsOpened() && model === undefined && page === undefined) return;
@@ -863,7 +864,7 @@ function App(
               conversationNavigationView,
               {
                 shell,
-                openRooms: () => void switchWorkspace('rooms'),
+                openRooms: shell.openRooms,
                 suppressSidebarHover: sidebarHover.suppressUntilExit,
                 holdSidebarHover: temporary ? sidebarHover.hold : undefined,
                 pinSidebar: temporary ? shell.showSidebar : undefined,
