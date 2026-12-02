@@ -1529,6 +1529,17 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_prefix_snapshot_matches_full_replay_bit_for_bit() {
+        assert_prefix_reuse_matches_full_replay(70_000, 32_768).await;
+    }
+
+    /// Prompts that outgrow the 1 MiB first-step reservation, and then the
+    /// prefix-sized reservation of the next step, must still yield reusable prefixes.
+    #[tokio::test]
+    async fn prompt_prefix_survives_resident_reservation_overflow() {
+        assert_prefix_reuse_matches_full_replay(1_200_000, 1_000_000).await;
+    }
+
+    async fn assert_prefix_reuse_matches_full_replay(first_output: usize, second_output: usize) {
         use crate::preparation::PromptBuilder;
         use maka_model::prompt::{AssistantPart, Message, ToolOutput};
 
@@ -1558,7 +1569,7 @@ mod tests {
                 ],
                 provider_options: None,
             },
-            Message::tool("call-1", "read", ToolOutput::Text("A".repeat(70_000))),
+            Message::tool("call-1", "read", ToolOutput::Text("A".repeat(first_output))),
             Message::Assistant {
                 content: vec![AssistantPart::ToolCall {
                     tool_call_id: "call-2".into(),
@@ -1570,7 +1581,11 @@ mod tests {
                 }],
                 provider_options: None,
             },
-            Message::tool("call-2", "write", ToolOutput::Text("ok".repeat(16_384))),
+            Message::tool(
+                "call-2",
+                "write",
+                ToolOutput::Text("o".repeat(second_output)),
+            ),
         ];
 
         // Build incrementally across two prefix snapshots.
@@ -1584,7 +1599,7 @@ mod tests {
             .snapshot_prefix()
             .await
             .unwrap()
-            .expect("resident prefix");
+            .expect("prompt prefix");
         let (p1, snap1) = step1
             .finish_with_system(Some(&system_recipe))
             .await
@@ -1609,7 +1624,7 @@ mod tests {
             .snapshot_prefix()
             .await
             .unwrap()
-            .expect("resident prefix");
+            .expect("prompt prefix");
         let (p2, snap2) = step2
             .finish_with_system(Some(&system_recipe))
             .await
