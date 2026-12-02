@@ -19,7 +19,7 @@
 
 use super::record::invalid;
 use crate::{ConfigurationStore, Result, TransactionMode};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -39,6 +39,12 @@ impl PeerId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PeerAccessSync {
+    Snapshot,
+    Delta,
 }
 
 impl ConfigurationStore {
@@ -67,9 +73,12 @@ impl ConfigurationStore {
 
     pub async fn grant_host_peer_access(&self, peer: PeerId, host_grant: String) -> Result<()> {
         self.transaction(TransactionMode::Immediate, move |tx| {
+            clear_local_revocation(tx, &peer)?;
             tx.prepare_cached(
                 "INSERT INTO host_peer_access (peer_id, host_grant) VALUES (?, ?)
-                 ON CONFLICT (peer_id) DO UPDATE SET host_grant = excluded.host_grant",
+                 ON CONFLICT (peer_id) DO UPDATE SET
+                    host_grant = excluded.host_grant, directory_managed = 0
+                 WHERE host_peer_access.host_grant <> excluded.host_grant OR directory_managed = 1",
             )?
             .execute(params![peer.as_str(), host_grant])?;
             Ok(())
@@ -103,13 +112,72 @@ impl ConfigurationStore {
 
     pub async fn revoke_host_peer_access(&self, peer: PeerId) -> Result<bool> {
         self.transaction(TransactionMode::Immediate, move |tx| {
-            Ok(tx
+            let removed = tx
                 .prepare_cached("DELETE FROM host_peer_access WHERE peer_id = ?")?
-                .execute(params![peer.as_str()])?
-                != 0)
+                .execute([peer.as_str()])?
+                != 0;
+            if removed {
+                tx.prepare_cached("INSERT INTO host_peer_local_revocations (peer_id) VALUES (?)")?
+                    .execute([peer.as_str()])?;
+            }
+            Ok(removed)
         })
         .await
     }
+
+    /// Reconcile directory-owned grants under local revocation policy. Return grants removed.
+    pub async fn sync_host_peer_access(
+        &self,
+        host_grant: String,
+        mode: PeerAccessSync,
+        authorized: Vec<PeerId>,
+        revoked: Vec<PeerId>,
+    ) -> Result<Vec<PeerId>> {
+        self.transaction(TransactionMode::Immediate, move |tx| {
+            let mut removed = Vec::new();
+            if mode == PeerAccessSync::Snapshot {
+                let peers: Vec<_> = authorized.iter().map(PeerId::as_str).collect();
+                let peers = serde_json::to_string(&peers)?;
+                removed = tx
+                    .prepare_cached(
+                        "DELETE FROM host_peer_access
+                     WHERE directory_managed = 1 AND peer_id NOT IN (SELECT value FROM json_each(?))
+                     RETURNING peer_id",
+                    )?
+                    .query_map([peers], |row| row.get(0).map(PeerId))?
+                    .collect::<rusqlite::Result<_>>()?;
+            }
+            let mut grant = tx.prepare_cached(
+                "INSERT INTO host_peer_access (peer_id, host_grant, directory_managed)
+                 SELECT ?1, ?2, 1 WHERE NOT EXISTS (
+                     SELECT 1 FROM host_peer_local_revocations WHERE peer_id = ?1
+                 )
+                 ON CONFLICT (peer_id) DO UPDATE SET host_grant = excluded.host_grant
+                 WHERE host_peer_access.directory_managed = 1
+                   AND host_peer_access.host_grant <> excluded.host_grant",
+            )?;
+            for peer in authorized {
+                grant.execute(params![peer.as_str(), &host_grant])?;
+            }
+
+            let mut remove = tx.prepare_cached(
+                "DELETE FROM host_peer_access WHERE peer_id = ? AND directory_managed = 1",
+            )?;
+            for peer in revoked {
+                if remove.execute([peer.as_str()])? != 0 {
+                    removed.push(peer);
+                }
+            }
+            Ok(removed)
+        })
+        .await
+    }
+}
+
+fn clear_local_revocation(db: &Connection, peer: &PeerId) -> rusqlite::Result<()> {
+    db.prepare_cached("DELETE FROM host_peer_local_revocations WHERE peer_id = ?")?
+        .execute([peer.as_str()])?;
+    Ok(())
 }
 
 pub struct NewHostPeerPairingInvite {
@@ -230,6 +298,7 @@ impl ConfigurationStore {
             let Some(label) = label else {
                 return Ok(false);
             };
+            clear_local_revocation(tx, &peer)?;
             let created_at = now
                 .format(&Rfc3339)
                 .map_err(|error| invalid(&error.to_string()))?;
@@ -238,7 +307,8 @@ impl ConfigurationStore {
                  VALUES (?1, ?2, ?3, ?4, ?4)
                  ON CONFLICT (peer_id) DO UPDATE SET
                     host_grant = excluded.host_grant, label = excluded.label,
-                    created_at = excluded.created_at, last_active_at = excluded.last_active_at",
+                    created_at = excluded.created_at, last_active_at = excluded.last_active_at,
+                    directory_managed = 0",
             )?
             .execute(params![
                 peer.as_str(),

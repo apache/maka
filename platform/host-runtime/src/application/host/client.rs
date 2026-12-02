@@ -678,6 +678,17 @@ impl Client {
         }
     }
 
+    pub async fn join_server(
+        address: &Path,
+        epoch: Uuid,
+        request: super::remote_access::JoinServer,
+    ) -> Result<super::remote_access::JoinedServer> {
+        match control(address, Some(epoch), Request::JoinServer(request)).await? {
+            Response::ServerJoined(result) => result,
+            _ => Err("unexpected Host response to Maka Server enrollment".into()),
+        }
+    }
+
     pub async fn prepare_peer_pairing(
         address: &Path,
         epoch: Uuid,

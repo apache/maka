@@ -39,14 +39,46 @@ pub fn normalize_relay_url(url: String) -> Option<String> {
     .map(|endpoint| endpoint.url.to_string())
 }
 
-pub struct ApplyRemoteAccess {
-    pub update: RemoteAccessUpdate,
-    pub reply: oneshot::Sender<Result<RemoteAccessConfig>>,
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServerTrust {
+    System,
+    CaDer(Vec<u8>),
+    LeafSha256([u8; 32]),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JoinServer {
+    pub server_url: String,
+    pub invite: String,
+    pub name: Option<String>,
+    pub trust: ServerTrust,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinedServer {
+    pub root_id: maka_remote_pairing::directory::RegisteredRootId,
+    pub peer_id: maka_remote_pairing::directory::ServerPeerId,
+    pub server_url: String,
+    pub relay_urls: Vec<maka_remote_pairing::RelayEndpoint>,
+}
+
+pub enum RemoteAccessCommand {
+    Update {
+        update: RemoteAccessUpdate,
+        reply: oneshot::Sender<Result<RemoteAccessConfig>>,
+    },
+    Join {
+        request: JoinServer,
+        reply: oneshot::Sender<Result<JoinedServer>>,
+    },
 }
 
 #[derive(Default)]
 pub(super) struct Runtime {
-    apply: OnceLock<mpsc::Sender<ApplyRemoteAccess>>,
+    apply: OnceLock<mpsc::Sender<RemoteAccessCommand>>,
     state: Mutex<RuntimeState>,
 }
 
@@ -124,7 +156,7 @@ pub struct RemoteAccessStatus {
 }
 
 impl Host {
-    pub fn remote_access_updates(&self) -> Result<mpsc::Receiver<ApplyRemoteAccess>> {
+    pub fn remote_access_commands(&self) -> Result<mpsc::Receiver<RemoteAccessCommand>> {
         let (send, receive) = mpsc::channel(1);
         self.remote_access
             .apply
@@ -263,12 +295,28 @@ impl Host {
             .ok_or("this Host does not accept remote access updates")?;
         let (reply, receive) = oneshot::channel();
         apply
-            .send(ApplyRemoteAccess { update, reply })
+            .send(RemoteAccessCommand::Update { update, reply })
             .await
             .map_err(|_| "remote access transport is stopping")?;
         receive
             .await
             .map_err(|_| "remote access transport stopped before applying settings")?
+    }
+
+    pub(super) async fn request_server_join(&self, request: JoinServer) -> Result<JoinedServer> {
+        let apply = self
+            .remote_access
+            .apply
+            .get()
+            .ok_or("this Host does not accept Maka Server enrollment")?;
+        let (reply, receive) = oneshot::channel();
+        apply
+            .send(RemoteAccessCommand::Join { request, reply })
+            .await
+            .map_err(|_| "remote access transport is stopping")?;
+        receive
+            .await
+            .map_err(|_| "remote access transport stopped before completing enrollment")?
     }
 
     pub(super) async fn remote_access_status(

@@ -111,6 +111,7 @@ maka-plugin-core.workspace = true
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = "0.23.1"
 clap.workspace = true
+log = "0.4.35"
 flate2 = "1.1.11"
 reqwest.workspace = true
 semver = "1.0.28"
@@ -156,7 +157,6 @@ maka-app-client.workspace = true
 maka-mock-ai.workspace = true
 maka-remote-client.workspace = true
 maka-workbench.workspace = true
-log = "0.4.35"
 tokio-util = { workspace = true, features = ["compat"] }
 hyper = { version = "1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }

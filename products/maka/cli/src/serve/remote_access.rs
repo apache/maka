@@ -17,11 +17,13 @@
  * under the License.
  */
 
+use super::{BackgroundRouting, ReadyRouting};
+use crate::server::{Membership, enroll};
 use maka_host_runtime::{
     HostError,
     application::host::{
         AuthenticatedPeerStream, Host,
-        remote_access::{ApplyRemoteAccess, RemoteTransport},
+        remote_access::{RemoteAccessCommand, RemoteTransport},
     },
 };
 use maka_remote_transport::{Relay, host::HostPeerTransport};
@@ -35,36 +37,136 @@ use std::{
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
+enum ActiveRouting {
+    Saved(Option<Running>),
+    Managed(Option<Running>),
+    Override(Running),
+}
+
+impl ActiveRouting {
+    async fn stop(self) -> Result<(), HostError> {
+        match self {
+            Self::Saved(Some(running)) | Self::Managed(Some(running)) | Self::Override(running) => {
+                running.stop().await
+            }
+            Self::Saved(None) | Self::Managed(None) => Ok(()),
+        }
+    }
+}
+
 pub(super) async fn supervise(
     host: &Arc<Host>,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
-    mut updates: mpsc::Receiver<ApplyRemoteAccess>,
+    mut commands: mpsc::Receiver<RemoteAccessCommand>,
     stop: CancellationToken,
+    routing: ReadyRouting,
 ) -> Result<(), HostError> {
-    let mut transport = start(host, &ingress, &stop).await;
+    let mut routing = match routing {
+        ReadyRouting::Background(BackgroundRouting::Saved) => {
+            ActiveRouting::Saved(start(host, &ingress, &stop).await)
+        }
+        ReadyRouting::Background(BackgroundRouting::Joined(membership)) => {
+            ActiveRouting::Managed(start_sync(host, &ingress, &stop, membership))
+        }
+        ReadyRouting::Background(BackgroundRouting::InvalidMembership) => {
+            host.remote_access_error("could not read Maka Server membership".into());
+            ActiveRouting::Managed(None)
+        }
+        ReadyRouting::Override(transport, pairing_output) => {
+            let cancel = stop.child_token();
+            let task = tokio::spawn({
+                let ingress = ingress.clone();
+                let cancel = cancel.clone();
+                async move {
+                    transport.serve(ingress, cancel, move |peer, sas| {
+                        let event = serde_json::json!({"kind":"peerSas","peerId":peer.as_str(),"sas":sas});
+                        // Local pairing notices cannot backpressure peer admission.
+                        let _ = pairing_output.try_send(format!("{event}\n"));
+                    }).await
+                }
+            });
+            ActiveRouting::Override(Running { cancel, task })
+        }
+    };
     loop {
         let command = tokio::select! {
             biased;
             () = stop.cancelled() => break,
             () = ingress.closed() => break,
-            command = updates.recv() => command.expect("Host owns the update sender"),
-        };
-        let result = host.save_remote_access(command.update).await;
-        if result.is_ok() {
-            if let Some(running) = transport.take() {
-                running.stop().await?;
+            result = async {
+                match &mut routing {
+                    ActiveRouting::Override(running) => (&mut running.task).await,
+                    _ => std::future::pending().await,
+                }
+            } => {
+                host.remote_access_reset(false, false);
+                return result?;
             }
-            transport = start(host, &ingress, &stop).await;
+            command = commands.recv() => command.expect("Host owns the remote access command sender"),
+        };
+        match command {
+            RemoteAccessCommand::Update { update, reply } => {
+                let result = match &mut routing {
+                    ActiveRouting::Saved(running) => {
+                        let result = host.save_remote_access(update).await;
+                        if result.is_ok() {
+                            if let Some(previous) = running.take() {
+                                previous.stop().await?;
+                            }
+                            *running = start(host, &ingress, &stop).await;
+                        }
+                        result
+                    }
+                    ActiveRouting::Managed(_) => {
+                        Err("relay settings are managed by Maka Server enrollment".into())
+                    }
+                    ActiveRouting::Override(_) => {
+                        Err("relay settings are controlled by the Host command line".into())
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            RemoteAccessCommand::Join { request, reply } => {
+                let membership =
+                    match enroll(host.root_owner(), host.device_identity(), request).await {
+                        Ok(membership) => membership,
+                        Err(error) => {
+                            let _ = reply.send(Err(error.to_string()));
+                            continue;
+                        }
+                    };
+                // Directory sync can persist refreshed routes. Retire that writer before
+                // committing the replacement membership under the same Root lease.
+                if let ActiveRouting::Managed(running) = &mut routing
+                    && let Some(previous) = running.take()
+                {
+                    previous.stop().await?;
+                }
+                if let Err(error) = membership.persist(host.root_owner().clone()).await {
+                    if let ActiveRouting::Managed(running) = &mut routing {
+                        match Membership::load(host.root_owner().canonical_path().to_owned()).await
+                        {
+                            Ok(Some(previous)) => {
+                                *running = start_sync(host, &ingress, &stop, previous)
+                            }
+                            Ok(None) => host.remote_access_error(error.to_string()),
+                            Err(load) => host.remote_access_error(load.to_string()),
+                        }
+                    }
+                    let _ = reply.send(Err(error.to_string()));
+                    continue;
+                }
+                routing.stop().await?;
+                let receipt = membership.receipt();
+                routing = ActiveRouting::Managed(start_sync(host, &ingress, &stop, membership));
+                let _ = reply.send(Ok(receipt));
+            }
         }
-        // The caller can disconnect while the accepted update is being applied.
-        let _ = command.reply.send(result);
     }
-    drop(updates);
-    if let Some(running) = transport {
-        running.stop().await?;
-    }
+    drop(commands);
+    let shutdown = routing.stop().await;
     host.remote_access_reset(false, false);
-    Ok(())
+    shutdown
 }
 
 async fn start(
@@ -92,6 +194,7 @@ async fn start(
             if let Err(error) = run(&host, config, ingress, cancel).await {
                 host.remote_access_error(error.to_string());
             }
+            Ok(())
         }
     });
     Some(Running { cancel, task })
@@ -99,13 +202,13 @@ async fn start(
 
 struct Running {
     cancel: CancellationToken,
-    task: JoinHandle<()>,
+    task: JoinHandle<Result<(), HostError>>,
 }
 
 impl Running {
     async fn stop(self) -> Result<(), HostError> {
         self.cancel.cancel();
-        Ok(self.task.await?)
+        self.task.await?
     }
 }
 
@@ -162,7 +265,191 @@ async fn run(
     }
 }
 
-pub(super) async fn read_ca(path: PathBuf) -> Result<Vec<u8>, HostError> {
+fn start_sync(
+    host: &Arc<Host>,
+    ingress: &mpsc::Sender<AuthenticatedPeerStream>,
+    stop: &CancellationToken,
+    membership: Membership,
+) -> Option<Running> {
+    let setup = membership
+        .verify_identity(
+            host.root_id(),
+            &host.device_identity().public_key().to_string(),
+        )
+        .and_then(|()| membership.client());
+    match setup {
+        Ok(client) => {
+            host.remote_access_reset(true, true);
+            let cancel = stop.child_token();
+            let task = tokio::spawn({
+                let host = host.clone();
+                let ingress = ingress.clone();
+                let cancel = cancel.clone();
+                async move {
+                    sync_directory(&host, client, membership, ingress, &cancel).await;
+                    Ok(())
+                }
+            });
+            Some(Running { cancel, task })
+        }
+        Err(error) => {
+            host.remote_access_error(error.to_string());
+            log::warn!("could not configure Maka Server membership: {error}");
+            None
+        }
+    }
+}
+
+async fn sync_directory(
+    host: &Arc<Host>,
+    client: maka_remote_transport::maka_server::MakaServerClient,
+    mut membership: Membership,
+    ingress: mpsc::Sender<AuthenticatedPeerStream>,
+    stop: &CancellationToken,
+) {
+    use maka_host_runtime::application::host::{PeerAccessSync, PeerId};
+    use maka_remote_transport::maka_server::{ApiError, DirectoryUpdateKind, HeartbeatRequest};
+
+    const HEARTBEAT: Duration = Duration::from_secs(5);
+    const BACKOFF_LIMIT: Duration = Duration::from_secs(30);
+
+    let mut request = HeartbeatRequest {
+        relay_urls: membership.relay_urls.clone(),
+        capabilities: vec!["native-peer".into()],
+        since_revision: None,
+    };
+    let mut delay = HEARTBEAT;
+    let mut transport: Option<Running> = None;
+    loop {
+        let update = tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            update = client.heartbeat(&membership.host_token, &request) => update,
+        };
+        if let Err(error) = &update
+            && error
+                .downcast_ref::<ApiError>()
+                .is_some_and(|error| error.status == reqwest::StatusCode::UNAUTHORIZED)
+        {
+            if let Err(error) = host
+                .sync_peer_access(PeerAccessSync::Snapshot, Vec::new(), Vec::new())
+                .await
+            {
+                log::warn!("could not clear grants after Maka Server rejected membership: {error}");
+            }
+            host.remote_access_error(error.to_string());
+            break;
+        }
+        let result = async {
+            let update = update?;
+            let authorized = update
+                .authorized_devices
+                .into_iter()
+                .map(|device| device.peer_id)
+                .chain(update.authorized_hosts)
+                .map(|peer| PeerId::new(peer.into()))
+                .collect::<Result<_, _>>()?;
+            let revoked = update
+                .revoked_peers
+                .into_iter()
+                .chain(update.revoked_hosts.into_iter().map(|host| host.peer_id))
+                .map(|peer| PeerId::new(peer.into()))
+                .collect::<Result<_, _>>()?;
+            let mode = match update.update_kind {
+                DirectoryUpdateKind::Snapshot => PeerAccessSync::Snapshot,
+                DirectoryUpdateKind::Delta => PeerAccessSync::Delta,
+            };
+            host.sync_peer_access(mode, authorized, revoked).await?;
+
+            let changed = membership
+                .refresh_relays(
+                    host.root_owner().clone(),
+                    update.relay_urls,
+                    update.relay_auth_token,
+                )
+                .await?;
+            if changed {
+                request.relay_urls.clone_from(&membership.relay_urls);
+            }
+            if (changed
+                || transport
+                    .as_ref()
+                    .is_some_and(|running| running.task.is_finished()))
+                && let Some(running) = transport.take()
+            {
+                running.stop().await?;
+            }
+            if transport.is_none() {
+                transport = Some(start_joined(
+                    host,
+                    membership.relays()?,
+                    ingress.clone(),
+                    stop,
+                ));
+            }
+            Ok::<_, HostError>(update.directory_revision)
+        }
+        .await;
+        match result {
+            Ok(revision) => {
+                request.since_revision = Some(revision);
+                delay = HEARTBEAT;
+            }
+            Err(error) => {
+                // A running transport continues to admit the last synchronized grants.
+                request.since_revision = None;
+                log::warn!("Maka Server heartbeat or directory sync failed: {error}");
+                delay = (delay * 2).min(BACKOFF_LIMIT);
+            }
+        }
+        tokio::select! {
+            () = stop.cancelled() => break,
+            () = tokio::time::sleep(delay) => {}
+        }
+    }
+    if let Some(running) = transport
+        && let Err(error) = running.stop().await
+    {
+        log::warn!("Maka Server peer transport cleanup failed: {error}");
+    }
+}
+
+fn start_joined(
+    host: &Arc<Host>,
+    relays: Vec<Relay>,
+    ingress: mpsc::Sender<AuthenticatedPeerStream>,
+    stop: &CancellationToken,
+) -> Running {
+    let cancel = stop.child_token();
+    let task = tokio::spawn({
+        let host = host.clone();
+        let cancel = cancel.clone();
+        async move {
+            let transport = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(()),
+                result = HostPeerTransport::bind(&host, &relays, false) => result,
+            };
+            let result = match transport {
+                Ok(transport) => {
+                    transport
+                        .require_existing_grant()
+                        .serve(ingress, cancel, |_, _| {})
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                host.remote_access_error("could not run the Maka Server peer transport".into());
+                log::warn!("Maka Server peer transport stopped: {error}");
+            }
+            Ok(())
+        }
+    });
+    Running { cancel, task }
+}
+
+pub(crate) async fn read_ca(path: PathBuf) -> Result<Vec<u8>, HostError> {
     tokio::task::spawn_blocking(move || read_ca_file(&path))
         .await
         .map_err(|_| "could not read relay CA certificate")?

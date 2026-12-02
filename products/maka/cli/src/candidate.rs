@@ -58,7 +58,11 @@ impl Candidate {
         {
             return Err("native candidate requires its dedicated launcher pipe, not Node IPC or an updater lease".into());
         }
-        let root = RootOwner::open(&self.root.root, &RootNamespaces::for_current_account()?)?;
+        let path = self.root.root;
+        let root = tokio::task::spawn_blocking(move || {
+            RootOwner::open(&path, &RootNamespaces::for_current_account()?)
+        })
+        .await??;
         if root.root_id() != self.expected_root_id {
             return Err("candidate State Root identity mismatch".into());
         }

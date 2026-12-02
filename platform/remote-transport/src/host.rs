@@ -46,6 +46,13 @@ pub struct HostPeerTransport {
     revoked: broadcast::Receiver<PeerId>,
     max_connections: NonZeroUsize,
     pairing_timeout: Duration,
+    admission: Admission,
+}
+
+#[derive(Clone, Copy)]
+enum Admission {
+    PairingWindow,
+    ExistingGrant,
 }
 
 impl HostPeerTransport {
@@ -64,12 +71,19 @@ impl HostPeerTransport {
             revoked,
             max_connections: NonZeroUsize::new(64).unwrap(),
             pairing_timeout: Duration::from_secs(120),
+            admission: Admission::PairingWindow,
         })
     }
 
     pub fn with_connection_limits(mut self, max: NonZeroUsize, pairing_timeout: Duration) -> Self {
         self.max_connections = max;
         self.pairing_timeout = pairing_timeout;
+        self
+    }
+
+    /// Directory enrollment grants access before dialing, so no pairing window is needed.
+    pub fn require_existing_grant(mut self) -> Self {
+        self.admission = Admission::ExistingGrant;
         self
     }
 
@@ -161,8 +175,6 @@ impl HostPeerTransport {
                             }
                         };
                         let peer_id = PeerId::new(canonical)?;
-                        let sas = export_sas(&conn, &self.peer.local_key, &client_key)?;
-                        let observation = self.host.peer_handshake_observation(peer_id.clone(), sas.clone());
                         if reject_handshake(&conn, &mut during_handshake, &peer_id) {
                             continue;
                         }
@@ -170,13 +182,18 @@ impl HostPeerTransport {
                         let peer = peer_id.clone();
                         let transport = conn.clone();
                         let host = self.host.clone();
-                        // Advisory only; neither SQLite nor a full queue may stall ingress.
-                        let _ = observe.try_send(observation);
+                        let admission = self.admission;
+                        if matches!(admission, Admission::PairingWindow) {
+                            let sas = export_sas(&conn, &self.peer.local_key, &client_key)?;
+                            let observation = self.host.peer_handshake_observation(peer_id.clone(), sas.clone());
+                            // Advisory only; neither SQLite nor a full queue may stall ingress.
+                            let _ = observe.try_send(observation);
+                            on_connection(&peer_id, sas);
+                        }
                         let task = streams.spawn(async move {
-                            serve_connection(transport, &peer, ingress, &host, deadline).await;
+                            serve_connection(transport, &peer, ingress, &host, admission, deadline).await;
                             peer
                         });
-                        on_connection(&peer_id, sas);
                         active.entry(peer_id).or_default().insert(task.id(), conn);
                     }
                     Some(outcome) = streams.join_next_with_id() => {
@@ -274,8 +291,23 @@ async fn serve_connection(
     peer_id: &PeerId,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     host: &Host,
+    admission: Admission,
     deadline: Instant,
 ) {
+    if matches!(admission, Admission::ExistingGrant) {
+        match host.has_peer_access(peer_id).await {
+            Ok(true) => serve_streams(&conn, peer_id, ingress).await,
+            Ok(false) => conn.close(
+                PEER_ACCESS_REVOKED_CODE.into(),
+                b"peer has no directory grant",
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "could not check directory peer access");
+                conn.close(0u32.into(), b"could not check peer access");
+            }
+        }
+        return;
+    }
     let streams = serve_streams(&conn, peer_id, ingress);
     tokio::pin!(streams);
     let granted = tokio::select! {

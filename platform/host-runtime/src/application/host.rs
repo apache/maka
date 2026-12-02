@@ -38,7 +38,7 @@ use super::transport::{
 use super::{Application, NativeRegistry, Result};
 use crate::ipc::{LocalListener, LocalStream};
 use access::{Authority, Principal};
-pub use maka_config::access::{HostPeerAccess, PeerId};
+pub use maka_config::access::{HostPeerAccess, PeerAccessSync, PeerId};
 use maka_event_log::root_store::RootStore;
 use maka_plugin_core::deployment::DeploymentRef;
 use maka_remote_pairing::RelayEndpoint;
@@ -397,6 +397,10 @@ impl Host {
         &self.identity
     }
 
+    pub fn root_owner(&self) -> &Arc<maka_event_log::root::RootOwner> {
+        &self.root
+    }
+
     pub fn root_id(&self) -> &str {
         self.root.root_id()
     }
@@ -722,6 +726,11 @@ impl Host {
                     &Response::RemoteAccessUpdated(self.request_remote_access_update(update).await),
                 )
                 .await
+            }
+            Request::JoinServer(request) => {
+                authority.local()?;
+                let result = self.request_server_join(request).await;
+                wire::write(&mut output, &Response::ServerJoined(result)).await
             }
             Request::PreparePeerPairing(options) => {
                 authority.local()?;

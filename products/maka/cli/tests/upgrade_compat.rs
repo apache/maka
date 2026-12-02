@@ -45,11 +45,16 @@
 mod execution_compat;
 #[path = "support/host.rs"]
 mod host;
+#[path = "support/maka_server_compat.rs"]
+mod maka_server_compat;
 
 use futures_util::{FutureExt, future::BoxFuture};
 use host::Host;
 use maka_capabilities::call::{Attachments, ReadResource, ResourceEncoding};
-use maka_config::{ConfigurationStore, access::PeerId};
+use maka_config::{
+    ConfigurationStore,
+    access::{PeerAccessSync, PeerId},
+};
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::{host::Client, transport::Reply};
 use maka_mock_ai::{
@@ -197,11 +202,17 @@ struct CapsuleManifest {
     #[serde(default)]
     legacy_pairing_revision: Option<u64>,
     #[serde(default)]
+    locally_revoked_peer_id: Option<String>,
+    #[serde(default)]
+    directory_peer_id: Option<String>,
+    #[serde(default)]
     host_pairing_invite: bool,
     #[serde(default)]
     project_mcp_trusted: bool,
     #[serde(default)]
     remote_relay_configured: bool,
+    #[serde(default)]
+    maka_server: Option<maka_server_compat::Fixture>,
 }
 
 struct FixtureSecret;
@@ -259,6 +270,7 @@ fn maka_binary() -> PathBuf {
 }
 
 struct EnvDirs {
+    temp: tempfile::TempDir,
     root: PathBuf,
     home: PathBuf,
     workspace: PathBuf,
@@ -270,6 +282,7 @@ impl EnvDirs {
         let home = base.join("home");
         let workspace = home.join("workspace");
         Self {
+            temp: tempfile::tempdir().unwrap(),
             root,
             home,
             workspace,
@@ -285,7 +298,7 @@ impl EnvDirs {
 }
 
 fn build_command(bin: &Path, dirs: &EnvDirs) -> Command {
-    host::command_for(bin, &dirs.home, &dirs.workspace)
+    host::command_for_in(bin, &dirs.home, &dirs.workspace, dirs.temp.path())
 }
 
 async fn call_with_ref(
@@ -1434,7 +1447,7 @@ async fn produce_capsule(
     .await;
     let base_url = server.base_url();
 
-    let mut host = Host::spawn_with(bin, &dirs.root, &dirs.home, &dirs.workspace)
+    let mut host = Host::spawn_command(build_command(bin, &dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
     let outcome = AssertUnwindSafe(async {
         let (mut client, _) = host.ready().await.expect("Host ready");
@@ -1889,6 +1902,20 @@ async fn produce_capsule(
             )
             .await
             .unwrap();
+        let locally_revoked_peer_id = format!("compat-locally-revoked-{nonce}");
+        let locally_revoked = PeerId::new(locally_revoked_peer_id.clone()).unwrap();
+        settings
+            .grant_host_peer_access(locally_revoked.clone(), COMPAT_PEER_GRANT.into())
+            .await
+            .unwrap();
+        assert!(settings.revoke_host_peer_access(locally_revoked).await.unwrap());
+        let directory_peer_id = format!("compat-directory-peer-{nonce}");
+        settings.sync_host_peer_access(
+            COMPAT_PEER_GRANT.into(),
+            PeerAccessSync::Delta,
+            vec![PeerId::new(directory_peer_id.clone()).unwrap(), PeerId::new(host_peer_id.clone()).unwrap()],
+            Vec::new(),
+        ).await.unwrap();
         save_compat_relay(
             &settings,
             maka_config::remote_access::RelayAuthUpdate::Replace(COMPAT_RELAY_TOKEN.into()),
@@ -1904,6 +1931,7 @@ async fn produce_capsule(
             .await
             .unwrap();
         settings.close().await.unwrap();
+        let maka_server = Some(maka_server_compat::produce(bin, capsule_dir, &dirs).await);
         let migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
         CapsuleManifest {
             format_version: 1,
@@ -1935,9 +1963,12 @@ async fn produce_capsule(
             host_peer_id: Some(host_peer_id),
             legacy_paired_peer_id: Some(legacy_paired_peer_id),
             legacy_pairing_revision,
+            locally_revoked_peer_id: Some(locally_revoked_peer_id),
+            directory_peer_id: Some(directory_peer_id),
             host_pairing_invite: true,
             project_mcp_trusted: true,
             remote_relay_configured: true,
+            maka_server,
         }
     })
     .catch_unwind()
@@ -2229,7 +2260,13 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     };
 
     // Stage 1: Cold startup & in-place schema/data migrations.
-    let mut host = Host::spawn_with(bin, &dirs.root, &dirs.home, &dirs.workspace)
+    let maka_server = if let Some(fixture) = &manifest.maka_server {
+        let (server, client) = maka_server_compat::reopen(capsule_dir, &dirs, fixture).await;
+        Some((server, client, fixture))
+    } else {
+        None
+    };
+    let mut host = Host::spawn_command(build_command(bin, &dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
     let outcome = AssertUnwindSafe(async {
         let (mut client, address) = host.ready().await.expect("Host ready");
@@ -2242,6 +2279,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert_eq!(devices.iter().map(|device| &device.peer_id).collect::<Vec<_>>(), vec![peer],
                 "cold upgrade did not preserve exactly the valid legacy pairing");
         }
+        if let Some((server, directory, fixture)) = maka_server {
+            maka_server_compat::verify_live(server, directory, fixture).await;
+        }
+
 
         verify_queued_after_upgrade(&queued_before);
         let found = call(
@@ -3146,6 +3187,19 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         save_compat_relay(&settings, RelayAuthUpdate::Clear).await;
         assert!(!settings.remote_access_config().await.unwrap().relays[0].has_auth_token);
 
+        if let Some(peer_id) = &manifest.directory_peer_id {
+            // The first heartbeat from the reopened Host applied an empty device snapshot.
+            assert!(!settings.has_host_peer_access(PeerId::new(peer_id.clone()).unwrap(), COMPAT_PEER_GRANT.into()).await.unwrap());
+        }
+        if let Some(peer_id) = &manifest.locally_revoked_peer_id {
+            let peer = PeerId::new(peer_id.clone()).unwrap();
+            settings
+                .sync_host_peer_access(COMPAT_PEER_GRANT.into(), PeerAccessSync::Snapshot, vec![peer.clone()], Vec::new())
+                .await
+                .unwrap();
+            assert!(!settings.has_host_peer_access(peer, COMPAT_PEER_GRANT.into()).await.unwrap());
+        }
+
         let peer = PeerId::new(
             manifest
                 .host_peer_id
@@ -3319,6 +3373,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
 
         // Post-upgrade SQLite integrity and monotonic migration check.
         let upgraded_migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
+        assert!(
+            upgraded_migrations["configuration-rust.sqlite"].contains(&7),
+            "cold startup must apply the unified Settings migration",
+        );
         for (db, prev_versions) in &manifest.migrations {
             let now_versions = upgraded_migrations
                 .get(db)
