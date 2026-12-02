@@ -44,8 +44,17 @@ pub enum MessageOrigin {
     },
     Session {
         execution: crate::durable::ExecutionIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hop_count: Option<u8>,
+    },
+    CrossRoot {
+        root_id: String,
+        session_id: Option<String>,
+        hop_count: u8,
     },
     Room {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_id: Option<String>,
         session_id: String,
         message_id: String,
         author: crate::room::RoomAuthor,
@@ -82,6 +91,7 @@ impl MessageOrigin {
         );
         match self {
             Self::Room {
+                root_id,
                 session_id,
                 message_id,
                 author,
@@ -97,7 +107,22 @@ impl MessageOrigin {
                             &execution.session_id,
                         )
                     }
+                    RoomAuthor::Remote {
+                        root_id,
+                        session_id,
+                    } => crate::i18n::session::origin_room_session_mention(
+                        language,
+                        &format!("{root_id}/{session_id}"),
+                    ),
                 };
+                if let Some(root_id) = root_id {
+                    let room = format!("maka://root/{root_id}/session/{session_id}");
+                    let read = serde_json::json!({ "path": room });
+                    let reply = serde_json::json!({ "sessionId": room, "replyTo": message_id });
+                    header.push_str(&sender);
+                    header.push_str(&format!("\nRead Room context with Read({read}). Reply with SessionSend({reply}) and a message.\n"));
+                    return header;
+                }
                 let read_room =
                     serde_json::json!({"path": format!("maka://session/{session_id}")}).to_string();
                 let session_read = serde_json::json!({
@@ -118,7 +143,7 @@ impl MessageOrigin {
                 header.push('\n');
                 header.push_str(&instruction);
             }
-            Self::Session { execution } => {
+            Self::Session { execution, .. } => {
                 header.push_str(&crate::i18n::session::origin_session_guidance(
                     language,
                     &execution.session_id,
@@ -137,6 +162,7 @@ impl MessageOrigin {
                 ));
             }
             Self::SessionCompletion { .. }
+            | Self::CrossRoot { .. }
             | Self::BotWorker { .. }
             | Self::DiscoveryReport { .. } => {}
         }
@@ -156,12 +182,24 @@ impl MessageOrigin {
                 crate::interaction::entity_id(session_id)?;
                 crate::interaction::entity_id(message_id)
             }
-            Self::Session { execution } => {
+            Self::Session { execution, .. } => {
                 crate::interaction::entity_id(&execution.session_id)?;
                 crate::interaction::entity_id(&execution.turn_id)?;
                 Ok(())
             }
+            Self::CrossRoot {
+                root_id,
+                session_id,
+                ..
+            } => {
+                crate::interaction::entity_id(root_id)?;
+                if let Some(session_id) = session_id {
+                    crate::interaction::entity_id(session_id)?;
+                }
+                Ok(())
+            }
             Self::Room {
+                root_id,
                 session_id,
                 message_id,
                 author,
@@ -171,6 +209,17 @@ impl MessageOrigin {
             } => {
                 crate::interaction::entity_id(session_id)?;
                 crate::interaction::entity_id(message_id)?;
+                if let Some(root) = root_id {
+                    crate::interaction::entity_id(root)?;
+                }
+                if let crate::room::RoomAuthor::Remote {
+                    root_id,
+                    session_id,
+                } = author
+                {
+                    crate::interaction::entity_id(root_id)?;
+                    crate::interaction::entity_id(session_id)?;
+                }
                 if let crate::room::RoomAuthor::Session { execution } = author {
                     crate::interaction::entity_id(&execution.session_id)?;
                     crate::interaction::entity_id(&execution.turn_id)?;

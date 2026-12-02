@@ -19,7 +19,7 @@
 
 import { messageDateTime, messageTime, tr } from './locale';
 import { CompactionDivider, NoteDivider } from './CompactionDivider';
-import { cleanup, Clipboard, computed, effect, inputAction, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, inputAction, signal, Text, View } from 'nsh';
 import type { JSX, Signal } from 'nsh';
 import { platform, reduceMotion } from 'nsh';
 import { ContextMenu, MenuItem, TextView } from 'nsh/base';
@@ -70,13 +70,20 @@ import { HistoryAttachments } from './Attachments';
 import type { ToolActivity } from './toolActivity';
 import { ToolCard } from './ToolCard';
 import { MessageQuotes } from './MessageQuotes';
-import { MessageCopy, readOriginal, type OriginalMessage } from './MessageCopy';
+import {
+  MessageCopy,
+  readOriginal,
+  reportClipboardError,
+  writeClipboardText,
+  type OriginalMessage,
+} from './MessageCopy';
 import { MessageQuote } from './MessageQuote';
 import { SelectionToolbar } from './SelectionToolbar';
 import type { ImagePreview } from './ImageThumbnail';
 import type { InlineEdit } from './MessageEdit';
 import { LoadingIndicator, ThinkingPeek } from './Loading';
 import { useHost } from './host';
+import { roomRootLabel } from './roomMessage';
 import { createText, errorText } from './text';
 
 /** What names a message the Host generated in place of its text; null for the user's own. */
@@ -333,24 +340,42 @@ export function MessageRow({
         const actionRow = () => iconActions() || quickDetails();
         const sourceId = () => `${sessionId}/${rowKey(row())}`;
         const userPresentation = computed(() => userMessagePresentation(row()));
-        const sender = () => (row().role === 'user' ? senderSession(row().origin) : null);
+        const sender = () => {
+          const value = row();
+          if (value.role !== 'user' || (value.origin?.kind === 'room' && value.origin.rootId))
+            return null;
+          return senderSession(value.origin);
+        };
         const automation = () => {
           const origin = row().origin;
           return row().role === 'user' && origin?.kind === 'automation' ? origin : null;
         };
-        if (sender() || automation()) {
+        const remoteRoom = () => {
+          const value = row();
+          return (
+            value.role === 'user' && value.origin?.kind === 'room' && Boolean(value.origin.rootId)
+          );
+        };
+        if (sender() || automation() || remoteRoom()) {
+          const remoteLabel = (rootId: string, id: string) =>
+            id + ' · ' + (senders?.rootName?.(rootId) ?? roomRootLabel([], rootId));
           const title = () => {
             const auto = automation();
             if (auto) return tr('Automation: {title}', { title: auto.title });
             const rawOrigin = row().origin;
             if (rawOrigin?.kind === 'room') {
-              const roomName = sessionTitle(rawOrigin.sessionId, senders);
+              const roomName = rawOrigin.rootId
+                ? remoteLabel(rawOrigin.rootId, rawOrigin.sessionId)
+                : sessionTitle(rawOrigin.sessionId, senders);
               if (rawOrigin.author.kind === 'human') {
                 return tr('From room human', { room: roomName });
               }
               return tr('From room agent', {
                 room: roomName,
-                sender: sessionTitle(rawOrigin.author.execution.sessionId, senders),
+                sender:
+                  rawOrigin.author.kind === 'remote'
+                    ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
+                    : sessionTitle(rawOrigin.author.execution.sessionId, senders),
               });
             }
             return senderLabel(sender()!, senders);
@@ -589,7 +614,9 @@ export function MessageRow({
         // The passage selected as the menu opened; the selection may go as it opens.
         const copySelection = () => {
           const passage = selection.current();
-          return passage ? () => void Clipboard.writeText(passage) : null;
+          return passage
+            ? () => void writeClipboardText(passage).catch(reportClipboardError)
+            : null;
         };
         const marks = () => (sideMarks && !user() ? sideMarks(row()) : []);
         // The side questions whose passage TextView underlined in the reply.

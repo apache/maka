@@ -19,6 +19,11 @@
 
 #![cfg(not(target_os = "ios"))]
 
+#[path = "remote_client_behaviors/fleet.rs"]
+mod fleet;
+#[path = "remote_client_behaviors/server_read.rs"]
+mod server_read;
+
 use maka_event_log::{
     ROOT_MIGRATIONS,
     root::{RootNamespaces, RootOwner, private_directory},
@@ -27,7 +32,7 @@ use maka_event_log::{
 use maka_host_runtime::application::{
     Context, Handler, HandlerResult, NativeActivation, NativeRegistry,
     host::{Configuration, Host, LifecycleMode, Options, PeerId, PeerPairingOptions},
-    logs,
+    logs, operations,
     transport::GATEWAY,
 };
 use maka_packages::Package;
@@ -45,7 +50,10 @@ use maka_remote_transport::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::mpsc, time::timeout};
@@ -69,15 +77,38 @@ fn probe_secret() -> String {
     format!("{}🔒密文", "x".repeat(64 * 1024 - 1))
 }
 
-struct Probe;
+struct Probe {
+    root_id: String,
+    commits: Arc<AtomicUsize>,
+    cleanup_gate: Option<Arc<fleet::CleanupGate>>,
+}
 
 impl Handler for Probe {
     fn call(
         &self,
-        _method: String,
+        method: String,
         input: Value,
         context: Context,
     ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
+        if method == "inspect" {
+            let value =
+                json!({"root": self.root_id, "commits": self.commits.load(Ordering::SeqCst)});
+            return Box::pin(async move { Ok(value.into()) });
+        }
+        if method == "record" {
+            let commits = Arc::clone(&self.commits);
+            let cleanup_gate = self.cleanup_gate.clone();
+            return Box::pin(async move {
+                if input["reject"] == true {
+                    return Err("fixture rejected mutation".into());
+                }
+                if let Some(gate) = cleanup_gate {
+                    gate.hold(&context)?;
+                }
+                let count = commits.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(json!({"recorded": input, "count": count}).into())
+            });
+        }
         Box::pin(async move {
             let key_id = input["keyId"].as_str().ok_or("missing key ID")?;
             if input != json!({"keyId": key_id}) {
@@ -108,6 +139,12 @@ impl Handler for Probe {
 }
 
 async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
+    logs_host_with_cleanup(None).await
+}
+
+async fn logs_host_with_cleanup(
+    cleanup_gate: Option<Arc<fleet::CleanupGate>>,
+) -> (tempfile::TempDir, Arc<Host>) {
     let dir = tempfile::tempdir().unwrap();
     private_directory(dir.path()).unwrap();
     let root = Arc::new(
@@ -120,6 +157,7 @@ async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
         )
         .unwrap(),
     );
+    let root_id = root.root_id().to_owned();
     let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
     let contract = logs::contract();
     let logs = package(
@@ -132,7 +170,10 @@ async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
     );
     let probe_contract: Contract = serde_json::from_value(json!({
         "name":"maka.test.RemoteProbe", "version":1, "transport":"remote",
-        "interface":{"kind":"service","methods":{"commit":{
+        "interface":{"kind":"service","methods":{
+        "inspect":{"mode":"query", "input":{"type":"object"}, "output":{"type":"object"}, "resources":{}},
+        "record":{"mode":"mutation", "input":{"type":"object"}, "output":{"type":"object"}, "resources":{}},
+        "commit":{
             "mode":"mutation", "input":{"type":"object"}, "output":{"type":"object"},
             "progress":{"type":"object"},
             "resources":{"secret":{"type":{"name":"maka.text.utf8","version":1},"optional":false}}
@@ -147,6 +188,15 @@ async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
             "exports":{"Probe":{"contract":probe_contract,"availability":"required"}}
         }),
     );
+    let receipt_contract = maka_plugin_core::operation::receipt_reader_contract();
+    let receipts = package(
+        "test.receipts",
+        json!({
+            "implementation":{"kind":"native","implementation":operations::RECEIPT_READER},
+            "configuration":{"type":"object","properties":{},"required":[],"additionalProperties":false},
+            "imports":{},"exports":{"Receipts":{"contract":receipt_contract,"availability":"required"}}
+        }),
+    );
     let gateway = package(
         "test.gateway",
         json!({
@@ -154,7 +204,8 @@ async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
             "configuration":{"type":"object"},"exports":{},
             "imports":{
                 "hostLogs":{"contract":contract,"cardinality":{"kind":"one"}},
-                "probe":{"contract":probe_contract,"cardinality":{"kind":"one"}}
+                "probe":{"contract":probe_contract,"cardinality":{"kind":"one"}},
+                "receipts":{"contract":receipt_contract,"cardinality":{"kind":"one"}}
             }
         }),
     );
@@ -164,13 +215,19 @@ async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
             PROBE.into(),
             Arc::new(move |_, _| {
                 let contract = probe_contract.clone();
+                let root_id = root_id.clone();
+                let cleanup_gate = cleanup_gate.clone();
                 Box::pin(async move {
                     NativeActivation {
                         exports: Ok(BTreeMap::from([(
                             "Probe".into(),
                             Published {
                                 contract,
-                                value: Arc::new(Probe) as Arc<dyn Handler>,
+                                value: Arc::new(Probe {
+                                    root_id,
+                                    commits: Arc::new(AtomicUsize::new(0)),
+                                    cleanup_gate,
+                                }) as Arc<dyn Handler>,
                             },
                         )])),
                         owner: Arc::new(()),
@@ -186,18 +243,21 @@ async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
         serde_json::from_value(json!({"instances":{
             "logs":{"key":Uuid::new_v4(),"package":{"source":"pinned","package":logs.application_ref()},"usePackage":"host"},
             "probe":{"key":Uuid::new_v4(),"package":{"source":"pinned","package":probe.application_ref()},"usePackage":"host"},
+            "receipts":{"key":Uuid::new_v4(),"package":{"source":"pinned","package":receipts.application_ref()},"usePackage":"host"},
             "gateway":{"key":consumer,"package":{"source":"pinned","package":gateway.application_ref()},"usePackage":"host",
                 "bindings":{
                 "hostLogs":[{"kind":"instance","path":["logs"],"export":"HostLogs"}],
-                "probe":[{"kind":"instance","path":["probe"],"export":"Probe"}]
+                "probe":[{"kind":"instance","path":["probe"],"export":"Probe"}],
+                "receipts":[{"kind":"instance","path":["receipts"],"export":"Receipts"}]
             }}
         }})).unwrap(),
-        vec![], vec![logs, probe, gateway],
+        vec![], vec![logs, probe, receipts, gateway],
     ).await.unwrap();
     let configuration = Configuration::PublicHost {
         endpoints: serde_json::from_value(json!({
             "hostLogs":{"consumer":[consumer],"import":"hostLogs","grant":{"methods":["read","watch"],"recovery":false}},
-            "probe":{"consumer":[consumer],"import":"probe","grant":{"methods":["commit"],"recovery":false}}
+            "probe":{"consumer":[consumer],"import":"probe","grant":{"methods":["commit","inspect","record"],"recovery":false}},
+            "receipts":{"consumer":[consumer],"import":"receipts","grant":{"methods":["read"],"recovery":true}}
         })).unwrap(),
         native: Default::default(),
         product_methods: Default::default(),

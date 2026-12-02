@@ -1,0 +1,179 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  checkoutKey,
+  creationTarget,
+  groupLogicalProjects,
+  mergeCatalogHeads,
+  normalizeRepositoryIdentity,
+  sessionKey,
+} from '../app/scopedRoots.ts';
+
+const session = (
+  id,
+  updatedAt,
+  { pinned = false, path = '/workspace', projectId, worktree } = {},
+) => ({
+  id,
+  updatedAt,
+  pinned,
+  workspace: { path, projectId, worktree: worktree ? { directory: worktree } : null },
+});
+const source = (rootId, sessions, after = null) => ({ rootId, sessions, after });
+const row = (rootId, session) => ({ ref: { rootId, sessionId: session.id }, session });
+const ids = (rows) => rows.map(({ ref }) => [ref.rootId, ref.sessionId]);
+const project = (id, name, path) => ({
+  reference: { id },
+  available: true,
+  archived: false,
+  name,
+  path,
+});
+const root = (rootId, kind, connected) => ({
+  rootId,
+  kind,
+  connected,
+  name: rootId,
+  hostFs: false,
+  endpoints: ['agent'],
+});
+
+test('an explicit creation target remains unavailable if its Root disappears or has not loaded', () => {
+  const local = root('wsl', 'local', true);
+  const offline = root('home', 'remote', false);
+  assert.equal(creationTarget([local], 'home'), undefined);
+  assert.equal(creationTarget([local, offline], 'home'), offline);
+  assert.equal(creationTarget([local, offline], undefined), local);
+});
+
+test('the same session ID on two Roots has distinct rows, with deterministic pinned-first ordering', () => {
+  const result = mergeCatalogHeads(
+    [
+      source('b', [session('same', 20), session('later', 10)]),
+      source('a', [session('pin', 1, { pinned: true }), session('same', 20)]),
+    ],
+    5,
+  );
+  assert.deepEqual(ids(result.rows), [
+    ['a', 'pin'],
+    ['a', 'same'],
+    ['b', 'same'],
+    ['b', 'later'],
+  ]);
+  assert.notEqual(sessionKey(result.rows[1].ref), sessionKey(result.rows[2].ref));
+  assert.equal(result.hasMore, false);
+});
+
+test('an exhausted source with a cursor gates the other heads until its next page is known', () => {
+  const short = source('a', [session('a1', 40)], 'a1');
+  const other = source('b', [session('b1', 35), session('b2', 10)], 'b2');
+  const pending = mergeCatalogHeads([short, other], 3);
+  assert.deepEqual(ids(pending.rows), [['a', 'a1']]);
+  assert.equal(pending.waitingFor, 'a');
+
+  const complete = mergeCatalogHeads(
+    [source('a', [...short.sessions, session('a2', 38)]), other],
+    3,
+  );
+  assert.deepEqual(ids(complete.rows), [
+    ['a', 'a1'],
+    ['a', 'a2'],
+    ['b', 'b1'],
+  ]);
+  assert.equal(complete.waitingFor, null);
+  assert.equal(complete.hasMore, true);
+});
+
+test('the merge compares only exposed heads and preserves a Host cursor order that differs from updatedAt', () => {
+  const result = mergeCatalogHeads(
+    [
+      source('a', [session('first-on-a', 30), session('second-on-a', 60)]),
+      source('b', [session('first-on-b', 45)]),
+    ],
+    4,
+  );
+  assert.deepEqual(ids(result.rows), [
+    ['b', 'first-on-b'],
+    ['a', 'first-on-a'],
+    ['a', 'second-on-a'],
+  ]);
+});
+
+test('repository identity strips credentials, normalizes default ports and distinguishes unrelated origins', () => {
+  const canonical = 'github.com/apache/maka';
+  for (const remote of [
+    'https://name:secret@GITHUB.COM:443/Apache/Maka.git/?token=secret#fragment',
+    'ssh://git@github.com:22/apache/maka',
+    'git@github.com:apache/maka.git',
+    { host: 'github.com', owner: 'apache', repo: 'maka' },
+  ]) {
+    assert.equal(normalizeRepositoryIdentity(remote), canonical);
+  }
+  assert.notEqual(
+    normalizeRepositoryIdentity('ssh://git@example.com:2222/org/repo'),
+    normalizeRepositoryIdentity('git@example.com:org/repo'),
+  );
+  assert.equal(normalizeRepositoryIdentity('/local/path/repo.git'), null);
+  assert.equal(normalizeRepositoryIdentity('C:\\code\\repo'), null);
+  assert.equal(normalizeRepositoryIdentity('file:///local/path/repo.git'), null);
+});
+
+test('one logical repository preserves each Root and checkout and leaves unidentified paths scoped', () => {
+  const rows = [
+    row('desk', session('same', 40, { path: '/code/maka', projectId: 'p' })),
+    row(
+      'laptop',
+      session('same', 39, {
+        path: '/mnt/code/maka',
+        worktree: '/mnt/worktree/maka',
+        projectId: 'p',
+      }),
+    ),
+    row('desk', session('other', 38, { path: '/same' })),
+    row('laptop', session('other', 37, { path: '/same' })),
+  ];
+  const groups = groupLogicalProjects(
+    rows,
+    new Map([
+      ['desk', [project('p', 'Maka', '/code/maka')]],
+      ['laptop', [project('p', 'Maka other', '/mnt/code/maka')]],
+    ]),
+    new Map([
+      [checkoutKey('desk', '/code/maka'), 'github.com/apache/maka'],
+      [checkoutKey('laptop', '/mnt/worktree/maka'), 'github.com/apache/maka'],
+      [checkoutKey('laptop', '/mnt/code/maka'), 'github.com/apache/maka'],
+    ]),
+  );
+  assert.deepEqual(groups[0].checkouts, [
+    { rootId: 'desk', path: '/code/maka', projectId: 'p' },
+    { rootId: 'laptop', path: '/mnt/worktree/maka', projectId: null },
+    { rootId: 'laptop', path: '/mnt/code/maka', projectId: 'p' },
+  ]);
+  assert.deepEqual(ids(groups[0].sessions), [
+    ['desk', 'same'],
+    ['laptop', 'same'],
+  ]);
+  assert.deepEqual(
+    groups.slice(1).map((group) => group.checkouts[0].rootId),
+    ['desk', 'laptop'],
+  );
+});

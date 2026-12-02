@@ -58,7 +58,11 @@ impl Candidate {
         {
             return Err("native candidate requires its dedicated launcher pipe, not Node IPC or an updater lease".into());
         }
-        let root = RootOwner::open(&self.root.root, &RootNamespaces::for_current_account()?)?;
+        let path = self.root.root;
+        let root = tokio::task::spawn_blocking(move || {
+            RootOwner::open(&path, &RootNamespaces::for_current_account()?)
+        })
+        .await??;
         if root.root_id() != self.expected_root_id {
             return Err("candidate State Root identity mismatch".into());
         }
@@ -80,6 +84,8 @@ impl Candidate {
             watch_owner(owner_lost.clone())?;
         }
         let signals = super::signals::watch(cancel.clone())?;
+        let routing = crate::serve::BackgroundRouting::load(root.canonical_path()).await;
+        let router = std::sync::Arc::new(crate::serve::root_routes::DirectoryRouter::default());
         let host = crate::application::open_host(
             root,
             Options {
@@ -100,6 +106,7 @@ impl Candidate {
                 })
                 .unwrap_or(crate::application::Roots::Saved),
             None,
+            Some(router.clone()),
         )
         .await?;
         let mut product = host;
@@ -132,7 +139,8 @@ impl Candidate {
                 }
                 idle_cancel.cancel();
             });
-            let serving = super::serve::listen(endpoint, websocket, host.clone(), cancel);
+            let serving =
+                super::serve::listen(endpoint, websocket, &product, cancel, routing, router);
             tokio::pin!(serving);
             let result = tokio::select! {
                 biased;

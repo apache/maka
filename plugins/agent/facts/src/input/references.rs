@@ -140,6 +140,15 @@ pub struct SessionReference {
 
 /// Extract [#Room](maka://session/<id>) and [@Conversation](maka://session/<id>) links.
 pub fn extract_session_references(text: &str) -> Vec<SessionReference> {
+    extract_references(text, false)
+}
+
+/// Extract Room mention tokens, including Root-qualified conversation targets.
+pub fn extract_room_session_references(text: &str) -> Vec<SessionReference> {
+    extract_references(text, true)
+}
+
+fn extract_references(text: &str, allow_qualified: bool) -> Vec<SessionReference> {
     let mut found: Vec<SessionReference> = Vec::new();
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let bytes = text.as_bytes();
@@ -181,17 +190,35 @@ pub fn extract_session_references(text: &str) -> Vec<SessionReference> {
             i = next_bracket;
             continue;
         }
-        if !closed || !text[j..].starts_with("(maka://session/") {
-            i += 1;
-            continue;
-        }
-        let id_start = j + "(maka://session/".len();
+        let id_start = match &text[j..] {
+            suffix if closed && suffix.starts_with("(maka://session/") => {
+                j + "(maka://session/".len()
+            }
+            suffix if closed && allow_qualified && suffix.starts_with("(maka://root/") => j + 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
         let Some(rel_end) = text[id_start..].find(')') else {
             i += 1;
             continue;
         };
         let candidate = text[id_start..id_start + rel_end].trim_end_matches('/');
-        if crate::interaction::entity_id(candidate).is_ok() {
+        let qualified_session = || {
+            use crate::read::ResourceAddress;
+            let Ok(Some(ResourceAddress::RootSession(address))) = ResourceAddress::parse(candidate)
+            else {
+                return false;
+            };
+            matches!(
+                address.into_parts().1,
+                ResourceAddress::Session { through: None, .. }
+            )
+        };
+        if crate::interaction::entity_id(candidate).is_ok()
+            || (allow_qualified && qualified_session())
+        {
             let (kind, explicit_mention, clean_label) =
                 if let Some(rest) = raw_label.strip_prefix('#') {
                     (SessionReferenceKind::Room, false, rest.trim().to_owned())

@@ -84,6 +84,7 @@ import {
   formatInlineMention,
   formatRoomPreviewText,
   roomAuthorSession,
+  roomMemberId,
   roomAvatarColor,
   roomAvatarInitial,
   roomMentionAt,
@@ -449,6 +450,7 @@ export function RoomComposer(props: {
     buildRoomMentionChoices({
       roomId: props.sessionId,
       members: props.members(),
+      name: props.name,
       sessions: choices(),
       alreadyMentioned: new Set(effectiveMentions()),
       query: pickerQuery(),
@@ -489,12 +491,7 @@ export function RoomComposer(props: {
     const current = text();
     const inserted =
       entry.kind === 'all'
-        ? (() => {
-            const membersById = new Map(props.members().map((m) => [m.sessionId, m.title]));
-            return entry.ids
-              .map((id) => formatInlineMention(id, membersById.get(id) ?? props.name(id)))
-              .join('');
-          })()
+        ? entry.ids.map((id) => formatInlineMention(id, props.name(id))).join('')
         : formatInlineMention(entry.id, entry.title, entry.kind);
 
     if (token) {
@@ -937,7 +934,7 @@ export function RoomComposer(props: {
                   primary: true,
                   onPress: () => {
                     const first = waiting()[0];
-                    if (first) props.openAgent(first.sessionId);
+                    if (first) props.openAgent(roomMemberId(first));
                   },
                 }}
               />

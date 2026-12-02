@@ -1,0 +1,446 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { cleanup, computed, effect, signal } from 'nsh';
+import type {
+  AgentProjectCursor,
+  AgentProjectsPage,
+  AgentSessionFilter,
+  AgentSessionPage,
+  AgentSessionPosition,
+} from '../../../../packages/plugin-sdk/src/index.js';
+import {
+  mirrorPage,
+  type MirrorProjects,
+  type MirrorSessions,
+} from '../../../../plugins/shared/makaServer';
+import { readMirror, rootClient, type RootSubscription } from './rootClient';
+import {
+  checkoutKey,
+  checkoutPath,
+  groupLogicalProjects,
+  mergeCatalogHeads,
+  normalizeRepositoryIdentity,
+  type CatalogProject,
+  type CatalogSession,
+  type RootInfo,
+} from './scopedRoots';
+import { errorMessage, UiError } from './text';
+
+const PAGE_SIZE = 32;
+type Window = {
+  page: { revision: string; after: string | null };
+  sessions: CatalogSession[];
+};
+type RootRead = {
+  root: RootInfo;
+  filter: AgentSessionFilter;
+  mirrored: boolean;
+  stream?: RootSubscription<AgentSessionPage>;
+  window?: Window;
+  mirrorCursor?: unknown | null;
+  mirrorSyncedAt?: number;
+  mirrorProjectNames?: Map<string, string>;
+  cursors: Set<string>;
+  extending?: Window;
+  superseded?: Window;
+  catalogError?: unknown;
+  projectError?: unknown;
+  projects?: CatalogProject[];
+};
+
+const listInput = (
+  filter: AgentSessionFilter,
+  position: AgentSessionPosition = { kind: 'start' },
+) => ({
+  kind: 'agent' as const,
+  filter,
+  rootsOnly: filter === 'all',
+  scope: { kind: 'all' as const },
+  position,
+});
+
+export function createRootCatalog(
+  active: () => boolean,
+  roots: () => readonly RootInfo[],
+  checkConnections: () => void,
+) {
+  const filter = signal<AgentSessionFilter>('all');
+  const extent = signal(PAGE_SIZE);
+  const change = signal(0);
+  const restart = signal(0);
+  const sources = new Map<string, RootRead>();
+  const identities = new Map<string, string | null>();
+  const inFlight = new Set<string>();
+  let alive = true;
+  const publish = () => change.set(change() + 1);
+  const owns = (read: RootRead) => alive && sources.get(read.root.rootId) === read;
+  const close = (stream?: RootSubscription<AgentSessionPage>) =>
+    stream?.close().catch((reason) => console.warn('Could not close Root catalog:', reason));
+  cleanup(() => {
+    alive = false;
+    for (const read of sources.values()) void close(read.stream);
+    sources.clear();
+  });
+
+  const loadProjects = async (read: RootRead) => {
+    const root = rootClient(read.root.rootId);
+    try {
+      const projects: CatalogProject[] = [];
+      let cursor: AgentProjectCursor | null = null;
+      do {
+        const page: AgentProjectsPage = await root.query('agent', 'projects', {
+          kind: 'list' as const,
+          cursor,
+        });
+        if (!owns(read)) return;
+        if (page.kind !== 'projects') throw new UiError('Projects are unavailable.');
+        if (page.next && page.next.after === cursor?.after)
+          throw new UiError('Conversation paging did not advance. Refresh to continue.');
+        projects.push(...page.projects);
+        cursor = page.next ?? null;
+      } while (cursor !== null);
+      read.projects = projects;
+    } catch (reason) {
+      if (!owns(read)) return;
+      read.projectError = reason;
+    }
+    publish();
+  };
+
+  const toMirroredSessions = (
+    read: RootRead,
+    items: MirrorSessions['sessions'],
+    offset: number,
+  ): CatalogSession[] => {
+    const baseTime = read.mirrorSyncedAt ?? 0;
+    const projectNames = read.mirrorProjectNames ?? new Map<string, string>();
+    return items
+      .filter((item) => item.kind === 'agent')
+      .map((item, index) => ({
+        id: item.sessionId,
+        kind: item.kind,
+        title: item.title,
+        updatedAt: Math.max(0, baseTime - offset - index),
+        pinned: false,
+        activity: 'idle' as const,
+        workspace: {
+          path: (item.projectId ? projectNames.get(item.projectId) : undefined) ?? read.root.name,
+          projectId: item.projectId,
+          worktree: null,
+        },
+      }));
+  };
+
+  const loadMirrored = async (read: RootRead) => {
+    try {
+      const projectsReply = await readMirror({ kind: 'projects' });
+      if (!owns(read)) return;
+      const projectNames = new Map<string, string>();
+      const mirroredProjects: CatalogProject[] = [];
+      if (projectsReply.kind === 'ready') {
+        const value = projectsReply.value as MirrorProjects;
+        for (const group of value.projects) {
+          for (const checkout of group.checkouts) {
+            if (checkout.rootId !== read.root.rootId) continue;
+            projectNames.set(checkout.projectId, checkout.name);
+            mirroredProjects.push({
+              reference: { id: checkout.projectId },
+              name: checkout.name,
+              path: checkout.name,
+              available: true,
+              archived: false,
+            });
+            identities.set(
+              checkoutKey(read.root.rootId, checkout.name),
+              checkout.repoIdentity ?? null,
+            );
+          }
+        }
+      }
+      read.mirrorProjectNames = projectNames;
+      read.projects = mirroredProjects;
+
+      let result = await mirrorPage(readMirror, {
+        kind: 'sessions',
+        rootId: read.root.rootId,
+      });
+      if (!owns(read)) return;
+      if (result.reply.kind === 'changed') {
+        result = await mirrorPage(readMirror, {
+          kind: 'sessions',
+          rootId: read.root.rootId,
+        });
+        if (!owns(read)) return;
+      }
+      if (result.reply.kind !== 'ready') {
+        read.window = { page: { revision: 'mirror', after: null }, sessions: [] };
+        publish();
+        return;
+      }
+      const value = result.reply.value as MirrorSessions;
+      const coverage = value.coverage.find((item) => item.rootId === read.root.rootId);
+      read.mirrorSyncedAt = coverage?.lastSyncedAtMs ?? Date.now();
+      read.mirrorCursor = value.nextCursor;
+      const sessions = toMirroredSessions(read, value.sessions, 0);
+      read.window = {
+        page: { revision: 'mirror', after: value.nextCursor != null ? 'mirror' : null },
+        sessions,
+      };
+      read.catalogError = undefined;
+    } catch (reason) {
+      if (owns(read)) read.catalogError = reason;
+    }
+    if (owns(read)) publish();
+  };
+
+  const watch = async (read: RootRead) => {
+    try {
+      const stream = await rootClient(read.root.rootId).subscribe(
+        'catalog',
+        listInput(read.filter),
+      );
+      if (!owns(read)) {
+        await close(stream);
+        return;
+      }
+      read.stream = stream;
+      while (owns(read)) {
+        const page = await stream.next();
+        if (!owns(read)) return;
+        if (page === null) throw new UiError('Conversation updates ended. Refresh to reconnect.');
+        if (read.window?.page.revision === page.revision) continue;
+        read.window = { page, sessions: page.sessions };
+        read.catalogError = undefined;
+        read.cursors.clear();
+        publish();
+      }
+    } catch (reason) {
+      if (owns(read)) {
+        read.catalogError = reason;
+        publish();
+        checkConnections();
+      }
+    } finally {
+      const stream = read.stream;
+      read.stream = undefined;
+      await close(stream);
+    }
+  };
+
+  const clear = () => {
+    for (const read of sources.values()) {
+      const stream = read.stream;
+      read.stream = undefined;
+      void close(stream);
+    }
+    sources.clear();
+  };
+
+  effect(() => {
+    const allRoots = active() ? roots() : [];
+    const connected = allRoots.filter((root) => root.connected && root.endpoints.includes('agent'));
+    const currentFilter = filter();
+    const mirrored =
+      currentFilter === 'all' ? allRoots.filter((root) => !root.connected && root.mirrored) : [];
+    restart();
+    clear();
+    for (const root of connected) {
+      const read: RootRead = {
+        root,
+        filter: currentFilter,
+        mirrored: false,
+        cursors: new Set(),
+      };
+      sources.set(root.rootId, read);
+      void watch(read);
+      if (currentFilter === 'all') void loadProjects(read);
+    }
+    for (const root of mirrored) {
+      const read: RootRead = {
+        root,
+        filter: currentFilter,
+        mirrored: true,
+        cursors: new Set(),
+      };
+      sources.set(root.rootId, read);
+      void loadMirrored(read);
+    }
+    change.update((value) => value + 1);
+  });
+
+  const extend = async (read: RootRead) => {
+    const previous = read.window;
+    if (!previous?.page.after || read.extending === previous || read.superseded === previous)
+      return;
+    read.extending = previous;
+    const current = () => owns(read) && read.window === previous;
+    if (read.mirrored) {
+      try {
+        const { reply, restarted } = await mirrorPage(readMirror, {
+          kind: 'sessions',
+          rootId: read.root.rootId,
+          cursor: read.mirrorCursor ?? undefined,
+        });
+        if (!current()) return;
+        if (reply.kind !== 'ready') {
+          read.mirrorCursor = null;
+          read.window = { page: { revision: 'mirror', after: null }, sessions: previous.sessions };
+          return;
+        }
+        const value = reply.value as MirrorSessions;
+        read.mirrorCursor = value.nextCursor;
+        const base = restarted ? [] : previous.sessions;
+        const added = toMirroredSessions(read, value.sessions, base.length);
+        read.window = {
+          page: { revision: 'mirror', after: value.nextCursor != null ? 'mirror' : null },
+          sessions: [...base, ...added],
+        };
+      } catch (reason) {
+        if (current()) read.catalogError = reason;
+      } finally {
+        if (read.extending === previous) read.extending = undefined;
+        if (owns(read)) publish();
+      }
+      return;
+    }
+    const { after: cursor, revision } = previous.page;
+    try {
+      const next = await rootClient(read.root.rootId).query(
+        'agent',
+        'list',
+        listInput(read.filter, { kind: 'after', revision, cursor }),
+      );
+      if (!current()) return;
+      if (next.revision !== revision) {
+        read.superseded = previous;
+        return;
+      }
+      if (
+        next.sessions.length === 0 ||
+        next.after === cursor ||
+        (next.after && read.cursors.has(next.after))
+      )
+        throw new UiError('Conversation paging did not advance. Refresh to continue.');
+      read.cursors.add(cursor);
+      read.window = { page: next, sessions: [...previous.sessions, ...next.sessions] };
+    } catch (reason) {
+      if (!current()) return;
+      if (errorMessage(reason).endsWith('agent_catalog_changed')) read.superseded = previous;
+      else read.catalogError = reason;
+    } finally {
+      if (read.extending === previous) read.extending = undefined;
+      if (owns(read)) publish();
+    }
+  };
+
+  const merged = computed(() => {
+    change();
+    const loading = [...sources.values()].some((read) => !read.window && !read.catalogError);
+    const ready = [...sources.values()].flatMap(({ root, window, catalogError }) =>
+      window
+        ? [
+            {
+              rootId: root.rootId,
+              sessions: window.sessions,
+              after: catalogError ? null : window.page.after,
+            },
+          ]
+        : [],
+    );
+    return loading
+      ? { rows: [], waitingFor: null, hasMore: false, loading }
+      : { ...mergeCatalogHeads(ready, extent()), loading };
+  });
+  effect(() => {
+    const rootId = merged().waitingFor;
+    if (rootId !== null) {
+      const read = sources.get(rootId);
+      if (read) void extend(read);
+    }
+  });
+
+  function identifyCheckouts() {
+    if (!alive || !active() || filter() !== 'all') return;
+    for (const { ref, session } of merged().rows) {
+      if (sources.get(ref.rootId)?.mirrored) continue;
+      const key = checkoutKey(ref.rootId, checkoutPath(session));
+      if (identities.has(key) || inFlight.has(key)) continue;
+      inFlight.add(key);
+      void rootClient(ref.rootId)
+        .query('agent', 'gitRevisions', { sessionId: ref.sessionId })
+        .then((result) => {
+          const origin = result?.remotes.find(({ remote }) => remote === 'origin');
+          const remote = origin ?? (result?.remotes.length === 1 ? result.remotes[0] : undefined);
+          if (!alive) return;
+          const identity = remote ? normalizeRepositoryIdentity(remote) : null;
+          identities.set(key, identity);
+          for (const { path } of result?.worktrees ?? [])
+            identities.set(checkoutKey(ref.rootId, path), identity);
+        })
+        .catch((reason) => {
+          if (!alive) return;
+          // Keep the checkout usable if its repository is unavailable on its Host.
+          console.warn('Could not read checkout repository:', reason);
+          identities.set(key, null);
+        })
+        .finally(() => {
+          inFlight.delete(key);
+          if (alive) publish();
+        });
+    }
+  }
+  effect(identifyCheckouts);
+
+  return {
+    filter,
+    merged,
+    groups: computed(() => {
+      change();
+      if (filter() !== 'all') return [];
+      const projects = new Map(
+        [...sources].map(([rootId, read]) => [rootId, read.projects ?? []] as const),
+      );
+      return groupLogicalProjects(merged().rows, projects, identities);
+    }),
+    errors: computed(() => {
+      change();
+      return [...sources.values()].flatMap(({ root, catalogError, projectError }) =>
+        [catalogError, projectError]
+          .filter((reason) => reason !== undefined)
+          .map((reason) => ({ root, reason })),
+      );
+    }),
+    setFilter(next: AgentSessionFilter) {
+      if (next !== filter()) {
+        extent.set(PAGE_SIZE);
+        filter.set(next);
+      }
+    },
+    more() {
+      if (merged().hasMore && merged().waitingFor === null) extent.set(extent() + PAGE_SIZE);
+    },
+    refresh() {
+      identities.clear();
+      restart.set(restart() + 1);
+    },
+  };
+}
+
+export type RootCatalog = ReturnType<typeof createRootCatalog>;

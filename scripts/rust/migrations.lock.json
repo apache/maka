@@ -26,6 +26,10 @@
         "version": 65,
         "sha384": "c16d8e6b21c6b390ec5e4547f5357c0ac20c57b60d5d6c8a2c1c275801f24dfcec18b7d3720d4648f81d5d8b00c13d3a"
       },
+      "platform/event-log/migrations/0072_checkpoint_handoff.sql": {
+        "version": 72,
+        "sha384": "db962147efd735c7f931178c77cffc8fdb55cd35fe7787b9712e6a28bbe29f224756051d5e31fb08c54c77ebfa1067a9"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"
@@ -281,6 +285,10 @@
       "plugins/agent/state/migrations/0071_remove_memory_read_walls.sql": {
         "version": 71,
         "sha384": "c2f30044555046b9d52034b643657dbe3a6b84af6615b7681af84fb9e02b090ac8f575312311ee0bb77328cf6e84683e"
+      },
+      "plugins/agent/state/migrations/0073_cross_root_rooms.sql": {
+        "version": 73,
+        "sha384": "25bbb97022035f13ae0ab64ebfd38c0aa566b08936ffc03ba5a9451df84b5e455fc3ac52a5f2aa8d67bd0f77985a88fa"
       }
     },
     "checkpoint-repository": {
@@ -295,6 +303,10 @@
       "platform/event-log/migrations/repository/0003_execution.sql": {
         "version": 3,
         "sha384": "3960aa8017e95726dbd9d162788f681b8e86d0b13e67ddf2d01ad2a24b3ec974f59f72d9deca5a80357fee307afec32a"
+      },
+      "platform/event-log/migrations/repository/0004_handoff.sql": {
+        "version": 4,
+        "sha384": "1d6a0228a2222fa0d0b6b639990dc809c54326631bdc539f4afcd3555422d5c78724cad566a0b05980f5877acfb6116e"
       }
     },
     "settings": {
@@ -321,6 +333,10 @@
       "plugins/settings/store/migrations/0006_host_remote_transport.sql": {
         "version": 6,
         "sha384": "6fdcab10a6ca4165160470ce05f92ade2703fdb6df2cf13fd254bd1caf7ae24db1b7cbee215ed0f6b7a7b8b20933bf49"
+      },
+      "plugins/settings/store/migrations/0007_peer_access_directory.sql": {
+        "version": 7,
+        "sha384": "a07174500acde4fea1381f922eb8e253ec451ab401600367e534db0d6d53f79fbfc0c268d27ab6c2911d79a35eb8bc74"
       }
     },
     "deployment": {
@@ -331,6 +347,16 @@
       "products/maka/cli/migrations/deployment/0002_retire_rust_preview_policy.sql": {
         "version": 2,
         "sha384": "5164908f4ff688042c2b7c0735593d84704359e3c4010288d2a7b74e5bbee0a0466385ccce3e6122929290ef1b2003bb"
+      }
+    },
+    "maka-server": {
+      "platform/remote-transport/migrations/0001_directory.sql": {
+        "version": 1,
+        "sha384": "d3f90f2e13c9344a6d7a5d46cf1924c9d68285430b39ba8677a98fac2b9f6f7e0f2f587e1e06b5aba88a936baeba01c6"
+      },
+      "platform/remote-transport/migrations/0002_shared_config.sql": {
+        "version": 2,
+        "sha384": "8c9de59b2b5424d96874f402a578978628d475a00fa43d2ab91b48d798b4a62697a5fc7082d11578ae6e6b574b0ea301"
       }
     }
   }

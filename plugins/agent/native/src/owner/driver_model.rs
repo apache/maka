@@ -5595,7 +5595,7 @@ fn run_went_through_skill_preparation(
             None | Some(maka_agent_facts::message::MessageOrigin::Room { .. })
         ) || matches!(
             &source.message.origin,
-            Some(maka_agent_facts::message::MessageOrigin::Session { execution })
+            Some(maka_agent_facts::message::MessageOrigin::Session { execution, .. })
                 if execution.session_id != session_id
         )
     })

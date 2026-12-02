@@ -32,7 +32,7 @@ use maka_event_log::{
 use maka_host_runtime::application::{
     NativeRegistry,
     host::{Configuration, Host, LifecycleMode, Options, PeerPairingOptions},
-    logs,
+    logs, operations,
     transport::GATEWAY,
 };
 use maka_ios_shell::{bridge::HostBridge, engine_config};
@@ -58,6 +58,8 @@ use uuid::Uuid;
 
 #[path = "ios_shell_behaviors/attachments.rs"]
 mod attachments;
+#[path = "ios_shell_behaviors/operation_recovery.rs"]
+mod operation_recovery;
 
 fn package(id: &str, host: Value) -> Package {
     Package::new(BTreeMap::from([(
@@ -145,7 +147,7 @@ async fn test_host(with_agent: bool) -> (tempfile::TempDir, Arc<Host>, Arc<RootS
         );
         imports["agent"] = json!({"contract":contract,"cardinality":{"kind":"one"}});
         endpoints["agent"] = json!({"consumer":[consumer],"import":"agent","grant":{
-            "methods":["create","list","catalog","projects","models","observe","history","watch","send",
+            "methods":["create","list","catalog","projects","directories","models","presets","observe","history","watch","send",
                 "attachmentImage","uploadAttachment","markRead","pendingInteractions","queue","fork"],
             "recovery":true,
         }});
@@ -173,6 +175,21 @@ async fn test_host(with_agent: bool) -> (tempfile::TempDir, Arc<Host>, Arc<RootS
         )
         .unwrap();
     }
+    let receipt_reader = operations::native();
+    let receipt_contract = &receipt_reader.exports["Receipts"];
+    let receipts = package(
+        "test.receipts",
+        json!({
+            "implementation":{"kind":"native","implementation":receipt_reader.implementation},
+            "configuration":receipt_reader.configuration,
+            "imports":{},"exports":{"Receipts":{"contract":receipt_contract,"availability":"required"}}
+        }),
+    );
+    imports["receipts"] = json!({"contract":receipt_contract,"cardinality":{"kind":"one"}});
+    endpoints["receipts"] = json!({"consumer":[consumer],"import":"receipts","grant":{"methods":["read"],"recovery":true}});
+    bindings["receipts"] = json!([{"kind":"instance","path":["receipts"],"export":"Receipts"}]);
+    instances["receipts"] = json!({"key":Uuid::new_v4(),"package":{"source":"pinned","package":receipts.application_ref()},"usePackage":"host"});
+    packages.push(receipts);
     let gateway = package(
         "test.gateway",
         json!({
@@ -320,8 +337,9 @@ async fn signed_invite_is_confirmed_on_the_live_connection_and_revocation_is_vis
     let support = tempfile::tempdir().unwrap();
     let channel = HostChannel::new();
     let runtime = tokio::runtime::Handle::current();
-    let bridge =
-        HostBridge::attach(channel.clone(), support.path().to_owned(), runtime.clone()).unwrap();
+    let bridge = HostBridge::attach(channel.clone(), support.path().to_owned(), runtime.clone())
+        .await
+        .unwrap();
     let mut config = engine_config(channel, runtime);
     config.viewport = Size::new(px(390.), px(844.));
     config.environment = Environment {
@@ -435,8 +453,9 @@ async fn signed_invite_is_confirmed_on_the_live_connection_and_revocation_is_vis
     use nsh_core::platform::{Lifecycle, NetworkKind};
     let channel = HostChannel::new();
     let runtime = tokio::runtime::Handle::current();
-    let _bridge =
-        HostBridge::attach(channel.clone(), support.path().to_owned(), runtime.clone()).unwrap();
+    let _bridge = HostBridge::attach(channel.clone(), support.path().to_owned(), runtime.clone())
+        .await
+        .unwrap();
     let mut config = engine_config(channel, runtime);
     config.viewport = Size::new(px(390.), px(844.));
     config.environment = Environment {
@@ -601,7 +620,7 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         let support = tempfile::tempdir().unwrap();
         let channel = HostChannel::new();
         let runtime = tokio::runtime::Handle::current();
-        let _bridge = HostBridge::attach(channel.clone(), support.path().into(), runtime.clone()).unwrap();
+        let _bridge = HostBridge::attach(channel.clone(), support.path().into(), runtime.clone()).await.unwrap();
         let (reply, replies) = mpsc::unbounded_channel();
         let (item, mut items) = mpsc::unbounded_channel();
         let (state, mut states) = mpsc::unbounded_channel();
@@ -664,7 +683,7 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         let state = driver.call("ios.bootstrap", json!({})).await;
         let b_session = state["connections"][&b_id]["connection"]["session"].clone();
         assert_eq!(state["connections"][&a_id]["status"], "connected");
-        assert_eq!(state["active"]["rootId"], b_id);
+        assert_eq!(state["connections"][&b_id]["status"], "connected");
         driver.call("ios.networkChange", json!({})).await;
         for (name, reason) in [("界".repeat(43), "tooLong"), ("Build\nMac".into(), "controlCharacter")] {
             let invalid = driver.call("ios.renameHost", json!({"rootId":b_id,"hostName":name})).await;
@@ -676,7 +695,6 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         let renamed = driver.call("ios.renameHost", json!({"rootId":b_id,"hostName":"  Build Mac  "})).await;
         assert_eq!(renamed["kind"], "saved");
         let renamed = &renamed["snapshot"];
-        assert_eq!(renamed["active"]["hostName"], "Build Mac");
         assert_eq!(renamed["connections"][&b_id]["connection"]["hostName"], "Build Mac");
         assert_eq!(renamed["connections"][&b_id]["connection"]["session"], b_session);
         loop {
@@ -688,7 +706,7 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         }
 
         let save = |root: &str| json!({
-            "rootId":root, "generation":state["connections"][root]["connection"]["generation"],
+            "rootId":root, "generation":state["connections"][root]["connection"]["generation"], "operationId":Uuid::new_v4(),
             "endpoint":"web", "method":"save",
             "input":{"revision":null,"settings":{"enabled":true,"source":"custom","backend":{"kind":"tavily"}}}
         });
@@ -733,7 +751,7 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         assert!(rejected[0]["ok"]["notSubmitted"].as_str().unwrap().contains("does not accept a secret"));
         let saved = driver.call("ios.hostMutate", json!({
             "rootId":b_id, "generation":state["connections"][&b_id]["connection"]["generation"],
-            "endpoint":"web", "method":"saveKey", "secret":secret,
+            "endpoint":"web", "method":"saveKey", "secret":secret, "operationId":Uuid::new_v4(),
             "input":{"settingsRevision":snapshots[1]["ok"]["value"]["revision"],"revision":null}
         })).await;
         assert_eq!(saved["value"]["kind"], "updated");
@@ -808,6 +826,7 @@ async fn detached_engine_subscriptions_do_not_reach_the_replacement_engine() {
             support.path().into(),
             tokio::runtime::Handle::current(),
         )
+        .await
         .unwrap();
         let (reply_tx, replies) = mpsc::unbounded_channel();
         channel.handle("test.reply", move |mut call| {
@@ -906,6 +925,272 @@ async fn detached_engine_subscriptions_do_not_reach_the_replacement_engine() {
     })
     .await
     .unwrap();
+}
+
+const SERVER_INVITE: &str = "maka://server/v1?url=https%3A%2F%2Ffleet.example&invite=fixture";
+
+fn server_enrollment_fixture(configured: bool) -> (EngineConfig, mpsc::UnboundedReceiver<Value>) {
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", move |call| {
+        call.resolve(
+            json!({"revision":1,"hosts":[],"connections":{},"serverConfigured":configured}),
+        )
+    });
+    let (joined, receipts) = mpsc::unbounded_channel();
+    channel.handle("ios.enrollServer", move |mut call| {
+        joined.send(call.take_data()).unwrap();
+        call.resolve(Value::Null);
+    });
+    channel.handle("ios.refreshServer", |call| {
+        call.resolve(json!({"revision":2,"hosts":[],"connections":{},"serverConfigured":true}))
+    });
+    let mut config = engine_config(channel, tokio::runtime::Handle::current());
+    config.viewport = Size::new(px(390.), px(844.));
+    config.environment.os = Os::Ios;
+    config.environment.reduce_motion = true;
+    (config, receipts)
+}
+
+#[tokio::test]
+async fn server_enrollment_accepts_a_pasted_link_or_manual_fields() {
+    for manual in [false, true] {
+        let (config, mut receipts) = server_enrollment_fixture(false);
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("label:Join Maka Server").unwrap();
+        app.press("label:Join Maka Server").unwrap();
+        app.wait_for("label:Paste invitation link").unwrap();
+        assert!(!app.screen().matches("label:Maka Server URL").unwrap());
+        assert!(!app.screen().enabled("label:Join Maka Server").unwrap());
+        if manual {
+            app.press("label:Manual setup").unwrap();
+            app.type_text("label:Maka Server URL", "https://fleet.example")
+                .unwrap();
+            app.type_text("label:Server invite token", "fixture")
+                .unwrap();
+        } else {
+            app.type_text("label:Paste invitation link", "not a link")
+                .unwrap();
+            app.press("label:Join Maka Server").unwrap();
+            app.wait_for("text:Enter a valid Maka Server invitation link.")
+                .unwrap();
+            app.clear("label:Paste invitation link").unwrap();
+            app.type_text("label:Paste invitation link", SERVER_INVITE)
+                .unwrap();
+        }
+        app.press("label:Join Maka Server").unwrap();
+        app.wait_for("label:Search across computers").unwrap();
+        assert_eq!(
+            receipts.try_recv().unwrap(),
+            json!({
+                "serverUrl":"https://fleet.example","inviteToken":"fixture","deviceName":"Maka iPhone"
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn server_invitation_from_scanner_or_deep_link_waits_for_confirmation() {
+    use nsh_core::{EventKind, EventPayload, MountItem};
+
+    for entry in ["deep-link", "onboarding", "settings"] {
+        let settings = entry == "settings";
+        let scan = entry != "deep-link";
+        let (config, mut receipts) = server_enrollment_fixture(settings);
+        let mut app = if scan {
+            Headless::start(config).unwrap()
+        } else {
+            Headless::start_with_link(config, SERVER_INVITE).unwrap()
+        };
+        if scan {
+            let (mounted, mut scanner) = mpsc::unbounded_channel();
+            app.observe(move |_, batch| {
+                for item in &batch.items {
+                    if let MountItem::Component { id, name } = item
+                        && name.as_ref() == "MakaCodeScanner"
+                    {
+                        mounted.send(*id).unwrap();
+                    }
+                }
+            });
+            if settings {
+                app.wait_for("label:Search across computers").unwrap();
+                app.send_url_scheme("maka://settings");
+                app.wait_for("label:Maka Server").unwrap();
+                app.press("label:Maka Server").unwrap();
+            } else {
+                app.wait_for("label:Join Maka Server").unwrap();
+                app.press("label:Join Maka Server").unwrap();
+            }
+            app.press("label:Scan QR Code").unwrap();
+            let id = scanner.try_recv().expect("scanner mounted");
+            app.engine().control().dispatch_event(
+                id,
+                EventKind::NativeEvent,
+                EventPayload::Native {
+                    name: "scan".into(),
+                    data: json!({"format":"qr","value":SERVER_INVITE}),
+                },
+            );
+        }
+        app.wait_for("text:https://fleet.example").unwrap();
+        assert!(!app.screen().matches("label:Paste invitation link").unwrap());
+        assert!(receipts.try_recv().is_err());
+        app.press("label:Join Maka Server").unwrap();
+        if settings {
+            app.wait_for("label:Maka Server").unwrap();
+            assert!(!app.screen().matches("label:Paste invitation link").unwrap());
+            assert!(!app.screen().matches("label:Join Maka Server").unwrap());
+        } else {
+            app.wait_for("label:Search across computers").unwrap();
+        }
+        assert_eq!(
+            receipts.try_recv().unwrap(),
+            json!({
+                "serverUrl":"https://fleet.example","inviteToken":"fixture","deviceName":"Maka iPhone"
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn paired_phone_confirms_a_server_invitation_received_before_bootstrap() {
+    let (config, mut receipts) = server_enrollment_fixture(false);
+    let (bootstrap_started, mut bootstrap) = mpsc::unbounded_channel();
+    config.host.handle("ios.bootstrap", move |call| {
+        bootstrap_started.send(call.into_reply().unwrap()).unwrap();
+    });
+    let mut app = Headless::start_with_link(config, SERVER_INVITE).unwrap();
+    assert!(app.settle());
+    assert!(!app.screen().matches("label:Join Maka Server").unwrap());
+    bootstrap
+        .try_recv()
+        .unwrap()
+        .resolve(side_host_state(1, None));
+
+    app.wait_for("text:https://fleet.example").unwrap();
+    app.wait_for("label:Join Maka Server").unwrap();
+    assert!(receipts.try_recv().is_err());
+    app.press("label:Join Maka Server").unwrap();
+    assert_eq!(
+        receipts.try_recv().unwrap(),
+        json!({
+            "serverUrl":"https://fleet.example","inviteToken":"fixture","deviceName":"Maka iPhone"
+        })
+    );
+    app.wait_for_gone("label:Join Maka Server", Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("label:Search across computers").unwrap();
+}
+
+#[tokio::test]
+async fn cross_computer_search_preserves_the_chat_route_through_reconnect_and_back() {
+    fn state(revision: u64, connected: bool) -> Value {
+        let mut value = side_host_state(revision, connected.then_some(revision));
+        value["hosts"][0]["mirrored"] = json!(true);
+        value["serverConfigured"] = json!(true);
+        value
+    }
+
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| call.resolve(state(1, true)));
+    channel.handle("ios.refreshServer", |call| call.resolve(state(1, true)));
+    let session = json!({
+        "id":"room","title":"Live Room","kind":"room","activity":"idle","revision":1,
+        "workspace":{"path":"/work"},
+    });
+    channel.handle("ios.hostQuery", move |mut call| {
+        let data = call.take_data();
+        let value = match data["method"].as_str().unwrap() {
+            "list" => json!({"sessions":[],"revision":"head","needsYouCount":0}),
+            "observe" => {
+                assert_eq!(data["input"]["sessionId"], "room");
+                json!({"session":session,"through":1,"run":null})
+            }
+            "history" => json!({"kind":"room","page":{"items":[{
+                "id":"live","sequence":1,"content":{"text":"Live room message","attachments":[]},
+                "author":{"kind":"human"},"createdAt":0,
+            }],"through":1,"before":null,"after":null}}),
+            "botOutbox" => json!({"isBot":false}),
+            method => panic!("unexpected query: {method}"),
+        };
+        call.resolve(json!({"value":value}));
+    });
+    channel.handle("ios.subscribe", |mut call| {
+        let data = call.take_data();
+        call.resolve(json!({
+            "rootId":"root","generation":data["generation"],"subscriptionId":data["subscriptionId"],
+        }));
+    });
+    channel.handle("ios.unsubscribe", |call| {
+        call.resolve(json!({"cancelled":true}))
+    });
+    let (transcript, mut reads) = mpsc::unbounded_channel();
+    channel.handle("ios.readMirror", move |mut call| {
+        let input = call.take_data();
+        let value = match input["kind"].as_str().unwrap() {
+            "projects" => json!({"projects":[]}),
+            "sessions" => json!({"sessions":[],"coverage":[],"nextCursor":null}),
+            "search" => {
+                assert_eq!(input["query"], "fixture");
+                json!({"hits":[{
+                    "rootId":"root","sessionId":"room","kind":"room",
+                    "title":"Room from search","snippet":"fixture",
+                }]})
+            }
+            "transcript" => {
+                transcript.send(input.clone()).unwrap();
+                json!({
+                    "rootId":"root","sessionId":"room","kind":"room","title":"Offline Room",
+                    "lastSyncedAtMs":1,"nextCursor":null,
+                    "messages":[{
+                        "messageId":"mirror","role":"user","bodyText":"Mirrored room message",
+                        "createdAtMs":1
+                    }],
+                    "pendingApprovals":[{
+                        "requestId":"approval","summary":"Approve filesystem change","createdAtMs":1
+                    }],
+                })
+            }
+            kind => panic!("unexpected mirror read: {kind}"),
+        };
+        call.resolve(json!({"kind":"ready","value":value}));
+    });
+    let mut config = engine_config(channel, tokio::runtime::Handle::current());
+    config.viewport = Size::new(px(390.), px(844.));
+    config.environment.os = Os::Ios;
+    config.environment.reduce_motion = true;
+    let mut app = Headless::start(config).unwrap();
+
+    app.wait_for("label:Search across computers").unwrap();
+    app.press("label:Search across computers").unwrap();
+    app.wait_for("label:Search…").unwrap();
+    app.type_text("label:Search…", "fixture").unwrap();
+    app.submit("label:Search…").unwrap();
+    app.wait_for("label:Room from search").unwrap();
+    app.press("label:Room from search").unwrap();
+    app.wait_for("text:Live room message").unwrap();
+    assert!(reads.try_recv().is_err());
+
+    app.send_host_event("ios.hostState", state(2, false))
+        .unwrap();
+    app.wait_for("text:Mirrored room message").unwrap();
+    app.wait_for("text:Approve filesystem change").unwrap();
+    assert!(!app.screen().enabled("label:Host is offline").unwrap());
+    assert_eq!(reads.try_recv().unwrap()["sessionId"], "room");
+    app.press("label:Back").unwrap();
+
+    app.wait_for("label:Room from search").unwrap();
+    app.press("label:Room from search").unwrap();
+    app.wait_for("text:Mirrored room message").unwrap();
+    assert_eq!(reads.try_recv().unwrap()["sessionId"], "room");
+    app.send_host_event("ios.hostState", state(3, true))
+        .unwrap();
+    app.wait_for("text:Live room message").unwrap();
+    app.press("label:Back").unwrap();
+    app.wait_for("label:Room from search").unwrap();
+    app.press("label:Chats").unwrap();
+    app.wait_for_gone("label:Room from search", Duration::from_secs(3))
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1284,11 +1569,6 @@ async fn multi_host_tab_shell_isolates_scopes_and_routes_inbox_approval_by_root(
             }
         })));
     });
-    let (filter_tx, mut filter_rx) = mpsc::unbounded_channel();
-    channel.handle("ios.setFilter", move |mut call| {
-        filter_tx.send(call.take_data()).unwrap();
-        call.resolve(Value::Null);
-    });
     let (models_tx, mut models_rx) = mpsc::unbounded_channel();
     channel.handle("ios.ackMutationProgress", |_| {});
     let approved = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1492,10 +1772,6 @@ async fn multi_host_tab_shell_isolates_scopes_and_routes_inbox_approval_by_root(
 
     // Filter to MacBook Pro hides Linux Workstation's conversation.
     app.press("label:MacBook Pro").unwrap();
-    assert_eq!(
-        filter_rx.try_recv().unwrap(),
-        json!({"filter":{"kind":"single_computer","root_id":"root-a"}})
-    );
     app.wait_for_gone("text:Deploy migration", Duration::from_secs(2))
         .unwrap();
     app.wait_for("text:Catalog live update").unwrap();
@@ -1837,7 +2113,6 @@ async fn catalog_retry_survives_peer_reconnect_and_a_cached_empty_catalog() {
     let channel = HostChannel::new();
     let boot = initial.clone();
     channel.handle("ios.bootstrap", move |call| call.resolve(boot.clone()));
-    channel.handle("ios.setFilter", |call| call.resolve(Value::Null));
     let (list_tx, mut lists) = mpsc::unbounded_channel();
     channel.handle("ios.hostQuery", move |mut call| {
         let input = call.take_data();
@@ -2493,8 +2768,7 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
     assert_eq!(
         app.screen()
             .input_text("label:Search chats or projects")
-            .unwrap()
-            .as_deref(),
+            .unwrap(),
         Some("Needle moved up")
     );
     app.press("label:Clear search").unwrap();
@@ -6463,7 +6737,7 @@ async fn a_new_watch_revision_survives_the_old_conflict_refresh_failing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retry_requires_proof_the_send_was_not_submitted() {
+async fn retry_reuses_the_prepared_send_identity_after_a_lost_receipt() {
     for room in [false, true] {
         let mut fx = if room {
             ComposerDockFixture::start_room().await
@@ -6487,7 +6761,7 @@ async fn retry_requires_proof_the_send_was_not_submitted() {
         fx.app.wait_for(DOCK_UNCONFIRMED).unwrap();
         assert!(fx.app.screen().matches("label:Edit").unwrap());
         assert!(fx.app.screen().matches("label:Dismiss").unwrap());
-        assert!(!fx.app.screen().matches("label:Retry").unwrap());
+        assert!(fx.app.screen().matches("label:Retry").unwrap());
         if !room {
             let (probe, status) = fx.call("queueMessage").await;
             assert_eq!(probe["messageId"], "mine");
@@ -9223,8 +9497,8 @@ async fn composer_and_keyboard_toolbar_keep_glass_and_touch_targets() {
             }
         };
     let assert_hit_target = |selector, app: &Headless, slop: &BTreeMap<_, nsh_core::EdgeInsets>| {
-        let b = bounds(&app, selector);
-        let pad = slop[&node_id(&app, selector)];
+        let b = bounds(app, selector);
+        let pad = slop[&node_id(app, selector)];
         assert!(
             b.size.width + pad.left + pad.right >= px(44.)
                 && b.size.height + pad.top + pad.bottom >= px(44.),

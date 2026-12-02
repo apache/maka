@@ -325,7 +325,7 @@ async fn upload(
                 Err(err) => log::warn!("confirm attachment upload: {err}"),
                 Ok(Ok(_)) => unreachable!(),
             }
-            Ok(recover(host, connection, generation, &attempt, reference).await)
+            Ok(recover(host, connection, &attempt, reference).await)
         }
     }
 }
@@ -333,18 +333,11 @@ async fn upload(
 async fn recover(
     host: AttachmentHost,
     connection: crate::bridge::AttachmentConnection,
-    generation: u64,
     attempt: &UploadAttempt,
     reference: Value,
 ) -> Value {
     let Some(reply) = host
-        .receipt(
-            connection,
-            generation,
-            &attempt.id,
-            reference,
-            &attempt.cancel,
-        )
+        .receipt(connection, &attempt.id, reference, &attempt.cancel)
         .await
     else {
         return status("unconfirmed");

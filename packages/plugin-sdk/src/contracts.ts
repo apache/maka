@@ -143,6 +143,948 @@ export const contracts: {
     interface: {
       kind: 'service',
       methods: {
+        activateCheckpoint: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentCheckpointActivate',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              preparation: {
+                $ref: '#/$defs/RecoveryRef',
+              },
+              title: {
+                type: 'string',
+              },
+              permissions: {
+                $ref: '#/$defs/AgentWorkspacePermissions',
+              },
+              backend: {
+                $ref: '#/$defs/AgentBackendPreference',
+              },
+              tools: {
+                description:
+                  'Explicit target capabilities; source tool bindings and credentials are never adopted.',
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
+              acceptExternalWritersRisk: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'sessionId',
+              'preparation',
+              'title',
+              'permissions',
+              'backend',
+              'tools',
+              'acceptExternalWritersRisk',
+            ],
+            $defs: {
+              RecoveryRef: {
+                type: 'object',
+                properties: {
+                  source: {
+                    $ref: '#/$defs/DeploymentRef',
+                  },
+                  namespace: {
+                    $ref: '#/$defs/InstanceId',
+                  },
+                  export: {
+                    type: 'string',
+                  },
+                  method: {
+                    type: 'string',
+                  },
+                  operation: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  fingerprint: {
+                    type: 'string',
+                  },
+                  contract: {
+                    $ref: '#/$defs/RecoveryContract',
+                  },
+                  recovery: {
+                    $ref: '#/$defs/RecoveryProtocol',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'source',
+                  'namespace',
+                  'export',
+                  'method',
+                  'operation',
+                  'fingerprint',
+                  'contract',
+                  'recovery',
+                ],
+              },
+              DeploymentRef: {
+                type: 'object',
+                properties: {
+                  stateDomain: {
+                    type: 'string',
+                  },
+                  deployment: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['stateDomain', 'deployment', 'revision'],
+              },
+              InstanceId: {
+                description:
+                  'Hierarchical, stable source keys. Display aliases never become data identities.',
+                type: 'array',
+                items: {
+                  type: 'string',
+                  format: 'uuid',
+                },
+              },
+              RecoveryContract: {
+                description:
+                  'Contract identity for a journal lookup. The original request retains the\ncomplete contract; a receipt carries only its digest.',
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  version: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  transport: {
+                    $ref: '#/$defs/Transport',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['name', 'version', 'transport', 'digest'],
+              },
+              Transport: {
+                type: 'string',
+                enum: ['local', 'remote'],
+              },
+              RecoveryProtocol: {
+                type: 'string',
+                enum: ['journal_v1'],
+              },
+              AgentWorkspacePermissions: {
+                type: 'object',
+                properties: {
+                  access: {
+                    $ref: '#/$defs/AgentWorkspaceAccess',
+                  },
+                  requestPermissions: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['access', 'requestPermissions'],
+              },
+              AgentWorkspaceAccess: {
+                description:
+                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
+                type: 'string',
+                enum: ['read_only', 'workspace_write', 'danger_full_access'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentCheckpointActivated',
+            type: 'object',
+            properties: {
+              session: {
+                $ref: '#/$defs/AgentSession',
+              },
+              logicalSessionId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              activation: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
+            additionalProperties: false,
+            required: ['session', 'logicalSessionId', 'activation'],
+            $defs: {
+              AgentSession: {
+                type: 'object',
+                properties: {
+                  incognito: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  kind: {
+                    $ref: '#/$defs/AgentSessionKind',
+                  },
+                  appliedPreset: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AppliedPreset',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  parentSessionId: {
+                    description:
+                      'Session that initiated creation, independent of fork ancestry and task ownership.',
+                    type: ['string', 'null'],
+                  },
+                  ancestorIds: {
+                    description:
+                      'Ordered live ancestor session ids from immediate parent to top-level root.',
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  parentTitle: {
+                    description:
+                      'Title of the immediate live parent session when this session is a child.',
+                    type: ['string', 'null'],
+                  },
+                  branch: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentSessionBranch',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  tools: {
+                    type: ['array', 'null'],
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  dataSource: {
+                    $ref: '#/$defs/AgentDataSource',
+                  },
+                  permissions: {
+                    $ref: '#/$defs/AgentWorkspacePermissions',
+                  },
+                  boundaryRevision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  binding: {
+                    $ref: '#/$defs/BindingStamp',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  labels: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  workspace: {
+                    $ref: '#/$defs/AgentWorkspace',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                  pinned: {
+                    type: 'boolean',
+                  },
+                  hasUnread: {
+                    type: 'boolean',
+                  },
+                  hasActiveChildren: {
+                    description:
+                      'Whether at least one direct unarchived child conversation is currently working.',
+                    type: 'boolean',
+                    default: false,
+                  },
+                  tailMessageId: {
+                    description:
+                      'Exact durable visible tail accepted by markRead; independent of preview clocks.',
+                    type: ['string', 'null'],
+                  },
+                  activity: {
+                    $ref: '#/$defs/AgentSessionActivity',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'kind',
+                  'parentSessionId',
+                  'branch',
+                  'dataSource',
+                  'permissions',
+                  'boundaryRevision',
+                  'binding',
+                  'id',
+                  'title',
+                  'labels',
+                  'workspace',
+                  'revision',
+                  'updatedAt',
+                  'archived',
+                  'pinned',
+                  'hasUnread',
+                  'tailMessageId',
+                  'activity',
+                ],
+              },
+              AgentSessionKind: {
+                type: 'string',
+                enum: ['agent', 'room'],
+              },
+              AppliedPreset: {
+                description:
+                  'Immutable execution configuration captured when a session is created.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  revision: {
+                    $ref: '#/$defs/PresetRevision',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  instruction: {
+                    type: 'string',
+                  },
+                  model: {
+                    $ref: '#/$defs/ModelSelection',
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ThinkingLevel',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'revision', 'name', 'instruction', 'model'],
+              },
+              PresetRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+              },
+              ModelSelection: {
+                description:
+                  'Selected model and optional service tier, resolved from the connection at admission.',
+                type: 'object',
+                properties: {
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  connectionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  modelId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                required: ['connectionId', 'modelId'],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentSessionBranch: {
+                description:
+                  'Frozen conversation ancestry for presentation, not authority over the source.',
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  position: {
+                    $ref: '#/$defs/AgentForkPosition',
+                  },
+                  side: {
+                    description:
+                      'The branch is a side question of that conversation. Fork results stored\nbefore side questions have no such field.',
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'position'],
+              },
+              AgentForkPosition: {
+                description: 'A complete logical Turn boundary within the source session.',
+                oneOf: [
+                  {
+                    description: 'Capture an empty history prefix.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'start',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    description: 'Capture all current history, including later compaction facts.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'end',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    description: 'Include the complete target Turn.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'through_turn',
+                      },
+                      turnId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'turnId'],
+                  },
+                  {
+                    description:
+                      'Exclude the complete target Turn, including its submitted inputs.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'before_turn',
+                      },
+                      turnId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'turnId'],
+                  },
+                  {
+                    description:
+                      'Include the complete source Turn containing this qualified original row.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'through_source_turn',
+                      },
+                      position: {
+                        $ref: '#/$defs/HistoryRowAddress',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'position'],
+                  },
+                  {
+                    description:
+                      'Exclude the complete source Turn containing this qualified original row.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'before_source_turn',
+                      },
+                      position: {
+                        $ref: '#/$defs/HistoryRowAddress',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'position'],
+                  },
+                ],
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              AgentDataSource: {
+                description:
+                  'Stable business-data origin, independent of package or activation revisions.',
+                type: 'object',
+                properties: {
+                  stateDomain: {
+                    type: 'string',
+                  },
+                  deployment: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  namespace: {
+                    $ref: '#/$defs/InstanceId',
+                  },
+                },
+                additionalProperties: false,
+                required: ['stateDomain', 'deployment', 'namespace'],
+              },
+              InstanceId: {
+                description:
+                  'Hierarchical, stable source keys. Display aliases never become data identities.',
+                type: 'array',
+                items: {
+                  type: 'string',
+                  format: 'uuid',
+                },
+              },
+              AgentWorkspacePermissions: {
+                type: 'object',
+                properties: {
+                  access: {
+                    $ref: '#/$defs/AgentWorkspaceAccess',
+                  },
+                  requestPermissions: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['access', 'requestPermissions'],
+              },
+              AgentWorkspaceAccess: {
+                description:
+                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
+                type: 'string',
+                enum: ['read_only', 'workspace_write', 'danger_full_access'],
+              },
+              BindingStamp: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  permissionEpoch: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'permissionEpoch'],
+              },
+              AgentWorkspace: {
+                type: 'object',
+                properties: {
+                  worktree: {
+                    description:
+                      'Native owner allocation; never accepted from a caller as workspace authority.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Binding',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  projectId: {
+                    description: "Optional membership in this Agent's canonical Project catalog.",
+                    type: ['string', 'null'],
+                    format: 'uuid',
+                  },
+                  path: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                additionalProperties: false,
+                required: ['path'],
+              },
+              Binding: {
+                description: 'Immutable allocation intent, not the current child branch or HEAD.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  common_dir: {
+                    type: 'string',
+                  },
+                  source: {
+                    type: 'string',
+                  },
+                  base_commit: {
+                    type: 'string',
+                  },
+                  directory: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'common_dir', 'source', 'base_commit', 'directory'],
+              },
+              AgentSessionActivity: {
+                type: 'string',
+                enum: ['idle', 'working', 'waiting'],
+              },
+            },
+          },
+          resources: {},
+        },
         askQuickQuestion: {
           mode: 'mutation',
           input: {
@@ -4271,6 +5213,11 @@ export const contracts: {
                   state: {
                     $ref: '#/$defs/AgentHistoryCheckpointState',
                   },
+                  continuation: {
+                    description:
+                      'Source-certified eligibility of this exact snapshot, not execution authority.',
+                    $ref: '#/$defs/AgentCheckpointContinuation',
+                  },
                   cleanupPending: {
                     description: 'Cleanup failure does not undo a successful publication.',
                     type: 'boolean',
@@ -4287,7 +5234,7 @@ export const contracts: {
                   },
                 },
                 additionalProperties: false,
-                required: ['state', 'cleanupPending'],
+                required: ['state', 'continuation', 'cleanupPending'],
               },
               AgentHistoryCheckpointState: {
                 oneOf: [
@@ -4396,6 +5343,55 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['digest', 'bytes'],
+              },
+              AgentCheckpointContinuation: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'ordinary_native_v1',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'unavailable',
+                      },
+                      reason: {
+                        $ref: '#/$defs/AgentCheckpointContinuationRejection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                ],
+              },
+              AgentCheckpointContinuationRejection: {
+                type: 'string',
+                enum: [
+                  'not_certified',
+                  'unmanaged',
+                  'workspace_omitted',
+                  'bot',
+                  'checklist',
+                  'schedule',
+                  'goal',
+                  'room',
+                  'saved_cell_state',
+                  'loaded_tools',
+                  'standalone_cell',
+                  'related_session',
+                  'archived',
+                  'unsupported_history',
+                  'uncertified_history',
+                ],
               },
               AgentCheckpointWorkspaceNotice: {
                 type: 'object',
@@ -9371,6 +10367,707 @@ export const contracts: {
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
               },
             },
+          },
+          resources: {},
+        },
+        deliverRootOperation: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DeliveryRequest',
+            type: 'object',
+            properties: {
+              requestDigest: {
+                type: 'string',
+              },
+              operation: {
+                $ref: '#/$defs/Operation',
+              },
+            },
+            additionalProperties: false,
+            required: ['requestDigest', 'operation'],
+            $defs: {
+              Operation: {
+                type: 'object',
+                properties: {
+                  opId: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  sourceRoot: {
+                    type: 'string',
+                  },
+                  targetRoot: {
+                    type: 'string',
+                  },
+                  hopCount: {
+                    type: 'integer',
+                    format: 'uint8',
+                    minimum: 0,
+                    maximum: 255,
+                  },
+                  action: {
+                    $ref: '#/$defs/Action',
+                  },
+                },
+                additionalProperties: false,
+                required: ['opId', 'sourceRoot', 'targetRoot', 'hopCount', 'action'],
+              },
+              Action: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'create',
+                      },
+                      input: {
+                        $ref: '#/$defs/AgentSessionCreateInput',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'input'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'send',
+                      },
+                      input: {
+                        $ref: '#/$defs/AgentSessionSendInput',
+                      },
+                      caller: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ExecutionIdentity',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'input'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'wake',
+                      },
+                      sourceRoomId: {
+                        type: 'string',
+                      },
+                      sourceMessageId: {
+                        type: 'string',
+                      },
+                      targetSessionId: {
+                        type: 'string',
+                      },
+                      author: {
+                        $ref: '#/$defs/AgentRoomAuthor',
+                      },
+                      message: {
+                        type: 'string',
+                      },
+                      evidence: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/AgentPublishedRoomEvidence',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: [
+                      'kind',
+                      'sourceRoomId',
+                      'sourceMessageId',
+                      'targetSessionId',
+                      'author',
+                      'message',
+                      'evidence',
+                    ],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'complete',
+                      },
+                      originalOpId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      destination: {
+                        $ref: '#/$defs/CompletionDestination',
+                      },
+                      workerSessionId: {
+                        type: 'string',
+                      },
+                      messageId: {
+                        type: 'string',
+                      },
+                      status: {
+                        $ref: '#/$defs/CompletionStatus',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: [
+                      'kind',
+                      'originalOpId',
+                      'destination',
+                      'workerSessionId',
+                      'messageId',
+                      'status',
+                    ],
+                  },
+                ],
+              },
+              AgentSessionCreateInput: {
+                type: 'object',
+                properties: {
+                  targetRoot: {
+                    description:
+                      'Root that will own the new Session. Workspace paths are resolved there.',
+                    type: ['string', 'null'],
+                  },
+                  sourceRevision: {
+                    description:
+                      'Revision of the material the caller used to prepare this Session.',
+                    type: ['string', 'null'],
+                  },
+                  patchDigest: {
+                    description: 'Digest of an optional patch prepared by the caller.',
+                    type: ['string', 'null'],
+                  },
+                  title: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  kind: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentSessionKind',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                    default: null,
+                  },
+                  labels: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                  workspace: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentSessionWorkspaceTarget',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                    default: null,
+                  },
+                  presetId: {
+                    type: ['string', 'null'],
+                    format: 'uuid',
+                    default: null,
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                    default: null,
+                  },
+                  automaticTitle: {
+                    type: ['boolean', 'null'],
+                    default: null,
+                  },
+                  tools: {
+                    type: ['array', 'null'],
+                    items: {
+                      type: 'string',
+                    },
+                    default: null,
+                    uniqueItems: true,
+                  },
+                  forkFrom: {
+                    description:
+                      'Seed the new conversation from an existing Session prefix instead of starting empty.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentSessionForkFrom',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                    default: null,
+                  },
+                },
+                additionalProperties: false,
+                required: ['title'],
+              },
+              AgentSessionKind: {
+                type: 'string',
+                enum: ['agent', 'room'],
+              },
+              AgentSessionWorkspaceTarget: {
+                oneOf: [
+                  {
+                    description: 'Reuse your current Session workspace (the default when omitted).',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'same',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    description:
+                      'Allocate an isolated Git worktree managed by Maka (defaults to your current repo when path is omitted).',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'worktree',
+                      },
+                      path: {
+                        type: ['string', 'null'],
+                        default: null,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'directory',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session',
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
+                ],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              AgentSessionForkFrom: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  turnId: {
+                    description:
+                      'Optional turn boundary to fork through; defaults to the end of the source Session.',
+                    type: ['string', 'null'],
+                    default: null,
+                  },
+                  expectedRevision: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 1,
+                    maximum: 9007199254740991,
+                    default: null,
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId'],
+              },
+              AgentSessionSendInput: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    description: 'Owning Root, or use a Root-qualified Session URI in sessionId.',
+                    type: ['string', 'null'],
+                  },
+                  sessionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  message: {
+                    type: 'string',
+                  },
+                  delivery: {
+                    description:
+                      'Defaults to steer (injects cleanly at the next step boundary without aborting in-flight tools).\nPass queue to wait until the current turn finishes before delivering.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentSendDelivery',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                    default: null,
+                  },
+                  onComplete: {
+                    description:
+                      'For Agent callers sending to a worker Session, defaults to notify_caller. Pass none to silence.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentSessionNotifyMode',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                    default: null,
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                    default: null,
+                  },
+                  expectedRunId: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RunId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                    default: null,
+                  },
+                  attachments: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                  mentions: {
+                    description: 'Agent Session IDs to notify when posting in a Room.',
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                  replyTo: {
+                    description: 'Existing Room messageId being replied to.',
+                    type: ['string', 'null'],
+                    default: null,
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'message'],
+              },
+              AgentSendDelivery: {
+                oneOf: [
+                  {
+                    description:
+                      'Deliver additional context, corrections, progress updates or guidance to ongoing work.\nActive model, Codex and Claude turns accept steering; agy interrupts and resumes where supported. Other executors queue.',
+                    type: 'string',
+                    const: 'steer',
+                  },
+                  {
+                    description: 'Defer this message until the current turn ends.',
+                    type: 'string',
+                    const: 'queue',
+                  },
+                ],
+              },
+              AgentSessionNotifyMode: {
+                type: 'string',
+                enum: ['notify_caller', 'none'],
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              ExecutionIdentity: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  turnId: {
+                    type: 'string',
+                  },
+                  runId: {
+                    $ref: '#/$defs/RunId',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'turnId', 'runId'],
+              },
+              AgentRoomAuthor: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'human',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session',
+                      },
+                      execution: {
+                        $ref: '#/$defs/ExecutionIdentity',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
+                  },
+                ],
+              },
+              AgentPublishedRoomEvidence: {
+                type: 'object',
+                properties: {
+                  uri: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['uri', 'name', 'digest', 'bytes'],
+              },
+              CompletionDestination: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      messageId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId', 'messageId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                ],
+              },
+              CompletionStatus: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AnyValue',
           },
           resources: {},
         },
@@ -16835,6 +18532,12 @@ export const contracts: {
                       $ref: '#/$defs/RoomDelivery',
                     },
                   },
+                  publishedEvidence: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentPublishedRoomEvidence',
+                    },
+                  },
                   editedAt: {
                     type: ['integer', 'null'],
                     format: 'uint64',
@@ -16893,6 +18596,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
                   },
                 ],
               },
@@ -16993,7 +18713,49 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'reason'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_pending',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      opId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId', 'opId'],
+                  },
                 ],
+              },
+              AgentPublishedRoomEvidence: {
+                type: 'object',
+                properties: {
+                  uri: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['uri', 'name', 'digest', 'bytes'],
               },
               AgentRoomReaction: {
                 type: 'object',
@@ -17219,6 +18981,9 @@ export const contracts: {
               AgentRoomMember: {
                 type: 'object',
                 properties: {
+                  rootId: {
+                    type: ['string', 'null'],
+                  },
                   sessionId: {
                     type: 'string',
                   },
@@ -17754,6 +19519,12 @@ export const contracts: {
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
                       },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
@@ -17763,7 +19534,33 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'cross_root',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: ['string', 'null'],
+                      },
+                      hopCount: {
+                        type: 'integer',
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'hopCount'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'room',
+                      },
+                      rootId: {
+                        type: ['string', 'null'],
                       },
                       sessionId: {
                         type: 'string',
@@ -19995,6 +21792,12 @@ export const contracts: {
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
                       },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
@@ -20004,7 +21807,33 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'cross_root',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: ['string', 'null'],
+                      },
+                      hopCount: {
+                        type: 'integer',
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'hopCount'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'room',
+                      },
+                      rootId: {
+                        type: ['string', 'null'],
                       },
                       sessionId: {
                         type: 'string',
@@ -20143,6 +21972,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
                   },
                 ],
               },
@@ -26996,6 +28842,12 @@ export const contracts: {
                       $ref: '#/$defs/RoomDelivery',
                     },
                   },
+                  publishedEvidence: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentPublishedRoomEvidence',
+                    },
+                  },
                   editedAt: {
                     type: ['integer', 'null'],
                     format: 'uint64',
@@ -27054,6 +28906,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
                   },
                 ],
               },
@@ -27154,7 +29023,49 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'reason'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_pending',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      opId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId', 'opId'],
+                  },
                 ],
+              },
+              AgentPublishedRoomEvidence: {
+                type: 'object',
+                properties: {
+                  uri: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['uri', 'name', 'digest', 'bytes'],
               },
               AgentRoomReaction: {
                 type: 'object',
@@ -27380,6 +29291,9 @@ export const contracts: {
               AgentRoomMember: {
                 type: 'object',
                 properties: {
+                  rootId: {
+                    type: ['string', 'null'],
+                  },
                   sessionId: {
                     type: 'string',
                   },
@@ -27915,6 +29829,12 @@ export const contracts: {
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
                       },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
@@ -27924,7 +29844,33 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'cross_root',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: ['string', 'null'],
+                      },
+                      hopCount: {
+                        type: 'integer',
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'hopCount'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'room',
+                      },
+                      rootId: {
+                        type: ['string', 'null'],
                       },
                       sessionId: {
                         type: 'string',
@@ -29177,6 +31123,12 @@ export const contracts: {
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
                       },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
@@ -29186,7 +31138,33 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'cross_root',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: ['string', 'null'],
+                      },
+                      hopCount: {
+                        type: 'integer',
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'hopCount'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'room',
+                      },
+                      rootId: {
+                        type: ['string', 'null'],
                       },
                       sessionId: {
                         type: 'string',
@@ -29329,6 +31307,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
                   },
                 ],
               },
@@ -35169,6 +37164,138 @@ export const contracts: {
           },
           resources: {},
         },
+        prepareCheckpoint: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentCheckpointPrepare',
+            description:
+              "Prepare exactly the checkpoint selected by the target Host's execution grant.\nNo live Session or execution is created by this operation.",
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              parent: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'parent'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentCheckpointPrepared',
+            type: 'object',
+            properties: {
+              operation: {
+                type: 'string',
+                format: 'uuid',
+              },
+              sessionId: {
+                type: 'string',
+              },
+              logicalSessionId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              head: {
+                $ref: '#/$defs/AgentHistoryCheckpointHead',
+              },
+              path: {
+                type: 'string',
+              },
+              workspace: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentCheckpointWorkspaceSnapshot',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            additionalProperties: false,
+            required: ['operation', 'sessionId', 'logicalSessionId', 'head', 'path', 'workspace'],
+            $defs: {
+              AgentHistoryCheckpointHead: {
+                type: 'object',
+                properties: {
+                  revision: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  manifest: {
+                    $ref: '#/$defs/AgentHistoryCheckpointObject',
+                  },
+                },
+                additionalProperties: false,
+                required: ['revision', 'manifest'],
+              },
+              AgentHistoryCheckpointObject: {
+                type: 'object',
+                properties: {
+                  digest: {
+                    type: 'string',
+                    pattern: '^[a-f0-9]{64}$',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['digest', 'bytes'],
+              },
+              AgentCheckpointWorkspaceSnapshot: {
+                type: 'object',
+                properties: {
+                  consistency: {
+                    $ref: '#/$defs/AgentCheckpointWorkspaceConsistency',
+                  },
+                  warning: {
+                    $ref: '#/$defs/AgentCheckpointWorkspaceWarning',
+                  },
+                  inventory: {
+                    $ref: '#/$defs/AgentHistoryCheckpointObject',
+                  },
+                },
+                additionalProperties: false,
+                required: ['consistency', 'warning', 'inventory'],
+              },
+              AgentCheckpointWorkspaceConsistency: {
+                oneOf: [
+                  {
+                    description:
+                      'The caller confirms all other writers remain paused for the entire copy.',
+                    type: 'string',
+                    const: 'caller_confirmed_quiescent',
+                  },
+                  {
+                    description:
+                      'Files may not represent one instant; successful digest checks do not change this.',
+                    type: 'string',
+                    const: 'unverified',
+                  },
+                ],
+              },
+              AgentCheckpointWorkspaceWarning: {
+                oneOf: [
+                  {
+                    description:
+                      'Display to users: pause editors, terminals and other writers for the entire\ncapture. Hash verification is not a point-in-time consistency guarantee.',
+                    type: 'string',
+                    const: 'external_writers_not_fenced',
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
         preset: {
           mode: 'query',
           input: {
@@ -36168,6 +38295,11 @@ export const contracts: {
               state: {
                 $ref: '#/$defs/AgentHistoryCheckpointState',
               },
+              continuation: {
+                description:
+                  'Source-certified eligibility of this exact snapshot, not execution authority.',
+                $ref: '#/$defs/AgentCheckpointContinuation',
+              },
               cleanupPending: {
                 description: 'Cleanup failure does not undo a successful publication.',
                 type: 'boolean',
@@ -36184,7 +38316,7 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['state', 'cleanupPending'],
+            required: ['state', 'continuation', 'cleanupPending'],
             $defs: {
               AgentHistoryCheckpointState: {
                 oneOf: [
@@ -36293,6 +38425,55 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['digest', 'bytes'],
+              },
+              AgentCheckpointContinuation: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'ordinary_native_v1',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'unavailable',
+                      },
+                      reason: {
+                        $ref: '#/$defs/AgentCheckpointContinuationRejection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                ],
+              },
+              AgentCheckpointContinuationRejection: {
+                type: 'string',
+                enum: [
+                  'not_certified',
+                  'unmanaged',
+                  'workspace_omitted',
+                  'bot',
+                  'checklist',
+                  'schedule',
+                  'goal',
+                  'room',
+                  'saved_cell_state',
+                  'loaded_tools',
+                  'standalone_cell',
+                  'related_session',
+                  'archived',
+                  'unsupported_history',
+                  'uncertified_history',
+                ],
               },
               AgentCheckpointWorkspaceNotice: {
                 type: 'object',
@@ -36430,6 +38611,12 @@ export const contracts: {
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
                       },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
@@ -36439,7 +38626,33 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'cross_root',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: ['string', 'null'],
+                      },
+                      hopCount: {
+                        type: 'integer',
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'hopCount'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'room',
+                      },
+                      rootId: {
+                        type: ['string', 'null'],
                       },
                       sessionId: {
                         type: 'string',
@@ -36582,6 +38795,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
                   },
                 ],
               },
@@ -37322,6 +39552,70 @@ export const contracts: {
                 required: ['artifactId', 'sessionId', 'turnId', 'baseCommit', 'bytes'],
               },
             },
+          },
+          resources: {},
+        },
+        readRootResource: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ReadInput',
+            type: 'object',
+            properties: {
+              path: {
+                type: 'string',
+                minLength: 1,
+              },
+              offset: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              limit: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 1,
+                maximum: 9007199254740991,
+              },
+            },
+            additionalProperties: false,
+            required: ['path'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ReadOutput',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'page',
+                  },
+                  value: true,
+                },
+                additionalProperties: false,
+                required: ['kind', 'value'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'image',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  data: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'mimeType', 'data'],
+              },
+            ],
           },
           resources: {},
         },
@@ -41541,6 +43835,40 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'add_remote_member',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remove_remote_member',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'react',
                       },
                       messageId: {
@@ -41763,6 +44091,12 @@ export const contracts: {
                       $ref: '#/$defs/RoomDelivery',
                     },
                   },
+                  publishedEvidence: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentPublishedRoomEvidence',
+                    },
+                  },
                   editedAt: {
                     type: ['integer', 'null'],
                     format: 'uint64',
@@ -41821,6 +44155,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
                   },
                 ],
               },
@@ -41921,7 +44272,49 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'reason'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_pending',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      opId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId', 'opId'],
+                  },
                 ],
+              },
+              AgentPublishedRoomEvidence: {
+                type: 'object',
+                properties: {
+                  uri: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['uri', 'name', 'digest', 'bytes'],
               },
               AgentRoomReaction: {
                 type: 'object',
@@ -42239,6 +44632,12 @@ export const contracts: {
                       $ref: '#/$defs/RoomDelivery',
                     },
                   },
+                  publishedEvidence: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentPublishedRoomEvidence',
+                    },
+                  },
                   editedAt: {
                     type: ['integer', 'null'],
                     format: 'uint64',
@@ -42297,6 +44696,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
                   },
                 ],
               },
@@ -42397,7 +44813,49 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'reason'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_pending',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      opId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId', 'opId'],
+                  },
                 ],
+              },
+              AgentPublishedRoomEvidence: {
+                type: 'object',
+                properties: {
+                  uri: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['uri', 'name', 'digest', 'bytes'],
               },
               AgentRoomReaction: {
                 type: 'object',
@@ -42669,6 +45127,9 @@ export const contracts: {
               AgentRoomMember: {
                 type: 'object',
                 properties: {
+                  rootId: {
+                    type: ['string', 'null'],
+                  },
                   sessionId: {
                     type: 'string',
                   },
@@ -42748,6 +45209,12 @@ export const contracts: {
                       $ref: '#/$defs/RoomDelivery',
                     },
                   },
+                  publishedEvidence: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentPublishedRoomEvidence',
+                    },
+                  },
                   editedAt: {
                     type: ['integer', 'null'],
                     format: 'uint64',
@@ -42806,6 +45273,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
                   },
                 ],
               },
@@ -42906,7 +45390,49 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'reason'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_pending',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      opId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId', 'opId'],
+                  },
                 ],
+              },
+              AgentPublishedRoomEvidence: {
+                type: 'object',
+                properties: {
+                  uri: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['uri', 'name', 'digest', 'bytes'],
               },
               AgentRoomReaction: {
                 type: 'object',
@@ -46609,6 +49135,7 @@ export const contracts: {
                     type: 'null',
                   },
                 ],
+                default: null,
               },
               expectedRunId: {
                 description:
@@ -47015,6 +49542,27 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'reason'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_pending',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      opId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId', 'opId'],
                   },
                 ],
               },
@@ -47889,6 +50437,19 @@ export const contracts: {
             title: 'AgentSessionCreateInput',
             type: 'object',
             properties: {
+              targetRoot: {
+                description:
+                  'Root that will own the new Session. Workspace paths are resolved there.',
+                type: ['string', 'null'],
+              },
+              sourceRevision: {
+                description: 'Revision of the material the caller used to prepare this Session.',
+                type: ['string', 'null'],
+              },
+              patchDigest: {
+                description: 'Digest of an optional patch prepared by the caller.',
+                type: ['string', 'null'],
+              },
               title: {
                 type: 'string',
                 minLength: 1,
@@ -50842,6 +53403,12 @@ export const contracts: {
                       $ref: '#/$defs/RoomDelivery',
                     },
                   },
+                  publishedEvidence: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentPublishedRoomEvidence',
+                    },
+                  },
                   editedAt: {
                     type: ['integer', 'null'],
                     format: 'uint64',
@@ -50900,6 +53467,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
                   },
                 ],
               },
@@ -50996,7 +53580,49 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'reason'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_pending',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      opId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId', 'opId'],
+                  },
                 ],
+              },
+              AgentPublishedRoomEvidence: {
+                type: 'object',
+                properties: {
+                  uri: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['uri', 'name', 'digest', 'bytes'],
               },
               AgentRoomReaction: {
                 type: 'object',
@@ -53342,6 +55968,9 @@ export const contracts: {
               AgentRoomMember: {
                 type: 'object',
                 properties: {
+                  rootId: {
+                    type: ['string', 'null'],
+                  },
                   sessionId: {
                     type: 'string',
                   },
@@ -53524,6 +56153,12 @@ export const contracts: {
                       $ref: '#/$defs/RoomDelivery',
                     },
                   },
+                  publishedEvidence: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentPublishedRoomEvidence',
+                    },
+                  },
                   deliveryStates: {
                     type: 'array',
                     items: {
@@ -53580,6 +56215,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
                   },
                 ],
               },
@@ -53649,7 +56301,49 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'reason'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_pending',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      opId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId', 'opId'],
+                  },
                 ],
+              },
+              AgentPublishedRoomEvidence: {
+                type: 'object',
+                properties: {
+                  uri: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['uri', 'name', 'digest', 'bytes'],
               },
               AgentRoomDeliveryState: {
                 description: 'Derived execution outcome for a Room mention delivery.',
@@ -53883,6 +56577,10 @@ export const contracts: {
             title: 'AgentSessionSendInput',
             type: 'object',
             properties: {
+              rootId: {
+                description: 'Owning Root, or use a Root-qualified Session URI in sessionId.',
+                type: ['string', 'null'],
+              },
               sessionId: {
                 type: 'string',
                 minLength: 1,
@@ -53901,6 +56599,7 @@ export const contracts: {
                     type: 'null',
                   },
                 ],
+                default: null,
               },
               onComplete: {
                 description:
@@ -54253,6 +56952,27 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'reason'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_pending',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      opId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId', 'opId'],
                   },
                 ],
               },
@@ -56243,6 +58963,12 @@ export const contracts: {
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
                       },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
@@ -56252,7 +58978,33 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'cross_root',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: ['string', 'null'],
+                      },
+                      hopCount: {
+                        type: 'integer',
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'hopCount'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'room',
+                      },
+                      rootId: {
+                        type: ['string', 'null'],
                       },
                       sessionId: {
                         type: 'string',
@@ -56395,6 +59147,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
                   },
                 ],
               },
@@ -58808,6 +61577,12 @@ export const contracts: {
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
                       },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
@@ -58817,7 +61592,33 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'cross_root',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: ['string', 'null'],
+                      },
+                      hopCount: {
+                        type: 'integer',
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'hopCount'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'room',
+                      },
+                      rootId: {
+                        type: ['string', 'null'],
                       },
                       sessionId: {
                         type: 'string',
@@ -58956,6 +61757,23 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote',
+                      },
+                      rootId: {
+                        type: 'string',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
                   },
                 ],
               },

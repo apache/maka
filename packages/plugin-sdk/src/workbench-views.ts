@@ -18,6 +18,7 @@
  */
 
 import type {
+  AgentSession,
   AgentSessionKind,
   InstanceId,
   ModelSelection,
@@ -29,8 +30,22 @@ import type { ComposerViewInput } from './composer-view.js';
 export type * from './composer-view.js';
 export * from './workspace-view.js';
 
+export interface RoomDirectory {
+  rootId(): string;
+  roots(): readonly {
+    rootId: string;
+    name: string;
+    connected: boolean;
+    endpoints: readonly string[];
+  }[];
+  searchAgents(rootId: string, query: string): Promise<AgentSession[]>;
+  observeSession(rootId: string, sessionId: string): Promise<AgentSession>;
+  openAgent(rootId: string, sessionId: string): Promise<boolean>;
+}
+
 /** Routing and presentation operations owned by the selected workbench root. */
 export interface ConversationShell {
+  roomDirectory?: RoomDirectory;
   sessionId(): string | null;
   visible(): boolean;
   /** Pane visibility when the workbench can cover it without leaving the route. */
@@ -214,10 +229,12 @@ export interface ConversationPreviewHandle {
 export interface ConversationNavigationInput<Element = unknown> {
   readonly shell: ConversationShell;
   openRooms?: (() => void) | undefined;
-  navigationMore?: (() => Element) | undefined;
+  openComputers?: (() => void) | undefined;
   pinSidebar?: (() => void) | undefined;
   suppressSidebarHover?: (() => void) | undefined;
   holdSidebarHover?: ((active: boolean) => void) | undefined;
+  /** Reserved generic type parameter kept for source compatibility with older callers. */
+  readonly _element?: Element;
 }
 
 /** What a conversation drawn compactly, with its input on top, leaves to its host. */
@@ -267,7 +284,6 @@ export const conversationPreviewView = defineUiViewContract<ConversationPreviewI
 );
 
 export interface RoomWorkspaceHandle {
-  selected(): string | null;
   title(): string;
   open(sessionId: string): Promise<boolean>;
   flush(): Promise<void>;
@@ -280,7 +296,9 @@ export interface RoomWorkspaceHandle {
 }
 
 export interface RoomWorkspaceInput<Element = unknown> {
-  initialSessionId: string | null;
+  directory?: RoomDirectory;
+  sessionId(): string | null;
+  selectRoom(sessionId: string | null): boolean;
   agentSessionId(): string | null;
   active(): boolean;
   visible(): boolean;

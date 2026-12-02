@@ -186,7 +186,15 @@ impl Library {
         } else {
             maka_skills::scan(&sources, &scope.cancellation).await
         };
-        snapshot.map_err(|_| "skills_discovery_unavailable".into())
+        let mut snapshot = snapshot.map_err(|_| "skills_discovery_unavailable".to_owned())?;
+        let root = self.private.clone();
+        let precedence = sources.len() + usize::from(self.bundled);
+        tokio::task::spawn_blocking(move || {
+            snapshot.include_shared_skills(&root, precedence)?;
+            Ok(snapshot)
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
     async fn snapshot(&self, scope: &Scope) -> Result<Snapshot, String> {
         let discovery = self.discover(scope).await?;
@@ -198,6 +206,9 @@ impl Library {
         let label = |reference: &str| {
             if reference.starts_with("bundled:") {
                 return "Built-in";
+            }
+            if reference.starts_with("shared:") {
+                return "Maka Server";
             }
             self.sources
                 .iter()

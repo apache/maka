@@ -1148,6 +1148,11 @@ mod tests {
             "agent_catalog_events",
             "agent_catalog_revision",
             "agent_computer_revocations",
+            // Keep inbound deduplication and direct dispatch receipts. Room dispatches
+            // cascade with agent_rooms, and watches cascade with session_control.
+            "agent_cross_root_inbox",
+            "agent_cross_root_outbox",
+            "agent_cross_root_watches",
             "agent_executor_profile_contents",
             "agent_history_snapshot_catalog",
             "agent_history_snapshot_entries",
@@ -1180,6 +1185,7 @@ mod tests {
             "agent_room_messages",
             "agent_room_pins",
             "agent_room_reactions",
+            "agent_room_remote_members",
             "agent_room_search",
             "agent_room_search_docs",
             "agent_rooms",

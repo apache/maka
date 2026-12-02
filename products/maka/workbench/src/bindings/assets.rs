@@ -38,12 +38,14 @@ const ATTACHMENT_PREFIX: &str = "asset:/attachment-image/";
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScopedAsset {
+    root_id: String,
     instance: InstanceId,
     definition_basis: String,
     uri: String,
 }
 
 pub(super) fn scoped_uri(
+    root_id: &str,
     instance: &InstanceId,
     definition_basis: &str,
     uri: &str,
@@ -56,6 +58,7 @@ pub(super) fn scoped_uri(
     }
     let encoded = URL_SAFE_NO_PAD.encode(
         serde_json::to_vec(&ScopedAsset {
+            root_id: root_id.to_owned(),
             instance: instance.clone(),
             definition_basis: definition_basis.to_owned(),
             uri: uri.to_owned(),
@@ -82,7 +85,8 @@ impl Assets for HostAssets {
             return super::plugins::asset(&self.0, encoded);
         }
         if let Some(id) = uri.strip_prefix(super::uploads::STAGED_IMAGE_PREFIX) {
-            return super::uploads::staged_image(&self.0, id);
+            let (root, id) = id.split_once('/').ok_or("Invalid staged image selector")?;
+            return super::uploads::staged_image(self.0.asset_owner(root)?.as_ref(), id);
         }
         let scoped: Option<ScopedAsset> = uri
             .strip_prefix(SCOPED_PREFIX)
@@ -96,7 +100,10 @@ impl Assets for HostAssets {
             })
             .transpose()?;
         let source = AssetSource::parse(scoped.as_ref().map_or(uri, |scope| &scope.uri))?;
-        let owner = self.0.clone();
+        let owner = match &scoped {
+            Some(scoped) => self.0.asset_owner(&scoped.root_id)?,
+            None => self.0.clone(),
+        };
         // Image assets are read on NSH's image workers. Track the whole read
         // with the launcher's other IO.
         let captured = self.0.runtime.block_on(execute(owner.clone(), async move {
@@ -122,7 +129,7 @@ impl Assets for HostAssets {
                 closed?;
                 Ok(captured)
             } else {
-                read_asset(&owner.client, source).await
+                read_asset(owner.client(), source).await
             }
         }))?;
         match captured {

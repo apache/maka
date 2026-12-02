@@ -22,11 +22,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 #[schemars(rename = "AgentRoomAuthor")]
 pub enum RoomAuthor {
     Human,
     Session { execution: ExecutionIdentity },
+    Remote { root_id: String, session_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -77,12 +83,19 @@ pub enum RoomDelivery {
         session_id: String,
         reason: String,
     },
+    RemotePending {
+        root_id: String,
+        session_id: String,
+        op_id: uuid::Uuid,
+    },
 }
 
 impl RoomDelivery {
     pub fn session_id(&self) -> &str {
         match self {
-            Self::Accepted { session_id, .. } | Self::Rejected { session_id, .. } => session_id,
+            Self::Accepted { session_id, .. }
+            | Self::Rejected { session_id, .. }
+            | Self::RemotePending { session_id, .. } => session_id,
         }
     }
 }
@@ -179,6 +192,8 @@ pub enum RoomParticipantActivity {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentRoomMember")]
 pub struct RoomMember {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
     pub session_id: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,6 +210,16 @@ pub struct RoomMember {
     pub added_at: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentPublishedRoomEvidence")]
+pub struct PublishedEvidence {
+    pub uri: String,
+    pub name: String,
+    pub digest: String,
+    pub bytes: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoomMessage {
@@ -206,6 +231,8 @@ pub struct RoomMessage {
     pub reply_to: Option<String>,
     pub mentions: Vec<String>,
     pub deliveries: Vec<RoomDelivery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published_evidence: Vec<PublishedEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

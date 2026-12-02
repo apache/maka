@@ -22,6 +22,7 @@ import {
   hasAgentEndpoint,
   hostMutate,
   hostQuery,
+  MutationRejected,
   watchHost,
   type AgentBackendPreference,
   type AgentProject,
@@ -35,6 +36,7 @@ import {
   connectedHosts,
   hostById,
   savedHosts,
+  scopedHosts,
   selectedScopeRootId,
   showToast,
 } from './hostPool';
@@ -85,7 +87,7 @@ export const scopedBots = computed(() =>
     .filter(
       ({ host, connection }) =>
         hasAgentEndpoint(connection) &&
-        (selectedScopeRootId() === 'all' || selectedScopeRootId() === host.rootId),
+        (selectedScopeRootId() === null || selectedScopeRootId() === host.rootId),
     )
     .map(({ host }) => {
       const outbox = botsByHost()[host.rootId];
@@ -109,14 +111,12 @@ export async function openHostBot(rootId: string, hostName: string): Promise<Sco
     'agent',
     'observe',
     { sessionId: result.sessionId },
-    undefined,
     rootId,
   );
   await refreshHostSessions(rootId, hostName, 'mutation');
   return { key: rootId + '::' + result.sessionId, rootId, hostName, session: observed.session };
 }
 
-const loading = signal(false);
 const searchQuery = signal('');
 const showArchived = signal(false);
 
@@ -141,7 +141,7 @@ function publishPendingHead(rootId: string) {
 }
 
 export function setCatalogBrowsing(awayFromTop: boolean) {
-  const scope = awayFromTop ? selectedScopeRootId() : undefined;
+  const scope = awayFromTop ? (selectedScopeRootId() ?? 'all') : undefined;
   if (scope === browsingScope) return;
   browsingScope = scope;
   for (const rootId of pendingHeads.keys())
@@ -155,7 +155,6 @@ export function catalogHeadDeferred(rootId: string) {
 let subSeq = 0;
 let initialized = false;
 
-export const sessionsLoading = () => loading();
 export const sessionSearchQuery = () => searchQuery();
 export const showingArchivedSessions = () => showArchived();
 
@@ -172,25 +171,59 @@ export function setShowingArchivedSessions(archived: boolean) {
   void refreshAllSessions();
 }
 
-export const allSessions = computed<ScopedSession[]>(() => {
-  const byHost = sessionsByHost();
-  const merged: ScopedSession[] = [];
-  for (const host of savedHosts()) {
-    for (const item of byHost[host.rootId]?.snapshot?.items ?? []) {
-      merged.push(item.hostName === host.hostName ? item : { ...item, hostName: host.hostName });
+const compareIds = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+function compareSessionHeads(a: ScopedSession, b: ScopedSession) {
+  return (
+    Number(Boolean(b.session.pinned)) - Number(Boolean(a.session.pinned)) ||
+    (b.session.updatedAt ?? 0) - (a.session.updatedAt ?? 0) ||
+    compareIds(a.session.id, b.session.id) ||
+    compareIds(a.rootId, b.rootId)
+  );
+}
+
+const scopedCatalog = computed(() => {
+  const hosts = scopedHosts();
+  const windows = sessionsByHost();
+  let hasHead = false;
+  let partial = false;
+  const heads = hosts.flatMap(({ rootId, hostName }) => {
+    const connection = activeHostInfo(rootId);
+    const snapshot = windows[rootId]?.snapshot;
+    if (connection && !hasAgentEndpoint(connection) && !snapshot) return [];
+    hasHead ||= snapshot !== undefined;
+    partial ||=
+      !snapshot ||
+      !hasAgentEndpoint(connection) ||
+      hostSessionSync(rootId).kind !== 'idle' ||
+      (hosts.length > 1 && snapshot.catalog.after !== null);
+    return snapshot?.items.length ? [{ hostName, items: snapshot.items, index: 0 }] : [];
+  });
+  const rows: ScopedSession[] = [];
+  // Retain each Host's cursor order even when its next head is unknown.
+  while (heads.length > 0) {
+    let winner = 0;
+    for (let source = 1; source < heads.length; source++) {
+      const a = heads[source];
+      const b = heads[winner];
+      if (compareSessionHeads(a.items[a.index], b.items[b.index]) < 0) winner = source;
     }
+    const head = heads[winner];
+    const item = head.items[head.index++];
+    rows.push(item.hostName === head.hostName ? item : { ...item, hostName: head.hostName });
+    if (head.index === head.items.length) heads.splice(winner, 1);
   }
-  merged.sort((a, b) => (b.session.updatedAt ?? 0) - (a.session.updatedAt ?? 0));
-  return merged;
+  return { rows, partial: hasHead && partial };
 });
 
+export const scopedCatalogPartial = () => scopedCatalog().partial;
+
 export const filteredSessions = computed<ScopedSession[]>(() => {
-  const scope = selectedScopeRootId();
   const q = searchQuery().trim().toLowerCase();
   const archived = showArchived();
-  return allSessions().filter((item) => {
-    if (botsByHost()[item.rootId]?.sessionId === item.session.id) return false;
-    if (scope !== 'all' && item.rootId !== scope) return false;
+  const bots = botsByHost();
+  return scopedCatalog().rows.filter((item) => {
+    if (bots[item.rootId]?.sessionId === item.session.id) return false;
     if (Boolean(item.session.archived) !== archived) return false;
     if (!q) return true;
     const hay = [item.session.title, item.session.workspace?.path ?? '', item.hostName]
@@ -222,8 +255,12 @@ export const recentSessions = computed(() =>
   filteredSessions().filter((item) => chatSection(item) === 'recent'),
 );
 
+export function hostSessions(rootId: string): readonly ScopedSession[] {
+  return sessionsByHost()[rootId]?.snapshot?.items ?? [];
+}
+
 export function findScopedSession(rootId: string, sessionId: string): ScopedSession | undefined {
-  return (sessionsByHost()[rootId]?.snapshot?.items ?? []).find((s) => s.session.id === sessionId);
+  return hostSessions(rootId).find((s) => s.session.id === sessionId);
 }
 
 const sessionFilter = () => (showArchived() ? 'archived' : 'all');
@@ -388,26 +425,37 @@ function applySessionPage(rootId: string, hostName: string, page: AgentSessionPa
   setWindow(rootId, { kind: 'ready', snapshot });
 }
 
+export function hostSessionSync(rootId: string) {
+  const connection = activeHostInfo(rootId);
+  if (!connection || !hasAgentEndpoint(connection)) return { kind: 'idle' } as const;
+  const window = sessionsByHost()[rootId];
+  const sub = activeSubscriptions.get(rootId);
+  const watchError =
+    sub?.connectionGeneration === connection.generation ? sub.catalogWatchError() : null;
+  if (window?.kind === 'failed') return { kind: 'failed', error: window.error } as const;
+  if (watchError || window?.kind === 'interrupted')
+    return { kind: 'failed', error: watchError ?? undefined } as const;
+  if (!window || window.kind === 'loadingHead') return { kind: 'syncing' } as const;
+  return { kind: 'idle' } as const;
+}
+
 export const scopedSessionLoad = computed(() => {
-  const scope = selectedScopeRootId();
   const windows = sessionsByHost();
   let hasItems = false;
   let loading = false;
   let refreshing = false;
-  let error: string | null = null;
-  for (const { rootId } of savedHosts()) {
-    if (scope !== 'all' && scope !== rootId) continue;
-    const window = windows[rootId];
-    if (window?.snapshot?.items.length) hasItems = true;
-    const connection = activeHostInfo(rootId);
-    if (!connection || !hasAgentEndpoint(connection)) continue;
-    if (window?.kind === 'failed') error ??= window.error;
-    else if (!window?.snapshot) loading = true;
-    else if (window.kind === 'loadingHead' || window.kind === 'extending') refreshing = true;
-    const sub = activeSubscriptions.get(rootId);
-    if (sub?.connectionGeneration === connection.generation) error ??= sub.catalogWatchError();
+  let failed = false;
+  for (const { rootId } of scopedHosts()) {
+    const snapshot = windows[rootId]?.snapshot;
+    if (snapshot?.items.length) hasItems = true;
+    const sync = hostSessionSync(rootId);
+    if (sync.kind === 'failed') failed = true;
+    if (sync.kind === 'syncing') {
+      if (snapshot) refreshing = true;
+      else loading = true;
+    }
   }
-  return { hasItems, loading, refreshing, error };
+  return { hasItems, loading, refreshing, failed };
 });
 
 function scopedWindows() {
@@ -415,7 +463,7 @@ function scopedWindows() {
   const byHost = sessionsByHost();
   return connectedHosts().flatMap(({ host, connection }) => {
     const window = byHost[host.rootId];
-    return window && (scope === 'all' || scope === host.rootId) && hasAgentEndpoint(connection)
+    return window && (scope === null || scope === host.rootId) && hasAgentEndpoint(connection)
       ? [{ host, window }]
       : [];
   });
@@ -445,16 +493,14 @@ export async function loadMoreSessions() {
   );
 }
 
-export function retryFailedSessions() {
-  for (const {
-    host: { rootId, hostName },
-    window,
-  } of scopedWindows()) {
-    const sub = activeSubscriptions.get(rootId);
-    if (window.kind === 'failed' || window.kind === 'interrupted')
-      void refreshHostSessions(rootId, hostName, 'retry');
-    else if (sub && sub.catalogWatchError() !== null) watchSessionCatalog(rootId, hostName, sub);
-  }
+export function retryHostSessions(rootId: string) {
+  const host = hostById(rootId);
+  const sub = activeSubscriptions.get(rootId);
+  if (!host || !sub) return;
+  const window = sessionsByHost()[rootId];
+  if (window?.kind === 'failed' || window?.kind === 'interrupted')
+    void refreshHostSessions(rootId, host.hostName, 'retry');
+  else if (sub.catalogWatchError() !== null) watchSessionCatalog(rootId, host.hostName, sub);
 }
 
 function holdsCatalog(rootId: string) {
@@ -581,7 +627,7 @@ export async function refreshHostSessions(
           console.warn('Could not refresh sessions', cause);
         }
       }),
-    hostQuery<BotOutbox>('agent', 'botOutbox', { limit: 0 }, undefined, rootId)
+    hostQuery<BotOutbox>('agent', 'botOutbox', { limit: 0 }, rootId)
       .then((outbox) => {
         if (current() && sub.botRequest === request)
           botsByHost.update((prev) => ({ ...prev, [rootId]: outbox }));
@@ -594,15 +640,9 @@ export async function refreshHostSessions(
 
 export async function refreshAllSessions() {
   const hosts = connectedHosts().filter((entry) => hasAgentEndpoint(entry.connection));
-  if (!hosts.length) return;
-  loading.set(true);
-  try {
-    await Promise.all(
-      hosts.map((entry) => refreshHostSessions(entry.host.rootId, entry.host.hostName)),
-    );
-  } finally {
-    loading.set(false);
-  }
+  await Promise.all(
+    hosts.map((entry) => refreshHostSessions(entry.host.rootId, entry.host.hostName)),
+  );
 }
 
 export async function togglePinSession(item: ScopedSession): Promise<boolean> {
@@ -702,13 +742,7 @@ export async function listHostProjects(rootId: string, current: () => boolean) {
   const projects: (AgentProject & { path: string })[] = [];
   let cursor: Extract<Page, { kind: 'projects' }>['next'] = null;
   do {
-    const page: Page = await hostQuery<Page>(
-      'agent',
-      'projects',
-      { kind: 'list', cursor },
-      undefined,
-      rootId,
-    );
+    const page: Page = await hostQuery<Page>('agent', 'projects', { kind: 'list', cursor }, rootId);
     if (!current()) return [];
     if (page.kind !== 'projects')
       throw new Error(tr('Projects are unavailable.'), { cause: page.kind });
@@ -726,7 +760,7 @@ export async function listHostModels(rootId: string, current: () => boolean) {
   let input: ServiceMethods['agent']['models']['input'] = { kind: 'start', query: '' };
   const choices: Extract<Page, { kind: 'ready' }>['choices'] = [];
   for (;;) {
-    const page: Page = await hostQuery<Page>('agent', 'models', input, undefined, rootId);
+    const page: Page = await hostQuery<Page>('agent', 'models', input, rootId);
     if (!current()) return [];
     if (page.kind !== 'ready') throw new Error(tr('Could not load models.'), { cause: page.kind });
     choices.push(...page.choices);
@@ -742,7 +776,6 @@ export async function listHostDirectoryRoots(
     'agent',
     'directories',
     { kind: 'roots' },
-    undefined,
     rootId,
   );
   if (page.kind !== 'roots') throw new Error(tr('Unavailable'), { cause: page.kind });
@@ -754,7 +787,6 @@ export async function roomMembers(rootId: string, sessionId: string) {
     'agent',
     'history',
     { sessionId, position: { kind: 'tail' }, view: 'chat', includeThinking: false },
-    undefined,
     rootId,
   );
   if (result.kind !== 'room')
@@ -770,7 +802,6 @@ export function listHostFiles(
     'agent',
     'listFiles',
     { ...input },
-    undefined,
     rootId,
   );
 }
@@ -778,6 +809,7 @@ export function listHostFiles(
 export async function createHostSession(params: {
   rootId: string;
   generation: number;
+  operationId?: string;
   title: string;
   kind: 'agent' | 'room';
   workspace: AgentWorkspaceSelection;
@@ -799,10 +831,10 @@ export async function createHostSession(params: {
       labels: [],
       workspace: params.workspace,
     },
-    { rootId: params.rootId, generation: params.generation },
+    { rootId: params.rootId, generation: params.generation, operationId: params.operationId },
   );
   if (res.kind === 'rejected')
-    throw new Error(tr('Could not open the conversation.'), { cause: res.reason });
+    throw new MutationRejected(tr('Could not open the conversation.'), { cause: res.reason });
   const session = res.session;
   const hostName = hostById(params.rootId)?.hostName ?? params.rootId;
   await refreshHostSessions(params.rootId, hostName, 'mutation');

@@ -90,7 +90,7 @@ export function ProviderPicker(props: {
     () => new Set(o.connections().map((c) => providerIdentityKeyFromIdentity(c.provider))),
   );
   const q = () => o.providerQuery().trim();
-  const ext = () => props.externalAgents?.runtimes() ?? [];
+  const ext = () => props.externalAgents?.runtimeOptions() ?? [];
   const secs = computed(() => groupCatalogSections(o.providers(), currentLocale(), ext()));
   const hits = computed(() =>
     q() ? searchCatalogEntries(o.providers(), o.providerQuery(), currentLocale(), ext()) : [],

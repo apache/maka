@@ -352,6 +352,11 @@ async fn next(server: &mut MockAiServer) -> (TurnHandle, Value) {
     (turn, body)
 }
 fn tool(turn: TurnHandle, name: &str, input: Value) {
+    let input = if ["DiscoveryComplete", "DiscoveryMemory"].contains(&name) {
+        json!({ "request": input })
+    } else {
+        input
+    };
     turn.send_plan(
         TurnPlan::new()
             .push_tool_call(format!("call_{}", Uuid::new_v4()), name, input)
@@ -399,6 +404,16 @@ async fn discovery_notification_receipt_is_idempotent_across_retry_and_reopen() 
     assert!(tools.iter().any(|tool| tool["function"]["name"] == "Read"));
     #[cfg(target_os = "macos")]
     assert!(tools.iter().any(|tool| tool["function"]["name"] == "Shell"));
+    // Azure-hosted and OpenAI function tools reject schemas that are not plain objects.
+    for tool in tools {
+        let schema = &tool["function"]["parameters"];
+        assert!(
+            schema["type"] == "object"
+                && schema.get("oneOf").is_none()
+                && schema.get("anyOf").is_none(),
+            "{tool}"
+        );
+    }
     let observation =
         json!({"text":"Evidence remains useful after notification.","references":["source.md"]});
     tool(

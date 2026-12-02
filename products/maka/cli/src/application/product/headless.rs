@@ -103,20 +103,30 @@ pub(crate) async fn select_committed_host(
 /// and joined, even when generic Host shutdown has already drained its store.
 pub(crate) struct ProductHost {
     pub host: Arc<Host>,
+    pub store: Arc<RootStore>,
     catalog: maka_product_native::catalog::RuntimeCatalog,
 }
 impl ProductHost {
     pub(crate) fn admitted(
         host: Arc<Host>,
+        store: Arc<RootStore>,
         mut catalog: maka_product_native::catalog::RuntimeCatalog,
     ) -> Self {
         catalog.start(host.wait_for_drain());
-        Self { host, catalog }
+        Self {
+            host,
+            store,
+            catalog,
+        }
     }
     pub(crate) async fn shutdown(&mut self) -> Result<(), HostError> {
         let catalog = self.catalog.shutdown().await.map_err(HostError::from);
         let host = self.host.shutdown().await.map_err(HostError::from);
         catalog.and(host)
+    }
+
+    pub(crate) fn provider_catalog(&self) -> Arc<maka_product_native::catalog::Catalog> {
+        self.catalog.catalog()
     }
 }
 
@@ -178,6 +188,7 @@ pub(crate) async fn open_host(
     options: Options,
     roots: Roots,
     catalog_transport: Option<Arc<dyn maka_agent_ports::model::Transport>>,
+    router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
 ) -> Result<ProductHost, HostError> {
     #[cfg(unix)]
     raise_open_file_limit();
@@ -215,7 +226,12 @@ pub(crate) async fn open_host(
         Ok(Host::open_loaded_with_options(
             store.clone(),
             loaded,
-            crate::application::serve::native(catalog.catalog(), state, std::env::current_exe()?)?,
+            crate::application::serve::native(
+                catalog.catalog(),
+                state,
+                std::env::current_exe()?,
+                router,
+            )?,
             Some(maka_host_js::factory(Default::default())),
             selection,
             Options {
@@ -227,7 +243,7 @@ pub(crate) async fn open_host(
     }
     .await;
     match result {
-        Ok(host) => Ok(ProductHost::admitted(host, catalog)),
+        Ok(host) => Ok(ProductHost::admitted(host, store, catalog)),
         Err(error) => {
             let cleanup = catalog.shutdown().await;
             store.drain().await;

@@ -63,7 +63,7 @@ export function RoomView(props: {
   renderAgentSide?: RoomSidePaneFactory;
 }) {
   const input = props.input;
-  const selected = signal(input.initialSessionId);
+  const selected = input.sessionId;
   const sideAgentId = signal<string | null>(null);
   let sideHandle: RoomSidePaneHandle | null = null;
 
@@ -137,7 +137,9 @@ export function RoomView(props: {
 
   const rooms = createRoomWorkspace({
     host: props.host,
-    initial: input.initialSessionId,
+    directory: input.directory,
+    selected,
+    selectRoom: input.selectRoom,
     agentSession: input.agentSessionId,
     active: input.active,
     visible: input.visible,
@@ -155,9 +157,7 @@ export function RoomView(props: {
     openSettings: input.openSettings,
     openLink: resources.openLink,
   });
-  effect(() => selected.set(rooms.selected()));
   input.attach({
-    selected: rooms.selected,
     title: rooms.title,
     open: rooms.open,
     async flush() {

@@ -20,18 +20,26 @@
 import {
   batch,
   cleanup,
+  computed,
   createAnimatedValue,
   effect,
+  keymap,
   platform,
   reduceMotion,
   signal,
+  Storage,
   Text,
+  untracked,
   View,
   type JSX,
   type Signal,
 } from 'nsh';
 import { host as nativeHost } from 'maka/host';
-import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentWorkspaceSelection,
+  AgentSessionKind,
+  QuoteRef,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import { SideAskCard, SideCardFrame } from './SideQuestionCard';
 import { Button } from 'nsh/base';
 import type { UiModule, UiRootProps } from '../../../../packages/plugin-sdk/src/workbench.js';
@@ -45,6 +53,7 @@ import {
   conversationPreviewView,
   roomWorkspaceView,
   type RoomWorkspaceHandle,
+  type RoomDirectory,
   settingsViewContract,
   type ConversationCompact,
   type SideQuestionRequest,
@@ -62,7 +71,7 @@ import {
   QuickToolsSettings,
   type QuickTools,
 } from './QuickTools';
-import { ownTitleBar, windowTitle } from './chrome';
+import { ownTitleBar, routeRootCreation, windowTitle } from './chrome';
 import {
   createPreviewDialog,
   createSidebarHover,
@@ -77,7 +86,7 @@ import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { PluginPanel } from './plugins/PluginPanel';
 import { Toaster } from './Feedback';
 import { ConversationSkeleton, SidebarListSkeleton } from './Loading';
-import { currentLocale, tr } from './locale';
+import { currentLocale, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
 import {
   durations,
@@ -89,6 +98,33 @@ import {
   radius,
   fontSizes,
 } from './ui';
+import { createHost, HostProvider, uiHost, type Output } from './host';
+import { InteractionAction } from './InteractionComposer';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { createPlugins } from './plugins/registry';
+import { PluginInstances } from './plugins/RuntimeView';
+import { MakaServerDialog, MirrorBrowser } from './MirrorBrowser';
+import { ConnectComputer, RootEmptyState, RootSidebar } from './RootSidebar';
+import { WorkspacePicker } from './WorkspacePicker';
+import { createRootCatalog } from './rootCatalog';
+import {
+  connectRoot,
+  listRoots,
+  mutateRoot,
+  pendingRootWrites,
+  refreshDirectory,
+  rootClient,
+  scopeRoot,
+} from './rootClient';
+import { createRootWrites, rootWrite } from './rootWrites';
+import {
+  creationTarget,
+  sessionKey,
+  type ProjectCheckout,
+  type RootInfo,
+  type ScopedSessionRef,
+} from './scopedRoots';
+import { errorText, renderText, UiError } from './text';
 
 type Configuration = {
   navigation: UiTarget;
@@ -98,14 +134,16 @@ type Configuration = {
   rooms: UiTarget;
 };
 type SavedRoot = {
-  sessionId: string | null;
+  selection: Selection;
+  showComputers?: boolean;
+  targetRootId?: string;
   sideSessionIds?: string[];
-  workspaceMode?: 'conversations' | 'rooms';
-  roomSessionId?: string | null;
   sidebarExpanded: boolean;
   settings: { model?: ModelSelection; page?: string } | null;
   panel: PanelRoute | null;
 };
+
+type Selection = { rootId: string; sessionId: string | null; kind: AgentSessionKind };
 
 type SidePane = {
   id: Signal<string>;
@@ -123,24 +161,81 @@ function App(
   const { context, runtime } = props;
   const configuration = context.configuration as unknown as Configuration;
   const saved = context.restored as SavedRoot | null;
-  const selected = signal(saved === null ? nativeHost.initialSession : saved.sessionId);
-  const sidebarExpanded = signal(saved?.sidebarExpanded ?? true);
-  const workspaceMode = signal<'conversations' | 'rooms'>(saved?.workspaceMode ?? 'conversations');
-  const roomWorkspace = signal<RoomWorkspaceHandle | null>(null);
-  const pendingRoom = signal<{ id: string; resolve: (opened: boolean) => void } | null>(null);
-  let initialRoomSessionId: string | null = saved?.roomSessionId ?? null;
-  const roomsMounted = signal(workspaceMode() === 'rooms');
-  const settingsOpened = signal(saved?.settings !== null && saved?.settings !== undefined);
-  const settingsMounted = signal(settingsOpened());
-  const settingsModel = signal<ModelSelection | undefined>(saved?.settings?.model);
-  const settingsPage = signal<string | undefined>(saved?.settings?.page);
-  const settingsNavigation = signal(0);
-  const cancelPendingRoom = () => {
-    const pending = pendingRoom();
-    if (!pending) return;
-    pendingRoom.set(null);
-    pending.resolve(false);
+  const localRootId = nativeHost.rootId;
+  const selection = signal<Selection>(
+    saved?.selection ?? {
+      rootId: localRootId,
+      sessionId: nativeHost.initialSession,
+      kind: 'agent',
+    },
+  );
+  const selected = computed(() => (selection().kind === 'agent' ? selection().sessionId : null));
+  const rootId = computed(() => selection().rootId);
+  const isLocal = () => rootId() === localRootId;
+  const showComputers = signal(saved?.showComputers ?? !isLocal());
+  const computersDialog = signal(false);
+  const serverDialog = signal(false);
+  const serverSearch = signal(false);
+  const roots = signal<RootInfo[]>([]);
+  const appHost = createHost(uiHost);
+  const localRoot = () => roots().find(({ kind }) => kind === 'local');
+  const currentRoot = () => roots().find((root) => root.rootId === rootId());
+  const scopedSelection = (): ScopedSessionRef | null => {
+    const current = selection();
+    return current.sessionId === null ? null : { ...current, sessionId: current.sessionId };
   };
+  const scopedUi = signal<{ rootId: string; runtime: typeof runtime } | null>(null);
+  const viewRuntime = () =>
+    isLocal() ? runtime : scopedUi()?.rootId === rootId() ? scopedUi()!.runtime : null;
+  const attachScopedUi = (id: string, active: typeof runtime) => {
+    const scoped = { rootId: id, runtime: active };
+    scopedUi.set(scoped);
+    return () => {
+      if (scopedUi() === scoped) {
+        scopedUi.set(null);
+        session.set(null);
+        preview.set(null);
+        roomWorkspace.set(null);
+      }
+    };
+  };
+  const targetRootId = signal(saved?.targetRootId);
+  const target = () => creationTarget(roots(), targetRootId());
+  const checkout = signal<ProjectCheckout | null>(null);
+  const chooseTarget = (rootId: string, nextCheckout?: ProjectCheckout) => {
+    batch(() => {
+      targetRootId.set(rootId);
+      checkout.set(nextCheckout ?? null);
+    });
+  };
+  const connection = signal<{ rootId?: string; name?: string } | null>(null);
+  const showConnect = (root?: RootInfo) =>
+    connection.set(root?.kind === 'remote' ? { rootId: root.rootId, name: root.name } : {});
+  const picker = signal<{ root: RootInfo; instance: number } | null>(null);
+  const creating = signal(false);
+  const writesChanged = signal(0);
+  const onWritesChanged = () => writesChanged.update((version) => version + 1);
+  const creates = createRootWrites('create', mutateRoot, onWritesChanged);
+  const writeLoads = signal(new Map<string, symbol | true>());
+  const canWrite = (root: RootInfo) =>
+    root.kind === 'local' || writeLoads().get(root.rootId) === true;
+  const retryCreation = () => {
+    writesChanged();
+    const root = target();
+    return root !== undefined && creates.get(root.rootId, 'create') !== undefined;
+  };
+  const sidebarExpanded = signal(saved?.sidebarExpanded ?? true);
+  const workspaceMode = computed(() =>
+    selection().kind === 'room' ? ('rooms' as const) : ('conversations' as const),
+  );
+  const roomWorkspace = signal<RoomWorkspaceHandle | null>(null);
+  const pendingRoom = signal<{ id: string; resolve(opened: boolean): void } | null>(null);
+  const cancelRoomOpen = () => {
+    const pending = pendingRoom();
+    pendingRoom.set(null);
+    pending?.resolve(false);
+  };
+  cleanup(cancelRoomOpen);
   effect(() => {
     const rooms = roomWorkspace();
     const pending = pendingRoom();
@@ -148,6 +243,12 @@ function App(
     pendingRoom.set(null);
     void rooms.open(pending.id).then(pending.resolve, () => pending.resolve(false));
   });
+  const lastAgent = signal<Selection | null>(selection().kind === 'agent' ? selection() : null);
+  const settingsOpened = signal(saved?.settings !== null && saved?.settings !== undefined);
+  const settingsMounted = signal(settingsOpened());
+  const settingsModel = signal<ModelSelection | undefined>(saved?.settings?.model);
+  const settingsPage = signal<string | undefined>(saved?.settings?.page);
+  const settingsNavigation = signal(0);
   const session = signal<ConversationSessionHandle | null>(null);
   windowTitle(() =>
     settingsOpened()
@@ -177,20 +278,22 @@ function App(
       render: () => {
         const opening = first;
         first = undefined;
-        return runtime.renderView(
-          configuration.session,
-          conversationSessionView,
-          {
-            shell: paneShell(pane),
-            active: () => workspaceMode() === 'conversations',
-            firstMessage: opening?.text,
-            firstQuotes: opening?.quotes,
-            compact,
-            attach(handle) {
-              if (pane.handle() !== handle) pane.handle.set(handle);
+        return (
+          viewRuntime()?.renderView(
+            configuration.session,
+            conversationSessionView,
+            {
+              shell: paneShell(pane),
+              active: () => workspaceMode() === 'conversations',
+              firstMessage: opening?.text,
+              firstQuotes: opening?.quotes,
+              compact,
+              attach(handle) {
+                if (pane.handle() !== handle) pane.handle.set(handle);
+              },
             },
-          },
-          { loading: () => <ConversationSkeleton /> },
+            { loading: () => <ConversationSkeleton /> },
+          ) ?? <ConversationSkeleton />
         );
       },
     };
@@ -204,10 +307,100 @@ function App(
   cleanup(() => {
     alive = false;
     navigationGeneration++;
-    cancelPendingRoom();
   });
+  let rootsRead = 0;
+  const refreshRoots = async () => {
+    const read = ++rootsRead;
+    const navigation = navigationGeneration;
+    const found = await listRoots();
+    if (!alive || rootsRead !== read) return;
+    const connected = new Set(found.filter((root) => root.connected).map((root) => root.rootId));
+    const loads = writeLoads();
+    const live = new Map([...loads].filter(([id]) => connected.has(id)));
+    if (live.size !== loads.size) writeLoads.set(live);
+    const previous = roots();
+    if (JSON.stringify(previous) !== JSON.stringify(found)) roots.set(found);
+    for (const root of found) {
+      if (root.connected) void loadRootWrites(root, navigation);
+    }
+  };
+  const reportRoots = (reason: unknown) =>
+    toast.show({
+      tone: 'danger',
+      message: renderText(errorText(reason, 'Could not load computers.')),
+    });
+  const routeKey = 'maka.workbench.selectedRoot.' + localRootId;
+  if (!saved && !nativeHost.initialSession) {
+    void Storage.getItem(routeKey)
+      .then((stored) => {
+        if (!stored || !alive || navigationGeneration !== 0) return;
+        const route: unknown = JSON.parse(stored);
+        if (
+          route &&
+          typeof route === 'object' &&
+          'rootId' in route &&
+          'sessionId' in route &&
+          'kind' in route &&
+          typeof route.rootId === 'string' &&
+          (route.sessionId === null || typeof route.sessionId === 'string') &&
+          (route.kind === 'room' || route.kind === 'agent')
+        ) {
+          selection.set({ rootId: route.rootId, sessionId: route.sessionId, kind: route.kind });
+          showComputers.set(true);
+        }
+      })
+      .catch(reportRoots);
+  }
+  const persistSelection = (next: Selection) => {
+    const write =
+      next.rootId === localRootId
+        ? Storage.removeItem(routeKey)
+        : Storage.setItem(routeKey, JSON.stringify(next));
+    void write.catch(reportRoots);
+  };
+  const setSelection = (next: Selection) => {
+    const current = untracked(selection);
+    if (
+      current.rootId === next.rootId &&
+      current.kind === next.kind &&
+      current.sessionId === next.sessionId
+    )
+      return;
+    selection.set(next);
+    persistSelection(next);
+  };
+  let directoryRefresh: Promise<void> | undefined;
+  const discover = () =>
+    (directoryRefresh ??= Promise.resolve()
+      .then(refreshDirectory)
+      .catch(reportRoots)
+      .then(refreshRoots)
+      .finally(() => {
+        directoryRefresh = undefined;
+      }));
+  const checkConnections = () => void discover().catch(reportRoots);
+  const hasOfflineRemote = () => roots().some((root) => root.kind === 'remote' && !root.connected);
+  effect(() => {
+    const interval = hasOfflineRemote() ? 5_000 : 15_000;
+    const timer = setInterval(checkConnections, interval);
+    cleanup(() => clearInterval(timer));
+  });
+  const rootCatalog = createRootCatalog(
+    () => showComputers() && workspaceMode() === 'conversations' && !settingsOpened(),
+    roots,
+    checkConnections,
+  );
+  checkConnections();
   const mainWindow = currentWindow();
-  const plugins = createWorkbenchPlugins(runtime, {
+  let wasFocused = Boolean(mainWindow.state()?.focused);
+  effect(() => {
+    const focused = Boolean(mainWindow.state()?.focused);
+    if (focused && !wasFocused && (showComputers() || hasOfflineRemote())) {
+      checkConnections();
+    }
+    wasFocused = focused;
+  });
+  const plugins = createWorkbenchPlugins(viewRuntime, {
     sessionId: selected,
     showPanel() {
       navigationGeneration++;
@@ -296,7 +489,7 @@ function App(
       if (owner && !(await owner.leave())) return false;
       if (selected() !== expected) return true;
       if (!alive || blocked()) return false;
-      selected.set(null);
+      setSelection({ ...selection(), sessionId: null });
       return true;
     } catch (reason) {
       console.warn('Could not clear the removed conversation:', reason);
@@ -490,60 +683,251 @@ function App(
       return false;
     }
   };
-  const openRoom = (id: string): Promise<boolean> => {
-    cancelPendingRoom();
-    const rooms = roomWorkspace();
-    if (rooms) return rooms.open(id);
-    return new Promise<boolean>((resolve) => {
-      pendingRoom.set({ id, resolve });
-    });
-  };
-  const openSession = async (id: string | null): Promise<boolean> => {
-    if (id !== null) {
-      if ((await session()?.kind(id)) === 'room') {
-        const generation = ++navigationGeneration;
-        if (!(await switchWorkspace('rooms', id))) return false;
-        if (
-          !alive ||
-          blocked() ||
-          generation !== navigationGeneration ||
-          workspaceMode() !== 'rooms'
-        )
-          return false;
-        return openRoom(id);
-      }
-    }
-    await roomWorkspace()?.flush();
-    if (!alive || blocked() || !(await releaseAssistant(id))) return false;
-    // A conversation is open in one pane at a time; selecting a side one moves it here.
-    const from = id === null ? undefined : sideFor(id);
-    if (from && !(await openSide(from, null))) return false;
-    if (id !== null && sideCard()?.pane()?.id() === id && !(await closeSideCard())) return false;
-    const generation = ++navigationGeneration;
-    const original = selected();
-    const owner = session();
+  const switchSelection = async (next: Selection, current: () => boolean) => {
+    cancelRoomOpen();
+    const original = selection();
+    const changesRoot = original.rootId !== next.rootId;
     try {
-      if (id !== original && owner && !(await owner.leave())) return false;
-      if (
-        !alive ||
-        blocked() ||
-        generation !== navigationGeneration ||
-        selected() !== original ||
-        (id !== null && openElsewhere(id))
-      )
-        return false;
-      cancelPendingRoom();
+      if (original.kind === 'room') {
+        await roomWorkspace()?.flush();
+        if (!current()) return false;
+      }
+      if (changesRoot || next.kind === 'room') {
+        const panes = [
+          session(),
+          ...sides().map((pane) => pane.handle()),
+          sideCard()?.pane()?.handle(),
+        ];
+        if ((await Promise.all(panes.map((pane) => pane?.leave()))).includes(false)) return false;
+        if (!current() || !(await closeLauncher())) return false;
+      } else {
+        const id = next.sessionId;
+        if (!current() || !(await releaseAssistant(id))) return false;
+        const from = id === null ? undefined : sideFor(id);
+        if (from && !(await openSide(from, null))) return false;
+        if (id !== null && sideCard()?.pane()?.id() === id && !(await closeSideCard()))
+          return false;
+        if (!current()) return false;
+        if (id !== original.sessionId && session() && !(await session()!.leave())) return false;
+      }
+      if (!current() || selection() !== original) return false;
+      if (changesRoot) {
+        closePreview();
+        batch(() => {
+          sides.set([]);
+          sideCard.set(null);
+          session.set(null);
+          preview.set(null);
+          roomWorkspace.set(null);
+        });
+      } else if (next.kind === 'room' && next.sessionId && roomWorkspace()) {
+        if (!(await roomWorkspace()!.open(next.sessionId)) || !current()) return false;
+      }
+      if (next.kind === 'agent' && next.sessionId !== original.sessionId) lastAgent.set(next);
+      else if (changesRoot) lastAgent.set(null);
       batch(() => {
         settingsOpened.set(false);
-        workspaceMode.set('conversations');
-        selected.set(id);
+        setSelection(next);
+        if (changesRoot && next.rootId !== localRootId) showComputers.set(true);
       });
       return true;
     } catch (reason) {
-      console.warn('Could not switch the conversation:', reason);
+      reportRoots(reason);
       return false;
     }
   };
+  const openSession = async (id: string | null): Promise<boolean> => {
+    const generation = ++navigationGeneration;
+    const root = rootId();
+    const current = () => alive && !blocked() && navigationGeneration === generation;
+    try {
+      const kind =
+        id === null
+          ? 'agent'
+          : session()
+            ? await session()!.kind(id)
+            : (await rootClient(root).query('agent', 'observe', { sessionId: id })).session.kind;
+      if (!current() || !(await switchSelection({ rootId: root, sessionId: id, kind }, current)))
+        return false;
+      if (kind !== 'room' || !id || roomWorkspace()) return current();
+      return new Promise<boolean>((resolve) => pendingRoom.set({ id, resolve }));
+    } catch (reason) {
+      reportRoots(reason);
+      return false;
+    }
+  };
+  const openScoped = async (ref: ScopedSessionRef) => {
+    const generation = ++navigationGeneration;
+    const current = () => alive && !blocked() && navigationGeneration === generation;
+    const opened = await switchSelection(ref, current);
+    if (opened && current() && target()?.rootId !== ref.rootId) chooseTarget(ref.rootId);
+    return opened;
+  };
+  const showLocal = async () => {
+    const generation = ++navigationGeneration;
+    if (
+      await switchSelection(
+        { rootId: localRootId, sessionId: null, kind: 'agent' },
+        () => alive && !blocked() && generation === navigationGeneration,
+      )
+    ) {
+      showComputers.set(false);
+      if (localRoot()) chooseTarget(localRootId);
+    }
+  };
+  const createScoped = async (root: RootInfo, workspace?: AgentWorkspaceSelection) => {
+    if (
+      creating() ||
+      blocked() ||
+      !canWrite(root) ||
+      !roots().find(({ rootId }) => rootId === root.rootId)?.connected
+    )
+      return;
+    const navigation = navigationGeneration;
+    creating.set(true);
+    try {
+      const { rootId } = root;
+      const result = await (async () => {
+        if (creates.get(rootId, 'create')) return creates.retry(rootId, 'create');
+        if (!workspace) throw new UiError('Could not open the conversation.');
+        let backend:
+          | { kind: 'model'; connectionId: string; modelId: string; thinkingLevel: null }
+          | undefined;
+        if (root.endpoints.includes('settings')) {
+          try {
+            const page = await rootClient(rootId).query('settings', 'connections', {
+              kind: 'start',
+            });
+            if (page.kind === 'ready' && page.defaultTarget) {
+              backend = { kind: 'model', ...page.defaultTarget, thinkingLevel: null };
+            }
+          } catch {
+            // Let the session open even if default model discovery is unavailable.
+          }
+        }
+        const input = {
+          kind: 'agent' as const,
+          automaticTitle: true,
+          title: tr('New conversation'),
+          labels: [],
+          workspace,
+          ...(backend ? { backend } : {}),
+        };
+        if (root.kind === 'remote') return creates.start(rootId, 'create', input);
+        const reply = await mutateRoot(rootWrite(rootId, 'create', input));
+        if (reply.kind === 'rejected') throw new Error(reply.error);
+        return reply.value;
+      })();
+      await showCreated(rootId, result, navigation);
+    } catch (reason) {
+      if (alive)
+        toast.show({
+          tone: 'danger',
+          message: renderText(errorText(reason, 'Could not open the conversation.')),
+        });
+    } finally {
+      creating.set(false);
+    }
+  };
+  const showCreated = async (
+    rootId: string,
+    result: Output<'agent', 'create'>,
+    navigation: number,
+  ) => {
+    if (result.kind !== 'created') throw new UiError('Could not open the conversation.');
+    if (alive && navigation === navigationGeneration)
+      await openScoped({ rootId, sessionId: result.session.id, kind: result.session.kind });
+  };
+  const resumeRootWrites = (root: RootInfo, navigation: number) => {
+    const { rootId } = root;
+    const report = (fallback: MessageKey) => (reason: unknown) => {
+      if (alive)
+        toast.show({
+          tone: 'danger',
+          message: renderText(errorText(reason, fallback)),
+        });
+    };
+    const create = creates.get(rootId, 'create');
+    if (create && !creates.running(create))
+      void creates
+        .retry(rootId, 'create')
+        .then((result) => showCreated(rootId, result, navigation))
+        .catch(report('Could not open the conversation.'));
+  };
+  async function loadRootWrites(root: RootInfo, navigation: number, reconnect = false) {
+    const { rootId } = root;
+    if (root.kind !== 'remote' || (!reconnect && writeLoads().has(rootId))) return;
+    const load = Symbol();
+    writeLoads.update((previous) => new Map(previous).set(rootId, load));
+    const current = () => alive && writeLoads().get(rootId) === load;
+    try {
+      const writes = await pendingRootWrites(rootId);
+      if (!current()) return;
+      batch(() => {
+        creates.restore(
+          writes.flatMap((write) =>
+            write.method === 'create' ? [{ scope: 'create', write }] : [],
+          ),
+        );
+        writeLoads.update((previous) => new Map(previous).set(rootId, true));
+      });
+    } catch (reason) {
+      if (!current()) return;
+      writeLoads.update((previous) => {
+        const next = new Map(previous);
+        next.delete(rootId);
+        return next;
+      });
+      toast.show({
+        tone: 'danger',
+        message: renderText(errorText(reason, 'Could not load computers.')),
+        actions: [{ label: tr('Retry'), onPress: checkConnections }],
+      });
+      return;
+    }
+    resumeRootWrites(root, navigation);
+  }
+  let pickerInstance = 0;
+  const newScoped = () => {
+    const root = target();
+    if (
+      !root?.connected ||
+      !root.endpoints.includes('agent') ||
+      !canWrite(root) ||
+      creating() ||
+      blocked() ||
+      picker() ||
+      connection()
+    )
+      return;
+    computersDialog.set(false);
+    if (retryCreation()) {
+      void createScoped(root);
+      return;
+    }
+    const chosen = checkout();
+    if (chosen?.rootId === root.rootId) {
+      const { path, projectId } = chosen;
+      const workspace: AgentWorkspaceSelection = projectId
+        ? { kind: 'project', path, projectId }
+        : { kind: 'directory', path };
+      void createScoped(root, workspace);
+    } else {
+      picker.set({ root, instance: ++pickerInstance });
+    }
+  };
+  const showingFleet = () =>
+    showComputers() && workspaceMode() === 'conversations' && !settingsOpened();
+  const fleetNew = () => {
+    if (!showingFleet()) return false;
+    newScoped();
+    return true;
+  };
+  cleanup(routeRootCreation(fleetNew));
+  effect(() => {
+    if (showingFleet())
+      cleanup(keymap.bind('mod+n', fleetNew, { when: 'always', overFocused: true }));
+  });
   const vacate = (id: string) => {
     const side = sideFor(id);
     if (side) return openSide(side, null);
@@ -591,7 +975,26 @@ function App(
     toast.dismiss(CONNECTION_TOAST_ID);
   });
   const conversationPaneVisible = () => shell.visible() && !previewFullscreen() && !previewDialog();
+  const roomDirectory: RoomDirectory = {
+    rootId,
+    roots,
+    async searchAgents(rootId, query) {
+      const page = await rootClient(rootId).query('agent', 'list', {
+        kind: 'agent',
+        filter: 'all',
+        scope: { kind: 'all' },
+        position: { kind: 'start' },
+        titleQuery: query,
+      });
+      return page.sessions;
+    },
+    async observeSession(rootId, sessionId) {
+      return (await rootClient(rootId).query('agent', 'observe', { sessionId })).session;
+    },
+    openAgent: (rootId, sessionId) => openScoped({ rootId, sessionId, kind: 'agent' }),
+  };
   const shell: ConversationShell = {
+    roomDirectory,
     sessionId: selected,
     visible: () =>
       workspaceMode() === 'conversations' &&
@@ -599,7 +1002,8 @@ function App(
       !(plugins.panel() && !canDockPreview(sideCardBudget())),
     paneVisible: conversationPaneVisible,
     blocked,
-    connectionLost: () => runtime.updateError() !== null,
+    connectionLost: () =>
+      viewRuntime()?.updateError() != null || (!isLocal() && !currentRoot()?.connected),
     openSession,
     openSettings(model, page) {
       if (!alive || blocked()) return;
@@ -654,32 +1058,22 @@ function App(
   const sidebarHover = createSidebarHover(
     () => !sidebarExpanded() && conversationPaneVisible() && !blocked(),
   );
-  const switchWorkspace = async (mode: 'conversations' | 'rooms', initialRoomId?: string) => {
-    if (blocked()) return false;
+  const switchWorkspace = (mode: 'conversations' | 'rooms') => {
     if (mode === workspaceMode()) {
-      if (settingsOpened()) settingsOpened.set(false);
-      return true;
-    }
-    if (workspaceMode() === 'rooms') {
-      cancelPendingRoom();
-      await roomWorkspace()?.flush();
-    } else {
-      const panes = [
-        session(),
-        ...sides().map((pane) => pane.handle()),
-        sideCard()?.pane()?.handle(),
-      ];
-      if ((await Promise.all(panes.map((pane) => pane?.leave()))).includes(false)) return false;
-    }
-    batch(() => {
       settingsOpened.set(false);
-      if (mode === 'rooms' && !roomsMounted()) {
-        if (initialRoomId !== undefined) initialRoomSessionId = initialRoomId;
-        roomsMounted.set(true);
-      }
-      workspaceMode.set(mode);
-    });
-    return true;
+      return Promise.resolve(true);
+    }
+    const generation = ++navigationGeneration;
+    const previous = lastAgent();
+    return switchSelection(
+      {
+        rootId: rootId(),
+        kind: mode === 'rooms' ? 'room' : 'agent',
+        sessionId:
+          mode === 'conversations' && previous?.rootId === rootId() ? previous.sessionId : null,
+      },
+      () => alive && !blocked() && generation === navigationGeneration,
+    );
   };
   const modeSwitch = () => (
     <View
@@ -741,6 +1135,7 @@ function App(
   function sideShell(pane: SidePane): ConversationShell {
     return {
       sessionId: pane.id,
+      roomDirectory,
       visible: () => shell.visible() && sides().indexOf(pane) < sideRoom(),
       paneVisible: () => conversationPaneVisible() && sides().indexOf(pane) < sideRoom(),
       blocked,
@@ -810,14 +1205,112 @@ function App(
     const id = assistant()?.id();
     if (id !== undefined && (await closeLauncher())) await showSession(id);
   };
+  const openComputers = () => {
+    showComputers.set(true);
+    if (!shell.sidebarDocked()) computersDialog.set(true);
+    checkConnections();
+  };
+  const openRemoteRooms = (root: RootInfo) => {
+    computersDialog.set(false);
+    chooseTarget(root.rootId);
+    const generation = ++navigationGeneration;
+    void switchSelection(
+      { rootId: root.rootId, sessionId: null, kind: 'room' },
+      () => alive && !blocked() && navigationGeneration === generation,
+    );
+  };
+  const selectComputer = (nextRootId: string, nextCheckout?: ProjectCheckout) => {
+    chooseTarget(nextRootId, nextCheckout);
+    const current = selection();
+    const shouldClearToComputer =
+      current.kind === 'agent' &&
+      (nextCheckout === undefined
+        ? current.sessionId !== null || current.rootId !== nextRootId
+        : current.sessionId === null && current.rootId !== nextRootId);
+    if (shouldClearToComputer) {
+      const generation = ++navigationGeneration;
+      void switchSelection(
+        { rootId: nextRootId, sessionId: null, kind: 'agent' },
+        () => alive && !blocked() && navigationGeneration === generation,
+      );
+    }
+  };
+  const targetCreating = () => {
+    const root = target();
+    return creating() || (root !== undefined && !canWrite(root));
+  };
+  const showEmptyRoot = () =>
+    showComputers() &&
+    selected() === null &&
+    (!isLocal() || (target() !== undefined && target()!.rootId !== localRootId));
+  const emptyRootView = () => (
+    <RootEmptyState
+      root={target() ?? currentRoot()}
+      checkout={checkout()}
+      creating={targetCreating()}
+      retryCreation={retryCreation()}
+      newConversation={newScoped}
+      openRooms={openRemoteRooms}
+    />
+  );
+  const fleetSidebar = (temporary?: boolean, dialog?: boolean) => (
+    <RootSidebar
+      roots={roots}
+      catalog={rootCatalog}
+      selected={scopedSelection}
+      target={target}
+      targetRootId={targetRootId}
+      checkout={checkout}
+      choose={selectComputer}
+      open={(ref) => {
+        computersDialog.set(false);
+        void openScoped(ref);
+      }}
+      newConversation={() => {
+        computersDialog.set(false);
+        newScoped();
+      }}
+      creating={targetCreating}
+      retryCreation={retryCreation}
+      configureServer={() => {
+        computersDialog.set(false);
+        serverDialog.set(true);
+      }}
+      searchServer={() => {
+        computersDialog.set(false);
+        serverSearch.set(true);
+      }}
+      openRooms={openRemoteRooms}
+      offline={(root) => {
+        computersDialog.set(false);
+        chooseTarget(root.rootId);
+        const generation = ++navigationGeneration;
+        void switchSelection(
+          { rootId: root.rootId, sessionId: null, kind: 'agent' },
+          () => alive && !blocked() && navigationGeneration === generation,
+        );
+      }}
+      connect={() => {
+        computersDialog.set(false);
+        showConnect();
+      }}
+      local={() => {
+        computersDialog.set(false);
+        showLocal();
+      }}
+      toggle={shell.hideSidebar}
+      dialog={dialog}
+      pin={temporary ? shell.showSidebar : undefined}
+      suppressHover={sidebarHover.suppressUntilExit}
+    />
+  );
   cleanup(
     props.saveWith(async () => {
       await roomWorkspace()?.flush();
       return {
-        workspaceMode: workspaceMode(),
-        roomSessionId:
-          roomWorkspace()?.selected() ?? pendingRoom()?.id ?? saved?.roomSessionId ?? null,
-        sessionId: selected(),
+        selection: selection(),
+        showComputers: showComputers(),
+        targetRootId: targetRootId(),
         sideSessionIds: besides(),
         sidebarExpanded: sidebarExpanded(),
         settings: settingsOpened() ? { model: settingsModel(), page: settingsPage() } : null,
@@ -840,7 +1333,7 @@ function App(
             shell.openSettings(undefined, 'system-permissions');
             mainWindow.focus();
           }}
-          currentSession={selected}
+          currentSession={() => (isLocal() ? selected() : null)}
           showQuestion={async (id) => {
             if (await closeLauncher()) await showSession(id);
           }}
@@ -869,75 +1362,136 @@ function App(
           closePreview={closePreview}
           sides={sides}
           card={() => (workspaceMode() === 'conversations' ? sideCard() : null)}
-          navigation={(temporary) =>
-            runtime.renderView(
-              configuration.navigation,
-              conversationNavigationView,
-              {
-                shell,
-                openRooms: () => void switchWorkspace('rooms'),
-                suppressSidebarHover: sidebarHover.suppressUntilExit,
-                holdSidebarHover: temporary ? sidebarHover.hold : undefined,
-                pinSidebar: temporary ? shell.showSidebar : undefined,
-              },
-              { loading: () => <SidebarListSkeleton /> },
-            )
-          }
+          navigation={(temporary) => (
+            <If
+              when={showComputers()}
+              else={runtime.renderView(
+                configuration.navigation,
+                conversationNavigationView,
+                {
+                  shell,
+                  openRooms: () => void switchWorkspace('rooms'),
+                  openComputers,
+                  suppressSidebarHover: sidebarHover.suppressUntilExit,
+                  holdSidebarHover: temporary ? sidebarHover.hold : undefined,
+                  pinSidebar: temporary ? shell.showSidebar : undefined,
+                },
+                { loading: () => <SidebarListSkeleton /> },
+              )}
+            >
+              {fleetSidebar(temporary)}
+            </If>
+          )}
           preview={(docked) =>
             plugins.panel() !== null ? (
               <PluginPanel docked={docked} controller={plugins} />
             ) : (
-              runtime.renderView(configuration.preview, conversationPreviewView, {
-                shell,
-                surface: 'pane' as const,
-                docked,
-                attach(handle) {
-                  if (preview() !== handle) preview.set(handle);
-                },
-              })
+              <If when={viewRuntime()?.ready()}>
+                {viewRuntime()?.renderView(configuration.preview, conversationPreviewView, {
+                  shell,
+                  surface: 'pane' as const,
+                  docked,
+                  attach(handle) {
+                    if (preview() !== handle) preview.set(handle);
+                  },
+                })}
+              </If>
             )
           }
         >
-          {runtime.renderView(
-            configuration.session,
-            conversationSessionView,
-            {
-              shell,
-              attach(handle) {
-                if (session() !== handle) session.set(handle);
-              },
-            },
-            { loading: () => <ConversationSkeleton /> },
-          )}
+          <If
+            when={!isLocal() && !currentRoot()?.connected}
+            else={
+              <If
+                when={showEmptyRoot()}
+                else={
+                  <If
+                    when={viewRuntime()?.ready()}
+                    else={selected() !== null ? <ConversationSkeleton /> : emptyRootView()}
+                  >
+                    {viewRuntime()?.renderView(
+                      configuration.session,
+                      conversationSessionView,
+                      {
+                        shell,
+                        attach: session.set,
+                      },
+                      { loading: () => <ConversationSkeleton /> },
+                    )}
+                  </If>
+                }
+              >
+                {emptyRootView()}
+              </If>
+            }
+          >
+            <MirrorBrowser
+              root={currentRoot()}
+              selection={scopedSelection}
+              open={openScoped}
+              local={() => void showLocal()}
+            />
+          </If>
         </Workbench>
+        <If when={!shell.sidebarDocked()}>
+          <View style={{ alignItems: 'flex-end', paddingHorizontal: 8, paddingBottom: 4 }}>
+            <InteractionAction label={tr('All computers')} onPress={openComputers} />
+          </View>
+        </If>
       </WorkspaceSurface>
-      <If when={roomsMounted()}>
-        <WorkspaceSurface visible={() => !settingsOpened() && workspaceMode() === 'rooms'}>
-          {runtime.renderView(configuration.rooms, roomWorkspaceView, {
-            initialSessionId: initialRoomSessionId,
-            agentSessionId: selected,
-            active: () => workspaceMode() === 'rooms',
-            visible: () => workspaceMode() === 'rooms' && !settingsOpened(),
-            blocked,
-            sidebarExpanded,
-            setSidebarExpanded: (expanded) => sidebarExpanded.set(expanded),
-            openSession: (id) => {
-              void openSession(id);
-            },
-            openSettings: () => shell.openSettings(),
-            modeSwitch,
-            flushSessionDraft,
-            sessionRemoved,
-            sessionChanged,
-            attach: (handle) => {
-              if (roomWorkspace() !== handle) roomWorkspace.set(handle);
-            },
-          })}
+      <If when={workspaceMode() === 'rooms'}>
+        <WorkspaceSurface visible={() => !settingsOpened()}>
+          <If
+            when={!isLocal() && !currentRoot()?.connected}
+            else={
+              <If when={viewRuntime()?.ready()} else={<ConversationSkeleton />}>
+                {(() => {
+                  const owner = viewRuntime();
+                  const root = rootId();
+                  const current = () => {
+                    const route = selection();
+                    return route.kind === 'room' && route.rootId === root ? route : null;
+                  };
+                  return owner?.renderView(configuration.rooms, roomWorkspaceView, {
+                    directory: roomDirectory,
+                    sessionId: () => current()?.sessionId ?? null,
+                    selectRoom: (id) => {
+                      const route = current();
+                      if (!alive || !route || viewRuntime() !== owner) return false;
+                      setSelection({ ...route, sessionId: id });
+                      return true;
+                    },
+                    agentSessionId: () => lastAgent()?.sessionId ?? null,
+                    active: () => workspaceMode() === 'rooms',
+                    visible: () => !settingsOpened(),
+                    blocked,
+                    sidebarExpanded,
+                    setSidebarExpanded: sidebarExpanded.set,
+                    openSession: (id) => void openSession(id),
+                    openSettings: () => shell.openSettings(),
+                    modeSwitch,
+                    flushSessionDraft,
+                    sessionRemoved,
+                    sessionChanged,
+                    attach: roomWorkspace.set,
+                  });
+                })()}
+              </If>
+            }
+          >
+            {modeSwitch()}
+            <MirrorBrowser
+              root={currentRoot()}
+              selection={scopedSelection}
+              open={openScoped}
+              local={() => void showLocal()}
+            />
+          </If>
         </WorkspaceSurface>
       </If>
       <If when={settingsMounted()}>
         <WorkspaceSurface visible={settingsOpened}>
-          {runtime.renderView(
+          {(settingsPage() === 'system-permissions' ? runtime : viewRuntime())?.renderView(
             configuration.settings,
             settingsViewContract,
             {
@@ -997,22 +1551,155 @@ function App(
         </View>
       </If>
 
-      {runtime.renderView(
-        configuration.preview,
-        conversationPreviewView,
-        {
-          shell,
-          surface: 'overlays' as const,
-          docked: false,
-          attach(handle) {
-            if (preview() !== handle) preview.set(handle);
+      <If when={viewRuntime()?.ready()}>
+        {viewRuntime()?.renderView(
+          configuration.preview,
+          conversationPreviewView,
+          {
+            shell,
+            surface: 'overlays' as const,
+            docked: false,
+            attach(handle) {
+              if (preview() !== handle) preview.set(handle);
+            },
           },
-        },
-        { loading: false },
-      )}
+          { loading: false },
+        )}
+      </If>
+      <Each
+        of={!isLocal() && currentRoot()?.connected ? [currentRoot()!] : []}
+        key={(root) => root.admission ?? root.rootId}
+      >
+        {(root) => <ScopedUi rootId={root().rootId} attach={attachScopedUi} report={reportRoots} />}
+      </Each>
+      <If when={connection()}>
+        <ConnectComputer
+          initial={connection()!}
+          close={() => connection.set(null)}
+          connect={async (input) => {
+            const navigation = navigationGeneration;
+            const root = await connectRoot(input);
+            if (!alive) return;
+            rootsRead++;
+            void loadRootWrites(root, navigation, true);
+            roots.update((current) => [
+              ...current.filter(({ rootId }) => rootId !== root.rootId),
+              root,
+            ]);
+            chooseTarget(root.rootId);
+            checkConnections();
+          }}
+        />
+      </If>
+      <If when={serverDialog()}>
+        <MakaServerDialog
+          close={() => serverDialog.set(false)}
+          joined={async () => {
+            await discover();
+            showComputers.set(true);
+          }}
+        />
+      </If>
+      <If when={serverSearch()}>
+        <ModalDialog size="form" height={600} onCancel={() => serverSearch.set(false)}>
+          <DialogHeader title={tr('Search across computers')} />
+          <MirrorBrowser
+            search
+            embedded
+            selection={() => null}
+            name={(id) => roots().find((root) => root.rootId === id)?.name ?? id}
+            open={(ref) => {
+              serverSearch.set(false);
+              void openScoped(ref);
+            }}
+          />
+          <DialogFooter>
+            <InteractionAction label={tr('Close')} onPress={() => serverSearch.set(false)} />
+          </DialogFooter>
+        </ModalDialog>
+      </If>
+      <If when={computersDialog()}>
+        <ModalDialog size="form" height={560} onCancel={() => computersDialog.set(false)}>
+          <DialogHeader title={tr('All computers')} />
+          {fleetSidebar(false, true)}
+          <DialogFooter>
+            <InteractionAction label={tr('Close')} onPress={() => computersDialog.set(false)} />
+          </DialogFooter>
+        </ModalDialog>
+      </If>
+      <HostProvider value={appHost}>
+        <Each of={picker() ? [picker()!] : []} key={(choice) => choice.instance}>
+          {(choice) => {
+            const { root, instance } = choice();
+            return (
+              <WorkspacePicker
+                instance={instance}
+                target={{
+                  name: root.name,
+                  hostFs: root.hostFs,
+                  manageLocations: root.kind === 'local',
+                  query: rootClient(root.rootId).query,
+                }}
+                current={() =>
+                  picker()?.instance === instance &&
+                  !blocked() &&
+                  canWrite(root) &&
+                  !!roots().find(({ rootId }) => rootId === root.rootId)?.connected
+                }
+                close={(id) => {
+                  if (picker()?.instance !== id) return false;
+                  picker.set(null);
+                  return true;
+                }}
+                create={(workspace) => createScoped(root, workspace)}
+                changed={rootCatalog.refresh}
+              />
+            );
+          }}
+        </Each>
+      </HostProvider>
       <Toaster />
     </View>
   );
+}
+
+function ScopedUi(props: {
+  rootId: string;
+  attach(id: string, runtime: UiRootProps<JSX.Element>['runtime']): () => void;
+  report(reason: unknown): void;
+}) {
+  const application = signal<Awaited<ReturnType<typeof scopeRoot>> | null>(null);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  void scopeRoot(props.rootId).then(
+    (host) => {
+      if (alive) application.set(host);
+    },
+    (reason) => {
+      if (alive) props.report(reason);
+    },
+  );
+  return (
+    <If when={application()}>
+      <RootPluginInstances
+        application={application()!}
+        rootId={props.rootId}
+        attach={props.attach}
+      />
+    </If>
+  );
+}
+
+function RootPluginInstances(props: {
+  application: Awaited<ReturnType<typeof scopeRoot>>;
+  rootId: string;
+  attach(id: string, runtime: UiRootProps<JSX.Element>['runtime']): () => void;
+}) {
+  const plugins = createPlugins(props.application);
+  cleanup(props.attach(props.rootId, plugins.runtime));
+  return <PluginInstances plugins={plugins} />;
 }
 
 function WorkspaceSurface(props: { visible(): boolean; children: JSX.Element }) {

@@ -44,6 +44,7 @@ import type {
   AgentWorkspaceSelection,
   HistoryPosition,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createBrowsing } from './browsing';
 import { HostProvider, searchSessions, type Host, type Output } from './host';
 import { InlineCallout, RegionEmptyError } from './Feedback';
@@ -90,6 +91,9 @@ import {
   createSerialQueue,
   isGroupContinuation,
   roomAuthorSession,
+  roomMemberId,
+  qualifiedRoomSession,
+  roomRootLabel,
   roomAvatarColor,
   roomAvatarInitial,
   roomDayKey,
@@ -102,10 +106,11 @@ import { motionEnabled, ROOM_SPRING } from './roomMotion';
 type RoomManageOutput = Output<'agent', 'roomManage'>;
 const reasonText = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
 
-export function createRoomPeople(host: Host) {
+export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDirectory) {
   const known = signal(new Map<string, AgentSession>());
   const participants = signal(new Map<string, AgentRoomMember>());
   const unavailableIds = new Set<string>();
+  const resolvingRemote = new Set<string>();
   let alive = true;
   cleanup(() => {
     alive = false;
@@ -120,8 +125,8 @@ export function createRoomPeople(host: Host) {
     if (!alive || items.length === 0) return;
     const next = new Map(participants());
     for (const item of items) {
-      next.set(item.sessionId, item);
-      if (item.unavailable) unavailableIds.add(item.sessionId);
+      next.set(roomMemberId(item), item);
+      if (item.unavailable) unavailableIds.add(roomMemberId(item));
     }
     participants.set(next);
   };
@@ -132,27 +137,59 @@ export function createRoomPeople(host: Host) {
     remember,
     rememberParticipants,
     name: (id: string) => {
+      const remote = qualifiedRoomSession(id);
+      if (remote) {
+        const p = participants().get(id);
+        const title =
+          known().get(id)?.title ||
+          (p ? (p.unavailable ? tr('Deleted session') : p.title) : '') ||
+          tr('Untitled conversation');
+        return title + ' · ' + roomRootLabel(directory?.roots() ?? [], remote.rootId);
+      }
       const p = participants().get(id);
       if (p) return p.unavailable ? tr('Deleted session') : p.title;
       return known().get(id)?.title ?? (unavailableIds.has(id) ? tr('Deleted session') : id);
     },
     async resolveNames(ids: string[]) {
-      const missing = [...new Set(ids)].filter(
-        (id) => !participants().has(id) && !known().has(id) && !unavailableIds.has(id),
+      const missing = [...new Set(ids)].flatMap<{ id: string; sessionId: string; rootId?: string }>(
+        (id) => {
+          if (known().has(id) || unavailableIds.has(id)) return [];
+          const remote = qualifiedRoomSession(id);
+          if (!remote) return participants().has(id) ? [] : [{ id, sessionId: id }];
+          if (
+            resolvingRemote.has(id) ||
+            !directory
+              ?.roots()
+              .some(
+                (root) =>
+                  root.rootId === remote.rootId &&
+                  root.connected &&
+                  root.endpoints.includes('agent'),
+              )
+          )
+            return [];
+          resolvingRemote.add(id);
+          return [{ id, ...remote }];
+        },
       );
       if (missing.length === 0) return;
       const settled = await Promise.allSettled(
-        missing.map(
-          async (sessionId) => (await host.query('agent', 'observe', { sessionId })).session,
+        missing.map(async ({ sessionId, rootId }) =>
+          rootId
+            ? directory!.observeSession(rootId, sessionId)
+            : (await host.query('agent', 'observe', { sessionId })).session,
         ),
       );
-      const found: AgentSession[] = [];
+      if (!alive) return;
+      const next = new Map(known());
       for (let i = 0; i < settled.length; i++) {
         const result = settled[i]!;
-        if (result.status === 'fulfilled') found.push(result.value);
-        else unavailableIds.add(missing[i]!);
+        const { id, rootId } = missing[i]!;
+        if (rootId) resolvingRemote.delete(id);
+        if (result.status === 'fulfilled') next.set(id, result.value);
+        else if (!rootId) unavailableIds.add(id);
       }
-      remember(found);
+      known.set(next);
     },
     async searchSessions(query: string) {
       const [rooms, conversations] = await Promise.all([
@@ -181,7 +218,7 @@ function SidebarRoomGlyph(props: { members: readonly AgentRoomMember[]; pinned: 
       }
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', minWidth: 16 }}>
-        <Each of={active()} key={(m) => m.sessionId}>
+        <Each of={active()} key={roomMemberId}>
           {(member, idx) => (
             <View
               style={{
@@ -189,7 +226,7 @@ function SidebarRoomGlyph(props: { members: readonly AgentRoomMember[]; pinned: 
                 width: 14,
                 height: 14,
                 borderRadius: 7,
-                backgroundColor: roomAvatarColor(member().sessionId),
+                backgroundColor: roomAvatarColor(roomMemberId(member())),
                 borderWidth: lineWidth(),
                 borderColor: C.chrome,
                 alignItems: 'center',
@@ -213,8 +250,10 @@ function SidebarRoomGlyph(props: { members: readonly AgentRoomMember[]; pinned: 
 }
 
 export function createRoomWorkspace(options: {
+  directory?: RoomDirectory;
   host: Host;
-  initial: string | null;
+  selected(): string | null;
+  selectRoom(id: string | null): boolean;
   agentSession(): string | null;
   active(): boolean;
   visible(): boolean;
@@ -227,9 +266,9 @@ export function createRoomWorkspace(options: {
 }) {
   const host = options.host;
   const browser = createBrowsing(host, 'room');
-  const selected = signal(options.initial);
+  const selected = options.selected;
   const { known, remember, rememberParticipants, name, resolveNames, searchSessions } =
-    createRoomPeople(host);
+    createRoomPeople(host, options.directory);
   const roomMembersMap = signal(new Map<string, AgentRoomMember[]>());
   const error = signal('');
   const searchQuery = signal('');
@@ -278,7 +317,7 @@ export function createRoomWorkspace(options: {
       await composer?.flush();
       if (id !== null && !known().has(id)) await resolveNames([id]);
       if (!alive || generation !== navigation) return false;
-      selected.set(id);
+      if (!options.selectRoom(id)) return false;
       error.set('');
       options.closeNavigation();
       return true;
@@ -437,7 +476,7 @@ export function createRoomWorkspace(options: {
       );
       if (result.kind !== 'changed') throw new Error(result.kind);
       remember([result.session]);
-      if (action === 'archive' && selected() === session.id) selected.set(null);
+      if (alive && action === 'archive' && selected() === session.id) options.selectRoom(null);
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     } finally {
@@ -461,7 +500,7 @@ export function createRoomWorkspace(options: {
         ).reply,
       );
       if (result.kind !== 'removed') throw new Error(result.kind);
-      if (selected() === session.id) selected.set(null);
+      if (alive && selected() === session.id) options.selectRoom(null);
       const sessions = new Map(known());
       sessions.delete(session.id);
       known.set(sessions);
@@ -772,6 +811,7 @@ export function createRoomWorkspace(options: {
               browser={options.browser}
               inspecting={options.inspecting}
               workspacePath={() => known().get(id())?.workspace.path}
+              directory={options.directory}
               roomMenuItems={(extra) =>
                 known().has(id()) ? roomActions(known().get(id())!, extra) : extra
               }
@@ -977,11 +1017,10 @@ export function createRoomWorkspace(options: {
     </HostProvider>
   );
 
-  if (options.initial)
-    void resolveNames([options.initial]).catch((reason) => error.set(reasonText(reason)));
+  const initial = untracked(selected);
+  if (initial) void resolveNames([initial]).catch((reason) => error.set(reasonText(reason)));
 
   return {
-    selected,
     title,
     open,
     navigation: navigationView,
@@ -1029,6 +1068,7 @@ function applyHumanReaction(
 }
 
 export function RoomTimeline(props: {
+  directory?: RoomDirectory;
   sessionId: string;
   host: Host;
   visible(): boolean;
@@ -1045,9 +1085,14 @@ export function RoomTimeline(props: {
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   attach(handle: RoomComposerHandle | null): void;
 }) {
+  const openAgent = (id: string) => {
+    const remote = qualifiedRoomSession(id);
+    if (remote) void props.directory?.openAgent(remote.rootId, remote.sessionId);
+    else props.openAgent(id);
+  };
   const openLink = async (target: string, restoreFocus: () => boolean) => {
-    const sessionId = sessionIdFromLink(target);
-    if (sessionId) props.openAgent(sessionId);
+    const sessionId = qualifiedRoomSession(target) ? target : sessionIdFromLink(target);
+    if (sessionId) openAgent(sessionId);
     else await props.openLink(target, restoreFocus);
   };
 
@@ -1121,6 +1166,7 @@ export function RoomTimeline(props: {
       pinnedMessages.set(state.pinned);
     });
     props.rememberParticipants?.(state.members);
+    void props.resolveNames(state.members.filter((member) => member.rootId).map(roomMemberId));
   };
 
   const refreshState = async (): Promise<boolean> => {
@@ -1599,7 +1645,7 @@ export function RoomTimeline(props: {
               pinned={pinnedMessages}
               inspecting={() => props.inspecting?.() ?? null}
               name={props.name}
-              onOpenAgent={props.openAgent}
+              onOpenAgent={openAgent}
               onOpenMembers={() => membersOpen.set(true)}
               onJump={(id) => void focusMessage(id)}
               onUnpin={(id) => togglePin(id, false)}
@@ -1658,7 +1704,7 @@ export function RoomTimeline(props: {
             <If when={ready() && messages().length === 0}>
               <RoomEmptySeating
                 members={members}
-                onOpenAgent={props.openAgent}
+                onOpenAgent={openAgent}
                 onOpenMembers={() => membersOpen.set(true)}
               />
             </If>
@@ -1707,7 +1753,7 @@ export function RoomTimeline(props: {
                     onSaveEdit={() => void saveEdit()}
                     onCancelEdit={() => editingMessageId.set(null)}
                     onDelete={deleteMessage}
-                    onOpenAgent={props.openAgent}
+                    onOpenAgent={openAgent}
                     onOpenLink={openLink}
                     onPreviewImage={(image) => viewer.set(image)}
                     onUserScroll={() => {}}
@@ -1730,7 +1776,7 @@ export function RoomTimeline(props: {
               </Button>
             </If>
 
-            <RoomWorkingFooter members={members} onOpenAgent={props.openAgent} />
+            <RoomWorkingFooter members={members} onOpenAgent={openAgent} />
           </View>
         </Scroll>
 
@@ -1791,7 +1837,7 @@ export function RoomTimeline(props: {
         resolveNames={props.resolveNames}
         message={(id) => map().get(id)}
         searchSessions={props.searchSessions}
-        openAgent={props.openAgent}
+        openAgent={openAgent}
         posted={async () => {
           await refresh();
         }}
@@ -1807,9 +1853,11 @@ export function RoomTimeline(props: {
           sessionId={props.sessionId}
           workspacePath={props.workspacePath?.()}
           host={props.host}
+          directory={props.directory}
+          name={props.name}
           members={members}
           searchSessions={props.searchSessions}
-          onOpenAgent={props.openAgent}
+          onOpenAgent={openAgent}
           onChanged={async () => {
             await refreshState();
           }}

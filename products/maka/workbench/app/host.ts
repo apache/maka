@@ -317,7 +317,11 @@ export function createHost(application: UiHost) {
 }
 
 export type Host = ReturnType<typeof createHost>;
-export async function searchSessions(host: Host, kind: AgentSessionKind, query: string) {
+export async function searchSessions(
+  host: Pick<Host, 'query'>,
+  kind: AgentSessionKind,
+  query: string,
+) {
   const page = await host.query('agent', 'list', {
     kind,
     filter: 'all',

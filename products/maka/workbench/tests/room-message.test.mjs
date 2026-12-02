@@ -28,6 +28,8 @@ import {
   formatRoomPreviewText,
   isGroupContinuation,
   roomMentionAt,
+  roomMemberId,
+  roomRootLabel,
   roomTextNeedsMarkdown,
   stripInlineMention,
 } from '../app/roomMessage.ts';
@@ -482,4 +484,39 @@ test('createSerialQueue prevents newer paging and coalesced watch retract+append
     /boom/,
   );
   assert.equal(await q(async () => 42), 42);
+});
+
+test('a Room mention keeps the remote Agent distinct from a local session with the same ID', () => {
+  const rootId = 'a'.repeat(64);
+  const member = {
+    sessionId: 'reviewer',
+    rootId,
+    title: 'Reviewer',
+    activity: 'idle',
+    workspacePath: '',
+  };
+  const remote = 'maka://root/' + rootId + '/session/reviewer';
+  const hostName = roomRootLabel([{ rootId, name: 'Build Mac' }], rootId);
+  const choices = buildRoomMentionChoices({
+    roomId: 'planning',
+    members: [member, { ...member, rootId: null, title: 'Local Reviewer' }],
+    sessions: [],
+    alreadyMentioned: new Set(['reviewer']),
+    query: 'Build',
+    allLabel: 'All',
+    allKeywords: [],
+    name: () => 'Reviewer · ' + hostName,
+  });
+  assert.deepEqual(
+    choices.map(({ id, title }) => ({ id, title })),
+    [{ id: remote, title: 'Reviewer · Build Mac' }],
+  );
+  const token = formatInlineMention(choices[0].id, choices[0].title);
+  assert.equal(token, '[@Reviewer · Build Mac](' + remote + ') ');
+  assert.deepEqual(extractInlineMentionIds('[@Local](maka://session/reviewer) ' + token), [
+    'reviewer',
+    remote,
+  ]);
+  assert.equal(stripInlineMention(token + 'Review this', roomMemberId(member)), 'Review this');
+  assert.equal(roomRootLabel([{ rootId, name: rootId }], rootId), 'aaaaaaaaaaaa…');
 });

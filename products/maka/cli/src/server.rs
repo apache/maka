@@ -1,0 +1,728 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+mod membership;
+
+pub(super) use membership::{Membership, enroll};
+
+use clap::{Args, Subcommand, ValueEnum};
+use maka_host_runtime::{
+    HostError,
+    application::host::remote_access::{JoinServer, ServerTrust},
+};
+use maka_remote_transport::{
+    TlsTrust,
+    maka_server::WebGatewayLimits,
+    maka_server::{
+        InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig,
+        MirrorSessionCursor, MirrorSessionFilter, MirrorTranscriptCursor, PublishConfig,
+        RegisteredRootId, SHARED_CONFIG_BYTES, ServerPeerId, SharedConfig,
+    },
+    server::RelayTls,
+};
+use serde_json::json;
+use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Subcommand)]
+pub(super) enum ServerCommand {
+    /// Start the control API and the built-in relay.
+    Up(Box<ServerUp>),
+    /// Issue a time-limited invitation.
+    Invite(CreateInvite),
+    /// List or revoke registered Hosts.
+    Hosts(Hosts),
+    /// List or revoke enrolled devices.
+    #[command(subcommand)]
+    Devices(Devices),
+    /// Publish or read portable shared configuration.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// List logical projects and their mirrored checkouts.
+    Projects(DirectoryArgs),
+    /// List mirrored conversations across Hosts.
+    Sessions(MirrorSessionsArgs),
+    /// Read a mirrored conversation, including when its Host is offline.
+    Transcript {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        root_id: RegisteredRootId,
+        session_id: String,
+        /// JSON nextCursor from a previous page.
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Search mirrored conversation titles and text across Hosts.
+    Search {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        query: String,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub(super) struct Hosts {
+    #[arg(long, requires = "token")]
+    server: Option<String>,
+    #[arg(long, requires = "server")]
+    token: Option<String>,
+    #[command(flatten)]
+    trust: TrustArgs,
+    #[command(subcommand)]
+    command: Option<HostAction>,
+}
+
+#[derive(Subcommand)]
+enum HostAction {
+    Revoke {
+        #[command(flatten)]
+        directory: DirectoryArgs,
+        #[arg(long)]
+        root_id: RegisteredRootId,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum ConfigCommand {
+    /// Publish a portable JSON snapshot if the server revision matches.
+    Publish {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        expected_revision: u64,
+        /// JSON shared configuration bundle.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Read the latest shared configuration.
+    Show {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        since_revision: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum Devices {
+    List(DirectoryArgs),
+    Revoke {
+        #[command(flatten)]
+        directory: DirectoryArgs,
+        #[arg(long, value_parser = parse_peer)]
+        peer_id: ServerPeerId,
+    },
+}
+
+fn parse_peer(value: &str) -> Result<ServerPeerId, maka_remote_pairing::PairingError> {
+    value.to_owned().try_into()
+}
+
+#[derive(Args)]
+pub(super) struct ServerUp {
+    #[arg(long)]
+    state_dir: PathBuf,
+    /// Plain HTTP relay listener.
+    #[arg(long)]
+    http: Option<SocketAddr>,
+    /// HTTPS relay listener.
+    #[arg(long)]
+    https: Option<SocketAddr>,
+    /// UDP listener for QUIC address discovery.
+    #[arg(long, requires = "https")]
+    quic: Option<SocketAddr>,
+    /// Loopback HTTP control API listener. Defaults to the next port for HTTP-only.
+    #[arg(long)]
+    api_http: Option<SocketAddr>,
+    /// HTTPS control API listener. Defaults to the next port when --https is used.
+    #[arg(long)]
+    api_https: Option<SocketAddr>,
+    /// DNS name or IP to advertise, required for wildcard binds.
+    #[arg(long)]
+    advertise_host: Option<String>,
+    #[arg(long, requires = "tls_key", conflicts_with = "self_signed")]
+    tls_cert: Option<PathBuf>,
+    #[arg(long, requires = "tls_cert", conflicts_with = "self_signed")]
+    tls_key: Option<PathBuf>,
+    /// Generate and retain a self-signed certificate in --state-dir.
+    #[arg(long, requires = "tls_san")]
+    self_signed: bool,
+    #[arg(long, requires = "self_signed")]
+    tls_san: Vec<String>,
+    #[arg(long)]
+    relay_auth_token: Option<String>,
+    #[arg(long, conflicts_with = "admin_token_env")]
+    admin_token: Option<String>,
+    /// Environment variable containing the admin Bearer token.
+    #[arg(long)]
+    admin_token_env: Option<String>,
+    /// Destination for JSON notification POSTs.
+    #[arg(long)]
+    notify_webhook: Option<reqwest::Url>,
+    /// Enable the HTTPS Web gateway and allow this browser Origin. Repeat to allow more.
+    #[arg(long)]
+    web_origin: Vec<String>,
+    /// Maximum pending browser upgrades.
+    #[arg(long, requires = "web_origin")]
+    web_handshakes: Option<NonZeroUsize>,
+    /// Maximum live browser bridges.
+    #[arg(long, requires = "web_origin")]
+    web_bridges: Option<NonZeroUsize>,
+    /// Maximum outstanding browser tickets.
+    #[arg(long, requires = "web_origin")]
+    web_tickets: Option<NonZeroUsize>,
+    /// Maximum outstanding offers awaiting attach per Host.
+    #[arg(long, requires = "web_origin")]
+    web_host_offers: Option<NonZeroUsize>,
+    /// Also run the selected Host in this process.
+    #[arg(long, requires = "root")]
+    with_host: bool,
+    #[arg(long, requires = "with_host")]
+    root: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(super) struct CreateInvite {
+    #[arg(long)]
+    server: String,
+    #[arg(long)]
+    admin_token: String,
+    #[arg(long, value_enum, default_value = "any")]
+    role: Role,
+    #[arg(long, default_value_t = 3600)]
+    ttl_secs: u64,
+    #[arg(long, default_value_t = 1)]
+    max_uses: u32,
+    #[arg(long)]
+    label: Option<String>,
+    /// Let a device enrolled with this invite revoke devices.
+    #[arg(long)]
+    control: bool,
+    #[command(flatten)]
+    trust: TrustArgs,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Role {
+    Host,
+    Device,
+    Any,
+}
+
+#[derive(Args)]
+pub(super) struct DirectoryArgs {
+    #[arg(long)]
+    server: String,
+    #[arg(long)]
+    token: String,
+    #[command(flatten)]
+    trust: TrustArgs,
+}
+
+#[derive(Args)]
+pub(super) struct MirrorSessionsArgs {
+    #[command(flatten)]
+    connection: DirectoryArgs,
+    #[arg(long)]
+    repo_identity: Option<String>,
+    #[arg(long)]
+    root_id: Option<RegisteredRootId>,
+    #[arg(long)]
+    limit: Option<u32>,
+    /// JSON nextCursor from a previous page.
+    #[arg(long)]
+    cursor: Option<String>,
+}
+
+#[derive(Args)]
+pub(super) struct HostJoin {
+    server_url: String,
+    #[arg(long)]
+    token: String,
+    #[command(flatten)]
+    root: crate::args::Root,
+    #[arg(long)]
+    name: Option<String>,
+    /// Keep this Host's projects and sessions out of the server mirror.
+    #[arg(long)]
+    no_mirror: bool,
+    /// Disable automatic adoption of this server's shared configuration.
+    #[arg(long)]
+    no_config_sync: bool,
+    #[command(flatten)]
+    trust: TrustArgs,
+}
+
+#[derive(Args)]
+struct TrustArgs {
+    /// SHA-256 digest of the control API's TLS leaf (hex).
+    #[arg(long, conflicts_with = "ca_der")]
+    cert_sha256: Option<String>,
+    /// Trust this CA certificate (DER) for the control API.
+    #[arg(long)]
+    ca_der: Option<PathBuf>,
+}
+
+impl TrustArgs {
+    async fn read_server_trust(self) -> Result<ServerTrust, HostError> {
+        if let Some(pin) = self.cert_sha256 {
+            let mut bytes = [0; 32];
+            hex::decode_to_slice(pin, &mut bytes)?;
+            Ok(ServerTrust::LeafSha256(bytes))
+        } else if let Some(path) = self.ca_der {
+            Ok(ServerTrust::CaDer(
+                crate::serve::remote_access::read_ca(path).await?,
+            ))
+        } else {
+            Ok(ServerTrust::System)
+        }
+    }
+    async fn read(self) -> Result<TlsTrust, HostError> {
+        Ok(membership::tls_trust(&self.read_server_trust().await?))
+    }
+}
+
+impl ServerCommand {
+    pub async fn run(self) -> Result<(), HostError> {
+        match self {
+            Self::Up(args) => args.run().await,
+            Self::Config(ConfigCommand::Publish {
+                connection,
+                expected_revision,
+                file,
+            }) => {
+                use tokio::io::AsyncReadExt;
+                let client =
+                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let mut data = Vec::new();
+                tokio::fs::File::open(file)
+                    .await?
+                    .take((SHARED_CONFIG_BYTES + 1) as u64)
+                    .read_to_end(&mut data)
+                    .await?;
+                if data.len() > SHARED_CONFIG_BYTES {
+                    return Err("shared configuration exceeds maximum size".into());
+                }
+                let config: SharedConfig = serde_json::from_slice(&data)?;
+                let result = client
+                    .publish_config(
+                        &connection.token,
+                        &PublishConfig {
+                            expected_revision,
+                            config,
+                        },
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string(&result)?);
+                Ok(())
+            }
+            Self::Config(ConfigCommand::Show {
+                connection,
+                since_revision,
+            }) => {
+                let client =
+                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let result = client
+                    .latest_config(&connection.token, since_revision)
+                    .await?;
+                println!("{}", serde_json::to_string(&result)?);
+                Ok(())
+            }
+            Self::Invite(args) => {
+                let trust = args.trust.read_server_trust().await?;
+                let client = MakaServerClient::new(&args.server, membership::tls_trust(&trust))?;
+                let mut invite = client
+                    .invite(
+                        &args.admin_token,
+                        &InviteRequest {
+                            role: match args.role {
+                                Role::Host => InviteRole::Host,
+                                Role::Device => InviteRole::Device,
+                                Role::Any => InviteRole::Any,
+                            },
+                            label: args.label,
+                            ttl_secs: args.ttl_secs,
+                            max_uses: args.max_uses,
+                            control: args.control,
+                        },
+                    )
+                    .await?;
+                let admin_pin = match trust {
+                    ServerTrust::LeafSha256(bytes) => Some(hex::encode(bytes)),
+                    ServerTrust::CaDer(ca_der) => {
+                        let leaf =
+                            MakaServerClient::ca_verified_leaf_sha256(&invite.server_url, ca_der)
+                                .await?;
+                        invite.cert_sha256 = Some(hex::encode(leaf));
+                        None
+                    }
+                    ServerTrust::System => None,
+                };
+                let mut link = reqwest::Url::parse("maka://server/v1")?;
+                {
+                    let mut query = link.query_pairs_mut();
+                    query
+                        .append_pair("url", &invite.server_url)
+                        .append_pair("invite", &invite.token);
+                    if let Some(pin) = admin_pin.as_ref().or(invite.cert_sha256.as_ref()) {
+                        query.append_pair("pin", pin);
+                    }
+                }
+                #[derive(serde::Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct InviteOutput {
+                    #[serde(flatten)]
+                    invite: maka_remote_transport::maka_server::Invite,
+                    invite_link: String,
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string(&InviteOutput {
+                        invite,
+                        invite_link: link.into(),
+                    })?
+                );
+                Ok(())
+            }
+            Self::Hosts(Hosts {
+                command:
+                    Some(HostAction::Revoke {
+                        directory: args,
+                        root_id,
+                    }),
+                ..
+            }) => {
+                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                println!(
+                    "{}",
+                    serde_json::to_string(&client.revoke_host(&args.token, root_id).await?)?
+                );
+                Ok(())
+            }
+            Self::Hosts(Hosts {
+                server,
+                token,
+                trust,
+                command: None,
+            }) => {
+                let (server, token) = server
+                    .zip(token)
+                    .ok_or("listing Hosts requires --server and --token")?;
+                let client = MakaServerClient::new(&server, trust.read().await?)?;
+                let directory = client.directory(&token).await?;
+                println!(
+                    "{}",
+                    json!({"hosts": directory.hosts, "revokedHosts": directory.revoked_hosts, "directoryRevision": directory.directory_revision})
+                );
+                Ok(())
+            }
+            Self::Devices(Devices::List(args)) => {
+                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                let directory = client.directory(&args.token).await?;
+                println!(
+                    "{}",
+                    json!({
+                        "authorizedDevices": directory.devices,
+                        "revokedPeers": directory.revoked_peers,
+                        "directoryRevision": directory.directory_revision,
+                    })
+                );
+                Ok(())
+            }
+            Self::Devices(Devices::Revoke {
+                directory: args,
+                peer_id,
+            }) => {
+                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                println!(
+                    "{}",
+                    serde_json::to_string(&client.revoke(&args.token, peer_id).await?)?
+                );
+                Ok(())
+            }
+            Self::Projects(args) => {
+                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                println!(
+                    "{}",
+                    serde_json::to_string(&client.mirror_projects(&args.token).await?)?
+                );
+                Ok(())
+            }
+            Self::Sessions(args) => {
+                let connection = args.connection;
+                let client =
+                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let filter = MirrorSessionFilter {
+                    repo_identity: args.repo_identity,
+                    root_id: args.root_id,
+                    limit: args.limit,
+                    cursor: args
+                        .cursor
+                        .as_deref()
+                        .map(serde_json::from_str::<MirrorSessionCursor>)
+                        .transpose()?,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string(
+                        &client.mirror_sessions(&connection.token, &filter).await?
+                    )?
+                );
+                Ok(())
+            }
+            Self::Transcript {
+                connection,
+                root_id,
+                session_id,
+                cursor,
+                limit,
+            } => {
+                let client =
+                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let cursor = cursor
+                    .as_deref()
+                    .map(serde_json::from_str::<MirrorTranscriptCursor>)
+                    .transpose()?;
+                println!(
+                    "{}",
+                    serde_json::to_string(
+                        &client
+                            .mirror_transcript(
+                                &connection.token,
+                                &root_id,
+                                &session_id,
+                                cursor.as_ref(),
+                                limit
+                            )
+                            .await?
+                    )?
+                );
+                Ok(())
+            }
+            Self::Search {
+                connection,
+                query,
+                limit,
+            } => {
+                let client =
+                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                println!(
+                    "{}",
+                    serde_json::to_string(
+                        &client
+                            .mirror_search(&connection.token, &query, limit)
+                            .await?
+                    )?
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+impl ServerUp {
+    async fn run(mut self) -> Result<(), HostError> {
+        if self.http.is_none() && self.https.is_none() {
+            self.http = Some(([127, 0, 0, 1], 3340).into());
+        }
+        if self.api_http.is_none() && self.api_https.is_none() {
+            if let Some(relay) = self.https {
+                self.api_https = Some(adjacent(relay)?);
+            } else if let Some(relay) = self.http {
+                let mut api = adjacent(relay)?;
+                if !api.ip().is_loopback() {
+                    api.set_ip(if api.is_ipv4() {
+                        std::net::Ipv4Addr::LOCALHOST.into()
+                    } else {
+                        std::net::Ipv6Addr::LOCALHOST.into()
+                    });
+                }
+                self.api_http = Some(api);
+            }
+        }
+
+        let cancel = CancellationToken::new();
+        let _signals = crate::signals::watch(cancel.clone())?;
+        let host = match self.root {
+            Some(path) => Some(crate::serve::open_owner(&path, None).await?),
+            None => None,
+        };
+        let credentials = match (self.self_signed, self.tls_cert.zip(self.tls_key)) {
+            (true, _) => {
+                Some(RelayTls::persistent_self_signed(self.state_dir.clone(), self.tls_san).await?)
+            }
+            (false, Some((cert, key))) => Some(RelayTls::from_pem(
+                &tokio::fs::read(cert).await?,
+                &tokio::fs::read(key).await?,
+            )?),
+            (false, None) => None,
+        };
+        let admin_token =
+            match self.admin_token_env {
+                Some(name) => Some(std::env::var(&name).map_err(|error| {
+                    format!("cannot read admin Bearer token from {name}: {error}")
+                })?),
+                None => self.admin_token,
+            };
+        let defaults = WebGatewayLimits::default();
+        let web_limits = WebGatewayLimits {
+            handshakes: self.web_handshakes.unwrap_or(defaults.handshakes),
+            bridges: self.web_bridges.unwrap_or(defaults.bridges),
+            tickets: self.web_tickets.unwrap_or(defaults.tickets),
+            host_offers: self.web_host_offers.unwrap_or(defaults.host_offers),
+        };
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            state_dir: self.state_dir,
+            relay_http: self.http,
+            relay_https: self.https,
+            quic: self.quic,
+            api_http: self.api_http,
+            api_https: self.api_https,
+            advertise_host: self.advertise_host,
+            credentials,
+            publish_pin: self.self_signed,
+            relay_auth_token: self.relay_auth_token,
+            admin_token,
+            notify_webhook: self.notify_webhook,
+            limits: Default::default(),
+            web_origins: self.web_origin,
+            web_limits,
+        })
+        .await?;
+        let initialize_host = async {
+            let mut event = serde_json::to_value(&ready)?;
+            event["kind"] = "ready".into();
+            println!("{event}");
+            if let Some(owner) = host {
+                let trust = if self.self_signed && ready.api_https_addr.is_some() {
+                    let mut pin = [0; 32];
+                    hex::decode_to_slice(
+                        ready
+                            .cert_sha256
+                            .as_deref()
+                            .expect("self-signed API TLS pin"),
+                        &mut pin,
+                    )?;
+                    ServerTrust::LeafSha256(pin)
+                } else {
+                    ServerTrust::System
+                };
+                Ok(Some(
+                    membership::join_local(owner, &server, &ready.server_url, trust).await?,
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+        .await;
+        let host = match initialize_host {
+            Ok(host) => host,
+            Err(error) => return Err::<(), HostError>(error).and(server.shutdown().await),
+        };
+        let control = run_server(server, &cancel);
+        let Some(owner) = host else {
+            return control.await;
+        };
+        let serving = crate::serve::run_owned(owner, None, None, None, cancel.clone());
+        tokio::pin!(serving, control);
+        tokio::select! {
+            result = &mut serving => {
+                cancel.cancel();
+                result.and(control.await)
+            }
+            result = &mut control => {
+                if !cancel.is_cancelled() {
+                    match &result {
+                        Ok(()) => log::warn!("Maka Server stopped while the local Host was serving"),
+                        Err(error) => log::warn!("Maka Server stopped while the local Host was serving: {error}"),
+                    }
+                }
+                result.and(serving.await)
+            }
+        }
+    }
+}
+
+async fn run_server(mut server: MakaServer, cancel: &CancellationToken) -> Result<(), HostError> {
+    let result = tokio::select! {
+        () = cancel.cancelled() => Ok(()),
+        result = server.join() => result,
+    };
+    result.and(server.shutdown().await)
+}
+
+fn adjacent(mut address: SocketAddr) -> Result<SocketAddr, HostError> {
+    if address.port() != 0 {
+        address.set_port(
+            address
+                .port()
+                .checked_add(1)
+                .ok_or("set an explicit API listener when the relay uses port 65535")?,
+        );
+    }
+    Ok(address)
+}
+
+impl HostJoin {
+    pub async fn run(self) -> Result<(), HostError> {
+        use crate::host_client::HostClient;
+        use std::io::ErrorKind;
+
+        let request = JoinServer {
+            server_url: self.server_url,
+            invite: self.token,
+            name: self.name,
+            trust: self.trust.read_server_trust().await?,
+            no_mirror: self.no_mirror,
+            no_config_sync: self.no_config_sync,
+        };
+        let path = &self.root.root;
+        let unavailable = |error: &HostError, kinds: &[ErrorKind]| {
+            error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| kinds.contains(&error.kind()))
+        };
+        let result = match HostClient::connect(path, None).await {
+            Ok(host) => host.join_server(request).await?,
+            Err(error)
+                if unavailable(&error, &[ErrorKind::NotFound, ErrorKind::ConnectionRefused]) =>
+            {
+                match crate::serve::open_owner(path, None).await {
+                    Ok(owner) => membership::join(owner, request).await?,
+                    // A Host may publish its registration between discovery and leasing.
+                    Err(error) if unavailable(&error, &[ErrorKind::WouldBlock]) => {
+                        HostClient::connect(path, None)
+                            .await?
+                            .join_server(request)
+                            .await?
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        println!("{}", serde_json::to_string(&result)?);
+        Ok(())
+    }
+}

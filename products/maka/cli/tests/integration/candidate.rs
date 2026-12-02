@@ -455,7 +455,11 @@ impl CandidateFixture {
             && let Some(epoch) = record["hostEpoch"].as_str()
         {
             // This fixture owns a fresh, random root; the CLI rechecks the live epoch.
+            let temp = tempfile::tempdir().unwrap();
             let _ = Command::new(crate::maka_executable())
+                .env("TMPDIR", temp.path())
+                .env("TEMP", temp.path())
+                .env("TMP", temp.path())
                 .args(["host", "retire", "--root"])
                 .arg(&self.root)
                 .args(["--expected-host-epoch", epoch])
@@ -463,7 +467,7 @@ impl CandidateFixture {
         }
     }
 
-    fn cleanup(&mut self) -> bool {
+    pub(super) fn cleanup(&mut self) -> bool {
         match self.cleanup {
             FixtureCleanup::Confirmed => return true,
             FixtureCleanup::Unconfirmed => return false,

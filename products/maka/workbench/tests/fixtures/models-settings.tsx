@@ -72,6 +72,12 @@ function Fixture() {
       authentication: { kind: 'authenticated' as const, source: 'cli' },
       models: { kind: 'ready' as const, count: 5 },
     },
+    {
+      id: 'claude',
+      installation: { kind: 'available' as const, version: '1.0.0' },
+      authentication: { kind: 'authenticated' as const, source: 'cli' },
+      models: { kind: 'ready' as const, count: 3 },
+    },
   ];
   let holdExternal = true;
   let holdProvider = false;

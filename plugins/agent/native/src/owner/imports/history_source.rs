@@ -34,14 +34,26 @@ impl Owner {
         operation: &RecoveryRef,
         scope: &Scope,
     ) -> Result<(RunSpec, Vec<ContentBlob>), String> {
+        let sandbox = self
+            .capture_sandbox(configuration, scope.sandbox_floor())
+            .await?;
+        self.history_source_spec_with_sandbox(target, configuration, source, operation, sandbox)
+            .await
+    }
+
+    pub(in crate::owner) async fn history_source_spec_with_sandbox(
+        &self,
+        target: &str,
+        configuration: &ResolvedConfiguration,
+        source: &Snapshot,
+        operation: &RecoveryRef,
+        sandbox: maka_sandbox::Sandbox,
+    ) -> Result<(RunSpec, Vec<ContentBlob>), String> {
         let settings = self
             .configuration
             .runtime_policy()
             .await
             .map_err(|error| error.to_string())?;
-        let sandbox = self
-            .capture_sandbox(configuration, scope.sandbox_floor())
-            .await?;
         // This marker installs inert history. It has no active system prompt,
         // backend/tool binding, graph execution or budget issuer to restore.
         let system = ContentBlob::json(&Option::<maka_agent_facts::execution::SystemPrompt>::None)

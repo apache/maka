@@ -1,0 +1,486 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::wire::*;
+use crate::{Result, TlsTrust, peer::validate_bearer, tls};
+use maka_remote_pairing::DeviceIdentity;
+use reqwest::{Client, Method, RequestBuilder, Response, Url, redirect::Policy};
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
+use std::{fmt, sync::Arc, time::Duration};
+use tokio::{net::TcpStream, time::timeout};
+use tokio_rustls::TlsConnector;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct MakaServerClient {
+    origin: Url,
+    http: Client,
+}
+
+pub(super) fn origin(input: &str) -> Result<Url> {
+    let url = Url::parse(input)?;
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err("Maka Server URL must be an HTTP(S) origin".into());
+    }
+    match url.scheme() {
+        "https" => Ok(url),
+        "http"
+            if match url.host() {
+                Some(url::Host::Domain(name)) => name == "localhost",
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            } =>
+        {
+            Ok(url)
+        }
+        _ => Err("Maka Server requires HTTPS except on loopback".into()),
+    }
+}
+
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: reqwest::StatusCode,
+    detail: Option<String>,
+    pub actual_revision: Option<u64>,
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Maka Server returned {}", self.status)?;
+        if let Some(detail) = &self.detail {
+            write!(f, ": {detail}")?;
+        }
+        if let Some(revision) = self.actual_revision {
+            write!(f, " (current revision {revision})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl MakaServerClient {
+    /// Verify the advertised HTTPS endpoint before exporting its leaf as an enrollment pin.
+    pub async fn ca_verified_leaf_sha256(server_url: &str, ca_der: Vec<u8>) -> Result<[u8; 32]> {
+        let origin = origin(server_url)?;
+        if origin.scheme() != "https" {
+            return Err("Maka Server custom TLS trust requires HTTPS".into());
+        }
+        let config = TlsTrust::CaDer(ca_der).client_config(&origin)?;
+        let name = tls::server_name(&origin)?;
+        let port = origin.port().unwrap_or(443);
+        timeout(Duration::from_secs(5), async {
+            let stream = match origin.host().expect("validated origin") {
+                url::Host::Domain(host) => TcpStream::connect((host, port)).await?,
+                url::Host::Ipv4(ip) => TcpStream::connect((ip, port)).await?,
+                url::Host::Ipv6(ip) => TcpStream::connect((ip, port)).await?,
+            };
+            let tls = TlsConnector::from(Arc::new(config))
+                .connect(name, stream)
+                .await?;
+            let leaf = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .ok_or("Maka Server did not present a TLS leaf certificate")?;
+            Ok(Sha256::digest(leaf.as_ref()).into())
+        })
+        .await?
+    }
+
+    pub fn new(server_url: &str, trust: TlsTrust) -> Result<Self> {
+        let origin = origin(server_url)?;
+        let mut builder = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(5));
+        if trust != TlsTrust::System {
+            if origin.scheme() != "https" {
+                return Err("Maka Server custom TLS trust requires HTTPS".into());
+            }
+            builder = builder.tls_backend_preconfigured(trust.client_config(&origin)?);
+        }
+        Ok(Self {
+            origin,
+            http: builder.build()?,
+        })
+    }
+
+    pub fn server_url(&self) -> &str {
+        self.origin.as_str()
+    }
+
+    fn request(&self, method: Method, endpoint: &str) -> RequestBuilder {
+        self.http
+            .request(method, self.origin.join(endpoint).expect("static API path"))
+    }
+
+    async fn send(request: RequestBuilder) -> Result<Response> {
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            #[derive(serde::Deserialize)]
+            struct ErrorBody {
+                error: String,
+                #[serde(rename = "actualRevision")]
+                actual_revision: Option<u64>,
+            }
+            let body = response.json::<ErrorBody>().await.ok();
+            let actual_revision = body.as_ref().and_then(|body| body.actual_revision);
+            let detail = body.map(|body| body.error);
+            return Err(ApiError {
+                status,
+                detail,
+                actual_revision,
+            }
+            .into());
+        }
+        Ok(response)
+    }
+
+    async fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
+        Ok(Self::send(request)
+            .await?
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)?)
+    }
+
+    pub async fn publish_config(
+        &self,
+        token: &str,
+        request: &PublishConfig,
+    ) -> Result<ConfigRevision> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/config/publish")
+                .bearer_auth(token)
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn latest_config(
+        &self,
+        token: &str,
+        since: Option<u64>,
+    ) -> Result<Option<SharedConfigSnapshot>> {
+        validate_bearer(token)?;
+        let mut url = self
+            .origin
+            .join("/api/v1/config/latest")
+            .expect("static API path");
+        if let Some(since) = since {
+            url.query_pairs_mut()
+                .append_pair("sinceRevision", &since.to_string());
+        }
+        let response = Self::send(self.http.get(url).bearer_auth(token)).await?;
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        Ok(Some(
+            response.json().await.map_err(reqwest::Error::without_url)?,
+        ))
+    }
+
+    pub fn supports_web_host_streams(&self) -> bool {
+        self.origin.scheme() == "https"
+    }
+
+    pub async fn web_host_control(&self, token: &str) -> Result<reqwest::Upgraded> {
+        self.web_host_upgrade(WEB_HOST_CONTROL_PATH, token).await
+    }
+
+    pub async fn web_host_stream(&self, token: &str, id: Uuid) -> Result<reqwest::Upgraded> {
+        self.web_host_upgrade(&format!("{WEB_HOST_STREAM_PATH}/{id}"), token)
+            .await
+    }
+
+    async fn web_host_upgrade(&self, endpoint: &str, token: &str) -> Result<reqwest::Upgraded> {
+        if !self.supports_web_host_streams() {
+            return Err("Host Web streams require HTTPS".into());
+        }
+        validate_bearer(token)?;
+        let response = self
+            .request(Method::GET, endpoint)
+            .bearer_auth(token)
+            .header(reqwest::header::CONNECTION, "upgrade")
+            .header(reqwest::header::UPGRADE, WEB_HOST_UPGRADE)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS
+            || !response
+                .headers()
+                .get(reqwest::header::UPGRADE)
+                .is_some_and(|header| header == WEB_HOST_UPGRADE)
+        {
+            return Err(format!(
+                "Maka Server refused Host Web stream ({})",
+                response.status()
+            )
+            .into());
+        }
+        Ok(response
+            .upgrade()
+            .await
+            .map_err(reqwest::Error::without_url)?)
+    }
+
+    pub async fn health(&self) -> Result<Health> {
+        Self::json(self.request(Method::GET, "/api/v1/health")).await
+    }
+
+    pub async fn invite(&self, token: &str, request: &InviteRequest) -> Result<Invite> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/invites")
+                .bearer_auth(token)
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn join_host(
+        &self,
+        token: &str,
+        identity: &DeviceIdentity,
+        root_id: RegisteredRootId,
+        display_name: String,
+    ) -> Result<HostJoined> {
+        validate_bearer(token)?;
+        let request = host_join_request(token, identity, root_id, display_name)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/hosts/join")
+                .bearer_auth(token)
+                .json(&request),
+        )
+        .await
+    }
+
+    pub async fn join_device(
+        &self,
+        token: &str,
+        identity: &DeviceIdentity,
+        display_name: String,
+    ) -> Result<DeviceJoined> {
+        validate_bearer(token)?;
+        let request = DeviceJoinRequest {
+            peer_id: identity.public_key().to_string().try_into()?,
+            display_name,
+            proof: Enrollment::Device.proof(identity, token),
+        };
+        Self::json(
+            self.request(Method::POST, "/api/v1/devices/join")
+                .bearer_auth(token)
+                .json(&request),
+        )
+        .await
+    }
+
+    pub async fn heartbeat(&self, token: &str, request: &HeartbeatRequest) -> Result<Heartbeat> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/hosts/heartbeat")
+                .bearer_auth(token)
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn directory(&self, token: &str) -> Result<ServerDirectorySnapshot> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::GET, "/api/v1/directory")
+                .bearer_auth(token),
+        )
+        .await
+    }
+
+    pub async fn revoke(&self, token: &str, peer_id: ServerPeerId) -> Result<Revoked> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/devices/revoke")
+                .bearer_auth(token)
+                .json(&RevokeDeviceRequest { peer_id }),
+        )
+        .await
+    }
+
+    pub async fn revoke_host(&self, token: &str, root_id: RegisteredRootId) -> Result<Revoked> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/hosts/revoke")
+                .bearer_auth(token)
+                .json(&RevokeHostRequest { root_id }),
+        )
+        .await
+    }
+
+    pub async fn notify(&self, token: &str, notification: &Notification) -> Result<()> {
+        validate_bearer(token)?;
+        Self::send(
+            self.request(Method::POST, "/api/v1/notify")
+                .bearer_auth(token)
+                .json(notification),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn host_offline(&self, token: &str) -> Result<()> {
+        validate_bearer(token)?;
+        Self::send(
+            self.request(Method::POST, "/api/v1/hosts/offline")
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(1)),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mirror_sync(&self, token: &str, cursor: Option<Uuid>) -> Result<MirrorSync> {
+        let cursor = cursor.map(|cursor| cursor.to_string());
+        Self::json(self.mirror_get(token, &["push"], [("cursor", cursor.as_deref())])?).await
+    }
+
+    pub async fn mirror_push(&self, token: &str, push: &MirrorPush) -> Result<MirrorPushed> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/mirror/push")
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(16))
+                .json(push),
+        )
+        .await
+    }
+
+    pub async fn mirror_projects(&self, token: &str) -> Result<MirrorProjects> {
+        Self::json(self.mirror_get(token, &["projects"], [])?).await
+    }
+
+    pub async fn mirror_sessions(
+        &self,
+        token: &str,
+        filter: &MirrorSessionFilter,
+    ) -> Result<MirrorSessions> {
+        let cursor = filter
+            .cursor
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let limit = filter.limit.map(|value| value.to_string());
+        Self::json(self.mirror_get(
+            token,
+            &["sessions"],
+            [
+                ("repo_identity", filter.repo_identity.as_deref()),
+                (
+                    "root_id",
+                    filter.root_id.as_ref().map(RegisteredRootId::as_str),
+                ),
+                ("cursor", cursor.as_deref()),
+                ("limit", limit.as_deref()),
+            ],
+        )?)
+        .await
+    }
+
+    /// Pass the previous page's cursor to resume. A history change expires the cursor (409).
+    /// A message that exceeds an empty page returns HTTP 413.
+    pub async fn mirror_transcript(
+        &self,
+        token: &str,
+        root: &RegisteredRootId,
+        session: &str,
+        cursor: Option<&MirrorTranscriptCursor>,
+        limit: Option<u32>,
+    ) -> Result<MirrorTranscript> {
+        let cursor = cursor.map(serde_json::to_string).transpose()?;
+        let limit = limit.map(|value| value.to_string());
+        Self::json(
+            self.mirror_get(
+                token,
+                &["sessions", root.as_str(), session],
+                [("cursor", cursor.as_deref()), ("limit", limit.as_deref())],
+            )?
+            .timeout(Duration::from_secs(15)),
+        )
+        .await
+    }
+
+    pub async fn mirror_search(
+        &self,
+        token: &str,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<MirrorSearch> {
+        let limit = limit.map(|value| value.to_string());
+        Self::json(self.mirror_get(
+            token,
+            &["search"],
+            [("q", Some(query)), ("limit", limit.as_deref())],
+        )?)
+        .await
+    }
+
+    fn mirror_get<'a>(
+        &self,
+        token: &str,
+        path: &[&str],
+        params: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> Result<RequestBuilder> {
+        validate_bearer(token)?;
+        let mut url = self.origin.clone();
+        url.path_segments_mut()
+            .expect("validated origin")
+            .pop_if_empty()
+            .extend(["api", "v1", "mirror"])
+            .extend(path.iter().copied());
+        for (key, value) in params {
+            if let Some(value) = value {
+                url.query_pairs_mut().append_pair(key, value);
+            }
+        }
+        Ok(self.http.get(url).bearer_auth(token))
+    }
+}
+
+pub(super) fn host_join_request(
+    token: &str,
+    identity: &DeviceIdentity,
+    root_id: RegisteredRootId,
+    display_name: String,
+) -> Result<HostJoinRequest> {
+    Ok(HostJoinRequest {
+        peer_id: identity.public_key().to_string().try_into()?,
+        proof: Enrollment::Host(&root_id).proof(identity, token),
+        root_id,
+        display_name,
+    })
+}

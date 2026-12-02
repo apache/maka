@@ -38,11 +38,6 @@ use tokio::sync::watch;
 #[derive(Clone)]
 pub struct Foreground(pub watch::Receiver<bool>);
 
-/// Marks a Host whose filesystem namespace differs from the shell's local OS
-/// (such as a Linux WSL Host driven from Windows), disabling the shell's
-/// native folder picker.
-pub struct RemoteHostFilesystem;
-
 /// Reads and previews interface scale from the shell's pixel renderer.
 /// The shell puts it in the engine context.
 pub struct UiScale {
@@ -128,6 +123,17 @@ mod tests {
             "en".into()
         }
 
+        #[getter]
+        pub fn root_id(&self) -> String {
+            "local".into()
+        }
+
+        pub fn refresh_directory(&self) {}
+
+        pub fn list_roots(&self) -> Vec<crate::bindings::RootInfo> {
+            vec![]
+        }
+
         pub fn dictation_storage_prefix(&self) -> String {
             "test:".into()
         }
@@ -146,6 +152,20 @@ mod tests {
             Size::new(px(480.0), px(200.0)),
             true,
         )
+    }
+
+    #[test]
+    fn restored_remote_session_survives_the_local_recent_workspace() {
+        let mut app = headless_fixture(
+            "tests/fixtures/restored-remote-session.tsx",
+            Size::new(px(1050.0), px(650.0)),
+            true,
+        );
+        app.wait_for("text:The computer is unavailable.").unwrap();
+        assert!(!app.shows("text:Recent local workspace"));
+        app.press("role:button[This computer]").unwrap();
+        app.wait_for("text:Recent local workspace").unwrap();
+        assert!(!app.shows("text:The computer is unavailable."));
     }
 
     #[test]
@@ -2387,7 +2407,9 @@ mod tests {
                 let surface = luminance(background) + 0.05;
                 let visible = raster
                     .pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .filter(|rgba| {
                         let alpha = f64::from(rgba[3]) / 255.0;
                         let color = std::array::from_fn(|i| {
@@ -2515,7 +2537,7 @@ mod tests {
         app.next_frame(std::time::Duration::from_secs(1)).unwrap();
         app.press_key("x").unwrap();
         assert_eq!(
-            app.screen().input_text("label:API key").unwrap().as_deref(),
+            app.screen().input_text("label:API key").unwrap(),
             Some("sk-testx")
         );
         app.press("label:Discard changes and reload").unwrap();
@@ -2807,7 +2829,7 @@ mod tests {
             0
         );
 
-        // Host configureBatch conflict clears basis; header owns message, section offers Retry to reload.
+        // Host configureBatch conflict clears basis; section owns message and Retry to reload.
         app.press_key("f11").unwrap();
         app.press("role:switch[Codex]").unwrap();
         app.wait_for("text:/These settings changed elsewhere/")
@@ -4108,8 +4130,8 @@ mod tests {
             Size::new(px(900.0), px(760.0)),
             true,
         );
-        let inputs: Arc<Mutex<HashMap<nsh_core::NodeId, (bool, bool, String)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        type ObservedInputs = Arc<Mutex<HashMap<nsh_core::NodeId, (bool, bool, String)>>>;
+        let inputs: ObservedInputs = Arc::new(Mutex::new(HashMap::new()));
         let seen = inputs.clone();
         app.observe(move |_, batch| {
             let mut map = seen.lock().unwrap();
@@ -4464,6 +4486,162 @@ mod tests {
         let t_long = tui.screen().layout("text:23h 59m").unwrap().unwrap();
         assert!(!t_long.clipped && t_long.bounds.right().0 <= 640.0);
     }
+
+    #[test]
+    fn message_context_menu_copies_selection_across_chat_room_and_bot_replies() {
+        const ASSISTANT_TEXT: &str = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+        const USER_TEXT: &str = "User first second third fourth";
+        const ROOM_PLAIN_TEXT: &str = "Room one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty";
+        const ROOM_AGENT_PLAIN: &str = "Agent bold mercury venus earth mars jupiter saturn uranus neptune pluto ceres eris haumea makemake mercury venus earth mars jupiter saturn uranus neptune";
+        const BOT_TEXT: &str = "Bot apple banana cherry date elderberry fig grape honeydew kiwi lemon mango nectarine orange papaya quince raspberry strawberry tangerine";
+
+        let assert_excerpt =
+            |copied: &str, expected_body: &str, other_bodies: &[&str], label: &str| {
+                assert!(
+                    !copied.trim().is_empty()
+                        && expected_body.contains(copied)
+                        && copied.len() < expected_body.len()
+                        && other_bodies.iter().all(|other| !other.contains(copied)),
+                    "{label}: expected fresh partial excerpt from target message, got {copied:?}"
+                );
+            };
+
+        let mut app = headless_fixture(
+            "tests/fixtures/selection-context-copy.tsx",
+            Size::new(px(800.0), px(900.0)),
+            false,
+        );
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:User first second third fourth").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Agent bold mercury/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+
+        // Without a selection, Room right-click offers only Copy message and copies the full body.
+        app.right_click("text:/Room one two three/").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Copy selection]")
+                .unwrap()
+        );
+        app.press("role:menuitem[Copy message]").unwrap();
+        assert_eq!(app.screen().clipboard(), Some(ROOM_PLAIN_TEXT));
+
+        // Selecting part of a Room human plain message exposes Copy selection and copies only that excerpt,
+        // while right-clicking an unselected sibling message must not expose Copy selection.
+        app.drag(
+            "text:/Room one two three/",
+            nsh_core::geometry::point(px(-120.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Agent bold mercury/").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Copy selection]")
+                .unwrap()
+        );
+        app.press_key("escape").unwrap();
+
+        // Click menu items through the pointer drag(0, 0) path so desktop selection_down
+        // clears live selection on mouse-down before onSelect runs, exercising holdForMenu.
+        let click_copy_selection = |app: &mut nsh_testing::Headless| {
+            app.drag(
+                "role:menuitem[Copy selection]",
+                nsh_core::geometry::point(px(0.0), px(0.0)),
+                Default::default(),
+            )
+            .unwrap();
+        };
+
+        app.right_click("text:/Room one two three/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        assert!(app.screen().matches("role:menuitem[Copy message]").unwrap());
+        click_copy_selection(&mut app);
+        let room_plain_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert_excerpt(
+            &room_plain_sel,
+            ROOM_PLAIN_TEXT,
+            &[ROOM_AGENT_PLAIN, BOT_TEXT, ASSISTANT_TEXT, USER_TEXT],
+            "room plain",
+        );
+
+        // Selecting part of a Room agent Markdown message exposes Copy selection and copies only its excerpt.
+        app.drag(
+            "text:/Agent bold mercury/",
+            nsh_core::geometry::point(px(-120.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Agent bold mercury/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        click_copy_selection(&mut app);
+        let room_md_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert_excerpt(
+            &room_md_sel,
+            ROOM_AGENT_PLAIN,
+            &[ROOM_PLAIN_TEXT, BOT_TEXT, ASSISTANT_TEXT, USER_TEXT],
+            "room markdown",
+        );
+
+        // BotReply exposes separate Copy selection (excerpt) and Copy message (full text) items.
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::geometry::point(px(-120.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        assert!(app.screen().matches("role:menuitem[Copy message]").unwrap());
+        click_copy_selection(&mut app);
+        let bot_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert_excerpt(
+            &bot_sel,
+            BOT_TEXT,
+            &[ROOM_PLAIN_TEXT, ROOM_AGENT_PLAIN, ASSISTANT_TEXT, USER_TEXT],
+            "bot reply",
+        );
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.press("role:menuitem[Copy message]").unwrap();
+        assert_eq!(app.screen().clipboard(), Some(BOT_TEXT));
+
+        // Standard MessageRow (assistant Markdown and user plain) keeps Copy selection working.
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::geometry::point(px(-120.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        click_copy_selection(&mut app);
+        let assistant_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert_excerpt(
+            &assistant_sel,
+            ASSISTANT_TEXT,
+            &[ROOM_PLAIN_TEXT, ROOM_AGENT_PLAIN, BOT_TEXT, USER_TEXT],
+            "assistant message",
+        );
+
+        app.drag(
+            "text:User first second third fourth",
+            nsh_core::geometry::point(px(-80.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:User first second third fourth")
+            .unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        click_copy_selection(&mut app);
+        let user_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert_excerpt(
+            &user_sel,
+            USER_TEXT,
+            &[ROOM_PLAIN_TEXT, ROOM_AGENT_PLAIN, BOT_TEXT, ASSISTANT_TEXT],
+            "user message",
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4477,6 +4655,8 @@ mod desktop_residency_tests;
 
 #[cfg(test)]
 mod preset_settings_tests;
+#[cfg(test)]
+mod room_members_tests;
 
 #[cfg(test)]
 mod spec_view_tests;
