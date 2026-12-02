@@ -37,8 +37,13 @@ rustc-wrapper = ""
 # Disable SQLite's global MEMSTATUS allocator mutex at compile time so
 # concurrent WAL readers and the writer do not serialize on sqlite3Malloc
 # without relying on a racy runtime sqlite3_config() call.
+# Keep statement journals of the writer's trigger-bearing inserts in memory up to
+# 120 KiB; with the 64 KiB default they spill and every later statement in the
+# batch writes the temp file. The value must stay below 128 KiB: SQLite 3.54.1
+# masks Unix write sizes to 17 bits, and the spill copy is written in
+# STMTJRNL_SPILL-sized chunks (see platform/event-log/src/schema.rs tests).
 [env]
-LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0 SQLITE_DISABLE_PAGECACHE_OVERFLOW_STATS"
+LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0 SQLITE_DISABLE_PAGECACHE_OVERFLOW_STATS SQLITE_STMTJRNL_SPILL=122880"
 
 # MXC's release build otherwise enables Required ETW diagnostics independently
 # of the per-request telemetry preference. Use the SDK's unrouted build.
