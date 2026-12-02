@@ -513,19 +513,23 @@ export function MarkdownToc(props: {
               })(),
             }}
           >
-            <TocHeadingList
-              turnKey={props.turnKey}
-              items={props.items}
-              active={props.active}
-              baseLevel={baseLevel}
-              width={() => {
-                const m = props.mode();
-                return m.kind === 'docked' ? m.width : 180;
-              }}
-              availableHeight={height}
-              floating={false}
-              select={props.select}
-            />
+            <Each of={[props.turnKey() ?? '']} key={(turn) => turn}>
+              {() => (
+                <TocHeadingList
+                  turnKey={props.turnKey}
+                  items={props.items}
+                  active={props.active}
+                  baseLevel={baseLevel}
+                  width={() => {
+                    const m = props.mode();
+                    return m.kind === 'docked' ? m.width : 180;
+                  }}
+                  availableHeight={height}
+                  floating={false}
+                  select={props.select}
+                />
+              )}
+            </Each>
           </View>
         </If>
       </View>

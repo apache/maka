@@ -3987,7 +3987,7 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
 
     // Re-sync Turn 2 back to Section 48 so the native TOC List sits at the bottom offset,
     // pause follow while viewing Section 48, add a second 48-section turn, then scroll into
-    // Second 01: the reused TOC List must scroll back to Second 01 instead of staying at 34..48.
+    // Second 01: the new turn's TOC must show Second 01 instead of inheriting the bottom offset.
     desktop.press("Jump to section: Section 01").await;
     desktop.control("▸ Section 01 Start").await;
     desktop.hover_at(point(px(900.), px(260.)));
