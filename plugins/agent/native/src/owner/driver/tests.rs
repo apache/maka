@@ -5878,8 +5878,18 @@ mod model_recovery {
                     // The existing prefix fits, but the complete tool payload cannot be retained
                     // in this headroom. Normal dispatch can evict this unrelated idle owner.
                     let resources = &model.resources;
-                    let occupied = resources.policy().resident_bytes - 32 * 1024;
-                    let idle = resources.try_retain_resident(occupied).unwrap();
+                    // Other retained caches already hold part of the pool: leave 32 KiB of
+                    // what is actually free.
+                    let (mut free, mut limit) = (0, resources.policy().resident_bytes);
+                    while free < limit {
+                        let probe = free + (limit - free).div_ceil(2);
+                        if resources.try_retain_resident(probe).is_some() {
+                            free = probe;
+                        } else {
+                            limit = probe - 1;
+                        }
+                    }
+                    let idle = resources.try_retain_resident(free - 32 * 1024).unwrap();
                     let pressure = resources.retain_idle(idle, 0).unwrap();
                     assert!(model.has_wire_prefix());
                     Some(pressure)
@@ -9388,8 +9398,21 @@ mod model_recovery {
         result.expect("open-part steering test timed out").unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn session_read_tail_claims_completion_notice() {
+    // The scenario's future outgrows the 2 MiB test thread when pinned and polled there; run it
+    // as a task on large worker stacks like the other long session-tool scenarios.
+    #[test]
+    fn session_read_tail_claims_completion_notice() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(16 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async { tokio::spawn(session_read_tail_claims()).await })
+            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+    }
+
+    async fn session_read_tail_claims() {
         use maka_plugin_core::contract::ServiceTarget;
         let mut rig = Rig::new().unwrap();
         let mut server = MockAiBuilder::new().interactive(4).start().await.unwrap();

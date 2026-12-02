@@ -268,7 +268,8 @@ impl<A> Goal<A> {
     pub fn pause_for_settings(&mut self) {
         self.status = Status::Paused;
         self.authority_blocked = true;
-        self.note = maka_agent_facts::i18n::goal::pause_for_settings(self.arm.language).into();
+        self.pause_reason =
+            Some(maka_agent_facts::i18n::goal::pause_for_settings(self.arm.language).into());
     }
     pub fn settled(
         &mut self,
@@ -908,5 +909,42 @@ mod tests {
         // not also be scheduled as the next timer.
         assert_eq!(index.next_deadline(20), Some(30));
         assert_eq!(index.next_deadline(30), None);
+    }
+
+    #[test]
+    fn pause_for_settings_preserves_checkpoint_note_across_resume() {
+        let (mut goal, _) = Repository::prepare_arm(
+            "s1",
+            sample_arm(Uuid::from_u128(13), true),
+            Meter::default(),
+            None,
+            None,
+            None,
+            ScheduleIndex::default(),
+        )
+        .unwrap();
+        goal.report(Report {
+            status: ReportKind::Progress,
+            note: "verified schema migration, pending integration check".into(),
+        });
+
+        goal.pause_for_settings();
+        assert_eq!(goal.status, Status::Paused);
+        assert!(goal.authority_blocked);
+        assert_eq!(
+            goal.note,
+            "verified schema migration, pending integration check"
+        );
+        assert_eq!(
+            goal.display_note(),
+            maka_agent_facts::i18n::goal::pause_for_settings(Language::EN)
+        );
+
+        goal.control(Control::Resume).unwrap();
+        assert_eq!(goal.status, Status::Active);
+        assert_eq!(
+            goal.display_note(),
+            "verified schema migration, pending integration check"
+        );
     }
 }
