@@ -23,22 +23,35 @@ use std::{path::Path, process::Command};
 
 #[test]
 fn mapping_lifecycle_with_synthetic_events() {
+    run_native_test(
+        "KeyMappingTest.c",
+        &["-framework", "Carbon", "-framework", "ApplicationServices"],
+    );
+}
+
+#[test]
+fn remapping_survives_review_close_and_ends_with_lease() {
+    run_native_test(
+        "LeaseTest.m",
+        &[
+            "-fobjc-arc",
+            "-framework",
+            "AppKit",
+            "-framework",
+            "Foundation",
+        ],
+    );
+}
+
+fn run_native_test(source: &str, flags: &[&str]) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let temp = tempfile::tempdir().unwrap();
     let program = temp.path().join("key-mapping-test");
     assert!(
         Command::new("xcrun")
-            .args([
-                "clang",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-framework",
-                "Carbon",
-                "-framework",
-                "ApplicationServices"
-            ])
-            .arg(root.join("native/key-mapping/tests/KeyMappingTest.c"))
+            .args(["clang", "-Wall", "-Wextra", "-Werror"])
+            .args(flags)
+            .arg(root.join("native/key-mapping/tests").join(source))
             .arg("-o")
             .arg(&program)
             .status()
