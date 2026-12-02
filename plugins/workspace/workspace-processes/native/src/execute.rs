@@ -364,12 +364,9 @@ impl Processes {
             .network_configuration()
             .await
             .map_err(|_| failed("Process network configuration unavailable"))?;
-        maka_network::Policy::capture_from_host_settings(
-            &network.proxy,
-            network.password.as_deref(),
-        )
-        .await
-        .map_err(|_| failed("Process network route unavailable"))
+        maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+            .await
+            .map_err(|_| failed("Process network route unavailable"))
     }
 }
 
@@ -379,13 +376,7 @@ pub(super) async fn launch_executor(
     route: impl Future<Output = Result<maka_network::Policy, ToolError>>,
 ) -> Result<maka_process::ShellExecutor, ToolError> {
     let executor = executor.with_sandbox(sandbox);
-    if matches!(
-        executor.sandbox(),
-        Sandbox::Managed {
-            network: Network::Restricted { .. },
-            ..
-        }
-    ) {
+    if executor.sandbox().uses_network_route() {
         Ok(executor.with_network_route(route.await?))
     } else {
         Ok(executor)

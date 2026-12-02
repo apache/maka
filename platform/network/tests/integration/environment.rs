@@ -129,9 +129,7 @@ async fn host_environment_routes_http_websocket_and_guarded_connect_without_fall
 
 async fn child() {
     let settings = RuntimePolicy::default().network_proxy;
-    let policy = Policy::capture_from_host_settings(&settings, None)
-        .await
-        .unwrap();
+    let policy = Policy::from_host_settings(&settings, None).await.unwrap();
     let client = policy.client_builder().build().unwrap();
     assert_eq!(
         client
@@ -232,7 +230,7 @@ async fn child() {
     manual.enabled = true;
     manual.port = 9;
     manual.bypass_list = vec!["*".into()];
-    let manual = Policy::from_host_settings(&manual, None).unwrap();
+    let manual = Policy::from_host_settings(&manual, None).await.unwrap();
     assert_eq!(
         manual
             .client_builder()

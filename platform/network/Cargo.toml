@@ -44,7 +44,6 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 rustls-platform-verifier = "0.7.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true
 tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -55,7 +54,6 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "test-util"] }
 futures-util.workspace = true
 

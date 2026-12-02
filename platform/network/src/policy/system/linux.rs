@@ -22,15 +22,14 @@
 //! WPAD modes need a JavaScript engine, so those connect directly, as Maka
 //! always has on Linux.
 
-use crate::Error;
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::Url;
-use std::{collections::HashMap, ffi::OsStr, path::PathBuf, process::Command};
+use std::{collections::HashMap, ffi::OsStr, path::PathBuf};
 
 #[cfg(target_os = "linux")]
 mod discovery;
 #[cfg(target_os = "linux")]
-pub(super) use discovery::capture as capture_async;
+pub(super) use discovery::capture;
 
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct Config {
@@ -40,23 +39,6 @@ pub(super) struct Config {
     exceptions: Vec<Exception>,
     /// KDE's "use proxy only for the listed hosts".
     reversed: bool,
-}
-
-pub(super) fn capture() -> Result<Option<Config>, Error> {
-    if is_kde(std::env::var_os("XDG_CURRENT_DESKTOP").as_deref()) {
-        return Ok(capture_kde());
-    }
-    match Command::new("gsettings")
-        .args(["list-recursively", "org.gnome.system.proxy"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    {
-        Ok(output) if output.status.success() => {
-            gnome(&String::from_utf8_lossy(&output.stdout)).map_err(|_| Error::InvalidProxy)
-        }
-        _ => Ok(None),
-    }
 }
 
 fn is_kde(desktop: Option<&OsStr>) -> bool {

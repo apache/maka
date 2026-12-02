@@ -68,11 +68,8 @@ pub(crate) async fn discover(
         OnboardingPreparation::Rejected(_) => return encode(SetupResult::Superseded),
     };
     let network = ticket.network_configuration();
-    let Ok(policy) = maka_network::Policy::capture_from_host_settings(
-        &network.proxy,
-        network.password.as_deref(),
-    )
-    .await
+    let Ok(policy) =
+        maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref()).await
     else {
         return encode(SetupResult::Failed);
     };

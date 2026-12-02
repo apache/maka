@@ -101,9 +101,12 @@ pub(crate) async fn capture_http_route(
         .network_configuration()
         .await
         .map_err(|_| "MCP network settings are unavailable")?;
-    maka_network::Policy::capture_from_host_settings(&network.proxy, network.password.as_deref())
+    maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
         .await
-        .map_err(|_| "MCP network settings are invalid")
+        .map_err(|error| match error {
+            maka_network::Error::ProxyDiscovery(_) => "MCP system proxy discovery failed",
+            _ => "MCP network settings are invalid",
+        })
 }
 
 #[derive(Clone, Debug)]

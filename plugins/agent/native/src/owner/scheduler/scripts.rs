@@ -88,19 +88,13 @@ impl Owner {
         })
         .await
         .map_err(failed)??;
-        let executor = if matches!(
-            executor.sandbox(),
-            Sandbox::Managed {
-                network: maka_sandbox::Network::Restricted { .. },
-                ..
-            }
-        ) {
+        let executor = if executor.sandbox().uses_network_route() {
             let network = self
                 .configuration
                 .network_configuration()
                 .await
                 .map_err(failed)?;
-            let route = maka_network::Policy::capture_from_host_settings(
+            let route = maka_network::Policy::from_host_settings(
                 &network.proxy,
                 network.password.as_deref(),
             )

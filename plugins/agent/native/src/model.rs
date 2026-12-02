@@ -369,7 +369,7 @@ impl Source {
             return Err(unavailable());
         }
         let row = &material.connection;
-        let network = maka_network::Policy::capture_from_host_settings(
+        let network = maka_network::Policy::from_host_settings(
             &material.network.proxy,
             material.network.password.as_deref(),
         )

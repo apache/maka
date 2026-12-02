@@ -114,25 +114,9 @@ impl Policy {
     /// Host routing: an enabled manual proxy wins, then proxy environment
     /// variables, then the operating system's proxy configuration. Credentials
     /// stay in this immutable, non-serializable value.
-    pub fn from_host_settings(
-        settings: &NetworkProxy,
-        password: Option<&str>,
-    ) -> Result<Self, Error> {
-        if settings.enabled {
-            return Self::from_settings(settings, password);
-        }
-        let environment = Environment::capture(|name| std::env::var(name))?;
-        let system = if environment.is_empty() {
-            System::capture()?
-        } else {
-            None
-        };
-        Ok(Self::captured(environment, system))
-    }
-
-    /// Capture current Host routing without blocking the async worker on OS discovery.
+    ///
     /// Only Linux GNOME system settings can be up to one second old at capture.
-    pub async fn capture_from_host_settings(
+    pub async fn from_host_settings(
         settings: &NetworkProxy,
         password: Option<&str>,
     ) -> Result<Self, Error> {
@@ -141,7 +125,7 @@ impl Policy {
         }
         let environment = Environment::capture(|name| std::env::var(name))?;
         let system = if environment.is_empty() {
-            System::capture_async().await?
+            System::capture().await?
         } else {
             None
         };

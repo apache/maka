@@ -61,13 +61,9 @@ pub(super) struct System(Arc<platform::Config>);
 
 impl System {
     /// `None` when the platform has no proxy configuration to consult.
-    pub(super) fn capture() -> Result<Option<Self>, Error> {
-        Ok(blocking(platform::capture)?.map(|config| Self(Arc::new(config))))
-    }
-
-    pub(super) async fn capture_async() -> Result<Option<Self>, Error> {
+    pub(super) async fn capture() -> Result<Option<Self>, Error> {
         #[cfg(target_os = "linux")]
-        let config = platform::capture_async().await?;
+        let config = platform::capture().await?;
         #[cfg(not(target_os = "linux"))]
         let config = tokio::task::spawn_blocking(platform::capture)
             .await

@@ -301,12 +301,9 @@ impl Access {
             .network_configuration()
             .await
             .map_err(|e| Error::Failed(e.to_string()))?;
-        maka_network::Policy::capture_from_host_settings(
-            &network.proxy,
-            network.password.as_deref(),
-        )
-        .await
-        .map_err(|e| Error::Failed(e.to_string()))
+        maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+            .await
+            .map_err(|e| Error::Failed(e.to_string()))
     }
 }
 impl Authority for Access {
@@ -463,12 +460,9 @@ impl Authority for CredentialCheck {
                 .network_configuration()
                 .await
                 .map_err(|e| Error::Failed(e.to_string()))?;
-            maka_network::Policy::capture_from_host_settings(
-                &network.proxy,
-                network.password.as_deref(),
-            )
-            .await
-            .map_err(|e| Error::Failed(e.to_string()))
+            maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+                .await
+                .map_err(|e| Error::Failed(e.to_string()))
         })
     }
     fn check<'a>(
