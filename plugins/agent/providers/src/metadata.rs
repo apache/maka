@@ -18,7 +18,39 @@
  */
 
 use maka_agent_facts::configuration::{ConnectionCatalogEntry, ModelInfo, ModelOverride};
+use maka_agent_facts::execution::ThinkingLevel;
 use std::sync::Arc;
+
+pub(crate) fn reasoning_effort(effort: &str) -> Option<ThinkingLevel> {
+    use ThinkingLevel::*;
+    Some(match effort {
+        "none" | "off" => Off,
+        "minimal" => Minimal,
+        "low" => Low,
+        "medium" => Medium,
+        "high" => High,
+        "xhigh" => Xhigh,
+        "max" => Max,
+        "ultra" => Ultra,
+        _ => return None,
+    })
+}
+
+pub(crate) fn thinking_levels<'a>(
+    efforts: impl IntoIterator<Item = &'a str>,
+) -> Vec<ThinkingLevel> {
+    let mut advertised = [false; ThinkingLevel::ALL.len()];
+    for level in efforts.into_iter().filter_map(reasoning_effort) {
+        if let Some(index) = ThinkingLevel::ALL.iter().position(|&known| known == level) {
+            advertised[index] = true;
+        }
+    }
+    ThinkingLevel::ALL
+        .into_iter()
+        .zip(advertised)
+        .filter_map(|(level, supported)| supported.then_some(level))
+        .collect()
+}
 
 pub fn model_request(
     row: &ConnectionCatalogEntry,
