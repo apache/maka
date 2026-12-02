@@ -38,6 +38,7 @@ import { MarkdownImageView } from '../MarkdownImage';
 import { DialogFooter, DialogHeader, ModalDialog } from '../ModalDialog';
 import { SettingsSwitchControl } from '../SettingsPage';
 import {
+  actionFocusStyle,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -2409,6 +2410,7 @@ function renderSlider(ctx: SpecElementRenderContext): JSX.Element {
 function renderButton(ctx: SpecElementRenderContext): JSX.Element {
   const p = ctx.props;
   const variant = () => String(p().variant ?? 'primary');
+  const isPrimary = () => !['danger', 'secondary', 'outline', 'ghost'].includes(variant());
   const look = () => {
     switch (variant()) {
       case 'danger':
@@ -2420,7 +2422,7 @@ function renderButton(ctx: SpecElementRenderContext): JSX.Element {
       case 'ghost':
         return { bg: 'transparent', fg: C.secondary, border: 'transparent' };
       default:
-        return { bg: C.accent, fg: C.onAccent, border: C.accent };
+        return { bg: C.action, fg: C.onAction, border: 'transparent' };
     }
   };
   const small = () => p().size === 'sm';
@@ -2441,9 +2443,13 @@ function renderButton(ctx: SpecElementRenderContext): JSX.Element {
         borderColor: look().border === 'transparent' ? undefined : look().border,
       }}
       hoverStyle={
-        variant() === 'primary' || variant() === 'danger' ? { opacity: 0.9 } : controlHoverStyle()
+        isPrimary()
+          ? { backgroundColor: C.actionHover }
+          : variant() === 'danger'
+            ? { opacity: 0.9 }
+            : controlHoverStyle()
       }
-      focusStyle={controlFocusStyle()}
+      focusStyle={isPrimary() ? actionFocusStyle() : controlFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
       <Text
@@ -2818,12 +2824,12 @@ function renderConfirmInput(ctx: SpecElementRenderContext): JSX.Element {
             ...controlStyle(),
             minHeight: 28,
             paddingVertical: 4,
-            backgroundColor: C.accent,
+            backgroundColor: C.action,
           }}
-          hoverStyle={{ opacity: 0.9 }}
-          focusStyle={controlFocusStyle()}
+          hoverStyle={{ backgroundColor: C.actionHover }}
+          focusStyle={actionFocusStyle()}
         >
-          <Text style={{ ...captionTextStyle, color: C.onAccent, fontWeight: fontWeights.medium }}>
+          <Text style={{ ...captionTextStyle, color: C.onAction, fontWeight: fontWeights.medium }}>
             {confirmLabel()}
           </Text>
         </Button>

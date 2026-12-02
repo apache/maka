@@ -30,7 +30,14 @@ import {
 } from 'nsh';
 import { Button, Input } from 'nsh/base';
 import { Icon } from '../../../products/maka/workbench/app/Icon';
-import { C, textTooltip, fontSizes, fontWeights } from '../../../products/maka/workbench/app/ui';
+import {
+  actionFocusStyle,
+  C,
+  quietFocusStyle,
+  textTooltip,
+  fontSizes,
+  fontWeights,
+} from '../../../products/maka/workbench/app/ui';
 import { currentWindow, displays, Window, type WindowRef } from 'nsh/desktop';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
 import {
@@ -117,16 +124,17 @@ function CardButton(props: { label: string; primary?: boolean; onPress(): void }
         paddingVertical: 5,
         paddingHorizontal: 12,
         borderRadius: 6,
-        backgroundColor: props.primary ? C.accent : C.floatingRaised,
+        backgroundColor: props.primary ? C.action : C.floatingRaised,
       }}
-      hoverStyle={{ backgroundColor: props.primary ? C.accentHover : C.line }}
+      hoverStyle={{ backgroundColor: props.primary ? C.actionHover : C.line }}
+      focusStyle={props.primary ? actionFocusStyle() : quietFocusStyle()}
     >
       <Text
         style={{
           fontSize: fontSizes.secondary,
           lineHeight: 18,
           fontWeight: fontWeights.medium,
-          color: props.primary ? C.onAccent : C.text,
+          color: props.primary ? C.onAction : C.text,
         }}
       >
         {props.label}
