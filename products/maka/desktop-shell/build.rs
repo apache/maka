@@ -20,6 +20,18 @@
 fn main() {
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
+            let source = "src/appkit/menu_bar/MenuBar.m";
+            println!("cargo:rerun-if-changed={source}");
+            let system = "src/appkit/menu_bar/SystemItems.m";
+            println!("cargo:rerun-if-changed={system}");
+            println!("cargo:rustc-link-lib=framework=ApplicationServices");
+            println!("cargo:rustc-link-lib=framework=ScreenCaptureKit");
+            cc::Build::new()
+                .file(source)
+                .file(system)
+                .flag("-fobjc-arc")
+                .compile("maka_menu_bar");
+            println!("cargo:rustc-link-lib=framework=IOKit");
             println!("cargo:rustc-link-arg-bin=maka-desktop-shell=-Wl,-no_exported_symbols");
         }
         Ok("windows") => {

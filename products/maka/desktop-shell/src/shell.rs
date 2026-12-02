@@ -124,6 +124,8 @@ impl Shell {
             },
         );
         #[cfg(target_os = "macos")]
+        crate::appkit::menu_bar::register(&config.host);
+        #[cfg(target_os = "macos")]
         config
             .host
             .handle("screenshot.chooseFolder", crate::screenshot::choose_folder);
