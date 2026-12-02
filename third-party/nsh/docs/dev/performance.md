@@ -4,6 +4,28 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Window content disposed on close (`nsh-js/window.rs`, 2026-12-02, macOS arm64, Apple M1, debug, against Maka main
+`04944be4613f`): the content now runs under the root the window retains and disposes. Previously it ran under a
+second, independent root whose disposal handle was lost. The implicit window's unregister cleanup likewise belongs
+to its mount's owner. The desktop `window-element` compat fixture, run with `nsh test --trace`, repeats open → change
+shared state → close → change shared state twelve times (three alternating runs per version):
+
+| Metric | Before | After |
+|---|---:|---:|
+| Content effect calls | 168 | 24 |
+| Content cleanups | 0 | 12 |
+| Nodes after the last close | 39 | 27 |
+| Commits | 50 | 38 |
+| Mount items | 348 | 360 |
+| Summed commit time, median (range), µs | 4,032 (4,027–5,327) | 3,886 (3,836–4,050) |
+
+After the fix, each open runs its content effect once, and only a write while open runs it again. Closing actually
+removes the content and updates the fixture's cleanup counter; writes after closing produce no commit. The final
+node count returns to the fixture's 27 nodes instead of growing once per cycle. The counter control (eight presses
+of `+1`, seven alternating runs per version) keeps 9 commits, 148 ops, 128 mount items and 30 nodes; summed commit time
+stays within the run-to-run spread, median 5,885 / 5,726 µs (ranges 4,470–6,502 / 4,677–6,077). These headless traces
+verify resource cleanup, not native shortcut-to-visible-window latency.
+
 Queued computations run without an ancestor list (`reactive.rs`, 2026-11-28, Linux x86_64, Ryzen 9 7950X, release,
 against `25b304afe`): every computation run from the queue (`run_top`) allocated a list holding itself before looking
 for stale owners to run first, which it almost never finds. The list now holds only those owners and the computation
