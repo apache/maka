@@ -196,6 +196,7 @@ pub struct Goal<A = Id> {
     #[serde(default)]
     pub dismissed: bool,
     /// Consecutive failed iterations since the last completed one or a resume.
+    #[serde(default)]
     pub failures: u32,
     /// User-facing pause diagnostic kept separate from the model's checkpoint note.
     pub pause_reason: Option<String>,
@@ -714,6 +715,30 @@ mod tests {
         )
         .unwrap();
         assert!(!replacement.dismissed);
+    }
+
+    #[test]
+    fn goal_without_failure_fields_still_decodes() {
+        let (goal, _) = Repository::prepare_arm(
+            "s1",
+            sample_arm(Uuid::from_u128(12), true),
+            Meter::default(),
+            None,
+            None,
+            None,
+            ScheduleIndex::default(),
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(&goal).unwrap();
+        let object = value.as_object_mut().unwrap();
+        // Goals persisted before #7047 predate both fields.
+        object.remove("failures");
+        object.remove("pauseReason");
+
+        let decoded: Goal<String> = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.failures, 0);
+        assert_eq!(decoded.pause_reason, None);
+        assert_eq!(decoded.session_id, goal.session_id);
     }
 
     #[test]
