@@ -46,7 +46,7 @@ mod execution_compat;
 #[path = "support/host.rs"]
 mod host;
 
-use futures_util::FutureExt;
+use futures_util::{FutureExt, future::BoxFuture};
 use host::Host;
 use maka_capabilities::call::{Attachments, ReadResource, ResourceEncoding};
 use maka_config::{ConfigurationStore, access::PeerId};
@@ -60,6 +60,10 @@ use maka_plugin_core::{
     contract::ResourceType,
     deployment::DeploymentRef,
     operation::{OperationCleanup, OperationOutcome, OperationResult, Receipt},
+};
+use maka_remote_client::{
+    FleetRouter, OperationState, PendingOperationJournal, PreparedRootMutation, RemoteClientError,
+    RootId, RootTransport,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -79,6 +83,7 @@ use std::{
     time::Duration,
 };
 use tokio::process::Command;
+use uuid::Uuid;
 
 const PRODUCE_ENV: &str = "MAKA_COMPAT_PRODUCE_CAPSULE";
 const VERIFY_ENV: &str = "MAKA_COMPAT_VERIFY_CAPSULE";
@@ -1955,6 +1960,11 @@ async fn produce_capsule(
         legacy_saved_hosts().to_string(),
     )
     .unwrap();
+    let journal = PendingOperationJournal::open(capsule_dir.join("operations.sqlite"))
+        .await
+        .unwrap();
+    record_client_operation(&client_journal_fleet(journal.clone()), Uuid::from_u128(1)).await;
+    journal.close().await.unwrap();
     fs::write(
         capsule_dir.join("capsule-manifest.json"),
         serde_json::to_string_pretty(&manifest).unwrap(),
@@ -2007,6 +2017,152 @@ fn verify_saved_host_upgrade(capsule_dir: &Path, work_dir: &Path) {
     assert!(host.reconnect_paused());
 }
 
+struct CapsuleRoot(RootId);
+
+impl RootTransport for CapsuleRoot {
+    fn root_id(&self) -> &str {
+        self.0.as_str()
+    }
+
+    fn call<'a>(
+        &'a self,
+        endpoint: &'a str,
+        method: &'a str,
+        reference: Value,
+    ) -> BoxFuture<'a, Result<Value, RemoteClientError>> {
+        assert_eq!((endpoint, method), ("receipts", "read"));
+        Box::pin(std::future::ready(Ok(json!({
+            "reference": reference,
+            "receipt": {
+                "kind": "recorded",
+                "outcome": {
+                    "kind": "returned",
+                    "result": { "kind": "success", "value": { "recorded": true } }
+                },
+                "cleanup": { "kind": "confirmed" }
+            }
+        }))))
+    }
+
+    fn prepare_mutation<'a>(
+        &'a self,
+        op_id: Uuid,
+        _: &'a str,
+        _: &'a str,
+        _: Value,
+    ) -> BoxFuture<'a, Result<Box<dyn PreparedRootMutation>, RemoteClientError>> {
+        let prepared: Box<dyn PreparedRootMutation> =
+            Box::new(CapsuleMutation(json!({ "operation": op_id })));
+        Box::pin(std::future::ready(Ok(prepared)))
+    }
+}
+
+struct CapsuleMutation(Value);
+
+impl PreparedRootMutation for CapsuleMutation {
+    fn reference(&self) -> &Value {
+        &self.0
+    }
+
+    fn confirm(self: Box<Self>) -> BoxFuture<'static, Result<Value, RemoteClientError>> {
+        Box::pin(std::future::ready(Err(
+            RemoteClientError::MutationCleanupUnconfirmed {
+                reference: self.0,
+                result: Box::new(Ok(json!({ "recorded": true }))),
+            },
+        )))
+    }
+}
+
+fn client_journal_root() -> RootId {
+    "compat-root".parse().unwrap()
+}
+
+fn client_journal_fleet(journal: PendingOperationJournal) -> FleetRouter {
+    let root = client_journal_root();
+    let fleet = FleetRouter::new(journal);
+    fleet
+        .register(root.clone(), Arc::new(CapsuleRoot(root)))
+        .unwrap();
+    fleet
+}
+
+async fn record_client_operation(fleet: &FleetRouter, op_id: Uuid) {
+    let result = fleet
+        .call_idempotent(
+            &client_journal_root(),
+            op_id,
+            "compat-session",
+            "agent",
+            "send",
+            json!({ "message": "retain this intent" }),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(RemoteClientError::MutationCleanupUnconfirmed { result, .. })
+            if matches!(result.as_ref(), Ok(value) if value == &json!({ "recorded": true }))
+    ));
+}
+
+async fn verify_client_journal_upgrade(capsule_dir: &Path, work_dir: &Path) {
+    let path = work_dir.join("operations.sqlite");
+    let first = Uuid::from_u128(1);
+    let source = capsule_dir.join("operations.sqlite");
+    let destination = path.clone();
+    match tokio::task::spawn_blocking(move || fs::copy(source, destination))
+        .await
+        .unwrap()
+    {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let journal = PendingOperationJournal::open(&path).await.unwrap();
+            record_client_operation(&client_journal_fleet(journal.clone()), first).await;
+            journal.close().await.unwrap();
+        }
+        Err(error) => panic!("copy historical client journal: {error}"),
+    }
+    let journal = PendingOperationJournal::open(&path).await.unwrap();
+    let root = client_journal_root();
+    let [operation]: [_; 1] = journal
+        .unresolved(&root)
+        .await
+        .unwrap()
+        .try_into()
+        .ok()
+        .expect("one unsettled operation in the capsule");
+    assert_eq!(operation.op_id, first);
+    assert_eq!(operation.state, OperationState::Uncertain);
+    assert_eq!(operation.cleanup_confirmed, Some(false));
+    assert!(operation.unconfirmed_receipt_json.is_some());
+    assert_eq!(
+        operation.payload_json,
+        r#"{"message":"retain this intent"}"#
+    );
+
+    let fleet = client_journal_fleet(journal.clone());
+    assert_eq!(
+        fleet.reconcile(&root, first, "receipts").await.unwrap(),
+        json!({ "recorded": true })
+    );
+    let settled = journal.get(first).await.unwrap().unwrap();
+    assert_eq!(settled.state, OperationState::Settled);
+    assert_eq!(settled.cleanup_confirmed, Some(true));
+    assert!(settled.unconfirmed_receipt_json.is_none());
+
+    let next = Uuid::from_u128(2);
+    record_client_operation(&fleet, next).await;
+    let [operation]: [_; 1] = journal
+        .unresolved(&root)
+        .await
+        .unwrap()
+        .try_into()
+        .ok()
+        .unwrap();
+    assert_eq!(operation.op_id, next);
+    journal.close().await.unwrap();
+}
+
 async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     let manifest_raw = fs::read_to_string(capsule_dir.join("capsule-manifest.json"))
         .unwrap_or_else(|e| {
@@ -2023,6 +2179,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     // matching a real user upgrading Maka at the same HOME and State Root path).
     let work_tmp = tempfile::tempdir().unwrap();
     verify_saved_host_upgrade(capsule_dir, work_tmp.path());
+    verify_client_journal_upgrade(capsule_dir, work_tmp.path()).await;
     let canonical_base = fs::canonicalize(capsule_dir).unwrap();
     let dirs = EnvDirs::in_base(&canonical_base);
     dirs.prepare();

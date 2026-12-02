@@ -25,7 +25,7 @@ mod source;
 mod tool_result;
 pub use page::{PageBudget, ReadPage, TextPageScan};
 pub use resource::{
-    ResourceAddress, SESSION_RESOURCE_PREFIX, imported_tool_result_path,
+    QualifiedResourceAddress, ResourceAddress, SESSION_RESOURCE_PREFIX, imported_tool_result_path,
     parse_imported_tool_result_path,
 };
 pub use shell::{ReadMetadata, read_shell_page};
