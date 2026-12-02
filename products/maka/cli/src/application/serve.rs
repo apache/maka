@@ -114,7 +114,7 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
     }
     .await;
     let host = match opened {
-        Ok(host) => super::ProductHost::admitted(host, catalog),
+        Ok(host) => super::ProductHost::admitted(host, store, catalog),
         Err(error) => {
             let cleanup = catalog.shutdown().await;
             store.drain().await;
@@ -135,7 +135,7 @@ async fn serve(mut product: super::ProductHost) -> Result<(), HostError> {
         "{}",
         json!({"kind":"ready","rootId":host.root_id(),"hostEpoch":host.epoch(),"socketPath":endpoint.path})
     );
-    let result = crate::serve::listen(endpoint, None, host.clone(), cancellation).await;
+    let result = crate::serve::listen(endpoint, None, &product, cancellation).await;
     result.and(registration.remove().map_err(Into::into))
     }.await;
     let cleanup = product.shutdown().await;

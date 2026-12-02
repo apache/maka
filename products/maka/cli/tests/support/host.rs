@@ -306,6 +306,20 @@ impl Host {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub async fn retire(&mut self, client: &mut Client, address: &std::path::Path) -> Result<()> {
+        let epoch = client.epoch();
+        client.close().await?;
+        if !Client::retire_with_options(address, epoch, true, true).await? {
+            return Err("Host retirement was not accepted".into());
+        }
+        let status = self.wait_and_eof().await?;
+        if !status.success() {
+            return Err(format!("Host retire exit: {status}"));
+        }
+        Ok(())
+    }
+
     pub async fn cleanup(&mut self) -> Result<()> {
         if self.status.is_some() {
             return Ok(());

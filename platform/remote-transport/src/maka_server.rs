@@ -20,6 +20,7 @@
 mod api;
 mod client;
 mod directory;
+mod mirror;
 mod wire;
 
 pub use client::{ApiError, MakaServerClient};
@@ -38,7 +39,13 @@ use hyper_util::{
 };
 use maka_remote_pairing::{DeviceIdentity, RelayEndpoint};
 use serde::Serialize;
-use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    num::{NonZeroU32, NonZeroUsize},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
@@ -72,6 +79,10 @@ pub struct MakaServerLimits {
     /// Applies independently to each control listener.
     pub api_connections: NonZeroUsize,
     pub webhook_queue: NonZeroUsize,
+    /// Maximum stored message rows read into a transcript page, plus one row of lookahead.
+    pub mirror_transcript_rows: NonZeroU32,
+    /// Maximum serialized JSON response size for a successful transcript page.
+    pub mirror_transcript_bytes: NonZeroUsize,
 }
 
 impl Default for MakaServerLimits {
@@ -79,6 +90,8 @@ impl Default for MakaServerLimits {
         Self {
             api_connections: NonZeroUsize::new(128).unwrap(),
             webhook_queue: NonZeroUsize::new(32).unwrap(),
+            mirror_transcript_rows: NonZeroU32::new(200).unwrap(),
+            mirror_transcript_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
         }
     }
 }
@@ -248,6 +261,7 @@ impl MakaServer {
             send
         });
         let api = api::Api {
+            limits: options.limits,
             store,
             notifications,
             public: Arc::new(api::Public {

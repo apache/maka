@@ -74,6 +74,7 @@ async fn reads_the_directory_and_mirror_over_authenticated_https() {
     let origin = format!("https://{}", listener.local_addr().unwrap());
     let client = MakaServerReadClient::new(&origin, TlsTrust::LeafSha256(pin)).unwrap();
     let cursor = json!({"revision": "a+b", "sessionId": "session/42"});
+    let transcript_cursor = json!({"revision": "a+b", "sequence": 42});
     let requests = [
         (
             "/api/v1/directory".into(),
@@ -100,9 +101,12 @@ async fn reads_the_directory_and_mirror_over_authenticated_https() {
         ),
         (
             format!("/api/v1/mirror/sessions/{root}/session%2F42%3F"),
-            vec![],
+            vec![
+                ("cursor", transcript_cursor.to_string()),
+                ("limit", "2".into()),
+            ],
             "200 OK",
-            json!({"readOnlyMirror": true}),
+            json!({"readOnlyMirror": true, "nextCursor": null}),
         ),
         (
             "/api/v1/mirror/search".into(),
@@ -187,10 +191,16 @@ async fn reads_the_directory_and_mirror_over_authenticated_https() {
     );
     assert_eq!(
         client
-            .mirror_transcript(TOKEN, &root, "session/42?")
+            .mirror_transcript(
+                TOKEN,
+                &root,
+                "session/42?",
+                Some(&transcript_cursor),
+                Some(2)
+            )
             .await
             .unwrap(),
-        json!({"readOnlyMirror": true})
+        json!({"readOnlyMirror": true, "nextCursor": null})
     );
     assert!(matches!(
         client.mirror_search(TOKEN, "one & two", None).await,

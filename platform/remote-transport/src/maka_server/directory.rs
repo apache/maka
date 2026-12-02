@@ -17,12 +17,9 @@
  * under the License.
  */
 
-use super::wire::*;
+use super::{mirror, wire::*};
 use crate::Result;
-use maka_event_log::{
-    migration::{Migration, run},
-    root::FileLease,
-};
+use maka_event_log::migration::{Migration, run};
 use maka_remote_pairing::RelayEndpoint;
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior::Immediate, params,
@@ -52,12 +49,17 @@ const MIGRATIONS: &[Migration] = &[Migration::sql(
 type TransactionWork = Box<dyn FnOnce(&mut Connection) + Send>;
 
 #[derive(Clone)]
-pub(super) struct Store(mpsc::Sender<TransactionWork>);
+pub(super) struct Store {
+    jobs: mpsc::Sender<TransactionWork>,
+    pub(super) mirror: mirror::Store,
+}
 
 #[derive(Debug)]
 pub(super) enum Error {
     Unauthorized,
     Forbidden,
+    NotFound,
+    TooLarge(&'static str),
     Conflict(&'static str),
     Invalid(&'static str),
     Unavailable(&'static str),
@@ -69,10 +71,12 @@ impl fmt::Display for Error {
         match self {
             Self::Unauthorized => f.write_str("invalid or expired Bearer token"),
             Self::Forbidden => f.write_str("credential does not grant this operation"),
-            Self::Conflict(reason) | Self::Invalid(reason) | Self::Unavailable(reason) => {
-                f.write_str(reason)
-            }
-            Self::Internal(_) => f.write_str("directory operation failed"),
+            Self::NotFound => f.write_str("mirror session not found"),
+            Self::TooLarge(reason)
+            | Self::Conflict(reason)
+            | Self::Invalid(reason)
+            | Self::Unavailable(reason) => f.write_str(reason),
+            Self::Internal(_) => f.write_str("Maka Server operation failed"),
         }
     }
 }
@@ -98,7 +102,7 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-type DbResult<T> = std::result::Result<T, Error>;
+pub(super) type DbResult<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy)]
 pub(super) struct TokenHash([u8; 32]);
@@ -127,7 +131,7 @@ fn random_token(prefix: &str) -> String {
     )
 }
 
-fn now_ms() -> Result<u64> {
+pub(super) fn now_ms() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)?
         .as_millis()
@@ -139,12 +143,11 @@ impl Store {
         state_dir: &Path,
         admin_token: Option<String>,
     ) -> Result<(Self, JoinHandle<Result<()>>, Option<String>)> {
+        let (mirror, mirror_worker, directory_closed) = mirror::Store::open(state_dir).await?;
         let directory = state_dir.to_owned();
         let (jobs, mut work) = mpsc::channel::<TransactionWork>(1);
         let (ready, started) = oneshot::channel();
-        // The blocking worker owns the connection and lease through SQLite close.
         let worker = tokio::task::spawn_blocking(move || {
-            let _lease = FileLease::acquire(&directory.join("server.lock"))?;
             let mut db = Connection::open(directory.join("server.sqlite"))?;
             db.pragma_update(None, "journal_mode", "WAL")?;
             let tx = db.transaction_with_behavior(Immediate)?;
@@ -173,13 +176,21 @@ impl Store {
             db.close().map_err(|(_, error)| error)?;
             Ok(())
         });
-        match started.await {
-            Ok(token) => Ok((Self(jobs), worker, token)),
+        let worker = tokio::spawn(async move {
+            let directory = worker.await;
+            drop(directory_closed);
+            let mirror = mirror_worker.await?;
+            directory?.and(mirror)
+        });
+        let token = match started.await {
+            Ok(token) => token,
             Err(error) => {
+                drop((jobs, mirror));
                 worker.await??;
-                Err(error.into())
+                return Err(error.into());
             }
-        }
+        };
+        Ok((Self { jobs, mirror }, worker, token))
     }
 
     pub(super) async fn transaction<T: Send + 'static>(
@@ -187,7 +198,7 @@ impl Store {
         work: impl FnOnce(&Transaction<'_>, u64) -> DbResult<T> + Send + 'static,
     ) -> DbResult<T> {
         let (reply, received) = oneshot::channel();
-        self.0
+        self.jobs
             .send(Box::new(move |db| {
                 let result = (|| {
                     let tx = db.transaction()?;
@@ -239,15 +250,76 @@ fn authenticate(db: &Connection, token: TokenHash) -> DbResult<Principal> {
     .ok_or(Error::Unauthorized)
 }
 
-pub(super) fn require_host(db: &Connection, token: TokenHash) -> DbResult<()> {
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL)",
+pub(super) fn host_root(db: &Connection, token: TokenHash) -> DbResult<RegisteredRootId> {
+    db.query_row(
+        "SELECT root_id FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
         [token.bytes()],
-        |row| row.get::<_, bool>(0),
-    )? {
+        |row| root_id(row, 0),
+    )
+    .optional()?
+    .ok_or(Error::Unauthorized)
+}
+
+pub(super) fn require_host(db: &Connection, token: TokenHash) -> DbResult<()> {
+    host_root(db, token).map(|_| ())
+}
+
+pub(super) fn offline(db: &Connection, token: TokenHash) -> DbResult<()> {
+    if db.execute(
+        "UPDATE hosts SET last_heartbeat_at_ms = NULL WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
+        [token.bytes()],
+    )? == 0
+    {
         return Err(Error::Unauthorized);
     }
     Ok(())
+}
+
+pub(super) struct MirrorHost {
+    pub(super) root_id: RegisteredRootId,
+    pub(super) display_name: String,
+    pub(super) online: bool,
+}
+
+pub(super) fn mirror_hosts(
+    db: &Connection,
+    token: TokenHash,
+    now: u64,
+) -> DbResult<Vec<MirrorHost>> {
+    authenticate(db, token)?;
+    Ok(db
+        .prepare_cached(
+            "SELECT root_id,display_name,CASE WHEN revoked_at_ms IS NULL THEN last_heartbeat_at_ms END
+             FROM hosts ORDER BY root_id",
+        )?
+        .query_map([], |row| {
+            Ok(MirrorHost {
+                root_id: root_id(row, 0)?,
+                display_name: row.get(1)?,
+                online: is_online(row.get(2)?, now),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn mirror_host_online(
+    db: &Connection,
+    token: TokenHash,
+    root: &RegisteredRootId,
+    now: u64,
+) -> DbResult<bool> {
+    authenticate(db, token)?;
+    db.query_row(
+        "SELECT CASE WHEN revoked_at_ms IS NULL THEN last_heartbeat_at_ms END FROM hosts WHERE root_id=?1",
+        [root.as_str()],
+        |row| Ok(is_online(row.get(0)?, now)),
+    )
+    .optional()?
+    .ok_or(Error::NotFound)
+}
+
+fn is_online(last_heartbeat_at_ms: Option<u64>, now: u64) -> bool {
+    last_heartbeat_at_ms.is_some_and(|last| now.saturating_sub(last) < ONLINE_FOR_MS)
 }
 
 pub(super) fn invite(
@@ -572,7 +644,7 @@ pub(super) fn snapshot(
             joined_at_ms: row.get(6)?,
             revoked_at_ms: None,
             revision: row.get(7)?,
-            online: last_heartbeat_at_ms.is_some_and(|last| now.saturating_sub(last) < ONLINE_FOR_MS),
+            online: is_online(last_heartbeat_at_ms, now),
         })
     })?.collect::<rusqlite::Result<_>>()?;
     let (devices, revoked_peers) = devices(db, 0)?;
