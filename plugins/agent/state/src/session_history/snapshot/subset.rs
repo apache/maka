@@ -677,6 +677,7 @@ impl Statement for CaptureFork {
                         cut: cut.clone(),
                     },
                     None,
+                    None,
                 )
                 .execute(c)?;
                 (None, source, prepared.value)
