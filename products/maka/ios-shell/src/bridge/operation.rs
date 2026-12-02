@@ -478,6 +478,10 @@ impl Bridge {
                             receipt["rejected"] = json!(reason);
                             self.emit("ios.recoveredSend", receipt);
                         }
+                        Err(cause @ RemoteClientError::MutationNotExecuted) => {
+                            receipt["rejected"] = json!(cause.to_string());
+                            self.emit("ios.recoveredSend", receipt);
+                        }
                         Err(_) => {}
                     }
                 }

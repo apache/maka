@@ -93,6 +93,7 @@ pub(crate) enum JournalDispatch {
 pub(crate) enum OperationReceipt {
     Success(Value),
     Rejected(String),
+    NotExecuted,
     Cleanup {
         diagnostic: String,
         reference: Value,
@@ -111,6 +112,7 @@ impl OperationReceipt {
         match result {
             Ok(value) => Ok(Self::Success(value)),
             Err(RemoteClientError::HostRejected(diagnostic)) => Ok(Self::Rejected(diagnostic)),
+            Err(RemoteClientError::MutationNotExecuted) => Ok(Self::NotExecuted),
             Err(RemoteClientError::MutationCleanup {
                 diagnostic,
                 reference,
@@ -157,7 +159,9 @@ impl OperationReceipt {
         match self {
             Self::CleanupUnconfirmed { .. } => OperationState::Uncertain,
             Self::Success(_) | Self::Cleanup { result: Ok(_), .. } => OperationState::Settled,
-            Self::Rejected(_) | Self::Cleanup { result: Err(_), .. } => OperationState::Failed,
+            Self::Rejected(_) | Self::NotExecuted | Self::Cleanup { result: Err(_), .. } => {
+                OperationState::Failed
+            }
         }
     }
 
@@ -165,6 +169,7 @@ impl OperationReceipt {
         match self {
             Self::Success(value) => Ok(value),
             Self::Rejected(diagnostic) => Err(RemoteClientError::HostRejected(diagnostic)),
+            Self::NotExecuted => Err(RemoteClientError::MutationNotExecuted),
             Self::Cleanup {
                 diagnostic,
                 reference,
@@ -437,7 +442,7 @@ impl PendingOperationJournal {
         self.run(move |database| {
             let state = receipt.state() as i64;
             let cleanup_confirmed = match &receipt {
-                OperationReceipt::Success(_) => Some(true),
+                OperationReceipt::Success(_) | OperationReceipt::NotExecuted => Some(true),
                 OperationReceipt::Cleanup { .. } | OperationReceipt::CleanupUnconfirmed { .. } => {
                     Some(false)
                 }

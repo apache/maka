@@ -2093,7 +2093,13 @@ fn verify_saved_host_upgrade(capsule_dir: &Path, work_dir: &Path) {
     assert!(host.reconnect_paused());
 }
 
-struct CapsuleRoot(RootId);
+#[derive(Clone, Copy)]
+enum CapsuleOutcome {
+    Returned,
+    NotExecuted,
+}
+
+struct CapsuleRoot(RootId, CapsuleOutcome);
 
 impl RootTransport for CapsuleRoot {
     fn root_id(&self) -> &str {
@@ -2107,14 +2113,19 @@ impl RootTransport for CapsuleRoot {
         reference: Value,
     ) -> BoxFuture<'a, Result<Value, RemoteClientError>> {
         assert_eq!((endpoint, method), ("receipts", "read"));
+        let outcome = match self.1 {
+            CapsuleOutcome::Returned => json!({
+                "kind": "returned", "result": {"kind": "success", "value": {"recorded": true}}
+            }),
+            CapsuleOutcome::NotExecuted => json!({
+                "kind": "not_executed", "proof": {"kind": "provider_prevented_before_start"}
+            }),
+        };
         Box::pin(std::future::ready(Ok(json!({
             "reference": reference,
             "receipt": {
                 "kind": "recorded",
-                "outcome": {
-                    "kind": "returned",
-                    "result": { "kind": "success", "value": { "recorded": true } }
-                },
+                "outcome": outcome,
                 "cleanup": { "kind": "confirmed" }
             }
         }))))
@@ -2128,12 +2139,12 @@ impl RootTransport for CapsuleRoot {
         _: Value,
     ) -> BoxFuture<'a, Result<Box<dyn PreparedRootMutation>, RemoteClientError>> {
         let prepared: Box<dyn PreparedRootMutation> =
-            Box::new(CapsuleMutation(json!({ "operation": op_id })));
+            Box::new(CapsuleMutation(json!({ "operation": op_id }), self.1));
         Box::pin(std::future::ready(Ok(prepared)))
     }
 }
 
-struct CapsuleMutation(Value);
+struct CapsuleMutation(Value, CapsuleOutcome);
 
 impl PreparedRootMutation for CapsuleMutation {
     fn reference(&self) -> &Value {
@@ -2141,6 +2152,12 @@ impl PreparedRootMutation for CapsuleMutation {
     }
 
     fn confirm(self: Box<Self>) -> BoxFuture<'static, Result<Value, RemoteClientError>> {
+        if matches!(self.1, CapsuleOutcome::NotExecuted) {
+            return Box::pin(std::future::ready(Err(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset,
+            )
+            .into())));
+        }
         Box::pin(std::future::ready(Err(
             RemoteClientError::MutationCleanupUnconfirmed {
                 reference: self.0,
@@ -2158,7 +2175,10 @@ fn client_journal_fleet(journal: PendingOperationJournal) -> FleetRouter {
     let root = client_journal_root();
     let fleet = FleetRouter::new(journal);
     fleet
-        .register(root.clone(), Arc::new(CapsuleRoot(root)))
+        .register(
+            root.clone(),
+            Arc::new(CapsuleRoot(root, CapsuleOutcome::Returned)),
+        )
         .unwrap();
     fleet
 }
@@ -2227,16 +2247,36 @@ async fn verify_client_journal_upgrade(capsule_dir: &Path, work_dir: &Path) {
     assert!(settled.unconfirmed_receipt_json.is_none());
 
     let next = Uuid::from_u128(2);
-    record_client_operation(&fleet, next).await;
-    let [operation]: [_; 1] = journal
-        .unresolved(&root)
-        .await
-        .unwrap()
-        .try_into()
-        .ok()
+    let payload = json!({"message": "interrupted before dispatch"});
+    fleet
+        .register(
+            root.clone(),
+            Arc::new(CapsuleRoot(root.clone(), CapsuleOutcome::NotExecuted)),
+        )
         .unwrap();
-    assert_eq!(operation.op_id, next);
+    assert!(matches!(
+        fleet
+            .call_idempotent(&root, next, "compat-session", "agent", "send", payload.clone())
+            .await,
+        Err(RemoteClientError::Io(cause)) if cause.kind() == std::io::ErrorKind::ConnectionReset
+    ));
+    assert_eq!(journal.unresolved(&root).await.unwrap()[0].op_id, next);
+    assert!(matches!(
+        fleet.reconcile(&root, next, "receipts").await,
+        Err(RemoteClientError::MutationNotExecuted)
+    ));
+    assert!(journal.unresolved(&root).await.unwrap().is_empty());
     journal.close().await.unwrap();
+
+    let reopened = PendingOperationJournal::open(&path).await.unwrap();
+    let offline = FleetRouter::new(reopened.clone());
+    assert!(matches!(
+        offline
+            .call_idempotent(&root, next, "compat-session", "agent", "send", payload)
+            .await,
+        Err(RemoteClientError::MutationNotExecuted)
+    ));
+    reopened.close().await.unwrap();
 }
 
 async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
