@@ -26,8 +26,10 @@ use crate::{
     fold::{self, Approval, Attempt, Blocker, RunView, Tool, Wait},
     store::{Admission, Change, Commit, ContentBlob, Head, Mode, invalid},
 };
+use maka_agent_facts::tool_call::ToolSettlement;
 use maka_agent_facts::{durable::*, model::ModelPart};
 use maka_event_log::{StoreError, content};
+use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, Receipt};
 pub(crate) use model_evidence::validate_envelope as validate_private_partial_envelope;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1032,12 +1034,138 @@ fn external_header(task: &fold::ExternalTask) -> Result<String, serde_json::Erro
         steering: &task.steering,
     })
 }
+
+enum ToolWrites {
+    AllLoaded,
+    Keys(BTreeSet<String>),
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_ALL_TOOL_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl ToolWrites {
+    fn for_append(view: &RunView) -> Self {
+        #[cfg(test)]
+        if FORCE_ALL_TOOL_WRITES.get() {
+            return Self::AllLoaded;
+        }
+        // A running sibling without a receipt is not itself a recovery signal.
+        if view.stopped
+            || view.cancelled_by_risk
+            || view.terminal.is_some()
+            || view.finish_requested()
+            || !matches!(view.spec.origin, RunOrigin::Local)
+            || !view.blockers.is_empty()
+            || !view.replans.is_empty()
+            || view.retry_pending.is_some()
+            || view.approvals.values().any(|approval| !approval.consumed)
+            || view.external.is_some()
+            || view
+                .waits
+                .values()
+                .any(|wait| wait.cancelled.is_none() && wait.satisfied.is_none())
+            || view.cells.values().any(|cell| cell.has_unsettled_effects())
+            || view.attempts.values().any(|attempt| {
+                (attempt.closed.is_none() && attempt.recovery.is_some())
+                    || (attempt.admission.is_some()
+                        && (matches!(attempt.cleanup, OperationCleanup::Failed { .. })
+                            || (attempt.closed.is_some()
+                                && attempt.cleanup != OperationCleanup::Confirmed)))
+            })
+            || view.tools.values().any(|tool| {
+                tool.receipt.as_ref().is_some_and(receipt_requires_recovery)
+                    || tool
+                        .local_returned
+                        .as_ref()
+                        .is_some_and(|returned| returned.settlement == ToolSettlement::Unknown)
+                    || view.provider_outcome_unknown(tool)
+            })
+        {
+            Self::AllLoaded
+        } else {
+            Self::Keys(BTreeSet::new())
+        }
+    }
+
+    fn applied(&mut self, fact: &Fact) {
+        let Self::Keys(keys) = self else { return };
+        let key = match fact {
+            Fact::ModelObserved { attempt, part, .. } => {
+                let call = match part {
+                    ModelPart::ToolCall { call } => &call.id,
+                    ModelPart::ToolResult { id, .. } => id,
+                    ModelPart::Text { .. } | ModelPart::Source { .. } => return,
+                };
+                keys.insert(fold::tool_key(&ToolKey {
+                    attempt: *attempt,
+                    call: call.clone(),
+                }));
+                return;
+            }
+            Fact::ToolsLoaded { .. } => return,
+            Fact::ToolDecided {
+                tool,
+                decision:
+                    ToolDecision::Approved { approval: None, .. } | ToolDecision::Rejected { .. },
+            }
+            | Fact::ToolAdmitted { tool }
+            | Fact::ToolOriginalBound { tool, .. }
+            | Fact::ToolPreventedBeforeHostAdmission { tool, .. }
+            | Fact::HostToolResultRecorded { tool, .. } => tool,
+            Fact::LocalToolReturned {
+                tool,
+                settlement:
+                    ToolSettlement::Returned | ToolSettlement::Failed | ToolSettlement::Rejected,
+                cell_observation: None,
+                ..
+            } => tool,
+            Fact::OperationObserved { tool, reply }
+                if !receipt_requires_recovery(&reply.receipt) =>
+            {
+                tool
+            }
+            Fact::ToolResultAccepted {
+                tool,
+                outcome:
+                    AcceptedResult::Succeeded | AcceptedResult::Failed | AcceptedResult::Rejected,
+                ..
+            } => tool,
+            _ => {
+                *self = Self::AllLoaded;
+                return;
+            }
+        };
+        keys.insert(fold::tool_key(key));
+    }
+}
+
+fn receipt_requires_recovery<R>(receipt: &Receipt<R>) -> bool {
+    !matches!(
+        receipt,
+        Receipt::Recorded {
+            outcome: OperationOutcome::Unresolved,
+            cleanup: OperationCleanup::Unconfirmed | OperationCleanup::Confirmed,
+        } | Receipt::Recorded {
+            outcome: OperationOutcome::Returned { .. } | OperationOutcome::NotExecuted { .. },
+            cleanup: OperationCleanup::Confirmed,
+        }
+    )
+}
+
 fn persist(c: &Connection, view: &RunView) -> Result<(), StoreError> {
     let admission_sequence: u64 = c
         .prepare_cached("SELECT sequence FROM agent_facts WHERE run=? AND revision=1")?
         .query_row([view.run.to_string()], |r| column_u64(r, 0))?;
     let owner_json = serde_json::to_string(&view.spec.owner)?;
-    persist_known(c, view, admission_sequence, &owner_json)
+    persist_known(
+        c,
+        view,
+        admission_sequence,
+        &owner_json,
+        ToolWrites::AllLoaded,
+    )
 }
 
 fn persist_known(
@@ -1045,6 +1173,7 @@ fn persist_known(
     view: &RunView,
     admission_sequence: u64,
     owner_json: &str,
+    tool_writes: ToolWrites,
 ) -> Result<(), StoreError> {
     let run_str = view.run.to_string();
     let retry_phase = match view.retry_phase {
@@ -1122,7 +1251,7 @@ fn persist_known(
             value,
         )?;
     }
-    for (key, value) in &view.tools {
+    let write_tool = |key: &str, value: &Tool| {
         upsert(
             c,
             "agent_tools",
@@ -1134,7 +1263,24 @@ fn persist_known(
                 fold::tool_pending(value)
             },
             value,
-        )?;
+        )
+    };
+    // In ordinary runs pending depends only on the Tool. Unnamed rows then
+    // have the same body and pending, so the old UPSERT would be a no-op.
+    match tool_writes {
+        ToolWrites::AllLoaded => {
+            for (key, value) in &view.tools {
+                write_tool(key, value)?;
+            }
+        }
+        ToolWrites::Keys(keys) => {
+            for key in keys {
+                let value = view.tools.get(&key).ok_or_else(|| {
+                    invalid(format!("dirty tool missing from folded Run view: {key}"))
+                })?;
+                write_tool(&key, value)?;
+            }
+        }
     }
     for (key, value) in &view.approvals {
         upsert(c, "agent_approvals", view.run, key, !value.consumed, value)?;
@@ -1850,7 +1996,7 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         sequence,
         &[(&recorded, sequence)],
     )?;
-    persist_known(c, &view, sequence, &owner_json)?;
+    persist_known(c, &view, sequence, &owner_json, ToolWrites::AllLoaded)?;
     crate::usage::index_fact(c, &view.spec, &recorded, sequence)?;
     // A compaction or handoff continues earlier work; what waits after a user
     // Stop waits for a Run that starts new work.
@@ -2330,6 +2476,7 @@ fn commit_changes(
     let mut sequences = Vec::with_capacity(changes.len());
     let mut persisted_external = Vec::with_capacity(changes.len());
     let mut dirty_cells = BTreeSet::new();
+    let mut tool_writes = ToolWrites::for_append(&view);
     let mut consumed_steering = None;
     let mut history_cursor = None;
     for (index, change) in changes.iter().enumerate() {
@@ -2533,6 +2680,7 @@ fn commit_changes(
         if matches!(recorded.fact, Fact::ToolsLoaded { .. }) {
             crate::cells::apply_tools_loaded(c, &view.spec.session_id, &recorded, changes)?;
         }
+        tool_writes.applied(&recorded.fact);
         facts.push(recorded);
         sequences.push(sequence);
         persisted_external.push(external);
@@ -2571,7 +2719,10 @@ fn commit_changes(
         admission_sequence,
         &catalog_items,
     )?;
-    persist_known(c, &view, admission_sequence, &owner_json)?;
+    if view.finish_requested() {
+        tool_writes = ToolWrites::AllLoaded;
+    }
+    persist_known(c, &view, admission_sequence, &owner_json, tool_writes)?;
     for ((fact, &sequence), external) in facts
         .iter()
         .zip(sequences.iter())
@@ -3239,6 +3390,10 @@ pub(crate) fn model_items(
     }
     Ok(result)
 }
+
+#[cfg(test)]
+#[path = "sql_tool_writes_tests.rs"]
+mod tool_writes_tests;
 
 #[cfg(test)]
 mod answer_page_tests {
