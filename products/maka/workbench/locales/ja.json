@@ -1403,6 +1403,7 @@
   "More scheduled tasks are available": "さらに自動化があります",
   "More source available": "さらにソースがあります",
   "Mosaic": "モザイク",
+  "Most OpenAI-compatible services expect a base URL ending in /v1, such as {example}.": "多くの OpenAI 互換サービスでは、ベース URL は /v1 で終わります（例：{example}）。",
   "Move left": "左へ移動",
   "Move right": "右へ移動",
   "Multiple plugins render the same tool presentation: {presentation}": "複数のプラグインが同じツール表示を提供しています：{presentation}",

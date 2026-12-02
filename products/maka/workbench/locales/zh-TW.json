@@ -1403,6 +1403,7 @@
   "More scheduled tasks are available": "還有更多自動化",
   "More source available": "還有後續原始碼",
   "Mosaic": "馬賽克",
+  "Most OpenAI-compatible services expect a base URL ending in /v1, such as {example}.": "大多數 OpenAI 相容服務的基礎 URL 以 /v1 結尾，例如 {example}。",
   "Move left": "左移",
   "Move right": "右移",
   "Multiple plugins render the same tool presentation: {presentation}": "多個外掛提供了相同的工具呈現：{presentation}",

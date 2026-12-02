@@ -185,8 +185,7 @@ impl ApiProvider {
                 _ => self.facts.label.clone(),
             },
             custom_endpoint: self.facts.base_url.is_empty(),
-            configuration_schema: serde_json::to_value(schemars::schema_for!(Configuration))
-                .map_err(|error| error.to_string())?,
+            configuration_schema: self.configuration_schema()?,
             configuration_defaults: if self.facts.base_url.is_empty() {
                 json!({})
             } else {
@@ -202,6 +201,24 @@ impl ApiProvider {
         })
         .map(Arc::new)
         .map_err(|error| error.to_string())
+    }
+
+    /// A custom OpenAI-family endpoint advertises a versioned example base;
+    /// the configured value stays authoritative and is never rewritten.
+    fn configuration_schema(&self) -> Result<serde_json::Value, String> {
+        let mut schema = serde_json::to_value(schemars::schema_for!(Configuration))
+            .map_err(|error| error.to_string())?;
+        if self.facts.base_url.is_empty()
+            && matches!(
+                self.facts.runtime_adapter,
+                facts::adapter::RuntimeAdapter::OpenaiChat {}
+                    | facts::adapter::RuntimeAdapter::OpenaiResponses { .. }
+                    | facts::adapter::RuntimeAdapter::OpenaiCompatible { .. }
+            )
+        {
+            schema["properties"]["baseUrl"]["examples"] = json!(["https://api.example.com/v1"]);
+        }
+        Ok(schema)
     }
 
     fn model_metadata(&self, model: ModelInfo, overrides: Option<&ModelOverride>) -> ModelMetadata {

@@ -1403,6 +1403,7 @@
   "More scheduled tasks are available": "Доступны дополнительные автоматизации",
   "More source available": "Доступна оставшаяся часть исходника",
   "Mosaic": "Мозаика",
+  "Most OpenAI-compatible services expect a base URL ending in /v1, such as {example}.": "Большинство OpenAI-совместимых сервисов ожидают базовый URL, оканчивающийся на /v1, например {example}.",
   "Move left": "Сдвинуть влево",
   "Move right": "Сдвинуть вправо",
   "Multiple plugins render the same tool presentation: {presentation}": "Несколько плагинов отображают одно и то же представление инструмента: {presentation}",

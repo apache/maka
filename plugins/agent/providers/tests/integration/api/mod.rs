@@ -867,3 +867,30 @@ async fn responses_discovery_and_probe_share_the_configured_base() {
         );
     }
 }
+
+#[test]
+fn custom_openai_endpoints_advertise_a_versioned_example_base() {
+    for (provider, example) in [
+        ("openai-compatible", Some("https://api.example.com/v1")),
+        (
+            "openai-responses-compatible",
+            Some("https://api.example.com/v1"),
+        ),
+        ("new-api", Some("https://api.example.com/v1")),
+        ("sub2api", Some("https://api.example.com/v1")),
+        ("anthropic-compatible", None),
+        ("openai", None),
+        ("ollama", None),
+    ] {
+        let binding = binding(provider);
+        let schema = &binding.descriptor().configuration_schema;
+        assert_eq!(
+            schema["properties"]["baseUrl"]["examples"][0].as_str(),
+            example,
+            "{provider}"
+        );
+        binding
+            .configure(json!({"baseUrl": "http://relay.test"}))
+            .unwrap();
+    }
+}
