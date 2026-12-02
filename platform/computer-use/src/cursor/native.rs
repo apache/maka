@@ -184,6 +184,11 @@ enum Response {
     Render {
         state: RenderState,
     },
+    /// Per-update failure that leaves the helper process healthy and does not
+    /// latch a fatal transport error for subsequent operations.
+    UpdateFailed {
+        error: String,
+    },
     #[cfg(target_os = "macos")]
     Geometry {
         #[serde(deserialize_with = "crate::protocol::deserialize_numbers")]
@@ -337,6 +342,7 @@ impl Host {
     async fn render(&mut self, command: Control) -> Result<RenderState, ToolError> {
         match self.call(command).await? {
             Response::Render { state } => Ok(state),
+            Response::UpdateFailed { error } => Err(failed(error)),
             #[cfg(target_os = "macos")]
             Response::Geometry { .. } | Response::MacMetadata { .. } => {
                 Err(failed("display host returned an unexpected reply"))
@@ -359,7 +365,9 @@ impl Host {
         async move {
             match response.await? {
                 Response::Geometry { result } => result.map_err(failed),
-                Response::Render { .. } | Response::MacMetadata { .. } => {
+                Response::Render { .. }
+                | Response::UpdateFailed { .. }
+                | Response::MacMetadata { .. } => {
                     Err(failed("display host returned an unexpected reply"))
                 }
             }
@@ -377,7 +385,9 @@ impl Host {
         async move {
             match response.await? {
                 Response::MacMetadata { result } => result.map_err(failed),
-                Response::Render { .. } | Response::Geometry { .. } => {
+                Response::Render { .. }
+                | Response::UpdateFailed { .. }
+                | Response::Geometry { .. } => {
                     Err(failed("display host returned an unexpected reply"))
                 }
             }
@@ -399,6 +409,7 @@ impl Host {
         async move {
             match response.await? {
                 Response::Render { state } => Ok(state),
+                Response::UpdateFailed { error } => Err(failed(error)),
                 #[cfg(target_os = "macos")]
                 Response::Geometry { .. } | Response::MacMetadata { .. } => {
                     Err(failed("display host returned an unexpected reply"))
@@ -485,6 +496,9 @@ impl Host {
                 self.sender = None;
                 Ok(())
             }
+            Response::UpdateFailed { .. } => Err(cleanup_unconfirmed(
+                "cursor renderer returned an unexpected stop acknowledgement",
+            )),
             #[cfg(target_os = "macos")]
             Response::Geometry { .. } | Response::MacMetadata { .. } => Err(cleanup_unconfirmed(
                 "cursor renderer returned an unexpected stop acknowledgement",
@@ -599,12 +613,27 @@ impl Transport {
         Ok(())
     }
     async fn request(&mut self, request: Request) -> Result<Response, ToolError> {
-        if let Some(error) = &self.last_error {
+        #[cfg(target_os = "macos")]
+        let metadata_only = matches!(
+            request,
+            Request::Geometry { .. } | Request::MacMetadata { .. }
+        );
+        #[cfg(not(target_os = "macos"))]
+        let metadata_only = false;
+        // Allow read-only metadata queries and cursor retirement on a fresh
+        // helper past an ordinary visual latch, while always honoring a genuine
+        // CleanupUnconfirmed custody block.
+        let bypass_visual_latch = metadata_only || matches!(request, Request::Remove { .. });
+        if let Some(error) = &self.last_error
+            && (!bypass_visual_latch || matches!(error, ToolError::CleanupUnconfirmed(_)))
+        {
             return Err(error.clone());
         }
         let starting = self.process.is_none();
         if let Err(error) = self.start().await {
-            self.last_error = Some(error.clone());
+            if !metadata_only || matches!(error, ToolError::CleanupUnconfirmed(_)) {
+                self.last_error = Some(error.clone());
+            }
             return Err(error);
         }
         let process = self
@@ -674,6 +703,11 @@ impl Transport {
                             return Err(failed(error));
                         }
                     }
+                    Response::UpdateFailed { .. } => {
+                        if !matches!(&request, Request::Update { .. }) {
+                            return Err(failed("display host returned an unexpected reply"));
+                        }
+                    }
                     #[cfg(target_os = "macos")]
                     Response::Geometry { .. } | Response::MacMetadata { .. } => {}
                 }
@@ -682,6 +716,7 @@ impl Transport {
                     (&request, &value),
                     (Request::Geometry { .. }, Response::Geometry { .. })
                         | (Request::MacMetadata { .. }, Response::MacMetadata { .. })
+                        | (Request::Update { .. }, Response::UpdateFailed { .. })
                         | (
                             Request::Update { .. } | Request::State { .. } | Request::Remove { .. },
                             Response::Render { .. }
@@ -703,7 +738,9 @@ impl Transport {
         match result {
             Ok(value) => Ok(value),
             Err(error) => {
-                self.last_error = Some(error.clone());
+                if !metadata_only || matches!(error, ToolError::CleanupUnconfirmed(_)) {
+                    self.last_error = Some(error.clone());
+                }
                 match self.stop().await {
                     Ok(()) => Err(error),
                     Err(cleanup) => {
@@ -718,6 +755,7 @@ impl Transport {
     async fn render(&mut self, request: Request) -> Result<RenderState, ToolError> {
         match self.request(request).await? {
             Response::Render { state } => Ok(state),
+            Response::UpdateFailed { error } => Err(failed(error)),
             #[cfg(target_os = "macos")]
             Response::Geometry { .. } | Response::MacMetadata { .. } => {
                 Err(failed("display host returned an unexpected reply"))
@@ -960,6 +998,166 @@ done
             .unwrap();
         assert!(matches!(healthy.status, RenderStatus::Ready));
         assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 2);
+        host.stop().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn metadata_queries_are_not_poisoned_by_visual_cursor_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("renderer");
+        let failure = serde_json::to_string(&Response::Render {
+            state: RenderState::unavailable("cursor renderer did not acknowledge arrival"),
+        })
+        .unwrap();
+        let geometry = serde_json::to_string(&Response::Geometry {
+            result: Ok(platform_macos::geometry::NativeWindowGeometry {
+                window_id: 7,
+                pid: 42,
+                layer: 0,
+                bounds: platform_macos::windows::WindowBounds {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 800.0,
+                    height: 600.0,
+                },
+                native_scale: 2.0,
+            }),
+        })
+        .unwrap();
+        let removed = serde_json::to_string(&Response::Render {
+            state: RenderState {
+                status: RenderStatus::Ready,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        std::fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r request; do
+    case "$request" in
+        *'"kind":"geometry"'*)
+            printf '%s\n' '{}'
+            ;;
+        *'"kind":"remove"'*)
+            printf '%s\n' '{}'
+            ;;
+        *)
+            printf '%s\n' '{}'
+            ;;
+    esac
+done
+"#,
+                geometry, removed, failure,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut host = Host::with_executable(executable);
+        let cursor = Spec::default();
+
+        // A visual cursor failure latches for subsequent cursor updates...
+        let first = host
+            .update(&cursor, None, cursor_overlay::CursorAction::Idle, None)
+            .await
+            .unwrap_err();
+        assert!(first.to_string().contains("did not acknowledge arrival"));
+
+        // ...but read-only metadata queries (used by observe) must NOT be poisoned by it...
+        let geo = host.window_geometry(42, 7).await.unwrap();
+        assert_eq!((geo.pid, geo.window_id), (42, 7));
+
+        // ...and turn/owner cursor retirement on that restarted helper must succeed too.
+        host.remove(&cursor.id).await.unwrap();
+
+        // Visual cursor updates still require explicit recovery.
+        let repeated = host
+            .update(&cursor, None, cursor_overlay::CursorAction::Idle, None)
+            .await
+            .unwrap_err();
+        assert_eq!(repeated.to_string(), first.to_string());
+
+        host.stop().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transient_update_failure_keeps_helper_alive_for_subsequent_calls() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("renderer");
+        let starts = directory.path().join("starts");
+        let failed_once = directory.path().join("failed-once");
+        let transient = serde_json::to_string(&Response::UpdateFailed {
+            error: "cursor renderer did not acknowledge arrival".into(),
+        })
+        .unwrap();
+        let ready = serde_json::to_string(&Response::Render {
+            state: RenderState {
+                status: RenderStatus::Ready,
+                visible: true,
+                requested_position: Some([10.0, 20.0]),
+                renderer_pid: Some(1),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        std::fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$$" >> '{}'
+while IFS= read -r request; do
+    if [ -e '{}' ]; then
+        printf '%s\n' '{}'
+    else
+        : > '{}'
+        printf '%s\n' '{}'
+    fi
+done
+"#,
+                starts.display(),
+                failed_once.display(),
+                ready,
+                failed_once.display(),
+                transient,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut host = Host::with_executable(executable);
+        let cursor = Spec::default();
+
+        // First update fails honestly without crashing the helper or latching last_error.
+        let first = host
+            .update(
+                &cursor,
+                Some([10.0, 20.0]),
+                cursor_overlay::CursorAction::Click,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(first.to_string().contains("did not acknowledge arrival"));
+
+        // Next update succeeds on the exact same helper process without recover_failed().
+        let next = host
+            .update(
+                &cursor,
+                Some([10.0, 20.0]),
+                cursor_overlay::CursorAction::Click,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(next.status, RenderStatus::Ready));
+        assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1);
+
         host.stop().await.unwrap();
     }
 
