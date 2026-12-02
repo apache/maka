@@ -298,7 +298,31 @@ test('every preset reads in both appearances', () => {
         assert.ok(look.contrast(tokens.text, tokens[step]) >= 4.5, `${at} text on ${step}`);
       assert.ok(look.contrast(tokens.accentText, content) >= 4.5, `${at} accent text`);
       assert.ok(look.contrast(tokens.onAccent, tokens.accent) >= 4.5, `${at} text on accent`);
+      assert.ok(look.contrast(tokens.onAction, tokens.action) >= 4.5, `${at} action label`);
+      assert.ok(look.contrast(tokens.onAction, tokens.actionHover) >= 4.5, `${at} hovered action`);
     }
+});
+
+test('an action button keeps its label readable at rest, hovered and focused in any look', () => {
+  // A palette the editor accepts (foreground at 4.5:1 or more) must not fade the label when the
+  // button is hovered or focused: the reported case was white on a mid blue at 4.54:1 falling
+  // to 3.41:1 once the fill stepped toward the background.
+  const palettes = [
+    { background: '#ffffff', foreground: '#2f6fb0', primary: '#2f6fb0' },
+    { background: '#ffffff', foreground: '#767676', primary: '#0a0a0a' },
+    { background: '#f6f1e5', foreground: '#6b5a3c', primary: '#b5392a' },
+    { background: '#121317', foreground: '#8c94a0', primary: '#8ab8f8' },
+    { background: '#0c0f0a', foreground: '#b8f5b0', primary: '#ffb000' },
+  ];
+  for (const colors of palettes) {
+    assert.ok(look.contrast(colors.foreground, colors.background) >= 4.5, colors.foreground);
+    const tokens = look.lookTokens(colors);
+    for (const fill of ['action', 'actionHover'])
+      assert.ok(
+        look.contrast(tokens.onAction, tokens[fill]) >= 4.5,
+        `${colors.foreground} on ${colors.background}: ${fill}`,
+      );
+  }
 });
 
 test('latest selections persist after a delayed failed write without blocking the owner', async (t) => {

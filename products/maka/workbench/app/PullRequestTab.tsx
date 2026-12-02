@@ -510,7 +510,9 @@ export function PullRequestTab(props: {
                     alignItems: 'center',
                     gap: 4,
                   }}
-                  hoverStyle={{ opacity: 0.9 }}
+                  hoverStyle={{
+                    backgroundColor: pendingDrafts().length > 0 ? C.actionHover : C.raised,
+                  }}
                   focusStyle={quietFocusStyle()}
                 >
                   <Text
@@ -608,7 +610,7 @@ export function PullRequestTab(props: {
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  hoverStyle={{ opacity: 0.9 }}
+                  hoverStyle={{ backgroundColor: C.actionHover }}
                   focusStyle={quietFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
@@ -724,7 +726,7 @@ export function PullRequestTab(props: {
                       backgroundColor: C.action,
                       justifyContent: 'center',
                     }}
-                    hoverStyle={{ opacity: 0.9 }}
+                    hoverStyle={{ backgroundColor: C.actionHover }}
                     focusStyle={quietFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
@@ -1086,7 +1088,7 @@ export function PullRequestTab(props: {
                             borderRadius: 16,
                             backgroundColor: C.action,
                           }}
-                          hoverStyle={{ opacity: 0.9 }}
+                          hoverStyle={{ backgroundColor: C.actionHover }}
                           focusStyle={quietFocusStyle()}
                           disabledStyle={controlDisabledStyle}
                         >
