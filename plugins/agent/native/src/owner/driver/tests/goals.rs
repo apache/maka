@@ -18,8 +18,9 @@
  */
 
 use super::*;
-use crate::owner::{notifications::BackgroundApproval, scheduler::BackgroundGrant};
+use crate::owner::{GoalControl, notifications::BackgroundApproval, scheduler::BackgroundGrant};
 use maka_agent_api::contract::{GoalDetail, GoalView, ScheduledTarget};
+use maka_agent_ports::execution::Submit;
 use maka_event_log::{
     StoreError,
     writeback::{Notification, Prepared, Statement},
@@ -40,6 +41,26 @@ impl Statement for Sql {
         })
     }
     fn committed(_: ()) {}
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+
+struct Rows(&'static str);
+impl Statement for Rows {
+    type Value = usize;
+    type Output = usize;
+    fn execute(&self, c: &rusqlite::Connection) -> Result<Prepared<usize>, StoreError> {
+        let changed = c.execute(self.0, [])?;
+        Ok(Prepared {
+            value: changed,
+            changed: changed > 0,
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(changed: usize) -> usize {
+        changed
+    }
     fn isolated_rejection(_: &StoreError) -> bool {
         false
     }
@@ -140,14 +161,22 @@ async fn model_grant(
     })
 }
 
-/// Arm a Goal that observes the Rig's current Run as its first iteration.
+async fn background_grant(
+    owner: &Arc<Owner>,
+    driver: &NativeDriver,
+    session: &str,
+) -> TestResult<BackgroundGrant> {
+    Ok(BackgroundGrant::Model(model_grant(owner, driver, session).await?))
+}
+
+/// Arm a Goal with the given pending iteration.
 async fn arm(
     owner: &Arc<Owner>,
     driver: &NativeDriver,
     session: &str,
-    observed: RunId,
+    pending: Pending,
 ) -> TestResult<()> {
-    let grant = model_grant(owner, driver, session).await?;
+    let grant = background_grant(owner, driver, session).await?;
     let _gate = owner.goals.gate.lock().await;
     owner
         .goals
@@ -157,20 +186,38 @@ async fn arm(
             Arm {
                 operation_id: Uuid::new_v4(),
                 objective: "keep working".into(),
-                grant: BackgroundGrant::Model(grant),
+                grant,
                 token_budget: None,
                 start: true,
                 language: Language::EN,
             },
             Meter::default(),
-            Some(Pending::Existing {
-                run: observed,
-                managed: false,
-            }),
+            Some(pending),
             vec![],
         )
         .await?;
     owner.goals.written();
+    Ok(())
+}
+
+/// Narrow the Session's tool allowlist without going through Goal creation.
+async fn restrict_tools(owner: &Arc<Owner>, session: &str, tools: &[&str]) -> TestResult<()> {
+    use maka_agent_api::session::StoredSessionConfiguration;
+    use maka_event_log::sessions::SessionMutation;
+    let tools: Vec<String> = tools.iter().map(|tool| (*tool).to_owned()).collect();
+    let revision = owner.mutable_session(session).await?.revision;
+    let change = owner
+        .store
+        .update_session_metadata(
+            session,
+            revision,
+            |config: &mut StoredSessionConfiguration| {
+                config.tools = Some(tools);
+                Ok(())
+            },
+        )
+        .await?;
+    assert!(matches!(change, SessionMutation::Committed(_)));
     Ok(())
 }
 
@@ -192,7 +239,16 @@ async fn exercise(
     let driver = rig.driver.as_ref().unwrap();
     let observed = driver.access.execution().run_id;
     let view = driver.state.frontier(observed).await?;
-    arm(&owner, driver, &session, observed).await?;
+    arm(
+        &owner,
+        driver,
+        &session,
+        Pending::Existing {
+            run: observed,
+            managed: false,
+        },
+    )
+    .await?;
     let mut spec = view.spec.clone();
     spec.turn_id = Uuid::new_v4().to_string();
     spec.trigger = Trigger::Message {
@@ -369,7 +425,16 @@ async fn goal_tells_the_next_iteration_why_one_failed_and_pauses_after_two() -> 
             .clone()
             .ok_or("owner missing")?;
         let driver = rig.driver.as_ref().unwrap();
-        arm(&owner, driver, &session, driver.access.execution().run_id).await?;
+        arm(
+            &owner,
+            driver,
+            &session,
+            Pending::Existing {
+                run: driver.access.execution().run_id,
+                managed: false,
+            },
+        )
+        .await?;
         let mut changes = owner.goal_changes();
         rig.append(
             vec![Fact::RunTerminated {
@@ -706,6 +771,198 @@ async fn background_wakeups_and_continuation_preserve_inherited_skill_catalog() 
     .await;
     let cleanup = rig.finish().await;
     serving.shutdown().await;
+    match outcome {
+        Ok(result) => result??,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    Ok(())
+}
+
+async fn wait_until(deadline: Duration, condition: impl Fn() -> bool) -> TestResult<()> {
+    let start = tokio::time::Instant::now();
+    while !condition() {
+        if start.elapsed() >= deadline {
+            return Err("condition was not met before the deadline".into());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+/// A corrupt derived schedule record makes `tick_goals` fail. Repairing it with raw
+/// SQL emits no notification, so only the producer's own retry timer can observe the
+/// recovery and release the retirement hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_goal_schedule_read_failure_retries_until_the_store_recovers() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let outcome = AssertUnwindSafe(tokio::time::timeout(
+        Duration::from_secs(30),
+        goal_retry_recovery(&mut rig),
+    ))
+    .catch_unwind()
+    .await;
+    let cleanup = rig.finish().await;
+    assert!(matches!(&outcome, Ok(Ok(Ok(())))), "{outcome:?}");
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    Ok(())
+}
+
+async fn goal_retry_recovery(rig: &mut Rig) -> TestResult<()> {
+    let session = rig
+        .start_configured(None, |config| config["goals"] = json!(true))
+        .await?;
+    rig.assemble(&session).await?;
+    let owner = rig
+        .captured
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("owner missing")?;
+    // The producer's first successful tick materializes the derived schedule record
+    // and clears the retirement hint.
+    wait_until(Duration::from_secs(5), || !owner.goals.keeps_host_awake()).await?;
+
+    let writer = rig.store.as_ref().unwrap().data_writer()?;
+    let corrupted = writer
+        .write(Rows(
+            "UPDATE plugin_data SET value_json='{}' \
+             WHERE package_id='maka.agent.goal' AND scope_id='profile' AND key LIKE '%schedule'",
+        ))
+        .await?;
+    assert_eq!(corrupted, 1, "expected exactly one Goal schedule record");
+    // Wake the producer without touching the retirement hint itself.
+    rig.store
+        .as_ref()
+        .unwrap()
+        .owned_root()?
+        .control_source_changed();
+    wait_until(Duration::from_secs(5), || owner.goals.keeps_host_awake()).await?;
+
+    let repaired = writer
+        .write(Rows(
+            "UPDATE plugin_data SET value_json='{\"sessions\":{}}' \
+             WHERE package_id='maka.agent.goal' AND scope_id='profile' AND key LIKE '%schedule'",
+        ))
+        .await?;
+    assert_eq!(repaired, 1, "expected exactly one Goal schedule record");
+    wait_until(Duration::from_secs(10), || !owner.goals.keeps_host_awake()).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_pauses_when_its_continuation_lacks_the_status_tool() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(30), async {
+        let session = rig
+            .start_configured(None, |config| config["goals"] = json!(true))
+            .await?;
+        rig.assemble(&session).await?;
+        let owner = rig
+            .captured
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("owner missing")?;
+        let driver = rig.driver.as_ref().unwrap();
+        // A Goal can outlive the settings that admitted its first iteration. Narrow
+        // the Session's tools so continuation capture succeeds without GoalStatus.
+        restrict_tools(&owner, &session, &["Read"]).await?;
+
+        // 1) After the observed iteration completes, pausing must happen before
+        // reserve() so iterations is not bumped to 2 for a run that never starts.
+        arm(
+            &owner,
+            driver,
+            &session,
+            Pending::Existing {
+                run: driver.access.execution().run_id,
+                managed: false,
+            },
+        )
+        .await?;
+        let mut changes = owner.goal_changes();
+        rig.append(
+            vec![Fact::RunTerminated {
+                terminal: Terminal::Completed,
+                diagnostic: None,
+            }],
+            vec![],
+        )
+        .await?;
+        let before_reserve = loop {
+            changes.borrow_and_update();
+            let goal = current(&rig, &session).await?;
+            if goal.status != Status::Active && !goal.pending {
+                break goal;
+            }
+            changes.changed().await?;
+        };
+        assert_eq!(before_reserve.status, Status::Paused);
+        assert!(!before_reserve.pending);
+        assert_eq!(before_reserve.iterations, 1);
+        assert_eq!(
+            before_reserve.note,
+            maka_agent_facts::i18n::goal::pause_for_settings(Language::EN)
+        );
+        wait_until(Duration::from_secs(5), || !owner.goals.keeps_host_awake()).await?;
+
+        // Cancel so we can also exercise an already-reserved Pending::Dispatch.
+        let mut saved = owner
+            .goals
+            .repository
+            .read(&session)
+            .await?
+            .ok_or("goal missing")?;
+        saved.goal.control(GoalControl::Cancel)?;
+        owner.goals.save(saved).await?;
+
+        // 2) Already reserved Pending::Dispatch: pausing clears pending and drops from schedule.
+        arm(
+            &owner,
+            driver,
+            &session,
+            Pending::Dispatch {
+                request: Submit {
+                    operation_id: format!("goal-dispatch-{}", Uuid::new_v4()),
+                    session_id: session.clone(),
+                    orchestration_mode: None,
+                    content: "stay on the objective".into(),
+                },
+            },
+        )
+        .await?;
+        let after_reserve = loop {
+            changes.borrow_and_update();
+            let goal = current(&rig, &session).await?;
+            if goal.id != before_reserve.id && goal.status != Status::Active && !goal.pending {
+                break goal;
+            }
+            changes.changed().await?;
+        };
+        assert_eq!(after_reserve.status, Status::Paused);
+        assert!(!after_reserve.pending);
+        assert_eq!(after_reserve.iterations, 1);
+        assert_eq!(
+            after_reserve.note,
+            maka_agent_facts::i18n::goal::pause_for_settings(Language::EN)
+        );
+        assert!(
+            owner
+                .durable
+                .queue()
+                .read(session.clone())
+                .await?
+                .entries
+                .is_empty(),
+            "a paused Goal enqueued a continuation"
+        );
+        wait_until(Duration::from_secs(5), || !owner.goals.keeps_host_awake()).await?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    }))
+    .catch_unwind()
+    .await;
+    let cleanup = rig.finish().await;
     match outcome {
         Ok(result) => result??,
         Err(panic) => std::panic::resume_unwind(panic),

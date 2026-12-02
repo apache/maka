@@ -17,7 +17,17 @@
  * under the License.
  */
 
-import { Canvas, mount, platform, reduceMotion, Text, View } from 'nsh';
+import {
+  Canvas,
+  colorScheme,
+  effect,
+  signal,
+  mount,
+  platform,
+  reduceMotion,
+  Text,
+  View,
+} from 'nsh';
 import { Button } from 'nsh/base';
 import { Window } from 'nsh/desktop';
 import { TITLE_BAR_HEIGHT, WINDOW_MIN_SIZE } from './chrome';
@@ -27,6 +37,7 @@ import { PluginInstances, renderContribution } from './plugins/RuntimeView';
 import { errorText, renderText } from './text';
 import { tr } from './locale';
 import { installWorkbenchLocaleCatalog } from './localeCatalog';
+import { appIcons, supportsAppIcon } from './appIcons';
 import { initializeAppearance } from './appearance';
 import { initializeComposerToolbar } from './composerToolbar';
 import { initializeSidebarPreferences } from './sidebarPreferences';
@@ -82,7 +93,12 @@ function BrandBootState() {
 function Bootstrap() {
   installWorkbenchLocaleCatalog();
   nativeDesktop();
-  void initializeAppearance();
+  const restored = signal(false);
+  void initializeAppearance().then(() => restored.set(true));
+  if (supportsAppIcon)
+    effect(() => {
+      if (restored()) void appIcons.follow(colorScheme());
+    });
   initializeComposerToolbar();
   initializeSidebarPreferences();
   const plugins = createPlugins();

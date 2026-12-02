@@ -24,7 +24,15 @@ import { Button } from 'nsh/base';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr, type MessageKey } from './locale';
-import { C, composerIconSlot, textTooltip, fontSizes } from './ui';
+import {
+  actionFocusStyle,
+  C,
+  composerIconSlot,
+  quietFocusStyle,
+  quietHoverStyle,
+  textTooltip,
+  fontSizes,
+} from './ui';
 import type { ComposerEditor } from './ComposerEditor';
 import { dictateIntoDraft, speechEndpoint } from './composerDictation';
 
@@ -324,6 +332,14 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
         borderRadius: composerIconSlot.height / 2,
         backgroundColor: name === 'close' ? undefined : name === 'send' ? C.action : C.pressed,
       }}
+      hoverStyle={
+        name === 'send'
+          ? { backgroundColor: C.actionHover }
+          : name === 'close'
+            ? quietHoverStyle()
+            : { backgroundColor: C.raised }
+      }
+      focusStyle={name === 'send' ? actionFocusStyle() : quietFocusStyle()}
     >
       <Icon name={name} color={name === 'send' ? C.onAction : C.secondary} size={15} />
     </Button>

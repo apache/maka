@@ -19,6 +19,7 @@
 
 mod controls;
 use super::capture_budget::{GOAL_ALLOWANCE_CHANGED, QueuedBudget};
+use super::scheduler::Retry;
 use super::*;
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use maka_agent_facts::durable::*;
@@ -28,6 +29,7 @@ use maka_agent_state::{
     queue::{Consume, QueueCommand, QueueEdit},
 };
 use maka_plugin_core::operation::OperationCleanup;
+use tokio::time::Instant;
 
 type AdmissionWaits = FuturesUnordered<BoxFuture<'static, ()>>;
 type AdmissionGuards = (runs::Ordered, Option<tokio::sync::OwnedMutexGuard<()>>);
@@ -92,29 +94,43 @@ impl Owner {
         let mut cause = ReadyCause::CapabilitySourceChanged;
         let mut cold_probe = true;
         let mut authority_due: Option<UnixMillis> = None;
+        let mut retry: Option<Retry> = None;
         loop {
             queue.borrow_and_update();
             runs.borrow_and_update();
             if self.stop.is_cancelled() {
                 return;
             }
+            let first_failure = retry.is_none();
             let at = UnixMillis(now() as i64);
             promote_authority_due(at, &mut authority_due, &mut cause);
+            let mut failed = false;
             match self.reconcile_model_readers(cold_probe).await {
                 Ok(()) => cold_probe = false,
-                Err(_) => tracing::error!(
-                    stage = "model_cleanup_reconciliation_failed",
-                    "Agent model cleanup reconciliation failed"
-                ),
+                Err(_) => {
+                    if first_failure {
+                        tracing::error!(
+                            stage = "model_cleanup_reconciliation_failed",
+                            "Agent model cleanup reconciliation failed"
+                        );
+                    }
+                    failed = true;
+                }
             }
             let mut admission_waits = match self.schedule_ready_at(at, cause).await {
-                Ok(waits) => waits,
+                Ok((waits, wake_failed)) => {
+                    failed |= wake_failed;
+                    waits
+                }
                 Err(error) => {
-                    tracing::error!(
-                        stage = "ready_reconciliation_failed",
-                        %error,
-                        "Agent ready reconciliation failed"
-                    );
+                    if first_failure {
+                        tracing::error!(
+                            stage = "ready_reconciliation_failed",
+                            %error,
+                            "Agent ready reconciliation failed"
+                        );
+                    }
+                    failed = true;
                     AdmissionWaits::new()
                 }
             };
@@ -125,19 +141,30 @@ impl Owner {
                     .await
                 {
                     Ok(due) => authority_due = due,
-                    Err(_) => tracing::error!(
-                        stage = "authority_due_read_failed",
-                        "Agent source-driven due read failed"
-                    ),
+                    Err(_) => {
+                        if first_failure {
+                            tracing::error!(
+                                stage = "authority_due_read_failed",
+                                "Agent source-driven due read failed"
+                            );
+                        }
+                        failed = true;
+                    }
                 }
             }
             let ordinary_due = match self.durable.next_due_after(self.run_owner(), at).await {
                 Ok(due) => due,
                 Err(_) => {
-                    tracing::error!(stage = "due_read_failed", "Agent due read failed");
+                    if first_failure {
+                        tracing::error!(stage = "due_read_failed", "Agent due read failed");
+                    }
+                    failed = true;
                     None
                 }
             };
+            // A failed read must keep the original cause so the retry still sweeps
+            // authority-blocked runs; only a fully successful read resets it.
+            settle_reads(failed, &mut cause, &mut retry, Instant::now());
             let due = ordinary_due.into_iter().chain(authority_due).min();
             let deadline = async {
                 match due {
@@ -150,7 +177,7 @@ impl Owner {
                     None => std::future::pending::<()>().await,
                 }
             };
-            cause = ReadyCause::Ordinary;
+            let retry_at = retry.map(Retry::at);
             tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => return,
@@ -168,6 +195,13 @@ impl Owner {
                         authority_due = None;
                     }
                 },
+                () = async {
+                    if let Some(at) = retry_at {
+                        tokio::time::sleep_until(at).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {},
             }
         }
     }
@@ -176,11 +210,14 @@ impl Owner {
         self: &Arc<Self>,
         at: UnixMillis,
         cause: ReadyCause,
-    ) -> Result<AdmissionWaits, String> {
+    ) -> Result<(AdmissionWaits, bool), String> {
         if let Some(execution) = self.store.checkpoint_execution() {
             execution.check().await.map_err(|e| e.to_string())?;
         }
         let waits = AdmissionWaits::new();
+        // A per-Run wake failure must not abort other Runs, but it does leave a
+        // ready Run without a future deadline, so the caller arms a bounded retry.
+        let mut wake_failed = false;
         let mut sessions = BTreeSet::new();
         let mut after = None;
         loop {
@@ -201,6 +238,7 @@ impl Owner {
                 {
                     if let Err(error) = self.wake_cleanup(entry.run, entry.session_id, task).await {
                         tracing::error!(run = %entry.run, %error, "Original cleanup source could not be scheduled");
+                        wake_failed = true;
                     }
                     continue;
                 }
@@ -221,6 +259,7 @@ impl Owner {
                 // One unreadable Run must not stop admission for every other session.
                 if let Err(error) = self.wake_run(entry.run).await {
                     tracing::error!(run = %entry.run, %error, "Agent Run could not be scheduled");
+                    wake_failed = true;
                 }
             }
         }
@@ -267,7 +306,7 @@ impl Owner {
         }
         // A queue write can wake us before its admission locks are released.
         // Retry on unlock even if there are no further durable changes.
-        Ok(waits)
+        Ok((waits, wake_failed))
     }
 
     pub(super) fn queue_admission(
@@ -980,9 +1019,42 @@ fn promote_authority_due(at: UnixMillis, due: &mut Option<UnixMillis>, cause: &m
     }
 }
 
+fn settle_reads(failed: bool, cause: &mut ReadyCause, retry: &mut Option<Retry>, now: Instant) {
+    if failed {
+        *retry = Some(Retry::after_failure(*retry, now));
+    } else {
+        *retry = None;
+        *cause = ReadyCause::Ordinary;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_reads_keep_cause_and_arm_a_bounded_retry() {
+        let now = Instant::now();
+        let mut cause = ReadyCause::CapabilitySourceChanged;
+        let mut retry = None;
+
+        settle_reads(true, &mut cause, &mut retry, now);
+        assert_eq!(cause, ReadyCause::CapabilitySourceChanged);
+        let first = retry.expect("failed read must arm a retry");
+        assert_eq!(first.at(), now + Duration::from_secs(1));
+
+        settle_reads(true, &mut cause, &mut retry, first.at());
+        assert_eq!(cause, ReadyCause::CapabilitySourceChanged);
+        assert_eq!(
+            retry.expect("repeated failure must back off").at(),
+            first.at() + Duration::from_secs(2)
+        );
+
+        settle_reads(false, &mut cause, &mut retry, now);
+        assert_eq!(cause, ReadyCause::Ordinary);
+        assert!(retry.is_none(), "successful reads must clear the retry");
+    }
+
     #[test]
     fn canonical_authority_due_is_promoted_even_when_root_changes_always_win_select() {
         let mut due = Some(UnixMillis(10));
