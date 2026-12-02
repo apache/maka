@@ -27,6 +27,13 @@ use maka_agent_facts::{
 };
 use rusqlite::{OptionalExtension, params};
 
+/// Native admission supplies either a held quiescence guard or the captured
+/// reason this checkpoint cannot be used for continuation.
+pub enum ContinuationCapture {
+    Eligible(crate::SessionQuiescenceGuard),
+    Ineligible(maka_agent_facts::history_snapshot::ContinuationRejection),
+}
+
 mod archive;
 mod capture;
 pub(crate) mod catalog;
@@ -165,7 +172,7 @@ impl SessionHistory {
         &self,
         request: CaptureRequest,
         guard: maka_event_log::root_store::SessionRevisionGuard,
-        continuation: Option<crate::SessionQuiescenceGuard>,
+        continuation: Option<ContinuationCapture>,
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<Snapshot, StoreError> {
         if guard.session_id() != self.namespace.session || !guard.same_root(&self.data) {
@@ -173,7 +180,7 @@ impl SessionHistory {
                 "source revision guard belongs to another actual Root/session",
             ));
         }
-        if let Some(q) = &continuation
+        if let Some(ContinuationCapture::Eligible(q)) = &continuation
             && (q.owner() != &self.namespace.owner
                 || q.session() != self.namespace.session
                 || !guard.same_root(q.data_writer()))

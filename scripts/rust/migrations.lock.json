@@ -28,7 +28,7 @@
       },
       "platform/event-log/migrations/0072_checkpoint_handoff.sql": {
         "version": 72,
-        "sha384": "468f3ef52787bacff7909063a3b4c2dff9373e07d6c9b1d4a7e4deaade6511132ac93d7cff18d298e8ca7009a7a61b9b"
+        "sha384": "db962147efd735c7f931178c77cffc8fdb55cd35fe7787b9712e6a28bbe29f224756051d5e31fb08c54c77ebfa1067a9"
       },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,

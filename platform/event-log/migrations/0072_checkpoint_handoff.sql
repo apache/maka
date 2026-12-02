@@ -18,6 +18,7 @@
 
 CREATE TABLE checkpoint_handoffs (
     operation TEXT PRIMARY KEY NOT NULL,
+    activation_id TEXT NOT NULL,
     request_json TEXT NOT NULL CHECK(json_valid(request_json)),
     prepared_json TEXT NOT NULL CHECK(json_valid(prepared_json)),
     directory_identity_json TEXT CHECK(directory_identity_json IS NULL OR json_valid(directory_identity_json)),
@@ -25,5 +26,5 @@ CREATE TABLE checkpoint_handoffs (
     CHECK(activated_operation IS NULL OR directory_identity_json IS NOT NULL)
 );
 CREATE UNIQUE INDEX checkpoint_handoffs_activated_generation
-    ON checkpoint_handoffs(json_extract(request_json,'$.grant.activation'))
+    ON checkpoint_handoffs(activation_id)
     WHERE activated_operation IS NOT NULL;

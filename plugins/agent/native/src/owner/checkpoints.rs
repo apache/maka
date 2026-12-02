@@ -375,6 +375,9 @@ fn publication(value: storage::Publication) -> CheckpointPublication {
     };
     CheckpointPublication {
         state,
+        continuation: maka_agent_facts::history_snapshot::Continuation::Unavailable {
+            reason: maka_agent_facts::history_snapshot::ContinuationRejection::NotCertified,
+        },
         cleanup_pending: value.cleanup_pending,
         workspace: None,
     }

@@ -106,7 +106,7 @@ pub(in crate::root_store) async fn configure(
                 "SELECT EXISTS(SELECT 1 FROM session_control WHERE id=?1) OR EXISTS(SELECT 1 FROM session_creations WHERE session_id=?1)",
                 [&grant.binding.source.session], |r| r.get(0))?;
             let activated: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM checkpoint_handoffs WHERE json_extract(request_json,'$.grant.activation')=? AND activated_operation IS NOT NULL)",
+                "SELECT EXISTS(SELECT 1 FROM checkpoint_handoffs WHERE activation_id=? AND activated_operation IS NOT NULL)",
                 [grant.activation.to_string()], |r| r.get(0))?;
             if occupied && !activated {
                 return Err(invalid("handoff target Session lacks a committed activation"));

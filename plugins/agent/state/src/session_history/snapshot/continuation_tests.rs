@@ -17,7 +17,7 @@
  * under the License.
  */
 use super::*;
-use maka_agent_facts::history_snapshot::Continuation;
+use maka_agent_facts::history_snapshot::{Continuation, ContinuationRejection};
 use maka_event_log::{
     root::{RootNamespaces, RootOwner},
     root_store::RootStore,
@@ -27,8 +27,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-#[tokio::test]
-async fn checkpoint_continuation_uses_source_relationships_and_keeps_old_captures_inert() {
+async fn fixture() -> (tempfile::TempDir, RootStore, crate::Store) {
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().to_owned();
     let owner = tokio::task::spawn_blocking(move || {
@@ -53,6 +52,13 @@ async fn checkpoint_continuation_uses_source_relationships_and_keeps_old_capture
         crate::DriverDomain::new(data.clone()).unwrap(),
     )
     .unwrap();
+    (directory, root, state)
+}
+
+#[tokio::test]
+async fn checkpoint_continuation_uses_source_relationships_and_keeps_old_captures_inert() {
+    let (_directory, root, state) = fixture().await;
+    let data = root.data_writer().unwrap();
     let source = root
         .create_session("source", "source", &json!({}), 1)
         .await
@@ -69,13 +75,13 @@ async fn checkpoint_continuation_uses_source_relationships_and_keeps_old_capture
     };
     let captured = history
         .capture_checkpoint_snapshot(
-            request,
+            request.clone(),
             source.revision_guard(&data, record.revision).unwrap(),
-            Some(
+            Some(ContinuationCapture::Eligible(
                 state
                     .quiescence_guard(owner.clone(), "source".into())
                     .unwrap(),
-            ),
+            )),
             CancellationToken::new(),
         )
         .await
@@ -105,16 +111,37 @@ async fn checkpoint_continuation_uses_source_relationships_and_keeps_old_capture
                 cut: history.capture().await.unwrap(),
             },
             source.revision_guard(&data, record.revision).unwrap(),
-            Some(state.quiescence_guard(owner, "source".into()).unwrap()),
+            Some(ContinuationCapture::Eligible(
+                state.quiescence_guard(owner, "source".into()).unwrap(),
+            )),
             CancellationToken::new(),
         )
         .await
         .unwrap();
     assert_eq!(
         dependent.manifest().await.unwrap().continuation,
-        None,
+        Some(Continuation::Unavailable {
+            reason: ContinuationRejection::RelatedSession
+        }),
         "children are absent from the history payload but present in the source authority"
     );
+    let replayed = history
+        .capture_checkpoint_snapshot(
+            request,
+            source.revision_guard(&data, record.revision).unwrap(),
+            Some(ContinuationCapture::Ineligible(
+                ContinuationRejection::RelatedSession,
+            )),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed.manifest().await.unwrap().continuation,
+        Some(Continuation::OrdinaryNativeV1),
+        "replaying a captured snapshot preserves its original eligibility even after a child is created"
+    );
+    drop(replayed);
     drop((source, state, data, history, captured, ordinary, dependent));
     root.close().await.unwrap();
 }
@@ -179,30 +206,8 @@ impl maka_event_log::writeback::Statement for SeedDependency {
     }
 }
 async fn excludes_dependency(case: Dependency) {
-    let directory = tempfile::tempdir().unwrap();
-    let base = directory.path().to_owned();
-    let owner = tokio::task::spawn_blocking(move || {
-        RootOwner::create(
-            &base.join("root"),
-            &RootNamespaces {
-                ownership: base.join("owners"),
-                control: base.join("control"),
-            },
-        )
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    let mut migrations = maka_event_log::ROOT_MIGRATIONS.to_vec();
-    migrations.extend_from_slice(crate::MIGRATIONS);
-    migrations.sort_by_key(|m| m.version);
-    let root = RootStore::open(Arc::new(owner), &migrations).await.unwrap();
+    let (_directory, root, state) = fixture().await;
     let data = root.data_writer().unwrap();
-    let state = crate::Store::new(
-        data.clone(),
-        crate::DriverDomain::new(data.clone()).unwrap(),
-    )
-    .unwrap();
     let source = root
         .create_session("source", "source", &json!({}), 1)
         .await
@@ -227,14 +232,22 @@ async fn excludes_dependency(case: Dependency) {
                 cut: history.capture().await.unwrap(),
             },
             source.revision_guard(&data, record.revision).unwrap(),
-            Some(state.quiescence_guard(owner, "source".into()).unwrap()),
+            Some(ContinuationCapture::Eligible(
+                state.quiescence_guard(owner, "source".into()).unwrap(),
+            )),
             CancellationToken::new(),
         )
         .await
         .unwrap();
     assert_eq!(
         captured.manifest().await.unwrap().continuation,
-        None,
+        Some(Continuation::Unavailable {
+            reason: match case {
+                Dependency::StandaloneCell | Dependency::StandaloneEvent =>
+                    ContinuationRejection::StandaloneCell,
+                _ => ContinuationRejection::RelatedSession,
+            }
+        }),
         "a completed dependency outside the archive must prevent continuation"
     );
     drop((source, state, data, history, captured));
@@ -259,4 +272,117 @@ async fn checkpoint_continuation_rejects_completed_standalone_cell() {
 #[tokio::test]
 async fn checkpoint_continuation_rejects_standalone_cell_history() {
     excludes_dependency(Dependency::StandaloneEvent).await;
+}
+
+#[tokio::test]
+async fn busy_checkpoint_capture_does_not_abort_an_independent_write() {
+    use maka_event_log::{
+        connection::Query,
+        writeback::{Notification, Prepared, Statement},
+    };
+    use std::{future::Future, task::Poll};
+
+    struct QueueInput(String);
+    impl Statement for QueueInput {
+        type Value = ();
+        type Output = ();
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+            c.execute("INSERT INTO agent_queue_items(session,request,message,owner,position,lane,state,entry_json) VALUES('source','pending','pending',?1,1,'normal','pending','{}')", [&self.0])?;
+            Ok(Prepared {
+                value: (),
+                changed: true,
+                notification: Notification::NONE,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &StoreError) -> bool {
+            false
+        }
+    }
+    struct HoldWriter(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
+    impl Query for HoldWriter {
+        type Output = ();
+        fn execute(self, _: &Connection) -> Result<(), StoreError> {
+            self.0.send(()).unwrap();
+            self.1
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            Ok(())
+        }
+    }
+    let (_directory, root, state) = fixture().await;
+    let data = root.data_writer().unwrap();
+    let source = root
+        .create_session("source", "source", &json!({}), 1)
+        .await
+        .unwrap();
+    let revision = source
+        .get::<serde_json::Value>()
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let owner = RunOwner {
+        deployment: Uuid::new_v4(),
+        namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
+    };
+    let history = state.session_history(owner.clone(), "source".into());
+    let request = CaptureRequest {
+        id: SnapshotId::new(),
+        cut: history.capture().await.unwrap(),
+    };
+    data.write(QueueInput(serde_json::to_string(&owner).unwrap()))
+        .await
+        .unwrap();
+    let capture = capture::Capture(
+        history.namespace.clone(),
+        request,
+        Some(source.revision_guard(&data, revision).unwrap()),
+        Some(ContinuationCapture::Eligible(
+            state
+                .quiescence_guard(owner.clone(), "source".into())
+                .unwrap(),
+        )),
+    );
+
+    // Queue both independent writes while the writer is held, so they share a batch.
+    {
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let barrier = data.query_barrier(HoldWriter(entered, resume));
+        tokio::pin!(barrier);
+        std::future::poll_fn(|cx| {
+            assert!(barrier.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        started.await.unwrap();
+        let rejected = data.write(capture);
+        let independent = data.write(SeedDependency {
+            owner: serde_json::to_string(&owner).unwrap(),
+            case: Dependency::RevisionChild,
+        });
+        tokio::pin!(rejected, independent);
+        std::future::poll_fn(|cx| {
+            assert!(rejected.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        std::future::poll_fn(|cx| {
+            assert!(independent.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        release.send(()).unwrap();
+        barrier.await.unwrap();
+        assert!(matches!(rejected.await, Err(StoreError::SessionBusy)));
+        independent
+            .await
+            .expect("a busy Session must not abort another Session's write");
+    }
+    drop((source, history, data, state));
+    root.close().await.unwrap();
 }

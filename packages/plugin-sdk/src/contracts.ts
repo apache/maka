@@ -156,9 +156,6 @@ export const contracts: {
               preparation: {
                 $ref: '#/$defs/RecoveryRef',
               },
-              preparedInput: {
-                $ref: '#/$defs/AgentCheckpointPrepare',
-              },
               title: {
                 type: 'string',
               },
@@ -184,7 +181,6 @@ export const contracts: {
             required: [
               'sessionId',
               'preparation',
-              'preparedInput',
               'title',
               'permissions',
               'backend',
@@ -291,21 +287,6 @@ export const contracts: {
               RecoveryProtocol: {
                 type: 'string',
                 enum: ['journal_v1'],
-              },
-              AgentCheckpointPrepare: {
-                description:
-                  "Prepare exactly the checkpoint selected by the target Host's execution grant.\nNo live Session or execution is created by this operation.",
-                type: 'object',
-                properties: {
-                  sessionId: {
-                    type: 'string',
-                  },
-                  parent: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['sessionId', 'parent'],
               },
               AgentWorkspacePermissions: {
                 type: 'object',
@@ -5206,6 +5187,11 @@ export const contracts: {
                   state: {
                     $ref: '#/$defs/AgentHistoryCheckpointState',
                   },
+                  continuation: {
+                    description:
+                      'Source-certified eligibility of this exact snapshot, not execution authority.',
+                    $ref: '#/$defs/AgentCheckpointContinuation',
+                  },
                   cleanupPending: {
                     description: 'Cleanup failure does not undo a successful publication.',
                     type: 'boolean',
@@ -5222,7 +5208,7 @@ export const contracts: {
                   },
                 },
                 additionalProperties: false,
-                required: ['state', 'cleanupPending'],
+                required: ['state', 'continuation', 'cleanupPending'],
               },
               AgentHistoryCheckpointState: {
                 oneOf: [
@@ -5331,6 +5317,55 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['digest', 'bytes'],
+              },
+              AgentCheckpointContinuation: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'ordinary_native_v1',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'unavailable',
+                      },
+                      reason: {
+                        $ref: '#/$defs/AgentCheckpointContinuationRejection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                ],
+              },
+              AgentCheckpointContinuationRejection: {
+                type: 'string',
+                enum: [
+                  'not_certified',
+                  'unmanaged',
+                  'workspace_omitted',
+                  'bot',
+                  'checklist',
+                  'schedule',
+                  'goal',
+                  'room',
+                  'saved_cell_state',
+                  'loaded_tools',
+                  'standalone_cell',
+                  'related_session',
+                  'archived',
+                  'unsupported_history',
+                  'uncertified_history',
+                ],
               },
               AgentCheckpointWorkspaceNotice: {
                 type: 'object',
@@ -37187,6 +37222,11 @@ export const contracts: {
               state: {
                 $ref: '#/$defs/AgentHistoryCheckpointState',
               },
+              continuation: {
+                description:
+                  'Source-certified eligibility of this exact snapshot, not execution authority.',
+                $ref: '#/$defs/AgentCheckpointContinuation',
+              },
               cleanupPending: {
                 description: 'Cleanup failure does not undo a successful publication.',
                 type: 'boolean',
@@ -37203,7 +37243,7 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['state', 'cleanupPending'],
+            required: ['state', 'continuation', 'cleanupPending'],
             $defs: {
               AgentHistoryCheckpointState: {
                 oneOf: [
@@ -37312,6 +37352,55 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['digest', 'bytes'],
+              },
+              AgentCheckpointContinuation: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'ordinary_native_v1',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'unavailable',
+                      },
+                      reason: {
+                        $ref: '#/$defs/AgentCheckpointContinuationRejection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                ],
+              },
+              AgentCheckpointContinuationRejection: {
+                type: 'string',
+                enum: [
+                  'not_certified',
+                  'unmanaged',
+                  'workspace_omitted',
+                  'bot',
+                  'checklist',
+                  'schedule',
+                  'goal',
+                  'room',
+                  'saved_cell_state',
+                  'loaded_tools',
+                  'standalone_cell',
+                  'related_session',
+                  'archived',
+                  'unsupported_history',
+                  'uncertified_history',
+                ],
               },
               AgentCheckpointWorkspaceNotice: {
                 type: 'object',

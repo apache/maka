@@ -116,6 +116,8 @@ pub struct HistoryCheckpointSession {
 #[schemars(rename = "AgentCheckpointPublication")]
 pub struct CheckpointPublication {
     pub state: HistoryCheckpointState,
+    /// Source-certified eligibility of this exact snapshot, not execution authority.
+    pub continuation: maka_agent_facts::history_snapshot::Continuation,
     /// Cleanup failure does not undo a successful publication.
     pub cleanup_pending: bool,
     pub workspace: Option<CheckpointWorkspaceNotice>,
@@ -415,7 +417,6 @@ pub struct CheckpointPrepared {
 pub struct CheckpointActivate {
     pub session_id: String,
     pub preparation: RecoveryRef,
-    pub prepared_input: CheckpointPrepare,
     pub title: String,
     pub permissions: super::WorkspacePermissions,
     pub backend: super::BackendPreference,

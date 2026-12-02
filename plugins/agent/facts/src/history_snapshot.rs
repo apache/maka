@@ -99,10 +99,32 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<Continuation>,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "AgentCheckpointContinuation")]
 pub enum Continuation {
     OrdinaryNativeV1,
+    Unavailable { reason: ContinuationRejection },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentCheckpointContinuationRejection")]
+pub enum ContinuationRejection {
+    NotCertified,
+    Unmanaged,
+    WorkspaceOmitted,
+    Bot,
+    Checklist,
+    Schedule,
+    Goal,
+    Room,
+    SavedCellState,
+    LoadedTools,
+    StandaloneCell,
+    RelatedSession,
+    Archived,
+    UnsupportedHistory,
+    UncertifiedHistory,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

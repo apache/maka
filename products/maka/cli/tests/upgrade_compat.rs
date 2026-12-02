@@ -693,16 +693,21 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 // treating any existing Session or inspection archive as activated.
                 let mut handoffs = conn
                     .prepare(
-                        "SELECT prepared_json,directory_identity_json FROM checkpoint_handoffs",
+                        "SELECT prepared_json,directory_identity_json,activation_id FROM checkpoint_handoffs",
                     )
                     .unwrap();
                 let rows = handoffs
                     .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
                     })
                     .unwrap();
                 for row in rows {
-                    let (prepared, identity) = row.unwrap();
+                    let (prepared, identity, activation) = row.unwrap();
+                    let _: uuid::Uuid = activation.parse().unwrap();
                     let _: maka_event_log::root_store::handoff::PreparedHandoff =
                         serde_json::from_str(&prepared).unwrap();
                     if let Some(identity) = identity {

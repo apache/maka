@@ -791,6 +791,17 @@ impl Rig {
         )]);
         if model_test {
             endpoints.insert(
+                "checkpoint_receipts".into(),
+                HostEndpoint {
+                    consumer: InstanceId(vec![gateway_key]),
+                    import: "agent".into(),
+                    grant: Grant {
+                        methods: ["checkpointReceipt".into()].into(),
+                        recovery: true,
+                    },
+                },
+            );
+            endpoints.insert(
                 "receipts".into(),
                 HostEndpoint {
                     consumer: InstanceId(vec![gateway_key]),

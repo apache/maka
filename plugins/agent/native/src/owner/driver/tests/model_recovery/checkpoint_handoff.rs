@@ -286,7 +286,55 @@ async fn checkpoint_handoff_rejects_omitted_workspace() {
     assert!(a_cleanup.is_empty(), "{a_cleanup:?}");
     assert!(b_cleanup.is_empty(), "{b_cleanup:?}");
 }
+struct HandoffFixture {
+    provider: maka_mock_ai::MockAiServer,
+    observed: tokio::sync::mpsc::Receiver<maka_mock_ai::TurnHandle>,
+    boot_b: Boot,
+    backend_b: Value,
+    _objects: tempfile::TempDir,
+    repository: Arc<FileRepository>,
+    binding: maka_event_log::checkpoints::repository::Binding,
+    first: maka_event_log::checkpoints::repository::BoundHead,
+    execution_b: Execution,
+    tracked: Arc<ObservedObjects>,
+    session_b: String,
+    expires_at: u64,
+}
+struct PreparedTarget {
+    prepare_input: Value,
+    prepared: Value,
+    restored: PathBuf,
+    activation: Value,
+    original_reads: std::collections::BTreeMap<String, usize>,
+}
 async fn exercise(a: &mut Rig, b: &mut Rig, capture: CaptureCase) -> TestResult<()> {
+    let mut fixture = handoff_fixture(a, b, capture).await?;
+    if matches!(capture, CaptureCase::Checklist | CaptureCase::HistoryOnly) {
+        return rejects_ineligible_source(fixture, b).await;
+    }
+    let prepared = prepare_target(&mut fixture, b).await?;
+    match capture {
+        CaptureCase::Revoked | CaptureCase::Expired => {
+            rejects_invalid_authority(fixture, prepared, b, capture).await
+        }
+        CaptureCase::Complete | CaptureCase::Restricted => {
+            continues_in_target(
+                fixture,
+                prepared,
+                b,
+                matches!(capture, CaptureCase::Restricted),
+            )
+            .await
+        }
+        _ => unreachable!(),
+    }
+}
+
+async fn handoff_fixture(
+    a: &mut Rig,
+    b: &mut Rig,
+    capture: CaptureCase,
+) -> TestResult<HandoffFixture> {
     let checklist = matches!(capture, CaptureCase::Checklist);
     let restricted = matches!(capture, CaptureCase::Restricted);
     let workspace_consistency = if matches!(capture, CaptureCase::HistoryOnly) {
@@ -370,8 +418,27 @@ async fn exercise(a: &mut Rig, b: &mut Rig, capture: CaptureCase) -> TestResult<
         json!({"sessionId":session_a}),
     )
     .await?;
-    let published = call(a.client.as_ref().unwrap(),"agent","publishCheckpoint",json!({"sessionId":session_a,"expectedRevision":null,"confirmedSubtreeDigest":preview["subtreeDigest"],"workspaceConsistency":workspace_consistency})).await?;
+    let publish_input = json!({"sessionId":session_a,"expectedRevision":null,"confirmedSubtreeDigest":preview["subtreeDigest"],"workspaceConsistency":workspace_consistency});
+    let (publication_ref, published) =
+        recorded(a, "publishCheckpoint", publish_input.clone()).await?;
     assert_eq!(published["state"]["kind"], "published", "{published}");
+    let continuation = match capture {
+        CaptureCase::Checklist => json!({"kind":"unavailable", "reason":"checklist"}),
+        CaptureCase::HistoryOnly => json!({"kind":"unavailable", "reason":"workspace_omitted"}),
+        _ => json!({"kind":"ordinary_native_v1"}),
+    };
+    assert_eq!(
+        published["continuation"], continuation,
+        "publication must report source eligibility before the supervisor stops it"
+    );
+    let receipt = call(
+        a.client.as_ref().unwrap(),
+        "checkpoint_receipts",
+        "checkpointReceipt",
+        json!({"reference":publication_ref,"input":publish_input}),
+    )
+    .await?;
+    assert_eq!(receipt["publication"]["continuation"], continuation);
     let first = repository
         .read_head(binding.identity.clone())
         .await?
@@ -430,35 +497,73 @@ async fn exercise(a: &mut Rig, b: &mut Rig, capture: CaptureCase) -> TestResult<
         reads: Default::default(),
     });
     managed_with_objects(b, &boot_b, &repository, &execution_b, tracked.clone()).await?;
+    Ok(HandoffFixture {
+        provider,
+        observed,
+        boot_b,
+        backend_b,
+        _objects: objects,
+        repository,
+        binding,
+        first,
+        execution_b,
+        tracked,
+        session_b,
+        expires_at,
+    })
+}
+
+async fn rejects_ineligible_source(fixture: HandoffFixture, b: &Rig) -> TestResult<()> {
+    let HandoffFixture {
+        provider,
+        mut observed,
+        session_b,
+        _objects,
+        ..
+    } = fixture;
     let prepare_input =
         json!({"sessionId":session_b,"parent":b.directory.path().join("workspace")});
-    if matches!(capture, CaptureCase::Checklist | CaptureCase::HistoryOnly) {
-        let error = call(
-            b.client.as_ref().unwrap(),
-            "agent",
-            "prepareCheckpoint",
-            prepare_input,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("source_not_independently_resumable"),
-            "{error}"
-        );
-        assert!(
-            b.store
-                .as_ref()
-                .unwrap()
-                .get_session::<Value>(&session_b)
-                .await?
-                .is_none()
-        );
-        assert!(observed.try_recv().is_err());
-        provider.shutdown().await;
-        return Ok(());
-    }
+    let error = call(
+        b.client.as_ref().unwrap(),
+        "agent",
+        "prepareCheckpoint",
+        prepare_input,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("source_not_independently_resumable"),
+        "{error}"
+    );
+    assert!(
+        b.store
+            .as_ref()
+            .unwrap()
+            .get_session::<Value>(&session_b)
+            .await?
+            .is_none()
+    );
+    assert!(observed.try_recv().is_err());
+    provider.shutdown().await;
+    Ok(())
+}
+
+async fn prepare_target(fixture: &mut HandoffFixture, b: &mut Rig) -> TestResult<PreparedTarget> {
+    let HandoffFixture {
+        tracked,
+        first,
+        observed,
+        session_b,
+        boot_b,
+        repository,
+        execution_b,
+        backend_b,
+        ..
+    } = fixture;
+    let prepare_input =
+        json!({"sessionId":session_b,"parent":b.directory.path().join("workspace")});
     let (preparation, prepared) = recorded(b, "prepareCheckpoint", prepare_input.clone()).await?;
     assert_eq!(
         tracked.reads(&first.head.manifest),
@@ -475,7 +580,7 @@ async fn exercise(a: &mut Rig, b: &mut Rig, capture: CaptureCase) -> TestResult<
         b.store
             .as_ref()
             .unwrap()
-            .get_session::<Value>(&session_b)
+            .get_session::<Value>(session_b)
             .await?
             .is_none()
     );
@@ -492,44 +597,102 @@ async fn exercise(a: &mut Rig, b: &mut Rig, capture: CaptureCase) -> TestResult<
     assert!(observed.try_recv().is_err());
     // Restart after files are ready but before any Session/admission is installed.
     detach(b).await?;
-    managed_with_objects(b, &boot_b, &repository, &execution_b, tracked.clone()).await?;
-    let mut activation = json!({"sessionId":session_b,"preparation":preparation,"preparedInput":prepare_input,"title":"Continued","permissions":{"access":"read_only","requestPermissions":false},"backend":backend_b,"tools":[],"acceptExternalWritersRisk":true});
-    if matches!(capture, CaptureCase::Revoked | CaptureCase::Expired) {
-        if matches!(capture, CaptureCase::Revoked) {
-            repository
-                .revoke(Arc::new(execution_b.grant().clone()))
-                .await?;
-        } else {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis() as u64;
-            tokio::time::sleep(Duration::from_millis(expires_at.saturating_sub(now) + 1)).await;
-        }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while execution_b.check().await.is_ok() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        for (method, input) in [
-            ("prepareCheckpoint", prepare_input),
-            ("activateCheckpoint", activation),
-        ] {
-            assert!(
-                call(b.client.as_ref().unwrap(), "agent", method, input)
-                    .await
-                    .is_err(),
-                "{method} accepted an invalid grant"
-            );
-        }
-        assert_eq!(
-            repository.read_head(binding.identity.clone()).await?,
-            Some(first)
-        );
-        assert!(observed.try_recv().is_err());
-        provider.shutdown().await;
-        return Ok(());
+    managed_with_objects(b, boot_b, repository, execution_b, tracked.clone()).await?;
+    let activation = json!({"sessionId":session_b,"preparation":preparation,"title":"Continued","permissions":{"access":"read_only","requestPermissions":false},"backend":backend_b,"tools":[],"acceptExternalWritersRisk":true});
+    Ok(PreparedTarget {
+        prepare_input,
+        prepared,
+        restored,
+        activation,
+        original_reads,
+    })
+}
+
+async fn rejects_invalid_authority(
+    fixture: HandoffFixture,
+    prepared: PreparedTarget,
+    b: &Rig,
+    capture: CaptureCase,
+) -> TestResult<()> {
+    let HandoffFixture {
+        provider,
+        mut observed,
+        repository,
+        binding,
+        first,
+        execution_b,
+        expires_at,
+        _objects,
+        ..
+    } = fixture;
+    let PreparedTarget {
+        prepare_input,
+        activation,
+        ..
+    } = prepared;
+    if matches!(capture, CaptureCase::Revoked) {
+        repository
+            .revoke(Arc::new(execution_b.grant().clone()))
+            .await?;
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as u64;
+        tokio::time::sleep(Duration::from_millis(expires_at.saturating_sub(now) + 1)).await;
     }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while execution_b.check().await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    for (method, input) in [
+        ("prepareCheckpoint", prepare_input),
+        ("activateCheckpoint", activation),
+    ] {
+        assert!(
+            call(b.client.as_ref().unwrap(), "agent", method, input)
+                .await
+                .is_err(),
+            "{method} accepted an invalid grant"
+        );
+    }
+    assert_eq!(
+        repository.read_head(binding.identity.clone()).await?,
+        Some(first)
+    );
+    assert!(observed.try_recv().is_err());
+    provider.shutdown().await;
+    Ok(())
+}
+
+async fn continues_in_target(
+    fixture: HandoffFixture,
+    prepared: PreparedTarget,
+    b: &mut Rig,
+    restricted: bool,
+) -> TestResult<()> {
+    let HandoffFixture {
+        provider,
+        mut observed,
+        repository,
+        binding,
+        first,
+        execution_b,
+        tracked,
+        session_b,
+        boot_b,
+        backend_b,
+        _objects,
+        ..
+    } = fixture;
+    let PreparedTarget {
+        prepared,
+        restored,
+        mut activation,
+        original_reads,
+        ..
+    } = prepared;
     if restricted {
         for access in ["workspace_write", "danger_full_access"] {
             let mut excessive = activation.clone();
@@ -558,62 +721,25 @@ async fn exercise(a: &mut Rig, b: &mut Rig, capture: CaptureCase) -> TestResult<
             );
         }
     }
-    for name in ["NotInstalled", "todo_read", "CreateGoal", "ScheduledTask"] {
-        let mut invalid = activation.clone();
-        invalid["tools"] = json!([name]);
-        let error = call(
-            b.client.as_ref().unwrap(),
-            "agent",
-            "activateCheckpoint",
-            invalid,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("agent_checkpoint_tools_unavailable"),
-            "{name}: {error}"
-        );
-    }
-    let mut invalid_title = activation.clone();
-    invalid_title["title"] = json!("\n");
-    let error = call(
-        b.client.as_ref().unwrap(),
-        "agent",
-        "activateCheckpoint",
-        invalid_title,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        error.to_string().contains("agent_checkpoint_title_invalid"),
-        "{error}"
-    );
-    let mut fabricated = activation.clone();
-    fabricated["preparation"]["operation"] = json!(Uuid::new_v4());
+    rejects_invalid_activation_configuration(b, &activation).await?;
+    let replaced = restored.with_extension("original");
+    std::fs::rename(&restored, &replaced)?;
+    std::fs::create_dir(&restored)?;
+    std::fs::write(restored.join("answer.txt"), "checkpoint r1")?;
     assert!(
         call(
             b.client.as_ref().unwrap(),
             "agent",
             "activateCheckpoint",
-            fabricated
+            activation.clone()
         )
         .await
-        .is_err()
+        .is_err(),
+        "an identical-content replacement directory must not become the prepared workspace"
     );
-    let mut invalid = activation.clone();
-    invalid["backend"]["connectionId"] = json!(Uuid::new_v4());
-    assert!(
-        call(
-            b.client.as_ref().unwrap(),
-            "agent",
-            "activateCheckpoint",
-            invalid
-        )
-        .await
-        .is_err()
-    );
+    std::fs::remove_file(restored.join("answer.txt"))?;
+    std::fs::remove_dir(&restored)?;
+    std::fs::rename(replaced, &restored)?;
     std::fs::write(
         restored.join("answer.txt"),
         "target edited before activation",
@@ -750,5 +876,68 @@ async fn exercise(a: &mut Rig, b: &mut Rig, capture: CaptureCase) -> TestResult<
     };
     assert_eq!(serde_json::to_value(replayed)?, activated);
     provider.shutdown().await;
+    Ok(())
+}
+
+async fn rejects_invalid_activation_configuration(
+    target: &Rig,
+    activation: &Value,
+) -> TestResult<()> {
+    for name in ["NotInstalled", "todo_read", "CreateGoal", "ScheduledTask"] {
+        let mut invalid = activation.clone();
+        invalid["tools"] = json!([name]);
+        let error = call(
+            target.client.as_ref().unwrap(),
+            "agent",
+            "activateCheckpoint",
+            invalid,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("agent_checkpoint_tools_unavailable"),
+            "{name}: {error}"
+        );
+    }
+    let mut invalid_title = activation.clone();
+    invalid_title["title"] = json!("\n");
+    let error = call(
+        target.client.as_ref().unwrap(),
+        "agent",
+        "activateCheckpoint",
+        invalid_title,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("agent_checkpoint_title_invalid"),
+        "{error}"
+    );
+    let mut fabricated = activation.clone();
+    fabricated["preparation"]["operation"] = json!(Uuid::new_v4());
+    assert!(
+        call(
+            target.client.as_ref().unwrap(),
+            "agent",
+            "activateCheckpoint",
+            fabricated
+        )
+        .await
+        .is_err()
+    );
+    let mut invalid = activation.clone();
+    invalid["backend"]["connectionId"] = json!(Uuid::new_v4());
+    assert!(
+        call(
+            target.client.as_ref().unwrap(),
+            "agent",
+            "activateCheckpoint",
+            invalid
+        )
+        .await
+        .is_err()
+    );
     Ok(())
 }

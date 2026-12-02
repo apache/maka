@@ -20,49 +20,6 @@
 // Generated from Rust runtime schemas. Run npm run schema:generate -w @maka-agent/plugin-sdk.
 import type * as Runtime from './runtime.js';
 
-/**
- * Hierarchical, stable source keys. Display aliases never become data identities.
- */
-export type AgentActivateCheckpointInput_InstanceId = string[];
-export type AgentActivateCheckpointInput_Transport = 'local' | 'remote';
-export type AgentActivateCheckpointInput_RecoveryProtocol = 'journal_v1';
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
-export type AgentActivateCheckpointInput_AgentWorkspaceAccess =
-  | 'read_only'
-  | 'workspace_write'
-  | 'danger_full_access';
-/**
- * The next turn's choice, independent of an already admitted execution.
- * Model revisions are resolved afresh; preferences never grant execution authority.
- */
-export type AgentActivateCheckpointInput_AgentBackendPreference =
-  | {
-      kind: 'model';
-      connectionId: string;
-      modelId: string;
-      serviceTier?: string | null;
-      thinkingLevel?: AgentActivateCheckpointInput_ThinkingLevel | null;
-    }
-  | {
-      kind: 'executor';
-      selection: AgentActivateCheckpointInput_AgentExecutorSelection;
-    };
-export type AgentActivateCheckpointInput_ThinkingLevel =
-  | 'off'
-  | 'minimal'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max'
-  | 'ultra';
-/**
- * Runtime-native effort, not a Host model's closed reasoning enum.
- */
-export type AgentActivateCheckpointInput_ExecutorEffort = string;
 export type AgentChangeMemoryInput_MemoryScope =
   | {
       kind: 'personal';
@@ -217,6 +174,30 @@ export type AgentCheckpointReceiptOutput_AgentHistoryCheckpointState =
   | {
       kind: 'unavailable';
     };
+export type AgentCheckpointReceiptOutput_AgentCheckpointContinuation =
+  | {
+      kind: 'ordinary_native_v1';
+    }
+  | {
+      kind: 'unavailable';
+      reason: AgentCheckpointReceiptOutput_AgentCheckpointContinuationRejection;
+    };
+export type AgentCheckpointReceiptOutput_AgentCheckpointContinuationRejection =
+  | 'not_certified'
+  | 'unmanaged'
+  | 'workspace_omitted'
+  | 'bot'
+  | 'checklist'
+  | 'schedule'
+  | 'goal'
+  | 'room'
+  | 'saved_cell_state'
+  | 'loaded_tools'
+  | 'standalone_cell'
+  | 'related_session'
+  | 'archived'
+  | 'unsupported_history'
+  | 'uncertified_history';
 export type AgentCheckpointReceiptOutput_AgentCheckpointWorkspaceConsistency =
   | 'caller_confirmed_quiescent'
   | 'unverified';
@@ -1121,6 +1102,30 @@ export type AgentPublishCheckpointOutput_AgentHistoryCheckpointState =
   | {
       kind: 'unavailable';
     };
+export type AgentPublishCheckpointOutput_AgentCheckpointContinuation =
+  | {
+      kind: 'ordinary_native_v1';
+    }
+  | {
+      kind: 'unavailable';
+      reason: AgentPublishCheckpointOutput_AgentCheckpointContinuationRejection;
+    };
+export type AgentPublishCheckpointOutput_AgentCheckpointContinuationRejection =
+  | 'not_certified'
+  | 'unmanaged'
+  | 'workspace_omitted'
+  | 'bot'
+  | 'checklist'
+  | 'schedule'
+  | 'goal'
+  | 'room'
+  | 'saved_cell_state'
+  | 'loaded_tools'
+  | 'standalone_cell'
+  | 'related_session'
+  | 'archived'
+  | 'unsupported_history'
+  | 'uncertified_history';
 export type AgentPublishCheckpointOutput_AgentCheckpointWorkspaceConsistency =
   | 'caller_confirmed_quiescent'
   | 'unverified';
@@ -3089,11 +3094,10 @@ export interface ServiceMethods {
       mode: 'mutation';
       input: {
         sessionId: string;
-        preparation: AgentActivateCheckpointInput_RecoveryRef;
-        preparedInput: AgentActivateCheckpointInput_AgentCheckpointPrepare;
+        preparation: Runtime.RecoveryRef;
         title: string;
-        permissions: AgentActivateCheckpointInput_AgentWorkspacePermissions;
-        backend: AgentActivateCheckpointInput_AgentBackendPreference;
+        permissions: Runtime.AgentWorkspacePermissions;
+        backend: Runtime.AgentBackendPreference;
         /**
          * Explicit target capabilities; source tool bindings and credentials are never adopted.
          */
@@ -4359,6 +4363,10 @@ export interface ServiceMethods {
       };
       output: {
         state: AgentPublishCheckpointOutput_AgentHistoryCheckpointState;
+        /**
+         * Source-certified eligibility of this exact snapshot, not execution authority.
+         */
+        continuation: AgentPublishCheckpointOutput_AgentCheckpointContinuation;
         /**
          * Cleanup failure does not undo a successful publication.
          */
@@ -5993,55 +6001,6 @@ export interface ServiceMethods {
     };
   };
 }
-export interface AgentActivateCheckpointInput_RecoveryRef {
-  source: AgentActivateCheckpointInput_DeploymentRef;
-  namespace: AgentActivateCheckpointInput_InstanceId;
-  export: string;
-  method: string;
-  operation: string;
-  fingerprint: string;
-  contract: AgentActivateCheckpointInput_RecoveryContract;
-  recovery: AgentActivateCheckpointInput_RecoveryProtocol;
-}
-export interface AgentActivateCheckpointInput_DeploymentRef {
-  stateDomain: string;
-  deployment: string;
-  revision: number;
-}
-/**
- * Contract identity for a journal lookup. The original request retains the
- * complete contract; a receipt carries only its digest.
- */
-export interface AgentActivateCheckpointInput_RecoveryContract {
-  name: string;
-  version: number;
-  transport: AgentActivateCheckpointInput_Transport;
-  digest: string;
-}
-/**
- * Prepare exactly the checkpoint selected by the target Host's execution grant.
- * No live Session or execution is created by this operation.
- */
-export interface AgentActivateCheckpointInput_AgentCheckpointPrepare {
-  sessionId: string;
-  parent: string;
-}
-export interface AgentActivateCheckpointInput_AgentWorkspacePermissions {
-  access: AgentActivateCheckpointInput_AgentWorkspaceAccess;
-  requestPermissions: boolean;
-}
-export interface AgentActivateCheckpointInput_AgentExecutorSelection {
-  executor: string;
-  settings: AgentActivateCheckpointInput_ExecutorSettings;
-}
-/**
- * Executor-owned model selection, independent of Host model connections.
- */
-export interface AgentActivateCheckpointInput_ExecutorSettings {
-  model?: string | null;
-  thinkingLevel?: AgentActivateCheckpointInput_ExecutorEffort | null;
-  runtime?: string | null;
-}
 /**
  * Most recent discovery association added after a Bot message was published.
  */
@@ -6188,6 +6147,10 @@ export interface AgentCheckpointReceiptOutput_RecoveryContract {
 }
 export interface AgentCheckpointReceiptOutput_AgentCheckpointPublication {
   state: AgentCheckpointReceiptOutput_AgentHistoryCheckpointState;
+  /**
+   * Source-certified eligibility of this exact snapshot, not execution authority.
+   */
+  continuation: AgentCheckpointReceiptOutput_AgentCheckpointContinuation;
   /**
    * Cleanup failure does not undo a successful publication.
    */

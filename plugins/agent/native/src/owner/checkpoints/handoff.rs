@@ -20,18 +20,19 @@
 //! Planned continuation in a fresh Root. Imported history remains inert until
 //! explicit target configuration is atomically installed, and never resumes an old Run.
 use super::*;
-fn diagnostic(error: impl std::fmt::Display) -> String {
-    error.to_string()
-}
 use maka_agent_facts::{
     durable::UnixMillis,
     history_snapshot::{Continuation, Origin},
 };
 use maka_agent_state::session_history::snapshot::{Adoption, Snapshot};
 use maka_event_log::{
-    root_store::{WorkspaceFence, handoff},
+    root_store::{RootWorkspace, WorkspaceFence, handoff},
     writeback::{Prepared, Statement},
 };
+
+fn diagnostic(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
 
 impl Owner {
     fn handoff_operation(
@@ -61,17 +62,21 @@ impl Owner {
         Ok(())
     }
 
-    async fn prepare_handoff(
+    async fn handoff_parent(
         &self,
-        input: &CheckpointPrepare,
-        operation: &RecoveryRef,
-        scope: &Scope,
-    ) -> Result<(handoff::PreparedHandoff, Arc<WorkspaceFence>, Snapshot), String> {
-        self.handoff_operation(&input.session_id, operation, "prepareCheckpoint")?;
+        path: &str,
+    ) -> Result<
+        (
+            RootWorkspace,
+            std::path::PathBuf,
+            maka_sandbox::workspace::DirectoryIdentity,
+        ),
+        String,
+    > {
         let root = self.store.owned_root().map_err(diagnostic)?;
         let parent = workspace::observed(
             self.workspace_roots.clone(),
-            &input.parent,
+            path,
             self.home.as_deref(),
             root.canonical_path().to_owned(),
         )
@@ -92,6 +97,17 @@ impl Owner {
         .map_err(diagnostic)?
         .map_err(diagnostic)?;
         let parent = self.store.workspace(directory).await.map_err(diagnostic)?;
+        Ok((parent, path, parent_identity))
+    }
+
+    async fn prepare_handoff(
+        &self,
+        input: &CheckpointPrepare,
+        operation: &RecoveryRef,
+        scope: &Scope,
+    ) -> Result<(handoff::PreparedHandoff, Arc<WorkspaceFence>, Snapshot), String> {
+        self.handoff_operation(&input.session_id, operation, "prepareCheckpoint")?;
+        let (parent, path, parent_identity) = self.handoff_parent(&input.parent).await?;
         let request = handoff::Prepare {
             operation: operation.operation,
             fingerprint: hex::encode(Sha256::digest(
@@ -130,6 +146,20 @@ impl Owner {
                 .await
                 .map_err(diagnostic)?,
         };
+        self.validate_handoff_history(&source, &manifest).await?;
+        let (prepared, fence) = self
+            .store
+            .prepare_checkpoint_handoff(request, &parent, start)
+            .await
+            .map_err(diagnostic)?;
+        Ok((prepared, Arc::new(fence), source))
+    }
+
+    async fn validate_handoff_history(
+        &self,
+        source: &Snapshot,
+        manifest: &maka_event_log::checkpoints::Manifest,
+    ) -> Result<(), String> {
         let captured = source.manifest().await.map_err(diagnostic)?;
         let eligible = matches!(&captured.origin, Origin::Canonical { cut }
             if cut.session == manifest.session_id
@@ -141,9 +171,50 @@ impl Owner {
         {
             return Err("agent_checkpoint_source_not_independently_resumable".into());
         }
+        Ok(())
+    }
+
+    async fn prepared_handoff(
+        &self,
+        session: &str,
+        operation: &RecoveryRef,
+        scope: &Scope,
+    ) -> Result<(handoff::PreparedHandoff, Arc<WorkspaceFence>, Snapshot), String> {
+        let preparation = self
+            .store
+            .checkpoint_handoff_preparation(
+                operation.operation,
+                hex::encode(Sha256::digest(
+                    serde_json::to_vec(operation).map_err(diagnostic)?,
+                )),
+            )
+            .await
+            .map_err(diagnostic)?;
+        let (parent, _, _) = self
+            .handoff_parent(
+                preparation
+                    .parent()
+                    .to_str()
+                    .ok_or("agent_directory_unavailable")?,
+            )
+            .await?;
+        let history = self
+            .checkpoint_state()?
+            .session_history(self.run_owner(), session.to_owned());
+        let source = history
+            .imported_snapshot(
+                operation.operation,
+                &preparation.manifest().history,
+                scope.cancellation.child_token(),
+            )
+            .await
+            .map_err(diagnostic)?
+            .ok_or("agent_checkpoint_prepared_history_unavailable")?;
+        self.validate_handoff_history(&source, preparation.manifest())
+            .await?;
         let (prepared, fence) = self
             .store
-            .prepare_checkpoint_handoff(request, &parent, start)
+            .verify_checkpoint_handoff(&parent, preparation)
             .await
             .map_err(diagnostic)?;
         Ok((prepared, Arc::new(fence), source))
@@ -182,6 +253,62 @@ impl Owner {
         .await
     }
 
+    async fn activation_replay(
+        &self,
+        operation: &RecoveryRef,
+    ) -> Result<Option<CheckpointActivated>, String> {
+        // Host completion is authoritative even after later turns changed the workspace.
+        if let Some(observed) = self
+            .store
+            .operation(operation)
+            .map_err(diagnostic)?
+            .operation_observation()
+            .await
+            .map_err(diagnostic)?
+        {
+            use maka_plugin_core::operation::{OperationOutcome, OperationResult};
+            match observed.outcome {
+                OperationOutcome::Returned {
+                    result: OperationResult::Success { value },
+                } => {
+                    return Ok(Some(serde_json::from_value(value).map_err(diagnostic)?));
+                }
+                OperationOutcome::Unresolved => {}
+                _ => return Err("agent_checkpoint_activation_outcome_unavailable".into()),
+            }
+        }
+        Ok(None)
+    }
+
+    async fn handoff_receipt(
+        &self,
+        input: &CheckpointActivate,
+    ) -> Result<CheckpointPrepared, String> {
+        self.handoff_operation(&input.session_id, &input.preparation, "prepareCheckpoint")?;
+        let preparation = self
+            .store
+            .operation(&input.preparation)
+            .map_err(diagnostic)?
+            .operation_observation()
+            .await
+            .map_err(diagnostic)?
+            .ok_or("agent_checkpoint_preparation_not_committed")?;
+        use maka_plugin_core::operation::{OperationOutcome, OperationResult};
+        let OperationOutcome::Returned {
+            result: OperationResult::Success { value },
+        } = preparation.outcome
+        else {
+            return Err("agent_checkpoint_preparation_not_committed".into());
+        };
+        let receipt: CheckpointPrepared = serde_json::from_value(value).map_err(diagnostic)?;
+        if receipt.operation != input.preparation.operation
+            || receipt.session_id != input.session_id
+        {
+            return Err("agent_checkpoint_preparation_mismatch".into());
+        }
+        Ok(receipt)
+    }
+
     pub async fn activate_checkpoint(
         self: &Arc<Self>,
         input: CheckpointActivate,
@@ -193,60 +320,13 @@ impl Owner {
         self.resource_work(scope, move |owner, scope| {
             Box::pin(async move {
                 owner.handoff_operation(&input.session_id, &operation, "activateCheckpoint")?;
-                // Host completion is authoritative even after later turns changed the workspace.
-                if let Some(observed) = owner
-                    .store
-                    .operation(&operation)
-                    .map_err(diagnostic)?
-                    .operation_observation()
-                    .await
-                    .map_err(diagnostic)?
-                {
-                    use maka_plugin_core::operation::{OperationOutcome, OperationResult};
-                    match observed.outcome {
-                        OperationOutcome::Returned {
-                            result: OperationResult::Success { value },
-                        } => {
-                            return Ok(NativeMutation::Returned(
-                                serde_json::from_value(value).map_err(diagnostic)?,
-                            ));
-                        }
-                        OperationOutcome::Unresolved => {}
-                        _ => return Err("agent_checkpoint_activation_outcome_unavailable".into()),
-                    }
+                if let Some(reply) = owner.activation_replay(&operation).await? {
+                    return Ok(NativeMutation::Returned(reply));
                 }
-                if input.session_id != input.prepared_input.session_id
-                    || !input.accept_external_writers_risk
-                {
+                if !input.accept_external_writers_risk {
                     return Err("agent_checkpoint_activation_configuration_invalid".into());
                 }
-                owner.handoff_operation(
-                    &input.session_id,
-                    &input.preparation,
-                    "prepareCheckpoint",
-                )?;
-                let preparation = owner
-                    .store
-                    .operation(&input.preparation)
-                    .map_err(diagnostic)?
-                    .operation_observation()
-                    .await
-                    .map_err(diagnostic)?
-                    .ok_or("agent_checkpoint_preparation_not_committed")?;
-                use maka_plugin_core::operation::{OperationOutcome, OperationResult};
-                let OperationOutcome::Returned {
-                    result: OperationResult::Success { value },
-                } = preparation.outcome
-                else {
-                    return Err("agent_checkpoint_preparation_not_committed".into());
-                };
-                let receipt: CheckpointPrepared =
-                    serde_json::from_value(value).map_err(diagnostic)?;
-                if receipt.operation != input.preparation.operation
-                    || receipt.session_id != input.session_id
-                {
-                    return Err("agent_checkpoint_preparation_mismatch".into());
-                }
+                let receipt = owner.handoff_receipt(&input).await?;
                 if metadata_rejection(&input.title, &[]).is_some() {
                     return Err("agent_checkpoint_title_invalid".into());
                 }
@@ -278,7 +358,7 @@ impl Owner {
                         .map_err(|_| "agent_checkpoint_busy")?,
                 );
                 let (prepared, fence, source) = owner
-                    .prepare_handoff(&input.prepared_input, &input.preparation, &scope)
+                    .prepared_handoff(&input.session_id, &input.preparation, &scope)
                     .await?;
                 if receipt.head.revision != prepared.head.revision.0
                     || receipt.logical_session_id != grant.binding.identity.session
@@ -351,7 +431,13 @@ impl Owner {
                     return Err("agent_checkpoint_permissions_exceed_grant".into());
                 }
                 let (spec, contents) = owner
-                    .history_source_spec(&input.session_id, &resolved, &source, &operation, &scope)
+                    .history_source_spec_with_sandbox(
+                        &input.session_id,
+                        &resolved,
+                        &source,
+                        &operation,
+                        requested,
+                    )
                     .await?;
                 let history = owner
                     .checkpoint_state()?
@@ -475,7 +561,7 @@ where
             return Err(StoreError::ConnectionClosed);
         }
         let written = self.statement.execute(c)?;
-        self.activation_record.execute(c)?;
+        let activated = self.activation_record.execute(c)?;
         let record = self.planned.record(written.value.0.clone())?;
         let session = crate::service::summary_for(&self.source, record)
             .map_err(StoreError::InvalidTransition)?;
@@ -488,7 +574,7 @@ where
                 },
                 inner: written.value,
             },
-            changed: written.changed,
+            changed: written.changed || activated.changed,
             notification: written.notification,
         })
     }
