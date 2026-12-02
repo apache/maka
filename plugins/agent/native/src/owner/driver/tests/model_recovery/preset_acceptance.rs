@@ -308,6 +308,132 @@ async fn interrupted_provider_search_continues_without_replaying_the_call() -> T
     }
 }
 
+#[tokio::test]
+async fn shutdown_cancellation_with_persisted_part_uses_prefix_recovery() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let mut provider = Provider::start().await?;
+    let base = rig.directory.path().to_path_buf();
+    let mut boot = bootstrap_deployment(&base, provider.server.base_url(), false, |_| {}).await?;
+    boot.replay = true;
+    attach(&mut rig, &boot).await?;
+    let client = rig.client.as_ref().unwrap();
+    let model = model(client, &boot.base_url, false).await?;
+    let session = create(client, &base, &model, None).await?;
+    let session_id = session["id"].as_str().unwrap().to_owned();
+    let sent = call(
+        client,
+        "agent",
+        "send",
+        json!({"sessionId":session_id,"message":"Keep the accepted prefix."}),
+    )
+    .await?;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+
+    let (_request, turn) = match provider.next().await {
+        Ok(turn) => turn,
+        Err(error) => panic!("initial model request: {error}"),
+    };
+    turn.set_response_id("shutdown-response");
+    assert!(turn.delta("PROBE_TEXT_PART before shutdown.").await);
+    assert!(turn.flush_item().await);
+    assert!(
+        turn.raw_json(json!({
+            "type":"response.output_item.added",
+            "item":{"type":"function_call","id":"fc_shutdown","call_id":"call_shutdown","name":"Shell","arguments":""}
+        }))
+        .await
+    );
+    assert!(
+        turn.raw_json(json!({
+            "type":"response.function_call_arguments.delta",
+            "item_id":"fc_shutdown",
+            "delta":"{\"command\":\"true"
+        }))
+        .await
+    );
+
+    let owner = rig.captured.lock().unwrap().clone().unwrap();
+    let observed = call(
+        client,
+        "agent",
+        "work",
+        json!({"sessionId":session_id,"target":{"kind":"message","messageId":sent["messageId"]}}),
+    )
+    .await?;
+    let run = serde_json::from_value(observed["execution"]["runId"].clone())?;
+    let attempt = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let view = owner.durable.frontier(run).await?;
+            if let Some(attempt) = view
+                .current_attempt
+                .filter(|attempt| view.attempts[attempt].observed == 1)
+            {
+                break Ok::<_, Box<dyn Error + Send + Sync>>(attempt);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+
+    drop(owner);
+    let cleanup = rig.finish().await;
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    turn.wait_closed().await;
+
+    rig.client = None;
+    rig.host = None;
+    rig.store = None;
+    rig.captured.lock().unwrap().take();
+    rig.stop_serving = CancellationToken::new();
+    attach(&mut rig, &boot).await?;
+
+    tokio::time::pause();
+    let restarted = rig.captured.lock().unwrap().clone().unwrap();
+    let mut recovery_polls = 0;
+    loop {
+        let view = restarted.durable.frontier(run).await?;
+        let original = restarted.durable.model_attempt(run, attempt).await?;
+        if let Some(recovery) = &original.recovery {
+            assert!(
+                matches!(
+                    recovery,
+                    maka_agent_facts::durable::AttemptRecovery::ProjectPrefixSafe { .. }
+                ),
+                "shutdown-interrupted attempt recovery: {recovery:?}"
+            );
+            break;
+        }
+        recovery_polls += 1;
+        assert!(
+            recovery_polls < 500,
+            "recovery missing after restart: terminal={:?} attempt={original:?}",
+            view.terminal
+        );
+        assert!(
+            view.terminal.is_none(),
+            "Run ended before recovery: {view:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+
+    let (_request, continuation) = match provider.next().await {
+        Ok(turn) => turn,
+        Err(error) => panic!("continuation model request: {error}"),
+    };
+    continuation.reply_text("Recovered after shutdown.");
+    quiescent_message(
+        rig.client.as_ref().unwrap(),
+        &session_id,
+        &sent["messageId"],
+    )
+    .await?;
+    provider.server.shutdown().await;
+    let cleanup = rig.finish().await;
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    Ok(())
+}
+
 #[test]
 fn truncated_cell_image_terminates_the_run() -> TestResult<()> {
     tokio::runtime::Builder::new_multi_thread()
