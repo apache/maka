@@ -111,10 +111,12 @@ const commentStyles = {
  */
 const coveredExtensions = new Map([
   ['.astro', ['astro']],
+  ['.c', ['block']],
   ['.cjs', ['block']],
   ['.css', ['block']],
   ['.ftl', ['hash']],
   ['.html', ['html']],
+  ['.h', ['block']],
   ['.js', ['block']],
   ['.jsonc', ['slash']],
   ['.md', ['html']],
