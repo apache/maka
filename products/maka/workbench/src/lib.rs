@@ -938,9 +938,18 @@ mod tests {
         assert_eq!(bounds(&app, "text:Transcribing…").origin, status);
         app.press("label:Release transcription").unwrap();
         app.wait_for("text:Transcription failed").unwrap();
+        app.wait_for("text:Offline").unwrap();
+        assert!(app.screen().enabled("label:Add to message").unwrap());
+        assert!(app.screen().enabled("label:Microphone").unwrap());
         app.press("label:Retry transcription").unwrap();
         app.wait_for("text:周五下午开会").unwrap();
         app.wait_for("text:Unsent").unwrap();
+        app.press("label:Arm failure").unwrap();
+        app.press("label:Microphone").unwrap();
+        app.wait_for("label:Finish and transcribe").unwrap();
+        app.press("label:Finish and transcribe").unwrap();
+        app.wait_for("text:Temporary outage").unwrap();
+        // Starting a fresh recording directly from retry cancels the failed state.
         app.press("label:Microphone").unwrap();
         app.wait_for("label:Transcribe and send").unwrap();
         app.press("label:Transcribe and send").unwrap();

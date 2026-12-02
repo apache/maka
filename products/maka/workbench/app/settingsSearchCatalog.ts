@@ -42,6 +42,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['language', 'Language', '语言 中文 英文'],
     ['dictation', 'Dictation', '听写 语音'],
     ['enable-dictation', 'Enable dictation', '开启听写 voice'],
+    ['microphone', 'Microphone', '麦克风'],
     ['default-sandbox-policy', 'Default sandbox policy', 'sandbox 沙盒 权限'],
     ['workspace-instructions', 'Workspace instructions', '工作区指令'],
     ['global-instructions', 'Global instructions', '全局指令'],

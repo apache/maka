@@ -365,7 +365,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             if (item.id === 'interface-scale')
               return uiScale.supported || platform.idiom === 'terminal';
             if (item.id === 'bash-tool-shell') return platform.os === 'windows';
-            if (item.id === 'dictation' || item.id === 'enable-dictation')
+            if (
+              item.id === 'dictation' ||
+              item.id === 'enable-dictation' ||
+              item.id === 'microphone'
+            )
               return platform.os === 'macos' && platform.idiom !== 'terminal';
             if (['appearance', 'theme', 'text-size'].includes(item.id)) return appearance.supported;
             if (['context-usage', 'usage-limits', 'composer'].includes(item.id))
@@ -438,7 +442,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               back,
               leave: (next) => (adding() ? form.leave(next) : general.leave(next)),
               revealTarget(id) {
-                openDictation.set(id === 'enable-dictation');
+                openDictation.set(id === 'enable-dictation' || id === 'microphone');
                 return id;
               },
               returnToRoot: () => {

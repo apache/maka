@@ -26,13 +26,45 @@ use nsh_core::{
 use nsh_testing::Headless;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+
+#[nsh_core::element::class]
+struct FixtureDictation {
+    fail_first: bool,
+    attempts: AtomicUsize,
+}
+#[nsh_core::element::class]
+impl FixtureDictation {
+    pub fn start(
+        &self,
+        _connection: Option<serde_json::Value>,
+        _quick_launcher: Option<bool>,
+    ) -> bool {
+        true
+    }
+
+    pub fn level(&self) -> f64 {
+        0.5
+    }
+
+    pub fn cancel(&self) {}
+
+    pub fn finish(&self) -> Result<String, String> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail_first && attempt == 0 {
+            Err("Offline".into())
+        } else {
+            Ok(" dictated".into())
+        }
+    }
+}
 
 #[nsh_core::element::class]
 struct NoticesHost {
     requested: std::cell::Cell<bool>,
     granted: Arc<AtomicBool>,
+    retry_recorder: bool,
 }
 #[nsh_core::element::class]
 impl NoticesHost {
@@ -56,8 +88,28 @@ impl NoticesHost {
         self.requested.set(true);
     }
 
-    pub fn message_dictation(&self) -> Result<(), String> {
-        Err("Reached the fixture recorder".into())
+    pub fn legacy_dictation_key(&self) -> bool {
+        true
+    }
+
+    pub fn query(
+        &self,
+        _domain: String,
+        _name: String,
+        _args: serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+
+    pub fn message_dictation(&self) -> Result<Instance<FixtureDictation>, String> {
+        if self.retry_recorder {
+            Ok(Instance::new(FixtureDictation {
+                fail_first: true,
+                attempts: AtomicUsize::new(0),
+            }))
+        } else {
+            Err("Reached the fixture recorder".into())
+        }
     }
 
     pub fn dictation_storage_prefix(&self) -> String {
@@ -66,15 +118,21 @@ impl NoticesHost {
 }
 
 fn start(idiom: Idiom) -> Headless {
-    start_with_microphone(idiom, Arc::default())
+    start_with_host(idiom, Arc::default(), false)
 }
 
 fn start_with_microphone(idiom: Idiom, granted: Arc<AtomicBool>) -> Headless {
+    start_with_host(idiom, granted, false)
+}
+
+fn start_with_host(idiom: Idiom, granted: Arc<AtomicBool>, retry_recorder: bool) -> Headless {
     let mut registry = crate::bindings::ui_registry();
+    registry.class::<FixtureDictation>();
     registry.value("host", move || {
         Instance::new(NoticesHost {
             requested: Default::default(),
             granted: granted.clone(),
+            retry_recorder,
         })
     });
     let sets = vec![nsh_base::registry(), registry];
@@ -319,4 +377,46 @@ fn microphone_permission_keeps_composer_editable_and_sendable() {
     app.press("label:Dictate a message").unwrap();
     assert!(app.settle());
     assert!(reached_recorder(&app));
+    // Dictation errors stay in ComposerShelf and must never block typing or sending.
+    assert!(app.screen().enabled("label:Send message").unwrap());
+    app.type_text("label:Message composer", "still works")
+        .unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:submissions:2").unwrap();
+    app.press("label:Dismiss").unwrap();
+    assert!(app.settle());
+    assert!(!reached_recorder(&app));
+}
+
+#[test]
+fn dictation_retry_keeps_composer_unblocked_and_allows_retry_or_send() {
+    let granted = Arc::new(AtomicBool::new(true));
+    let mut app = start_with_host(Idiom::Desktop, granted, true);
+    app.wait_for("label:Send message").unwrap();
+    app.press_key("f9").unwrap();
+
+    // Start recording and finish -> first transcription fails into non-blocking retry shelf.
+    app.press("label:Dictate a message").unwrap();
+    app.wait_for("label:Finish and transcribe").unwrap();
+    app.press("label:Finish and transcribe").unwrap();
+    app.wait_for("text:Transcription failed").unwrap();
+    app.wait_for("text:Offline").unwrap();
+
+    // Bottom toolbar and Enter-to-send remain usable during retry.
+    assert!(app.screen().enabled("label:Send message").unwrap());
+    assert!(app.screen().enabled("label:Dictate a message").unwrap());
+    app.press("label:Retry transcription").unwrap();
+    app.wait_for("text:hello world dictated").unwrap();
+    assert!(!app.screen().matches("text:Transcription failed").unwrap());
+
+    // Enter still submits while in retry state, and Dismiss clears the shelf.
+    app.press("label:Dictate a message").unwrap();
+    app.wait_for("label:Finish and transcribe").unwrap();
+    app.press("label:Finish and transcribe").unwrap();
+    app.wait_for("text:Transcription failed").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:submissions:1").unwrap();
+    app.press("label:Dismiss").unwrap();
+    assert!(app.settle());
+    assert!(!app.screen().matches("text:Transcription failed").unwrap());
 }

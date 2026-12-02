@@ -84,7 +84,14 @@ import { dictationPreferences } from '../../../../products/maka/workbench/app/di
 import {
   attachDictation,
   DictationBar,
+  dictationRetryStatus,
 } from '../../../../products/maka/workbench/app/InlineDictation';
+import {
+  createText,
+  errorMessage,
+  message,
+  UiError,
+} from '../../../../products/maka/workbench/app/text';
 import { createComposerPaste } from '../../../../products/maka/workbench/app/composerPaste';
 import { SkillInput } from '../../../../products/maka/workbench/app/SkillInput';
 import type { ComposerEditor } from '../../../../products/maka/workbench/app/ComposerEditor';
@@ -101,6 +108,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     active: props.active,
   });
   const dictation = signal<ReturnType<typeof attachDictation> | null>(null);
+  const dictationError = createText();
   if (platform.os === 'macos' && platform.idiom !== 'terminal') {
     void dictationPreferences.initialize();
     cleanup(
@@ -113,14 +121,16 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
   }
   effect(() => {
     const target = dictation();
-    if (
-      !dictationPreferences.enabled() &&
-      target &&
-      (target.phase() !== 'idle' || target.permission() !== null)
-    )
-      target.cancel();
+    if (!dictationPreferences.enabled()) {
+      dictationError.set('');
+      if (target && (target.phase() !== 'idle' || target.permission() !== null)) target.cancel();
+    }
   });
-  const listening = () => !!dictation() && dictation()!.phase() !== 'idle';
+  effect(() => {
+    const phase = dictation()?.phase();
+    if (phase && phase !== 'idle') dictationError.set('');
+  });
+  const listening = () => !!dictation() && dictation()!.listening();
   const predictionEditor = signal<{ owner: ComposerSession; node: ComposerEditor } | null>(null);
   const suggestedMessage = () => {
     const owner = props.session();
@@ -553,12 +563,25 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       onDismiss: state.dismissPermission,
     };
   };
+  const dictationErrorStatus = (): ComposerShelfStatus | null => {
+    const detail = dictationError();
+    if (!detail) return null;
+    return {
+      tone: 'danger',
+      message: detail,
+      onDismiss: () => dictationError.set(''),
+    };
+  };
   const shelfStatuses = (): readonly ComposerShelfStatus[] => {
     const rows: ComposerShelfStatus[] = [];
     const primary = shelfStatus();
     if (primary) rows.push(primary);
     const mic = microphoneStatus();
     if (mic) rows.push(mic);
+    const retry = dictationPreferences.enabled() ? dictationRetryStatus(dictation()) : null;
+    if (retry) rows.push(retry);
+    const err = dictationErrorStatus();
+    if (err) rows.push(err);
     return rows;
   };
 
@@ -782,12 +805,15 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                       });
                     } else if (local) completion.submitPending(local, text, local.confirmation());
                   },
-                  error: (reason) =>
-                    owner ? owner.attachments.reportError(reason) : local!.reportError(reason),
+                  error: (reason) => {
+                    if (reason instanceof UiError) dictationError.set(reason.text);
+                    else dictationError.set(errorMessage(reason) || message('Dictation'));
+                  },
                 });
                 dictation.set(target);
                 cleanup(() => {
                   target.detach();
+                  dictationError.set('');
                   if (dictation() === target) dictation.set(null);
                 });
               }
@@ -1196,7 +1222,10 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                       completion.composing() ||
                       (pending() ? pending()!.sending() : !props.session()?.editable())
                     }
-                    onPress={() => dictation()?.startFromComposer()}
+                    onPress={() => {
+                      dictationError.set('');
+                      dictation()?.startFromComposer();
+                    }}
                     style={{
                       ...composerIconSlot,
                       borderRadius: composerIconSlot.height / 2,
