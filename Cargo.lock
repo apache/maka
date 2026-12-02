@@ -9176,6 +9176,7 @@ dependencies = [
  "nsh-platform-windows",
  "nsh-terminal",
  "ratatui",
+ "rcgen",
  "reqwest",
  "rusqlite",
  "rustix 1.1.6",

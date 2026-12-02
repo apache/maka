@@ -891,6 +891,7 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 .unwrap();
             assert!(search.hits.iter().any(|hit| hit.root_id == mac
                 && hit.session_id == mac_room
+                && hit.kind == MirrorSessionKind::Room
                 && hit.snippet.contains("[orchardquill]")));
             assert!(
                 search

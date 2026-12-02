@@ -83,7 +83,17 @@ export function HostListNotices(props: {
                 />
               )}
             </If>
-            <If when={!progress() && state().status !== 'connected'}>
+            <If
+              when={
+                !progress() &&
+                state().status !== 'connected' &&
+                !(
+                  host().mirrored &&
+                  state().status === 'offline' &&
+                  state().autoReconnect !== false
+                )
+              }
+            >
               <BannerNotice
                 tone="warning"
                 title={tr('{name} is offline', { name: host().hostName })}

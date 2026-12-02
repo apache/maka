@@ -90,6 +90,7 @@ struct Owner {
     reload: crate::reload::UiReload,
     staged_images: StdMutex<HashMap<Uuid, Arc<maka_ui_support::file::FileSnapshot>>>,
     guide: StdMutex<Option<PermissionGuide>>,
+    desktop_owner: Option<std::sync::Weak<Owner>>,
     permission_windows:
         StdMutex<Option<tokio::sync::mpsc::UnboundedSender<SystemPermissionWindow>>>,
 }
@@ -241,6 +242,7 @@ impl Bindings {
                 staged_images: Default::default(),
                 restart: Default::default(),
                 guide: Default::default(),
+                desktop_owner: None,
                 permission_windows: Default::default(),
             }),
         }
@@ -576,10 +578,9 @@ impl ApplicationHost {
                 owner.runtime.clone(),
                 HostFilesystem::Remote,
             );
-            Arc::get_mut(&mut bindings.owner)
-                .expect("new bindings owner")
-                .local_root_id
-                .clone_from(&owner.local_root_id);
+            let scoped = Arc::get_mut(&mut bindings.owner).expect("new bindings owner");
+            scoped.local_root_id.clone_from(&owner.local_root_id);
+            scoped.desktop_owner = Some(Arc::downgrade(&owner));
             owners.insert(root_id, Arc::downgrade(&bindings.owner));
             Ok(bindings.owner)
         })
@@ -1521,12 +1522,7 @@ impl ApplicationHost {
     /// Whether this shell presents system permissions in a dedicated window.
     #[getter]
     pub fn system_permission_window(&self) -> bool {
-        self.owner
-            .permission_windows
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|sender| !sender.is_closed())
+        permission_window::available(&self.owner)
     }
 
     /// Opens the original pending request, preserving this UI's Host scope.

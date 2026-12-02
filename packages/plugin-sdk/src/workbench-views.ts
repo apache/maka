@@ -229,10 +229,12 @@ export interface ConversationPreviewHandle {
 export interface ConversationNavigationInput<Element = unknown> {
   readonly shell: ConversationShell;
   openRooms?: (() => void) | undefined;
-  navigationMore?: (() => Element) | undefined;
+  openComputers?: (() => void) | undefined;
   pinSidebar?: (() => void) | undefined;
   suppressSidebarHover?: (() => void) | undefined;
   holdSidebarHover?: ((active: boolean) => void) | undefined;
+  /** Reserved generic type parameter kept for source compatibility with older callers. */
+  readonly _element?: Element;
 }
 
 /** What a conversation drawn compactly, with its input on top, leaves to its host. */

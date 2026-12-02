@@ -22,7 +22,10 @@ use crate::{Result, TlsTrust, peer::validate_bearer, tls};
 use maka_remote_pairing::DeviceIdentity;
 use reqwest::{Client, Method, RequestBuilder, Response, Url, redirect::Policy};
 use serde::de::DeserializeOwned;
-use std::{collections::HashMap, fmt, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{fmt, sync::Arc, time::Duration};
+use tokio::{net::TcpStream, time::timeout};
+use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -81,6 +84,35 @@ impl fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 impl MakaServerClient {
+    /// Verify the advertised HTTPS endpoint before exporting its leaf as an enrollment pin.
+    pub async fn ca_verified_leaf_sha256(server_url: &str, ca_der: Vec<u8>) -> Result<[u8; 32]> {
+        let origin = origin(server_url)?;
+        if origin.scheme() != "https" {
+            return Err("Maka Server custom TLS trust requires HTTPS".into());
+        }
+        let config = TlsTrust::CaDer(ca_der).client_config(&origin)?;
+        let name = tls::server_name(&origin)?;
+        let port = origin.port().unwrap_or(443);
+        timeout(Duration::from_secs(5), async {
+            let stream = match origin.host().expect("validated origin") {
+                url::Host::Domain(host) => TcpStream::connect((host, port)).await?,
+                url::Host::Ipv4(ip) => TcpStream::connect((ip, port)).await?,
+                url::Host::Ipv6(ip) => TcpStream::connect((ip, port)).await?,
+            };
+            let tls = TlsConnector::from(Arc::new(config))
+                .connect(name, stream)
+                .await?;
+            let leaf = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .ok_or("Maka Server did not present a TLS leaf certificate")?;
+            Ok(Sha256::digest(leaf.as_ref()).into())
+        })
+        .await?
+    }
+
     pub fn new(server_url: &str, trust: TlsTrust) -> Result<Self> {
         let origin = origin(server_url)?;
         let mut builder = Client::builder()
@@ -91,15 +123,7 @@ impl MakaServerClient {
             if origin.scheme() != "https" {
                 return Err("Maka Server custom TLS trust requires HTTPS".into());
             }
-            let provider = tls::provider();
-            let policy = tls::ca_config(HashMap::from([(tls::server_name(&origin)?, trust)]));
-            let verifier = policy.server_cert_verifier(provider.clone())?;
-            let config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth();
-            builder = builder.tls_backend_preconfigured(config);
+            builder = builder.tls_backend_preconfigured(trust.client_config(&origin)?);
         }
         Ok(Self {
             origin,

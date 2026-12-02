@@ -104,7 +104,7 @@ import { SidebarUpdateButton } from './SidebarUpdateButton';
 
 export type WorkspaceBrowserProps = {
   openRooms?: (() => void) | undefined;
-  navigationMore?: (() => JSX.Element) | undefined;
+  openComputers?: (() => void) | undefined;
   pinSidebar?: (() => void) | undefined;
   suppressSidebarHover?: (() => void) | undefined;
   holdSidebarHover?: ((active: boolean) => void) | undefined;
@@ -694,10 +694,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const showRoomsNav = () =>
     props.openRooms !== undefined &&
     (platform.idiom === 'terminal' || sidebarPreferences.isPinned('rooms'));
+  const showComputersNav = () =>
+    props.openComputers !== undefined &&
+    (platform.idiom === 'terminal' || sidebarPreferences.isPinned('computers'));
   const optionalFeatures = computed<
     Array<{
       id: SidebarFeature;
-      icon: 'bot' | 'activity' | 'rooms';
+      icon: 'bot' | 'activity' | 'rooms' | 'globe';
       label: string;
       disabled: boolean;
       open(): void;
@@ -737,6 +740,20 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             open: () => {
               setMoreFeaturesOpen(false);
               props.openRooms?.();
+            },
+          },
+        ]
+      : []),
+    ...(props.openComputers !== undefined
+      ? [
+          {
+            id: 'computers' as const,
+            icon: 'globe' as const,
+            label: tr('All computers'),
+            disabled: props.switching(),
+            open: () => {
+              setMoreFeaturesOpen(false);
+              props.openComputers?.();
             },
           },
         ]
@@ -1038,6 +1055,30 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             </Text>
           </Button>
         </If>
+        <If when={showComputersNav()}>
+          <Button
+            accessibilityLabel={tr('All computers')}
+            disabled={props.switching()}
+            onPress={() => props.openComputers?.()}
+            style={{
+              ...controlStyle(),
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              paddingHorizontal: 8,
+              height: navigationRowHeight(),
+              borderRadius: radius(8),
+            }}
+            hoverStyle={controlHoverStyle()}
+            focusStyle={controlFocusStyle()}
+            disabledStyle={controlDisabledStyle}
+          >
+            <Icon name="globe" color={navIcon()} />
+            <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.body }}>
+              {tr('All computers')}
+            </Text>
+          </Button>
+        </If>
         <If when={platform.idiom === 'terminal' && browser.filter() !== 'archived'}>
           <Button
             accessibilityLabel={tr('Waiting for you')}
@@ -1175,7 +1216,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           </Popover>
         </If>
       </View>
-      {props.navigationMore?.()}
       <If when={platform.idiom !== 'terminal' && browser.filter() !== 'archived'}>
         <View
           style={{

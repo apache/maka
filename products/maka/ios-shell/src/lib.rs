@@ -106,7 +106,7 @@ pub fn run() {
         ))
         .expect("start iOS Host bridge");
     if let Ok(uri) = std::env::var("MAKA_IOS_PAIR_URI") {
-        bridge.queue_pairing_uri(uri);
+        bridge.queue_onboarding_uri(uri);
     }
     nsh_platform_ios::set_ui_sets(ui_sets(Some(&bridge)));
     nsh_platform_ios::set_components(|components| {

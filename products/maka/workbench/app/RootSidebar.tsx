@@ -17,11 +17,13 @@
  * under the License.
  */
 
-import { Scroll, Text, View, platform, signal, type JSX } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Scroll, Text, View, platform, reduceMotion, signal, type JSX } from 'nsh';
+import { Button, Input, Tab, Tabs } from 'nsh/base';
 import { ownTitleBar } from './chrome';
+import { Icon } from './Icon';
 import { InteractionAction } from './InteractionComposer';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { HeroMark } from './QuickBar';
 import { tr } from './locale';
 import type { RootCatalog } from './rootCatalog';
 import type { ConnectRoot } from './rootClient';
@@ -36,14 +38,163 @@ import {
 } from './scopedRoots';
 import { errorText, renderText } from './text';
 import {
-  bodyTextStyle,
-  captionTextStyle,
-  controlFocusStyle,
-  controlHoverStyle,
-  controlStyle,
   C,
+  compact,
+  controlDisabledStyle,
+  fontSizes,
+  fontWeights,
+  IconButton,
+  inputBorderRadius,
+  inputTextStyle,
+  isDark,
+  lineWidth,
+  menuDetailTextStyle,
+  quietFocusStyle,
+  radius,
+  sectionHeaderTextStyle,
   SidebarTitleRow,
+  titleTextStyle,
 } from './ui';
+
+function shortPath(path: string): string {
+  const trimmed = path.replace(/[\/]+$/u, '');
+  const parts = trimmed.split(/[\/]/u).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1]! : path;
+}
+
+export function SidebarNavRow(props: {
+  icon: Parameters<typeof Icon>[0]['name'];
+  label: string;
+  accessibilityLabel?: string;
+  selected?: boolean;
+  disabled?: boolean;
+  onPress(): void;
+}) {
+  const terminal = platform.idiom === 'terminal';
+  return (
+    <Button
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      selected={props.selected}
+      disabled={props.disabled}
+      onPress={props.onPress}
+      style={{
+        height: 32,
+        paddingHorizontal: 8,
+        borderRadius: radius(8),
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'flex-start',
+        gap: 8,
+        backgroundColor: props.selected ? C.raised : 'transparent',
+      }}
+      hoverStyle={{ backgroundColor: C.raised }}
+      activeStyle={{ backgroundColor: C.pressed }}
+      focusStyle={quietFocusStyle()}
+      disabledStyle={controlDisabledStyle}
+    >
+      <Icon
+        name={props.icon}
+        size={16}
+        color={props.selected ? C.text : terminal ? C.secondary : C.muted}
+        filled={props.selected}
+      />
+      <Text
+        style={[
+          {
+            fontSize: fontSizes.body,
+            lineHeight: 20,
+            fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
+            color: props.selected || terminal ? C.text : C.secondary,
+            flex: 1,
+            minWidth: 0,
+          },
+          { numberOfLines: 1 },
+        ]}
+      >
+        {props.label}
+      </Text>
+    </Button>
+  );
+}
+
+function FilterSwitch(props: {
+  value: 'all' | 'needs_you';
+  onChange(value: 'all' | 'needs_you'): void;
+}) {
+  const trackBg = () => (isDark() ? C.surface : C.raised);
+  const hoverBg = () => (isDark() ? C.raised : C.surface);
+  const selectedBg = () => (isDark() ? C.pressed : C.background);
+  const activeBg = () => (isDark() ? C.raised : C.pressed);
+  const options = (): readonly { value: 'all' | 'needs_you'; label: string }[] => [
+    { value: 'all', label: tr('All') },
+    { value: 'needs_you', label: tr('Needs you') },
+  ];
+  return (
+    <Tabs
+      orientation="horizontal"
+      accessibilityLabel={tr('Filter conversations')}
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        flexShrink: 0,
+        minHeight: 24,
+        padding: 2,
+        gap: 2,
+        borderRadius: radius(8),
+        backgroundColor: trackBg(),
+      }}
+      indicatorStyle={{
+        top: 2,
+        bottom: 2,
+        borderRadius: radius(6),
+        backgroundColor: selectedBg(),
+      }}
+    >
+      <Each of={options()} key={(option) => option.value}>
+        {(option) => {
+          const selected = () => props.value === option().value;
+          return (
+            <Tab
+              selected={selected()}
+              onPress={() => props.onChange(option().value)}
+              style={{
+                minHeight: 20,
+                paddingHorizontal: 8,
+                paddingVertical: 2,
+                borderRadius: radius(6),
+                flexShrink: 0,
+                justifyContent: 'center',
+                alignItems: 'center',
+                transitionProperty: 'background-color',
+                transitionDuration: reduceMotion() ? 0 : 120,
+                transitionTimingFunction: 'ease-out',
+              }}
+              hoverStyle={{ backgroundColor: selected() ? 'transparent' : hoverBg() }}
+              activeStyle={{
+                backgroundColor: selected() ? 'transparent' : activeBg(),
+                opacity: 0.72,
+              }}
+              focusVisibleStyle={quietFocusStyle()}
+            >
+              <Text
+                style={[
+                  {
+                    ...menuDetailTextStyle,
+                    fontWeight: fontWeights.medium,
+                    color: selected() ? C.text : C.secondary,
+                  },
+                  { numberOfLines: 1 },
+                ]}
+              >
+                {option().label}
+              </Text>
+            </Tab>
+          );
+        }}
+      </Each>
+    </Tabs>
+  );
+}
 
 export function RootSidebar(props: {
   catalog: RootCatalog;
@@ -62,8 +213,6 @@ export function RootSidebar(props: {
   searchServer(): void;
   offline(root: RootInfo): void;
   openRooms(root: RootInfo): void;
-  reconnect(root: RootInfo): void;
-  refreshRoots(): void;
   local(): void;
   toggle(): void;
   dialog?: boolean;
@@ -72,29 +221,90 @@ export function RootSidebar(props: {
 }) {
   const machine = (rootId: string) =>
     props.roots().find((root) => root.rootId === rootId)?.name ?? rootId;
-  const row = (item: () => ScopedCatalogRow): JSX.Element => (
-    <Button
-      selected={sessionKey(item().ref) === (props.selected() && sessionKey(props.selected()!))}
-      accessibilityLabel={tr('{title} on {computer}', {
-        title: item().session.title,
-        computer: machine(item().ref.rootId),
-      })}
-      onPress={() => props.open(item().ref)}
-      style={{ ...controlStyle(), alignItems: 'stretch', paddingHorizontal: 8 }}
-      hoverStyle={controlHoverStyle()}
-      focusStyle={controlFocusStyle()}
-    >
-      <Text style={{ ...bodyTextStyle, color: C.text, numberOfLines: 1 }}>
-        {item().session.title || tr('Untitled conversation')}
-      </Text>
-      <Text style={{ ...captionTextStyle, color: C.secondary, numberOfLines: 1 }}>
-        {machine(item().ref.rootId)} · {checkoutPath(item().session)}
-        {item().session.activity === 'waiting' ? ` · ${tr('Needs you')}` : ''}
-      </Text>
-    </Button>
-  );
+
+  const canCreate = () =>
+    !props.creating() &&
+    Boolean(props.target()?.connected && props.target()?.endpoints.includes('agent'));
+
+  const sessionRow = (item: () => ScopedCatalogRow, inGroup: boolean): JSX.Element => {
+    const isSelected = () =>
+      sessionKey(item().ref) === (props.selected() && sessionKey(props.selected()!));
+    const waiting = () => item().session.activity === 'waiting';
+    const meta = () => {
+      const host = machine(item().ref.rootId);
+      if (inGroup) return host;
+      const path = shortPath(checkoutPath(item().session));
+      return path ? `${host} · ${path}` : host;
+    };
+    return (
+      <Button
+        selected={isSelected()}
+        accessibilityLabel={tr('{title} on {computer}', {
+          title: item().session.title || tr('Untitled conversation'),
+          computer: machine(item().ref.rootId),
+        })}
+        onPress={() => props.open(item().ref)}
+        style={{
+          minHeight: 32,
+          paddingLeft: inGroup ? 32 : 8,
+          paddingRight: 8,
+          paddingVertical: 4,
+          borderRadius: radius(8),
+          alignItems: 'stretch',
+          justifyContent: 'center',
+          gap: 2,
+          backgroundColor: isSelected() ? C.raised : 'transparent',
+        }}
+        hoverStyle={{ backgroundColor: C.raised }}
+        activeStyle={{ backgroundColor: C.pressed }}
+        focusStyle={quietFocusStyle()}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Text
+            style={[
+              {
+                fontSize: fontSizes.body,
+                lineHeight: 20,
+                fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
+                color: C.text,
+                flex: 1,
+                minWidth: 0,
+              },
+              { numberOfLines: 1 },
+            ]}
+          >
+            {item().session.title || tr('Untitled conversation')}
+          </Text>
+          <If when={waiting()}>
+            <View
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                flexShrink: 0,
+                backgroundColor: C.accent,
+              }}
+            />
+          </If>
+        </View>
+        <Text
+          style={[
+            {
+              fontSize: fontSizes.small,
+              lineHeight: 16,
+              color: C.muted,
+            },
+            { numberOfLines: 1 },
+          ]}
+        >
+          {meta()}
+        </Text>
+      </Button>
+    );
+  };
+
   return (
-    <View style={{ flex: 1, minHeight: 0, paddingHorizontal: 8, paddingBottom: 8, gap: 6 }}>
+    <View style={{ flex: 1, minHeight: 0, paddingHorizontal: 8, paddingBottom: 8 }}>
       <If when={ownTitleBar && !props.dialog}>
         <SidebarTitleRow
           toggle={props.toggle}
@@ -102,171 +312,521 @@ export function RootSidebar(props: {
           suppressHover={props.suppressHover}
         />
       </If>
-      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
-        <InteractionAction label={tr('This computer')} onPress={props.local} />
-        <InteractionAction label={tr('Connect computer')} onPress={props.connect} />
-        <InteractionAction label={tr('Maka Server')} onPress={props.configureServer} />
+
+      <View style={{ gap: 2 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <SidebarNavRow icon="back" label={tr('This computer')} onPress={props.local} />
+          </View>
+          <If when={platform.idiom === 'terminal' && !props.dialog}>
+            <IconButton
+              compact
+              icon="sidebarCollapse"
+              label={tr('Hide sidebar')}
+              onPress={props.toggle}
+            />
+          </If>
+        </View>
+        <SidebarNavRow
+          icon="squarePen"
+          label={props.retryCreation() ? tr('Retry') : tr('New conversation')}
+          disabled={!canCreate()}
+          onPress={props.newConversation}
+        />
         <If when={props.roots().some((root) => root.mirrored)}>
-          <InteractionAction label={tr('Search across computers')} onPress={props.searchServer} />
-        </If>
-        <If when={platform.idiom === 'terminal' && !props.dialog}>
-          <InteractionAction label={tr('Hide sidebar')} onPress={props.toggle} />
+          <SidebarNavRow icon="search" label={tr('Search')} onPress={props.searchServer} />
         </If>
       </View>
-      <Text style={{ ...captionTextStyle, color: C.secondary }}>
-        {tr('New conversation target')}
-      </Text>
-      <View style={{ flexDirection: 'row', gap: 4, flexWrap: 'wrap' }}>
-        <Each
-          of={props.roots().filter((root) => root.endpoints.includes('agent') || root.mirrored)}
-          key={(root) => root.rootId}
-        >
-          {(root) => (
-            <InteractionAction
-              label={
-                root().connected
-                  ? root().name
-                  : `${root().name} · ${root().mirrored ? tr('Offline mirror · Read only') : tr('Offline')}`
-              }
-              kind="radio"
-              selected={props.target()?.rootId === root().rootId}
-              onPress={() =>
-                root().connected ? props.choose(root().rootId) : props.offline(root())
-              }
-            />
-          )}
-        </Each>
-      </View>
-      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
-        <Each
-          of={props
-            .roots()
-            .filter(
-              (root) =>
-                root.kind === 'remote' && root.connected && root.endpoints.includes('agent'),
-            )}
-          key={(root) => root.rootId}
-        >
-          {(root) => (
-            <InteractionAction
-              label={tr('{title} on {computer}', { title: tr('Rooms'), computer: root().name })}
-              onPress={() => props.openRooms(root())}
-            />
-          )}
-        </Each>
-      </View>
-      <If when={props.targetRootId() && !props.target()}>
-        <Text style={{ ...captionTextStyle, color: C.warning }}>
-          {props.targetRootId()} · {tr('Offline')}
-        </Text>
-      </If>
-      <If when={props.target()?.kind === 'remote' && !props.target()?.connected}>
-        <InteractionAction
-          label={tr('Connect {name}', { name: props.target()!.name })}
-          onPress={() => props.reconnect(props.target()!)}
-        />
-      </If>
-      <If when={props.checkout()}>
-        <Text style={{ ...captionTextStyle, color: C.secondary, numberOfLines: 1 }}>
-          {props.checkout()?.path}
-        </Text>
-      </If>
-      <InteractionAction
-        label={props.retryCreation() ? tr('Retry') : tr('New conversation')}
-        disabled={
-          props.creating() ||
-          !props.target()?.connected ||
-          !props.target()?.endpoints.includes('agent')
-        }
-        onPress={props.newConversation}
-      />
-      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
-        <InteractionAction
-          label={tr('Conversations')}
-          selected={props.catalog.filter() === 'all'}
-          onPress={() => props.catalog.setFilter('all')}
-        />
-        <InteractionAction
-          label={tr('Needs you')}
-          selected={props.catalog.filter() === 'needs_you'}
-          onPress={() => props.catalog.setFilter('needs_you')}
-        />
-      </View>
-      <Scroll style={{ flex: 1, minHeight: 0 }}>
-        <View style={{ gap: 8 }}>
-          <If when={props.catalog.errors().length}>
+
+      <Scroll style={{ flex: 1, minHeight: 0, marginTop: 8 }}>
+        <View style={{ gap: 4, paddingBottom: 8 }}>
+          <View style={{ minHeight: 28, justifyContent: 'center', paddingHorizontal: 8 }}>
+            <Text role="header" style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}>
+              {tr('Computers')}
+            </Text>
+          </View>
+          <View style={{ gap: 2 }}>
             <Each
-              of={props.catalog.errors()}
-              key={({ root, reason }) => JSON.stringify([root.rootId, String(reason)])}
+              of={props
+                .roots()
+                .filter(
+                  (root) =>
+                    root.kind === 'local' ||
+                    !root.connected ||
+                    root.endpoints.includes('agent') ||
+                    root.mirrored,
+                )}
+              key={(root) => root.rootId}
             >
-              {(item) => (
-                <Text style={{ ...captionTextStyle, color: C.warning }}>
-                  {item().root.name} ·{' '}
-                  {renderText(errorText(item().reason, 'Could not open the conversation.'))}
-                </Text>
-              )}
+              {(root) => {
+                const hovered = signal(false);
+                const focusedWithin = signal(false);
+                const selected = () => props.target()?.rootId === root().rootId;
+                const canRooms = () =>
+                  root().kind === 'remote' &&
+                  root().connected &&
+                  root().endpoints.includes('agent');
+                const roomsVisible = () =>
+                  platform.idiom === 'terminal' || hovered() || focusedWithin();
+                const connecting = () => !root().connected && root().connecting;
+                const status = () =>
+                  root().connected
+                    ? tr('Connected')
+                    : connecting()
+                      ? tr('Connecting…')
+                      : tr('Offline');
+                return (
+                  <View
+                    onMouseEnter={() => hovered.set(true)}
+                    onMouseLeave={() => hovered.set(false)}
+                    onFocusIn={() => focusedWithin.set(true)}
+                    onFocusOut={() => focusedWithin.set(false)}
+                    style={{
+                      height: 32,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      borderRadius: radius(8),
+                      backgroundColor: selected() || hovered() ? C.raised : 'transparent',
+                    }}
+                  >
+                    <Button
+                      selected={selected()}
+                      accessibilityLabel={
+                        root().connected ? root().name : `${root().name} · ${status()}`
+                      }
+                      accessibilityDescription={root().connected ? status() : undefined}
+                      onPress={() => {
+                        if (!root().connected && root().mirrored && !connecting())
+                          props.offline(root());
+                        else props.choose(root().rootId);
+                      }}
+                      style={{
+                        height: 32,
+                        flex: 1,
+                        minWidth: 0,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'flex-start',
+                        gap: 8,
+                        paddingLeft: 8,
+                        paddingRight: canRooms() ? 4 : 8,
+                        borderRadius: radius(8),
+                      }}
+                      activeStyle={{ backgroundColor: C.pressed }}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <View
+                        style={{
+                          width: 16,
+                          height: 16,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          flexShrink: 0,
+                        }}
+                      >
+                        <If when={!root().connected && !connecting()}>
+                          <View
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: 3,
+                              backgroundColor: root().mirrored ? C.warning : C.muted,
+                            }}
+                          />
+                        </If>
+                      </View>
+                      <Text
+                        style={[
+                          {
+                            fontSize: fontSizes.body,
+                            lineHeight: 20,
+                            fontWeight: selected() ? fontWeights.medium : fontWeights.regular,
+                            color: root().connected || root().mirrored ? C.text : C.muted,
+                            flex: 1,
+                            minWidth: 0,
+                          },
+                          { numberOfLines: 1 },
+                        ]}
+                      >
+                        {root().name}
+                      </Text>
+                      <If when={!root().connected}>
+                        <Text
+                          style={[
+                            {
+                              fontSize: fontSizes.small,
+                              lineHeight: 16,
+                              color: !connecting() && root().mirrored ? C.warning : C.muted,
+                              flexShrink: 0,
+                            },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {connecting() ? tr('Connecting…') : tr('Offline')}
+                        </Text>
+                      </If>
+                    </Button>
+                    <If when={canRooms()}>
+                      <View
+                        style={{
+                          width: 24,
+                          height: 24,
+                          marginRight: 4,
+                          flexShrink: 0,
+                          opacity: roomsVisible() ? 1 : 0,
+                        }}
+                      >
+                        <IconButton
+                          compact
+                          icon="rooms"
+                          label={tr('{title} on {computer}', {
+                            title: tr('Rooms'),
+                            computer: root().name,
+                          })}
+                          onPress={() => props.openRooms(root())}
+                        />
+                      </View>
+                    </If>
+                  </View>
+                );
+              }}
             </Each>
-            <InteractionAction label={tr('Retry')} onPress={props.refreshRoots} />
+          </View>
+
+          <If when={props.targetRootId() && !props.target()}>
+            <Text
+              style={[
+                {
+                  fontSize: fontSizes.small,
+                  lineHeight: 16,
+                  color: C.warning,
+                  paddingHorizontal: 8,
+                  paddingVertical: 2,
+                },
+                { numberOfLines: 1 },
+              ]}
+            >
+              {props.targetRootId()} · {tr('Offline')}
+            </Text>
           </If>
+
+          <If when={props.checkout()}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+              }}
+            >
+              <Icon name="folder" size={16} color={C.muted} />
+              <Text
+                style={[
+                  {
+                    fontSize: fontSizes.small,
+                    lineHeight: 16,
+                    color: C.muted,
+                    flex: 1,
+                    minWidth: 0,
+                  },
+                  { numberOfLines: 1 },
+                ]}
+              >
+                {props.checkout()!.path}
+              </Text>
+            </View>
+          </If>
+
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              minHeight: 32,
+              marginTop: 8,
+              gap: 4,
+            }}
+          >
+            <Text
+              role="header"
+              style={[
+                {
+                  ...sectionHeaderTextStyle(),
+                  flex: 1,
+                  minWidth: 0,
+                  paddingLeft: 8,
+                },
+                { numberOfLines: 1 },
+              ]}
+            >
+              {tr('Conversations')}
+            </Text>
+            <FilterSwitch
+              value={props.catalog.filter() === 'needs_you' ? 'needs_you' : 'all'}
+              onChange={(value) => props.catalog.setFilter(value)}
+            />
+          </View>
+
+          <If when={props.catalog.errors().length}>
+            <View
+              style={{
+                backgroundColor: C.surface,
+                borderRadius: radius(8),
+                padding: 8,
+                gap: 4,
+              }}
+            >
+              <Each
+                of={props.catalog.errors()}
+                key={({ root, reason }) => JSON.stringify([root.rootId, String(reason)])}
+              >
+                {(item) => (
+                  <Text style={{ fontSize: fontSizes.small, lineHeight: 16, color: C.warning }}>
+                    {item().root.name} ·{' '}
+                    {renderText(errorText(item().reason, 'Could not open the conversation.'))}
+                  </Text>
+                )}
+              </Each>
+            </View>
+          </If>
+
           <If when={props.catalog.merged().loading || props.catalog.merged().waitingFor !== null}>
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Loading…')}</Text>
+            <Text
+              style={{
+                fontSize: fontSizes.small,
+                lineHeight: 16,
+                color: C.muted,
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+              }}
+            >
+              {tr('Loading…')}
+            </Text>
           </If>
+
           <If
             when={props.catalog.filter() === 'all'}
             else={
-              <Each of={props.catalog.merged().rows} key={(item) => sessionKey(item.ref)}>
-                {row}
-              </Each>
+              <View style={{ gap: 2 }}>
+                <Each of={props.catalog.merged().rows} key={(item) => sessionKey(item.ref)}>
+                  {(item) => sessionRow(item, false)}
+                </Each>
+              </View>
             }
           >
             <Each of={props.catalog.groups()} key={(group) => group.key}>
               {(group) => (
-                <View style={{ gap: 4, paddingTop: 4 }}>
-                  <Text
+                <View style={{ gap: 2, marginTop: 8 }}>
+                  <View
                     style={{
-                      ...captionTextStyle,
-                      fontWeight: '600',
-                      color: C.secondary,
-                      numberOfLines: 1,
+                      height: 32,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 8,
+                      paddingHorizontal: 8,
                     }}
                   >
-                    {group().name}
-                  </Text>
+                    <Icon name="folderOpen" size={16} color={C.muted} />
+                    <Text
+                      style={[
+                        {
+                          fontSize: fontSizes.body,
+                          lineHeight: 20,
+                          fontWeight: fontWeights.medium,
+                          color: C.text,
+                          flex: 1,
+                          minWidth: 0,
+                        },
+                        { numberOfLines: 1 },
+                      ]}
+                    >
+                      {group().name}
+                    </Text>
+                  </View>
                   <Each
-                    of={group().checkouts}
+                    of={group().checkouts.filter((item) =>
+                      props.roots().some((root) => root.rootId === item.rootId && root.connected),
+                    )}
                     key={({ rootId, path }) => checkoutKey(rootId, path)}
                   >
-                    {(checkout) => (
-                      <Button
-                        accessibilityLabel={tr('Use {path} on {computer}', {
-                          path: checkout().path,
-                          computer: machine(checkout().rootId),
-                        })}
-                        onPress={() => props.choose(checkout().rootId, checkout())}
-                        style={{ ...controlStyle(), alignItems: 'stretch', paddingHorizontal: 8 }}
-                        hoverStyle={controlHoverStyle()}
-                        focusStyle={controlFocusStyle()}
-                      >
-                        <Text
-                          style={{ ...captionTextStyle, color: C.accentText, numberOfLines: 1 }}
+                    {(checkout) => {
+                      const isSelectedCheckout = () =>
+                        props.checkout()?.rootId === checkout().rootId &&
+                        props.checkout()?.path === checkout().path;
+                      return (
+                        <Button
+                          accessibilityLabel={tr('Use {path} on {computer}', {
+                            path: checkout().path,
+                            computer: machine(checkout().rootId),
+                          })}
+                          selected={isSelectedCheckout()}
+                          onPress={() => props.choose(checkout().rootId, checkout())}
+                          style={{
+                            minHeight: 28,
+                            paddingLeft: 32,
+                            paddingRight: 8,
+                            paddingVertical: 4,
+                            borderRadius: radius(8),
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'flex-start',
+                            gap: 4,
+                            backgroundColor: isSelectedCheckout() ? C.raised : 'transparent',
+                          }}
+                          hoverStyle={{ backgroundColor: C.raised }}
+                          activeStyle={{ backgroundColor: C.pressed }}
+                          focusStyle={quietFocusStyle()}
                         >
-                          {machine(checkout().rootId)} · {checkout().path}
-                        </Text>
-                      </Button>
-                    )}
+                          <Text
+                            style={[
+                              {
+                                fontSize: fontSizes.small,
+                                lineHeight: 16,
+                                fontWeight: isSelectedCheckout()
+                                  ? fontWeights.medium
+                                  : fontWeights.regular,
+                                color: isSelectedCheckout() ? C.text : C.secondary,
+                                flexShrink: 0,
+                              },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {machine(checkout().rootId)}
+                          </Text>
+                          <Text
+                            style={[
+                              {
+                                fontSize: fontSizes.small,
+                                lineHeight: 16,
+                                color: C.muted,
+                                flex: 1,
+                                minWidth: 0,
+                              },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            · {checkout().path}
+                          </Text>
+                          <If when={isSelectedCheckout()}>
+                            <Icon name="check" size={16} color={C.accentText} />
+                          </If>
+                        </Button>
+                      );
+                    }}
                   </Each>
                   <Each of={group().sessions} key={(item) => sessionKey(item.ref)}>
-                    {row}
+                    {(item) => sessionRow(item, true)}
                   </Each>
                 </View>
               )}
             </Each>
           </If>
+
           <If when={props.catalog.merged().hasMore && props.catalog.merged().waitingFor === null}>
-            <InteractionAction label={tr('Load more')} onPress={props.catalog.more} />
+            <Button
+              accessibilityLabel={tr('Load more')}
+              onPress={props.catalog.more}
+              style={{
+                height: 32,
+                paddingHorizontal: 8,
+                borderRadius: radius(8),
+                alignItems: 'flex-start',
+                justifyContent: 'center',
+              }}
+              hoverStyle={{ backgroundColor: C.raised }}
+              activeStyle={{ backgroundColor: C.pressed }}
+              focusStyle={quietFocusStyle()}
+            >
+              <Text
+                style={{
+                  fontSize: fontSizes.secondary,
+                  lineHeight: 20,
+                  color: C.secondary,
+                }}
+              >
+                {tr('Load more')}
+              </Text>
+            </Button>
           </If>
         </View>
       </Scroll>
+
+      <View
+        style={{
+          borderTopWidth: lineWidth(),
+          borderTopColor: C.line,
+          paddingTop: 8,
+          marginTop: 4,
+          gap: 2,
+        }}
+      >
+        <SidebarNavRow icon="globe" label={tr('Maka Server')} onPress={props.configureServer} />
+        <SidebarNavRow icon="plus" label={tr('Connect computer')} onPress={props.connect} />
+      </View>
+    </View>
+  );
+}
+
+export function RootEmptyState(props: {
+  root?: RootInfo;
+  checkout?: ProjectCheckout | null;
+  creating: boolean;
+  retryCreation: boolean;
+  newConversation(): void;
+  openRooms?(root: RootInfo): void;
+}) {
+  const canCreate = () =>
+    !props.creating && Boolean(props.root?.connected && props.root.endpoints.includes('agent'));
+  return (
+    <View
+      style={{
+        flex: 1,
+        minHeight: 0,
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 24,
+        gap: 16,
+      }}
+    >
+      <HeroMark size={compact() ? 36 : 56} />
+      <View style={{ alignItems: 'center', gap: 4, maxWidth: 400 }}>
+        <Text style={{ ...titleTextStyle, color: C.text, textAlign: 'center' }}>
+          {props.root?.name ?? tr('Computers')}
+        </Text>
+        <If when={props.checkout}>
+          <Text
+            style={[
+              {
+                fontSize: fontSizes.small,
+                lineHeight: 16,
+                color: C.muted,
+                textAlign: 'center',
+              },
+              { numberOfLines: 1 },
+            ]}
+          >
+            {props.checkout!.path}
+          </Text>
+        </If>
+      </View>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8 }}>
+        <InteractionAction
+          label={props.retryCreation ? tr('Retry') : tr('New conversation')}
+          primary
+          disabled={!canCreate()}
+          onPress={props.newConversation}
+        />
+        <If
+          when={
+            props.root?.kind === 'remote' &&
+            props.root.connected &&
+            props.root.endpoints.includes('agent') &&
+            props.openRooms
+          }
+        >
+          <InteractionAction label={tr('Rooms')} onPress={() => props.openRooms?.(props.root!)} />
+        </If>
+      </View>
     </View>
   );
 }
@@ -283,6 +843,26 @@ export function ConnectComputer(props: {
   const busy = signal(false);
   const failure = signal('');
   const ready = () => id().trim() && address().trim() && bearer().trim();
+
+  const fieldStyle = () => ({
+    height: 32,
+    paddingHorizontal: 12,
+    borderRadius: inputBorderRadius(),
+    backgroundColor: C.background,
+    borderWidth: lineWidth(),
+    borderColor: C.line,
+    color: C.text,
+    placeholderColor: C.muted,
+    ...inputTextStyle,
+  });
+
+  const labelStyle = () => ({
+    fontSize: fontSizes.small,
+    lineHeight: 16,
+    fontWeight: fontWeights.medium,
+    color: C.secondary,
+  });
+
   const connect = async () => {
     if (!ready() || busy()) return;
     busy.set(true);
@@ -310,35 +890,60 @@ export function ConnectComputer(props: {
       }}
     >
       <DialogHeader title={tr('Connect computer')} />
-      <Input
-        accessibilityLabel={tr('Computer name')}
-        placeholder={tr('Computer name')}
-        value={name()}
-        onChange={({ value }) => name.set(value)}
-      />
-      <Input
-        accessibilityLabel={tr('Root ID')}
-        placeholder={tr('Root ID')}
-        value={id()}
-        onChange={({ value }) => id.set(value)}
-      />
-      <Input
-        accessibilityLabel={tr('WebSocket endpoint')}
-        placeholder="wss://"
-        autoCapitalize="none"
-        value={address()}
-        onChange={({ value }) => address.set(value)}
-      />
-      <Input
-        accessibilityLabel={tr('Access token')}
-        placeholder={tr('Access token')}
-        masked
-        autoComplete="off"
-        value={bearer()}
-        onChange={({ value }) => bearer.set(value)}
-      />
+      <View style={{ gap: 12 }}>
+        <View style={{ gap: 4 }}>
+          <Text style={labelStyle()}>{tr('Computer name')}</Text>
+          <Input
+            accessibilityLabel={tr('Computer name')}
+            value={name()}
+            onChange={({ value }) => name.set(value)}
+            style={fieldStyle()}
+            focusStyle={{ borderColor: C.accent }}
+          />
+        </View>
+        <View style={{ gap: 4 }}>
+          <Text style={labelStyle()}>{tr('Root ID')}</Text>
+          <Input
+            accessibilityLabel={tr('Root ID')}
+            value={id()}
+            onChange={({ value }) => id.set(value)}
+            style={fieldStyle()}
+            focusStyle={{ borderColor: C.accent }}
+          />
+        </View>
+        <View style={{ gap: 4 }}>
+          <Text style={labelStyle()}>{tr('WebSocket endpoint')}</Text>
+          <Input
+            accessibilityLabel={tr('WebSocket endpoint')}
+            placeholder="wss://…"
+            autoCapitalize="none"
+            value={address()}
+            onChange={({ value }) => address.set(value)}
+            style={fieldStyle()}
+            focusStyle={{ borderColor: C.accent }}
+          />
+        </View>
+        <View style={{ gap: 4 }}>
+          <Text style={labelStyle()}>{tr('Access token')}</Text>
+          <Input
+            accessibilityLabel={tr('Access token')}
+            masked
+            autoComplete="off"
+            value={bearer()}
+            onChange={({ value }) => bearer.set(value)}
+            onSubmit={() => void connect()}
+            style={fieldStyle()}
+            focusStyle={{ borderColor: C.accent }}
+          />
+        </View>
+      </View>
       <If when={failure()}>
-        <Text style={{ ...bodyTextStyle, color: C.danger }}>{failure()}</Text>
+        <Text
+          role="alert"
+          style={{ fontSize: fontSizes.secondary, lineHeight: 20, color: C.danger }}
+        >
+          {failure()}
+        </Text>
       </If>
       <DialogFooter>
         <InteractionAction label={tr('Cancel')} disabled={busy()} onPress={props.close} />

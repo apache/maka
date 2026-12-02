@@ -46,6 +46,7 @@ import {
   type SavedHostItem,
 } from '../bridge';
 import { tr } from '../locale';
+import { parseServerInviteLink, type ServerInvite } from '../../../../../plugins/shared/makaServer';
 import type { StatusKind } from '../ui/StatusDot';
 import { hapticNotification, hapticSelection } from './preferences';
 
@@ -67,10 +68,10 @@ const pairingError = signal<string | null>(null);
 let pairingGeneration = 0;
 let manualWebSocketRoot: string | undefined;
 
-// Read-only deep-link navigation target (maka://chats | maka://pending | maka://settings | maka://scan).
-export type DeepLinkTarget = 'chats' | 'pending' | 'settings' | 'scan';
-const deepLinkRequest = signal<{ seq: number; target: DeepLinkTarget } | null>(null);
-let deepLinkSeq = 0;
+type DeepLink =
+  | { target: 'chats' | 'pending' | 'settings' | 'scan' }
+  | { target: 'server'; invitation: ServerInvite };
+const deepLinkRequest = signal<DeepLink | null>(null);
 
 export const currentDeepLink = () => deepLinkRequest();
 export const clearDeepLink = () => deepLinkRequest.set(null);
@@ -328,16 +329,28 @@ export function handleIncomingUrl(url: string) {
     advancedSheetOpen.set(true);
     return;
   }
-  if (trimmed === 'maka://chats') {
-    deepLinkRequest.set({ seq: ++deepLinkSeq, target: 'chats' });
+  if (trimmed.startsWith('maka://server/')) {
+    try {
+      const invitation = parseServerInviteLink(trimmed);
+      batch(() => {
+        advancedSheetOpen.set(false);
+        deepLinkRequest.set({ target: 'server', invitation });
+      });
+    } catch {
+      showToast(tr('This link is not a valid Maka Server invitation.'));
+    }
+  } else if (trimmed === 'maka://chats') {
+    deepLinkRequest.set({ target: 'chats' });
   } else if (trimmed === 'maka://pending') {
-    deepLinkRequest.set({ seq: ++deepLinkSeq, target: 'pending' });
+    deepLinkRequest.set({ target: 'pending' });
   } else if (trimmed === 'maka://settings') {
-    deepLinkRequest.set({ seq: ++deepLinkSeq, target: 'settings' });
+    deepLinkRequest.set({ target: 'settings' });
   } else if (trimmed === 'maka://scan') {
-    if (hasPairedHosts()) pairingModalOpen.set(true);
-    advancedSheetOpen.set(false);
-    deepLinkRequest.set({ seq: ++deepLinkSeq, target: 'scan' });
+    batch(() => {
+      if (hasPairedHosts()) pairingModalOpen.set(true);
+      advancedSheetOpen.set(false);
+      deepLinkRequest.set({ target: 'scan' });
+    });
   }
 }
 

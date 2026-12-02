@@ -350,8 +350,9 @@ impl ServerCommand {
                 Ok(())
             }
             Self::Invite(args) => {
-                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
-                let invite = client
+                let trust = args.trust.read_server_trust().await?;
+                let client = MakaServerClient::new(&args.server, membership::tls_trust(&trust))?;
+                let mut invite = client
                     .invite(
                         &args.admin_token,
                         &InviteRequest {
@@ -367,7 +368,41 @@ impl ServerCommand {
                         },
                     )
                     .await?;
-                println!("{}", serde_json::to_string(&invite)?);
+                let admin_pin = match trust {
+                    ServerTrust::LeafSha256(bytes) => Some(hex::encode(bytes)),
+                    ServerTrust::CaDer(ca_der) => {
+                        let leaf =
+                            MakaServerClient::ca_verified_leaf_sha256(&invite.server_url, ca_der)
+                                .await?;
+                        invite.cert_sha256 = Some(hex::encode(leaf));
+                        None
+                    }
+                    ServerTrust::System => None,
+                };
+                let mut link = reqwest::Url::parse("maka://server/v1")?;
+                {
+                    let mut query = link.query_pairs_mut();
+                    query
+                        .append_pair("url", &invite.server_url)
+                        .append_pair("invite", &invite.token);
+                    if let Some(pin) = admin_pin.as_ref().or(invite.cert_sha256.as_ref()) {
+                        query.append_pair("pin", pin);
+                    }
+                }
+                #[derive(serde::Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct InviteOutput {
+                    #[serde(flatten)]
+                    invite: maka_remote_transport::maka_server::Invite,
+                    invite_link: String,
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string(&InviteOutput {
+                        invite,
+                        invite_link: link.into(),
+                    })?
+                );
                 Ok(())
             }
             Self::Hosts(Hosts {

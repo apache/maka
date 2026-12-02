@@ -62,6 +62,7 @@ impl DeferredHost {
             name: "Remote computer".into(),
             kind: crate::bindings::RootKind::Remote,
             connected: generation != 0,
+            connecting: false,
             mirrored: true,
             admission: (generation != 0).then(|| generation.to_string()),
             host_fs: false,
@@ -77,13 +78,19 @@ impl DeferredHost {
         Instance::new(RoomScope)
     }
     pub fn read_mirror(&self, request: JsonValue) -> JsonValue {
-        let session = &request["sessionId"];
         assert_eq!(request["rootId"], "remote");
         assert_eq!(request["kind"], "transcript");
+        let session = request["sessionId"].as_str().unwrap();
         json!({"kind":"ready","value":{
             "rootId":"remote","sessionId":session,"kind":"room","title":"Offline Room",
             "lastSyncedAtMs":1,"nextCursor":null,
-            "messages":[{"id":"offline-message","bodyText":format!("Offline transcript: {}", session.as_str().unwrap())}],
+            "messages":[{
+                "messageId":"offline-message","role":"assistant","createdAtMs":1,
+                "bodyText":format!("Offline transcript: {session}")
+            }],
+            "pendingApprovals":[{
+                "requestId":"waiting","summary":"Allow changes to workspace","createdAtMs":1
+            }],
         }})
     }
 }
@@ -284,6 +291,13 @@ fn remote_room_selected_from_the_list_stays_open_across_disconnect_and_reconnect
     admission.store(0, Ordering::Relaxed);
     app.fast_forward(Duration::from_secs(15)).unwrap();
     app.wait_for("text:Offline transcript: room-b").unwrap();
+    app.wait_for("text:Allow changes to workspace").unwrap();
+    app.wait_for("text:Pending approvals").unwrap();
+    assert!(
+        !app.screen()
+            .enabled("label:Remote computer is offline")
+            .unwrap()
+    );
 
     admission.store(2, Ordering::Relaxed);
     app.fast_forward(Duration::from_secs(15)).unwrap();
