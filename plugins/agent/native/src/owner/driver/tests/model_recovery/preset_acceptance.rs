@@ -123,6 +123,106 @@ fn text_messages(request: &Value) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_input_uses_the_model_vision_declaration() -> TestResult<()> {
+    use base64::Engine as _;
+    use maka_capabilities::call::immutable_bytes;
+
+    let mut rig = Rig::new()?;
+    let mut provider = Provider::start().await?;
+    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+        let base = rig.directory.path().to_path_buf();
+        let boot = bootstrap(&base, provider.server.base_url(), false).await?;
+        attach(&mut rig, &boot).await?;
+        let client = rig.client.as_ref().unwrap();
+        let catalog = call(client, "settings", "connections", json!({"kind":"start"})).await?;
+        let connection = call(client, "settings", "create", json!({
+            "expectedCatalogRevision":catalog["revision"],
+            "connection":{
+                "slug":"vision-fixture","name":"Vision fixture",
+                "provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"ollama"},
+                "configuration":{"baseUrl":boot.base_url},"enabled":true,
+                "enabledModelIds":["fixture-text","fixture-image","fixture-unknown"],
+                "modelOverrides":{
+                    "fixture-text":{"codeMode":false,"vision":false},
+                    "fixture-image":{"codeMode":false,"vision":true},
+                    "fixture-unknown":{"codeMode":false}
+                }
+            }
+        })).await?;
+        assert_eq!(connection["kind"], "committed", "{connection}");
+        let mut png = std::io::Cursor::new(Vec::new());
+        let pixels = image::RgbImage::from_pixel(2, 2, image::Rgb([255, 64, 0]));
+        pixels.write_to(&mut png, image::ImageFormat::Png)?;
+        let file = immutable_bytes("orange.png".into(), png.into_inner());
+
+        for (model_id, vision) in [
+            ("fixture-text", Some(false)),
+            ("fixture-image", Some(true)),
+            ("fixture-unknown", None),
+        ] {
+            let model = json!({"connectionId":connection["connection"]["connectionId"],"modelId":model_id});
+            let session = create(client, &base, &model, None).await?;
+            let id = session["id"].as_str().unwrap();
+            let uploaded = call_with_attachments(client, "agent", "uploadAttachment", json!({
+                "sessionId":id,"name":"orange.png","bytes":file.bytes(),"digest":file.metadata()["digest"]
+            }), Attachments::from([("file".into(), file.clone())])).await?;
+            assert_eq!(uploaded["kind"], "uploaded", "{uploaded}");
+            let sent = call(client, "agent", "send", json!({
+                "sessionId":id,"message":"Describe this image.","attachments":[uploaded["attachment"]["id"]],"delivery":"queue"
+            })).await?;
+            assert_eq!(sent["kind"], "queued", "{sent}");
+            let (request, response) = provider.next().await?;
+            assert_eq!(request["model"], model_id);
+            let content = &request["messages"].as_array().unwrap().last().unwrap()["content"];
+            let image_url = content.as_array().into_iter().flatten()
+                .find_map(|part| part["image_url"]["url"].as_str());
+            if vision == Some(false) {
+                let text = content.as_str().ok_or("expected a text-only user message")?;
+                assert!(text.contains("name: \"orange.png\"\nmime_type: \"image/png\"\n</attachment>"), "{request}");
+                assert_eq!(image_url, None);
+            } else {
+                let data = image_url.and_then(|url| url.strip_prefix("data:image/png;base64,"))
+                    .ok_or_else(|| format!("missing inline PNG: {request}"))?;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
+                assert_eq!(image::load_from_memory(&bytes)?.to_rgb8(), pixels);
+            }
+            if vision.is_some() {
+                response.reply_text("Done.");
+                quiescent_message(client, id, &sent["messageId"]).await?;
+                continue;
+            }
+
+            response.send_plan(fatal("Unsupported image"));
+            loop {
+                let work = call(client, "agent", "work", json!({
+                    "sessionId":id,"target":{"kind":"message","messageId":sent["messageId"]}
+                })).await?;
+                match work["execution"]["state"]["kind"].as_str() {
+                    Some("failed") => break,
+                    Some("completed" | "cancelled") => panic!("expected a failed turn: {work}"),
+                    _ => tokio::task::yield_now().await,
+                }
+            }
+            assert!(provider.requests.try_recv().is_err(), "image rejection was retried");
+            let history = call(client, "agent", "sessionRead", json!({
+                "sessionId":id,"position":"tail"
+            })).await?;
+            assert_eq!(history["run"]["state"], "failed", "{history}");
+            assert_eq!(history["run"]["error"], "provider rejected image input (status 400): Unsupported image", "{history}");
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    })).catch_unwind().await;
+    provider.server.shutdown().await;
+    let cleanup = tokio::time::timeout(Duration::from_secs(30), rig.finish()).await?;
+    match outcome {
+        Ok(result) => result??,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_provider_search_continues_without_replaying_the_call() -> TestResult<()> {
     let mut rig = Rig::new()?;
     rig.model_idle_timeout = Some(Duration::from_millis(600));

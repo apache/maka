@@ -115,7 +115,7 @@ impl Snapshot {
                 capabilities.chat = capabilities
                     .chat
                     .or(Some(known.entry.can_use_as_chat_default));
-                capabilities.vision = capabilities.vision.or(Some(known.entry.supports_vision));
+                capabilities.vision = capabilities.vision.or(known.entry.default_supports_vision);
                 entries.insert(
                     id.clone(),
                     ModelInfo {

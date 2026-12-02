@@ -41,7 +41,7 @@ pub(super) struct StepPromptPrefix {
     pub baseline: Option<ContentRef>,
     pub covered_through: u64,
     pub target_digest: String,
-    pub supports_vision: bool,
+    pub allows_image_input: bool,
     pub language: maka_agent_facts::language::Language,
     pub system: Option<maka_agent_facts::execution::SystemPrompt>,
     pub previous_checkpoint_id: Option<String>,
