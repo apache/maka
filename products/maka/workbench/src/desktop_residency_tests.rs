@@ -254,6 +254,40 @@ fn desktop_residency_keeps_draft_and_work_across_close_reopen_and_ui_changes() {
 }
 
 #[test]
+fn macos_tray_layout_can_hide_the_window_and_restore_the_default_menu() {
+    let (mut app, exits) = start(Os::MacOs, Idiom::Desktop, false);
+    let event = "menuBar.trayChanged";
+    app.send_host_event(
+        event,
+        serde_json::json!({
+            "order": ["hide", "open", "quit"], "shown": ["hide"], "primary": true
+        }),
+    )
+    .unwrap();
+    let items = actions(&tray(&app).unwrap().menu);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].label, "Hide Maka");
+    let hide = items[0].id;
+    select(&mut app, hide);
+    assert!(!app.window_state("main").unwrap().unwrap().visible);
+    app.send_host_event(event, JsonValue::Null).unwrap();
+    let items = actions(&tray(&app).unwrap().menu);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Open Maka", "Quit Maka"]
+    );
+    let click = tray(&app).unwrap().click;
+    select(&mut app, click);
+    assert!(app.window_state("main").unwrap().unwrap().visible);
+    select(&mut app, hide);
+    assert!(app.window_state("main").unwrap().unwrap().visible);
+    assert_eq!(exits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn bootstrap_start_hidden_keeps_main_window_hidden_until_tray_reopens_it() {
     use nsh_core::desktop::WindowRequest;
     let (mut app, _) = start_with_options(Os::MacOs, Idiom::Desktop, true, None, true);

@@ -17,15 +17,34 @@
  * under the License.
  */
 
-import { cleanup, effect, host, platform } from 'nsh';
+import { cleanup, effect, host, platform, signal } from 'nsh';
 import { Application, currentWindow, isAvailable, Tray } from 'nsh/desktop';
 import { appearance } from './appearance';
 import { tr } from './locale';
+
+type TrayCommand = 'open' | 'quit' | 'hide';
+interface TrayLayout {
+  order: TrayCommand[];
+  shown: TrayCommand[];
+  primary: boolean;
+}
+const defaultLayout: TrayLayout = {
+  order: ['open', 'quit'],
+  shown: ['open', 'quit'],
+  primary: false,
+};
 
 /** The Bootstrap owner outlives replaceable UI contributions. */
 export function nativeDesktop() {
   if (!isAvailable || !platform.desktop || platform.idiom === 'terminal') return;
   const main = currentWindow();
+
+  const layout = signal(defaultLayout);
+  if (platform.os === 'macos') {
+    host.on('menuBar.trayChanged', (value: TrayLayout | null) =>
+      layout.set(value ?? defaultLayout),
+    );
+  }
 
   main.set({ closeOnPress: false });
   if ((host.params as { startHidden?: boolean }).startHidden === true) {
@@ -40,15 +59,23 @@ export function nativeDesktop() {
       Tray.set(null);
       return;
     }
+    const { order, shown, primary } = layout();
+    const commands = {
+      open: { label: tr('Open Maka'), onSelect: () => main.focus() },
+      hide: { label: tr('Hide {label}', { label: 'Maka' }), onSelect: () => main.hide() },
+      quit: { label: tr('Quit Maka'), onSelect: () => host.post('terminal.exit') },
+    };
     Tray.set({
       icon: `asset:/maka/tray-${icon}.svg`,
       tooltip: 'Maka',
-      onClick: () => main.focus(),
-      menu: [
-        { label: tr('Open Maka'), onSelect: () => main.focus() },
-        { type: 'separator' },
-        { label: tr('Quit Maka'), onSelect: () => host.post('terminal.exit') },
-      ],
+      ...(primary ? {} : { onClick: () => main.focus() }),
+      menu: order
+        .filter((id) => shown.includes(id))
+        .flatMap((id, index) =>
+          id === 'quit' && index > 0
+            ? [{ type: 'separator' as const }, commands[id]]
+            : [commands[id]],
+        ),
     });
   });
 }
