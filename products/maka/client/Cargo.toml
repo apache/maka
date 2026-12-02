@@ -28,6 +28,7 @@ maka-agent-facts.workspace = true
 maka-capabilities.workspace = true
 maka-host-runtime.workspace = true
 maka-plugin-core.workspace = true
+maka-remote-client.workspace = true
 schemars = { workspace = true, features = ["uuid1"] }
 serde.workspace = true
 serde_json.workspace = true

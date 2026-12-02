@@ -22,7 +22,7 @@
 
 use maka_event_log::root::RootLocation;
 use maka_host_runtime::application::host::{Client as HostClient, discovery, startup};
-use maka_workbench::bindings::Bindings;
+use maka_workbench::bindings::{Bindings, HostFilesystem};
 use nsh_engine::EngineConfig;
 #[cfg(not(windows))]
 use std::path::Path;
@@ -73,6 +73,7 @@ impl Connection {
             #[cfg(not(windows))]
             epoch,
             runtime,
+            HostFilesystem::Native,
         ))
     }
 
@@ -85,12 +86,12 @@ impl Connection {
     ) -> Result<Self, String> {
         let (client, directory) =
             maka_workbench::host::admit_in(host, root, directory, "desktop").await?;
-        let mut connection = Self::mount(client, directory, runtime);
-        connection.config.context = connection
-            .config
-            .context
-            .with(maka_workbench::RemoteHostFilesystem);
-        Ok(connection)
+        Ok(Self::mount(
+            client,
+            directory,
+            runtime,
+            HostFilesystem::Remote,
+        ))
     }
 
     fn mount(
@@ -99,8 +100,9 @@ impl Connection {
         #[cfg(not(windows))] endpoint: PathBuf,
         #[cfg(not(windows))] epoch: Uuid,
         runtime: Handle,
+        filesystem: HostFilesystem,
     ) -> Self {
-        let bindings = Bindings::new(client, runtime.clone());
+        let bindings = Bindings::with_host_filesystem(client, runtime.clone(), filesystem);
         let mut config = maka_workbench::configuration(bindings.registry(None), runtime);
         config.context = config.context.with(bindings.reload());
         config.data_dir = Some(directory);

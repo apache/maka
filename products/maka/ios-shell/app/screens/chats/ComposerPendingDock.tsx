@@ -323,7 +323,15 @@ export function ComposerPendingDock(props: {
                               }}
                             />
 
-                            <If when={send().state === 'failed'}>
+                            <If
+                              when={(() => {
+                                const pending = failed();
+                                return (
+                                  pending.state === 'failed' ||
+                                  !!(pending.attempt && pending.messageId)
+                                );
+                              })()}
+                            >
                               <DockAction
                                 label={tr('Retry')}
                                 disabled={ctrl.sending() || props.generation === undefined}

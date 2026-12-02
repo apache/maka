@@ -150,7 +150,13 @@ impl StagedFile {
 
     /// Selects this snapshot's bytes for the renderer, so they stay out of the JS heap.
     pub fn image_uri(&self) -> Option<String> {
-        has_preview(&self.snapshot).then(|| format!("{STAGED_IMAGE_PREFIX}{}", self.id))
+        has_preview(&self.snapshot).then(|| {
+            format!(
+                "{STAGED_IMAGE_PREFIX}{}/{}",
+                self.owner.client().source().state_domain,
+                self.id
+            )
+        })
     }
 }
 
@@ -248,7 +254,7 @@ struct UploadWatch {
 
 impl UploadSubscription {
     pub(super) fn new(scope: Arc<Scope>) -> Self {
-        let receiver = scope.owner.client.watch_uploads();
+        let receiver = scope.owner.client().watch_uploads();
         Self {
             scope,
             updates: Arc::new(Mutex::new(UploadWatch {

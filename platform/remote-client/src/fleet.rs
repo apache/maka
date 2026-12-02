@@ -18,7 +18,7 @@
  */
 
 use crate::{
-    Attachments, PendingOperationJournal, PreparedMutation, RemoteClientError,
+    Attachments, PendingOperationJournal, PreparedMutation, RemoteCallHandle, RemoteClientError,
     RemoteHostConnection, RootId,
     client::mutation_reply_result,
     journal::{JournalDispatch, OperationReceipt, OperationRequest, ReceiptSource},
@@ -27,6 +27,7 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::{Arc, RwLock},
 };
 use uuid::Uuid;
@@ -34,6 +35,10 @@ use uuid::Uuid;
 /// An already admitted connection to exactly one Root.
 pub trait RootTransport: Send + Sync {
     fn root_id(&self) -> &str;
+
+    fn remote_calls(&self) -> Option<RemoteCallHandle> {
+        None
+    }
 
     fn call<'a>(
         &'a self,
@@ -70,6 +75,42 @@ impl RootTransport for RemoteHostConnection {
         self.root_id()
     }
 
+    fn remote_calls(&self) -> Option<RemoteCallHandle> {
+        Some(self.call_handle())
+    }
+
+    fn call<'a>(
+        &'a self,
+        endpoint: &'a str,
+        method: &'a str,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value, RemoteClientError>> {
+        Box::pin(self.query(endpoint, method, params))
+    }
+
+    fn prepare_mutation<'a>(
+        &'a self,
+        op_id: Uuid,
+        endpoint: &'a str,
+        method: &'a str,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Box<dyn PreparedRootMutation>, RemoteClientError>> {
+        Box::pin(async move {
+            RootTransport::prepare_mutation(&self.call_handle(), op_id, endpoint, method, params)
+                .await
+        })
+    }
+}
+
+impl RootTransport for RemoteCallHandle {
+    fn root_id(&self) -> &str {
+        self.root_id()
+    }
+
+    fn remote_calls(&self) -> Option<RemoteCallHandle> {
+        Some(self.clone())
+    }
+
     fn call<'a>(
         &'a self,
         endpoint: &'a str,
@@ -88,7 +129,6 @@ impl RootTransport for RemoteHostConnection {
     ) -> BoxFuture<'a, Result<Box<dyn PreparedRootMutation>, RemoteClientError>> {
         Box::pin(async move {
             let prepared = self
-                .call_handle()
                 .prepare_mutation_with_request(
                     endpoint.to_owned().into(),
                     method.to_owned().into(),
@@ -171,6 +211,14 @@ impl FleetRouter {
         self.transports.read().unwrap().keys().cloned().collect()
     }
 
+    /// Pin the current remote session for calls or subscriptions that must
+    /// remain on the admission the caller already observed.
+    pub fn remote_calls(&self, root_id: &RootId) -> Result<RemoteCallHandle, RemoteClientError> {
+        self.get(root_id)?.remote_calls().ok_or_else(|| {
+            RemoteClientError::Protocol(format!("Root '{root_id}' has no remote session"))
+        })
+    }
+
     pub async fn call(
         &self,
         root_id: &RootId,
@@ -193,11 +241,6 @@ impl FleetRouter {
         params: Value,
     ) -> Result<Value, RemoteClientError> {
         let transport = self.get(root_id);
-        if op_id.is_nil() {
-            return Err(RemoteClientError::Protocol(
-                "operation ID must not be nil".into(),
-            ));
-        }
         let request = OperationRequest {
             op_id,
             root_id: root_id.clone(),
@@ -206,7 +249,7 @@ impl FleetRouter {
             method: method.to_owned(),
             params,
         };
-        let params = match self.journal.begin(request, transport.is_ok()).await? {
+        let params = match self.begin(request, transport.is_ok()).await? {
             JournalDispatch::Send(params) => params,
             JournalDispatch::Cached(receipt) => return receipt.into_result(),
             JournalDispatch::Missing => {
@@ -217,6 +260,113 @@ impl FleetRouter {
             .await
     }
 
+    /// Journal a mutation on a pinned admission. Attachments stay in memory.
+    /// Callers must use receipt-only reconciliation for operations that need
+    /// those attachments again.
+    pub async fn call_remote_idempotent<F, P>(
+        &self,
+        calls: &RemoteCallHandle,
+        op_id: Uuid,
+        scope: &str,
+        (endpoint, method, params): (&str, &str, Value),
+        attachments: Attachments,
+        (before_confirm, on_progress, deadline): (
+            impl FnOnce(String) -> P,
+            impl FnMut(Value) -> F,
+            Option<tokio::time::Instant>,
+        ),
+    ) -> Result<Value, RemoteClientError>
+    where
+        F: Future<Output = ()>,
+        P: Future<Output = Result<(), String>>,
+    {
+        let root_id: RootId = calls
+            .root_id()
+            .parse()
+            .map_err(|error: crate::InvalidRootId| {
+                RemoteClientError::Protocol(error.to_string())
+            })?;
+        let request = OperationRequest {
+            op_id,
+            root_id: root_id.clone(),
+            scope: scope.to_owned(),
+            endpoint: endpoint.to_owned(),
+            method: method.to_owned(),
+            params,
+        };
+        let params = match self.begin(request, true).await? {
+            JournalDispatch::Send(params) => params,
+            JournalDispatch::Cached(receipt) => return receipt.into_result(),
+            JournalDispatch::Missing => return Err(RemoteClientError::UnknownRoot(root_id)),
+        };
+        let prepare = async {
+            let prepared = calls
+                .prepare_mutation_with_request(
+                    endpoint.into(),
+                    method.into(),
+                    params,
+                    attachments,
+                    op_id,
+                )
+                .await?;
+            before_confirm(prepared.reference().get().to_owned())
+                .await
+                .map_err(RemoteClientError::HostRejected)?;
+            let reference: Value = serde_json::from_str(prepared.reference().get())?;
+            Ok((prepared, reference))
+        };
+        let prepare = async {
+            if let Some(deadline) = deadline {
+                tokio::time::timeout_at(deadline, prepare)
+                    .await
+                    .map_err(|_| {
+                        RemoteClientError::HostRejected(
+                            "Timed out preparing the Host mutation".into(),
+                        )
+                    })?
+            } else {
+                prepare.await
+            }
+        };
+        self.dispatch_prepared(
+            op_id,
+            prepare,
+            |(_, reference)| reference,
+            |(prepared, reference)| async move {
+                let confirm = prepared.confirm_with_reference(reference.clone(), on_progress);
+                if let Some(deadline) = deadline {
+                    tokio::time::timeout_at(deadline, confirm)
+                        .await
+                        .unwrap_or_else(|cause| {
+                            Err(RemoteClientError::MutationUncertain {
+                                reference,
+                                cause: Box::new(RemoteClientError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    cause,
+                                ))),
+                            })
+                        })
+                } else {
+                    confirm.await
+                }
+            },
+        )
+        .await
+    }
+
+    async fn begin(
+        &self,
+        request: OperationRequest,
+        allow_create: bool,
+    ) -> Result<JournalDispatch, RemoteClientError> {
+        if request.op_id.is_nil() {
+            return Err(RemoteClientError::Protocol(
+                "operation ID must not be nil".into(),
+            ));
+        }
+        self.journal.begin(request, allow_create).await
+    }
+
     async fn dispatch_mutation(
         &self,
         transport: &dyn RootTransport,
@@ -225,11 +375,27 @@ impl FleetRouter {
         method: &str,
         params: Value,
     ) -> Result<Value, RemoteClientError> {
+        self.dispatch_prepared(
+            op_id,
+            transport.prepare_mutation(op_id, endpoint, method, params),
+            |prepared| prepared.reference(),
+            |prepared| prepared.confirm(),
+        )
+        .await
+    }
+
+    async fn dispatch_prepared<P, F>(
+        &self,
+        op_id: Uuid,
+        prepare: impl Future<Output = Result<P, RemoteClientError>>,
+        reference: impl FnOnce(&P) -> &Value,
+        confirm: impl FnOnce(P) -> F,
+    ) -> Result<Value, RemoteClientError>
+    where
+        F: Future<Output = Result<Value, RemoteClientError>>,
+    {
         let result = async {
-            let prepared = match transport
-                .prepare_mutation(op_id, endpoint, method, params)
-                .await
-            {
+            let prepared = match prepare.await {
                 Ok(prepared) => prepared,
                 Err(RemoteClientError::HostRejected(diagnostic)) => {
                     return self
@@ -245,12 +411,12 @@ impl FleetRouter {
             };
             if let Some(receipt) = self
                 .journal
-                .bind_reference(op_id, prepared.reference())
+                .bind_reference(op_id, reference(&prepared))
                 .await?
             {
                 return Ok(receipt);
             }
-            let receipt = OperationReceipt::from_result(prepared.confirm().await)?;
+            let receipt = OperationReceipt::from_result(confirm(prepared).await)?;
             self.journal
                 .record_receipt(op_id, receipt, ReceiptSource::Host)
                 .await
@@ -277,6 +443,37 @@ impl FleetRouter {
         op_id: Uuid,
         receipt_endpoint: &str,
     ) -> Result<Value, RemoteClientError> {
+        self.reconcile_with(root_id, op_id, receipt_endpoint, true, None)
+            .await
+    }
+
+    /// Reconcile on the supplied admission, optionally limiting recovery to
+    /// reading a receipt for a request with ephemeral attachments.
+    pub async fn reconcile_remote(
+        &self,
+        calls: &RemoteCallHandle,
+        op_id: Uuid,
+        receipt_endpoint: &str,
+        replay: bool,
+    ) -> Result<Value, RemoteClientError> {
+        let root_id = calls
+            .root_id()
+            .parse()
+            .map_err(|error: crate::InvalidRootId| {
+                RemoteClientError::Protocol(error.to_string())
+            })?;
+        self.reconcile_with(&root_id, op_id, receipt_endpoint, replay, Some(calls))
+            .await
+    }
+
+    async fn reconcile_with(
+        &self,
+        root_id: &RootId,
+        op_id: Uuid,
+        receipt_endpoint: &str,
+        replay: bool,
+        pinned: Option<&dyn RootTransport>,
+    ) -> Result<Value, RemoteClientError> {
         let operation = self
             .journal
             .get(op_id)
@@ -291,7 +488,14 @@ impl FleetRouter {
                 tokio::task::spawn_blocking(move || serde_json::from_str(&receipt)).await??;
             return receipt.into_result();
         }
-        let transport = self.get(root_id)?;
+        let registered;
+        let transport = match pinned {
+            Some(transport) => transport,
+            None => {
+                registered = self.get(root_id)?;
+                registered.as_ref()
+            }
+        };
         if let Some(reference) = operation.reference_json {
             let reference: Value = serde_json::from_str(&reference)?;
             let reply = transport
@@ -312,10 +516,13 @@ impl FleetRouter {
                 return Err(RemoteClientError::OperationNeedsReconciliation(op_id));
             }
         }
+        if !replay {
+            return Err(RemoteClientError::OperationNeedsReconciliation(op_id));
+        }
         let payload = operation.payload_json;
         let params = tokio::task::spawn_blocking(move || serde_json::from_str(&payload)).await??;
         self.dispatch_mutation(
-            transport.as_ref(),
+            transport,
             op_id,
             &operation.endpoint,
             &operation.method,

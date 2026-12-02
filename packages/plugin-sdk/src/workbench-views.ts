@@ -267,7 +267,6 @@ export const conversationPreviewView = defineUiViewContract<ConversationPreviewI
 );
 
 export interface RoomWorkspaceHandle {
-  selected(): string | null;
   title(): string;
   open(sessionId: string): Promise<boolean>;
   flush(): Promise<void>;
@@ -280,7 +279,8 @@ export interface RoomWorkspaceHandle {
 }
 
 export interface RoomWorkspaceInput<Element = unknown> {
-  initialSessionId: string | null;
+  sessionId(): string | null;
+  selectRoom(sessionId: string | null): boolean;
   agentSessionId(): string | null;
   active(): boolean;
   visible(): boolean;

@@ -1,0 +1,857 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::{
+    CONTROL_METHODS, Client, Result, Subscription, SubscriptionEvent, error, settings_route,
+};
+use maka_capabilities::call::Attachments;
+use maka_host_runtime::application::host::{Client as HostClient, default_host_name};
+use maka_plugin_core::operation::{
+    OperationCleanup, OperationOutcome, OperationReply, OperationResult, Receipt,
+};
+use maka_remote_client::{
+    DeviceIdentity, FleetRouter, MirrorRequest, PendingOperationJournal, RemoteCallHandle,
+    RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId, ServerConnection,
+    ServerEnrollment, ServerPeerId, TlsTrust,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashSet},
+    future::Future,
+    path::PathBuf,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+use tokio::sync::{Mutex, OnceCell};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
+
+const WORKBENCH_SCOPE: &str = "workbench";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootKind {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Debug)]
+pub struct RootInfo {
+    pub root_id: RootId,
+    pub name: String,
+    pub kind: RootKind,
+    pub connected: bool,
+    pub mirrored: bool,
+    pub admission: Option<String>,
+    pub endpoints: Vec<String>,
+}
+
+pub struct WebSocketRoot {
+    pub root_id: RootId,
+    pub endpoint: String,
+    pub bearer: String,
+    pub name: Option<String>,
+    pub client_instance: Option<String>,
+}
+
+/// The shell's original IPC scope and its independently admitted remote Roots.
+pub struct FleetClient {
+    local: Client,
+    remotes: Arc<StdMutex<BTreeMap<RootId, Registration>>>,
+    mutations: OnceCell<RemoteMutations>,
+    server: OnceCell<StdMutex<Option<ServerConnection>>>,
+    server_update: Mutex<()>,
+    revoked: StdMutex<HashSet<RootId>>,
+    shutdown: CancellationToken,
+    anchors: TaskTracker,
+}
+
+struct Registration {
+    server_peer: Option<ServerPeerId>,
+    name: String,
+    endpoints: Vec<String>,
+    connection: Option<Arc<RemoteRoot>>,
+}
+
+impl Registration {
+    fn info(&self, root_id: &RootId) -> RootInfo {
+        RootInfo {
+            root_id: root_id.clone(),
+            name: self.name.clone(),
+            kind: RootKind::Remote,
+            connected: self.connection.is_some(),
+            mirrored: self.server_peer.is_some(),
+            admission: self
+                .connection
+                .as_ref()
+                .map(|root| root.session.to_string()),
+            endpoints: self.endpoints.clone(),
+        }
+    }
+}
+
+struct RemoteMutations {
+    router: FleetRouter,
+    journal: PendingOperationJournal,
+    active: StdMutex<HashSet<Uuid>>,
+}
+
+struct ActiveMutation<'a> {
+    active: &'a StdMutex<HashSet<Uuid>>,
+    id: Uuid,
+}
+
+impl Drop for ActiveMutation<'_> {
+    fn drop(&mut self) {
+        self.active.lock().unwrap().remove(&self.id);
+    }
+}
+
+pub enum RootMutation {
+    Returned(Value),
+    Rejected(String),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRootMutation {
+    pub root_id: RootId,
+    pub operation_id: Uuid,
+    pub endpoint: String,
+    pub method: String,
+    pub input: Value,
+}
+
+impl RemoteMutations {
+    async fn open(path: PathBuf) -> Result<Self> {
+        let journal = PendingOperationJournal::open(path).await.map_err(error)?;
+        let router = FleetRouter::new(journal.clone());
+        Ok(Self {
+            router,
+            journal,
+            active: StdMutex::default(),
+        })
+    }
+
+    async fn pending(&self, root_id: &RootId) -> Result<Vec<PendingRootMutation>> {
+        let unresolved = self.journal.unresolved(root_id).await.map_err(error)?;
+        tokio::task::spawn_blocking(move || {
+            unresolved
+                .into_iter()
+                .filter(|operation| operation.scope == WORKBENCH_SCOPE)
+                .map(|operation| {
+                    Ok(PendingRootMutation {
+                        root_id: operation.root_id,
+                        operation_id: operation.op_id,
+                        endpoint: operation.endpoint,
+                        method: operation.method,
+                        input: serde_json::from_str(&operation.payload_json).map_err(error)?,
+                    })
+                })
+                .collect()
+        })
+        .await
+        .map_err(error)?
+    }
+
+    async fn mutate(
+        &self,
+        calls: &RemoteCallHandle,
+        id: Uuid,
+        endpoint: &str,
+        method: &str,
+        input: Value,
+    ) -> Result<RootMutation> {
+        if !self.active.lock().unwrap().insert(id) {
+            return Err(error(RemoteClientError::OperationInProgress(id)));
+        }
+        let _active = ActiveMutation {
+            active: &self.active,
+            id,
+        };
+        let result = self
+            .router
+            .call_remote_idempotent(
+                calls,
+                id,
+                WORKBENCH_SCOPE,
+                (endpoint, method, input),
+                maka_remote_client::Attachments::new(),
+                (
+                    |_| std::future::ready(Ok(())),
+                    |_| std::future::ready(()),
+                    None,
+                ),
+            )
+            .await;
+        let result = match result {
+            // begin() has already checked the Root, method and input against the journal.
+            Err(
+                RemoteClientError::OperationInProgress(_)
+                | RemoteClientError::OperationNeedsReconciliation(_),
+            ) => {
+                self.router
+                    .reconcile_remote(calls, id, "receipts", true)
+                    .await
+            }
+            result => result,
+        };
+        let result = match result {
+            Err(RemoteClientError::MutationCleanup {
+                diagnostic, result, ..
+            }) => {
+                eprintln!(
+                    "Remote Root '{}' operation {id} cleanup failed: {diagnostic}",
+                    calls.root_id()
+                );
+                *result
+            }
+            result => result,
+        };
+        match result {
+            Ok(value) => Ok(RootMutation::Returned(value)),
+            Err(RemoteClientError::HostRejected(diagnostic)) => {
+                Ok(RootMutation::Rejected(diagnostic))
+            }
+            Err(cause) => Err(error(cause)),
+        }
+    }
+}
+
+struct RemoteRoot {
+    session: Uuid,
+    calls: RemoteCallHandle,
+    application: OnceCell<Client>,
+    stop: CancellationToken,
+}
+
+impl RemoteRoot {
+    async fn read<T>(
+        &self,
+        call: impl Future<Output = std::result::Result<T, RemoteClientError>>,
+    ) -> Result<T> {
+        self.stop
+            .run_until_cancelled(call)
+            .await
+            .ok_or_else(|| format!("Root '{}' is disconnected", self.calls.root_id()))?
+            .map_err(error)
+    }
+}
+
+impl Drop for RemoteRoot {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl FleetClient {
+    pub fn new(local: Client) -> Self {
+        Self {
+            local,
+            remotes: Default::default(),
+            mutations: OnceCell::new(),
+            server: OnceCell::new(),
+            server_update: Mutex::new(()),
+            revoked: StdMutex::new(HashSet::new()),
+            shutdown: CancellationToken::new(),
+            anchors: TaskTracker::new(),
+        }
+    }
+
+    pub fn local(&self) -> &Client {
+        &self.local
+    }
+
+    pub async fn local_info(&self) -> Result<RootInfo> {
+        let endpoints = self.local.0.host.lock().await.catalogue().epochs();
+        Ok(RootInfo {
+            root_id: self.local.source().state_domain.parse().map_err(error)?,
+            name: default_host_name(),
+            kind: RootKind::Local,
+            connected: true,
+            mirrored: false,
+            admission: None,
+            endpoints: endpoints.into_keys().collect(),
+        })
+    }
+
+    pub async fn roots(&self) -> Result<Vec<RootInfo>> {
+        let mut roots = vec![self.local_info().await?];
+        roots.extend(
+            self.remotes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, root)| root.info(id)),
+        );
+        Ok(roots)
+    }
+
+    fn server_path(&self) -> PathBuf {
+        self.local.0.journal.path().with_extension("server.json")
+    }
+
+    async fn server(&self) -> Result<&StdMutex<Option<ServerConnection>>> {
+        self.server
+            .get_or_try_init(|| async {
+                Ok(StdMutex::new(
+                    ServerConnection::load(&self.server_path())
+                        .await
+                        .map_err(error)?,
+                ))
+            })
+            .await
+    }
+
+    async fn device_identity(&self) -> Result<DeviceIdentity> {
+        let path = self.local.0.journal.path().with_extension("device.ed25519");
+        tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&path).map_err(error))
+            .await
+            .map_err(error)?
+    }
+
+    pub async fn enroll_server(&self, input: ServerEnrollment) -> Result<()> {
+        let _update = self.server_update.lock().await;
+        let identity = self.device_identity().await?;
+        let server = ServerConnection::enroll(&self.server_path(), &identity, input)
+            .await
+            .map_err(error)?;
+        self.remotes.lock().unwrap().retain(|_, root| {
+            if root.server_peer.is_some() {
+                if let Some(connection) = root.connection.take() {
+                    connection.stop.cancel();
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.revoked.lock().unwrap().clear();
+        *self.server().await?.lock().unwrap() = Some(server);
+        Ok(())
+    }
+
+    pub async fn mirror(&self, request: MirrorRequest) -> Result<Value> {
+        let server = self
+            .server()
+            .await?
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("Maka Server is not configured")?;
+        server.mirror(request).await.map_err(error)
+    }
+
+    pub async fn refresh_directory(&self) -> Result<()> {
+        let _update = self.server_update.lock().await;
+        let Some(server) = self.server().await?.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        let directory = Arc::new(server.directory().await.map_err(error)?);
+        self.revoked
+            .lock()
+            .unwrap()
+            .clone_from(&directory.revoked.iter().cloned().collect());
+        let local = &self.local.source().state_domain;
+        let to_dial = {
+            let mut roots = self.remotes.lock().unwrap();
+            if self.shutdown.is_cancelled() {
+                return Err("client fleet is closing".into());
+            }
+            roots.retain(|id, registration| {
+                let current = directory
+                    .hosts
+                    .iter()
+                    .find(|host| host.root_id.as_str() == id.as_str());
+                let removed = directory.revoked.contains(id)
+                    || (registration.server_peer.is_some() && current.is_none());
+                if removed {
+                    if let Some(connection) = registration.connection.take() {
+                        connection.stop.cancel();
+                    }
+                    return false;
+                }
+                true
+            });
+            let mut to_dial = Vec::new();
+            for host in &directory.hosts {
+                if host.root_id.as_str() == local {
+                    continue;
+                }
+                let id: RootId = host.root_id.clone().into();
+                let root = roots.entry(id.clone()).or_insert_with(|| Registration {
+                    name: host.display_name.clone(),
+                    server_peer: Some(host.peer_id.clone()),
+                    endpoints: Vec::new(),
+                    connection: None,
+                });
+                if (root.server_peer.as_ref() != Some(&host.peer_id) || !host.online)
+                    && let Some(connection) = root.connection.take()
+                {
+                    connection.stop.cancel();
+                }
+                root.name.clone_from(&host.display_name);
+                root.server_peer = Some(host.peer_id.clone());
+                if host.online && root.connection.is_none() {
+                    to_dial.push((id, host.clone()));
+                }
+            }
+            to_dial
+        };
+        if to_dial.is_empty() {
+            return Ok(());
+        }
+        let identity = Arc::new(self.device_identity().await?);
+        let mut dials = tokio::task::JoinSet::new();
+        for (id, host) in to_dial {
+            let directory = directory.clone();
+            let identity = identity.clone();
+            dials.spawn(async move {
+                let result = directory.connect(&identity, &host).await;
+                (id, host.display_name, result)
+            });
+        }
+        while let Some(result) = self
+            .shutdown
+            .run_until_cancelled(dials.join_next())
+            .await
+            .flatten()
+        {
+            let (id, name, result) = result.map_err(error)?;
+            match result {
+                Ok(connection) => {
+                    self.register_remote(id, Some(name), connection)?;
+                }
+                Err(error) => eprintln!("Connect to Maka Server Root {id}: {error}"),
+            }
+        }
+        Ok(())
+    }
+
+    fn require_remote(&self, root: &RootId) -> Result<()> {
+        if self.shutdown.is_cancelled() {
+            return Err("client fleet is closing".into());
+        }
+        if self.revoked.lock().unwrap().contains(root) {
+            return Err(format!("Root '{root}' was revoked by Maka Server"));
+        }
+        if root.as_str() == self.local.source().state_domain {
+            return Err(format!(
+                "Root '{root}' already uses the local IPC connection"
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn connect_websocket(&self, input: WebSocketRoot) -> Result<RootInfo> {
+        self.require_remote(&input.root_id)?;
+        let client_instance = input
+            .client_instance
+            .unwrap_or_else(|| self.local.source().state_domain.clone());
+        let connection = self
+            .shutdown
+            .run_until_cancelled(RemoteHostConnection::connect_websocket(
+                input.endpoint.trim(),
+                TlsTrust::System,
+                input.bearer.into(),
+                input.root_id.as_str(),
+                client_instance.into(),
+            ))
+            .await
+            .ok_or("client fleet is closing")?
+            .map_err(error)?;
+        self.register_remote(input.root_id, input.name, connection)
+    }
+
+    /// Install an authenticated session. Existing scopes retain the admission
+    /// they acquired even when this Root reconnects.
+    pub fn register_remote(
+        &self,
+        root_id: RootId,
+        name: Option<String>,
+        mut connection: RemoteHostConnection,
+    ) -> Result<RootInfo> {
+        if connection.root_id() != root_id.as_str() {
+            return Err(error(RemoteClientError::RootIdMismatch {
+                expected: root_id.to_string(),
+                actual: connection.root_id().into(),
+            }));
+        }
+        let session = connection.session();
+        let stop = self.shutdown.child_token();
+        let root = Arc::new(RemoteRoot {
+            session,
+            calls: connection.call_handle(),
+            application: OnceCell::new(),
+            stop: stop.clone(),
+        });
+        let mut remotes = self.remotes.lock().unwrap();
+        self.require_remote(&root_id)?;
+        let registration = Registration {
+            server_peer: remotes
+                .get(&root_id)
+                .and_then(|old| old.server_peer.clone()),
+            name: name
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| remotes.get(&root_id).map(|root| root.name.clone()))
+                .unwrap_or_else(|| root_id.to_string()),
+            endpoints: connection.endpoint_names(),
+            connection: Some(root.clone()),
+        };
+        let info = registration.info(&root_id);
+        if let Some(previous) = remotes.insert(root_id.clone(), registration)
+            && let Some(old) = previous.connection
+        {
+            old.stop.cancel();
+        }
+        let registry = Arc::downgrade(&self.remotes);
+        self.anchors.spawn(async move {
+            let disconnected = tokio::select! {
+                biased;
+                () = stop.cancelled() => None,
+                result = connection.disconnected() => Some(result),
+            };
+            if let Some(registry) = registry.upgrade() {
+                let mut roots = registry.lock().unwrap();
+                if let Some(root) = roots.get_mut(&root_id)
+                    && root
+                        .connection
+                        .as_ref()
+                        .is_some_and(|root| root.session == session)
+                {
+                    root.connection = None;
+                }
+            }
+            stop.cancel();
+            if let Some(application) = root.application.get() {
+                match tokio::time::timeout(Duration::from_secs(3), application.close()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        eprintln!("Close application on remote Root {root_id}: {error}")
+                    }
+                    Err(error) => eprintln!("Close application on remote Root {root_id}: {error}"),
+                }
+            }
+            let cleanup = match disconnected {
+                Some(result) => result.map_err(error),
+                None => tokio::time::timeout(Duration::from_secs(3), connection.close())
+                    .await
+                    .map_err(error)
+                    .and_then(|result| result.map_err(error)),
+            };
+            if let Err(error) = cleanup {
+                eprintln!("Remote Root {root_id} session ended: {error}");
+            }
+        });
+        Ok(info)
+    }
+
+    pub fn root(&self, root_id: &RootId) -> Result<RootScope<'_>> {
+        if root_id.as_str() == self.local.source().state_domain {
+            return Ok(RootScope {
+                target: Target::Local(&self.local),
+            });
+        }
+        let remotes = self.remotes.lock().unwrap();
+        let root = remotes
+            .get(root_id)
+            .ok_or_else(|| error(RemoteClientError::UnknownRoot(root_id.clone())))?
+            .connection
+            .clone()
+            .ok_or_else(|| format!("Root '{root_id}' is disconnected"))?;
+        Ok(RootScope {
+            target: Target::Remote(self, root),
+        })
+    }
+
+    /// List this admitted Root's interrupted Workbench writes from the client journal.
+    pub async fn pending_mutations(&self, root_id: &RootId) -> Result<Vec<PendingRootMutation>> {
+        match self.root(root_id)?.target {
+            Target::Local(_) => Ok(Vec::new()),
+            Target::Remote(_, _) => self.mutations().await?.pending(root_id).await,
+        }
+    }
+
+    pub async fn close_remotes(&self) {
+        {
+            let mut remotes = self.remotes.lock().unwrap();
+            self.shutdown.cancel();
+            remotes.clear();
+            self.anchors.close();
+        }
+        self.anchors.wait().await;
+    }
+
+    /// Close the journal after the shell has drained its remote mutation tasks.
+    pub async fn close_remote_journal(&self) -> Result<()> {
+        if let Some(mutations) = self.mutations.get() {
+            mutations.journal.clone().close().await.map_err(error)?;
+        }
+        Ok(())
+    }
+
+    async fn mutations(&self) -> Result<&RemoteMutations> {
+        self.mutations
+            .get_or_try_init(|| {
+                RemoteMutations::open(self.local.0.journal.path().with_extension("remote.sqlite"))
+            })
+            .await
+    }
+}
+
+impl Drop for FleetClient {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+/// Calls and subscriptions stay on the Root selected by the caller.
+pub struct RootScope<'a> {
+    target: Target<'a>,
+}
+
+enum Target<'a> {
+    Local(&'a Client),
+    Remote(&'a FleetClient, Arc<RemoteRoot>),
+}
+
+impl RootScope<'_> {
+    /// Full application capabilities on the transport pinned by this Root.
+    pub async fn application(&self) -> Result<Client> {
+        let (fleet, root) = match &self.target {
+            Target::Local(client) => return Ok((*client).clone()),
+            Target::Remote(fleet, root) => (*fleet, root),
+        };
+        let application = root.application.get_or_try_init(|| async {
+            let calls = root.calls.clone();
+            let peer = calls.is_authenticated_peer();
+            let client_instance = calls.client_instance();
+            let lifetime = root.stop.clone();
+            let open: maka_host_runtime::application::host::OpenChannel = Arc::new(move || {
+                let calls = calls.clone();
+                let lifetime = lifetime.clone();
+                Box::pin(async move {
+                    let channel = lifetime
+                        .run_until_cancelled(calls.open_channel())
+                        .await
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::NotConnected,
+                                "remote Root admission retired",
+                            )
+                        })?
+                        .map_err(std::io::Error::other)?;
+                    Ok(Box::new(channel) as _)
+                })
+            });
+            let host = if peer {
+                HostClient::connect_authenticated_peer(open, None).await?
+            } else {
+                HostClient::connect_on(open, None, Some(client_instance)).await?
+            };
+            if host.source().state_domain != root.calls.root_id() {
+                return Err("remote application admission changed Roots".into());
+            }
+            // Separate journal ownership keeps workspace and draft state scoped
+            // to the selected Root, including across live admissions.
+            let path = fleet
+                .local
+                .0
+                .journal
+                .path()
+                .with_extension(format!("root-{}.sqlite", root.calls.root_id()));
+            let journal = super::Journal::open(&path).await?;
+            Client::new(host, journal, "receipts".into())
+        });
+        root.stop
+            .run_until_cancelled(application)
+            .await
+            .ok_or_else(|| format!("Root '{}' is disconnected", root.calls.root_id()))?
+            .cloned()
+    }
+
+    pub async fn query(&self, endpoint: &str, method: &str, input: Value) -> Result<Value> {
+        match &self.target {
+            Target::Local(client) => client.query(endpoint, method, input).await,
+            Target::Remote(_, root) => root.read(root.calls.query(endpoint, method, input)).await,
+        }
+    }
+
+    /// Reuse the same ID and input to retrieve or reconcile an interrupted remote write.
+    pub async fn mutate(
+        &self,
+        id: Uuid,
+        endpoint: &str,
+        method: &str,
+        input: Value,
+    ) -> Result<RootMutation> {
+        if id.is_nil() {
+            return Err("operation ID must not be nil".into());
+        }
+        match &self.target {
+            Target::Local(client) => {
+                let mutation = if endpoint == "agent" && CONTROL_METHODS.contains(&method) {
+                    client.control(id, method, input).await?
+                } else if settings_route(endpoint, method) {
+                    client
+                        .settings_mutation(id, endpoint, method, input, Attachments::new())
+                        .await?
+                } else {
+                    let session = input
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    client
+                        .mutation(
+                            id,
+                            endpoint,
+                            method,
+                            input,
+                            Attachments::new(),
+                            session,
+                            json!({}),
+                        )
+                        .await?
+                };
+                mutation.prepare().await?;
+                mutation_output(mutation.confirm().await?).map(RootMutation::Returned)
+            }
+            Target::Remote(fleet, root) => {
+                fleet
+                    .mutations()
+                    .await?
+                    .mutate(&root.calls, id, endpoint, method, input)
+                    .await
+            }
+        }
+    }
+
+    pub async fn subscribe(
+        &self,
+        endpoint: &str,
+        method: &str,
+        input: Value,
+    ) -> Result<RootSubscription> {
+        let subscription = match &self.target {
+            Target::Local(client) => {
+                Stream::Local(client.subscribe(endpoint, method, input).await?)
+            }
+            Target::Remote(_, root) => {
+                let stream = root
+                    .read(root.calls.subscribe(endpoint, method, input))
+                    .await?;
+                Stream::Remote {
+                    stream: Mutex::new(Some(stream)),
+                    stop: root.stop.child_token(),
+                    _root: root.clone(),
+                }
+            }
+        };
+        Ok(RootSubscription(subscription))
+    }
+}
+
+fn mutation_output(reply: OperationReply) -> Result<Value> {
+    match reply.receipt {
+        Receipt::Recorded {
+            outcome:
+                OperationOutcome::Returned {
+                    result: OperationResult::Success { value },
+                },
+            cleanup: OperationCleanup::Confirmed,
+        } => Ok(value),
+        Receipt::Recorded {
+            outcome:
+                OperationOutcome::Returned {
+                    result: OperationResult::Failure { diagnostic },
+                },
+            cleanup: OperationCleanup::Confirmed,
+        }
+        | Receipt::Unavailable { diagnostic }
+        | Receipt::Recorded {
+            cleanup: OperationCleanup::Failed { diagnostic },
+            ..
+        }
+        | Receipt::Recorded {
+            outcome: OperationOutcome::Unknown { diagnostic },
+            ..
+        } => Err(diagnostic),
+        Receipt::Recorded {
+            outcome: OperationOutcome::NotExecuted { .. },
+            ..
+        } => Err("Host prevented the operation before execution".into()),
+        _ => Err("Host operation has no confirmed result".into()),
+    }
+}
+
+pub struct RootSubscription(Stream);
+
+impl From<Subscription> for RootSubscription {
+    fn from(subscription: Subscription) -> Self {
+        Self(Stream::Local(subscription))
+    }
+}
+
+enum Stream {
+    Local(Subscription),
+    Remote {
+        stream: Mutex<Option<RemoteSubscription>>,
+        stop: CancellationToken,
+        _root: Arc<RemoteRoot>,
+    },
+}
+
+impl RootSubscription {
+    pub async fn next(&self) -> Result<Option<Value>> {
+        match &self.0 {
+            Stream::Local(subscription) => {
+                Ok(subscription.next().await?.map(|event| match event {
+                    SubscriptionEvent::Item(value) | SubscriptionEvent::Finished(value) => value,
+                }))
+            }
+            Stream::Remote { stream, stop, .. } => {
+                let mut stream = stream.lock().await;
+                let Some(stream) = stream.as_mut() else {
+                    return Ok(None);
+                };
+                match stop.run_until_cancelled(stream.next()).await {
+                    Some(result) => result.map_err(error),
+                    None => Ok(None),
+                }
+            }
+        }
+    }
+
+    pub async fn close(&self) -> Result<()> {
+        match &self.0 {
+            Stream::Local(subscription) => subscription.close().await,
+            Stream::Remote { stream, stop, .. } => {
+                stop.cancel();
+                let stream = stream.lock().await.take();
+                match stream {
+                    Some(stream) => stream.cancel().await.map_err(error),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+}

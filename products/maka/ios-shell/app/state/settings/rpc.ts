@@ -62,7 +62,6 @@ export function settingsRpc(rootId: string, writeGeneration?: () => number | und
         endpoint(name),
         method,
         input as Record<string, unknown>,
-        undefined,
         rootId,
       );
     },

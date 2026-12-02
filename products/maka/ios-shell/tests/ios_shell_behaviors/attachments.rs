@@ -49,9 +49,13 @@ fn driver(channel: &HostChannel) -> (Headless, RpcDriver) {
     let bundle = Bundle::source(
         r#"
         import {host} from 'nsh';
+        import { randomUUID } from 'crypto';
         host.on('test.rpc', async requests => {
             const results = await Promise.all(requests.map(async ([name, input]) => {
-                try { return {ok: await host.call(name, input)}; }
+                try {
+                    if (name === "ios.hostMutate") input.operationId = randomUUID();
+                    return {ok: await host.call(name, input)};
+                }
                 catch (error) { return {error: String(error)}; }
             }));
             host.post('test.attachments.reply', results);
@@ -133,7 +137,7 @@ async fn room_picker_streams_photo_and_binary_to_the_real_host_in_order() {
         let support = tempfile::tempdir().unwrap();
         let channel = HostChannel::new();
         let runtime = tokio::runtime::Handle::current();
-        let bridge = HostBridge::attach(channel.clone(), support.path().into(), runtime.clone()).unwrap();
+        let bridge = HostBridge::attach(channel.clone(), support.path().into(), runtime.clone()).await.unwrap();
         let (driver_engine, mut rpc) = driver(&channel);
         let ticket = rpc.call("ios.beginPairing", json!({
             "uri":remote.uri,"relayUrl":relay_url,"relayToken":RELAY_TOKEN,

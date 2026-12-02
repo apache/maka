@@ -27,7 +27,12 @@ import { sameValue } from '../../../../../plugins/shared/value';
 import { displayText } from '../locale';
 
 export type Contribution = UiContributionRef;
-export type Panel = { contribution: Contribution; input?: unknown; instance: number };
+export type Panel = {
+  runtime: UiRuntime<JSX.Element>;
+  contribution: Contribution;
+  input?: unknown;
+  instance: number;
+};
 export type PanelRoute = { instance: InstanceId; id: string; input?: unknown };
 
 export const contributionTitle = (item: Contribution) =>
@@ -38,7 +43,7 @@ export const contributionTitle = (item: Contribution) =>
     : displayText(item.declaration.title);
 
 export function createWorkbenchPlugins(
-  runtime: UiRuntime<JSX.Element>,
+  runtime: () => UiRuntime<JSX.Element> | null,
   options: {
     sessionId(): string | null;
     showPanel(): void;
@@ -48,14 +53,23 @@ export function createWorkbenchPlugins(
   const panel = signal<Panel | null>(null);
   let nextPanel = 0;
   let restorePanel = options.restorePanel;
-  cleanup(
-    runtime.handlePanels((contribution, input) => {
-      options.showPanel();
-      panel.set({ contribution, input, instance: ++nextPanel });
-    }),
-  );
+  effect(() => {
+    const active = runtime();
+    if (!active) return;
+    cleanup(
+      active.handlePanels((contribution, input) => {
+        options.showPanel();
+        panel.set({ runtime: active, contribution, input, instance: ++nextPanel });
+      }),
+    );
+  });
   effect(() => {
     const previous = panel();
+    const active = runtime();
+    if (previous && previous.runtime !== active) {
+      panel.set(null);
+      return;
+    }
     const route = previous
       ? {
           instance: previous.contribution.instance.instance,
@@ -63,19 +77,18 @@ export function createWorkbenchPlugins(
           input: previous.input,
         }
       : restorePanel;
-    if (!route || !runtime.ready()) return;
+    if (!route || !active?.ready()) return;
     restorePanel = null;
-    const contribution = runtime
+    const contribution = active
       .panels()
       .find((item) => item.id === route.id && sameValue(item.instance.instance, route.instance));
     if (!contribution) {
       if (previous) panel.set(null);
     } else if (!previous || previous.contribution.key !== contribution.key) {
-      panel.set({ contribution, input: route.input, instance: ++nextPanel });
+      panel.set({ runtime: active, contribution, input: route.input, instance: ++nextPanel });
     }
   });
   return {
-    runtime,
     panel,
     sessionId: options.sessionId,
     panelRoute(): PanelRoute | null {

@@ -172,7 +172,7 @@ impl MessageDictation {
         {
             // NSH installs the storage context for async engine tasks.
             let prefix =
-                this.with(|r| format!("dictation.{}.", r.owner.client.source().state_domain));
+                this.with(|r| format!("dictation.{}.", r.owner.client().source().state_domain));
             if nsh_core::storage::Storage::get_item(&format!("{prefix}enabled")).as_deref()
                 != Some("true")
             {

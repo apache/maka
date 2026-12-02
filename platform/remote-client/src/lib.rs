@@ -36,7 +36,10 @@ pub use fleet::{FleetRouter, PreparedRootMutation, RootTransport};
 pub use journal::{OperationState, PendingOperation, PendingOperationJournal};
 pub use pairing::{PendingPairing, RedeemedPairing, RelayAuthorization};
 pub use root::{InvalidRootId, RootId};
-pub use server_read::{MakaServerReadClient, MirrorReadFilter, ServerReadError};
+pub use server_read::{
+    MakaServerReadClient, MirrorReadFilter, MirrorRequest, ServerConnection, ServerDirectory,
+    ServerEnrollment, ServerReadError,
+};
 pub use store::{HostProfile, SavedHosts};
 
 pub use maka_remote_pairing::{

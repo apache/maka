@@ -1,0 +1,733 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::{
+    operation::{PROGRESS_ACK_STALL_TIMEOUT, PROGRESS_WINDOW},
+    *,
+};
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpListener;
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+use uuid::Uuid;
+
+fn message(error: MutationFailure) -> String {
+    match error {
+        MutationFailure::NotSubmitted(detail)
+        | MutationFailure::Rejected(detail)
+        | MutationFailure::Unconfirmed(detail) => detail,
+    }
+}
+
+async fn open_anchor(
+    listener: &TcpListener,
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut finalizing = accept_async(socket).await.unwrap();
+    let finalize = read_frame(&mut finalizing).await;
+    assert_eq!(finalize["request"]["kind"], "finalize_access_for_root");
+    send_frame(
+        &mut finalizing,
+        json!({"kind":"finalized","value":{"Ok":null}}),
+    )
+    .await;
+
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut ws = accept_async(socket).await.unwrap();
+    let open = read_frame(&mut ws).await;
+    assert_eq!(open["request"]["kind"], "connect");
+    assert_eq!(open["client_instance"], finalize["client_instance"]);
+    ws
+}
+
+fn input(listener: &TcpListener) -> Value {
+    json!({"endpoint": format!("ws://{}/runtime-host", listener.local_addr().unwrap()),
+           "bearer":"fixture", "rootId":"root", "clientInstance":"test"})
+}
+
+#[tokio::test]
+async fn reserved_secret_fields_and_non_object_credential_inputs_fail_before_host_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    for input in [
+        json!({"nested":{"secret":"not-on-wire"}}),
+        json!({"nested":[{"secret":null}]}),
+    ] {
+        for call in ["ios.hostQuery", "ios.subscribe", "ios.hostMutate"] {
+            let args = json!({"rootId":"root","endpoint":"web","method":"saveKey","input":input});
+            let error = if call == "ios.subscribe" {
+                bridge
+                    .open_subscription(args, HostSender::default())
+                    .await
+                    .unwrap_err()
+            } else if call == "ios.hostMutate" {
+                message(bridge.mutate(args, None).await.unwrap_err())
+            } else {
+                bridge.dispatch(call, args).await.unwrap_err()
+            };
+            assert!(error.contains("secret"), "{error}");
+        }
+    }
+    for (endpoint, method) in [
+        ("web", "saveKey"),
+        ("settings", "saveCredential"),
+        ("settings", "saveUsageCredential"),
+        ("settings", "updateNetwork"),
+    ] {
+        let error = bridge
+            .mutate(
+                json!({
+                    "rootId":"root", "endpoint":endpoint, "method":method, "input":[], "secret":"attachment"
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        let error = message(error);
+        assert!(error.contains("must be a JSON object"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_redeemed_profile_waiting_to_save_survives_disconnect_but_not_remove() {
+    for unpair in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+            .await
+            .unwrap();
+        let bridge = &attached.bridge;
+        let profile: HostProfile = serde_json::from_value(json!({
+            "rootId":"root", "hostName":"Paired Host", "hostPeerId":bridge.peer_id,
+            "relays":[], "directEndpoints":[],
+        }))
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let id = {
+            let mut state = bridge.state.lock().await;
+            let id = state.start_admission("root", cancel.clone());
+            state.redeeming.insert(
+                id,
+                Redeeming {
+                    root: "root".into(),
+                    pause_on_save: false,
+                },
+            );
+            id
+        };
+        let edit = bridge.profile_edits.lock().await;
+        let action = bridge.dispatch(
+            if unpair {
+                "ios.removeHost"
+            } else {
+                "ios.disconnectHost"
+            },
+            json!({"rootId":"root"}),
+        );
+        tokio::pin!(action);
+        assert!(futures_util::poll!(&mut action).is_pending());
+        // This is the post-redeem path: the invite is spent and a profile is ready.
+        let save = bridge.save_redeemed(id, profile, None);
+        tokio::pin!(save);
+        assert!(futures_util::poll!(&mut save).is_pending());
+        drop(edit);
+        action.await.unwrap();
+        if unpair {
+            assert!(save.await.unwrap_err().contains("removed"));
+        } else {
+            save.await.unwrap();
+        }
+        assert!(cancel.is_cancelled());
+        let stored = SavedHosts::load(&bridge.profile_path).unwrap();
+        assert_eq!(
+            stored.get("root").map(HostProfile::reconnect_paused),
+            (!unpair).then_some(true)
+        );
+        let snapshot = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
+        assert_ne!(snapshot["connections"]["root"]["status"], "connected");
+        assert_eq!(
+            snapshot["hosts"].as_array().unwrap().len(),
+            usize::from(!unpair)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_websocket_anchor_drops_the_connection_before_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = attached.bridge.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let args = input(&listener);
+    let connecting =
+        tokio::spawn(async move { bridge.dispatch("ios.connectWebSocket", args).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut ws = open_anchor(&listener).await;
+        attached
+            .bridge
+            .dispatch("ios.cancelPairing", json!({"rootId":"root"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            connecting.await.unwrap().unwrap_err(),
+            "connection cancelled"
+        );
+        assert!(matches!(ws.next().await, None | Some(Err(_))));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stale_ui_anchor_cannot_put_query_mutation_or_subscription_on_the_new_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = attached.bridge.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let args = input(&listener);
+    let connecting =
+        tokio::spawn(async move { bridge.dispatch("ios.connectWebSocket", args).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut ws = open_anchor(&listener).await;
+        let session = Uuid::new_v4();
+        let connected = json!({"kind":"connected", "value":{
+            "version":1,"epoch":Uuid::new_v4(),"session":session,
+            "source":{"stateDomain":"root","deployment":Uuid::new_v4(),"revision":1},
+            "consumers":{"agent":[Uuid::new_v4()]},
+            "catalogue":{"endpoints":{"agent":{"registration_epoch":Uuid::new_v4()}}},
+        }});
+        let bytes = serde_json::to_vec(&connected).unwrap();
+        let mut frame = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend_from_slice(&bytes);
+        ws.send(Message::Binary(frame.into())).await.unwrap();
+        let state = connecting.await.unwrap().unwrap();
+        assert_eq!(state["connections"]["root"]["connection"]["session"], session.to_string());
+        let stale = json!({"rootId":"root","generation": state["connections"]["root"]["connection"]["generation"],"anchorSession":Uuid::new_v4(),"endpoint":"agent","method":"openBot",
+                           "input":{},"subscriptionId":"watch", "operationId":Uuid::new_v4()});
+        let (query, mutation) = tokio::join!(
+            attached.bridge.dispatch("ios.hostQuery", stale.clone()),
+            attached.bridge.mutate(stale.clone(), None),
+        );
+        assert_eq!(
+            query.unwrap_err(),
+            "remote Host anchor no longer matches UI"
+        );
+        assert_eq!(
+            message(mutation.unwrap_err()),
+            "remote Host anchor no longer matches UI"
+        );
+        assert!(
+            matches!(attached.bridge.open_subscription(stale, HostSender::default()).await,
+            Err(reason) if reason == "remote Host anchor no longer matches UI")
+        );
+    })
+    .await
+    .unwrap();
+}
+
+async fn send_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    value: Value,
+) {
+    let bytes = serde_json::to_vec(&value).unwrap();
+    let mut frame = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
+    frame.extend_from_slice(&bytes);
+    ws.send(Message::Binary(frame.into())).await.unwrap();
+}
+
+async fn read_frame(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Value {
+    let _prefix = ws.next().await.unwrap().unwrap();
+    serde_json::from_slice(&ws.next().await.unwrap().unwrap().into_data()).unwrap()
+}
+
+#[tokio::test]
+async fn another_host_can_disconnect_while_a_query_and_a_mutation_are_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let session_a = Uuid::new_v4();
+        let session_b = Uuid::new_v4();
+        let connect = |listener: &TcpListener, root: &str| {
+            let mut args = input(listener);
+            args["rootId"] = json!(root);
+            bridge.dispatch("ios.connectWebSocket", args)
+        };
+        let (a_state, b_state, anchor_a, _anchor_b) = tokio::join!(
+            connect(&a, "a"),
+            connect(&b, "b"),
+            admit_anchor(&a, "a", session_a),
+            admit_anchor(&b, "b", session_b),
+        );
+        a_state.unwrap();
+        let b_generation = b_state.unwrap()["connections"]["b"]["connection"]["generation"].clone();
+        let args = |method| {
+            json!({
+                "rootId": "b", "generation": b_generation, "operationId": Uuid::new_v4(), "endpoint": "agent", "method": method, "input": {}
+            })
+        };
+        let (query, mutation, ()) =
+            tokio::join!(
+                bridge.dispatch("ios.hostQuery", args("read")),
+                bridge.mutate(args("write"), None),
+                async {
+                    let (method, first) = open_rpc(&b, session_b).await;
+                    let (other, second) = open_rpc(&b, session_b).await;
+                    assert_ne!(method, other);
+                    let (mut query, mut mutation) = if method == "read" {
+                        (first, second)
+                    } else {
+                        (second, first)
+                    };
+                    let reference = json!({"operation": Uuid::new_v4()});
+                    send_frame(
+                        &mut mutation,
+                        json!({"kind":"prepared","reference":reference}),
+                    )
+                    .await;
+                    assert_eq!(read_frame(&mut mutation).await["kind"], "confirm");
+
+                    drop(anchor_a);
+                    loop {
+                        let state = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
+                        if state["connections"]["a"]["status"] != "connected" {
+                            assert_eq!(
+                                state["connections"]["b"]["connection"]["session"],
+                                session_b.to_string()
+                            );
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+
+                    send_frame(&mut query, json!({
+                    "kind":"finished","result":{"Ok":"read result"},"cleanup":{"Ok":null}
+                })).await;
+                    send_frame(
+                        &mut mutation,
+                        json!({
+                            "kind":"mutation","cleanup":{"Ok":null},
+                            "reply":{"reference":reference,"receipt":{
+                                "kind":"recorded","outcome":{"kind":"returned",
+                                    "result":{"kind":"success","value":"write result"}}
+                            }}
+                        }),
+                    )
+                    .await;
+                },
+            );
+        assert_eq!(query.unwrap()["value"], "read result");
+        assert_eq!(mutation.unwrap()["value"], "write result");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn progress_backpressure_is_lossless_and_isolated_to_the_call() {
+    let (_dir, host, app, mut events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (a_generation, a_session, _anchor_a) = progress_host(bridge, &a, "a").await;
+        let (b_generation, b_session, _anchor_b) = progress_host(bridge, &b, "b").await;
+        let (mut a_call, a_ref) = start_progress(bridge, &a, "a", a_generation, a_session).await;
+        for step in 0..PROGRESS_WINDOW * 2 {
+            send_frame(&mut a_call, json!({"kind":"progress","value":step})).await;
+        }
+        finish_mutation(&mut a_call, a_ref).await;
+
+        let mut last = Value::Null;
+        for step in 0..PROGRESS_WINDOW {
+            last = events.recv().await.unwrap();
+            assert_progress(&last, "a", a_generation, json!(step));
+        }
+
+        // B's only prompt and its terminal error arrive while A is still unacked.
+        let (mut b_call, _) = start_progress(bridge, &b, "b", b_generation, b_session).await;
+        let prompt = json!({"url":"https://login.example.test/device","user_code":"SINGLE"});
+        send_frame(&mut b_call, json!({"kind":"progress","value":prompt})).await;
+        send_frame(
+            &mut b_call,
+            json!({"kind":"aborted","reason":"login failed"}),
+        )
+        .await;
+        assert_progress(&events.recv().await.unwrap(), "b", b_generation, prompt);
+        let terminal = events.recv().await.unwrap();
+        assert_eq!(terminal["rootId"], "b");
+        assert!(terminal["error"].as_str().unwrap().contains("login failed"));
+        assert!(events.try_recv().is_err(), "unacked A exceeded its window");
+
+        // Returning only one credit must deliver exactly the next frame.
+        ack_progress(bridge, &last, 1);
+        assert_progress(
+            &events.recv().await.unwrap(),
+            "a",
+            a_generation,
+            json!(PROGRESS_WINDOW),
+        );
+        ack_progress(bridge, &last, PROGRESS_WINDOW);
+        for step in PROGRESS_WINDOW + 1..PROGRESS_WINDOW * 2 {
+            assert_progress(
+                &events.recv().await.unwrap(),
+                "a",
+                a_generation,
+                json!(step),
+            );
+        }
+        // The terminal reply does not require ACKs for the last window.
+        assert_eq!(
+            events.recv().await.unwrap(),
+            json!({"rootId":"a","reply":{"value":"done"}}),
+        );
+    })
+    .await
+    .unwrap();
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retiring_the_host_wakes_unacked_progress_without_masking_the_error() {
+    let (_dir, host, app, mut events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+    let bridge = &host.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (old, session, _anchor) = progress_host(bridge, &listener, "root").await;
+        let (mut blocked, _) = start_progress(bridge, &listener, "root", old, session).await;
+        fill_progress_window(&mut blocked, &mut events, old).await;
+        send_frame(
+            &mut blocked,
+            json!({"kind":"aborted","reason":"original error"}),
+        )
+        .await;
+
+        let (new, session, _anchor) = progress_host(bridge, &listener, "root").await;
+        assert_ne!(old, new);
+        let terminal = events.recv().await.unwrap();
+        assert_eq!(terminal["rootId"], "root");
+        assert!(
+            terminal["error"]
+                .as_str()
+                .unwrap()
+                .contains("original error")
+        );
+
+        let (mut call, reference) = start_progress(bridge, &listener, "root", new, session).await;
+        send_frame(&mut call, json!({"kind":"progress","value":"fresh"})).await;
+        finish_mutation(&mut call, reference).await;
+        assert_progress(&events.recv().await.unwrap(), "root", new, json!("fresh"));
+        assert_eq!(
+            events.recv().await.unwrap(),
+            json!({"rootId":"root","reply":{"value":"done"}}),
+        );
+    })
+    .await
+    .unwrap();
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detaching_the_app_or_dropping_the_bridge_wakes_unacked_progress() {
+    for detach_app in [true, false] {
+        let (_dir, host, app, mut events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT).await;
+        let bridge = host.bridge.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (generation, session, _anchor) = progress_host(&bridge, &listener, "root").await;
+            let (mut call, _) =
+                start_progress(&bridge, &listener, "root", generation, session).await;
+            fill_progress_window(&mut call, &mut events, generation).await;
+            send_frame(&mut call, json!({"kind":"aborted","reason":"last error"})).await;
+            if detach_app {
+                drop(app);
+                assert!(matches!(call.next().await, None | Some(Err(_))));
+            } else {
+                drop(host);
+                let terminal = events.recv().await.unwrap();
+                assert!(terminal["error"].as_str().unwrap().contains("last error"));
+                drop(app);
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_progress_leaves_the_terminal_host_error_visible() {
+    let stall_timeout = Duration::from_millis(50);
+    let (_dir, host, _app, mut events) = progress_fixture(stall_timeout).await;
+    let bridge = &host.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (generation, session, _anchor) = progress_host(bridge, &listener, "root").await;
+        let (mut call, _) = start_progress(bridge, &listener, "root", generation, session).await;
+        for step in 0..PROGRESS_WINDOW {
+            send_frame(&mut call, json!({"kind":"progress","value":step})).await;
+            assert_progress(
+                &events.recv().await.unwrap(),
+                "root",
+                generation,
+                json!(step),
+            );
+        }
+
+        let start = tokio::time::Instant::now();
+        for step in PROGRESS_WINDOW..2 * PROGRESS_WINDOW {
+            send_frame(&mut call, json!({"kind":"progress","value":step})).await;
+        }
+        send_frame(
+            &mut call,
+            json!({"kind":"aborted","reason":"Host aborted the mutation"}),
+        )
+        .await;
+
+        let reply = events.recv().await.unwrap();
+        assert_eq!(reply["rootId"], "root");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("Host aborted the mutation")
+        );
+        assert!(start.elapsed() >= stall_timeout);
+        assert!(
+            events.try_recv().is_err(),
+            "stalled call exceeded the progress window"
+        );
+    })
+    .await
+    .expect("stalled progress blocked the terminal Host error");
+}
+
+async fn progress_fixture(
+    stall_timeout: Duration,
+) -> (
+    tempfile::TempDir,
+    HostBridge,
+    nsh_testing::Headless,
+    tokio::sync::mpsc::UnboundedReceiver<Value>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let channel = HostChannel::new();
+    let host = HostBridge::attach_with_timeouts(
+        channel.clone(),
+        dir.path().into(),
+        Handle::current(),
+        stall_timeout,
+        CHAT_MUTATION_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let bundle = nsh_engine::Bundle::source(
+        r#"
+        import { host } from 'nsh';
+        host.on('ios.mutationProgress', event => host.post('test.event', event));
+        host.on('test.ack', ack => host.post('ios.ackMutationProgress', ack));
+        import { randomUUID } from 'crypto';
+        host.on('test.mutate', async (data) => {
+            const {rootId} = data;
+            try {
+                const reply = await host.call('ios.hostMutate', { ...data, operationId: randomUUID() }, {timeout: 0});
+                host.post('test.event', reply.rejected ? {rootId, error: reply.rejected} : {rootId, reply});
+            } catch (error) {
+                host.post('test.event', {rootId, error: String(error)});
+            }
+        });
+    "#
+        .to_owned(),
+    )
+    .with_capabilities_json(Some(r#"{"host":true}"#))
+    .unwrap();
+    let (events, received) = tokio::sync::mpsc::unbounded_channel();
+    channel.handle("test.event", move |mut call| {
+        events.send(call.take_data()).unwrap();
+    });
+    let mut engine = nsh_engine::EngineConfig::new(bundle);
+    engine.host = channel;
+    engine.runtime = Some(Handle::current());
+    (
+        dir,
+        host,
+        nsh_testing::Headless::start(engine).unwrap(),
+        received,
+    )
+}
+
+async fn progress_host(
+    bridge: &Arc<Bridge>,
+    listener: &TcpListener,
+    root: &str,
+) -> (
+    u64,
+    Uuid,
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) {
+    let session = Uuid::new_v4();
+    let mut args = input(listener);
+    args["rootId"] = json!(root);
+    let (snap, anchor) = tokio::join!(
+        bridge.dispatch("ios.connectWebSocket", args),
+        admit_anchor(listener, root, session),
+    );
+    (
+        snap.unwrap()["connections"][root]["connection"]["generation"]
+            .as_u64()
+            .unwrap(),
+        session,
+        anchor,
+    )
+}
+
+async fn start_progress(
+    bridge: &Bridge,
+    listener: &TcpListener,
+    root: &str,
+    generation: u64,
+    session: Uuid,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    Value,
+) {
+    bridge
+        .channel
+        .send(
+            "test.mutate",
+            json!({
+                "rootId":root, "generation":generation, "endpoint":"agent",
+                "method":"write", "input":{}, "progressId":"shared",
+            }),
+        )
+        .unwrap();
+    let (_, mut call) = open_rpc(listener, session).await;
+    let reference = prepare_mutation(&mut call).await;
+    (call, reference)
+}
+
+async fn fill_progress_window(
+    call: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    generation: u64,
+) {
+    for step in 0..=PROGRESS_WINDOW {
+        send_frame(call, json!({"kind":"progress","value":step})).await;
+    }
+    for step in 0..PROGRESS_WINDOW {
+        assert_progress(
+            &events.recv().await.unwrap(),
+            "root",
+            generation,
+            json!(step),
+        );
+    }
+}
+
+fn assert_progress(event: &Value, root: &str, generation: u64, value: Value) {
+    assert_eq!(event["rootId"], root, "{event}");
+    assert_eq!(event["generation"], generation, "{event}");
+    assert_eq!(event["progressId"], "shared", "{event}");
+    assert_eq!(event["value"], value, "{event}");
+}
+
+fn ack_progress(bridge: &Bridge, event: &Value, sequence: u64) {
+    bridge
+        .channel
+        .send(
+            "test.ack",
+            json!({
+                "deliveryId":event["deliveryId"], "sequence":sequence,
+            }),
+        )
+        .unwrap();
+}
+
+async fn prepare_mutation(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) -> Value {
+    let reference = json!({"operation":Uuid::new_v4()});
+    send_frame(ws, json!({"kind":"prepared","reference":reference})).await;
+    assert_eq!(read_frame(ws).await["kind"], "confirm");
+    reference
+}
+
+async fn finish_mutation(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    reference: Value,
+) {
+    send_frame(
+        ws,
+        json!({
+            "kind":"mutation","cleanup":{"Ok":null},
+            "reply":{"reference":reference,"receipt":{"kind":"recorded","outcome":{
+                "kind":"returned","result":{"kind":"success","value":"done"},
+            }}},
+        }),
+    )
+    .await;
+}
+
+async fn admit_anchor(
+    listener: &TcpListener,
+    root: &str,
+    session: Uuid,
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    let mut ws = open_anchor(listener).await;
+    send_frame(
+        &mut ws,
+        json!({"kind":"connected", "value":{
+            "version":1,"epoch":Uuid::new_v4(),"session":session,
+            "source":{"stateDomain":root,"deployment":Uuid::new_v4(),"revision":1},
+            "consumers":{"agent":[Uuid::new_v4()]},
+            "catalogue":{"endpoints":{"agent":{"registration_epoch":Uuid::new_v4()}}},
+        }}),
+    )
+    .await;
+    ws
+}
+
+async fn open_rpc(
+    listener: &TcpListener,
+    session: Uuid,
+) -> (
+    String,
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut ws = accept_async(socket).await.unwrap();
+    assert_eq!(
+        read_frame(&mut ws).await["request"]["session"],
+        session.to_string()
+    );
+    send_frame(&mut ws, json!({"kind":"accepted"})).await;
+    let call = read_frame(&mut ws).await;
+    assert_eq!(read_frame(&mut ws).await, json!({}));
+    send_frame(&mut ws, json!({"kind":"ready"})).await;
+    (call["method"].as_str().unwrap().to_owned(), ws)
+}

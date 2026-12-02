@@ -44,8 +44,7 @@ export function PredictionRow(props: {
   const suggestion = signal<ReturnType<ComposerPrediction['current']>>(null);
   const prediction = createPredictionController({
     sessionId,
-    preferences: () =>
-      hostQuery('settings', 'assistantPreferences', {}, undefined, rootId, generation()),
+    preferences: () => hostQuery('settings', 'assistantPreferences', {}, rootId, generation()),
     generate: ctrl.generatePrediction,
     changed: suggestion.set,
     report: (cause) => console.warn('Message prediction failed:', cause),

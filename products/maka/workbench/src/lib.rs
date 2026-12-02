@@ -38,11 +38,6 @@ use tokio::sync::watch;
 #[derive(Clone)]
 pub struct Foreground(pub watch::Receiver<bool>);
 
-/// Marks a Host whose filesystem namespace differs from the shell's local OS
-/// (such as a Linux WSL Host driven from Windows), disabling the shell's
-/// native folder picker.
-pub struct RemoteHostFilesystem;
-
 /// Reads and previews interface scale from the shell's pixel renderer.
 /// The shell puts it in the engine context.
 pub struct UiScale {
@@ -128,6 +123,17 @@ mod tests {
             "en".into()
         }
 
+        #[getter]
+        pub fn root_id(&self) -> String {
+            "local".into()
+        }
+
+        pub fn refresh_directory(&self) {}
+
+        pub fn list_roots(&self) -> Vec<crate::bindings::RootInfo> {
+            vec![]
+        }
+
         pub fn dictation_storage_prefix(&self) -> String {
             "test:".into()
         }
@@ -146,6 +152,20 @@ mod tests {
             Size::new(px(480.0), px(200.0)),
             true,
         )
+    }
+
+    #[test]
+    fn restored_remote_session_survives_the_local_recent_workspace() {
+        let mut app = headless_fixture(
+            "tests/fixtures/restored-remote-session.tsx",
+            Size::new(px(1050.0), px(650.0)),
+            true,
+        );
+        app.wait_for("text:The computer is unavailable.").unwrap();
+        assert!(!app.shows("text:Recent local workspace"));
+        app.press("role:button[This computer]").unwrap();
+        app.wait_for("text:Recent local workspace").unwrap();
+        assert!(!app.shows("text:The computer is unavailable."));
     }
 
     #[test]
@@ -2387,7 +2407,9 @@ mod tests {
                 let surface = luminance(background) + 0.05;
                 let visible = raster
                     .pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .filter(|rgba| {
                         let alpha = f64::from(rgba[3]) / 255.0;
                         let color = std::array::from_fn(|i| {
@@ -2515,7 +2537,7 @@ mod tests {
         app.next_frame(std::time::Duration::from_secs(1)).unwrap();
         app.press_key("x").unwrap();
         assert_eq!(
-            app.screen().input_text("label:API key").unwrap().as_deref(),
+            app.screen().input_text("label:API key").unwrap(),
             Some("sk-testx")
         );
         app.press("label:Discard changes and reload").unwrap();
@@ -4108,8 +4130,8 @@ mod tests {
             Size::new(px(900.0), px(760.0)),
             true,
         );
-        let inputs: Arc<Mutex<HashMap<nsh_core::NodeId, (bool, bool, String)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        type ObservedInputs = Arc<Mutex<HashMap<nsh_core::NodeId, (bool, bool, String)>>>;
+        let inputs: ObservedInputs = Arc::new(Mutex::new(HashMap::new()));
         let seen = inputs.clone();
         app.observe(move |_, batch| {
             let mut map = seen.lock().unwrap();

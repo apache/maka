@@ -26,7 +26,10 @@ import {
   connectHost,
   connectWebSocket,
   disconnectHost,
+  enrollServer,
+  refreshServer,
   hostQuery,
+  hostSnapshot as snapshot,
   networkChange,
   onHostState,
   onHostPath,
@@ -34,12 +37,11 @@ import {
   onOperationRecovery,
   removeHost,
   renameHost,
-  setFilter,
-  setHostSnapshot,
   type ActiveHostInfo,
   type HostConnectionState,
   type HostStateSnapshot,
   type InvalidName,
+  type OperationRecovery,
   type ParsedTicketInfo,
   type SavedHostItem,
 } from '../bridge';
@@ -49,23 +51,10 @@ import { hapticNotification, hapticSelection } from './preferences';
 
 export const PAIR_URI_PREFIX = 'maka://pair/v1?payload=';
 
-export interface RecoveryNotice {
-  session: string;
-  settled: number;
-  pending: number;
-}
-
-export interface DisconnectNotice {
-  rootId?: string;
-  reason: string;
-}
-
-const snapshot = signal<HostStateSnapshot | null>(null);
 const bootstrapped = signal(false);
 const bootstrapError = signal<string | null>(null);
 
-// Chats scope ('all' or a specific rootId).
-const selectedScope = signal<string>('all');
+const selectedScope = signal<string | null>(null);
 
 // Onboarding / "+ Add Computer" pairing state.
 const pairingModalOpen = signal(false);
@@ -76,6 +65,7 @@ const pendingDeviceLabel = signal<string>('iPhone');
 const pairingBusy = signal(false);
 const pairingError = signal<string | null>(null);
 let pairingGeneration = 0;
+let manualWebSocketRoot: string | undefined;
 
 // Read-only deep-link navigation target (maka://chats | maka://pending | maka://settings | maka://scan).
 export type DeepLinkTarget = 'chats' | 'pending' | 'settings' | 'scan';
@@ -86,22 +76,28 @@ export const currentDeepLink = () => deepLinkRequest();
 export const clearDeepLink = () => deepLinkRequest.set(null);
 
 // Inline notices & transient feedback toast.
-const recoveryNotice = signal<RecoveryNotice | null>(null);
-const disconnectNotice = signal<DisconnectNotice | null>(null);
+const recoveryNotices = signal(new Map<string, OperationRecovery>());
+const disconnectNotices = signal(new Map<string, string>());
 const toastMessage = signal<string | null>(null);
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 // Per-host connection check status (for DeviceDetailScreen).
 const hostCheckStatus = signal<Record<string, string>>({});
 
-export const hostSnapshot = () => snapshot();
 export const isBootstrapped = () => bootstrapped();
 export const hostBootstrapError = () => bootstrapError();
 export const savedHosts = computed<SavedHostItem[]>(() => snapshot()?.hosts ?? []);
 export const devicePeerId = computed<string>(() => snapshot()?.devicePeerId ?? '');
-export const hasPairedHosts = computed<boolean>(() => savedHosts().length > 0);
+export const serverConfigured = () => snapshot()?.serverConfigured === true;
+export const hasPairedHosts = computed<boolean>(
+  () => savedHosts().length > 0 || serverConfigured(),
+);
 
 export const selectedScopeRootId = () => selectedScope();
+export const scopedHosts = computed(() => {
+  const rootId = selectedScope();
+  return rootId === null ? savedHosts() : savedHosts().filter((host) => host.rootId === rootId);
+});
 export const isPairingModalOpen = () => pairingModalOpen();
 export const isAdvancedSheetOpen = () => advancedSheetOpen();
 export const currentIncomingPairUri = () => incomingPairUri();
@@ -109,27 +105,27 @@ export const currentPendingTicket = () => pendingTicket();
 export const currentDeviceLabel = () => pendingDeviceLabel();
 export const isPairingBusy = () => pairingBusy();
 export const currentPairingError = () => pairingError();
-export const currentRecoveryNotice = () => recoveryNotice();
-export const currentDisconnectNotice = () => disconnectNotice();
 export const currentToastMessage = () => toastMessage();
 
 export function hostConnectionState(rootId: string): HostConnectionState {
-  const snap = snapshot();
-  if (!snap) return { status: 'offline' };
-  const pooled = snap.connections?.[rootId];
-  if (pooled) return pooled;
-  if (snap.active && snap.active.rootId === rootId) {
-    return { status: 'connected', connection: snap.active };
-  }
-  const item = snap.hosts.find((h) => h.rootId === rootId);
-  if (item?.status === 'connecting') return { status: 'connecting' };
-  if (item?.status === 'error') return { status: 'error', error: tr('Connection failed') };
-  return { status: 'offline' };
+  const connections = snapshot()?.connections;
+  return connections && Object.hasOwn(connections, rootId)
+    ? connections[rootId]
+    : { status: 'offline' };
 }
 
 export function activeHostInfo(rootId: string): ActiveHostInfo | null {
   const state = hostConnectionState(rootId);
   return state.status === 'connected' ? state.connection : null;
+}
+
+export function hostRecoveryNotice(rootId: string): OperationRecovery | undefined {
+  const notice = recoveryNotices().get(rootId);
+  if (notice?.session === activeHostInfo(rootId)?.session) return notice;
+}
+
+export function hostDisconnectNotice(rootId: string): string | undefined {
+  if (!hostConnectionProgress(rootId)) return disconnectNotices().get(rootId);
 }
 
 const paths = signal<Record<string, { generation: number; pathSummary: PathSummary | null }>>({});
@@ -163,27 +159,6 @@ export type HostConnectionProgress = 'connecting' | 'reconnecting';
 export function hostConnectionProgress(rootId: string): HostConnectionProgress | null {
   if (hostReconnectNotice(rootId)) return 'reconnecting';
   return hostConnectionState(rootId).status === 'connecting' ? 'connecting' : null;
-}
-
-type ScopedConnection =
-  | { kind: HostConnectionProgress | 'available' }
-  | { kind: 'offline'; host: SavedHostItem };
-
-export function scopedConnection(scope: string): ScopedConnection {
-  let connecting = false;
-  let connected = false;
-  let offline: SavedHostItem | undefined;
-  for (const host of savedHosts()) {
-    if (scope !== 'all' && scope !== host.rootId) continue;
-    const progress = hostConnectionProgress(host.rootId);
-    if (progress === 'reconnecting') return { kind: progress };
-    if (progress === 'connecting') connecting = true;
-    else if (isHostConnected(host.rootId)) connected = true;
-    else offline ??= host;
-  }
-  if (connecting) return { kind: 'connecting' };
-  if (!connected && offline) return { kind: 'offline', host: offline };
-  return { kind: 'available' };
 }
 
 export function hostStatusKind(rootId: string): StatusKind {
@@ -248,20 +223,25 @@ export function dismissToast() {
   toastMessage.set(null);
 }
 
-export function dismissRecoveryNotice() {
-  recoveryNotice.set(null);
+export function dismissRecoveryNotice(rootId: string) {
+  recoveryNotices.update((previous) => {
+    const next = new Map(previous);
+    next.delete(rootId);
+    return next;
+  });
 }
 
-export function dismissDisconnectNotice() {
-  disconnectNotice.set(null);
+export function dismissDisconnectNotice(rootId: string) {
+  disconnectNotices.update((previous) => {
+    const next = new Map(previous);
+    next.delete(rootId);
+    return next;
+  });
 }
 
-export function selectScope(scope: string) {
+export function selectScope(scope: string | null) {
   hapticSelection();
   selectedScope.set(scope);
-  void setFilter(
-    scope === 'all' ? { kind: 'all_computers' } : { kind: 'single_computer', root_id: scope },
-  ).catch((cause) => console.warn('Could not sync the computer filter', cause));
 }
 
 export function setDeviceLabel(label: string) {
@@ -290,13 +270,13 @@ export function openAdvancedConnectSheet(prefillUri?: string) {
 }
 
 export function closeAdvancedConnectSheet() {
+  if (manualWebSocketRoot !== undefined) void cancelActivePairing();
   advancedSheetOpen.set(false);
 }
 
 function applySnapshot(next: HostStateSnapshot) {
   const prev = snapshot();
   if (prev && next.revision <= prev.revision) return;
-  setHostSnapshot(next);
   batch(() => {
     snapshot.set(next);
     paths.update((previous) =>
@@ -307,23 +287,20 @@ function applySnapshot(next: HostStateSnapshot) {
       ),
     );
 
-    // The bridge's filter seeds this UI; later snapshots can predate a local tap.
-    if (!prev && next.filter?.kind === 'single_computer') selectedScope.set(next.filter.root_id);
-    if (selectedScope() !== 'all' && !next.hosts.some((h) => h.rootId === selectedScope())) {
-      selectedScope.set('all');
+    const roots = new Set(next.hosts.map(({ rootId }) => rootId));
+    const scope = selectedScope();
+    if (scope !== null && !roots.has(scope)) selectedScope.set(null);
+    for (const rootId of recoveryNotices().keys()) {
+      if (!roots.has(rootId)) dismissRecoveryNotice(rootId);
     }
-
-    if (next.disconnectReason) {
-      disconnectNotice.set({
-        rootId: next.disconnectedRootId,
-        reason: next.disconnectReason,
-      });
-    } else if (
-      disconnectNotice() &&
-      disconnectNotice()!.rootId &&
-      (isHostConnected(disconnectNotice()!.rootId!) || !hostById(disconnectNotice()!.rootId!))
-    ) {
-      disconnectNotice.set(null);
+    for (const rootId of disconnectNotices().keys()) {
+      if (!roots.has(rootId) || isHostConnected(rootId)) dismissDisconnectNotice(rootId);
+    }
+    if (next.disconnectedRootId && next.disconnectReason && roots.has(next.disconnectedRootId)) {
+      const { disconnectedRootId, disconnectReason } = next;
+      disconnectNotices.update((previous) =>
+        new Map(previous).set(disconnectedRootId, disconnectReason),
+      );
     }
 
     syncReconnect();
@@ -463,14 +440,16 @@ export async function confirmPendingPairing(hostName: string | null): Promise<bo
 
 export async function cancelActivePairing() {
   pairingGeneration += 1;
+  const rootId = manualWebSocketRoot;
+  manualWebSocketRoot = undefined;
   pairingBusy.set(false);
   pendingTicket.set(null);
   pairingError.set(null);
   incomingPairUri.set(null);
   try {
-    await cancelPairing();
-  } catch {
-    // Cancellation is best-effort when no attempt is active.
+    await cancelPairing(rootId);
+  } catch (cause) {
+    console.warn('Could not cancel pairing', cause);
   }
 }
 
@@ -480,17 +459,26 @@ export async function connectManualWebSocket(
   bearer: string,
   clientInstance?: string,
 ): Promise<boolean> {
+  const root = rootId.trim();
+  if (!/^[A-Za-z0-9_-]+$/.test(root)) {
+    pairingError.set(
+      tr('Root ID must contain only ASCII letters, digits, underscores, or hyphens.'),
+    );
+    return false;
+  }
   const gen = ++pairingGeneration;
+  manualWebSocketRoot = root;
   pairingBusy.set(true);
   pairingError.set(null);
   try {
     const next = await connectWebSocket(
       endpoint.trim(),
-      rootId.trim(),
+      root,
       bearer.trim(),
       clientInstance?.trim() || undefined,
     );
     if (gen !== pairingGeneration) return false;
+    manualWebSocketRoot = undefined;
     applySnapshot(next);
     advancedSheetOpen.set(false);
     pairingModalOpen.set(false);
@@ -504,6 +492,7 @@ export async function connectManualWebSocket(
     return false;
   } finally {
     if (gen === pairingGeneration) {
+      manualWebSocketRoot = undefined;
       pairingBusy.set(false);
     }
   }
@@ -574,6 +563,7 @@ function syncHostReconnect(rootId: string, immediate = false) {
   const host = hostConnectionState(rootId);
   if (
     !saved ||
+    saved.mirrored ||
     saved.ephemeral ||
     host.status === 'connected' ||
     ('autoReconnect' in host && host.autoReconnect === false)
@@ -599,6 +589,21 @@ function syncHostReconnect(rootId: string, immediate = false) {
     timer: setTimeout(() => void dialSavedHost(rootId, scheduled), plan.immediate ? 0 : plan.delay),
   };
   setReconnect(rootId, scheduled);
+}
+
+let directoryFlight: Promise<void> | undefined;
+
+export function discoverServer() {
+  return (directoryFlight ??= refreshServer()
+    .then(applySnapshot)
+    .finally(() => {
+      directoryFlight = undefined;
+    }));
+}
+
+export async function configureServer(input: Parameters<typeof enrollServer>[0]) {
+  await enrollServer(input);
+  await discoverServer();
 }
 
 function syncReconnect(immediate = false) {
@@ -694,7 +699,7 @@ export async function checkHostConnection(rootId: string): Promise<boolean> {
     const method = endpoint === 'agent' ? 'projects' : 'read';
     const input =
       endpoint === 'agent' ? { kind: 'list', cursor: null } : { position: { kind: 'tail' } };
-    await hostQuery(endpoint, method, input, undefined, rootId);
+    await hostQuery(endpoint, method, input, rootId);
     const okMsg = tr('Computer responded');
     hostCheckStatus.update((prev) => ({ ...prev, [rootId]: okMsg }));
     showToast(okMsg);
@@ -725,13 +730,20 @@ export function startHostPool() {
   });
 
   onOperationRecovery((status) => {
-    recoveryNotice.set(status);
+    // Recovery can arrive before the connection snapshot returned by the connect call.
+    recoveryNotices.update((previous) => new Map(previous).set(status.rootId, status));
   });
 
   UrlScheme.on('open', ({ url }) => {
     if (url) handleIncomingUrl(url);
   });
 
+  const refreshDirectory = () => {
+    if (serverConfigured() && lifecycle() === 'active' && network().online)
+      void discoverServer().catch((cause) =>
+        console.warn('Could not refresh Maka Server directory', cause),
+      );
+  };
   let wasActive: boolean | undefined;
   let previousNetwork: ReturnType<typeof network> | undefined;
   effect(() => {
@@ -748,13 +760,16 @@ export function startHostPool() {
         );
       }
       syncReconnect(active && route.online && (resumed || routeChanged));
+      if (active && (resumed || routeChanged)) refreshDirectory();
     });
   });
 
+  setInterval(refreshDirectory, 15_000);
   void bootstrap().then(
     (initial) => {
       applySnapshot(initial);
       bootstrapped.set(true);
+      refreshDirectory();
     },
     (cause) => {
       bootstrapError.set(cause instanceof Error ? cause.message : String(cause));

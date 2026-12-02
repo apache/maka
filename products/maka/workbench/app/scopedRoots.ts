@@ -1,0 +1,191 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import type { AgentProject, AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+import type { RootInfo as NativeRootInfo } from 'maka/host';
+
+export type ScopedSessionRef = Readonly<{
+  rootId: string;
+  sessionId: string;
+  kind: AgentSession['kind'];
+}>;
+export type RootInfo = Omit<NativeRootInfo, 'kind'> & {
+  kind: 'local' | 'remote';
+};
+export function creationTarget(roots: readonly RootInfo[], selectedRootId: string | undefined) {
+  return selectedRootId === undefined
+    ? roots.find(({ kind }) => kind === 'local')
+    : roots.find(({ rootId }) => rootId === selectedRootId);
+}
+export type ScopedCatalogRow = { ref: ScopedSessionRef; session: AgentSession };
+export type CatalogSource = {
+  rootId: string;
+  sessions: readonly AgentSession[];
+  after: string | null;
+};
+
+export const sessionKey = ({ rootId, sessionId }: ScopedSessionRef) =>
+  JSON.stringify([rootId, sessionId]);
+
+export const checkoutKey = (rootId: string, path: string) => JSON.stringify([rootId, path]);
+
+export function checkoutPath(session: AgentSession): string {
+  return session.workspace.worktree?.directory ?? session.workspace.path;
+}
+
+const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+function compareHeads(a: ScopedCatalogRow, b: ScopedCatalogRow) {
+  return (
+    Number(b.session.pinned) - Number(a.session.pinned) ||
+    b.session.updatedAt - a.session.updatedAt ||
+    compare(a.ref.sessionId, b.ref.sessionId) ||
+    compare(a.ref.rootId, b.ref.rootId)
+  );
+}
+
+/** Compare exposed head rows while preserving each Host's cursor order. */
+export function mergeCatalogHeads(sources: readonly CatalogSource[], limit: number) {
+  const rows: ScopedCatalogRow[] = [];
+  const cursors = sources.map((source) => ({ source, index: 0 }));
+  while (rows.length < limit) {
+    let winner: (typeof cursors)[number] | undefined;
+    let head: ScopedCatalogRow | undefined;
+    for (const cursor of cursors) {
+      const { source, index } = cursor;
+      const session = source.sessions[index];
+      if (!session) {
+        // A source's unseen head can rank ahead of any of the known heads.
+        if (source.after !== null) return { rows, waitingFor: source.rootId, hasMore: true };
+        continue;
+      }
+      const candidate = {
+        ref: { rootId: source.rootId, sessionId: session.id, kind: session.kind },
+        session,
+      };
+      if (!head || compareHeads(candidate, head) < 0) {
+        head = candidate;
+        winner = cursor;
+      }
+    }
+    if (!head || !winner) break;
+    rows.push(head);
+    winner.index++;
+  }
+  return {
+    rows,
+    waitingFor: null,
+    hasMore: cursors.some(
+      ({ source, index }) => index < source.sessions.length || source.after !== null,
+    ),
+  };
+}
+
+type RepositoryIdentity = { host: string; owner: string; repo: string };
+
+function repositoryKey(authority: string, rawPath: string) {
+  const host = authority.slice(authority.lastIndexOf('@') + 1).toLowerCase();
+  if (!/^(?:[a-z0-9][a-z0-9.-]*|\[[a-f0-9:]+\])(?::[0-9]+)?$/.test(host)) return null;
+  const path = rawPath
+    .split(/[?#]/, 1)[0]!
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\.git$/, '');
+  const segments = path.split('/');
+  if (
+    segments.length < 2 ||
+    segments.some((part) => !/^[a-z0-9_.~-]+$/i.test(part) || part === '.' || part === '..')
+  )
+    return null;
+  const normalized = host === 'github.com' ? path.toLowerCase() : path;
+  return `${host}/${normalized}`;
+}
+
+/** Project identity is comparable across protocols and never contains userinfo. */
+export function normalizeRepositoryIdentity(remote: string | RepositoryIdentity) {
+  if (typeof remote !== 'string')
+    return repositoryKey(remote.host, `${remote.owner}/${remote.repo}`);
+  const value = remote.trim();
+  const url = /^(https?|ssh|git):\/\/([^/]+)\/(.+)$/i.exec(value);
+  if (url) {
+    const defaultPort = { http: 80, https: 443, ssh: 22, git: 9418 }[
+      url[1]!.toLowerCase() as 'http' | 'https' | 'ssh' | 'git'
+    ];
+    return repositoryKey(url[2]!.replace(new RegExp(`:${defaultPort}$`), ''), url[3]!);
+  }
+  if (value.includes('://')) return null;
+  const scp = /^((?:[^@/\\:\s]+@)?(?:[a-z0-9][a-z0-9.-]*|\[[a-f0-9:]+\])):(.+)$/i.exec(value);
+  if (!scp || /^[a-z]:/i.test(value)) return null;
+  return repositoryKey(scp[1]!, scp[2]!);
+}
+
+export type ProjectCheckout = { rootId: string; path: string; projectId: string | null };
+export type LogicalProjectGroup = {
+  key: string;
+  name: string;
+  checkouts: ProjectCheckout[];
+  sessions: ScopedCatalogRow[];
+};
+
+export function groupLogicalProjects(
+  rows: readonly ScopedCatalogRow[],
+  projects: ReadonlyMap<string, readonly AgentProject[]>,
+  identities: ReadonlyMap<string, string | null>,
+): LogicalProjectGroup[] {
+  const groups = new Map<string, LogicalProjectGroup>();
+  const registrations = new Map<string, AgentProject>();
+  const added = new Set<string>();
+
+  const groupFor = (checkout: ProjectCheckout, name?: string) => {
+    const { rootId, path, projectId } = checkout;
+    const checkoutId = checkoutKey(rootId, path);
+    const repo = identities.get(checkoutId);
+    const key = repo ? `repo:${repo}` : `checkout:${checkoutId}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, name: repo?.split('/').at(-1) ?? name ?? path, checkouts: [], sessions: [] };
+      groups.set(key, group);
+    }
+    if (!added.has(checkoutId)) {
+      added.add(checkoutId);
+      group.checkouts.push({ rootId, path, projectId });
+    }
+    return group;
+  };
+
+  for (const [rootId, list] of projects) {
+    for (const project of list) {
+      registrations.set(checkoutKey(rootId, project.reference.id), project);
+    }
+  }
+  for (const row of rows) {
+    const { rootId } = row.ref;
+    const path = checkoutPath(row.session);
+    const id = row.session.workspace.projectId;
+    const project = id == null ? undefined : registrations.get(checkoutKey(rootId, id));
+    const projectId = project?.path === path && project.available ? (id ?? null) : null;
+    groupFor({ rootId, path, projectId }, project?.name).sessions.push(row);
+  }
+  for (const [rootId, list] of projects) {
+    for (const project of list) {
+      if (project.path !== null && project.available && !project.archived)
+        groupFor({ rootId, path: project.path, projectId: project.reference.id }, project.name);
+    }
+  }
+  return [...groups.values()];
+}

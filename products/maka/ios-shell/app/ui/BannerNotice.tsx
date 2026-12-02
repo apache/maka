@@ -27,6 +27,7 @@ export type NoticeTone = 'info' | 'warning' | 'destructive' | 'success';
 export function BannerNotice(props: {
   tone?: NoticeTone;
   title: string;
+  source?: string;
   detail?: string;
   actionLabel?: string;
   onAction?: () => void;
@@ -77,6 +78,9 @@ export function BannerNotice(props: {
     >
       <Icon name={tone() === 'success' ? 'checkCircle' : 'warning'} color={accent()} size={18} />
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <If when={props.source}>
+          <Text style={{ ...type.footnote, color: token('muted-foreground') }}>{props.source}</Text>
+        </If>
         <Text
           style={{
             ...type.subheadlineMedium,
