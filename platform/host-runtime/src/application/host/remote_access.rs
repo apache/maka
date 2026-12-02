@@ -56,6 +56,8 @@ pub struct JoinServer {
     pub trust: ServerTrust,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_mirror: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_config_sync: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,6 +68,7 @@ pub struct JoinedServer {
     pub server_url: String,
     pub relay_urls: Vec<maka_remote_pairing::RelayEndpoint>,
     pub mirror_enabled: bool,
+    pub config_sync_enabled: bool,
 }
 
 pub enum RemoteAccessCommand {

@@ -17,6 +17,11 @@
  * under the License.
  */
 
+#[path = "config_sync.rs"]
+mod config_sync;
+#[path = "web_gateway.rs"]
+mod web_gateway;
+
 use super::{BackgroundRouting, ReadyRouting, root_routes::DirectoryRouter};
 use crate::server::{Membership, enroll};
 use maka_host_runtime::{
@@ -307,22 +312,46 @@ fn start_sync(
             let task = tokio::spawn({
                 let host = host.clone();
                 let store = product.store.clone();
+                let provider_catalog = product.provider_catalog();
                 let socket = socket.to_owned();
                 let ingress = ingress.clone();
                 let cancel = cancel.clone();
                 async move {
+                    let (web_enabled, web_status) = tokio::sync::watch::channel(false);
                     tokio::join!(
                         async {
                             sync_directory(
                                 &host,
                                 &client,
                                 membership.clone(),
-                                ingress,
+                                ingress.clone(),
+                                web_enabled,
                                 &cancel,
                                 router,
                             )
                             .await;
                             cancel.cancel();
+                        },
+                        web_gateway::run(
+                            &client,
+                            &membership.host_token,
+                            ingress.clone(),
+                            web_status,
+                            &cancel
+                        ),
+                        async {
+                            if !membership.no_config_sync {
+                                config_sync::run(
+                                    &host,
+                                    &store,
+                                    &socket,
+                                    &provider_catalog,
+                                    &client,
+                                    &membership.host_token,
+                                    &cancel,
+                                )
+                                .await;
+                            }
                         },
                         super::mirror_sync::run(
                             &host,
@@ -351,6 +380,7 @@ async fn sync_directory(
     client: &maka_remote_transport::maka_server::MakaServerClient,
     mut membership: Membership,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
+    web_enabled: tokio::sync::watch::Sender<bool>,
     stop: &CancellationToken,
     router: Arc<DirectoryRouter>,
 ) {
@@ -391,7 +421,10 @@ async fn sync_directory(
                 )
                 .await?;
             }
-            let revision = if request.since_revision != Some(update.directory_revision)
+            let web = update.web_gateway && client.supports_web_host_streams();
+            let web_changed = *web_enabled.borrow() != web;
+            let revision = if web_changed
+                || request.since_revision != Some(update.directory_revision)
                 || matches!(update.update_kind, DirectoryUpdateKind::Snapshot)
             {
                 let directory = tokio::select! {
@@ -418,12 +451,17 @@ async fn sync_directory(
                     )
                     .map(|peer| PeerId::new(peer.into()))
                     .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-                let devices = directory
+                let mut devices = directory
                     .devices
                     .into_iter()
                     .filter(|device| device.revoked_at_ms.is_none())
                     .map(|device| PeerId::new(device.peer_id.into()))
                     .collect::<Result<Vec<_>, _>>()?;
+                if web {
+                    devices.push(PeerId::new(
+                        maka_remote_transport::maka_server::WEB_ADMIN_PEER.into(),
+                    )?);
+                }
                 let hosts = router.replace_hosts(
                     host.root_id(),
                     directory.hosts,
@@ -441,6 +479,9 @@ async fn sync_directory(
             } else {
                 update.directory_revision
             };
+            if web_changed {
+                web_enabled.send_replace(web);
+            }
 
             let changed = membership
                 .refresh_relays(

@@ -100,6 +100,7 @@ maka-providers.workspace = true
 maka-settings-native.workspace = true
 maka-schema.workspace = true
 maka-agent-api.workspace = true
+maka-skills.workspace = true
 maka-agent-native.workspace = true
 maka-host-js.workspace = true
 maka-transport.workspace = true

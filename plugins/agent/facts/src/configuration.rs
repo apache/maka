@@ -277,6 +277,27 @@ pub struct ConnectionCatalogEntry {
     pub last_test: Option<ConnectionTestSummary>,
 }
 
+impl ConnectionCatalogEntryDraft {
+    pub fn into_entry(self, connection_id: String) -> ConnectionCatalogEntry {
+        ConnectionCatalogEntry {
+            connection_id,
+            revision: 1,
+            slug: self.slug,
+            name: self.name,
+            provider: self.provider,
+            configuration: self.configuration,
+            enabled: self.enabled,
+            enabled_model_ids: self.enabled_model_ids,
+            model_overrides: self.model_overrides,
+            request_body_overlay: self.request_body_overlay,
+            models: Vec::new(),
+            model_source: None,
+            models_fetched_at: None,
+            last_test: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConnectionCatalogSnapshot {

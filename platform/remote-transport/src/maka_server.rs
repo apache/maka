@@ -72,6 +72,8 @@ pub struct MakaServerConfig {
     pub admin_token: Option<String>,
     pub notify_webhook: Option<Url>,
     pub limits: MakaServerLimits,
+    pub web_origins: Vec<String>,
+    pub web_limits: WebGatewayLimits,
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +94,28 @@ impl Default for MakaServerLimits {
             webhook_queue: NonZeroUsize::new(32).unwrap(),
             mirror_transcript_rows: NonZeroU32::new(200).unwrap(),
             mirror_transcript_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct WebGatewayLimits {
+    /// Pending browser upgrades awaiting a Host attach.
+    pub handshakes: NonZeroUsize,
+    /// Established browser-to-Host bridges.
+    pub bridges: NonZeroUsize,
+    pub tickets: NonZeroUsize,
+    /// Outstanding offers per attached Host, including offers already sent on the control stream.
+    pub host_offers: NonZeroUsize,
+}
+
+impl Default for WebGatewayLimits {
+    fn default() -> Self {
+        Self {
+            handshakes: NonZeroUsize::new(32).unwrap(),
+            bridges: NonZeroUsize::new(128).unwrap(),
+            tickets: NonZeroUsize::new(4096).unwrap(),
+            host_offers: NonZeroUsize::new(8).unwrap(),
         }
     }
 }
@@ -127,6 +151,20 @@ impl MakaServer {
         if api_connections > Semaphore::MAX_PERMITS || webhook_queue > Semaphore::MAX_PERMITS {
             return Err("Maka Server capacity exceeds the supported limit".into());
         }
+        let stop = CancellationToken::new();
+        let web = if options.web_origins.is_empty() {
+            None
+        } else {
+            if options.api_https.is_none() {
+                return Err("--web-origin requires an HTTPS control API listener".into());
+            }
+            Some(Arc::new(api::web::Gateway::new(
+                options.web_origins,
+                options.web_limits,
+                api_connections,
+                stop.clone(),
+            )?))
+        };
         if options
             .api_http
             .is_some_and(|addr| !addr.ip().is_loopback())
@@ -250,7 +288,6 @@ impl MakaServer {
             admin_token,
         };
         let mut tasks = JoinSet::new();
-        let stop = CancellationToken::new();
         let notifications = webhook.map(|webhook| {
             let (send, receive) = mpsc::channel(webhook_queue);
             let stop = stop.clone();
@@ -264,6 +301,7 @@ impl MakaServer {
             limits: options.limits,
             store,
             notifications,
+            web,
             public: Arc::new(api::Public {
                 server_url,
                 cert_sha256: pin.filter(|_| api_https_addr.is_some()).cloned(),
@@ -271,23 +309,26 @@ impl MakaServer {
                 relay_auth_token: options.relay_auth_token,
             }),
         };
-        let router = api::router(api.clone());
         if let Some(listener) = http {
+            let router = api::router(api.clone(), false);
             tasks.spawn(serve(
                 listener,
                 None,
-                router.clone(),
+                router,
                 stop.clone(),
                 api_connections,
+                false,
             ));
         }
         if let Some(listener) = https {
+            let router = api::router(api.clone(), true);
             tasks.spawn(serve(
                 listener,
                 api_tls,
                 router,
                 stop.clone(),
                 api_connections,
+                api.web.is_some(),
             ));
         }
         Ok((
@@ -339,6 +380,9 @@ impl MakaServer {
         while let Some(task) = self.tasks.join_next().await {
             result = result.and(task.map_err(Into::into).and_then(|result| result));
         }
+        if let Some(web) = &self.api.web {
+            web.shutdown().await;
+        }
         drop(self.api);
         let directory = self
             .directory_worker
@@ -378,6 +422,7 @@ async fn serve(
     router: Router,
     stop: CancellationToken,
     api_connections: usize,
+    upgrades: bool,
 ) -> Result<()> {
     let permits = Arc::new(Semaphore::new(api_connections));
     let mut connections = JoinSet::new();
@@ -408,12 +453,12 @@ async fn serve(
                     let _permit = permit;
                     if let Some(tls) = tls {
                         match tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await {
-                            Ok(Ok(stream)) => serve_http(stream, router).await,
+                            Ok(Ok(stream)) => serve_http(stream, router, upgrades).await,
                             Ok(Err(error)) => tracing::debug!(%error, "Maka Server API TLS handshake failed"),
                             Err(error) => tracing::debug!(%error, "Maka Server API TLS handshake timed out"),
                         }
                     } else {
-                        serve_http(stream, router).await;
+                        serve_http(stream, router, upgrades).await;
                     }
                 });
             }
@@ -423,15 +468,24 @@ async fn serve(
     result
 }
 
-async fn serve_http(stream: impl AsyncRead + AsyncWrite + Unpin, router: Router) {
+async fn serve_http(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    router: Router,
+    upgrades: bool,
+) {
     let service = TowerToHyperService::new(router);
-    if let Err(error) = http1::Builder::new()
+    let mut builder = http1::Builder::new();
+    let connection = builder
         .keep_alive(false)
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(10))
-        .serve_connection(TokioIo::new(stream), service)
-        .await
-    {
+        .serve_connection(TokioIo::new(stream), service);
+    let result = if upgrades {
+        connection.with_upgrades().await
+    } else {
+        connection.await
+    };
+    if let Err(error) = result {
         tracing::debug!(%error, "Maka Server API connection closed");
     }
 }

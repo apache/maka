@@ -78,6 +78,7 @@ mod patches;
 mod predictions;
 mod preferences;
 mod presets;
+pub use presets::{preset_model_availability, restore_shared_preset};
 mod projects;
 mod queue;
 mod quick_question;

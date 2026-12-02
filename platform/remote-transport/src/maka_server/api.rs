@@ -37,13 +37,16 @@ use maka_remote_pairing::RelayEndpoint;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
+mod config;
 mod mirror;
+pub(super) mod web;
 
 #[derive(Clone)]
 pub(super) struct Api {
     pub(super) limits: MakaServerLimits,
     pub(super) store: Store,
     pub(super) public: Arc<Public>,
+    pub(super) web: Option<Arc<web::Gateway>>,
     pub(super) notifications: Option<mpsc::Sender<Notification>>,
 }
 
@@ -87,19 +90,23 @@ type ApiResult<T> = std::result::Result<T, Error>;
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = match &self {
-            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Unauthorized | Self::WebTicket => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
-            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::ConfigConflict { .. } => StatusCode::CONFLICT,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(error) => {
                 tracing::error!(%error, "Maka Server operation failed");
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
-        (status, Json(serde_json::json!({"error": self.to_string()}))).into_response()
+        let mut body = serde_json::json!({"error": self.to_string()});
+        if let Self::ConfigConflict { actual } = self {
+            body["actualRevision"] = actual.into();
+        }
+        (status, Json(body)).into_response()
     }
 }
 
@@ -115,8 +122,8 @@ fn bearer(headers: &HeaderMap) -> ApiResult<&str> {
     Ok(token)
 }
 
-pub(super) fn router(api: Api) -> Router {
-    Router::new()
+pub(super) fn router(api: Api, https: bool) -> Router {
+    let router = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/invites", post(invite))
         .route("/api/v1/hosts/join", post(host_join))
@@ -129,7 +136,11 @@ pub(super) fn router(api: Api) -> Router {
         .route("/api/v1/hosts/offline", post(offline))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .merge(mirror::router())
-        .with_state(api)
+        .merge(config::router());
+    match api.web.as_ref().filter(|_| https) {
+        Some(gateway) => web::router(router, gateway.clone()).with_state(api),
+        None => router.with_state(api),
+    }
 }
 
 async fn offline(State(api): State<Api>, headers: HeaderMap) -> ApiResult<StatusCode> {
@@ -206,20 +217,21 @@ async fn heartbeat(
             .map_err(|_| Error::Invalid("invalid Host relay route"))?;
     }
     let public = api.public;
-    Ok(Json(
-        api.store
-            .transaction(move |db, now| {
-                directory::heartbeat(
-                    db,
-                    token,
-                    request,
-                    now,
-                    public.relay_urls.clone(),
-                    public.relay_auth_token.clone(),
-                )
-            })
-            .await?,
-    ))
+    let mut heartbeat = api
+        .store
+        .transaction(move |db, now| {
+            directory::heartbeat(
+                db,
+                token,
+                request,
+                now,
+                public.relay_urls.clone(),
+                public.relay_auth_token.clone(),
+            )
+        })
+        .await?;
+    heartbeat.web_gateway = api.web.is_some();
+    Ok(Json(heartbeat))
 }
 
 async fn directory(
@@ -243,9 +255,17 @@ async fn revoke_host(
     TimedJson(request): TimedJson<RevokeHostRequest>,
 ) -> ApiResult<Json<Revoked>> {
     let token = TokenHash::new(bearer(&headers)?);
+    let web = api.web;
     let revoked = api
         .store
-        .transaction(move |db, now| directory::revoke_host(db, token, request, now))
+        .transaction(move |db, now| {
+            let root = request.root_id.clone();
+            let revoked = directory::revoke_host(db, token, request, now)?;
+            if let Some(gateway) = web {
+                gateway.disconnect_host(&root);
+            }
+            Ok(revoked)
+        })
         .await?;
     // Finish any previously admitted mirror write before acknowledging revocation.
     api.store.mirror.transaction(|_| Ok(())).await?;

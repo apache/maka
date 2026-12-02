@@ -313,7 +313,7 @@ async fn enroll_publisher(client: &MakaServerClient) -> (RegisteredRootId, Strin
     (root, host.host_token)
 }
 
-async fn publish_history(
+pub(super) async fn publish_history(
     client: &MakaServerClient,
     token: &str,
     previous_cursor: Option<uuid::Uuid>,
@@ -356,7 +356,7 @@ async fn publish_history(
     cursor
 }
 
-fn part(id: &str, sequence: u64, offset: u64, body: &str) -> MirrorMessagePart {
+pub(super) fn part(id: &str, sequence: u64, offset: u64, body: &str) -> MirrorMessagePart {
     MirrorMessagePart {
         offset,
         message: MirrorMessage {
