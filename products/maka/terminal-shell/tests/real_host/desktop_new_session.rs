@@ -3533,8 +3533,18 @@ async fn desktop_spaces_adjacent_folded_bot_turns() {
         rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
         <[_; 3]>::try_from(rows).ok()
     };
-    let reply = desktop.control("▸ Release notes").await;
-    let [first, second, third] = desktop.until("three completed Bot turns", summaries).await;
+    // Read together once the reply sits between its turn and the next: rows
+    // above it may still be mounting when the reply first shows.
+    let ([first, second, third], reply) = desktop
+        .until("three completed Bot turns around the reply", || {
+            let rows = summaries()?;
+            let [reply] = desktop.controls("▸ Release notes")[..] else {
+                return None;
+            };
+            (rows[1].bottom() <= reply.top() && reply.bottom() <= rows[2].top())
+                .then_some((rows, reply))
+        })
+        .await;
     let gap = second.top() - first.bottom();
     desktop.artifact("adjacent-folded-bot-turns");
     assert_eq!(reply.top() - second.bottom(), px(8.));
