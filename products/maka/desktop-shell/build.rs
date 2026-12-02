@@ -20,6 +20,19 @@
 fn main() {
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
+            let native = "native/key-mapping";
+            for file in ["KeyMapping.h", "KeyMapping.c", "KeyboardControls.m"] {
+                println!("cargo:rerun-if-changed={native}/{file}");
+            }
+            cc::Build::new()
+                .file(format!("{native}/KeyboardControls.m"))
+                .flag("-fobjc-arc")
+                .compile("maka_keyboard_controls");
+            cc::Build::new()
+                .file(format!("{native}/KeyMapping.c"))
+                .compile("maka_key_mapping");
+            println!("cargo:rustc-link-lib=framework=ApplicationServices");
+            println!("cargo:rustc-link-lib=framework=Carbon");
             println!("cargo:rustc-link-arg-bin=maka-desktop-shell=-Wl,-no_exported_symbols");
         }
         Ok("windows") => {

@@ -20,6 +20,7 @@
 //! The AppKit workbench follows the Root's admitted Host. Utility windows
 //! belong to that connection and close before a replacement client is loaded.
 
+mod keyboard;
 mod permissions;
 pub(crate) mod relaunch;
 
@@ -139,6 +140,7 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         frame_autosave_name,
         ..Default::default()
     };
+    keyboard::register(&options.components, MainThreadMarker::new().unwrap());
     crate::screenshot::register(
         &options.components,
         MainThreadMarker::new().expect("the desktop shell runs on AppKit's main thread"),

@@ -9358,6 +9358,7 @@ name = "maka-desktop-shell"
 version = "0.3.0"
 dependencies = [
  "block2 0.6.2",
+ "cc",
  "clap",
  "clipboard-win",
  "dispatch2",
