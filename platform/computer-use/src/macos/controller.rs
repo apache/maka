@@ -1596,15 +1596,15 @@ impl Slot {
         }
     }
 
-    fn element_click_target(&self) -> Result<(NativeEpochId, &Target), ToolError> {
+    fn element_click_target(&self) -> Result<(NativeEpochId, &Target, bool), ToolError> {
         match self {
-            Self::Window(window) => Ok((window.epoch, &window.target)),
+            Self::Window(window) => Ok((window.epoch, &window.target, false)),
             Self::Application(application) => {
                 let target = application
                     .observed
                     .as_ref()
                     .ok_or_else(|| super::server_error("AX tree unexpectedly missing."))?;
-                Ok((application.epoch, target))
+                Ok((application.epoch, target, true))
             }
         }
     }
@@ -2138,17 +2138,17 @@ impl WorkerState {
         focus: Arc<super::focus::Resource>,
     ) -> Result<Response, ToolError> {
         let token = ResolveId(self.token()?);
-        let (epoch, target) = self
+        let (epoch, target, project_menu) = self
             .slots
             .get(&slot)
             .ok_or_else(|| failed("native AX target handle has retired"))?
             .element_click_target()?;
         let mut preparation = super::page_scroll::element_click::PendingClick::new(
-            self.pid,
             self.generation.clone(),
             self.bundle.clone(),
             target,
             input,
+            project_menu,
             focus,
             cancellation,
         )?;

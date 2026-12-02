@@ -445,9 +445,17 @@ async fn same_source_activity_keeps_inflight_frame_and_source_generation() {
     let target = publish(&registry, epoch, "tab", &source);
     let pending = capture(&registry, &target, authority(), CancellationToken::new());
     signal(&source.started).await;
+    // Re-registering the already-active identical target is a no-op so watchStage does not churn.
     let old_inventory_revision = registry.snapshot().revision;
+    let same = publish(&registry, epoch, "tab", &source);
+    assert_eq!(registry.snapshot().revision, old_inventory_revision);
+    assert_eq!(same.revision, target.revision);
+    // Reactivating the same source after another target bumps inventory revision without resetting generation.
+    let other = Producer::new(2);
+    let _ = publish(&registry, epoch, "other", &other);
+    let after_other_revision = registry.snapshot().revision;
     let updated = publish(&registry, epoch, "tab", &source);
-    assert!(registry.snapshot().revision > old_inventory_revision);
+    assert!(registry.snapshot().revision > after_other_revision);
     assert_eq!(updated.revision, target.revision);
     source.release.add_permits(1);
     let frame = pending.await.unwrap().unwrap();

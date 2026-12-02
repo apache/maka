@@ -3292,7 +3292,12 @@ export function createConversationUi(
           >
             <If when={input.compact === undefined}>
               <View
-                onLayout={({ bounds }) => computerViewport.set(bounds.size)}
+                onLayout={({ bounds }) => {
+                  const prev = computerViewport();
+                  if (prev.width !== bounds.size.width || prev.height !== bounds.size.height) {
+                    computerViewport.set(bounds.size);
+                  }
+                }}
                 style={{
                   position: 'absolute',
                   top: 32,

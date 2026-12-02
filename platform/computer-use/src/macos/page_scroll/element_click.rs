@@ -120,6 +120,7 @@ pub(in crate::macos) struct PendingClick {
     element: RetainedElement,
     chess: Option<RetainedElement>,
     input: ElementInput,
+    project_menu: bool,
     phase: Phase,
     focus: Arc<Resource>,
     cancellation: CancellationToken,
@@ -130,11 +131,11 @@ pub(in crate::macos) struct PendingClick {
 
 impl PendingClick {
     pub(in crate::macos) fn new(
-        pid: i32,
         generation: String,
         bundle: Option<String>,
         target: &Target,
         input: ElementInput,
+        project_menu: bool,
         focus: Arc<Resource>,
         cancellation: CancellationToken,
     ) -> Result<Box<Self>, ToolError> {
@@ -145,7 +146,7 @@ impl PendingClick {
         let element = target.retained_element(index)?;
         let permit = focus.input_permit()?;
         Ok(Box::new(Self {
-            pid,
+            pid: target.pid,
             generation,
             bundle,
             window_id: target.window_id,
@@ -153,6 +154,7 @@ impl PendingClick {
             element,
             chess: None,
             input,
+            project_menu,
             phase: Phase::Terminal,
             focus,
             cancellation,
@@ -236,7 +238,8 @@ impl PendingClick {
         let role = target::string_attribute(&self.element, "AXRole")
             .ok()
             .flatten();
-        if matches!(self.input.button, MouseButton::Left)
+        if self.project_menu
+            && matches!(self.input.button, MouseButton::Left)
             && self.input.count == 1
             && role.as_deref() == Some("AXMenuBarItem")
             && let Some(menu) = first_menu_child(&self.element)?
@@ -251,7 +254,12 @@ impl PendingClick {
         self.check()?;
         let action = match self.input.button {
             MouseButton::Left if self.input.count == 1 => {
-                if actions.iter().any(|value| value == "AXPick") {
+                if role.as_deref() == Some("AXMenuBarItem")
+                    && !self.project_menu
+                    && actions.iter().any(|value| value == "AXPress")
+                {
+                    Some("AXPress")
+                } else if actions.iter().any(|value| value == "AXPick") {
                     Some("AXPick")
                 } else if actions.iter().any(|value| value == "AXPress") {
                     Some("AXPress")

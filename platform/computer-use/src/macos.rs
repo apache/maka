@@ -144,7 +144,62 @@ impl Target {
             failed("paste requires an observable selection; use typeText or browser tab input")
         })?;
         check_cancelled(cancellation)?;
+        // Plain-text paste: try background AXSelectedText replacement first so
+        // we neither steal foreground focus nor disturb the user's clipboard.
+        if !html {
+            let selected_before = unsafe { copy_string_attr(pointer, "AXSelectedText") };
+            let ax_ok = unsafe {
+                let attr = CFString::new("AXSelectedText");
+                let value = CFString::new(text);
+                AXUIElementSetAttributeValue(
+                    pointer,
+                    attr.as_concrete_TypeRef(),
+                    value.as_concrete_TypeRef().cast(),
+                ) == kAXErrorSuccess
+            };
+            if ax_ok {
+                let changed = unsafe { copy_string_attr(pointer, "AXValue") }
+                    .is_some_and(|after| after != before);
+                if changed
+                    || (text.is_empty() && selection.1 == 0)
+                    || selected_before.as_deref() == Some(text)
+                {
+                    return Ok(true);
+                }
+            }
+        }
         let restore = pasteboard::replace(text, html)?;
+        if let Err(error) = check_cancelled(cancellation) {
+            restore.restore()?;
+            return Err(error);
+        }
+        // Try background Cmd+V to the exact window before stealing foreground.
+        let mut consumed = false;
+        if platform_macos::input::skylight::activate_without_raise_with(
+            self.pid,
+            self.window_id,
+            false,
+        ) {
+            let _ = unsafe { write_range(pointer, selection) };
+            if platform_macos::input::keyboard::press_key(self.pid, "v", &["cmd"]).is_ok() {
+                let bg_deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while std::time::Instant::now() < bg_deadline {
+                    if unsafe { copy_string_attr(pointer, "AXValue") }
+                        .is_some_and(|after| after != before)
+                    {
+                        consumed = true;
+                        break;
+                    }
+                    if check_cancelled(cancellation).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        if consumed {
+            return restore.restore();
+        }
         if let Err(error) = check_cancelled(cancellation) {
             restore.restore()?;
             return Err(error);
@@ -175,7 +230,6 @@ impl Target {
             },
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let mut consumed = false;
         while posted.is_ok() && std::time::Instant::now() < deadline {
             if unsafe { copy_string_attr(pointer, "AXValue") }.is_some_and(|after| after != before)
             {
