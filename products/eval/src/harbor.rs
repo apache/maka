@@ -33,6 +33,97 @@ use crate::guest::{GuestEvidence, GuestRunResult, Metering};
 
 const HARBOR_AGENT_PLUGIN_PY: &str = include_str!("../harbor/maka_host_agent.py");
 const TEARDOWN_GRACE_SEC: f64 = 30.0;
+pub(crate) const REQUIRED_BUNDLE_BINARIES: [&str; 3] = ["maka", "maka-python-worker", "maka-eval"];
+
+#[cfg(unix)]
+pub(crate) mod interrupt {
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+    static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+    static SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn handle_signal(sig: libc::c_int) {
+        let _ = RECEIVED_SIGNAL.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+        SIGNAL_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) struct Guard {
+        prev_int: libc::sigaction,
+        prev_term: libc::sigaction,
+    }
+
+    impl Guard {
+        pub(crate) fn install() -> Self {
+            RECEIVED_SIGNAL.store(0, Ordering::SeqCst);
+            SIGNAL_COUNT.store(0, Ordering::SeqCst);
+            // SAFETY: `handle_signal` only executes async-signal-safe atomic operations, and
+            // `sigaction` structs are zero-initialized before passing to `libc::sigaction`.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction =
+                    handle_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+
+                let mut prev_int: libc::sigaction = std::mem::zeroed();
+                let mut prev_term: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGINT, &action, &mut prev_int);
+                libc::sigaction(libc::SIGTERM, &action, &mut prev_term);
+                Self {
+                    prev_int,
+                    prev_term,
+                }
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: Restores the exact `sigaction` structs captured in `install()`.
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
+                libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub(crate) fn signal() -> Option<i32> {
+        match RECEIVED_SIGNAL.load(Ordering::SeqCst) {
+            0 => None,
+            sig => Some(sig),
+        }
+    }
+
+    pub(crate) fn force_kill_requested() -> bool {
+        SIGNAL_COUNT.load(Ordering::SeqCst) >= 2
+    }
+
+    pub(crate) fn signal_process_group(pgid: u32, sig: i32) {
+        let Ok(pid) = libc::pid_t::try_from(pgid) else {
+            return;
+        };
+        // SAFETY: `pgid` belongs to a child spawned with `process_group(0)` that has not yet
+        // been reaped, so the process group ID cannot have been recycled.
+        unsafe {
+            libc::kill(-pid, sig);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) mod interrupt {
+    pub(crate) struct Guard;
+
+    impl Guard {
+        pub(crate) fn install() -> Self {
+            Self
+        }
+    }
+
+    pub(crate) fn signal() -> Option<i32> {
+        None
+    }
+}
 
 #[derive(Debug, Clone)]
 struct VerifierEnvRef {
@@ -158,7 +249,7 @@ pub(crate) fn validate_subject(subject: &mut SubjectConfig) -> Result<(), String
             subject.bundle_dir.display()
         )
     })?;
-    for required in ["maka", "maka-python-worker", "maka-eval"] {
+    for required in REQUIRED_BUNDLE_BINARIES {
         let bin = bundle_dir.join(required);
         if !bin.is_file() {
             return Err(format!("bundle missing required binary: {}", bin.display()));
@@ -224,9 +315,21 @@ struct TaskAgentToml {
     timeout_sec: Option<f64>,
 }
 
+pub(crate) fn validate_task_toml(task_toml: &Path, validate_timeout: bool) -> Result<(), String> {
+    parse_task_timeout_ms(task_toml, validate_timeout).map(|_| ())
+}
+
 pub(crate) fn read_task_timeout_ms(
     task_toml: &Path,
     override_timeout_ms: Option<NonZeroU64>,
+) -> Result<Option<NonZeroU64>, String> {
+    let native = parse_task_timeout_ms(task_toml, override_timeout_ms.is_none())?;
+    Ok(override_timeout_ms.or(native))
+}
+
+fn parse_task_timeout_ms(
+    task_toml: &Path,
+    validate_timeout: bool,
 ) -> Result<Option<NonZeroU64>, String> {
     let raw = std::fs::read_to_string(task_toml)
         .map_err(|e| format!("failed to read {}: {e}", task_toml.display()))?;
@@ -238,8 +341,8 @@ pub(crate) fn read_task_timeout_ms(
             task_toml.display()
         ));
     }
-    if let Some(ms) = override_timeout_ms {
-        return Ok(Some(ms));
+    if !validate_timeout {
+        return Ok(None);
     }
     let Some(secs) = parsed.agent.and_then(|agent| agent.timeout_sec) else {
         return Ok(None);
@@ -445,6 +548,7 @@ pub(crate) fn validate_verifier_env(raw_entries: &[String]) -> Result<(), String
 pub(crate) fn run_trial(
     opts: &HarborRunOptions,
     log_prefix: Option<&str>,
+    watch_interrupt: bool,
 ) -> Result<HarborRunOutcome, String> {
     let verifier_env =
         resolve_verifier_env(&opts.verifier_env, |var| std::env::var_os(var).is_some())?;
@@ -574,10 +678,19 @@ pub(crate) fn run_trial(
             &format!("{}=${{{}}}", entry.target, entry.host_var),
         ]);
     }
+    if watch_interrupt && let Some(sig) = interrupt::signal() {
+        return Err(format!("batch interrupted by signal {sig}"));
+    }
+    #[cfg(unix)]
+    if watch_interrupt {
+        use std::os::unix::process::CommandExt as _;
+        harbor_cmd.process_group(0);
+    }
     let harbor_started = std::time::Instant::now();
-    let status = harbor_cmd
-        .status()
+    let mut child = harbor_cmd
+        .spawn()
         .map_err(|e| format!("failed to spawn '{}': {e}", opts.harbor_bin))?;
+    let status = wait_for_harbor(&mut child, &opts.harbor_bin, watch_interrupt)?;
     let wall_duration_ms = u64::try_from(harbor_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let job_dir = jobs_dir.join(&job_name);
@@ -658,6 +771,54 @@ pub(crate) fn run_trial(
         transcript_path,
         harbor_result: Ok(trial_result_path),
     })
+}
+
+fn wait_for_harbor(
+    child: &mut std::process::Child,
+    harbor_bin: &str,
+    watch_interrupt: bool,
+) -> Result<ExitStatus, String> {
+    if !watch_interrupt {
+        return child
+            .wait()
+            .map_err(|e| format!("failed waiting for '{harbor_bin}': {e}"));
+    }
+
+    #[cfg(unix)]
+    {
+        let mut forwarded_sig: Option<i32> = None;
+        let mut force_killed = false;
+        loop {
+            match child
+                .try_wait()
+                .map_err(|e| format!("failed waiting for '{harbor_bin}': {e}"))?
+            {
+                Some(status) => {
+                    if let Some(sig) = forwarded_sig {
+                        return Err(format!("batch interrupted by signal {sig}"));
+                    }
+                    return Ok(status);
+                }
+                None => {
+                    if let Some(sig) = interrupt::signal() {
+                        if forwarded_sig.is_none() {
+                            interrupt::signal_process_group(child.id(), sig);
+                            forwarded_sig = Some(sig);
+                        } else if interrupt::force_kill_requested() && !force_killed {
+                            interrupt::signal_process_group(child.id(), libc::SIGKILL);
+                            force_killed = true;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    child
+        .wait()
+        .map_err(|e| format!("failed waiting for '{harbor_bin}': {e}"))
 }
 
 fn check_harbor_outcome(outcome: &HarborRunOutcome) -> Result<f64, String> {

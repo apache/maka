@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -27,12 +28,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use maka_agent_facts::execution::ThinkingLevel;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::guest::Metering;
 use crate::harbor::{
-    HarborRunOptions, SubjectConfig, TrialOutcome, default_sandbox_mode, parse_sandbox_mode,
-    parse_thinking_level, read_task_timeout_ms, run_trial, validate_subject, validate_verifier_env,
+    HarborRunOptions, REQUIRED_BUNDLE_BINARIES, SubjectConfig, TrialOutcome, default_sandbox_mode,
+    interrupt, parse_sandbox_mode, parse_thinking_level, run_trial, validate_subject,
+    validate_task_toml, validate_verifier_env,
 };
 
 #[derive(Debug, Clone, clap::Args)]
@@ -90,6 +93,15 @@ pub(crate) struct BatchCliOptions {
 struct PlannedTask {
     name: String,
     path: PathBuf,
+    task_toml_sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SubjectSpec {
+    id: String,
+    #[serde(flatten)]
+    config: SubjectConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +110,7 @@ struct PlannedSubject {
     id: String,
     #[serde(flatten)]
     config: SubjectConfig,
+    bundle_sha256: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +321,10 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
         preflight(&mut plan, Some(&scheduled))?;
     }
 
+    // Guard lives inside `_batch_lock`'s scope so all signaled Harbor children are reaped
+    // before the lock file is released.
+    let _interrupt_guard = interrupt::Guard::install();
+
     let total_scheduled = scheduled.len();
     let runner_error = Mutex::new(Option::<String>::None);
     if total_scheduled > 0 {
@@ -324,7 +341,7 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
-                    while !stop.load(Ordering::Relaxed) {
+                    while !stop.load(Ordering::Relaxed) && interrupt::signal().is_none() {
                         let Some(cell) = queue.lock().unwrap().next() else { break };
                         let slot_idx = cell.slot_idx;
                         match execute_cell(&out_dir, &opts.harbor_bin, opts.force_build, &plan, cell) {
@@ -365,6 +382,11 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
     if let Some(err) = runner_error.into_inner().unwrap() {
         return Err(err);
     }
+    if let Some(sig) = interrupt::signal() {
+        return Err(format!(
+            "batch interrupted by signal {sig}; re-run with --resume"
+        ));
+    }
     let pending: usize = summary.subjects.iter().map(|s| s.pending_trials).sum();
     if pending > 0 {
         return Err(format!(
@@ -401,7 +423,7 @@ fn execute_cell(
         verifier_env: plan.verifier_env.clone(),
     };
 
-    let harbor_outcome = run_trial(&run_opts, Some(&log_prefix))?;
+    let harbor_outcome = run_trial(&run_opts, Some(&log_prefix), true)?;
     let outcome = harbor_outcome.settle_outcome();
     let transcript_path = harbor_outcome.transcript_path.as_deref().map(|p| {
         p.strip_prefix(out_dir)
@@ -478,6 +500,7 @@ fn resolve_tasks(
         tasks.push(PlannedTask {
             name,
             path: canonical,
+            task_toml_sha256: String::new(),
         });
     }
     Ok(tasks)
@@ -510,19 +533,27 @@ fn resolve_subjects(opts: &BatchCliOptions) -> Result<Vec<PlannedSubject>, Strin
                 max_steps: opts.max_steps,
                 timeout_ms: opts.timeout_ms,
             },
+            bundle_sha256: BTreeMap::new(),
         }],
         Some(path) => {
             let raw = std::fs::read_to_string(path)
                 .map_err(|e| format!("failed to read --subjects-file {}: {e}", path.display()))?;
-            let subjects: Vec<PlannedSubject> = serde_json::from_str(&raw)
+            let specs: Vec<SubjectSpec> = serde_json::from_str(&raw)
                 .map_err(|e| format!("invalid --subjects-file {}: {e}", path.display()))?;
-            if subjects.is_empty() {
+            if specs.is_empty() {
                 return Err(format!(
                     "--subjects-file {} must contain at least one subject",
                     path.display()
                 ));
             }
-            subjects
+            specs
+                .into_iter()
+                .map(|spec| PlannedSubject {
+                    id: spec.id,
+                    config: spec.config,
+                    bundle_sha256: BTreeMap::new(),
+                })
+                .collect()
         }
     };
 
@@ -537,33 +568,22 @@ fn resolve_subjects(opts: &BatchCliOptions) -> Result<Vec<PlannedSubject>, Strin
 }
 
 fn preflight(plan: &mut BatchPlan, scheduled: Option<&[ScheduledCell]>) -> Result<(), String> {
+    let resume_mode = scheduled.is_some();
     let mut subject_indices = BTreeSet::new();
-    let mut task_overrides = BTreeMap::<usize, Option<NonZeroU64>>::new();
+    let mut task_needs_timeout = BTreeMap::<usize, bool>::new();
     match scheduled {
         None => {
             subject_indices.extend(0..plan.subjects.len());
-            let common_override = plan
-                .subjects
-                .iter()
-                .all(|s| s.config.timeout_ms.is_some())
-                .then(|| plan.subjects.first().and_then(|s| s.config.timeout_ms))
-                .flatten();
+            let any_native = plan.subjects.iter().any(|s| s.config.timeout_ms.is_none());
             for task_idx in 0..plan.tasks.len() {
-                task_overrides.insert(task_idx, common_override);
+                task_needs_timeout.insert(task_idx, any_native);
             }
         }
         Some(cells) => {
             for cell in cells {
                 subject_indices.insert(cell.subject_idx);
-                let sub_timeout = plan.subjects[cell.subject_idx].config.timeout_ms;
-                task_overrides
-                    .entry(cell.task_idx)
-                    .and_modify(|cur| {
-                        if sub_timeout.is_none() {
-                            *cur = None;
-                        }
-                    })
-                    .or_insert(sub_timeout);
+                let needs_native = plan.subjects[cell.subject_idx].config.timeout_ms.is_none();
+                *task_needs_timeout.entry(cell.task_idx).or_insert(false) |= needs_native;
             }
         }
     }
@@ -571,18 +591,88 @@ fn preflight(plan: &mut BatchPlan, scheduled: Option<&[ScheduledCell]>) -> Resul
         let subject = &mut plan.subjects[idx];
         validate_subject(&mut subject.config)
             .map_err(|e| format!("subject '{}': {e}", subject.id))?;
+        let actual_bundle = hash_bundle(&subject.config.bundle_dir)?;
+        if resume_mode {
+            verify_bundle_hashes(&subject.id, &subject.bundle_sha256, &actual_bundle)?;
+        } else {
+            subject.bundle_sha256 = actual_bundle;
+        }
     }
-    for (task_idx, override_ms) in task_overrides {
-        let task_toml = plan.tasks[task_idx].path.join("task.toml");
+    for (task_idx, validate_timeout) in task_needs_timeout {
+        let task = &mut plan.tasks[task_idx];
+        let task_toml = task.path.join("task.toml");
         if !task_toml.is_file() {
             return Err(format!(
                 "task directory missing task.toml: {}",
-                plan.tasks[task_idx].path.display()
+                task.path.display()
             ));
         }
-        read_task_timeout_ms(&task_toml, override_ms)?;
+        validate_task_toml(&task_toml, validate_timeout)?;
+        let actual_hash = sha256_file(&task_toml)?;
+        if resume_mode {
+            if task.task_toml_sha256 != actual_hash {
+                return Err(format!(
+                    "task '{}': task.toml changed since plan.json was created; start a fresh --out directory instead of mixing task inputs",
+                    task.name
+                ));
+            }
+        } else {
+            task.task_toml_sha256 = actual_hash;
+        }
     }
     validate_verifier_env(&plan.verifier_env)
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 8192];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn hash_bundle(bundle_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let mut digests = BTreeMap::new();
+    for bin in REQUIRED_BUNDLE_BINARIES {
+        digests.insert(bin.to_owned(), sha256_file(&bundle_dir.join(bin))?);
+    }
+    Ok(digests)
+}
+
+fn verify_bundle_hashes(
+    subject_id: &str,
+    expected: &BTreeMap<String, String>,
+    actual: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    for bin in REQUIRED_BUNDLE_BINARIES {
+        let exp = expected.get(bin).map(String::as_str);
+        let act = actual.get(bin).map(String::as_str);
+        if exp != act {
+            return Err(format!(
+                "subject '{subject_id}': bundle binary '{bin}' changed since plan.json was created; start a fresh --out directory instead of mixing builds"
+            ));
+        }
+    }
+    if expected.len() != actual.len() {
+        return Err(format!(
+            "subject '{subject_id}': bundle digest set in plan.json does not match required binaries"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_safe_segment(label: &str, value: &str) -> Result<(), String> {

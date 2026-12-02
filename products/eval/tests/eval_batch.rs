@@ -119,7 +119,7 @@ const behavior = JSON.parse(readFileSync({}, "utf8"));
 const rule = behavior[`${{task}}|${{kw.thinking_level ?? "none"}}|${{kw.model_id}}`] ?? behavior["*"];
 if (!rule) process.exit(3);
 appendFileSync({}, JSON.stringify({{ task, thinkingLevel: kw.thinking_level ?? null, timeoutMs: kw.timeout_ms ?? null, verifierEnv }}) + "\n");
-if (rule.startedFile) writeFileSync(rule.startedFile, "1");
+if (rule.startedFile) writeFileSync(rule.startedFile, String(process.pid));
 if (rule.releaseFile) {{
   const buf = new Int32Array(new SharedArrayBuffer(4));
   for (let i = 0; i < 500 && !existsSync(rule.releaseFile); i++) Atomics.wait(buf, 0, 0, 20);
@@ -566,4 +566,183 @@ fn batch_single_subject_and_data_safety() {
         read_json(&locked_out.join("summary.json"))["subjects"][0]["meanReward"],
         1.0
     );
+}
+
+#[test]
+fn batch_resume_rejects_drifted_inputs_and_sigterm_stops_harbor_before_unlock() {
+    let env = TestEnv::new();
+    let task = env.task(&env.tasks_dir, "task-drift", Some(12.0));
+    let ok_rule = scored_rule(
+        1.0,
+        50,
+        10,
+        json!({ "complete": { "costUsd": 0.005 } }),
+        0.005,
+        0,
+        0,
+    );
+    let (harbor_bin, _behavior_path, log_path) = env.fake_harbor(json!({ "*": ok_rule.clone() }));
+    let hb = harbor_bin.to_str().unwrap();
+
+    // Score r1 + r2, then remove r2's cell.json so --resume must schedule r2.
+    let drift_out = env.tmp.join("drift-out");
+    let initial = env
+        .single_cmd(
+            &drift_out,
+            &[
+                "--task",
+                task.to_str().unwrap(),
+                "--repeats",
+                "2",
+                "--harbor-bin",
+                hb,
+            ],
+        )
+        .output()
+        .expect("execute initial batch");
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    std::fs::remove_file(drift_out.join("cells/task-drift/default/r2/cell.json")).unwrap();
+    std::fs::remove_file(&log_path).unwrap();
+
+    // Mutate task.toml: --resume must fail before spawning Harbor.
+    let task_toml = task.join("task.toml");
+    let orig_toml = std::fs::read(&task_toml).unwrap();
+    std::fs::write(
+        &task_toml,
+        "[task]\nname = \"task-drift\"\n[agent]\ntimeout_sec = 25.0\n",
+    )
+    .unwrap();
+    let drifted_task = env.run(&drift_out, &["--harbor-bin", hb, "--resume"]);
+    assert!(!drifted_task.status.success());
+    assert!(
+        String::from_utf8_lossy(&drifted_task.stderr).contains("task.toml changed"),
+        "{}",
+        String::from_utf8_lossy(&drifted_task.stderr)
+    );
+    assert!(read_invocations(&log_path).is_empty());
+
+    // Restore task.toml and mutate a bundle binary: --resume must reject the drift.
+    std::fs::write(&task_toml, &orig_toml).unwrap();
+    let maka_bin = env.bundle.join("maka");
+    let orig_maka = std::fs::read(&maka_bin).unwrap();
+    std::fs::write(&maka_bin, b"rebuilt-binary").unwrap();
+    let drifted_bundle = env.run(&drift_out, &["--harbor-bin", hb, "--resume"]);
+    assert!(!drifted_bundle.status.success());
+    assert!(
+        String::from_utf8_lossy(&drifted_bundle.stderr).contains("bundle binary 'maka' changed"),
+        "{}",
+        String::from_utf8_lossy(&drifted_bundle.stderr)
+    );
+    assert!(read_invocations(&log_path).is_empty());
+
+    // Restoring original inputs lets --resume complete r2 cleanly.
+    std::fs::write(&maka_bin, &orig_maka).unwrap();
+    let resumed = env.run(&drift_out, &["--harbor-bin", hb, "--resume"]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert_eq!(read_invocations(&log_path).len(), 1);
+
+    // Sending SIGTERM to the batch parent must stop and reap its Harbor child before exiting
+    // (and releasing .batch.lock), leaving interrupted cells pending for an immediate --resume.
+    #[cfg(unix)]
+    {
+        let (started, release) = (env.tmp.join("term-started"), env.tmp.join("term-release"));
+        let mut gated = ok_rule.clone();
+        gated["startedFile"] = json!(started);
+        gated["releaseFile"] = json!(release);
+        std::fs::write(
+            &_behavior_path,
+            serde_json::to_vec(&json!({ "*": gated })).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(&log_path).unwrap();
+
+        let term_out = env.tmp.join("term-out");
+        let mut child = env
+            .single_cmd(
+                &term_out,
+                &[
+                    "--task",
+                    task.to_str().unwrap(),
+                    "--repeats",
+                    "2",
+                    "--harbor-bin",
+                    hb,
+                ],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let harbor_pid: libc::pid_t = loop {
+            if let Ok(raw) = std::fs::read_to_string(&started)
+                && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                let _ = child.kill();
+                let out = child.wait_with_output().unwrap();
+                panic!(
+                    "batch did not reach harbor before SIGTERM: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        // SAFETY: `child` has not been waited yet so its PID is still valid.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let terminated = child.wait_with_output().unwrap();
+        assert!(!terminated.status.success());
+        let term_stderr = String::from_utf8_lossy(&terminated.stderr);
+        assert!(
+            term_stderr.contains("interrupted by signal"),
+            "unexpected stderr after SIGTERM: {term_stderr}"
+        );
+
+        // Harbor child must already be dead by the time the batch parent exits.
+        // SAFETY: signal 0 only checks process existence.
+        assert_ne!(
+            unsafe { libc::kill(harbor_pid, 0) },
+            0,
+            "harbor child {harbor_pid} outlived SIGTERM'd batch parent"
+        );
+        let term_summary = read_json(&term_out.join("summary.json"));
+        assert_eq!(term_summary["subjects"][0]["pendingTrials"], 2);
+        assert_eq!(term_summary["subjects"][0]["infraFailedTrials"], 0);
+
+        // Immediate --resume succeeds cleanly with attempt=1.
+        std::fs::write(
+            &_behavior_path,
+            serde_json::to_vec(&json!({ "*": ok_rule })).unwrap(),
+        )
+        .unwrap();
+        let after_resume = env.run(&term_out, &["--harbor-bin", hb, "--resume"]);
+        assert!(
+            after_resume.status.success(),
+            "{}",
+            String::from_utf8_lossy(&after_resume.stderr)
+        );
+        assert_eq!(
+            read_json(&term_out.join("cells/task-drift/default/r1/cell.json"))["attempt"],
+            1
+        );
+        assert_eq!(
+            read_json(&term_out.join("summary.json"))["subjects"][0]["scoredTrials"],
+            2
+        );
+    }
 }
