@@ -983,4 +983,149 @@ mod tests {
             "verified schema migration, pending integration check"
         );
     }
+
+    #[derive(Default)]
+    struct MemoryStore(std::sync::Mutex<std::collections::BTreeMap<String, Record>>);
+
+    impl Store for MemoryStore {
+        fn scan(
+            &self,
+            query: maka_plugin_core::storage::Scan,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<maka_plugin_core::storage::Page, StoreError>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            let entries = self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(key, _)| {
+                    key.starts_with(&query.prefix)
+                        && query
+                            .after
+                            .as_deref()
+                            .is_none_or(|after| key.as_str() > after)
+                })
+                .map(|(key, record)| maka_plugin_core::storage::Entry {
+                    key: key.clone(),
+                    record: record.clone(),
+                })
+                .collect();
+            Box::pin(std::future::ready(Ok(maka_plugin_core::storage::Page {
+                entries,
+                next_after: None,
+            })))
+        }
+
+        fn read(
+            &self,
+            key: String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<Record>, StoreError>> + Send + '_>,
+        > {
+            let record = self.0.lock().unwrap().get(&key).cloned();
+            Box::pin(std::future::ready(Ok(record)))
+        }
+
+        fn batch(
+            &self,
+            mutations: Vec<Mutation>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<Record>, StoreError>> + Send + '_>,
+        > {
+            let mut records = self.0.lock().unwrap();
+            let mut written = Vec::with_capacity(mutations.len());
+            for mutation in mutations {
+                let next_rev = records
+                    .get(&mutation.key)
+                    .map_or(1, |record| record.revision + 1);
+                let record = Record {
+                    revision: next_rev,
+                    data: mutation.data,
+                };
+                records.insert(mutation.key, record.clone());
+                written.push(record);
+            }
+            Box::pin(std::future::ready(Ok(written)))
+        }
+    }
+
+    fn poll_ready<T>(future: impl std::future::Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("MemoryStore futures resolve immediately"),
+        }
+    }
+
+    #[test]
+    fn schedule_rebuild_keys_undecodable_records_by_session_id() {
+        let store = Arc::new(MemoryStore::default());
+        let repo = Repository::<String>::new(store.clone());
+
+        let valid_session = "session-undecodable";
+        let valid_key = record_key(valid_session);
+        let valid_hash = valid_key.strip_prefix("session/").unwrap();
+        let unnamed_key = record_key("session-unnamed");
+        let mismatched_owner = "session-key-owner";
+        let mismatched_payload = "session-other-owner";
+
+        {
+            let mut map = store.0.lock().unwrap();
+            map.insert(
+                valid_key.clone(),
+                Record {
+                    revision: 1,
+                    data: Data::Present(serde_json::json!({ "sessionId": valid_session })),
+                },
+            );
+            map.insert(
+                unnamed_key.clone(),
+                Record {
+                    revision: 1,
+                    data: Data::Present(serde_json::json!({ "unrelated": true })),
+                },
+            );
+            map.insert(
+                record_key(mismatched_owner),
+                Record {
+                    revision: 1,
+                    data: Data::Present(serde_json::json!({ "sessionId": mismatched_payload })),
+                },
+            );
+        }
+
+        let index = poll_ready(repo.schedule()).unwrap();
+        assert_eq!(index.sessions.len(), 1);
+        assert!(matches!(
+            index.sessions.get(valid_session),
+            Some(Scheduled::Ready)
+        ));
+        assert!(!index.sessions.contains_key(valid_hash));
+        assert!(!index.sessions.contains_key(mismatched_owner));
+        assert!(!index.sessions.contains_key(mismatched_payload));
+
+        let persisted: ScheduleIndex = serde_json::from_value(
+            store
+                .0
+                .lock()
+                .unwrap()
+                .get("schedule")
+                .and_then(|record| record.data.value())
+                .cloned()
+                .expect("rebuilt schedule persisted"),
+        )
+        .unwrap();
+        assert_eq!(persisted.sessions.len(), 1);
+        assert!(matches!(
+            persisted.sessions.get(valid_session),
+            Some(Scheduled::Ready)
+        ));
+    }
 }
