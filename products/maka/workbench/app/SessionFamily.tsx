@@ -37,6 +37,10 @@ import {
   quietHoverStyle,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  sectionHeaderTextStyle,
+  menuDetailTextStyle,
 } from './ui';
 
 export type FamilyParent = {
@@ -125,7 +129,7 @@ function FamilyPopover(props: {
               >
                 {props.parent?.()?.title || tr('Untitled conversation')}
               </Text>
-              <Text style={{ fontSize: 11.5, lineHeight: 16, color: C.muted }}>{tr('Parent')}</Text>
+              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('Parent')}</Text>
             </Button>
             <View
               style={{ height: 1, backgroundColor: C.line, marginVertical: 4, marginHorizontal: 4 }}
@@ -145,10 +149,7 @@ function FamilyPopover(props: {
           >
             <Text
               style={{
-                fontSize: 11,
-                lineHeight: 14,
-                fontWeight: '500',
-                color: C.muted,
+                ...sectionHeaderTextStyle(),
                 textTransform: 'uppercase',
               }}
             >
@@ -271,10 +272,10 @@ function FamilyPopover(props: {
                             <Text
                               style={[
                                 {
-                                  fontSize: 13,
+                                  fontSize: fontSizes.secondary,
                                   lineHeight: 18,
                                   color: C.text,
-                                  fontWeight: isCurrent() ? '500' : undefined,
+                                  fontWeight: isCurrent() ? fontWeights.medium : undefined,
                                 },
                                 { numberOfLines: 1 },
                               ]}
@@ -292,7 +293,7 @@ function FamilyPopover(props: {
                               <If when={Boolean(presetName())}>
                                 <Text
                                   style={[
-                                    { fontSize: 12, lineHeight: 16, color: C.muted, flexShrink: 1 },
+                                    { ...menuDetailTextStyle, color: C.muted, flexShrink: 1 },
                                     { numberOfLines: 1 },
                                   ]}
                                 >
@@ -301,10 +302,9 @@ function FamilyPopover(props: {
                               </If>
                               <Text
                                 style={{
-                                  fontSize: 12,
-                                  lineHeight: 16,
+                                  ...menuDetailTextStyle,
                                   color: isWaiting() ? C.accentText : C.muted,
-                                  fontWeight: isWaiting() ? '500' : undefined,
+                                  fontWeight: isWaiting() ? fontWeights.medium : undefined,
                                   flexShrink: 0,
                                 }}
                               >
@@ -313,7 +313,7 @@ function FamilyPopover(props: {
                               <If when={Boolean(diffWorkspace())}>
                                 <Text
                                   style={[
-                                    { fontSize: 12, lineHeight: 16, color: C.muted, flexShrink: 2 },
+                                    { ...menuDetailTextStyle, color: C.muted, flexShrink: 2 },
                                     { numberOfLines: 1 },
                                   ]}
                                 >
@@ -412,10 +412,15 @@ function FamilyPopover(props: {
               justifyContent: 'space-between',
             }}
           >
-            <Text style={{ fontSize: 11.5, lineHeight: 16, color: C.muted }}>
-              {tr('Switch sibling')}
-            </Text>
-            <Text style={{ fontSize: 11, lineHeight: 16, color: C.muted, fontFamily: 'monospace' }}>
+            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('Switch sibling')}</Text>
+            <Text
+              style={{
+                fontSize: fontSizes.caption,
+                lineHeight: 16,
+                color: C.muted,
+                fontFamily: 'monospace',
+              }}
+            >
               {`${prevKey()}  ${nextKey()}`}
             </Text>
           </View>
@@ -491,7 +496,7 @@ export function SessionFamilyTrigger(props: {
                 style={{
                   ...captionTextStyle,
                   color: C.accentText,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 {tr('{count} waiting', { count: stats().waiting })}
@@ -641,7 +646,7 @@ export function SessionFamilyBreadcrumb(props: {
           >
             <Text
               style={[
-                { color: C.text, fontWeight: '600', minWidth: 0, flexShrink: 1 },
+                { color: C.text, fontWeight: fontWeights.medium, minWidth: 0, flexShrink: 1 },
                 { numberOfLines: 1 },
               ]}
             >

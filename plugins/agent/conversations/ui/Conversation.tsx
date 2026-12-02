@@ -129,6 +129,7 @@ import {
   controlStyle,
   toolbarControlStyle,
   type BrowserHeader,
+  fontWeights,
 } from '../../../../products/maka/workbench/app/ui';
 import {
   acceptedSend,
@@ -6254,7 +6255,7 @@ export function Conversation(props: ConversationProps) {
           <Text
             style={{
               color: reading() === 'chat' ? C.accentText : C.muted,
-              fontWeight: reading() === 'chat' ? '700' : '400',
+              fontWeight: reading() === 'chat' ? fontWeights.bold : fontWeights.regular,
             }}
           >
             {tr('Chat')}
@@ -6276,7 +6277,7 @@ export function Conversation(props: ConversationProps) {
           <Text
             style={{
               color: reading() === 'trajectory' ? C.accentText : C.muted,
-              fontWeight: reading() === 'trajectory' ? '700' : '400',
+              fontWeight: reading() === 'trajectory' ? fontWeights.bold : fontWeights.regular,
             }}
           >
             {tr('Trajectory')}

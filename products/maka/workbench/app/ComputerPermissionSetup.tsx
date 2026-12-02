@@ -44,7 +44,7 @@ import { TITLE_BAR_HEIGHT } from './chrome';
 import { LoadingState } from './Loading';
 import { tr } from './locale';
 import { errorText, renderText } from './text';
-import { bodyTextStyle, captionTextStyle, C, Disclosure } from './ui';
+import { bodyTextStyle, captionTextStyle, C, Disclosure, fontWeights } from './ui';
 
 // The native factory owns the trusted application URL; no path crosses from the UI.
 export const PermissionApplication = nativeComponent<
@@ -173,7 +173,7 @@ export function ComputerPermissionSetup(props: {
           <Text
             style={{
               ...bodyTextStyle,
-              fontWeight: '600',
+              fontWeight: fontWeights.medium,
               color: C.text,
               userSelect: 'text',
             }}
@@ -302,7 +302,7 @@ export function ComputerPermissionSetup(props: {
           }}
         >
           <View style={{ flex: 1, paddingHorizontal: 16, justifyContent: 'center' }}>
-            <Text style={{ ...bodyTextStyle, fontWeight: '600', color: C.text }}>
+            <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.semibold, color: C.text }}>
               {tr('permissionSetup.title')}
             </Text>
           </View>

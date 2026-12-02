@@ -26,7 +26,15 @@ import { hardToRead, readThemeBlock, sameLook } from './look';
 import { SettingsButton } from './SettingsPage';
 import { lookLabel } from './ThemeEditor';
 import { Specimen } from './ThemeSpecimen';
-import { bodyTextStyle, C, captionTextStyle, lineWidth, radius, secondaryTextStyle } from './ui';
+import {
+  bodyTextStyle,
+  C,
+  captionTextStyle,
+  lineWidth,
+  radius,
+  secondaryTextStyle,
+  fontWeights,
+} from './ui';
 
 /** A theme Maka wrote in a reply, as a ```maka-theme block of the look's JSON. */
 export const themeExtensions = [{ name: 'maka-theme', language: 'maka-theme' }];
@@ -79,7 +87,7 @@ function Card(props: { block(): NonNullable<ReturnType<typeof readThemeBlock>> }
       }}
       onLayout={({ bounds }) => width.set(bounds.size.width)}
     >
-      <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: '600' }}>
+      <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
         {props.block().name ?? lookLabel(look().base)}
       </Text>
       <If when={width() >= sideBySide} else={<Specimen look={look} compact />}>

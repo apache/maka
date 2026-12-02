@@ -44,6 +44,8 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   textTooltip,
+  fontSizes,
+  menuDetailTextStyle,
 } from './ui';
 
 type Target = {
@@ -270,21 +272,21 @@ export function FinalActions(props: {
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}>
+              <Text style={{ color: C.muted, ...menuDetailTextStyle }}>
                 {replyDetails(props.row()) ||
                   tr(reportedUsage() ? 'Turn usage' : 'Main model usage')}
               </Text>
             </Button>
           }
         >
-          <Text style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}>
+          <Text style={{ color: C.muted, ...menuDetailTextStyle }}>
             {replyDetails(props.row()) || tr('Duration and token usage were not recorded.')}
           </Text>
         </If>
         <If when={reportedUsage()}>
           <ExecutorTokenCounts
             usage={reportedUsage()!}
-            style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}
+            style={{ color: C.muted, ...menuDetailTextStyle }}
           />
         </If>
       </View>

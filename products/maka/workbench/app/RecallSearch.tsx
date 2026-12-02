@@ -45,6 +45,8 @@ import {
   inputBorderRadius,
   lineWidth,
   radius,
+  fontSizes,
+  fontWeights,
 } from './ui';
 
 export type RecallAnchor = { messageId: string; position: HistoryRowAddress; through: number };
@@ -382,7 +384,7 @@ export function RecallSearch(props: {
           backgroundColor: C.background,
           borderRadius: inputBorderRadius(),
           paddingHorizontal: 12,
-          fontSize: 14,
+          fontSize: fontSizes.body,
         }}
       />
       <If when={state().kind === 'empty'}>
@@ -476,7 +478,7 @@ export function RecallSearch(props: {
                                 ...bodyTextStyle,
                                 flex: 1,
                                 color: C.text,
-                                fontWeight: '500',
+                                fontWeight: fontWeights.medium,
                               },
                               { numberOfLines: 1, textOverflow: 'ellipsis' },
                             ]}
@@ -513,7 +515,7 @@ export function RecallSearch(props: {
                                     ? {
                                         backgroundColor: `${C.accent}33`,
                                         color: C.text,
-                                        fontWeight: '600',
+                                        fontWeight: fontWeights.medium,
                                       }
                                     : {}
                                 }

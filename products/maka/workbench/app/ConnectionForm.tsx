@@ -66,7 +66,15 @@ import {
   SettingsTextArea,
   settingsInset,
 } from './SettingsPage';
-import { C, captionTextStyle, isDark, menuDetailTextStyle, quietFocusStyle, radius } from './ui';
+import {
+  C,
+  captionTextStyle,
+  isDark,
+  menuDetailTextStyle,
+  quietFocusStyle,
+  radius,
+  fontWeights,
+} from './ui';
 
 const terminal = platform.idiom === 'terminal';
 const MODEL_FILTER_THRESHOLD = 8;
@@ -143,7 +151,7 @@ function VariantMethodSwitch(p: {
               const color = () => (sel() ? C.text : C.secondary);
               const txt = () => ({
                 ...menuDetailTextStyle,
-                fontWeight: '500' as const,
+                fontWeight: fontWeights.medium,
                 color: color(),
                 numberOfLines: 1,
               });

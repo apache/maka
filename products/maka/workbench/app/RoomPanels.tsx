@@ -40,6 +40,8 @@ import {
 } from './roomMessage';
 import { motionEnabled, popupMotionProps, useBreathingStyle } from './roomMotion';
 import {
+  durations,
+  easeOut,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -50,6 +52,9 @@ import {
   lineWidth,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  sectionHeaderTextStyle,
 } from './ui';
 
 type PresetSummary = Output<'agent', 'presets'>[number];
@@ -170,7 +175,13 @@ export function RoomHeaderControls(props: {
                   hoverStyle={{ borderColor: C.accent }}
                   focusStyle={controlFocusStyle()}
                 >
-                  <Text style={{ fontSize: 10, fontWeight: '600', color: '#FFFFFF' }}>
+                  <Text
+                    style={{
+                      fontSize: fontSizes.micro,
+                      fontWeight: fontWeights.semibold,
+                      color: '#FFFFFF',
+                    }}
+                  >
                     {roomAvatarInitial(member().title)}
                   </Text>
                 </Button>
@@ -202,7 +213,13 @@ export function RoomHeaderControls(props: {
           focusStyle={controlFocusStyle()}
         >
           <If when={overflowCount() > 0} else={<Icon name="plus" size={11} color={C.secondary} />}>
-            <Text style={{ fontSize: 10, fontWeight: '600', color: C.secondary }}>
+            <Text
+              style={{
+                fontSize: fontSizes.micro,
+                fontWeight: fontWeights.semibold,
+                color: C.secondary,
+              }}
+            >
               {'+' + String(overflowCount())}
             </Text>
           </If>
@@ -223,7 +240,7 @@ export function RoomHeaderControls(props: {
           margin={10}
           popupClass={
             motionEnabled()
-              ? 'transition-all duration-150 ease-[cubic-bezier(0.18,0.82,0.24,1)]'
+              ? `transition-all duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
               : undefined
           }
           {...popupMotionProps('down')}
@@ -244,7 +261,12 @@ export function RoomHeaderControls(props: {
               hoverStyle={{ backgroundColor: C.surface }}
               focusStyle={controlFocusStyle()}
             >
-              <Icon name="pin" size={13} color={pinnedOpen() ? C.accentText : C.muted} />
+              <Icon
+                name="pin"
+                size={13}
+                color={pinnedOpen() ? C.accentText : C.muted}
+                filled={pinnedOpen()}
+              />
               <View
                 accessibilityElementsHidden
                 style={{
@@ -262,7 +284,12 @@ export function RoomHeaderControls(props: {
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             <Icon name="pin" size={12} color={C.accentText} />
-            <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.text, flex: 1 }}>
+            <Text
+              style={{
+                ...sectionHeaderTextStyle(),
+                flex: 1,
+              }}
+            >
               {tr('Pinned messages')}
             </Text>
           </View>
@@ -320,7 +347,7 @@ export function RoomHeaderControls(props: {
         margin={10}
         popupClass={
           motionEnabled()
-            ? 'transition-all duration-150 ease-[cubic-bezier(0.18,0.82,0.24,1)]'
+            ? `transition-all duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
             : undefined
         }
         {...popupMotionProps('down')}
@@ -340,7 +367,12 @@ export function RoomHeaderControls(props: {
             hoverStyle={{ backgroundColor: C.surface }}
             focusStyle={controlFocusStyle()}
           >
-            <Icon name="search" size={13} color={searchOpen() ? C.accentText : C.muted} />
+            <Icon
+              name="search"
+              size={13}
+              color={searchOpen() ? C.accentText : C.muted}
+              filled={searchOpen()}
+            />
           </Button>
         }
       >
@@ -472,7 +504,13 @@ function RoomSearchPopoverBody(props: {
                 }}
                 hoverStyle={{ backgroundColor: C.surface }}
               >
-                <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.secondary }}>
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    fontWeight: fontWeights.medium,
+                    color: C.secondary,
+                  }}
+                >
                   {(() => {
                     const author = match().message.author;
                     return author.kind === 'human'
@@ -567,7 +605,7 @@ export function RoomDeliveryStrip(props: {
                     backgroundColor: color(),
                   }}
                 />
-                <Text style={{ fontSize: 11.5, color: color() }}>
+                <Text style={{ fontSize: fontSizes.small, color: color() }}>
                   {'@' + targetName() + ' · ' + label()}
                 </Text>
               </Button>
@@ -625,7 +663,13 @@ export function RoomWorkingFooter(props: {
                     pulse,
                   ]}
                 >
-                  <Text style={{ fontSize: 9, fontWeight: '600', color: '#FFFFFF' }}>
+                  <Text
+                    style={{
+                      fontSize: fontSizes.micro,
+                      fontWeight: fontWeights.semibold,
+                      color: '#FFFFFF',
+                    }}
+                  >
                     {roomAvatarInitial(member().title)}
                   </Text>
                 </Button>
@@ -698,7 +742,13 @@ export function RoomEmptySeating(props: {
                 }}
                 hoverStyle={{ opacity: 0.9 }}
               >
-                <Text style={{ fontSize: 15, fontWeight: '600', color: '#FFFFFF' }}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.title,
+                    fontWeight: fontWeights.medium,
+                    color: '#FFFFFF',
+                  }}
+                >
                   {roomAvatarInitial(member().title)}
                 </Text>
               </Button>
@@ -862,7 +912,13 @@ export function RoomMembersModal(props: {
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ fontSize: 11, fontWeight: '600', color: '#FFFFFF' }}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.caption,
+                    fontWeight: fontWeights.semibold,
+                    color: '#FFFFFF',
+                  }}
+                >
                   {roomAvatarInitial(member().title)}
                 </Text>
               </View>
@@ -895,9 +951,7 @@ export function RoomMembersModal(props: {
         </Each>
 
         <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.line }}>
-          <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.secondary }}>
-            {tr('Add member')}
-          </Text>
+          <Text style={sectionHeaderTextStyle()}>{tr('Add member')}</Text>
           <Input
             accessibilityLabel={tr('Search sessions…')}
             placeholder={tr('Search sessions…')}
@@ -939,7 +993,12 @@ export function RoomMembersModal(props: {
         <If when={presets().length > 0}>
           <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.line }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.secondary, flex: 1 }}>
+              <Text
+                style={{
+                  ...sectionHeaderTextStyle(),
+                  flex: 1,
+                }}
+              >
                 {tr('Spawn from preset')}
               </Text>
               <Button

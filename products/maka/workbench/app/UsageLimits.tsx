@@ -46,7 +46,7 @@ import {
   type UsageObservation,
   type UsageTarget,
 } from './usageLimitsReading';
-import { C, captionTextStyle, textTooltip } from './ui';
+import { C, captionTextStyle, textTooltip, fontWeights } from './ui';
 import { SkeletonBlock, SkeletonGroup } from './Loading';
 import { TokenCount } from './TokenCount';
 
@@ -398,7 +398,7 @@ export function UsageLimitsList(props: {
                       {
                         gridColumn: '1 / -1',
                         ...secondaryCaption(),
-                        fontWeight: '500',
+                        fontWeight: fontWeights.medium,
                         marginTop: index() > 0 ? 4 : 0,
                       },
                       truncate,

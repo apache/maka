@@ -25,6 +25,7 @@ import {
   reduceMotion,
   type AnimatedValue,
 } from 'nsh';
+import { durations, easeOut } from './ui';
 
 /** Single gate for all Room animations: strictly disabled under Reduce Motion or terminal idiom. */
 export const motionEnabled = () => !reduceMotion() && platform.idiom !== 'terminal';
@@ -50,11 +51,11 @@ export function popupMotionProps(direction: 'up' | 'down' = 'down') {
   };
 }
 
-/** Gentle 190ms rise for live incoming messages only; never used on initial load or pagination. */
+/** Gentle rise for live incoming messages only; never used on initial load or pagination. */
 export function useLiveMessageStyle(isLive: boolean) {
   if (!isLive || !motionEnabled()) return undefined;
   const p = createAnimatedValue(0);
-  void p.timing(1, { duration: 190, easing: Easing.out(Easing.cubic) });
+  void p.timing(1, { duration: durations.base, easing: Easing.bezier(...easeOut) });
   cleanup(() => p.stop());
   return {
     opacity: p,

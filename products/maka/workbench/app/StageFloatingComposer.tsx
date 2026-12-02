@@ -31,13 +31,14 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
-  floatingShadow,
+  floatingElevation,
   lineWidth,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
   textTooltip,
+  fontWeights,
 } from './ui';
 
 const MAX_INPUT_HEIGHT = 88;
@@ -98,7 +99,7 @@ export function StageFloatingComposer(props: {
         backgroundColor: C.floating,
         borderWidth: lineWidth(),
         borderColor: C.line,
-        boxShadow: floatingShadow(`0 8px 24px ${C.shadow}`),
+        boxShadow: floatingElevation(),
         overflow: 'hidden',
       }}
     >
@@ -168,7 +169,7 @@ export function StageFloatingComposer(props: {
               {
                 ...captionTextStyle,
                 color: C.text,
-                fontWeight: '500',
+                fontWeight: fontWeights.medium,
                 flexShrink: 1,
                 minWidth: 0,
               },
@@ -304,16 +305,16 @@ export function StageFloatingComposer(props: {
               borderRadius: 14,
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: running() ? C.text : canSend() ? C.accent : C.raised,
+              backgroundColor: running() || canSend() ? C.action : C.raised,
             }}
-            hoverStyle={{ opacity: 0.9 }}
+            hoverStyle={{ backgroundColor: running() || canSend() ? C.actionHover : C.raised }}
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
             <Icon
               name={running() ? 'stop' : 'send'}
               size={14}
-              color={running() ? C.chrome : canSend() ? C.onAccent : C.muted}
+              color={running() || canSend() ? C.onAction : C.muted}
             />
           </Button>
         </View>

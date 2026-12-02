@@ -31,6 +31,8 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  fontSizes,
+  fontWeights,
 } from '../../../../products/maka/workbench/app/ui';
 
 const quoteLabel = (quote: QuoteRef) => quote.label || quote.source?.sessionName || '';
@@ -181,7 +183,7 @@ function DraftQuoteItem(props: {
             }}
             style={{
               ...bodyTextStyle,
-              fontSize: 13,
+              fontSize: fontSizes.secondary,
               lineHeight: 18,
               padding: 0,
               color: C.text,
@@ -292,7 +294,9 @@ export function DraftQuotes(props: {
               focusStyle={quietFocusStyle()}
             >
               <Icon name="ask" size={12} color={C.accentText} />
-              <Text style={{ ...captionTextStyle, color: C.accentText, fontWeight: '500' }}>
+              <Text
+                style={{ ...captionTextStyle, color: C.accentText, fontWeight: fontWeights.medium }}
+              >
                 {tr('Ask beside')}
               </Text>
             </Button>

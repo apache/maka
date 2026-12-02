@@ -61,6 +61,8 @@ import { SkillInput } from './SkillInput';
 import type { ComposerEditor } from './ComposerEditor';
 import { Icon } from './Icon';
 import {
+  durations,
+  easeOut,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -71,6 +73,8 @@ import {
   lineWidth,
   radius,
   raisedShadow,
+  fontSizes,
+  fontWeights,
 } from './ui';
 import { tr } from './locale';
 import {
@@ -797,7 +801,11 @@ export function RoomComposer(props: {
                                   }}
                                 >
                                   <Text
-                                    style={{ fontSize: 11, fontWeight: '600', color: '#FFFFFF' }}
+                                    style={{
+                                      fontSize: fontSizes.caption,
+                                      fontWeight: fontWeights.semibold,
+                                      color: '#FFFFFF',
+                                    }}
                                   >
                                     {roomAvatarInitial(entry().title)}
                                   </Text>
@@ -1019,7 +1027,9 @@ export function RoomComposer(props: {
                         justifyContent: 'center',
                       }}
                     >
-                      <Text style={{ fontSize: 9, fontWeight: '600', color: '#FFFFFF' }}>
+                      <Text
+                        style={{ fontSize: 9, fontWeight: fontWeights.semibold, color: '#FFFFFF' }}
+                      >
                         {roomAvatarInitial(props.name(id()))}
                       </Text>
                     </View>
@@ -1128,21 +1138,25 @@ export function RoomComposer(props: {
               accessibilityLabel={tr('Send message')}
               onPress={() => void send()}
               disabled={!canSend()}
-              class={motionEnabled() ? 'transition-colors duration-150' : undefined}
+              class={
+                motionEnabled()
+                  ? `transition-colors duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
+                  : undefined
+              }
               style={{
                 width: 34,
                 height: 34,
                 alignItems: 'center',
                 justifyContent: 'center',
                 borderRadius: 17,
-                backgroundColor: canSend() ? C.accent : C.surface,
+                backgroundColor: canSend() ? C.action : C.surface,
               }}
               activeStyle={motionEnabled() ? { transform: [{ scale: 0.92 }] } : undefined}
               focusStyle={controlFocusStyle()}
             >
               <If
                 when={busy()}
-                else={<Icon name="send" color={canSend() ? C.onAccent : C.muted} />}
+                else={<Icon name="send" color={canSend() ? C.onAction : C.muted} />}
               >
                 <LoadingIndicator color={C.muted} />
               </If>

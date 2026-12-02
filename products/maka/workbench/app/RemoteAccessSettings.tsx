@@ -36,7 +36,7 @@ import {
   SettingsSwitch,
 } from './SettingsPage';
 import type { RemoteAccessSettingsOwner } from './remoteAccessSettingsState';
-import { C, captionTextStyle } from './ui';
+import { C, captionTextStyle, fontWeights, fontSizes } from './ui';
 
 type Props = { owner: RemoteAccessSettingsOwner };
 const shortPeerId = (id: string) => (id.length > 12 ? id.slice(0, 8) + '…' + id.slice(-4) : id);
@@ -130,7 +130,7 @@ function RemoteAccessForm({ owner }: Props) {
                   <Text
                     style={{
                       ...captionTextStyle,
-                      fontWeight: '600',
+                      fontWeight: fontWeights.medium,
                       color:
                         live().status === 'error'
                           ? C.danger
@@ -390,8 +390,8 @@ function Pairing({ owner }: Props) {
                     color: C.text,
                     fontFamily: 'monospace',
                     fontVariant: ['tabular-nums'],
-                    fontSize: 24,
-                    fontWeight: '600',
+                    fontSize: fontSizes.heading,
+                    fontWeight: fontWeights.medium,
                     letterSpacing: 3,
                   }}
                 >

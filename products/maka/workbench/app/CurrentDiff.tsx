@@ -79,6 +79,9 @@ import {
   quietHoverStyle,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  menuDetailTextStyle,
 } from './ui';
 
 export { createCurrentDiff, type CurrentDiffModel, type CurrentDiffTarget };
@@ -517,7 +520,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               flex: 1,
               minWidth: 80,
               color: C.text,
-              fontWeight: '500',
+              fontWeight: fontWeights.medium,
             },
             { numberOfLines: 1 },
           ]}
@@ -534,8 +537,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
         >
           <Text
             style={{
-              ...captionTextStyle,
-              fontSize: 12,
+              ...menuDetailTextStyle,
               color: source().kind === 'pr' ? C.accentText : C.secondary,
             }}
           >
@@ -586,8 +588,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
             </Button>
             <Text
               style={{
-                ...captionTextStyle,
-                fontSize: 12,
+                ...menuDetailTextStyle,
                 paddingHorizontal: 4,
                 color: C.muted,
               }}
@@ -642,10 +643,9 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
             <Icon name="check" size={12} color={isViewed() ? C.success : C.muted} />
             <Text
               style={{
-                ...captionTextStyle,
-                fontSize: 12,
+                ...menuDetailTextStyle,
                 color: isViewed() ? C.success : C.secondary,
-                fontWeight: isViewed() ? '500' : '400',
+                fontWeight: isViewed() ? fontWeights.medium : fontWeights.regular,
               }}
             >
               {tr('Viewed')}
@@ -916,7 +916,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               style={{
                 ...captionTextStyle,
                 color: C.secondary,
-                fontWeight: '500',
+                fontWeight: fontWeights.medium,
               }}
             >
               {tr('{count} outdated review threads', {

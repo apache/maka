@@ -52,6 +52,8 @@ import {
   quietFocusStyle,
   radius,
   textTooltip,
+  fontWeights,
+  fontSizes,
 } from './ui';
 
 const INSET = 16;
@@ -250,7 +252,13 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
       <Icon name="ask" color={C.muted} size={14} />
       <Text
         style={[
-          { ...captionTextStyle, flex: 1, minWidth: 0, color: C.secondary, fontWeight: '600' },
+          {
+            ...captionTextStyle,
+            flex: 1,
+            minWidth: 0,
+            color: C.secondary,
+            fontWeight: fontWeights.medium,
+          },
           { numberOfLines: 1, textOverflow: 'ellipsis' },
         ]}
       >
@@ -326,7 +334,7 @@ function Reaction(props: {
       >
         <Text
           style={{
-            fontSize: 15,
+            fontSize: fontSizes.title,
             lineHeight: 20,
             transform: [
               { scale },

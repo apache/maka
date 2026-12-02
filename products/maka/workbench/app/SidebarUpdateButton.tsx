@@ -31,6 +31,8 @@ import {
   quietFocusStyle,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
 } from './ui';
 
 export function SidebarUpdateButton(props: {
@@ -117,16 +119,16 @@ export function SidebarUpdateButton(props: {
               flexShrink: 0,
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: C.accent,
+              backgroundColor: C.action,
             }}
-            hoverStyle={{ backgroundColor: C.accentHover }}
+            hoverStyle={{ backgroundColor: C.actionHover }}
             focusStyle={quietFocusStyle()}
             activeStyle={{ opacity: 0.85 }}
           >
-            <If when={installing()} else={<Icon name="download" size={15} color={C.onAccent} />}>
+            <If when={installing()} else={<Icon name="download" size={15} color={C.onAction} />}>
               <LoadingIndicator
                 size={15}
-                color={C.onAccent}
+                color={C.onAction}
                 label={tr('Stopping Maka Host and applying update…')}
               />
             </If>
@@ -143,14 +145,22 @@ export function SidebarUpdateButton(props: {
         >
           <Text
             style={[
-              { fontSize: 13, lineHeight: 18, fontWeight: '600', color: C.text, flexShrink: 1 },
+              {
+                fontSize: fontSizes.secondary,
+                lineHeight: 18,
+                fontWeight: fontWeights.medium,
+                color: C.text,
+                flexShrink: 1,
+              },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
             {version() ? `Maka ${version()}` : tr('Restart to update')}
           </Text>
           <If when={appUpdater.snapshot()?.channel === 'nightly'}>
-            <Text style={{ fontSize: 11, lineHeight: 16, color: C.muted, flexShrink: 0 }}>
+            <Text
+              style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted, flexShrink: 0 }}
+            >
               Nightly
             </Text>
           </If>
@@ -193,13 +203,15 @@ export function SidebarUpdateButton(props: {
               borderRadius: radius(8),
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: C.accent,
+              backgroundColor: C.action,
             }}
-            hoverStyle={{ backgroundColor: C.accentHover }}
+            hoverStyle={{ backgroundColor: C.actionHover }}
             focusStyle={quietFocusStyle()}
             activeStyle={{ opacity: 0.85 }}
           >
-            <Text style={{ ...captionTextStyle, fontWeight: '500', color: C.onAccent }}>
+            <Text
+              style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction }}
+            >
               {tr('Restart to update')}
             </Text>
           </Button>

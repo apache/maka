@@ -45,6 +45,8 @@ import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './Compac
 import { replyDetails, replyMetrics } from './replyDetails';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
 import {
+  durations,
+  easeOut,
   chatBodyTextStyle,
   C,
   captionTextStyle,
@@ -61,6 +63,8 @@ import {
   secondaryTextStyle,
   textTooltip,
   raisedShadow,
+  fontSizes,
+  menuDetailTextStyle,
 } from './ui';
 import { HistoryAttachments } from './Attachments';
 import type { ToolActivity } from './toolActivity';
@@ -923,7 +927,7 @@ export function MessageRow({
                     <View
                       class={
                         highlighted && !reduceMotion()
-                          ? 'transition-colors duration-300'
+                          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
                           : undefined
                       }
                       style={{
@@ -997,7 +1001,7 @@ export function MessageRow({
                                 )
                               : undefined
                           }
-                          style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}
+                          style={{ color: C.muted, ...menuDetailTextStyle }}
                         >
                           {timestamp()}
                         </Text>
