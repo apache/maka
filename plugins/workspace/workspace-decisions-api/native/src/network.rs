@@ -84,6 +84,7 @@ impl Authority for Access {
                 .await
                 .map_err(|e| Error::Failed(message(e)))?;
             maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+                .await
                 .map_err(|e| Error::Failed(message(e)))
         })
     }

@@ -830,14 +830,16 @@ async fn verify_server(
         false
     };
     let result = async {
-        let network = owner
-            .configuration
-            .network_configuration()
-            .await
-            .map_err(|_| ToolError::Failed("MCP network settings are unavailable".into()))?;
-        let policy =
-            maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-                .map_err(|_| ToolError::Failed("MCP network settings are invalid".into()))?;
+        let policy = match &config.transport {
+            maka_agent_facts::configuration::mcp::Transport::StreamableHttp { .. } => {
+                crate::mcp::capture_http_route(&owner.configuration)
+                    .await
+                    .map_err(|message| ToolError::Failed(message.into()))?
+            }
+            maka_agent_facts::configuration::mcp::Transport::Stdio { .. } => {
+                maka_network::Policy::default()
+            }
+        };
         let connection = maka_mcp::Connection::connect_cancellable(config, policy, cancellation)
             .await
             .map_err(|error| {
