@@ -122,6 +122,7 @@ export function createGoalController(options: {
   rootId: string;
   sessionId: string;
   active: () => boolean;
+  writable: () => boolean;
   approval: (connection: ActiveHostInfo) => Promise<AgentGoalApproval | null>;
 }) {
   const { rootId, sessionId } = options;
@@ -157,7 +158,7 @@ export function createGoalController(options: {
   const reconnectWatch = () => {
     if (canReconnect()) restartWatch.update((n) => n + 1);
   };
-  const writable = () => synced() && view()?.enabled === true;
+  const writable = () => synced() && view()?.enabled === true && options.writable();
   const hasRecord = computed(() => !!current());
   const showEntry = computed(() => hasRecord() || writable());
   let alive = true;

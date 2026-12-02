@@ -735,6 +735,9 @@ export function ChatScreen(
   };
 
   const goalOpen = signal(false);
+  effect(() => {
+    if (!props.active()) goalOpen.set(false);
+  });
   const atBottom = signal(true);
   const queueExpanded = signal(false);
   const composerSheet = signal<'quotes' | 'pending' | 'attachments' | null>(null);
@@ -1826,11 +1829,12 @@ export function ChatScreen(
         composerSheet.set('pending');
     });
     const bottomGap = () => (compact() ? 6 : 8);
-    const composerMinHeight = 48;
+    const composerInputHeight = () => Math.max(30, type.body.lineHeight * fontScale() + 8);
+    const composerMinHeight = () => Math.max(48, composerInputHeight() + 10);
     const composerHeight = () => {
       const measured = composerLayout();
       if (measured?.compact === compact()) return measured.height;
-      return compact() ? composerMinHeight + bottomGap() : 92;
+      return compact() ? composerMinHeight() + bottomGap() : 92;
     };
     // List keeps a gap even before its empty footer slot. Reuse that space on short pages.
     const tailGap = () =>
@@ -2535,8 +2539,8 @@ export function ChatScreen(
                     ...(sideDraft && { borderColor: token('primary'), borderWidth: 1 }),
                     flex: 1,
                     minWidth: 0,
-                    minHeight: composerMinHeight,
-                    maxHeight: compact() ? composerMinHeight : 132,
+                    minHeight: composerMinHeight(),
+                    maxHeight: compact() ? composerMinHeight() : Math.max(132, composerMinHeight()),
                     paddingLeft: 16,
                     paddingRight: 6,
                     paddingVertical: 5,
@@ -2577,7 +2581,9 @@ export function ChatScreen(
                       flex: 1,
                       minWidth: 0,
                       alignSelf: 'center',
-                      maxHeight: compact() ? 30 : 116,
+                      maxHeight: compact()
+                        ? composerInputHeight()
+                        : Math.max(116, composerInputHeight()),
                     }}
                   />
                   <If when={composerMenu().length > 0} else={primaryButton()}>
