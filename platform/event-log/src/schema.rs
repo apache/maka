@@ -135,6 +135,24 @@ pub(crate) fn initialize_connection(
 mod tests {
     use rusqlite::Connection;
 
+    /// SQLite 3.54.1 masks Unix write sizes with 0x1ffff, and the statement-journal
+    /// spill copy is written in STMTJRNL_SPILL-sized chunks.
+    #[test]
+    fn statement_journal_spill_threshold_stays_below_unix_write_mask() {
+        let conn = Connection::open_in_memory().expect("open sqlite db");
+        let mut stmt = conn.prepare("PRAGMA compile_options").expect("prepare");
+        let spill: i64 = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("compile options")
+            .map(|option| option.expect("compile option"))
+            .find_map(|option| option.strip_prefix("STMTJRNL_SPILL=")?.parse().ok())
+            .expect("STMTJRNL_SPILL is set in .cargo/config.toml");
+        assert!(
+            (0..0x20000).contains(&spill),
+            "STMTJRNL_SPILL={spill} must be below 128 KiB"
+        );
+    }
+
     /// Regression test for SQLITE_STMTJRNL_SPILL=4194304 causing SQLITE_FULL (13)
     /// when a SAVEPOINT statement journal spills past 4 MiB on Unix (4194304 & 0x1ffff == 0).
     #[test]
