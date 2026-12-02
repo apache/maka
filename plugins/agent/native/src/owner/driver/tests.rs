@@ -9388,7 +9388,7 @@ mod model_recovery {
         result.expect("open-part steering test timed out").unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_read_tail_claims_completion_notice() {
         use maka_plugin_core::contract::ServiceTarget;
         let mut rig = Rig::new().unwrap();
