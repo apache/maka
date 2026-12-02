@@ -56,6 +56,7 @@ import { rememberInput, historyAtSelection } from './quick-input-history';
 import { GlobalShortcut, Window, currentWindow } from 'nsh/desktop';
 import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/workbench.js';
 import {
+  quickPanelView,
   quickToolView,
   type QuickIcon,
   type QuickAction,
@@ -188,6 +189,7 @@ function createUsageStore(): UsageStore {
 type Row = {
   actions?: (() => Promise<readonly QuickAction[]>) | undefined;
   itemId?: string;
+  privateQuery?: boolean | undefined;
   key: string;
   icon: QuickIcon | 'maka';
   image?: (() => string | undefined) | undefined;
@@ -431,6 +433,7 @@ export function Launcher(props: {
           return {
             key,
             itemId: item.id,
+            privateQuery: item.privateQuery,
             actions: item.actions,
             icon: item.icon,
             image: item.image,
@@ -640,7 +643,7 @@ export function Launcher(props: {
   const executeRow = (row: Row) => {
     if (menuOpen() || confirm()) return;
     cancelVoice();
-    if (!props.scope()) props.remember(query());
+    if (!props.scope() && !row.privateQuery) props.remember(query());
     row.run();
   };
   const activate = () => {
@@ -1450,7 +1453,17 @@ export function QuickLauncher(
     if (props.opened() && inQuickHistory() && !reading()) void openHistory();
     else ++loadingLibrary;
   });
-  const editor = signal<QuickTextEditor | null>(null);
+  type Panel = { editor: QuickTextEditor } | { tool: UiContributionRef; viewId: string };
+  const panel = signal<Panel | null>(null);
+  const back = () => panel.set(null);
+  function renderPanel(current: Panel) {
+    if ('editor' in current) return <QuickEditor editor={current.editor} back={back} />;
+    return quick.runtime.renderView(
+      { path: current.tool.instance.path, id: current.viewId },
+      quickPanelView,
+      { back },
+    );
+  }
   const enter = (entry: ToolEntry, text: string) =>
     batch(() => {
       const previous = tool()?.previous ?? {
@@ -1597,7 +1610,15 @@ export function QuickLauncher(
           }
         : {}),
       openSystemPermissions: props.openSystemPermissions,
-      editText: (next) => editor.set(next),
+      openSettings: () => {
+        if (!props.opened()) show(null);
+        page.set(tool);
+      },
+      openPanel: (viewId) => {
+        if (!props.opened()) show(null);
+        panel.set({ tool, viewId });
+      },
+      editText: (editor) => panel.set({ editor }),
       enter: (id, text) => {
         const entry = quick
           .entries()
@@ -1617,7 +1638,7 @@ export function QuickLauncher(
       query.set('');
       selection.set(null);
       tool.set(null);
-      editor.set(null);
+      back();
       reading.set(false);
       failure.set(null);
       page.set(null);
@@ -1698,7 +1719,7 @@ export function QuickLauncher(
           !props.conversing() &&
           page() === null &&
           scope() === null &&
-          editor() === null
+          panel() === null
         }
         closeOnBlur={!props.conversing() && page() === null}
         onFocusChange={({ focused }) => {
@@ -1713,7 +1734,7 @@ export function QuickLauncher(
           if (open) return;
           listenOnOpen.set(null);
           panelBlurred.set(true);
-          editor.set(null);
+          back();
           reading.set(false);
           page.set(null);
           tool.set(null);
@@ -1728,7 +1749,7 @@ export function QuickLauncher(
                 when={props.conversing()}
                 else={
                   <If
-                    when={editor() !== null}
+                    when={panel() !== null}
                     else={
                       <Launcher
                         overlay={launcherOverlay}
@@ -1750,7 +1771,7 @@ export function QuickLauncher(
                       />
                     }
                   >
-                    <QuickEditor editor={editor()!} back={() => editor.set(null)} />
+                    {renderPanel(panel()!)}
                   </If>
                 }
               >
