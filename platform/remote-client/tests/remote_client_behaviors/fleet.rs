@@ -591,3 +591,147 @@ async fn journal_closes_shared_handles_and_rejects_a_newer_schema() {
         })
     ));
 }
+
+struct NotExecutedTransport {
+    root: RootId,
+    direct: bool,
+    reads: AtomicUsize,
+}
+
+impl RootTransport for NotExecutedTransport {
+    fn root_id(&self) -> &str {
+        self.root.as_str()
+    }
+
+    fn call<'a>(
+        &'a self,
+        endpoint: &'a str,
+        method: &'a str,
+        reference: Value,
+    ) -> BoxFuture<'a, Result<Value, RemoteClientError>> {
+        Box::pin(async move {
+            assert_eq!((endpoint, method), ("receipts", "read"));
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "reference": reference,
+                "receipt": {
+                    "kind": "recorded",
+                    "cleanup": {"kind": "confirmed"},
+                    "outcome": {
+                        "kind": "not_executed",
+                        "proof": {"kind": "provider_prevented_before_start"}
+                    }
+                }
+            }))
+        })
+    }
+
+    fn prepare_mutation<'a>(
+        &'a self,
+        op_id: Uuid,
+        endpoint: &'a str,
+        method: &'a str,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Box<dyn PreparedRootMutation>, RemoteClientError>> {
+        assert_eq!((endpoint, method, params), ("probe", "record", json!({})));
+        Box::pin(std::future::ready(Ok(Box::new(NotExecutedMutation {
+            reference: json!({"operation": op_id}),
+            direct: self.direct,
+        })
+            as Box<dyn PreparedRootMutation>)))
+    }
+}
+
+struct NotExecutedMutation {
+    reference: Value,
+    direct: bool,
+}
+
+impl PreparedRootMutation for NotExecutedMutation {
+    fn reference(&self) -> &Value {
+        &self.reference
+    }
+
+    fn confirm(self: Box<Self>) -> BoxFuture<'static, Result<Value, RemoteClientError>> {
+        let result = if self.direct {
+            Err(RemoteClientError::MutationNotExecuted)
+        } else {
+            Err(io::Error::from(io::ErrorKind::ConnectionReset).into())
+        };
+        Box::pin(std::future::ready(result))
+    }
+}
+
+#[tokio::test]
+async fn reconcile_settles_a_definitive_not_executed_receipt() {
+    timeout(DEADLINE, async {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = PendingOperationJournal::open(dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let fleet = FleetRouter::new(journal.clone());
+        let root: RootId = "local-not-executed".parse().unwrap();
+
+        // 1. Direct confirm returning MutationNotExecuted settles immediately.
+        let direct_transport = Arc::new(NotExecutedTransport {
+            root: root.clone(),
+            direct: true,
+            reads: AtomicUsize::new(0),
+        });
+        fleet
+            .register(root.clone(), direct_transport.clone())
+            .unwrap();
+        let direct_id = Uuid::new_v4();
+        assert!(matches!(
+            fleet
+                .call_idempotent(&root, direct_id, "session", "probe", "record", json!({}))
+                .await,
+            Err(RemoteClientError::MutationNotExecuted)
+        ));
+        assert!(journal.unresolved(&root).await.unwrap().is_empty());
+        assert_eq!(
+            journal.get(direct_id).await.unwrap().unwrap().state,
+            OperationState::Failed
+        );
+
+        // 2. Interrupted confirm reconciled on reconnect settles the journal and caches the outcome.
+        let reconnect_transport = Arc::new(NotExecutedTransport {
+            root: root.clone(),
+            direct: false,
+            reads: AtomicUsize::new(0),
+        });
+        fleet
+            .register(root.clone(), reconnect_transport.clone())
+            .unwrap();
+        let id = Uuid::new_v4();
+        assert!(matches!(
+            fleet
+                .call_idempotent(&root, id, "session", "probe", "record", json!({}))
+                .await,
+            Err(RemoteClientError::Io(error)) if error.kind() == io::ErrorKind::ConnectionReset
+        ));
+        assert_eq!(journal.unresolved(&root).await.unwrap().len(), 1);
+
+        assert!(matches!(
+            fleet.reconcile(&root, id, "receipts").await,
+            Err(RemoteClientError::MutationNotExecuted)
+        ));
+        assert!(journal.unresolved(&root).await.unwrap().is_empty());
+        assert_eq!(
+            journal.get(id).await.unwrap().unwrap().state,
+            OperationState::Failed
+        );
+        assert_eq!(reconnect_transport.reads.load(Ordering::SeqCst), 1);
+
+        // Subsequent reconcile replays the persisted receipt without re-querying the Host.
+        assert!(matches!(
+            fleet.reconcile(&root, id, "receipts").await,
+            Err(RemoteClientError::MutationNotExecuted)
+        ));
+        assert_eq!(reconnect_transport.reads.load(Ordering::SeqCst), 1);
+
+        journal.close().await.unwrap();
+    })
+    .await
+    .expect("not_executed journal test timed out");
+}
