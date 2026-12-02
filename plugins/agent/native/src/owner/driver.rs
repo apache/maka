@@ -1176,6 +1176,34 @@ impl DriverPorts for NativeDriver {
                     });
                 }
             };
+            // A worker that can investigate must return evidence before it submits.
+            let investigable = tool.call.name == super::discovery::COMPLETE
+                && self
+                    .step_advertised
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_some_and(|(_, names)| {
+                        names
+                            .iter()
+                            .any(|name| !super::discovery::NOT_EVIDENCE.contains(&name.as_str()))
+                    });
+            if investigable
+                && !self
+                    .state
+                    .run_tool_succeeded(view.run, super::discovery::NOT_EVIDENCE)
+                    .await?
+            {
+                let code_mode =
+                    matches!(&self.backend, NativeBackend::Model { cells: Some(_), .. });
+                return Ok(PreparedDecision {
+                    decision: ToolDecision::Rejected {
+                        rejection: super::discovery::premature_completion(code_mode),
+                        display: Default::default(),
+                    },
+                    contents: vec![],
+                });
+            }
             let catalog = self.catalog_for_tool(view, tool).await?;
             let mut prepared = match self.prepare_tool(view, tool, catalog).await {
                 Ok(prepared) => prepared,

@@ -913,6 +913,19 @@ impl Store {
     pub async fn find_run(&self, run: RunId) -> Result<Option<RunView>, StoreError> {
         self.data.query(FindRun(run)).await
     }
+    /// Whether a call to a tool outside `except` returned a successful result in this Run.
+    pub async fn run_tool_succeeded(
+        &self,
+        run: RunId,
+        except: &[&str],
+    ) -> Result<bool, StoreError> {
+        self.data
+            .query(RunToolSucceeded {
+                run,
+                except: serde_json::to_string(except)?,
+            })
+            .await
+    }
     pub async fn fact(&self, run: RunId, id: FactId) -> Result<Option<RecordedFact>, StoreError> {
         self.data.query(ReadFact { run, id }).await
     }
@@ -1883,6 +1896,22 @@ impl Statement for Rebuild {
     }
 }
 
+struct RunToolSucceeded {
+    run: RunId,
+    except: String,
+}
+impl Query for RunToolSucceeded {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        Ok(c
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM agent_tools WHERE run=?1 AND json_extract(body,'$.accepted.outcome.kind')='succeeded' AND json_extract(body,'$.call.name') NOT IN (SELECT value FROM json_each(?2)))",
+            )?
+            .query_row(rusqlite::params![self.run.to_string(), self.except], |row| {
+                row.get(0)
+            })?)
+    }
+}
 struct FindRun(RunId);
 impl Query for FindRun {
     type Output = Option<RunView>;

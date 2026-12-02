@@ -176,6 +176,21 @@ fn investigation_prompt(
     prompt
 }
 
+/// Calls that are not evidence for a `DiscoveryComplete` result.
+pub(super) const NOT_EVIDENCE: &[&str] = &[COMPLETE, maka_tools::availability::SEARCH];
+
+pub(super) fn premature_completion(code_mode: bool) -> ToolRejection {
+    let mut message = format!(
+        "{COMPLETE} submits the result and ends the investigation, but no investigation tool has returned a successful result in this run yet (tool_search does not count). It is not a first step or a placeholder. Investigate first, then call {COMPLETE} alone in a later step."
+    );
+    if code_mode {
+        message.push_str(&format!(
+            " Here {MEMORY} and the other investigation tools run inside exec as tools.<name>(input)."
+        ));
+    }
+    ToolRejection::PolicyDenied { message }
+}
+
 fn report_message(
     language: Language,
     title: &str,
