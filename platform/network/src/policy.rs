@@ -114,7 +114,9 @@ impl Policy {
     /// Host routing: an enabled manual proxy wins, then proxy environment
     /// variables, then the operating system's proxy configuration. Credentials
     /// stay in this immutable, non-serializable value.
-    pub fn from_host_settings(
+    ///
+    /// Only Linux GNOME system settings can be up to one second old at capture.
+    pub async fn from_host_settings(
         settings: &NetworkProxy,
         password: Option<&str>,
     ) -> Result<Self, Error> {
@@ -122,17 +124,22 @@ impl Policy {
             return Self::from_settings(settings, password);
         }
         let environment = Environment::capture(|name| std::env::var(name))?;
-        let route = match environment
-            .is_empty()
-            .then(System::capture)
-            .transpose()?
-            .flatten()
-        {
+        let system = if environment.is_empty() {
+            System::capture().await?
+        } else {
+            None
+        };
+        Ok(Self::captured(environment, system))
+    }
+
+    fn captured(environment: Environment, system: Option<System>) -> Self {
+        let route = match system {
             Some(system) => Route::System(system),
             None => Route::Environment(environment),
         };
-        Ok(Self(Some(Arc::new(route))))
+        Self(Some(Arc::new(route)))
     }
+
     pub fn from_settings(settings: &NetworkProxy, password: Option<&str>) -> Result<Self, Error> {
         if !settings.enabled {
             return Ok(Self::default());

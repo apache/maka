@@ -58,6 +58,10 @@ pub enum Network {
 }
 
 impl Network {
+    pub fn is_restricted(&self) -> bool {
+        matches!(self, Self::Restricted { .. })
+    }
+
     pub fn destination(destination: Destination) -> Self {
         Self::Restricted {
             destinations: BTreeSet::from([destination]),

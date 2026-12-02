@@ -19,6 +19,7 @@
 
 //! The application receives this already connected Host object; it cannot choose a Root.
 
+mod app_icons;
 mod assets;
 mod community;
 mod diagrams;
@@ -45,8 +46,8 @@ pub use permission_window::{PermissionGuide, SystemPermissionWindow};
 use maka_app_client::{Client, Subscription, SubscriptionEvent};
 use maka_plugin_core::contract::{Contract, Interface};
 use maka_plugin_core::operation::OperationResult;
-use nsh_core::JsonValue;
 use nsh_core::prelude::*;
+use nsh_core::{JsonValue, element::System};
 use std::{
     collections::HashMap,
     future::Future,
@@ -407,6 +408,60 @@ fn require_contract(endpoint: &str, method: &str, actual: &Contract) -> Result<(
 
 #[class]
 impl ApplicationHost {
+    pub async fn choose_app_icon(this: Instance<Self>) -> Result<Option<String>, String> {
+        use nsh_core::file_dialog::{FileFilter, OpenDialog};
+        drop(this);
+        let paths = nsh_core::element::pick_paths(
+            OpenDialog::files().filter(FileFilter::new("PNG / JPEG", ["png", "jpg", "jpeg"])),
+        )
+        .await?;
+        paths
+            .and_then(|p| p.into_iter().next())
+            .map(|p| {
+                p.into_os_string()
+                    .into_string()
+                    .map_err(|_| "File path is not valid UTF-8".to_owned())
+            })
+            .transpose()
+    }
+
+    pub async fn list_app_icons(
+        this: Instance<Self>,
+        sys: System,
+    ) -> Result<Vec<app_icons::Preview>, String> {
+        app_icons::run(this, sys.data_dir, |dir| app_icons::list(&dir)).await
+    }
+
+    pub async fn import_app_icon(
+        this: Instance<Self>,
+        input: app_icons::Source,
+        sys: System,
+    ) -> Result<app_icons::Choice, String> {
+        app_icons::run(this, sys.data_dir, move |dir| {
+            app_icons::import(&dir, input.path.as_ref())
+        })
+        .await
+    }
+
+    pub async fn remove_app_icon(
+        this: Instance<Self>,
+        input: app_icons::Choice,
+        sys: System,
+    ) -> Result<(), String> {
+        app_icons::run(this, sys.data_dir, move |dir| {
+            app_icons::remove(&dir, &input.id)
+        })
+        .await
+    }
+
+    pub async fn apply_app_icon(
+        this: Instance<Self>,
+        input: app_icons::Choice,
+        sys: System,
+    ) -> Result<(), String> {
+        app_icons::apply(this, sys.data_dir, input.id).await
+    }
+
     pub fn normalize_remote_relay_url(&self, url: String) -> Option<String> {
         maka_host_runtime::application::host::remote_access::normalize_relay_url(url)
     }

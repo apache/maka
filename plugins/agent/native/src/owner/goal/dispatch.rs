@@ -200,6 +200,11 @@ impl Owner {
                             return Ok(());
                         }
                         MessageResolution::Missing => {
+                            if saved.goal.status == Status::Active
+                                && saved.goal.arm.token_budget.is_some()
+                            {
+                                saved.goal.meter(self.goal_meter(&session).await?)?;
+                            }
                             if saved.goal.status != Status::Active {
                                 saved.goal.pending = None;
                                 return self.goals.save(saved).await;
@@ -300,7 +305,7 @@ impl Owner {
         if saved.goal.status != Status::Active || !self.goal_session_idle(&session).await? {
             return Ok(());
         }
-        saved.goal.meter(self.goal_meter(&session).await?);
+        saved.goal.meter(self.goal_meter(&session).await?)?;
         if saved.goal.status == Status::Active {
             if let Err(error) = self.prepare_goal_continuation(&saved.goal).await {
                 tracing::info!(cause = %error, "Goal is awaiting updated conversation settings");

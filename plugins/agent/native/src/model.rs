@@ -373,6 +373,7 @@ impl Source {
             &material.network.proxy,
             material.network.password.as_deref(),
         )
+        .await
         .map_err(|error| {
             diagnostics::network(
                 "network_policy",

@@ -756,3 +756,114 @@ async fn api_request_compression_defaults_to_none_and_verify_handles_zstd_and_41
         other => panic!("expected Error::Rejected for HTTP 415, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn responses_discovery_and_probe_share_the_configured_base() {
+    use super::DiscoveryTransport;
+    use maka_agent_ports::provider::authentication::Credential;
+    use maka_agent_ports::provider::{Context, Discovery, Verification};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    for (provider, configured, base, probe) in [
+        (
+            "openai-responses-compatible",
+            "http://relay.test",
+            "http://relay.test",
+            "responses",
+        ),
+        (
+            "openai-responses-compatible",
+            "http://relay.test/responses",
+            "http://relay.test",
+            "responses",
+        ),
+        (
+            "openai-responses-compatible",
+            "http://relay.test/v1/responses/",
+            "http://relay.test/v1",
+            "responses",
+        ),
+        (
+            "openai-responses-compatible",
+            "http://relay.test/relay/v1",
+            "http://relay.test/relay/v1",
+            "responses",
+        ),
+        (
+            "openai-responses-compatible",
+            "http://relay.test/api/",
+            "http://relay.test/api",
+            "responses",
+        ),
+        (
+            "openai",
+            "https://relay.test/v1/responses",
+            "https://relay.test/v1",
+            "responses",
+        ),
+        (
+            "openai-compatible",
+            "http://relay.test",
+            "http://relay.test",
+            "chat/completions",
+        ),
+    ] {
+        let binding = binding(provider);
+        let connection = Connection {
+            id: "relay".into(),
+            revision: 1,
+            configuration: binding.configure(json!({"baseUrl": configured})).unwrap(),
+        };
+        let credential = Some(Credential {
+            secret: "sk-test".into(),
+            refresh_at: None,
+        });
+        let transport = Arc::new(DiscoveryTransport {
+            requests: Mutex::new(vec![]),
+            response: json!({"data": []}),
+        });
+        let context = || Context {
+            transport: transport.clone(),
+            cancellation: CancellationToken::new(),
+            interaction: None,
+        };
+        binding
+            .discover(
+                Discovery {
+                    connection: connection.clone(),
+                    credential: credential.clone(),
+                    request_headers: Default::default(),
+                },
+                context(),
+            )
+            .await
+            .unwrap();
+        binding
+            .verify(
+                Verification {
+                    connection,
+                    credential,
+                    request_headers: Default::default(),
+                    model: ModelInfo::new("relay-model"),
+                    overrides: None,
+                    request_body_overlay: None,
+                },
+                context(),
+            )
+            .await
+            .unwrap();
+        let urls: Vec<_> = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.url.clone())
+            .collect();
+        assert_eq!(
+            urls,
+            [format!("{base}/models"), format!("{base}/{probe}")],
+            "{provider} at {configured}"
+        );
+    }
+}

@@ -69,6 +69,7 @@ import { createSettingsOperations } from '../../../products/maka/workbench/app/s
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { providerVendorTitle } from '../../../products/maka/workbench/app/providerCatalog';
 import { providerLabel } from '../../../products/maka/workbench/app/settingsLabels';
+import { supportsAppIcon } from '../../../products/maka/workbench/app/appIcons';
 import { appearance, initializeAppearance } from '../../../products/maka/workbench/app/appearance';
 import {
   composerToolbar,
@@ -343,6 +344,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         kind: 'settings',
         search: () =>
           settingsItems('general').filter((item) => {
+            if (item.id === 'app-icon') return supportsAppIcon;
             if (item.id === 'interface-scale')
               return uiScale.supported || platform.idiom === 'terminal';
             if (item.id === 'bash-tool-shell') return platform.os === 'windows';

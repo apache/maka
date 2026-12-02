@@ -39,18 +39,28 @@ absent Never shown
 tap id:toggle
 expect Windows: main,inspector
 expect Inside inspector
+expect Content updates: 1 disposed: 0
+tap id:change-content
+expect Content updates: 2 disposed: 0
 tap id:rename
 expect Inside inspector
 # The app closed it: no onOpenChange.
 tap id:toggle
 expect Windows: main
 expect Open: false changes none events none
+expect Content updates: 2 disposed: 1
+tap id:change-content
+expect Content updates: 2 disposed: 1
 tap id:toggle
 expect Inside inspector
+expect Content updates: 3 disposed: 1
 tap id:close
 expect Windows: main
 expect Open: false changes false close events none
 absent Inside inspector
+expect Content updates: 3 disposed: 2
+tap id:change-content
+expect Content updates: 3 disposed: 2
 covers [nsh/desktop] Window
 # window-ref
 tap id:case-window-ref

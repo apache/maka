@@ -282,9 +282,16 @@ fn prepare_message(
     origin: Option<MessageOrigin>,
 ) -> (PreparedRequest, Vec<ContentBlob>) {
     let content = MessageInput::from(message);
-    let schedule = match &origin {
-        Some(MessageOrigin::Automation { automation_id, .. }) => Some(automation_id.clone()),
-        _ => None,
+    let trigger = match &origin {
+        Some(MessageOrigin::Automation { automation_id, .. }) => Trigger::Schedule {
+            schedule_id: automation_id.clone(),
+        },
+        Some(MessageOrigin::Goal { goal_id, .. }) => Trigger::Goal {
+            goal_id: goal_id.parse().unwrap(),
+        },
+        _ => Trigger::Message {
+            message_id: message.into(),
+        },
     };
     let source = ContentBlob::json(&RootSourceMessage {
         message: DeliveredMessage {
@@ -302,14 +309,10 @@ fn prepare_message(
     let resources = ContentBlob::json(&Vec::<serde_json::Value>::new()).unwrap();
     let mut spec = basis.clone();
     spec.turn_id = format!("turn-{message}");
-    spec.trigger = if let Some(schedule_id) = schedule {
+    if matches!(trigger, Trigger::Schedule { .. } | Trigger::Goal { .. }) {
         spec.budget_basis = Some(resources.reference().clone());
-        Trigger::Schedule { schedule_id }
-    } else {
-        Trigger::Message {
-            message_id: message.into(),
-        }
-    };
+    }
+    spec.trigger = trigger;
     let request = PreparedRequest {
         id: RequestId(format!("request-{message}")),
         message_id: message.into(),
@@ -327,6 +330,80 @@ async fn resolution(store: &Store, message: &str) -> MessageResolution {
         .resolve_message("stop-queue".into(), message.into())
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn queue_goal_admission_refreshes_only_the_guarded_token_budget() {
+    struct Guard;
+    impl AdmissionGuard for Guard {
+        fn validate(
+            &self,
+            _: &rusqlite::Connection,
+            _: RunId,
+            _: &RunSpec,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let (_root, store) = open(directory.path(), true).await;
+    let (mut basis, mut contents) = spec();
+    basis.budget.tokens = Some(100);
+    let (original, material) = prepare_message(
+        &basis,
+        "goal",
+        Some(MessageOrigin::Goal {
+            goal_id: Uuid::new_v4().to_string(),
+            objective: "finish the task".into(),
+        }),
+    );
+    contents.extend(material);
+    let queued = write_queue(
+        &store,
+        &basis.session_id,
+        1,
+        None,
+        QueueEdit::Enqueue {
+            request: Box::new(original.clone()),
+            placement: Placement::Followup,
+        },
+        contents,
+    )
+    .await
+    .unwrap();
+    let cut = Consume {
+        session: basis.session_id,
+        requests: vec![original.id],
+        expected_revision: queued.revision,
+    };
+    let fresh = ContentBlob::json(&"current goal budget").unwrap();
+    let mut refreshed = original.spec;
+    refreshed.budget.tokens = Some(70);
+    let mut altered = refreshed.clone();
+    altered.budget.deadline = Some(UnixMillis(100));
+    let unguarded =
+        Admission::new(refreshed.clone(), UnixMillis(2), vec![]).with_queue(cut.clone());
+    assert!(store.admit(unguarded.clone()).await.is_err());
+    let wrong_input = Admission::new(altered, UnixMillis(2), vec![])
+        .with_queue(cut.clone())
+        .with_guard(Arc::new(Guard));
+    assert!(store.admit(wrong_input).await.is_err());
+    refreshed.budget_basis = Some(fresh.reference().clone());
+    let wrong_basis = Admission::new(refreshed, UnixMillis(2), vec![fresh])
+        .with_queue(cut)
+        .with_guard(Arc::new(Guard));
+    assert!(store.admit(wrong_basis).await.is_err());
+    assert_eq!(resolution(&store, "goal").await, MessageResolution::Pending);
+    let admitted = unguarded.with_guard(Arc::new(Guard));
+    store.admit(admitted.clone()).await.unwrap();
+    assert_eq!(
+        resolution(&store, "goal").await,
+        MessageResolution::Delivered {
+            run: admitted.run(),
+            shared: false,
+        }
+    );
 }
 
 #[tokio::test]
