@@ -92,11 +92,11 @@ export function Specimen(props: { look(): Look | null; compact?: boolean; dark?:
               paddingHorizontal: 12,
               paddingVertical: 6,
               borderRadius: radius(8),
-              backgroundColor: C.accent,
+              backgroundColor: C.action,
               ...raisedShadow(),
             }}
           >
-            {line(tr('Send'), C.onAccent, { fontWeight: fontWeights.medium })}
+            {line(tr('Send'), C.onAction, { fontWeight: fontWeights.medium })}
           </View>
           <If when={!props.compact}>
             <View

@@ -514,7 +514,7 @@ export function PullRequestTab(props: {
                   hoverStyle={{
                     backgroundColor: pendingDrafts().length > 0 ? C.actionHover : C.raised,
                   }}
-                  focusStyle={actionFocusStyle()}
+                  focusStyle={pendingDrafts().length > 0 ? actionFocusStyle() : quietFocusStyle()}
                 >
                   <Text
                     style={{
