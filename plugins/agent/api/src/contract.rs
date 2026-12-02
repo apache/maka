@@ -716,7 +716,7 @@ pub enum MetadataResult {
     RevisionConflict { expected: u64, actual: u64 },
     Rejected { reason: Rejection },
 }
-#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "AgentSendDelivery")]
 pub enum SendDelivery {
@@ -1050,7 +1050,7 @@ pub enum SendResult {
     /// workers it created. Nothing was admitted.
     NotYourWorker { session_id: String },
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "AgentCompletionRegistration")]
 pub enum CompletionRegistration {
@@ -1886,6 +1886,8 @@ pub struct RoomMessage {
     pub reply_to: Option<String>,
     pub mentions: Vec<String>,
     pub deliveries: Vec<maka_agent_facts::room::RoomDelivery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published_evidence: Vec<maka_agent_facts::room::PublishedEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1931,6 +1933,7 @@ impl From<maka_agent_facts::room::RoomMessage> for RoomMessage {
             reply_to: message.reply_to,
             mentions: message.mentions,
             deliveries: message.deliveries,
+            published_evidence: message.published_evidence,
             edited_at: message.edited_at,
             deleted_at: message.deleted_at,
             reactions: message.reactions,
@@ -2027,6 +2030,15 @@ pub enum RoomManageAction {
     RemoveMembers {
         member_session_ids: Vec<String>,
     },
+    AddRemoteMember {
+        root_id: String,
+        session_id: String,
+    },
+    RemoveRemoteMember {
+        root_id: String,
+        session_id: String,
+    },
+
     React {
         message_id: String,
         emoji: String,
@@ -2909,6 +2921,14 @@ pub fn contract() -> Contract {
                     method::<SessionStopInput, SessionStopOutput>(MethodMode::Mutation),
                 ),
                 (
+                    cross_root::READ.into(),
+                    method::<maka_agent_facts::read::ReadInput, cross_root::ReadOutput>(MethodMode::Query),
+                ),
+                (
+                    cross_root::DELIVER.into(),
+                    method::<cross_root::DeliveryRequest, serde_json::Value>(MethodMode::Mutation),
+                ),
+                (
                     "sessionManage".into(),
                     method::<SessionManageInput, SessionManageOutput>(MethodMode::Mutation),
                 ),
@@ -2921,5 +2941,6 @@ pub fn contract() -> Contract {
     }
 }
 
+pub mod cross_root;
 pub mod memory;
 pub use memory::*;

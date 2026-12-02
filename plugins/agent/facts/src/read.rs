@@ -197,9 +197,12 @@ impl ReadRequest {
         if self.is_continuation() {
             return Err(ReadError::InvalidContinuation);
         }
-        self.path = address
-            .canonical_path()
-            .map_err(|_| ReadError::InvalidInput)?;
+        let qualified = ResourceAddress::parse(&self.path).map_err(|_| ReadError::InvalidInput)?;
+        self.path = match qualified.as_ref().and_then(ResourceAddress::root_id) {
+            Some(root) if address.root_id().is_none() => address.format_qualified(root),
+            _ => address.canonical_path(),
+        }
+        .map_err(|_| ReadError::InvalidInput)?;
         Ok(())
     }
 

@@ -178,6 +178,8 @@ struct CapsuleManifest {
     annotated_quote_note: Option<String>,
     room_id: String,
     room_pre_message: String,
+    #[serde(default)]
+    room_pre_remote_op: Option<String>,
     preset_id: String,
     memory_id: String,
     memory_body: String,
@@ -1372,6 +1374,37 @@ async fn open_compat_root_owner(root: &Path) -> Arc<RootOwner> {
     Arc::new(owner)
 }
 
+// The release CLI takes the OS account lease even with a fixture HOME. Reap only
+// the scratch Root's entries, after its Host and all CLI children have exited.
+async fn remove_fixture_control(root: &Path) {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        if !root.join(maka_event_log::root::ROOT_MARKER).try_exists()? {
+            return Ok(());
+        }
+        let location = maka_event_log::root::resolve(&root)?;
+        let namespaces = RootNamespaces::for_current_account()?;
+        let control = namespaces.control.join(location.root_id());
+        let lock = namespaces
+            .ownership
+            .join(format!("{}.lock", location.root_id()));
+        if control.try_exists()? && lock.try_exists()? {
+            let owner = RootOwner::open_existing(&root, &namespaces)?;
+            drop(owner);
+        }
+        if control.try_exists()? {
+            fs::remove_dir_all(control)?;
+        }
+        if lock.try_exists()? {
+            fs::remove_file(lock)?;
+        }
+        Ok(())
+    })
+    .await
+    .expect("fixture control cleanup worker")
+    .expect("remove fixture control directories");
+}
+
 async fn open_compat_settings(root: &Path) -> ConfigurationStore {
     ConfigurationStore::for_root(open_compat_root_owner(root).await)
         .await
@@ -1708,11 +1741,18 @@ async fn produce_capsule(
             &client,
             "agent",
             "send",
-            json!({"sessionId": room_id, "message": room_pre_message}),
+            json!({
+                "sessionId": room_id,
+                "message": room_pre_message,
+                "mentions": ["maka://root/compat-offline-root/session/compat-worker"]
+            }),
             Attachments::new(),
         )
         .await;
         assert_eq!(room_post["kind"], "posted", "{room_post}");
+        let remote_delivery = &room_post["deliveries"][0];
+        assert_eq!(remote_delivery["kind"], "remote_pending", "{room_post}");
+        let room_pre_remote_op = remote_delivery["opId"].as_str().unwrap().to_owned();
 
         // 5. Subagent Preset.
         let preset = call(
@@ -1913,7 +1953,8 @@ async fn produce_capsule(
         settings.sync_host_peer_access(
             COMPAT_PEER_GRANT.into(),
             PeerAccessSync::Delta,
-            vec![PeerId::new(directory_peer_id.clone()).unwrap(), PeerId::new(host_peer_id.clone()).unwrap()],
+            vec![PeerId::new(host_peer_id.clone()).unwrap()],
+            [(PeerId::new(directory_peer_id.clone()).unwrap(), "compat-peer-root".into())].into(),
             Vec::new(),
         ).await.unwrap();
         save_compat_relay(
@@ -1948,6 +1989,7 @@ async fn produce_capsule(
             annotated_quote_note: Some(annotated_quote_note),
             room_id,
             room_pre_message,
+            room_pre_remote_op: Some(room_pre_remote_op),
             preset_id,
             memory_id,
             memory_body,
@@ -1975,6 +2017,9 @@ async fn produce_capsule(
     .await;
 
     let cleanup = host.cleanup().await;
+    if cleanup.is_ok() {
+        remove_fixture_control(&dirs.root).await;
+    }
     let manifest = match outcome {
         Ok(m) => {
             server.shutdown().await;
@@ -2932,13 +2977,28 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(declined_view["trusted"], false, "{declined_view}");
         assert_eq!(declined_view["declined"], true, "{declined_view}");
 
+        let evidence_digest = maka_agent_facts::artifact::content_digest(ATTACHMENT_BYTES);
+        let payload: Arc<dyn ReadResource> = Arc::new(FixtureAttachment);
+        let evidence = call(
+            &client,
+            "agent",
+            "uploadAttachment",
+            json!({
+                "sessionId":manifest.room_id,"name":"upgraded-room.txt",
+                "bytes":ATTACHMENT_BYTES.len(),"digest":evidence_digest,
+            }),
+            Attachments::from([("file".into(), payload)]),
+        )
+        .await;
+        assert_eq!(evidence["kind"], "uploaded", "{evidence}");
         let room_post = call(
             &client,
             "agent",
             "send",
             json!({
                 "sessionId": manifest.room_id,
-                "message": format!("compat-room-post-{post_nonce}")
+                "message": format!("compat-room-post-{post_nonce}"),
+                "attachments": [evidence["attachment"]["id"]]
             }),
             Attachments::new(),
         )
@@ -2962,6 +3022,21 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 && room_hist_str.contains(&format!("compat-room-post-{post_nonce}")),
             "upgraded Room history missing pre or post message: {room_hist}"
         );
+        let room_items = room_hist["page"]["items"].as_array().unwrap();
+        if let Some(op_id) = &manifest.room_pre_remote_op {
+            let pre = room_items.iter()
+                .find(|post| post["content"]["text"] == manifest.room_pre_message).unwrap();
+            assert_eq!(pre["deliveries"][0], json!({
+                "kind": "remote_pending",
+                "rootId": "compat-offline-root",
+                "sessionId": "compat-worker",
+                "opId": op_id,
+            }));
+        }
+        let publication = room_items.iter()
+            .find(|post| post["id"] == room_post["messageId"]).unwrap();
+        assert_eq!(publication["publishedEvidence"][0]["digest"], evidence_digest);
+        assert_eq!(publication["publishedEvidence"][0]["bytes"], ATTACHMENT_BYTES.len());
 
         let post_recall = recall_search(&client, &post_nonce).await;
         assert!(
@@ -3193,13 +3268,13 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(!settings.remote_access_config().await.unwrap().relays[0].has_auth_token);
 
         if let Some(peer_id) = &manifest.directory_peer_id {
-            // The first heartbeat from the reopened Host applied an empty device snapshot.
-            assert!(!settings.has_host_peer_access(PeerId::new(peer_id.clone()).unwrap(), COMPAT_PEER_GRANT.into()).await.unwrap());
+            // The first heartbeat from the reopened Host applied an empty peer snapshot.
+            assert!(settings.host_peer_grant(PeerId::new(peer_id.clone()).unwrap(), COMPAT_PEER_GRANT.into()).await.unwrap().is_none());
         }
         if let Some(peer_id) = &manifest.locally_revoked_peer_id {
             let peer = PeerId::new(peer_id.clone()).unwrap();
             settings
-                .sync_host_peer_access(COMPAT_PEER_GRANT.into(), PeerAccessSync::Snapshot, vec![peer.clone()], Vec::new())
+                .sync_host_peer_access(COMPAT_PEER_GRANT.into(), PeerAccessSync::Snapshot, vec![peer.clone()], Default::default(), Vec::new())
                 .await
                 .unwrap();
             assert!(!settings.has_host_peer_access(peer, COMPAT_PEER_GRANT.into()).await.unwrap());
@@ -3396,6 +3471,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     .await;
 
     let cleanup = host.cleanup().await;
+    if cleanup.is_ok() {
+        remove_fixture_control(&dirs.root).await;
+        remove_fixture_control(&work_tmp.path().join("opened-upgraded-checkpoint")).await;
+    }
 
     match outcome {
         Ok(()) => {

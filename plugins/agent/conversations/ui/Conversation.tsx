@@ -467,6 +467,7 @@ type ConversationProps = {
   /** The side question whose card is open beside this conversation. */
   sideQuestionId?(): string | null;
   knownSession?(sessionId: string): AgentSession | undefined;
+  rootName?(rootId: string): string;
   /** Opens a conversation in this pane, for when no side pane fits. */
   openSessionHere?(sessionId: string): void;
   attach(handle: ConversationHandle): void;
@@ -1431,6 +1432,7 @@ export function Conversation(props: ConversationProps) {
     senderIds,
     (id) => props.knownSession?.(id),
     () => (canOpenWorker() ? openWorker : undefined),
+    props.rootName,
   );
   const workFold = (turn: TurnPresentation) => turnWorkFold(turn, platform.idiom === 'terminal');
   const turnExpanded = (turn: TurnPresentation) => {

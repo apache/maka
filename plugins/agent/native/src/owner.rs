@@ -34,6 +34,7 @@ mod computer_apps;
 mod context;
 mod continuation;
 mod creation;
+mod cross_root;
 mod discovery;
 mod execution;
 mod submission;
@@ -242,6 +243,7 @@ fn intersect_tools(
 pub(crate) struct Owner {
     model_reader_process: maka_process::lifetime::ProcessIdentity,
     pub store: Arc<RootStore>,
+    root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     helper: std::path::PathBuf,
     pricing: Option<Arc<dyn maka_agent_engine::pricing::Pricing>>,
     pub(super) durable: maka_agent_state::Store,
@@ -702,6 +704,7 @@ impl Owner {
             scheduler,
             recall,
             store: persistence.store().clone(),
+            root_router: context.root_router(),
             model_reader_process,
             durable,
             services: context.services().clone(),
@@ -971,20 +974,22 @@ impl Owner {
         })
         .await
     }
-    pub(super) async fn create_for_session_tool(
+    async fn create_for_session_tool(
         self: &Arc<Self>,
         input: Create,
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
+        relay: Option<creation::Relay>,
     ) -> Result<NativeMutation<SessionCreateOutput>, String> {
         let operation = operation.clone();
         self.resource_work(scope, move |owner, scope| {
             Box::pin(async move {
-                let purpose = match input.kind {
-                    SessionKind::Agent => creation::Purpose::Session {
+                let purpose = match (input.kind, relay) {
+                    (kind, Some(relay)) => creation::Purpose::CrossRoot { kind, relay },
+                    (SessionKind::Agent, None) => creation::Purpose::Session {
                         session_create_tool: true,
                     },
-                    SessionKind::Room => creation::Purpose::Room {
+                    (SessionKind::Room, None) => creation::Purpose::Room {
                         session_create_tool: true,
                     },
                 };
@@ -1006,7 +1011,7 @@ impl Owner {
         if let Some(reason) = metadata_rejection(&input.title, &input.labels) {
             return Ok(creation::PreparedCreation::Rejected(reason));
         }
-        let is_room = matches!(purpose, creation::Purpose::Room { .. });
+        let is_room = purpose.is_room();
         if is_room && (input.preset_id.is_some() || input.backend.is_some()) {
             return Err("agent_room_has_no_backend".into());
         }

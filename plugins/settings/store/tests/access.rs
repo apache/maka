@@ -20,7 +20,9 @@
 use maka_agent_facts::access::ManagedPrincipalKind;
 use maka_config::{
     ConfigurationStore,
-    access::{AccessCreateMode, AccessCredential, CredentialState, PeerId},
+    access::{
+        AccessCreateMode, AccessCredential, CredentialState, PeerAccessSync, PeerGrant, PeerId,
+    },
 };
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use std::sync::Arc;
@@ -219,15 +221,48 @@ async fn transport_peer_grants_are_durable_and_scoped_to_one_host_publication() 
             .await
             .unwrap()
     );
-    assert!(store.revoke_host_peer_access(peer.clone()).await.unwrap());
+    let updated = store
+        .sync_host_peer_access(
+            grant.into(),
+            PeerAccessSync::Snapshot,
+            vec![peer.clone()],
+            [(peer.clone(), "enrolled-root".into())].into(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.as_slice(), std::slice::from_ref(&peer));
     store.close().await.unwrap();
 
     let store = reopen().await;
+    assert!(matches!(
+        store.host_peer_grant(peer.clone(), grant.into()).await.unwrap(),
+        Some(PeerGrant::Root(root)) if root == "enrolled-root"
+    ));
     assert!(
-        !store
-            .has_host_peer_access(peer, grant.into())
+        store
+            .host_peer_grant(peer.clone(), "different-publication".into())
             .await
             .unwrap()
+            .is_none()
+    );
+    assert!(store.revoke_host_peer_access(peer.clone()).await.unwrap());
+    store
+        .sync_host_peer_access(
+            grant.into(),
+            PeerAccessSync::Snapshot,
+            Vec::new(),
+            [(peer.clone(), "enrolled-root".into())].into(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .host_peer_grant(peer, grant.into())
+            .await
+            .unwrap()
+            .is_none()
     );
     store.close().await.unwrap();
 }

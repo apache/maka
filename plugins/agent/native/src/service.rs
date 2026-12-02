@@ -254,6 +254,38 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
+            maka_agent_api::contract::cross_root::READ => {
+                handler_rpc(&mut args, |owner, input, context| async move {
+                    encode(
+                        owner
+                            .read_root_resource(
+                                decode(input)?,
+                                context.scope(),
+                                context.caller().and_then(
+                                    maka_host_runtime::application::Caller::authenticated_root,
+                                ),
+                            )
+                            .await?,
+                    )
+                    .map(HandlerValue::Json)
+                })
+            }
+            maka_agent_api::contract::cross_root::DELIVER => {
+                handler_rpc(&mut args, |owner, input, context| async move {
+                    let operation = context.operation().ok_or("agent_mutation_required")?;
+                    owner
+                        .deliver_root_operation(
+                            decode(input)?,
+                            operation,
+                            context.scope(),
+                            context.caller().and_then(
+                                maka_host_runtime::application::Caller::authenticated_root,
+                            ),
+                        )
+                        .await?
+                        .complete(&context)
+                })
+            }
             "sessionStop" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner

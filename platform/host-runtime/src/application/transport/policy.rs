@@ -48,14 +48,24 @@ use tokio_util::sync::CancellationToken;
 pub struct Peer {
     source: DeploymentRef,
     consumers: BTreeSet<InstanceId>,
+    authenticated_root: Option<String>,
 }
 impl Peer {
+    pub(in crate::application) fn with_authenticated_root(mut self, root: String) -> Self {
+        self.authenticated_root = Some(root);
+        self
+    }
+
     pub fn new(source: DeploymentRef, consumers: BTreeSet<InstanceId>) -> Result<Self> {
         source.validate()?;
         if consumers.is_empty() || consumers.iter().any(|id| id.validate().is_err()) {
             return Err("invalid approved peer consumers".into());
         }
-        Ok(Self { source, consumers })
+        Ok(Self {
+            source,
+            consumers,
+            authenticated_root: None,
+        })
     }
 }
 /// One trusted controller's exact-source approvals for its original caller deployment.
@@ -330,12 +340,15 @@ impl PeerPolicy {
 impl Policy for PeerPolicy {
     fn caller(&self, scope: &Scope) -> Option<Caller> {
         let evidence = self.evidence(scope).ok()?;
-        Some(Caller::new(
-            evidence.approval.incarnation.clone(),
-            evidence.source.deployment.clone(),
-            evidence.source.consumer.clone(),
-            evidence.source.mount,
-        ))
+        Some(
+            Caller::new(
+                evidence.approval.incarnation.clone(),
+                evidence.source.deployment.clone(),
+                evidence.source.consumer.clone(),
+                evidence.source.mount,
+            )
+            .with_authenticated_root(evidence.approval.peer.authenticated_root.clone()),
+        )
     }
     fn admit(&self, invocation: Invocation<'_>) -> Result<()> {
         if let Some(e) = self.issuer.evidence::<Evidence>(invocation.scope) {

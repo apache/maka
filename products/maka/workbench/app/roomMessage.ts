@@ -24,13 +24,43 @@ import type {
   OperationReply,
 } from '../../../../packages/plugin-sdk/src/index.js';
 
+type RootName = { rootId: string; name: string };
+
+export function roomRootLabel(roots: readonly RootName[], rootId: string): string {
+  const name = roots.find((root) => root.rootId === rootId)?.name.trim();
+  if (name && name !== rootId) return name;
+  return rootId.length > 12 ? rootId.slice(0, 12) + '…' : rootId;
+}
+
+const qualifiedSessionPrefix = 'maka://root/';
+const qualifiedSessionPattern = /^(?:maka:\/\/root\/)([a-f0-9]{64})\/session\/([A-Za-z0-9_-]+)$/;
+
+export function qualifiedRoomSession(id: string) {
+  const match = qualifiedSessionPattern.exec(id);
+  return match ? { rootId: match[1]!, sessionId: match[2]! } : undefined;
+}
+
+export function roomSessionId(sessionId: string, rootId?: string | null): string {
+  return rootId ? `${qualifiedSessionPrefix}${rootId}/session/${sessionId}` : sessionId;
+}
+
+export function roomMemberId(member: Pick<AgentRoomMember, 'sessionId' | 'rootId'>): string {
+  return roomSessionId(member.sessionId, member.rootId);
+}
+
 export function roomAuthorSession(message: AgentRoomMessage): string | null {
-  return message.author.kind === 'session' ? message.author.execution.sessionId : null;
+  const author = message.author;
+  switch (author.kind) {
+    case 'human':
+      return null;
+    case 'session':
+      return author.execution.sessionId;
+    case 'remote':
+      return roomSessionId(author.sessionId, author.rootId);
+  }
 }
 
 export function sameRoomAuthor(a: AgentRoomMessage, b: AgentRoomMessage): boolean {
-  if (a.author.kind !== b.author.kind) return false;
-  if (a.author.kind === 'human') return true;
   return roomAuthorSession(a) === roomAuthorSession(b);
 }
 
@@ -85,7 +115,11 @@ export function formatInlineMention(
 ): string {
   const clean = escapeMentionLabel(title.trim() || sessionId);
   const marker = kind === 'room' ? '#' : '@';
-  return `[${marker}${clean}](maka://session/${sessionId}) `;
+  return `[${marker}${clean}](${sessionLink(sessionId)}) `;
+}
+
+function sessionLink(id: string): string {
+  return id.startsWith(qualifiedSessionPrefix) ? id : `maka://session/${id}`;
 }
 
 export type RoomMentionChoice =
@@ -121,15 +155,16 @@ export function buildRoomMentionChoices(options: {
   allLabel: string;
   allKeywords: readonly string[];
   sectionLimit?: number;
+  name?(id: string): string;
 }): RoomMentionChoice[] {
   const limit = options.sectionLimit ?? 8;
   const needle = options.query.trim().toLowerCase();
   const activeMembers = options.members.filter(
-    (member) => !member.unavailable && !member.archived && member.sessionId !== options.roomId,
+    (member) => !member.unavailable && !member.archived && roomMemberId(member) !== options.roomId,
   );
-  const memberIds = new Set(activeMembers.map((member) => member.sessionId));
+  const memberIds = new Set(activeMembers.map(roomMemberId));
   const unmentionedMembers = activeMembers.filter(
-    (m) => !options.alreadyMentioned.has(m.sessionId),
+    (m) => !options.alreadyMentioned.has(roomMemberId(m)),
   );
   const rows: RoomMentionChoice[] = [];
 
@@ -140,21 +175,23 @@ export function buildRoomMentionChoices(options: {
     rows.push({
       kind: 'all',
       id: '__all__',
-      ids: unmentionedMembers.map((m) => m.sessionId),
+      ids: unmentionedMembers.map(roomMemberId),
       title: options.allLabel,
     });
   }
 
   for (const member of unmentionedMembers) {
+    const id = roomMemberId(member);
+    const title = member.rootId ? (options.name?.(id) ?? member.title) : member.title;
     if (
       !needle ||
-      member.title.toLowerCase().includes(needle) ||
+      title.toLowerCase().includes(needle) ||
       (member.presetName?.toLowerCase().includes(needle) ?? false)
     ) {
       rows.push({
         kind: 'agent',
-        id: member.sessionId,
-        title: member.title,
+        id,
+        title,
         presetName: member.presetName,
         workspacePath: member.workspacePath,
         activity: member.activity,
@@ -211,14 +248,15 @@ export function buildRoomMentionChoices(options: {
   return rows;
 }
 
-const INLINE_MENTION_RE = /\[@(?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka:\/\/session\/([A-Za-z0-9_-]+)\)/g;
+const INLINE_MENTION_RE =
+  /\[@(?:\\[^\r\n]|[^\]\\\r\n])+\]\((?:maka:\/\/session\/([A-Za-z0-9_-]+)|(maka:\/\/root\/[a-f0-9]{64}\/session\/[A-Za-z0-9_-]+))\)/g;
 
 /** Extract deduplicated Agent session IDs referenced via inline [@Title](maka://session/<id>) tokens. */
 export function extractInlineMentionIds(text: string): string[] {
   const ids: string[] = [];
   const seen = new Set<string>();
   for (const match of text.matchAll(INLINE_MENTION_RE)) {
-    const id = match[1];
+    const id = match[1] ?? match[2];
     if (id && !seen.has(id)) {
       seen.add(id);
       ids.push(id);
@@ -229,11 +267,8 @@ export function extractInlineMentionIds(text: string): string[] {
 
 /** Remove all inline mention tokens targeting a given sessionId from draft text. */
 export function stripInlineMention(text: string, sessionId: string): string {
-  const escapedId = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(
-    `\\[@(?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(maka://session/${escapedId}\\) ?`,
-    'g',
-  );
+  const escapedId = sessionLink(sessionId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`\\[@(?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(${escapedId}\\) ?`, 'g');
   return text.replace(re, '');
 }
 

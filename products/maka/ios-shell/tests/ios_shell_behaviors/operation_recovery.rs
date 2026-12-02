@@ -672,6 +672,7 @@ async fn saved_directory_restores_live_access_but_respects_manual_disconnect_unt
         live.host.sync_peer_access(
             maka_host_runtime::application::host::PeerAccessSync::Snapshot,
             vec![maka_host_runtime::application::host::PeerId::new(peer_id).unwrap()],
+            Default::default(),
             vec![],
         ).await.unwrap();
         driver.call("ios.enrollServer", json!({

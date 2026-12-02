@@ -49,8 +49,12 @@ pub(super) fn native(
     catalog: Arc<maka_product_native::catalog::Catalog>,
     state: maka_agent_state::Store,
     helper: PathBuf,
+    router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
 ) -> Result<NativeRegistry, HostError> {
     let mut native = NativeRegistry::default();
+    if let Some(router) = router {
+        native.set_root_router(router);
+    }
     maka_product_native::provide(&mut native, catalog, state, helper)?;
     Ok(native)
 }
@@ -62,6 +66,8 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
         )
     })
     .await??;
+    let routing = crate::serve::BackgroundRouting::load(owner.canonical_path()).await;
+    let router = Arc::new(crate::serve::root_routes::DirectoryRouter::default());
     let logs = maka_host_runtime::logs::Source::from_owner(&owner)?;
     eprintln!("Host diagnostics: {}", logs.path().display());
     crate::logging::capture(logs.open_capture()?)?;
@@ -96,7 +102,12 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
             Host::open_with_options(
                 store.clone(),
                 args.deployment,
-                native(catalog.catalog(), state, std::env::current_exe()?)?,
+                native(
+                    catalog.catalog(),
+                    state,
+                    std::env::current_exe()?,
+                    Some(router.clone()),
+                )?,
                 Some(maka_host_js::factory(Default::default())),
                 Configuration::PublicHost {
                     endpoints,
@@ -122,9 +133,13 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
             return Err(error);
         }
     };
-    serve(host).await
+    serve(host, routing, router).await
 }
-async fn serve(mut product: super::ProductHost) -> Result<(), HostError> {
+async fn serve(
+    mut product: super::ProductHost,
+    routing: crate::serve::BackgroundRouting,
+    router: Arc<crate::serve::root_routes::DirectoryRouter>,
+) -> Result<(), HostError> {
     let result = async {
     let host = &product.host;
     let endpoint = crate::endpoint::LocalEndpoint::bind()?;
@@ -135,7 +150,7 @@ async fn serve(mut product: super::ProductHost) -> Result<(), HostError> {
         "{}",
         json!({"kind":"ready","rootId":host.root_id(),"hostEpoch":host.epoch(),"socketPath":endpoint.path})
     );
-    let result = crate::serve::listen(endpoint, None, &product, cancellation).await;
+    let result = crate::serve::listen(endpoint, None, &product, cancellation, routing, router).await;
     result.and(registration.remove().map_err(Into::into))
     }.await;
     let cleanup = product.shutdown().await;

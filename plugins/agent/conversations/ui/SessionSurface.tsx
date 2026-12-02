@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { roomRootLabel } from '../../../../products/maka/workbench/app/roomMessage';
 import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
 import { appearance } from '../../../../products/maka/workbench/app/appearance';
 import {
@@ -3490,6 +3491,7 @@ export function createConversationUi(
                   openLink={(target, restoreFocus, source) =>
                     openLink(id(), target, restoreFocus, source)
                   }
+                  rootName={(id) => roomRootLabel(shell()?.roomDirectory?.roots() ?? [], id)}
                   knownSession={(sessionId) =>
                     browsing.sessions().find((session) => session.id === sessionId)
                   }

@@ -4499,6 +4499,8 @@ mod desktop_residency_tests;
 
 #[cfg(test)]
 mod preset_settings_tests;
+#[cfg(test)]
+mod room_members_tests;
 
 #[cfg(test)]
 mod spec_view_tests;

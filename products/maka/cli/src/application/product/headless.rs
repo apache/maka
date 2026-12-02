@@ -184,6 +184,7 @@ pub(crate) async fn open_host(
     options: Options,
     roots: Roots,
     catalog_transport: Option<Arc<dyn maka_agent_ports::model::Transport>>,
+    router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
 ) -> Result<ProductHost, HostError> {
     #[cfg(unix)]
     raise_open_file_limit();
@@ -221,7 +222,12 @@ pub(crate) async fn open_host(
         Ok(Host::open_loaded_with_options(
             store.clone(),
             loaded,
-            crate::application::serve::native(catalog.catalog(), state, std::env::current_exe()?)?,
+            crate::application::serve::native(
+                catalog.catalog(),
+                state,
+                std::env::current_exe()?,
+                router,
+            )?,
             Some(maka_host_js::factory(Default::default())),
             selection,
             Options {

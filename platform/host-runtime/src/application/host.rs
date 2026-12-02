@@ -35,9 +35,10 @@ pub use protocol::{Configuration, LifecycleMode, Publication, Status, VERSION};
 use super::transport::{
     Catalogue, Endpoints, HostEndpoint, Peer, PeerPolicy, Peers, Server, wire, with_gateway,
 };
-use super::{Application, NativeRegistry, Result};
+use super::{Application, NativeRegistry, Result, RootIngressGrant};
 use crate::ipc::{LocalListener, LocalStream};
 use access::{Authority, Principal};
+use maka_config::access::PeerGrant;
 pub use maka_config::access::{HostPeerAccess, PeerAccessSync, PeerId};
 use maka_event_log::root_store::RootStore;
 use maka_plugin_core::deployment::DeploymentRef;
@@ -100,6 +101,7 @@ pub struct Host {
     identity: maka_remote_pairing::DeviceIdentity,
     access_grant: Mutex<String>,
     device_grant: String,
+    root_ingress_grant: Option<RootIngressGrant>,
     access_gate: tokio::sync::Mutex<()>,
     native_relays: Mutex<Vec<RelayEndpoint>>,
     remote_access: remote_access::Runtime,
@@ -246,6 +248,10 @@ impl Host {
                 .await
                 .map_err(|error| error.to_string())?,
         );
+        let root_ingress_grant = native
+            .root_router
+            .as_ref()
+            .and_then(|router| router.ingress_grant());
         let policy = Arc::new(PeerPolicy::with_native_grants(grants.clone())?);
         let application = Application::start_loaded(
             store.clone(),
@@ -280,6 +286,7 @@ impl Host {
             identity,
             access_grant: Mutex::new(access_grant),
             device_grant,
+            root_ingress_grant,
             access_gate: tokio::sync::Mutex::new(()),
             native_relays: Mutex::new(Vec::new()),
             remote_access: remote_access::Runtime::default(),
@@ -829,23 +836,50 @@ impl Host {
                 let mut gate = Some(self.access_gate.lock().await);
                 let principal = match &authority {
                     Authority::AuthenticatedPeer { peer_id } => {
-                        if !self.peer_has_current_grant(peer_id).await? {
+                        let Some(grant) = self.peer_grant(peer_id).await? else {
                             drop(gate.take());
                             return wire::write(&mut output, &Response::PeerAccessRevoked).await;
+                        };
+                        Principal::AuthenticatedPeer {
+                            id: peer_id.clone(),
+                            grant,
                         }
-                        Principal::AuthenticatedPeer(peer_id.clone())
                     }
                     _ => {
                         self.identify(&authority, opening.client_instance.as_deref())
                             .await?
                     }
                 };
+                let root = match &principal {
+                    Principal::AuthenticatedPeer {
+                        grant: PeerGrant::Root(root),
+                        ..
+                    } => Some(root),
+                    _ => None,
+                };
                 let (mode, peer, endpoints, consumers, source, ui, parent) = match request {
                     Request::Connect => {
                         let selections = {
                             let configuration = self.configuration.lock().unwrap();
                             let Configuration::PublicHost { endpoints, .. } = &*configuration;
-                            endpoints.clone()
+                            if root.is_some() {
+                                let grant = self
+                                    .root_ingress_grant
+                                    .as_ref()
+                                    .expect("admitted Root grant");
+                                let mut endpoint = endpoints
+                                    .get(grant.endpoint)
+                                    .ok_or("Cross-Root endpoint is not published")?
+                                    .clone();
+                                endpoint
+                                    .grant
+                                    .methods
+                                    .retain(|method| grant.methods.contains(&method.as_str()));
+                                endpoint.grant.recovery = false;
+                                BTreeMap::from([(grant.endpoint.to_owned(), endpoint)])
+                            } else {
+                                endpoints.clone()
+                            }
                         };
                         let consumers: BTreeMap<_, _> = selections
                             .iter()
@@ -892,6 +926,9 @@ impl Host {
                         source,
                         instance,
                     } => {
+                        if root.is_some() {
+                            return Err("Directory Host peers cannot connect to UI imports".into());
+                        }
                         let parent = self.ui_parent(owner, &principal)?;
                         if source.state_domain != self.source.state_domain
                             || source.deployment != self.source.deployment
@@ -968,6 +1005,10 @@ impl Host {
                         )
                     }
                     _ => unreachable!(),
+                };
+                let peer = match root {
+                    Some(root) => peer.with_authenticated_root(root.clone()),
+                    None => peer,
                 };
                 let id = Uuid::new_v4();
                 let session = Arc::new(Session {
