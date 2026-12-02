@@ -171,6 +171,14 @@ async fn activation_three_processes_continue_without_source_roots_and_replay_wit
             std::fs::read_to_string(state.join("activation.json")).unwrap_or_default()
         );
         assert!(output.status.success());
+        assert_eq!(
+            result["checkpoint"]["continuation"],
+            if index == 2 {
+                json!({"kind":"unavailable","reason":"loaded_tools"})
+            } else {
+                json!({"kind":"ordinary_native_v1"})
+            }
+        );
         let ready = events(&output)
             .into_iter()
             .find(|v| v["type"] == "session_ready")
@@ -322,6 +330,46 @@ async fn activation_rejects_invalid_and_overlapping_roots_without_model_calls() 
     .await;
     assert_eq!(terminal(&output)["status"], "fatal_failure");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        !state.exists(),
+        "rejected preflight must not create an unusable Root"
+    );
+    let nested_repository = state.join("nested/repository");
+    let output = run(
+        command(&env, &state, &env.workspace, &config, &nested_repository),
+        &request(),
+    )
+    .await;
+    assert_eq!(terminal(&output)["status"], "fatal_failure");
+    assert!(!state.exists());
+    let config_owner = maka_event_log::root::RootOwner::open_existing(
+        &config,
+        &maka_event_log::root::RootNamespaces::for_current_account().unwrap(),
+    )
+    .unwrap();
+    let busy = run(
+        command(&env, &state, &env.workspace, &config, &repository),
+        &request(),
+    )
+    .await;
+    assert_eq!(terminal(&busy)["status"], "fatal_failure");
+    assert!(
+        !state.exists(),
+        "busy configuration must not poison the worker Root"
+    );
+    drop(config_owner);
+    let corrected = run(
+        command(&env, &state, &env.workspace, &config, &repository),
+        &request(),
+    )
+    .await;
+    assert_eq!(
+        terminal(&corrected)["status"],
+        "completed",
+        "{}",
+        String::from_utf8_lossy(&corrected.stdout)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -599,7 +647,7 @@ async fn activation_killed_worker_never_advances_head_or_authorizes_a_competitor
 async fn activation_lost_commit_response_is_queryable_after_worker_termination() {
     use maka_event_log::checkpoints::{
         execution::{ExecutionAuthority, Grant},
-        repository::{CommitReceipt, files::FileRepository},
+        repository::files::FileRepository,
     };
     use tokio::io::{AsyncBufReadExt, BufReader};
     let calls = Arc::new(AtomicUsize::new(0));
@@ -671,9 +719,10 @@ async fn activation_lost_commit_response_is_queryable_after_worker_termination()
         .arg(&repository);
     let result = run(tokio::process::Command::from(receipt), &query).await;
     assert!(result.status.success());
-    let recovered: CommitReceipt =
-        serde_json::from_value(events(&result)[0]["publication"].clone()).unwrap();
-    assert_eq!(recovered, committed);
+    let recovered = events(&result)[0]["publication"].clone();
+    let mut expected = serde_json::to_value(committed).unwrap();
+    expected["head"]["continuation"] = json!({"kind":"ordinary_native_v1"});
+    assert_eq!(recovered, expected);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -723,4 +772,106 @@ async fn activation_managed_tools_cannot_read_the_injected_configuration_root() 
         String::from_utf8_lossy(&output.stdout)
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_failed_startup_stops_its_grant_and_allows_the_next_handoff() {
+    use maka_event_log::checkpoints::{
+        execution::{ExecutionAuthority, Grant, Status},
+        repository::files::FileRepository,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let mock = start_mock_ai(move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        TurnPlan::new()
+            .push_text("saved turn")
+            .finish(FinishReason::Stop)
+    })
+    .await;
+    let mut env = TestEnv::new();
+    let config = env.init_root("config", &mock.base_url(), "danger-full-access");
+    let repository = env.base_dir().join("repository");
+    let mut input = request();
+    let first = run(
+        command(
+            &env,
+            &env.base_dir().join("first"),
+            &env.workspace,
+            &config,
+            &repository,
+        ),
+        &input,
+    )
+    .await;
+    assert_eq!(terminal(&first)["status"], "completed");
+    let identity = events(&first)
+        .into_iter()
+        .find(|e| e["type"] == "session_ready")
+        .unwrap()["binding"]["identity"]
+        .clone();
+    input["start"] = json!({"kind":"resume","identity":identity,"revision":terminal(&first)["checkpoint"]["revision"]});
+    input["activationId"] = json!(Uuid::new_v4());
+    for index in 0..2 {
+        let database = config.join("configuration-rust.sqlite");
+        let original = std::fs::read(&database).unwrap();
+        if index == 0 {
+            std::fs::write(&database, "not a sqlite database").unwrap();
+        } else {
+            // The configuration connection opens, then catalog startup fails.
+            rusqlite::Connection::open(&database)
+                .unwrap()
+                .execute_batch("DROP TABLE public_catalog")
+                .unwrap();
+        }
+        let failed_root = env.base_dir().join(format!("startup-failed-{index}"));
+        let failed = run(
+            command(&env, &failed_root, &env.workspace, &config, &repository),
+            &input,
+        )
+        .await;
+        assert_eq!(
+            terminal(&failed),
+            json!({"status":"fatal_failure","reason":"activation_start_failed"})
+        );
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(failed_root.join("activation.json")).unwrap())
+                .unwrap();
+        assert_eq!(record["cleanup_confirmed"], true);
+        let grant: Grant = serde_json::from_value(record["grant"].clone()).unwrap();
+        let authority = FileRepository::open(&repository).unwrap();
+        assert_eq!(
+            authority.observe(Arc::new(grant)).await.unwrap(),
+            Status::Stopped
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), index + 1);
+        std::fs::write(&database, original).unwrap();
+        let replay = run(
+            command(&env, &failed_root, &env.workspace, &config, &repository),
+            &input,
+        )
+        .await;
+        assert_eq!(terminal(&replay), terminal(&failed));
+        input["activationId"] = json!(Uuid::new_v4());
+        let successor = run(
+            command(
+                &env,
+                &env.base_dir().join(format!("successor-{index}")),
+                &env.workspace,
+                &config,
+                &repository,
+            ),
+            &input,
+        )
+        .await;
+        assert_eq!(
+            terminal(&successor)["status"],
+            "completed",
+            "{}",
+            String::from_utf8_lossy(&successor.stdout)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), index + 2);
+        input["start"]["revision"] = terminal(&successor)["checkpoint"]["revision"].clone();
+        input["activationId"] = json!(Uuid::new_v4());
+    }
 }

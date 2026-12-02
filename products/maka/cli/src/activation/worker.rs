@@ -27,9 +27,7 @@ use maka_event_log::{
     checkpoints::{
         Scope,
         execution::{Claim, ClaimResult, Execution, ExecutionAuthority, HandoffClaim},
-        repository::{
-            Binding, CommitReceipt, SessionRepository, Source, Storage, files::FileRepository,
-        },
+        repository::{Binding, SessionRepository, Source, Storage, files::FileRepository},
     },
     root::{RootNamespaces, RootOwner},
 };
@@ -73,49 +71,63 @@ pub(super) async fn observed_outcome(
             repository.observe(grant.clone()).await?,
             maka_event_log::checkpoints::execution::Status::Stopped
         );
-    let outcome = match repository
+    let receipt = repository
         .original_commit(grant, operation.reference.operation)
-        .await?
-    {
-        Some(CommitReceipt::Published { head }) if cleanup_confirmed => Some(Outcome::Completed {
-            checkpoint: serde_json::to_value(head)?,
-        }),
-        Some(CommitReceipt::Published { head }) => Some(Outcome::Blocked {
-            reason: BlockedReason::CleanupUnconfirmed,
-            checkpoint: Some(serde_json::to_value(head)?),
-        }),
-        Some(CommitReceipt::Conflict { .. }) => Some(Outcome::Blocked {
-            reason: BlockedReason::HeadChanged,
-            checkpoint: None,
-        }),
-        None if matches!(record.outcome, Some(Outcome::Completed { .. })) => {
-            Some(Outcome::Blocked {
-                reason: BlockedReason::RecoveryRequired,
+        .await?;
+    let outcome =
+        match publication::describe(&repository, receipt, operation.result.as_ref()).await? {
+            Some(publication::Publication::Published { head }) if cleanup_confirmed => {
+                Some(Outcome::Completed { checkpoint: head })
+            }
+            Some(publication::Publication::Published { head }) => Some(Outcome::Blocked {
+                reason: BlockedReason::CleanupUnconfirmed,
+                checkpoint: Some(head),
+            }),
+            Some(publication::Publication::Conflict { .. }) => Some(Outcome::Blocked {
+                reason: BlockedReason::HeadChanged,
                 checkpoint: None,
-            })
-        }
-        None => record.outcome.clone(),
-    };
+            }),
+            None if matches!(record.outcome, Some(Outcome::Completed { .. })) => {
+                Some(Outcome::Blocked {
+                    reason: BlockedReason::RecoveryRequired,
+                    checkpoint: None,
+                })
+            }
+            None => record.outcome.clone(),
+        };
     Ok((outcome, cleanup_confirmed))
+}
+fn prospective_path(path: &std::path::Path) -> Result<PathBuf, HostError> {
+    // Resolve symlinks in the existing prefix, without creating a directory during preflight.
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(path).is_ok() {
+                return Err("activation_dangling_root_link".into());
+            }
+            let absolute = std::path::absolute(path)?;
+            if absolute
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err("activation_noncanonical_missing_path".into());
+            }
+            let name = absolute.file_name().ok_or("activation_invalid_root_path")?;
+            let parent = absolute.parent().ok_or("activation_invalid_root_path")?;
+            Ok(prospective_path(parent)?.join(name))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 pub(super) async fn execute(args: Run, request: Request) -> Result<Outcome, HostError> {
     let (owner, config_owner, paths) = tokio::task::spawn_blocking(move || {
         let namespaces = RootNamespaces::for_current_account()?;
         let workspace = args.workspace_root.canonicalize()?;
         let configuration = args.config_root.canonicalize()?;
-        // Initialize only an empty disposable State Root. Never adopt other local Sessions.
-        let owner = if args.state_root.exists() {
-            if !args.state_root.join("activation.json").is_file() {
-                return Err("activation_requires_new_state_root".into());
-            }
-            RootOwner::open(&args.state_root, &namespaces)?
-        } else {
-            RootOwner::create(&args.state_root, &namespaces)?
-        };
-        std::fs::create_dir_all(&args.repository)?;
-        let repository = args.repository.canonicalize()?;
+        let state = prospective_path(&args.state_root)?;
+        let repository = prospective_path(&args.repository)?;
         let roots = [
-            owner.canonical_path(),
+            state.as_path(),
             workspace.as_path(),
             configuration.as_path(),
             repository.as_path(),
@@ -127,7 +139,17 @@ pub(super) async fn execute(args: Run, request: Request) -> Result<Outcome, Host
                 }
             }
         }
+        // Validate and acquire configuration custody before creating the disposable Root.
         let config_owner = RootOwner::open_existing(&configuration, &namespaces)?;
+        std::fs::create_dir_all(&repository)?;
+        let owner = if state.exists() {
+            if !state.join("activation.json").is_file() {
+                return Err("activation_requires_new_state_root".into());
+            }
+            RootOwner::open(&state, &namespaces)?
+        } else {
+            RootOwner::create(&state, &namespaces)?
+        };
         Ok::<_, HostError>((
             Arc::new(owner),
             Arc::new(config_owner),
@@ -278,8 +300,16 @@ pub(super) async fn execute(args: Run, request: Request) -> Result<Outcome, Host
             .await;
         }
     };
-    journal.record.grant = Some(grant);
-    journal.save().await?;
+    journal.record.grant = Some(grant.clone());
+    if let Err(error) = journal.save().await {
+        // No Host or managed Root has opened yet; release even if the journal disk failed.
+        let environment = StartupEnvironment {
+            grant: Arc::new(grant),
+            cleanup: Ok(()),
+        };
+        stop_startup(repository.as_ref(), &environment).await?;
+        return Err(error);
+    }
     // Application preparation never starts a producer. The first actual Host starts
     // only after its exact scope, native Session and execution grant are durable.
     start(
@@ -339,65 +369,97 @@ async fn start(
             .await;
         }
     }
-    let execution = match Execution::attach(repository.clone(), grant.clone()).await {
-        Ok(execution) => execution,
-        Err(_) => {
-            return terminal(
-                &mut journal,
-                Outcome::Blocked {
-                    reason: BlockedReason::RecoveryRequired,
-                    checkpoint: None,
-                },
+    let mut opened_store = None;
+    let mut startup_cleanup = Ok(());
+    let startup: Result<_, HostError> = async {
+        let execution = Execution::attach(repository.clone(), grant.clone()).await?;
+        let storage = Storage::new(
+            repository.objects(),
+            repository.clone(),
+            grant.binding.identity.agent,
+        )?
+        .with_execution(execution)?;
+        let store = Arc::new(
+            maka_event_log::root_store::RootStore::open_with_checkpoint_storage(
+                journal.owner.clone(),
+                &maka_product_native::root_migrations(),
+                Some(storage),
             )
-            .await;
-        }
-    };
-    let storage = Storage::new(
-        repository.objects(),
-        repository.clone(),
-        grant.binding.identity.agent,
-    )?
-    .with_execution(execution)?;
-    let store = Arc::new(
-        maka_transport::open_store_with_checkpoints(
-            journal.owner.clone(),
-            &maka_product_native::root_migrations(),
-            storage,
-        )
-        .await?,
-    );
-    let (loaded, selection) = match prepared {
-        Some(prepared) => prepared,
-        None => {
-            let launch = store
-                .application_launch()
-                .await?
-                .ok_or("activation_application_missing")?;
-            let loaded = store
-                .load_application(launch.deployment)
-                .await?
-                .ok_or("activation_application_missing")?;
-            (loaded, serde_json::from_value(launch.configuration)?)
-        }
-    };
-    let at: u64 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_millis()
-        .try_into()?;
-    let resources = maka_agent_native::Resources {
-        budget: Some(maka_agent_facts::durable::Budget {
-            tokens: Some(journal.record.request.token_budget),
-            retries: 0,
-            deadline: Some(maka_agent_facts::durable::UnixMillis(
-                (at + journal.record.request.timeout_millis) as i64,
-            )),
-        }),
-        initial_permissions: Some(journal.record.request.permissions.clone()),
-        ..Default::default()
-    };
-    let mut product =
+            .await
+            .inspect_err(|error| {
+                if matches!(
+                    error,
+                    maka_event_log::StoreError::StartupCleanupFailed { .. }
+                ) {
+                    startup_cleanup = Err(error.to_string());
+                }
+            })?,
+        );
+        opened_store = Some(store.clone());
+        let (loaded, selection) = match prepared {
+            Some(prepared) => prepared,
+            None => {
+                let launch = store
+                    .application_launch()
+                    .await?
+                    .ok_or("activation_application_missing")?;
+                let loaded = store
+                    .load_application(launch.deployment)
+                    .await?
+                    .ok_or("activation_application_missing")?;
+                (loaded, serde_json::from_value(launch.configuration)?)
+            }
+        };
+        let at: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_millis()
+            .try_into()?;
+        let resources = maka_agent_native::Resources {
+            budget: Some(maka_agent_facts::durable::Budget {
+                tokens: Some(journal.record.request.token_budget),
+                retries: 0,
+                deadline: Some(maka_agent_facts::durable::UnixMillis(
+                    (at + journal.record.request.timeout_millis) as i64,
+                )),
+            }),
+            initial_permissions: Some(journal.record.request.permissions.clone()),
+            ..Default::default()
+        };
         crate::application::open_activation_host(store, loaded, selection, config, resources)
-            .await?;
+            .await
+            .map_err(|failure| {
+                startup_cleanup = failure.cleanup;
+                HostError::from(failure.cause)
+            })
+    }
+    .await;
+    let mut product = match startup {
+        Ok(product) => product,
+        Err(_) => {
+            if let Some(store) = opened_store
+                && let Err(error) = store.shutdown().await
+            {
+                startup_cleanup = Err(error.to_string());
+            }
+            let stopped = StartupEnvironment {
+                grant: grant.clone(),
+                cleanup: startup_cleanup,
+            };
+            journal.record.cleanup_confirmed =
+                fresh && stop_startup(repository.as_ref(), &stopped).await.is_ok();
+            let outcome = if journal.record.cleanup_confirmed {
+                Outcome::FatalFailure {
+                    reason: "activation_start_failed".into(),
+                }
+            } else {
+                Outcome::Blocked {
+                    reason: BlockedReason::CleanupUnconfirmed,
+                    checkpoint: None,
+                }
+            };
+            return terminal(&mut journal, outcome).await;
+        }
+    };
     let cancel = CancellationToken::new();
     let result = async {
         let endpoint = crate::endpoint::LocalEndpoint::bind()?;
@@ -457,6 +519,47 @@ async fn start(
     };
     terminal(&mut journal, outcome).await
 }
+// This proof is constructed only by the startup owner after joining every
+// acquired resource; dropping a handle or observing lease expiry is not evidence.
+struct StartupEnvironment {
+    grant: Arc<maka_event_log::checkpoints::execution::Grant>,
+    cleanup: Result<(), String>,
+}
+impl maka_event_log::checkpoints::execution::Environment for StartupEnvironment {
+    fn stop_and_drain(
+        &self,
+        grant: &maka_event_log::checkpoints::execution::Grant,
+    ) -> maka_event_log::connection::BoxFuture<'_, Result<(), maka_event_log::StoreError>> {
+        let matches = self.grant.as_ref() == grant;
+        Box::pin(async move {
+            if !matches {
+                return Err(maka_event_log::StoreError::CleanupUnconfirmed(
+                    "startup grant differs".into(),
+                ));
+            }
+            self.cleanup
+                .clone()
+                .map_err(maka_event_log::StoreError::CleanupUnconfirmed)
+        })
+    }
+}
+async fn stop_startup(
+    authority: &dyn ExecutionAuthority,
+    environment: &StartupEnvironment,
+) -> Result<(), HostError> {
+    use maka_event_log::checkpoints::execution::Stopped;
+    let (stopped, revoked) = tokio::join!(
+        Stopped::verify(environment, environment.grant.clone()),
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            authority.revoke(environment.grant.clone())
+        ),
+    );
+    let stopped = stopped?;
+    revoked??;
+    tokio::time::timeout(Duration::from_secs(5), authority.stopped(stopped)).await??;
+    Ok(())
+}
 async fn serve(
     endpoint: crate::endpoint::LocalEndpoint,
     host: Arc<Host>,
@@ -468,7 +571,7 @@ async fn serve(
         .map_err(Into::into)
 }
 async fn committed(
-    authority: &dyn ExecutionAuthority,
+    authority: &FileRepository,
     journal: &Journal,
 ) -> Result<Option<Outcome>, HostError> {
     let Some(operation) = journal.record.operations.get("publishCheckpoint") else {
@@ -484,15 +587,19 @@ async fn committed(
     let receipt = authority
         .original_commit(grant, operation.reference.operation)
         .await?;
-    Ok(receipt.map(|receipt| match receipt {
-        CommitReceipt::Published { head } => Outcome::Completed {
-            checkpoint: serde_json::to_value(head).expect("checkpoint head is JSON"),
-        },
-        CommitReceipt::Conflict { .. } => Outcome::Blocked {
-            reason: BlockedReason::HeadChanged,
-            checkpoint: None,
-        },
-    }))
+    Ok(
+        publication::describe(authority, receipt, operation.result.as_ref())
+            .await?
+            .map(|receipt| match receipt {
+                publication::Publication::Published { head } => {
+                    Outcome::Completed { checkpoint: head }
+                }
+                publication::Publication::Conflict { .. } => Outcome::Blocked {
+                    reason: BlockedReason::HeadChanged,
+                    checkpoint: None,
+                },
+            }),
+    )
 }
 async fn terminal(journal: &mut Journal, outcome: Outcome) -> Result<Outcome, HostError> {
     journal.record.phase = "terminal".into();
@@ -643,7 +750,10 @@ async fn recover(client: &Client, journal: &mut Journal) -> Result<Outcome, Host
         match publication.state {
             HistoryCheckpointState::Published { head } => {
                 return Ok(Outcome::Completed {
-                    checkpoint: serde_json::to_value(head)?,
+                    checkpoint: publication::Checkpoint::new(
+                        serde_json::from_value(serde_json::to_value(head)?)?,
+                        publication.continuation,
+                    ),
                 });
             }
             HistoryCheckpointState::Conflict { .. } => {

@@ -273,49 +273,76 @@ pub(crate) async fn open_activation_host(
     selection: Selection,
     configuration_owner: Arc<RootOwner>,
     mut resources: maka_agent_native::Resources,
-) -> Result<ProductHost, HostError> {
+) -> Result<ProductHost, maka_host_runtime::application::host::StartupFailure> {
     #[cfg(unix)]
     raise_open_file_limit();
-    let catalog_store =
-        maka_config::ConfigurationStore::for_root(configuration_owner.clone()).await?;
-    let mut catalog = maka_product_native::catalog::RuntimeCatalog::open(catalog_store).await?;
-    resources.configuration_root = Some(configuration_owner.clone());
-    let result = async {
+    let mut catalog = None;
+    let mut cleanup = Ok(());
+    let result: Result<_, HostError> = async {
+        let catalog_store = maka_config::ConfigurationStore::for_root(configuration_owner.clone())
+            .await
+            .inspect_err(|error| {
+                if matches!(
+                    error,
+                    maka_config::ConfigError::Store(
+                        maka_event_log::StoreError::StartupCleanupFailed { .. }
+                    )
+                ) {
+                    cleanup = Err(error.to_string());
+                }
+            })?;
+        catalog = Some(
+            maka_product_native::catalog::RuntimeCatalog::open(catalog_store)
+                .await
+                .map_err(|failure| {
+                    cleanup = failure.cleanup;
+                    HostError::from(failure.cause)
+                })?,
+        );
+        resources.configuration_root = Some(configuration_owner.clone());
         let data = store.data_writer()?;
         let state =
             maka_agent_state::Store::new(data.clone(), maka_agent_state::DriverDomain::new(data)?)?;
         let mut native = maka_host_runtime::application::NativeRegistry::default();
         maka_product_native::provide_with_resources(
             &mut native,
-            catalog.catalog(),
+            catalog.as_ref().expect("catalog opened").catalog(),
             state,
             std::env::current_exe()?,
             resources,
         )?;
-        Ok::<_, HostError>(
-            Host::open_loaded_with_options(
-                store.clone(),
-                loaded,
-                native,
-                Some(maka_host_js::factory(Default::default())),
-                selection,
-                Options::default(),
-            )
-            .await?,
+        Host::open_loaded_with_cleanup(
+            store.clone(),
+            loaded,
+            native,
+            Some(maka_host_js::factory(Default::default())),
+            selection,
+            Options::default(),
         )
+        .await
+        .map_err(|failure| {
+            cleanup = failure.cleanup;
+            HostError::from(failure.cause)
+        })
     }
     .await;
     match result {
         Ok(host) => {
-            let mut product = ProductHost::admitted(host, store, catalog);
+            let mut product =
+                ProductHost::admitted(host, store, catalog.take().expect("catalog opened"));
             product._configuration_owner = Some(configuration_owner);
             Ok(product)
         }
         Err(error) => {
-            let cleanup = catalog.shutdown().await;
-            store.drain().await;
-            cleanup?;
-            Err(error)
+            if let Some(mut catalog) = catalog
+                && let Err(error) = catalog.shutdown().await
+            {
+                cleanup = Err(error);
+            }
+            Err(maka_host_runtime::application::host::StartupFailure {
+                cause: error.to_string(),
+                cleanup,
+            })
         }
     }
 }

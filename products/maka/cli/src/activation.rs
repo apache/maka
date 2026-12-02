@@ -20,6 +20,7 @@
 //! A one-shot product Host driver. Checkpoint custody and execution authority
 //! remain separate from provisional model output.
 mod journal;
+mod publication;
 mod worker;
 use journal::Journal;
 use maka_agent_api::contract::WorkspacePermissions;
@@ -111,12 +112,12 @@ impl Stimulus {
 )]
 enum Outcome {
     Completed {
-        checkpoint: Value,
+        checkpoint: publication::Checkpoint,
     },
     Blocked {
         reason: BlockedReason,
         #[serde(skip_serializing_if = "Option::is_none")]
-        checkpoint: Option<Value>,
+        checkpoint: Option<publication::Checkpoint>,
     },
     RetryableFailure {
         reason: String,
@@ -239,9 +240,10 @@ impl Command {
                 let repository =
                     tokio::task::spawn_blocking(move || FileRepository::open(&repository))
                         .await??;
-                let publication = repository
+                let receipt = repository
                     .original_commit(std::sync::Arc::new(query.grant), query.operation)
                     .await?;
+                let publication = publication::describe(&repository, receipt, None).await?;
                 emit(json!({"schemaVersion":1,"type":"commit_receipt","publication":publication}))
                     .await?;
                 Ok(ExitCode::SUCCESS)

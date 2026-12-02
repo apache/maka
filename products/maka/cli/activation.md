@@ -51,7 +51,9 @@ Omit `--input` to read JSON from stdin. Arguments contain paths only. Input is
 limited to 1 MiB and must arrive within 10 seconds; stimulus text is limited to
 256 KiB. Roots must be independent, with no ancestor/descendant overlap. The State Root must be absent on first invocation; an existing Root must belong
 to the same recorded activation. Ordinary desktop
-Roots with existing Sessions are not an activation bootstrap input.
+Roots with existing Sessions are not an activation bootstrap input. Path overlap and
+configuration-Root ownership are checked before creating a worker Root, so correcting
+rejected arguments can reuse the originally requested State Root path.
 
 Example for a worker whose surrounding environment supplies isolation:
 
@@ -125,6 +127,18 @@ those phases occur, followed by one `terminal` event when output is available.
 Malformed input emits a single fatal terminal. The first bounded answer page is
 provisional; `truncated` signals that the full answer remains in Session history.
 No streamed answer or `runtime_completed` event claims a committed Head.
+
+Every returned checkpoint includes its source-certified `continuation`:
+`{"kind":"ordinary_native_v1"}` or `{"kind":"unavailable","reason":"loaded_tools"}`
+(and other source rejection reasons). `completed` means publication and cleanup
+succeeded; only the continuation certificate describes eligibility for a future
+cross-Root activation. Status and detached receipts preserve the same certificate,
+even after the source Root is deleted or the Head moves. A detached receipt verifies
+the history bundle to read its certificate; it does not scan Workspace objects.
+Live results reuse the publication receipt already held by the worker.
+
+Startup failures also close acquired resources before acknowledging a stopped
+generation. Unconfirmed cleanup remains blocked and cannot authorize a successor.
 
 The terminal `outcome.status` is one of:
 

@@ -103,6 +103,10 @@ pub async fn produce(bin: &Path, directory: &Path, dirs: &EnvDirs) -> Capsule {
         .clone();
     let result = &output.iter().find(|e| e["type"] == "terminal").unwrap()["outcome"];
     assert_eq!(result["status"], "completed");
+    assert_eq!(
+        result["checkpoint"]["continuation"],
+        json!({"kind":"ordinary_native_v1"})
+    );
     mock.shutdown().await;
     Capsule {
         query,
@@ -116,6 +120,12 @@ pub async fn verify(bin: &Path, directory: &Path, dirs: &EnvDirs, saved: &Capsul
     assert_eq!(record["request"]["schemaVersion"], 1);
     assert_eq!(record["cleanup_confirmed"], true);
     assert_eq!(record["outcome"]["checkpoint"], saved.head);
+    let mut status = build_command(bin, dirs);
+    status
+        .args(["activation", "status", "--state-root"])
+        .arg(directory.join("activation-state"));
+    let observed = invoke(status, &Value::Null).await;
+    assert_eq!(observed[0]["outcome"]["checkpoint"], saved.head);
     for operation in record["operations"].as_object().unwrap().values() {
         let reference: maka_plugin_core::operation::RecoveryRef =
             serde_json::from_value(operation["reference"].clone()).unwrap();
