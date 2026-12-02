@@ -636,10 +636,17 @@ impl<A: Clone + Serialize + serde::de::DeserializeOwned> Repository<A> {
                 match Goal::<serde::de::IgnoredAny>::deserialize(value) {
                     Ok(goal) => index.update(&goal),
                     Err(_) => {
-                        let session = entry
-                            .key
-                            .strip_prefix("session/")
-                            .ok_or_else(|| invalid("invalid Goal record key"))?;
+                        // The scan key is `session/{sha256(session)}`; the index is
+                        // keyed by the Goal's session id, which dispatch later uses
+                        // to read the source record.
+                        let Some(session) =
+                            value.get("sessionId").and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        if record_key(session) != entry.key {
+                            continue;
+                        }
                         index.sessions.insert(session.to_owned(), Scheduled::Ready);
                     }
                 }

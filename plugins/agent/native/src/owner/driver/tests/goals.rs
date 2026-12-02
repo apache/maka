@@ -25,7 +25,8 @@ use maka_event_log::{
     StoreError,
     writeback::{Notification, Prepared, Statement},
 };
-use maka_goal::goal::{Arm, Meter, Pending, Status};
+use maka_goal::goal::{Arm, Meter, Pending, ScheduleIndex, Scheduled, Status, record_key};
+use maka_plugin_core::storage::{Data, Mutation, Store as _};
 use std::sync::atomic::AtomicUsize;
 
 struct Sql(&'static str);
@@ -850,6 +851,145 @@ async fn goal_retry_recovery(rig: &mut Rig) -> TestResult<()> {
     assert_eq!(repaired, 1, "expected exactly one Goal schedule record");
     wait_until(Duration::from_secs(10), || !owner.goals.keeps_host_awake()).await?;
     Ok(())
+}
+
+/// Rebuilding the derived index must key an undecodable Goal record by its
+/// persisted `sessionId`, never by the storage hash in the record key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_schedule_rebuild_keys_undecodable_records_by_session_id() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let outcome = AssertUnwindSafe(tokio::time::timeout(
+        Duration::from_secs(30),
+        goal_schedule_rebuild(&mut rig),
+    ))
+    .catch_unwind()
+    .await;
+    let cleanup = rig.finish().await;
+    assert!(matches!(&outcome, Ok(Ok(Ok(())))), "{outcome:?}");
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    Ok(())
+}
+
+async fn goal_schedule_rebuild(rig: &mut Rig) -> TestResult<()> {
+    let _session = rig.start().await?;
+    let owner = rig
+        .captured
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("owner missing")?;
+    // The pump takes this gate before rebuilding; hold it so the fixture owns
+    // the schedule record for the whole test.
+    let _gate = owner.goals.gate.lock().await;
+
+    let session = "synthetic-index-key";
+    let key = record_key(session);
+    let hash = key.strip_prefix("session/").ok_or("record key prefix")?;
+    write_goal_record(&owner, key.clone(), json!({"sessionId": session})).await?;
+    clear_schedule(&owner).await?;
+
+    let index = owner.goals.repository.schedule().await?;
+    assert!(
+        matches!(index.sessions.get(session), Some(Scheduled::Ready)),
+        "index must be keyed by the Goal session id"
+    );
+    assert!(
+        !index.sessions.contains_key(hash),
+        "index must not use the storage hash"
+    );
+    let persisted = persisted_schedule(&owner).await?;
+    assert!(matches!(
+        persisted.sessions.get(session),
+        Some(Scheduled::Ready)
+    ));
+    assert!(!persisted.sessions.contains_key(hash));
+
+    // A record that cannot name its session is skipped instead of poisoning the index.
+    let unnamed = "synthetic-unnamed";
+    let unnamed_key = record_key(unnamed);
+    let unnamed_hash = unnamed_key
+        .strip_prefix("session/")
+        .ok_or("record key prefix")?;
+    write_goal_record(&owner, unnamed_key.clone(), json!({"unrelated": true})).await?;
+    assert!(
+        clear_schedule(&owner).await?,
+        "schedule was not persisted after the first rebuild"
+    );
+    let index = owner.goals.repository.schedule().await?;
+    assert!(matches!(
+        index.sessions.get(session),
+        Some(Scheduled::Ready)
+    ));
+    assert!(!index.sessions.contains_key(unnamed));
+    assert!(!index.sessions.contains_key(unnamed_hash));
+
+    // A sessionId that contradicts the record key is not trusted.
+    let record_owner = "synthetic-record-owner";
+    let index_owner = "synthetic-index-owner";
+    write_goal_record(
+        &owner,
+        record_key(record_owner),
+        json!({"sessionId": index_owner}),
+    )
+    .await?;
+    assert!(
+        clear_schedule(&owner).await?,
+        "schedule was not persisted after the second rebuild"
+    );
+    let index = owner.goals.repository.schedule().await?;
+    assert!(!index.sessions.contains_key(index_owner));
+    assert!(!index.sessions.contains_key(record_owner));
+
+    // Leave the store clean for the pump's next rebuild.
+    delete_goal_record(&owner, key).await?;
+    delete_goal_record(&owner, unnamed_key).await?;
+    delete_goal_record(&owner, record_key(record_owner)).await?;
+    clear_schedule(&owner).await?;
+    Ok(())
+}
+
+async fn write_goal_record(owner: &Arc<Owner>, key: String, value: Value) -> TestResult<()> {
+    owner
+        .goals
+        .storage
+        .batch(vec![Mutation {
+            key,
+            expected_revision: None,
+            data: Data::Present(value),
+        }])
+        .await?;
+    Ok(())
+}
+
+async fn delete_goal_record(owner: &Arc<Owner>, key: String) -> TestResult<bool> {
+    let Some(record) = owner.goals.storage.read(key.clone()).await? else {
+        return Ok(false);
+    };
+    owner
+        .goals
+        .storage
+        .batch(vec![Mutation {
+            key,
+            expected_revision: Some(record.revision),
+            data: Data::Deleted,
+        }])
+        .await?;
+    Ok(true)
+}
+
+async fn clear_schedule(owner: &Arc<Owner>) -> TestResult<bool> {
+    delete_goal_record(owner, "schedule".into()).await
+}
+
+async fn persisted_schedule(owner: &Arc<Owner>) -> TestResult<ScheduleIndex> {
+    let record = owner
+        .goals
+        .storage
+        .read("schedule".into())
+        .await?
+        .ok_or("schedule record missing")?;
+    let value = record.data.value().ok_or("schedule record deleted")?;
+    Ok(serde_json::from_value(value.clone())?)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
