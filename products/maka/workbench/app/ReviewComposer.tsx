@@ -46,6 +46,7 @@ import {
   type SymbolLocationBatch,
 } from './reviewState';
 import {
+  actionFocusStyle,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -92,12 +93,12 @@ export function AddLineNoteButton(props: { onPress(): void }) {
         borderRadius: radius(4),
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: C.accent,
+        backgroundColor: C.action,
       }}
-      hoverStyle={{ opacity: 0.9 }}
-      focusStyle={controlFocusStyle()}
+      hoverStyle={{ backgroundColor: C.actionHover }}
+      focusStyle={actionFocusStyle()}
     >
-      <Icon name="plus" size={12} color={C.onAccent} />
+      <Icon name="plus" size={12} color={C.onAction} />
     </Button>
   );
 }
@@ -292,17 +293,19 @@ export function InlineReviewComposer(props: {
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 4,
-                backgroundColor: props.onAddPrComment ? C.cardRaised : C.accent,
+                backgroundColor: props.onAddPrComment ? C.cardRaised : C.action,
               }}
-              hoverStyle={props.onAddPrComment ? controlHoverStyle() : { opacity: 0.9 }}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={
+                props.onAddPrComment ? controlHoverStyle() : { backgroundColor: C.actionHover }
+              }
+              focusStyle={props.onAddPrComment ? controlFocusStyle() : actionFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Icon name="send" size={12} color={props.onAddPrComment ? C.text : C.onAccent} />
+              <Icon name="send" size={12} color={props.onAddPrComment ? C.text : C.onAction} />
               <Text
                 style={{
                   ...captionTextStyle,
-                  color: props.onAddPrComment ? C.text : C.onAccent,
+                  color: props.onAddPrComment ? C.text : C.onAction,
                   fontWeight: fontWeights.medium,
                 }}
               >
@@ -326,17 +329,17 @@ export function InlineReviewComposer(props: {
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
-              backgroundColor: C.accent,
+              backgroundColor: C.action,
             }}
-            hoverStyle={{ opacity: 0.9 }}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={{ backgroundColor: C.actionHover }}
+            focusStyle={actionFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="plus" size={12} color={C.onAccent} />
+            <Icon name="plus" size={12} color={C.onAction} />
             <Text
               style={{
                 ...captionTextStyle,
-                color: C.onAccent,
+                color: C.onAction,
                 fontWeight: fontWeights.medium,
               }}
             >
@@ -705,16 +708,16 @@ export function GitHubThreadCard(props: {
                 minHeight: 28,
                 height: 28,
                 paddingHorizontal: 10,
-                backgroundColor: C.accent,
+                backgroundColor: C.action,
               }}
-              hoverStyle={{ opacity: 0.9 }}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={{ backgroundColor: C.actionHover }}
+              focusStyle={actionFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text
                 style={{
                   ...captionTextStyle,
-                  color: C.onAccent,
+                  color: C.onAction,
                   fontWeight: fontWeights.medium,
                 }}
               >
@@ -898,16 +901,16 @@ export function ReviewBatchBar(props: {
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 4,
-                backgroundColor: C.accent,
+                backgroundColor: C.action,
               }}
-              hoverStyle={{ opacity: 0.9 }}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={{ backgroundColor: C.actionHover }}
+              focusStyle={actionFocusStyle()}
             >
-              <Icon name="send" size={12} color={C.onAccent} />
+              <Icon name="send" size={12} color={C.onAction} />
               <Text
                 style={{
                   ...captionTextStyle,
-                  color: C.onAccent,
+                  color: C.onAction,
                   fontWeight: fontWeights.medium,
                 }}
               >
