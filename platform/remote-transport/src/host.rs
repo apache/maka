@@ -41,7 +41,7 @@ use tokio_util::sync::CancellationToken;
 pub type PeerStreamIngress = mpsc::Receiver<AuthenticatedPeerStream>;
 
 pub struct HostPeerTransport {
-    peer: PeerEndpoint,
+    peer: Arc<PeerEndpoint>,
     host: Arc<Host>,
     revoked: broadcast::Receiver<PeerId>,
     max_connections: NonZeroUsize,
@@ -66,7 +66,7 @@ impl HostPeerTransport {
         )
         .await?;
         Ok(Self {
-            peer,
+            peer: Arc::new(peer),
             host: host.clone(),
             revoked,
             max_connections: NonZeroUsize::new(64).unwrap(),
@@ -85,6 +85,11 @@ impl HostPeerTransport {
     pub fn require_existing_grant(mut self) -> Self {
         self.admission = Admission::ExistingGrant;
         self
+    }
+
+    /// Reuse the registered Host endpoint and its authenticated identity for outbound calls.
+    pub fn dialer(&self) -> Arc<PeerEndpoint> {
+        self.peer.clone()
     }
 
     pub async fn wait_for_relay(&self) -> Result<Vec<maka_remote_pairing::RelayEndpoint>> {

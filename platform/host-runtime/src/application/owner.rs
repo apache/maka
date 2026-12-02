@@ -947,11 +947,12 @@ impl Owner {
             .exports = Arc::new(exports);
         match &entry.implementation {
             Implementation::Native { implementation } => {
-                let factory = self.native.0[implementation].clone();
+                let factory = self.native.factories[implementation].clone();
                 let configuration = instance.configuration;
                 let context = NativeContext {
                     activation: activation.clone(),
                     package: instance.package.clone(),
+                    root_router: self.native.root_router.clone(),
                     services: NativeServices {
                         selected_method: None,
                         activation: activation.clone(),

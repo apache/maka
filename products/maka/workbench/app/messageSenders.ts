@@ -26,6 +26,7 @@ type SenderSession = { title: string };
 export type MessageSenders = {
   session(id: string): SenderSession | null;
   openBeside?(id: string): void;
+  rootName?(rootId: string): string;
 };
 
 /** One mounted history window owns only its currently referenced, unknown sources. */
@@ -34,6 +35,7 @@ export function createMessageSenders(
   ids: () => Iterable<string>,
   known: (id: string) => SenderSession | undefined,
   openBeside: () => MessageSenders['openBeside'],
+  rootName?: MessageSenders['rootName'],
 ): MessageSenders {
   type Source = {
     session: SenderSession | null;
@@ -116,6 +118,7 @@ export function createMessageSenders(
     sources.clear();
   });
   return {
+    rootName,
     session(id) {
       revision();
       return known(id) ?? sources.get(id)?.session ?? null;

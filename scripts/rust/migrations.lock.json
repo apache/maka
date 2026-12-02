@@ -285,6 +285,10 @@
       "plugins/agent/state/migrations/0071_remove_memory_read_walls.sql": {
         "version": 71,
         "sha384": "c2f30044555046b9d52034b643657dbe3a6b84af6615b7681af84fb9e02b090ac8f575312311ee0bb77328cf6e84683e"
+      },
+      "plugins/agent/state/migrations/0073_cross_root_rooms.sql": {
+        "version": 73,
+        "sha384": "25bbb97022035f13ae0ab64ebfd38c0aa566b08936ffc03ba5a9451df84b5e455fc3ac52a5f2aa8d67bd0f77985a88fa"
       }
     },
     "checkpoint-repository": {

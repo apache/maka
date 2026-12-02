@@ -53,6 +53,7 @@ import {
   conversationPreviewView,
   roomWorkspaceView,
   type RoomWorkspaceHandle,
+  type RoomDirectory,
   settingsViewContract,
   type ConversationCompact,
   type SideQuestionRequest,
@@ -959,7 +960,26 @@ function App(
     toast.dismiss(CONNECTION_TOAST_ID);
   });
   const conversationPaneVisible = () => shell.visible() && !previewFullscreen() && !previewDialog();
+  const roomDirectory: RoomDirectory = {
+    rootId,
+    roots,
+    async searchAgents(rootId, query) {
+      const page = await rootClient(rootId).query('agent', 'list', {
+        kind: 'agent',
+        filter: 'all',
+        scope: { kind: 'all' },
+        position: { kind: 'start' },
+        titleQuery: query,
+      });
+      return page.sessions;
+    },
+    async observeSession(rootId, sessionId) {
+      return (await rootClient(rootId).query('agent', 'observe', { sessionId })).session;
+    },
+    openAgent: (rootId, sessionId) => openScoped({ rootId, sessionId, kind: 'agent' }),
+  };
   const shell: ConversationShell = {
+    roomDirectory,
     sessionId: selected,
     visible: () =>
       workspaceMode() === 'conversations' &&
@@ -1100,6 +1120,7 @@ function App(
   function sideShell(pane: SidePane): ConversationShell {
     return {
       sessionId: pane.id,
+      roomDirectory,
       visible: () => shell.visible() && sides().indexOf(pane) < sideRoom(),
       paneVisible: () => conversationPaneVisible() && sides().indexOf(pane) < sideRoom(),
       blocked,
@@ -1381,6 +1402,7 @@ function App(
                     return route.kind === 'room' && route.rootId === root ? route : null;
                   };
                   return owner?.renderView(configuration.rooms, roomWorkspaceView, {
+                    directory: roomDirectory,
                     sessionId: () => current()?.sessionId ?? null,
                     selectRoom: (id) => {
                       const route = current();

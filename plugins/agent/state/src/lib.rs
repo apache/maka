@@ -22,6 +22,7 @@
 pub mod artifacts;
 pub mod cells;
 pub mod computer;
+pub mod cross_root;
 pub mod diagnostics;
 pub mod external_effects;
 pub mod external_publication;
@@ -494,6 +495,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         version: 71,
         description: "remove memory hidden-span, archive taint, and cross-run replay restriction schema",
         sql: include_str!("../migrations/0071_remove_memory_read_walls.sql"),
+        configure: None,
+        data: None,
+    },
+    maka_event_log::migration::Migration {
+        version: 73,
+        description: "cross-Root Room delivery and receipts",
+        sql: include_str!("../migrations/0073_cross_root_rooms.sql"),
         configure: None,
         data: None,
     },

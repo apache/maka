@@ -4269,6 +4269,12 @@ export type RoomDelivery =
       kind: 'rejected';
       sessionId: string;
       reason: string;
+    }
+  | {
+      kind: 'remote_pending';
+      rootId: string;
+      sessionId: string;
+      opId: string;
     };
 export type AgentSendRejection =
   | 'model_unavailable'
@@ -4560,9 +4566,17 @@ export type MessageOrigin =
   | {
       kind: 'session';
       execution: ExecutionIdentity;
+      hopCount?: number | null;
+    }
+  | {
+      kind: 'cross_root';
+      rootId: string;
+      sessionId?: string | null;
+      hopCount: number;
     }
   | {
       kind: 'room';
+      rootId?: string | null;
       sessionId: string;
       messageId: string;
       author: AgentRoomAuthor;
@@ -4595,6 +4609,11 @@ export type AgentRoomAuthor =
   | {
       kind: 'session';
       execution: ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
     };
 export type AgentDeliveryPage =
   | {
@@ -9144,6 +9163,7 @@ export interface AgentRoomMessage {
   replyTo?: string | null;
   mentions: string[];
   deliveries: RoomDelivery[];
+  publishedEvidence?: AgentPublishedRoomEvidence[];
   editedAt?: number | null;
   deletedAt?: number | null;
   reactions?: AgentRoomReaction[];
@@ -9154,11 +9174,18 @@ export interface AgentRoomContent {
   text: string;
   attachments: AgentHistoryAttachment[];
 }
+export interface AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
+}
 export interface AgentRoomReaction {
   emoji: string;
   actors: AgentRoomActor[];
 }
 export interface AgentRoomMember {
+  rootId?: string | null;
   sessionId: string;
   title: string;
   presetName?: string | null;

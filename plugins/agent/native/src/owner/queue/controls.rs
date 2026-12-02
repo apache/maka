@@ -224,7 +224,7 @@ impl Owner {
             match &parent.identity {
                 maka_capabilities::call::Identity::Remote { .. } => {}
                 maka_capabilities::call::Identity::Agent { execution, .. } => {
-                    if !matches!(&source.message.origin, Some(MessageOrigin::Session { execution: author }) if author.session_id == execution.session_id)
+                    if !matches!(&source.message.origin, Some(MessageOrigin::Session { execution: author, .. }) if author.session_id == execution.session_id)
                     {
                         return rejected(QueueRejection::NotYourMessage);
                     }
@@ -416,6 +416,7 @@ impl Owner {
         let queue = self.durable.queue();
         let change = match followup {
             Some(fence) => self.message_writer(parent)?.prepare(PreparedAgentSend {
+                independent_append: false,
                 queue: durable_queue::PreparedEnqueue {
                     session: input.session_id,
                     command,

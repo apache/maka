@@ -292,6 +292,8 @@ pub struct RoomPostEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<RoomDelivery>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published_evidence: Vec<maka_agent_facts::room::PublishedEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delivery_states: Vec<RoomDeliveryState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<RoomReaction>,
@@ -409,10 +411,19 @@ pub struct SessionForkFrom {
     pub expected_revision: Option<u64>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionCreateInput")]
 pub struct SessionCreateInput {
+    /// Root that will own the new Session. Workspace paths are resolved there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_root: Option<String>,
+    /// Revision of the material the caller used to prepare this Session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    /// Digest of an optional patch prepared by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_digest: Option<String>,
     #[schemars(length(min = 1))]
     pub title: String,
     #[serde(default)]
@@ -453,10 +464,13 @@ pub enum SessionNotifyMode {
     None,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionSendInput")]
 pub struct SessionSendInput {
+    /// Owning Root, or use a Root-qualified Session URI in sessionId.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
     #[schemars(length(min = 1))]
     pub session_id: String,
     pub message: String,

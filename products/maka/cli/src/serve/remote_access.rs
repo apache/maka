@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{BackgroundRouting, ReadyRouting};
+use super::{BackgroundRouting, ReadyRouting, root_routes::DirectoryRouter};
 use crate::server::{Membership, enroll};
 use maka_host_runtime::{
     HostError,
@@ -61,15 +61,16 @@ pub(super) async fn supervise(
     mut commands: mpsc::Receiver<RemoteAccessCommand>,
     stop: CancellationToken,
     routing: ReadyRouting,
+    router: Arc<DirectoryRouter>,
 ) -> Result<(), HostError> {
     let host = &product.host;
     let mut routing = match routing {
         ReadyRouting::Background(BackgroundRouting::Saved) => {
             ActiveRouting::Saved(start(host, &ingress, &stop).await)
         }
-        ReadyRouting::Background(BackgroundRouting::Joined(membership)) => {
-            ActiveRouting::Managed(start_sync(product, socket, &ingress, &stop, membership))
-        }
+        ReadyRouting::Background(BackgroundRouting::Joined(membership)) => ActiveRouting::Managed(
+            start_sync(product, socket, &ingress, &stop, membership, router.clone()),
+        ),
         ReadyRouting::Background(BackgroundRouting::InvalidMembership) => {
             host.remote_access_error("could not read Maka Server membership".into());
             ActiveRouting::Managed(None)
@@ -149,7 +150,14 @@ pub(super) async fn supervise(
                         match Membership::load(host.root_owner().canonical_path().to_owned()).await
                         {
                             Ok(Some(previous)) => {
-                                *running = start_sync(product, socket, &ingress, &stop, previous)
+                                *running = start_sync(
+                                    product,
+                                    socket,
+                                    &ingress,
+                                    &stop,
+                                    previous,
+                                    router.clone(),
+                                )
                             }
                             Ok(None) => host.remote_access_error(error.to_string()),
                             Err(load) => host.remote_access_error(load.to_string()),
@@ -164,7 +172,12 @@ pub(super) async fn supervise(
                     .await
                     .map(|()| membership.receipt());
                 routing = ActiveRouting::Managed(start_sync(
-                    product, socket, &ingress, &stop, membership,
+                    product,
+                    socket,
+                    &ingress,
+                    &stop,
+                    membership,
+                    router.clone(),
                 ));
                 let _ = reply.send(result.map_err(|error| error.to_string()));
             }
@@ -278,6 +291,7 @@ fn start_sync(
     ingress: &mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
     membership: Membership,
+    router: Arc<DirectoryRouter>,
 ) -> Option<Running> {
     let host = &product.host;
     let setup = membership
@@ -299,8 +313,15 @@ fn start_sync(
                 async move {
                     tokio::join!(
                         async {
-                            sync_directory(&host, &client, membership.clone(), ingress, &cancel)
-                                .await;
+                            sync_directory(
+                                &host,
+                                &client,
+                                membership.clone(),
+                                ingress,
+                                &cancel,
+                                router,
+                            )
+                            .await;
                             cancel.cancel();
                         },
                         super::mirror_sync::run(
@@ -331,6 +352,7 @@ async fn sync_directory(
     mut membership: Membership,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
+    router: Arc<DirectoryRouter>,
 ) {
     use maka_host_runtime::application::host::{PeerAccessSync, PeerId};
     use maka_remote_transport::maka_server::{ApiError, DirectoryUpdateKind, HeartbeatRequest};
@@ -351,40 +373,74 @@ async fn sync_directory(
             () = stop.cancelled() => break,
             update = client.heartbeat(&membership.host_token, &request) => update,
         };
-        if let Err(error) = &update
-            && error
-                .downcast_ref::<ApiError>()
-                .is_some_and(|error| error.status == reqwest::StatusCode::UNAUTHORIZED)
-        {
-            if let Err(error) = host
-                .sync_peer_access(PeerAccessSync::Snapshot, Vec::new(), Vec::new())
-                .await
-            {
-                log::warn!("could not clear grants after Maka Server rejected membership: {error}");
-            }
-            host.remote_access_error(error.to_string());
-            break;
-        }
         let result = async {
             let update = update?;
-            let authorized = update
-                .authorized_devices
-                .into_iter()
-                .map(|device| device.peer_id)
-                .chain(update.authorized_hosts)
-                .map(|peer| PeerId::new(peer.into()))
-                .collect::<Result<_, _>>()?;
             let revoked = update
                 .revoked_peers
                 .into_iter()
                 .chain(update.revoked_hosts.into_iter().map(|host| host.peer_id))
                 .map(|peer| PeerId::new(peer.into()))
-                .collect::<Result<_, _>>()?;
-            let mode = match update.update_kind {
-                DirectoryUpdateKind::Snapshot => PeerAccessSync::Snapshot,
-                DirectoryUpdateKind::Delta => PeerAccessSync::Delta,
+                .collect::<Result<Vec<_>, _>>()?;
+            if !revoked.is_empty() {
+                router.remove_peers(&revoked);
+                host.sync_peer_access(
+                    PeerAccessSync::Delta,
+                    Vec::new(),
+                    Default::default(),
+                    revoked,
+                )
+                .await?;
+            }
+            let revision = if request.since_revision != Some(update.directory_revision)
+                || matches!(update.update_kind, DirectoryUpdateKind::Snapshot)
+            {
+                let directory = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return Err("directory sync stopped".into()),
+                    result = client.directory(&membership.host_token) => result?,
+                };
+                let revision = directory.directory_revision;
+                let revoked = directory
+                    .revoked_peers
+                    .into_iter()
+                    .chain(
+                        directory
+                            .revoked_hosts
+                            .iter()
+                            .map(|host| host.peer_id.clone()),
+                    )
+                    .chain(
+                        directory
+                            .hosts
+                            .iter()
+                            .filter(|host| host.revoked_at_ms.is_some())
+                            .map(|host| host.peer_id.clone()),
+                    )
+                    .map(|peer| PeerId::new(peer.into()))
+                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+                let devices = directory
+                    .devices
+                    .into_iter()
+                    .filter(|device| device.revoked_at_ms.is_none())
+                    .map(|device| PeerId::new(device.peer_id.into()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let hosts = router.replace_hosts(
+                    host.root_id(),
+                    directory.hosts,
+                    &directory.revoked_hosts,
+                    &revoked,
+                )?;
+                host.sync_peer_access(
+                    PeerAccessSync::Snapshot,
+                    devices,
+                    hosts,
+                    revoked.into_iter().collect(),
+                )
+                .await?;
+                revision
+            } else {
+                update.directory_revision
             };
-            host.sync_peer_access(mode, authorized, revoked).await?;
 
             let changed = membership
                 .refresh_relays(
@@ -410,15 +466,38 @@ async fn sync_directory(
                     membership.relays()?,
                     ingress.clone(),
                     stop,
+                    router.clone(),
                 ));
             }
-            Ok::<_, HostError>(update.directory_revision)
+            Ok::<_, HostError>(revision)
         }
         .await;
         match result {
             Ok(revision) => {
                 request.since_revision = Some(revision);
                 delay = HEARTBEAT;
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| error.status == reqwest::StatusCode::UNAUTHORIZED) =>
+            {
+                router.clear_hosts();
+                if let Err(error) = host
+                    .sync_peer_access(
+                        PeerAccessSync::Snapshot,
+                        Vec::new(),
+                        Default::default(),
+                        Vec::new(),
+                    )
+                    .await
+                {
+                    log::warn!(
+                        "could not clear grants after Maka Server rejected membership: {error}"
+                    );
+                }
+                host.remote_access_error(error.to_string());
+                break;
             }
             Err(error) => {
                 // A running transport continues to admit the last synchronized grants.
@@ -432,6 +511,7 @@ async fn sync_directory(
             () = tokio::time::sleep(delay) => {}
         }
     }
+    router.clear_hosts();
     tokio::join!(
         async {
             if let Some(running) = transport
@@ -453,6 +533,7 @@ fn start_joined(
     relays: Vec<Relay>,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
+    router: Arc<DirectoryRouter>,
 ) -> Running {
     let cancel = stop.child_token();
     let task = tokio::spawn({
@@ -466,10 +547,13 @@ fn start_joined(
             };
             let result = match transport {
                 Ok(transport) => {
-                    transport
+                    router.set_dialer(Some(transport.dialer()));
+                    let result = transport
                         .require_existing_grant()
                         .serve(ingress, cancel, |_, _| {})
-                        .await
+                        .await;
+                    router.set_dialer(None);
+                    result
                 }
                 Err(error) => Err(error),
             };

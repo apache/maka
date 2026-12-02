@@ -329,6 +329,18 @@ impl Client {
         input: Value,
         resources: Attachments,
     ) -> futures_util::future::BoxFuture<'static, Result<LocalCall>> {
+        self.call_with_id(endpoint, method, input, resources, Uuid::new_v4())
+    }
+
+    /// Address the original transport attempt by its caller-selected UUID.
+    pub fn call_with_id(
+        &self,
+        endpoint: &str,
+        method: String,
+        input: Value,
+        resources: Attachments,
+        request: Uuid,
+    ) -> futures_util::future::BoxFuture<'static, Result<LocalCall>> {
         let captured: Result<_> = (|| {
             if self.peer.is_some() {
                 return Err("UI peer calls require the original checked caller and journal".into());
@@ -344,7 +356,7 @@ impl Client {
                 deployment: self.connected.source.clone(),
                 consumer,
                 mount: self.connected.session,
-                request: Uuid::new_v4(),
+                request,
             };
             Ok((self.call_channel_opener()?, selection, source))
         })();

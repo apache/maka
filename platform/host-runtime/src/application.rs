@@ -37,7 +37,8 @@ pub use caller::Caller;
 pub use completion::{HandlerError, HandlerResult, HandlerValue};
 pub use context::Context;
 pub use native_context::{
-    NativeContext, NativePersistence, NativeRequest, NativeServices, SelectedNativeMethod,
+    NativeContext, NativePersistence, NativeRequest, NativeServices, RootCallError,
+    RootIngressGrant, RootRouter, SelectedNativeMethod,
 };
 pub use resource_ingress::{
     CallResources, RESOURCE_CHUNK_LIMIT, ResourceCapture, ResourceCapturer, ResourceDescriptor,
@@ -217,13 +218,21 @@ pub struct NativeActivation {
 type Factory =
     Arc<dyn Fn(NativeContext, Value) -> BoxFuture<'static, NativeActivation> + Send + Sync>;
 #[derive(Clone, Default)]
-pub struct NativeRegistry(BTreeMap<String, Factory>);
+pub struct NativeRegistry {
+    factories: BTreeMap<String, Factory>,
+    root_router: Option<Arc<dyn RootRouter>>,
+}
 impl NativeRegistry {
+    /// Installs an embedding-owned route to already authenticated Host peers.
+    pub fn set_root_router(&mut self, router: Arc<dyn RootRouter>) {
+        self.root_router = Some(router);
+    }
+
     pub fn insert(&mut self, name: String, factory: Factory) -> Result<()> {
-        if self.0.contains_key(&name) {
+        if self.factories.contains_key(&name) {
             return Err("duplicate native implementation".into());
         }
-        self.0.insert(name, factory);
+        self.factories.insert(name, factory);
         Ok(())
     }
 }
@@ -1602,7 +1611,7 @@ fn prepare_plan(
                 }
             }
             if let Implementation::Native { implementation } = &entry.implementation
-                && !native.0.contains_key(implementation)
+                && !native.factories.contains_key(implementation)
             {
                 return Err(format!(
                     "native implementation unavailable: {implementation}"
