@@ -24,9 +24,17 @@ use nsh_core::{
     prelude::px,
 };
 use nsh_testing::Headless;
+use serde_json::json;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
 
 #[nsh_core::element::class]
-struct DeferredHost;
+struct DeferredHost(Option<Arc<AtomicUsize>>);
 
 #[nsh_core::element::class]
 impl DeferredHost {
@@ -38,35 +46,154 @@ impl DeferredHost {
     pub fn initial_session(&self) -> JsonValue {
         JsonValue::Null
     }
+    #[getter]
+    pub fn root_id(&self) -> String {
+        "test".into()
+    }
     pub fn refresh(&self) {}
+    pub fn refresh_directory(&self) {}
+    pub fn list_roots(&self) -> Vec<crate::bindings::RootInfo> {
+        let Some(admission) = &self.0 else {
+            return vec![];
+        };
+        let generation = admission.load(Ordering::Relaxed);
+        vec![crate::bindings::RootInfo {
+            root_id: "remote".into(),
+            name: "Remote computer".into(),
+            kind: crate::bindings::RootKind::Remote,
+            connected: generation != 0,
+            mirrored: true,
+            admission: (generation != 0).then(|| generation.to_string()),
+            host_fs: false,
+            endpoints: vec![],
+        }]
+    }
+    pub fn root_pending_writes(&self, _root: String) -> JsonValue {
+        json!([])
+    }
+    pub async fn scope_root(this: Instance<Self>, root: String) -> Instance<RoomScope> {
+        drop(this);
+        assert_eq!(root, "remote");
+        Instance::new(RoomScope)
+    }
+    pub fn read_mirror(&self, request: JsonValue) -> JsonValue {
+        let session = &request["sessionId"];
+        assert_eq!(request["rootId"], "remote");
+        assert_eq!(request["kind"], "transcript");
+        json!({"kind":"ready","value":{
+            "rootId":"remote","sessionId":session,"kind":"room","title":"Offline Room",
+            "lastSyncedAtMs":1,"nextCursor":null,
+            "messages":[{"id":"offline-message","bodyText":format!("Offline transcript: {}", session.as_str().unwrap())}],
+        }})
+    }
 }
 
-#[test]
-fn hidden_workspaces_mount_on_demand_and_serialize_pending_room_opens() {
+#[nsh_core::element::class]
+struct RoomScope;
+
+#[nsh_core::element::class]
+impl RoomScope {
+    pub fn refresh(&self) {}
+    pub fn read_ui(&self, _input: JsonValue) -> JsonValue {
+        json!({
+            "source":{"stateDomain":"remote","deployment":"remote","revision":1},
+            "instances":[{
+                "instance":["00000000-0000-0000-0000-000000000001"],
+                "path":["conv"],"definitionBasis":"fixture","module":"index.js",
+                "package":{"id":"fixture.rooms","revision":"sha256-remote-rooms"},
+                "configuration":{},"contributions":{
+                    "rooms":{"kind":"view","contract":"maka.conversations.rooms"}
+                }
+            }]
+        })
+    }
+    pub fn subscribe(
+        &self,
+        _endpoint: String,
+        _method: String,
+        _input: JsonValue,
+    ) -> Instance<RoomScopeStream> {
+        Instance::new(RoomScopeStream)
+    }
+    pub fn bind_ui(
+        &self,
+        _source: JsonValue,
+        _instance: JsonValue,
+        _basis: JsonValue,
+    ) -> Instance<RoomScopeBindings> {
+        Instance::new(RoomScopeBindings)
+    }
+}
+
+#[nsh_core::element::class]
+struct RoomScopeStream;
+
+#[nsh_core::element::class]
+impl RoomScopeStream {
+    pub async fn next(this: Instance<Self>) -> JsonValue {
+        drop(this);
+        std::future::pending().await
+    }
+    pub async fn close(this: Instance<Self>) {
+        drop(this);
+    }
+}
+
+#[nsh_core::element::class]
+struct RoomScopeBindings;
+
+#[nsh_core::element::class]
+impl RoomScopeBindings {
+    #[getter]
+    pub fn imports(&self) -> JsonValue {
+        json!({})
+    }
+    pub fn application(&self) -> Instance<RoomScope> {
+        Instance::new(RoomScope)
+    }
+    pub async fn close(this: Instance<Self>) {
+        drop(this);
+    }
+}
+
+fn start(remote: Option<Arc<AtomicUsize>>) -> Headless {
     let mut registry = crate::bindings::ui_registry();
-    registry.value("host", || Instance::new(DeferredHost));
+    registry.value("host", {
+        let remote = remote.clone();
+        move || Instance::new(DeferredHost(remote.clone()))
+    });
     let sets = vec![nsh_base::registry(), registry];
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-        entry: std::path::Path::new("tests/fixtures/deferred-workspaces.tsx")
-            .canonicalize()
-            .unwrap(),
-        minify: false,
-        split: false,
-        ui_sets: sets
-            .iter()
-            .flat_map(nsh_core::element::Registry::sets)
-            .map(Into::into)
-            .collect(),
-        asset_root_from: Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")),
-        ..Default::default()
-    })
-    .unwrap();
+    let compile = |entry: &str| {
+        nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry: std::path::Path::new(entry).canonicalize().unwrap(),
+            minify: false,
+            split: false,
+            ui_sets: sets
+                .iter()
+                .flat_map(nsh_core::element::Registry::sets)
+                .map(Into::into)
+                .collect(),
+            asset_root_from: Some(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+            ),
+            ..Default::default()
+        })
+        .unwrap()
+        .code
+    };
     let mut capabilities = nsh_engine::Capabilities::all();
     capabilities.host = vec!["*".into()];
-    let bundle = nsh_engine::Bundle::source(bundle.code).with_policy(nsh_engine::Policy {
-        declared: Some(capabilities),
-        ..nsh_engine::Policy::development()
-    });
+    let mut bundle = nsh_engine::Bundle::source(compile("tests/fixtures/deferred-workspaces.tsx"))
+        .with_policy(nsh_engine::Policy {
+            declared: Some(capabilities),
+            ..nsh_engine::Policy::development()
+        });
+    if remote.is_some() {
+        bundle = bundle.with_chunks([nsh_engine::Chunk::source(
+            "maka-ui-remote-rooms.js",
+            compile("tests/fixtures/remote-rooms.tsx"),
+        )]);
+    }
     let config = nsh_engine::EngineConfig {
         viewport: Size::new(px(1080.0), px(800.0)),
         environment: Environment {
@@ -75,10 +202,21 @@ fn hidden_workspaces_mount_on_demand_and_serialize_pending_room_opens() {
             native_focus_scopes: true,
             ..Environment::default()
         },
+        clock: nsh_core::time::Clock::manual(SystemTime::UNIX_EPOCH),
         ui_sets: sets,
         ..nsh_engine::EngineConfig::new(bundle)
     };
-    let mut app = Headless::start(config).unwrap();
+    if remote.is_some() {
+        let mut params = config.host.params();
+        params.insert("remoteRooms".into(), JsonValue::Bool(true));
+        config.host.set_params(params);
+    }
+    Headless::start(config).unwrap()
+}
+
+#[test]
+fn hidden_workspaces_mount_on_demand_and_serialize_pending_room_opens() {
+    let mut app = start(None);
 
     // Initial empty conversation render must not mount rooms or settings.
     app.wait_for("text:/rooms=0 settings=0 init=none opened= selected=none/")
@@ -133,4 +271,21 @@ fn hidden_workspaces_mount_on_demand_and_serialize_pending_room_opens() {
         "unexpected screen texts: {:?}",
         app.screen().texts()
     );
+}
+
+#[test]
+fn remote_room_selected_from_the_list_stays_open_across_disconnect_and_reconnect() {
+    let admission = Arc::new(AtomicUsize::new(1));
+    let mut app = start(Some(admission.clone()));
+    app.wait_for("text:Live Room: room-a").unwrap();
+    app.press("label:Room B").unwrap();
+    app.wait_for("text:Live Room: room-b").unwrap();
+
+    admission.store(0, Ordering::Relaxed);
+    app.fast_forward(Duration::from_secs(15)).unwrap();
+    app.wait_for("text:Offline transcript: room-b").unwrap();
+
+    admission.store(2, Ordering::Relaxed);
+    app.fast_forward(Duration::from_secs(15)).unwrap();
+    app.wait_for("text:Live Room: room-b").unwrap();
 }

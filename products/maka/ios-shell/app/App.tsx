@@ -19,11 +19,13 @@
 
 import { hostQuery, type AgentObservation, type AgentSession } from './bridge';
 import { effect, Overlay, safeAreaInsets, signal, Text, View, token, untracked } from 'nsh';
-import { createNavStack, NavStack, Toast, ToastStack } from 'nsh/base';
+import { createNavStack, NavPage, NavStack, Toast, ToastStack } from 'nsh/base';
 import { isAvailable, TabBar, type TabBarItem } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
 import { ChatScreen } from './screens/chats/ChatScreen';
+import { ServerEnrollmentScreen, ServerMirror } from './screens/ServerScreens';
+import type { SessionRef } from '../../../../plugins/shared/makaServer';
 import { DiffScreen } from './screens/chats/DiffScreen';
 import { ProjectFilesScreen } from './screens/chats/ProjectFilesScreen';
 import { InboxScreen } from './screens/inbox/InboxScreen';
@@ -93,15 +95,21 @@ import {
 import { type } from './theme/tokens';
 import { BannerNotice } from './ui';
 
-type OnboardingRoute = { name: 'welcome' } | { name: 'scan' } | { name: 'confirm' };
+type OnboardingRoute =
+  | { name: 'welcome' }
+  | { name: 'scan' }
+  | { name: 'confirm' }
+  | { name: 'server' };
 type ChatsRoute =
   | { name: 'list' }
+  | { name: 'mirror'; rootId?: string; ref?: SessionRef }
   | { name: 'chat'; item: ScopedSession; main?: ScopedSession }
   | { name: 'sideDraft'; request: SideDraftRequest }
   | { name: 'files'; item: ScopedSession }
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
 type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
 type SettingsRoute =
+  | { name: 'server' }
   | { name: 'preset'; rootId: string; presetId: string | null }
   | { name: 'plugin'; rootId: string; instance: string[] }
   | { name: 'mcpServer'; rootId: string; target: McpTarget }
@@ -154,6 +162,16 @@ function OnboardingFlow(props: { isModal: boolean }) {
     <View style={{ flex: 1, backgroundColor: token('canvas') }}>
       <NavStack state={nav} style={{ flex: 1 }}>
         {(route) => {
+          if (route.name === 'server') {
+            return (
+              <ServerEnrollmentScreen
+                close={() => {
+                  nav.popToRoot();
+                  if (props.isModal) closeAddComputerFlow();
+                }}
+              />
+            );
+          }
           if (route.name === 'scan') {
             return <ScanScreen onBack={() => nav.pop()} onTicketReady={pushConfirm} />;
           }
@@ -168,6 +186,7 @@ function OnboardingFlow(props: { isModal: boolean }) {
           return (
             <WelcomeScreen
               onStartScan={() => nav.push({ name: 'scan' })}
+              onServer={() => nav.push({ name: 'server' })}
               onCloseModal={props.isModal ? closeAddComputerFlow : undefined}
             />
           );
@@ -241,8 +260,7 @@ function MainTabShell() {
     scoped(
       rootId,
       hostName,
-      (await hostQuery<AgentObservation>('agent', 'observe', { sessionId }, undefined, rootId))
-        .session,
+      (await hostQuery<AgentObservation>('agent', 'observe', { sessionId }, rootId)).session,
     );
 
   let openRequest = 0;
@@ -349,33 +367,75 @@ function MainTabShell() {
                 />
               );
             }
-            if (route.name === 'chat') {
+            if (route.name === 'mirror') {
               return (
-                <ChatScreen
-                  item={route.item}
-                  backToChat={chatsNav.routes().indexOf(route) > 1}
-                  mainChat={route.main}
-                  onBack={() => chatsNav.pop()}
+                <MirrorPage
+                  ref={route.ref}
+                  rootId={route.rootId}
                   active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
-                  onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
-                  onFamily={(target) => {
-                    const { rootId, hostName } = route.item;
-                    if (target.kind === 'parent')
-                      openConversation(
-                        rootId,
-                        target.id,
-                        hostName,
-                        findScopedSession(rootId, target.id),
-                      );
-                    else
-                      chatsNav.push({
-                        name: 'chat',
-                        item: scoped(rootId, hostName, target.session),
-                      });
+                  back={() => chatsNav.pop()}
+                  open={(ref) => chatsNav.push({ name: 'mirror', rootId: ref.rootId, ref })}
+                  live={(ref) => {
+                    const name = hostById(ref.rootId)?.hostName ?? ref.rootId;
+                    void openConversation(
+                      ref.rootId,
+                      ref.sessionId,
+                      name,
+                      undefined,
+                      undefined,
+                      () => chatsNav.routes().at(-1) === route,
+                    );
                   }}
-                  onOpenSideQuestion={(main, session) => chatsNav.push(wireSide(main, session))}
-                  onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
                 />
+              );
+            }
+            if (route.name === 'chat') {
+              const ref = {
+                rootId: route.item.rootId,
+                sessionId: route.item.session.id,
+                kind: route.item.session.kind,
+              };
+              return (
+                <If
+                  when={!activeHostInfo(ref.rootId) && hostById(ref.rootId)?.mirrored}
+                  else={
+                    <ChatScreen
+                      item={route.item}
+                      backToChat={chatsNav.routes().indexOf(route) > 1}
+                      mainChat={route.main}
+                      onBack={() => chatsNav.pop()}
+                      active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
+                      onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
+                      onFamily={(target) => {
+                        const { rootId, hostName } = route.item;
+                        if (target.kind === 'parent')
+                          openConversation(
+                            rootId,
+                            target.id,
+                            hostName,
+                            findScopedSession(rootId, target.id),
+                          );
+                        else
+                          chatsNav.push({
+                            name: 'chat',
+                            item: scoped(rootId, hostName, target.session),
+                          });
+                      }}
+                      onOpenSideQuestion={(main, session) => chatsNav.push(wireSide(main, session))}
+                      onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
+                    />
+                  }
+                >
+                  <NavPage title={route.item.session.title}>
+                    <ServerMirror
+                      rootId={ref.rootId}
+                      session={() => ref}
+                      open={(next) =>
+                        chatsNav.push({ name: 'mirror', rootId: next.rootId, ref: next })
+                      }
+                    />
+                  </NavPage>
+                </If>
               );
             }
             if (route.name === 'files') {
@@ -402,6 +462,7 @@ function MainTabShell() {
             }
             return (
               <ChatListScreen
+                onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
                 onOpenSession={(item, stillSelected) =>
                   openConversation(
                     item.rootId,
@@ -466,6 +527,9 @@ function MainTabShell() {
       >
         <NavStack state={settingsNav} style={{ flex: 1 }}>
           {(route) => {
+            if (route.name === 'server')
+              return <ServerEnrollmentScreen close={() => settingsNav.pop()} />;
+
             if (route.name === 'computer') {
               return (
                 <ComputerSettingsScreen
@@ -686,6 +750,7 @@ function MainTabShell() {
             return (
               <SettingsRootScreen
                 modelSettingsRevision={modelSettingsRevision()}
+                onOpenServer={() => settingsNav.push({ name: 'server' })}
                 onOpenComputer={(rootId) => settingsNav.push({ name: 'computer', rootId })}
                 onOpenDevice={(rootId) => settingsNav.push({ name: 'device', rootId })}
                 onOpenHostSetting={(domain, rootId) =>
@@ -777,6 +842,30 @@ function MainTabShell() {
         </If>
       )}
     </View>
+  );
+}
+
+function MirrorPage(props: {
+  ref?: SessionRef;
+  rootId?: string;
+  active(): boolean;
+  back(): void;
+  open(ref: SessionRef): void;
+  live(ref: SessionRef): void;
+}) {
+  effect(() => {
+    const ref = props.ref;
+    if (ref && props.active() && activeHostInfo(ref.rootId)) props.live(ref);
+  });
+  return (
+    <NavPage title={tr('Maka Server')}>
+      <ServerMirror
+        rootId={props.rootId}
+        session={() => props.ref ?? null}
+        open={props.open}
+        back={props.back}
+      />
+    </NavPage>
   );
 }
 

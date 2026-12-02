@@ -38,9 +38,7 @@ pub(crate) fn configure(window: &NSWindow) {
 pub(crate) fn place_guide(window: &NSWindow, moved: bool) -> Option<bool> {
     let mtm = window.mtm();
     let screens = NSScreen::screens(mtm);
-    let Some(primary) = screens.firstObject() else {
-        return None;
-    };
+    let primary = screens.firstObject()?;
     let fallback = NSScreen::mainScreen(mtm)
         .unwrap_or_else(|| primary.clone())
         .visibleFrame();

@@ -18,7 +18,12 @@
  */
 
 //! View-independent Maka calls. The launcher retains this scope until `close` succeeds.
+mod fleet;
 mod journal;
+pub use fleet::{
+    FleetClient, PendingRootMutation, RootInfo, RootKind, RootMutation, RootScope,
+    RootSubscription, WebSocketRoot,
+};
 pub use journal::{
     Draft, DraftAttachment, DraftEdit, DraftKey, DraftReference, Journal, Operation, RecentModel,
     RecentWorkspace, UploadReference,
@@ -36,6 +41,7 @@ use maka_plugin_core::{
     deployment::DeploymentRef,
     operation::{OperationReply, RecoveryContract, receipt_reader_contract},
 };
+pub use maka_remote_client::{InvalidRootId, MirrorRequest, RootId, ServerEnrollment};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -389,6 +395,10 @@ impl Client {
     /// It does not authorize replaying any request made through this scope.
     pub fn binding_retired(&self) -> bool {
         self.0.binding_retired.load(Ordering::Acquire)
+    }
+
+    pub fn same_admission(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     pub fn source(&self) -> &DeploymentRef {

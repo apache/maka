@@ -56,6 +56,15 @@ export const dialogTop = (padding: number) =>
 /** Makes a header move the window, as the system's title bar does. */
 export const windowDrag = ownTitleBar ? { windowDrag: true } : undefined;
 
+const ROOT_CREATION = Symbol.for('maka.workbench.rootCreation');
+const windowActions = globalThis as typeof globalThis & { [ROOT_CREATION]?: () => boolean };
+export function routeRootCreation(route: () => boolean) {
+  windowActions[ROOT_CREATION] = route;
+  return () => {
+    if (windowActions[ROOT_CREATION] === route) delete windowActions[ROOT_CREATION];
+  };
+}
+
 export interface MenuActions {
   newConversation(): void;
   chooseWorkspace(): void;
@@ -162,7 +171,13 @@ export function applicationMenu(actions: MenuActions) {
       {
         label: tr('File'),
         submenu: [
-          { label: tr('New conversation'), shortcut: 'mod+n', onSelect: actions.newConversation },
+          {
+            label: tr('New conversation'),
+            shortcut: 'mod+n',
+            onSelect: () => {
+              if (!windowActions[ROOT_CREATION]?.()) actions.newConversation();
+            },
+          },
           { label: `${tr('Choose workspace')}…`, onSelect: actions.chooseWorkspace },
           { label: tr('Browse sessions'), onSelect: actions.sessions },
           { type: 'separator' },

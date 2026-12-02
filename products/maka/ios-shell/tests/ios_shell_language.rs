@@ -301,7 +301,7 @@ async fn changing_language_updates_tabs_settings_inbox_recovery_and_pairing() {
     app.press("label:チャット").unwrap();
     app.send_host_event(
         "ios.operationRecovery",
-        json!({ "session": "locale-anchor", "settled": 1, "pending": 1 }),
+        json!({ "rootId": "root", "session": "locale-anchor", "settled": 1, "pending": 1 }),
     )
     .unwrap();
     app.wait_for("text:/結果.*取得しました/").unwrap();

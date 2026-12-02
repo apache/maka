@@ -71,7 +71,7 @@ pub(super) async fn open(
     if record.outcome.is_some() {
         return Err("This system-permission request has already finished".into());
     }
-    let application = if system_permission::actions(&record, &owner.client.source().state_domain)
+    let application = if system_permission::actions(&record, &owner.client().source().state_domain)
         .iter()
         .any(|action| action == "reveal_application")
     {
@@ -123,7 +123,7 @@ async fn configuration(
     value: JsonValue,
 ) -> Result<EngineConfig, String> {
     let preferences = owner
-        .client
+        .client()
         .query("settings", "assistantPreferences", serde_json::json!({}))
         .await?;
     let language = preferences

@@ -32,7 +32,7 @@ use maka_event_log::{
 use maka_host_runtime::application::{
     NativeRegistry,
     host::{Configuration, Host, LifecycleMode, Options, PeerPairingOptions},
-    logs,
+    logs, operations,
     transport::GATEWAY,
 };
 use maka_ios_shell::{bridge::HostBridge, engine_config};
@@ -58,6 +58,8 @@ use uuid::Uuid;
 
 #[path = "ios_shell_behaviors/attachments.rs"]
 mod attachments;
+#[path = "ios_shell_behaviors/operation_recovery.rs"]
+mod operation_recovery;
 
 fn package(id: &str, host: Value) -> Package {
     Package::new(BTreeMap::from([(
@@ -145,7 +147,7 @@ async fn test_host(with_agent: bool) -> (tempfile::TempDir, Arc<Host>, Arc<RootS
         );
         imports["agent"] = json!({"contract":contract,"cardinality":{"kind":"one"}});
         endpoints["agent"] = json!({"consumer":[consumer],"import":"agent","grant":{
-            "methods":["create","list","catalog","projects","models","observe","history","watch","send",
+            "methods":["create","list","catalog","projects","directories","models","presets","observe","history","watch","send",
                 "attachmentImage","uploadAttachment","markRead","pendingInteractions","queue","fork"],
             "recovery":true,
         }});
@@ -173,6 +175,21 @@ async fn test_host(with_agent: bool) -> (tempfile::TempDir, Arc<Host>, Arc<RootS
         )
         .unwrap();
     }
+    let receipt_reader = operations::native();
+    let receipt_contract = &receipt_reader.exports["Receipts"];
+    let receipts = package(
+        "test.receipts",
+        json!({
+            "implementation":{"kind":"native","implementation":receipt_reader.implementation},
+            "configuration":receipt_reader.configuration,
+            "imports":{},"exports":{"Receipts":{"contract":receipt_contract,"availability":"required"}}
+        }),
+    );
+    imports["receipts"] = json!({"contract":receipt_contract,"cardinality":{"kind":"one"}});
+    endpoints["receipts"] = json!({"consumer":[consumer],"import":"receipts","grant":{"methods":["read"],"recovery":true}});
+    bindings["receipts"] = json!([{"kind":"instance","path":["receipts"],"export":"Receipts"}]);
+    instances["receipts"] = json!({"key":Uuid::new_v4(),"package":{"source":"pinned","package":receipts.application_ref()},"usePackage":"host"});
+    packages.push(receipts);
     let gateway = package(
         "test.gateway",
         json!({
@@ -320,8 +337,9 @@ async fn signed_invite_is_confirmed_on_the_live_connection_and_revocation_is_vis
     let support = tempfile::tempdir().unwrap();
     let channel = HostChannel::new();
     let runtime = tokio::runtime::Handle::current();
-    let bridge =
-        HostBridge::attach(channel.clone(), support.path().to_owned(), runtime.clone()).unwrap();
+    let bridge = HostBridge::attach(channel.clone(), support.path().to_owned(), runtime.clone())
+        .await
+        .unwrap();
     let mut config = engine_config(channel, runtime);
     config.viewport = Size::new(px(390.), px(844.));
     config.environment = Environment {
@@ -435,8 +453,9 @@ async fn signed_invite_is_confirmed_on_the_live_connection_and_revocation_is_vis
     use nsh_core::platform::{Lifecycle, NetworkKind};
     let channel = HostChannel::new();
     let runtime = tokio::runtime::Handle::current();
-    let _bridge =
-        HostBridge::attach(channel.clone(), support.path().to_owned(), runtime.clone()).unwrap();
+    let _bridge = HostBridge::attach(channel.clone(), support.path().to_owned(), runtime.clone())
+        .await
+        .unwrap();
     let mut config = engine_config(channel, runtime);
     config.viewport = Size::new(px(390.), px(844.));
     config.environment = Environment {
@@ -601,7 +620,7 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         let support = tempfile::tempdir().unwrap();
         let channel = HostChannel::new();
         let runtime = tokio::runtime::Handle::current();
-        let _bridge = HostBridge::attach(channel.clone(), support.path().into(), runtime.clone()).unwrap();
+        let _bridge = HostBridge::attach(channel.clone(), support.path().into(), runtime.clone()).await.unwrap();
         let (reply, replies) = mpsc::unbounded_channel();
         let (item, mut items) = mpsc::unbounded_channel();
         let (state, mut states) = mpsc::unbounded_channel();
@@ -664,7 +683,7 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         let state = driver.call("ios.bootstrap", json!({})).await;
         let b_session = state["connections"][&b_id]["connection"]["session"].clone();
         assert_eq!(state["connections"][&a_id]["status"], "connected");
-        assert_eq!(state["active"]["rootId"], b_id);
+        assert_eq!(state["connections"][&b_id]["status"], "connected");
         driver.call("ios.networkChange", json!({})).await;
         for (name, reason) in [("界".repeat(43), "tooLong"), ("Build\nMac".into(), "controlCharacter")] {
             let invalid = driver.call("ios.renameHost", json!({"rootId":b_id,"hostName":name})).await;
@@ -676,7 +695,6 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         let renamed = driver.call("ios.renameHost", json!({"rootId":b_id,"hostName":"  Build Mac  "})).await;
         assert_eq!(renamed["kind"], "saved");
         let renamed = &renamed["snapshot"];
-        assert_eq!(renamed["active"]["hostName"], "Build Mac");
         assert_eq!(renamed["connections"][&b_id]["connection"]["hostName"], "Build Mac");
         assert_eq!(renamed["connections"][&b_id]["connection"]["session"], b_session);
         loop {
@@ -688,7 +706,7 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         }
 
         let save = |root: &str| json!({
-            "rootId":root, "generation":state["connections"][root]["connection"]["generation"],
+            "rootId":root, "generation":state["connections"][root]["connection"]["generation"], "operationId":Uuid::new_v4(),
             "endpoint":"web", "method":"save",
             "input":{"revision":null,"settings":{"enabled":true,"source":"custom","backend":{"kind":"tavily"}}}
         });
@@ -733,7 +751,7 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         assert!(rejected[0]["ok"]["notSubmitted"].as_str().unwrap().contains("does not accept a secret"));
         let saved = driver.call("ios.hostMutate", json!({
             "rootId":b_id, "generation":state["connections"][&b_id]["connection"]["generation"],
-            "endpoint":"web", "method":"saveKey", "secret":secret,
+            "endpoint":"web", "method":"saveKey", "secret":secret, "operationId":Uuid::new_v4(),
             "input":{"settingsRevision":snapshots[1]["ok"]["value"]["revision"],"revision":null}
         })).await;
         assert_eq!(saved["value"]["kind"], "updated");
@@ -808,6 +826,7 @@ async fn detached_engine_subscriptions_do_not_reach_the_replacement_engine() {
             support.path().into(),
             tokio::runtime::Handle::current(),
         )
+        .await
         .unwrap();
         let (reply_tx, replies) = mpsc::unbounded_channel();
         channel.handle("test.reply", move |mut call| {
@@ -1284,11 +1303,6 @@ async fn multi_host_tab_shell_isolates_scopes_and_routes_inbox_approval_by_root(
             }
         })));
     });
-    let (filter_tx, mut filter_rx) = mpsc::unbounded_channel();
-    channel.handle("ios.setFilter", move |mut call| {
-        filter_tx.send(call.take_data()).unwrap();
-        call.resolve(Value::Null);
-    });
     let (models_tx, mut models_rx) = mpsc::unbounded_channel();
     channel.handle("ios.ackMutationProgress", |_| {});
     let approved = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1492,10 +1506,6 @@ async fn multi_host_tab_shell_isolates_scopes_and_routes_inbox_approval_by_root(
 
     // Filter to MacBook Pro hides Linux Workstation's conversation.
     app.press("label:MacBook Pro").unwrap();
-    assert_eq!(
-        filter_rx.try_recv().unwrap(),
-        json!({"filter":{"kind":"single_computer","root_id":"root-a"}})
-    );
     app.wait_for_gone("text:Deploy migration", Duration::from_secs(2))
         .unwrap();
     app.wait_for("text:Catalog live update").unwrap();
@@ -1837,7 +1847,6 @@ async fn catalog_retry_survives_peer_reconnect_and_a_cached_empty_catalog() {
     let channel = HostChannel::new();
     let boot = initial.clone();
     channel.handle("ios.bootstrap", move |call| call.resolve(boot.clone()));
-    channel.handle("ios.setFilter", |call| call.resolve(Value::Null));
     let (list_tx, mut lists) = mpsc::unbounded_channel();
     channel.handle("ios.hostQuery", move |mut call| {
         let input = call.take_data();
@@ -2493,8 +2502,7 @@ async fn catalog_pagination_keeps_chats_and_pending_on_the_current_snapshot() {
     assert_eq!(
         app.screen()
             .input_text("label:Search chats or projects")
-            .unwrap()
-            .as_deref(),
+            .unwrap(),
         Some("Needle moved up")
     );
     app.press("label:Clear search").unwrap();
@@ -6463,7 +6471,7 @@ async fn a_new_watch_revision_survives_the_old_conflict_refresh_failing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retry_requires_proof_the_send_was_not_submitted() {
+async fn retry_reuses_the_prepared_send_identity_after_a_lost_receipt() {
     for room in [false, true] {
         let mut fx = if room {
             ComposerDockFixture::start_room().await
@@ -6487,7 +6495,7 @@ async fn retry_requires_proof_the_send_was_not_submitted() {
         fx.app.wait_for(DOCK_UNCONFIRMED).unwrap();
         assert!(fx.app.screen().matches("label:Edit").unwrap());
         assert!(fx.app.screen().matches("label:Dismiss").unwrap());
-        assert!(!fx.app.screen().matches("label:Retry").unwrap());
+        assert!(fx.app.screen().matches("label:Retry").unwrap());
         if !room {
             let (probe, status) = fx.call("queueMessage").await;
             assert_eq!(probe["messageId"], "mine");
@@ -9223,8 +9231,8 @@ async fn composer_and_keyboard_toolbar_keep_glass_and_touch_targets() {
             }
         };
     let assert_hit_target = |selector, app: &Headless, slop: &BTreeMap<_, nsh_core::EdgeInsets>| {
-        let b = bounds(&app, selector);
-        let pad = slop[&node_id(&app, selector)];
+        let b = bounds(app, selector);
+        let pad = slop[&node_id(app, selector)];
         assert!(
             b.size.width + pad.left + pad.right >= px(44.)
                 && b.size.height + pad.top + pad.bottom >= px(44.),

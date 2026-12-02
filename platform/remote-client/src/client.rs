@@ -614,6 +614,27 @@ pub struct RemoteCallHandle {
 }
 
 impl RemoteCallHandle {
+    pub fn root_id(&self) -> &str {
+        &self.source.state_domain
+    }
+
+    /// Open a sibling wire channel to this authenticated peer. Application
+    /// clients use the same transport while retaining their own admission.
+    pub async fn open_channel(
+        &self,
+    ) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static, RemoteClientError>
+    {
+        self.link.open().await
+    }
+
+    pub fn client_instance(&self) -> Arc<str> {
+        self.client_instance.clone()
+    }
+
+    pub fn is_authenticated_peer(&self) -> bool {
+        matches!(self.link, Link::Peer(_))
+    }
+
     async fn open_call_channel(
         &self,
         endpoint: &str,
@@ -1153,7 +1174,7 @@ impl RemoteHostConnection {
     }
 
     pub fn root_id(&self) -> &str {
-        &self.handle.source.state_domain
+        self.handle.root_id()
     }
 
     pub fn source(&self) -> &RemoteDeploymentRef {

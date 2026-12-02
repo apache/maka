@@ -49,7 +49,6 @@ export function listSessionPage(rootId: string, filter: CatalogFilter, scope?: C
     'agent',
     'list',
     catalogInput(filter, undefined, scope),
-    undefined,
     rootId,
   );
 }
@@ -82,7 +81,6 @@ async function nextSessionPage(
     'agent',
     'list',
     catalogInput(filter, { kind: 'after', revision, cursor }, scope),
-    undefined,
     rootId,
   );
   if (page.revision !== revision) throw new Error('agent_catalog_changed');

@@ -1175,7 +1175,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           </Popover>
         </If>
       </View>
-      <If when={props.openRooms === undefined}>{props.navigationMore?.()}</If>
+      {props.navigationMore?.()}
       <If when={platform.idiom !== 'terminal' && browser.filter() !== 'archived'}>
         <View
           style={{

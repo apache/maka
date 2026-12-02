@@ -43,7 +43,6 @@ import type {
   UiViewContract,
 } from '../../../../../packages/plugin-sdk/src/workbench.js';
 import { UiError } from '../text';
-import { uiHost } from '../host';
 import { currentLocale } from '../locale';
 import { sameValue } from '../../../../../plugins/shared/value';
 import { renderContribution, renderEmbeddedView } from './RuntimeView';
@@ -91,7 +90,8 @@ const targetKey = (target: UiTarget) => JSON.stringify([target.path, target.id])
 const instanceKey = (identity: InstanceIdentity) =>
   JSON.stringify([identity.instance, identity.packageId]);
 
-export function createPlugins() {
+export function createPlugins(application = nativeHost) {
+  const local = application === nativeHost;
   const entries = signal<PluginEntry[]>([]);
   const catalog = signal<Catalog | null>(null);
   const ready = signal(false);
@@ -102,7 +102,7 @@ export function createPlugins() {
   });
   const updateError = signal<unknown | null>(null);
   const importedPackages = new Set<string>();
-  const restored = nativeHost.restored as RestoredUi | null;
+  const restored = application.restored as RestoredUi | null;
   const restoredInstances = new Map(
     restored?.instances.map((instance) => [instanceKey(instance), instance.state]),
   );
@@ -245,9 +245,9 @@ export function createPlugins() {
     phase.set({ kind: 'adopting' });
     try {
       validate(target);
-      if (needsReload(target)) {
+      if (local && needsReload(target)) {
         phase.set({ kind: 'pause_requested' });
-        await nativeHost.beginUiReload();
+        await application.beginUiReload();
         const held: Extract<ReconcilePhase, { kind: 'preparing_reload' }> = {
           kind: 'preparing_reload',
           instances: [],
@@ -264,11 +264,11 @@ export function createPlugins() {
         if (!alive) return;
         validate(desired!);
         if (needsReload(desired!)) {
-          nativeHost.reloadUi({ instances: held.instances });
+          application.reloadUi({ instances: held.instances });
           phase.set({ kind: 'reload_accepted' });
           return;
         }
-        nativeHost.cancelUiReload();
+        application.cancelUiReload();
         phase.set({ kind: 'adopting' });
       }
       const next = desired!;
@@ -280,7 +280,7 @@ export function createPlugins() {
       if (phase().kind !== 'reload_accepted') {
         if (phase().kind === 'preparing_reload') {
           try {
-            nativeHost.cancelUiReload();
+            application.cancelUiReload();
           } catch (reason) {
             if (alive) updateError.set(reason);
             else console.error(reason);
@@ -306,16 +306,16 @@ export function createPlugins() {
       let previousWatchSource: Catalog['source'] | null = null;
       let interruption: unknown = null;
       while (isCurrent()) {
-        await nativeHost.refresh();
+        await application.refresh();
         if (!isCurrent()) return;
-        const first = (await nativeHost.readUi({})) as Catalog;
+        const first = (await application.readUi({})) as Catalog;
         if (!isCurrent()) return;
         if (previousWatchSource) {
           if (sameValue(previousWatchSource, first.source))
             throw interruption ?? new UiError('The interface update could not be completed.');
           interruption = null;
         }
-        const stream = (await nativeHost.subscribe('management', 'watch', {
+        const stream = (await application.subscribe('management', 'watch', {
           source: first.source,
         })) as UiSubscription<Catalog['source']>;
         if (!isCurrent()) {
@@ -329,9 +329,9 @@ export function createPlugins() {
             const source = await stream.next();
             if (!isCurrent()) return;
             if (source === null) break;
-            const next = (await nativeHost.readUi({ source })) as Catalog;
+            const next = (await application.readUi({ source })) as Catalog;
             if (!isCurrent()) return;
-            await nativeHost.refresh();
+            await application.refresh();
             if (!isCurrent()) return;
             interruption = null;
             publish(next);
@@ -372,7 +372,7 @@ export function createPlugins() {
     void importModule<Loaded>(id)
       .then(async (module) => {
         if (!entry.live) return;
-        const bindings = await nativeHost.bindUi(
+        const bindings = await application.bindUi(
           entry.source,
           entry.instance.instance,
           entry.instance.definitionBasis,
@@ -418,7 +418,7 @@ export function createPlugins() {
       package: instance.package,
       configuration: instance.configuration as Readonly<Record<string, unknown>>,
       locale: currentLocale,
-      host: uiHost,
+      host: application as unknown as UiHost,
       application: bindings.application() as unknown as UiHost,
       services,
       operations: {
