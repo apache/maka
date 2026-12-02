@@ -3177,17 +3177,29 @@ async fn desktop_external_agent_satisfies_new_session_connection_prompt() {
     desktop.new_draft().await;
     desktop.control("Add a model connection").await;
 
+    // Disabled external agents are offered as a connection method of their
+    // vendor: Antigravity under Google Gemini.
     desktop.press("Add a model connection").await;
+    desktop.press("Connect Google Gemini").await;
     desktop.press("Antigravity").await;
+    // The Connection method tab and the runtime's switch below it share its name.
+    let switch = desktop
+        .until("no Antigravity switch below its tab", || {
+            let [tab, switch] = desktop.controls("Antigravity")[..] else {
+                return None;
+            };
+            (switch.origin.y > tab.origin.y).then_some(switch)
+        })
+        .await;
+    desktop.press_at(switch.center());
     desktop
         .press("I understand and accept the external agent permissions")
         .await;
     desktop.press("Confirm permissions and enable").await;
-    // The switch keeps its name in both states. Refresh appears for enabled agents.
-    desktop.control("Refresh").await;
 
-    desktop.press("Back to app").await;
-    desktop.control("Focus message composer").await;
+    desktop
+        .press_until("Back to app", "Focus message composer")
+        .await;
     desktop
         .until(
             "enabled external agent did not clear the missing-connection prompt",
@@ -3200,17 +3212,22 @@ async fn desktop_external_agent_satisfies_new_session_connection_prompt() {
         )
         .await;
 
+    // Settings reopens on the Gemini connection form; the Models page also
+    // lists the enabled agent, with Refresh.
     desktop.press("Open settings").await;
-    desktop.control("Refresh").await;
-    desktop.press("Antigravity").await;
-    desktop
-        .until("the last enabled external agent did not turn off", || {
-            (desktop.controls("Antigravity").len() == 1 && desktop.controls("Refresh").is_empty())
-                .then_some(())
+    let switch = desktop
+        .until("no Antigravity switch in settings", || {
+            match desktop.controls("Antigravity")[..] {
+                [tab, switch] if switch.origin.y > tab.origin.y => Some(switch),
+                [switch] if !desktop.controls("Refresh").is_empty() => Some(switch),
+                _ => None,
+            }
         })
         .await;
-
-    desktop.press("Back to app").await;
+    desktop.press_at(switch.center());
+    desktop
+        .press_until("Back to app", "Focus message composer")
+        .await;
     desktop.control("Add a model connection").await;
 
     // Enabling an external agent from another client on the same Host updates
