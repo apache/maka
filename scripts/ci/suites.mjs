@@ -601,6 +601,8 @@ export const workers = [
       'maka-computer-use',
       '-p',
       'maka-python-runtime',
+      '-p',
+      'maka-workbench',
       '--features',
       'maka-cli/desktop-tests',
     ],
