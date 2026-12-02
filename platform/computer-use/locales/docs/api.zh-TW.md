@@ -36,7 +36,7 @@ App 和 Tab 觀察：
 <!-- doc: actions desktop -->
 App 和 Tab 操作：
 - `await app.bringToFront()` 將綁定的原生視窗置前並保持前台，不傳送按鍵或指標輸入。桌面無法確認目標已置前時，回報結果未知。
-- `click(index | [x,y], {mouseButton?, clickCount?})`、`drag([x,y], [x,y])`。
+- `click(index | [x,y], {mouseButton?, clickCount?})`、`drag([x,y], [x,y], {deliveryMode?, button?, modifier?, durationMs?, steps?})`。
 - `scroll(index | [x,y], "up" | "down" | "left" | "right", distance?)`。
 - 原生應用程式也接受滑鼠按鈕 `l/r/m` 和方向 `u/d/l/r`。macOS 會移除名稱兩端空白並忽略大小寫，也接受按鈕 `0/1/2` 分別表示左鍵、右鍵和中鍵。
 - `setValue(index, string)`；Linux 原生應用程式不提供此操作。
@@ -45,7 +45,7 @@ App 和 Tab 操作：
 
 App 輸入：`typeText(text)`、`paste(text, {format?})`、`pressKey(key)`。
 Tab 輸入：`typeText(index|null, text)`、`paste(index|null, text, {format?})`、`pressKey(index|null, key)`。指定索引會先聚焦已觀察的欄位，`null` 表示目前焦點。按鍵範例：`Return`、`Tab`、`super+a`、`shift+Left`。
-貼上格式：`text`（預設）、`md`（將 Markdown 原始碼作為純文字）和 `html`。Linux 和 Windows 原生應用程式僅支援 `text`。原生 HTML 貼上僅支援 macOS，需要可讀的可編輯值和選取範圍；它會暫時啟用確切視窗、保留選取範圍，並還原原剪貼簿，除非使用者已複製更新的內容。值未改變會回報為不確定。瀏覽器 HTML 貼上需要已觀察的 contenteditable 元素。
+貼上格式：`text`（預設）、`md`（將 Markdown 原始碼作為純文字）和 `html`。Linux 和 Windows 原生應用程式僅支援 `text`。原生 macOS 貼上需要可讀的可編輯值和選取範圍：純文字貼上會優先透過輔助使用介面在背景直接替換，剪貼簿貼上也會優先向確切視窗背景投遞，僅在必要時才暫時啟用視窗、保留選取範圍並還原原剪貼簿（除非使用者已複製更新的內容）。原生 HTML 貼上僅支援 macOS。值未改變會回報為不確定。瀏覽器 HTML 貼上需要已觀察的 contenteditable 元素。
 
 CDP 頁數接受有限數字，包括小數、零和負數。一頁使用目標內容的寬或高，最小為 100 CSS 像素；座標目標使用視口尺寸。CDP 的 `{pixels:n}` 擴充接受正的有限像素增量。
 Linux 拒絕數字頁數。Linux X11 預設使用 `{pixels:800}`，接受 1 到 65535 的整數像素距離，並傳送 `max(round(pixels/100),1)` 個滾輪步進；實際內容移動量由應用程式決定。Linux Wayland 目前拒絕像素輸入。
@@ -53,8 +53,8 @@ Linux 拒絕數字頁數。Linux X11 預設使用 `{pixels:800}`，接受 1 到 
 macOS 捲動使用正的有限數字頁數，預設一頁，並拒絕 `{pixels}`。支援小數頁數。Windows 要求座標點和正的有限 `{pixels:500}`，拒絕省略距離及數字頁數；座標和依方向取正負後的距離使用 JavaScript `Math.round`，捨入結果須在有符號 32 位元整數範圍內。原生滾輪每軸增量限制在 [-32768,32767]，指標停留在目標點；內容移動量由應用程式決定。原生索引捲動保留選定的輔助使用目標。在 macOS 上，索引點擊（`app.click(index, {mouseButton?, clickCount?})` 與 `cua.computer.click`）共用同一路徑：左鍵/右鍵單擊優先使用語義輔助使用動作，多次點擊、中鍵或無語義動作的控制項自動回退至模擬滑鼠事件。
 
 輸入派發成功不代表已經確定應用程式的結果狀態。
-瀏覽器座標操作使用 CSS 視口座標，無需先擷取畫面；擷取畫面不縮放座標。Linux 視窗區域座標不需先擷取畫面即可使用。Linux/Windows 原生擷取畫面映射在輸入操作後繼續有效，直到下一次觀察取代；僅 AX 觀察會清除影像映射，Windows 此後按座標操作需要重新擷取畫面。視窗幾何變化會使已儲存的映射失效。macOS 目前仍要求在操作後重新擷取畫面再按座標輸入。原生語義操作使用保留的輔助使用元素。應用程式選單僅限所屬程序和確切綁定視窗，關閉選單的內容不會顯示。選單互動可能啟用綁定視窗，並在選單開啟時保持啟用。
-原生座標和鍵盤輸入預設向綁定的確切視窗背景投遞。不支援背景投遞時會回報原因，不會自動改為前景重送；未驗證的操作可能已經投遞。網頁優先使用瀏覽器 Tab 操作，避免桌面焦點和指標輸入。原生文字優先使用 `typeText` 或 `setValue`；macOS `paste` 會使用系統剪貼簿和前景按鍵，原生選單也可能啟用視窗。部分座標路徑可能移動系統指標，投遞中繼資料會回報實際路徑。需要時可明確呼叫原生 `app.pressKey(key, {deliveryMode:"foreground"})` 或 `app.typeText(text, {deliveryMode:"foreground"})` 請求前景投遞，預設為 `"background"`。不要自動重試未驗證的輸入或靜默切換模式。
+瀏覽器座標操作使用 CSS 視口座標，無需先擷取畫面；擷取畫面不縮放座標。Linux 視窗區域座標不需先擷取畫面即可使用。原生擷取畫面映射（macOS、Linux、Windows）在輸入操作後繼續有效，直到下一次觀察取代或視窗幾何／縮放變化；僅 AX 觀察會清除影像映射，而僅擷取畫面觀察會保留 macOS 已快取的輔助使用元素並印出像素尺寸（`Screenshot: WxH px`）。原生語義操作使用保留的輔助使用元素。應用程式選單僅限所屬程序和確切綁定視窗，關閉選單的內容不會顯示。選單互動可能啟用綁定視窗，並在選單開啟時保持啟用。
+原生座標和鍵盤輸入預設向綁定的確切視窗背景投遞。不支援背景投遞時會回報原因，不會自動改為前景重送；未驗證的操作可能已經投遞。網頁優先使用瀏覽器 Tab 操作，避免桌面焦點和指標輸入。原生文字優先使用 `typeText` 或 `setValue`；macOS `paste` 會優先背景投遞，僅在必要時回退至前景剪貼簿貼上；原生選單也可能啟用視窗。部分座標路徑可能移動系統指標，投遞中繼資料會回報實際路徑。需要時可明確呼叫原生 `app.pressKey(key, {deliveryMode:"foreground"})`、`app.typeText(text, {deliveryMode:"foreground"})` 或 `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` 請求前景投遞（例如拖動標題列、調整視窗大小或跨視窗拖曳），預設為 `"background"`。不要自動重試未驗證的輸入或靜默切換模式。
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->

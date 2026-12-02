@@ -3331,7 +3331,7 @@ impl Tab {
                 )
                 .await?;
             }
-            Action::Drag { from, to } => {
+            Action::Drag { from, to, .. } => {
                 let from = self.point(from, language).await?;
                 let to = self.point(to, language).await?;
                 if cursor.enabled {
