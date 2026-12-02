@@ -314,6 +314,34 @@ struct RevisionHints {
     in_flight: usize,
 }
 
+impl RevisionHints {
+    fn reserve(&mut self, change_count: usize) -> Option<u64> {
+        if change_count == 0 || self.committed == 0 {
+            return None;
+        }
+        let base = self.reserved.max(self.committed);
+        self.reserved = base.saturating_add(change_count as u64);
+        self.in_flight += 1;
+        Some(base)
+    }
+
+    fn release(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if self.in_flight == 0 {
+            self.reserved = self.committed;
+        }
+    }
+
+    fn record_committed(&mut self, revision: u64) {
+        self.committed = self.committed.max(revision);
+        if self.in_flight == 0 {
+            self.reserved = self.committed;
+        } else {
+            self.reserved = self.reserved.max(self.committed);
+        }
+    }
+}
+
 struct HintReservation {
     slot: Arc<RunSlot>,
 }
@@ -321,10 +349,7 @@ struct HintReservation {
 impl Drop for HintReservation {
     fn drop(&mut self) {
         if let Ok(mut hints) = self.slot.revision_hints.lock() {
-            hints.in_flight = hints.in_flight.saturating_sub(1);
-            if hints.in_flight == 0 {
-                hints.reserved = hints.committed;
-            }
+            hints.release();
         }
     }
 }
@@ -358,18 +383,12 @@ impl RunSlot {
         slot: &Arc<Self>,
         change_count: usize,
     ) -> (Option<u64>, Option<HintReservation>) {
-        if change_count == 0 {
-            return (None, None);
-        }
         let Ok(mut hints) = slot.revision_hints.lock() else {
             return (None, None);
         };
-        if hints.committed == 0 {
+        let Some(base) = hints.reserve(change_count) else {
             return (None, None);
-        }
-        let base = hints.reserved.max(hints.committed);
-        hints.reserved = base.saturating_add(change_count as u64);
-        hints.in_flight += 1;
+        };
         drop(hints);
         (
             Some(base),
@@ -381,12 +400,7 @@ impl RunSlot {
 
     fn record_committed(&self, revision: u64) {
         if let Ok(mut hints) = self.revision_hints.lock() {
-            hints.committed = hints.committed.max(revision);
-            if hints.in_flight == 0 {
-                hints.reserved = hints.committed;
-            } else {
-                hints.reserved = hints.reserved.max(hints.committed);
-            }
+            hints.record_committed(revision);
         }
     }
 
@@ -2154,34 +2168,28 @@ pub(crate) mod stop_tests;
 
 #[cfg(test)]
 mod revision_hint_tests {
-    use super::*;
+    use super::RevisionHints;
 
-    #[tokio::test]
-    async fn concurrent_reservations_advance_sequentially_and_resync_when_drained() {
-        let dir = tempfile::tempdir().unwrap();
-        let (root, store) = stop_tests::open(dir.path(), true).await;
-        let slot = store.domain.inner.slot(RunId::new()).unwrap();
+    #[test]
+    fn concurrent_reservations_advance_sequentially_and_resync_when_drained() {
+        let mut hints = RevisionHints::default();
 
         // Before the first commit, no speculative revision is guessed.
-        assert!(RunSlot::reserve_hint(&slot, 2).0.is_none());
+        assert_eq!(hints.reserve(2), None);
+        assert_eq!(hints.reserve(0), None);
 
-        slot.record_committed(10);
-        let (h1, g1) = RunSlot::reserve_hint(&slot, 2);
-        let (h2, g2) = RunSlot::reserve_hint(&slot, 2);
-        let (h3, g3) = RunSlot::reserve_hint(&slot, 3);
-        assert_eq!(h1, Some(10));
-        assert_eq!(h2, Some(12));
-        assert_eq!(h3, Some(14));
+        hints.record_committed(10);
+        assert_eq!(hints.reserve(2), Some(10));
+        assert_eq!(hints.reserve(2), Some(12));
+        assert_eq!(hints.reserve(3), Some(14));
 
         // Simulate one failed/dropped write while others commit: cursor self-heals once drained.
-        slot.record_committed(12);
-        drop(g1);
-        drop(g2);
-        slot.record_committed(15);
-        drop(g3);
+        hints.record_committed(12);
+        hints.release();
+        hints.release();
+        hints.record_committed(15);
+        hints.release();
 
-        let (next, _g4) = RunSlot::reserve_hint(&slot, 2);
-        assert_eq!(next, Some(15));
-        root.shutdown().await.unwrap();
+        assert_eq!(hints.reserve(2), Some(15));
     }
 }

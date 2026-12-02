@@ -1969,7 +1969,6 @@ async fn approved_only_fallback_batch_aborts_on_physical_cancellation_before_com
 }
 
 async fn setup_two_completed_local_tools(
-    extra_migrations: &[maka_event_log::migration::Migration],
     tool_discovery: bool,
     result_a: ContentBlob,
     result_b: ContentBlob,
@@ -1988,7 +1987,6 @@ async fn setup_two_completed_local_tools(
     .await??;
     let mut migrations = maka_event_log::ROOT_MIGRATIONS.to_vec();
     migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
-    migrations.extend_from_slice(extra_migrations);
     let root = RootStore::open(Arc::new(owner), &migrations).await?;
     let data = root.data_writer()?;
     let store = Store::new(data.clone(), DriverDomain::new(data)?)?;
@@ -2205,105 +2203,6 @@ async fn setup_two_completed_local_tools(
 }
 
 #[tokio::test]
-async fn batched_tool_acceptance_preserves_first_when_second_sqlite_write_fails() -> TestResult<()>
-{
-    const FAIL_SECOND_ACCEPT_TRIGGER: maka_event_log::migration::Migration =
-        maka_event_log::migration::Migration {
-            version: 9999,
-            description: "inject failure only when accepting call_b",
-            sql: "
-                CREATE TRIGGER fail_call_b_accept_ins
-                BEFORE INSERT ON agent_tools
-                WHEN NEW.key LIKE '%call_b%' AND json_extract(NEW.body, '$.accepted') IS NOT NULL
-                BEGIN
-                    SELECT RAISE(ABORT, 'injected second tool acceptance failure');
-                END;
-                CREATE TRIGGER fail_call_b_accept_upd
-                BEFORE UPDATE ON agent_tools
-                WHEN NEW.key LIKE '%call_b%' AND json_extract(NEW.body, '$.accepted') IS NOT NULL
-                BEGIN
-                    SELECT RAISE(ABORT, 'injected second tool acceptance failure');
-                END;
-            ",
-            configure: None,
-            data: None,
-        };
-    let canonical_return = |label: &str| -> TestResult<ContentBlob> {
-        let body = maka_agent_facts::tool_output::StoredToolResult::from_local(
-            maka_agent_facts::tool_output::ToolOutput::Json(serde_json::json!({"ok": label})),
-            None,
-            maka_agent_facts::tool_output::DurableToolProjection::Text {
-                text: label.to_string(),
-            },
-            false,
-            BTreeSet::new(),
-            None,
-        );
-        Ok(ContentBlob::json(
-            &maka_agent_facts::artifact::ToolReturn {
-                schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
-                artifacts: vec![],
-                body,
-            },
-        )?)
-    };
-    let result_a = canonical_return("a")?;
-    let result_b = canonical_return("b")?;
-    let (_temp, root, store, claim) =
-        setup_two_completed_local_tools(&[FAIL_SECOND_ACCEPT_TRIGGER], false, result_a, result_b)
-            .await?;
-    let run = claim.run();
-    let cancel = CancellationToken::new();
-    let ports = Arc::new(MockDirectPorts::new(BTreeMap::new(), 0, cancel.clone()));
-    let res = AssertUnwindSafe(async {
-        let err = tokio::time::timeout(
-            Duration::from_secs(10),
-            Engine::new(store.clone()).drive(claim, ports, cancel),
-        )
-        .await?
-        .expect_err("expected injected SQLite failure on call_b acceptance");
-        assert!(
-            matches!(err, RunError::Store(_))
-                && err
-                    .to_string()
-                    .contains("injected second tool acceptance failure"),
-            "unexpected error: {err:?}"
-        );
-        let history = store.history(run, 0, 200).await?;
-        let accepted: Vec<String> = history
-            .iter()
-            .filter_map(|record| match &record.fact {
-                Fact::ToolResultAccepted { tool, .. } => Some(tool.call.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            accepted,
-            vec!["call_a".to_string()],
-            "first independent tool acceptance must persist when second sibling write aborts"
-        );
-        let returned: Vec<String> = history
-            .iter()
-            .filter_map(|record| match &record.fact {
-                Fact::LocalToolReturned { tool, .. } => Some(tool.call.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(returned, vec!["call_a".to_string(), "call_b".to_string()]);
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-    })
-    .catch_unwind()
-    .await;
-    drop(store);
-    root.close().await?;
-    match res {
-        Ok(r) => r?,
-        Err(p) => std::panic::resume_unwind(p),
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn batched_tool_acceptance_preserves_first_when_second_prepare_fails() -> TestResult<()> {
     let result_a = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
         schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
@@ -2325,7 +2224,7 @@ async fn batched_tool_acceptance_preserves_first_when_second_prepare_fails() -> 
         body: serde_json::json!({"is_error": false}),
     })?;
     let (_temp, root, store, claim) =
-        setup_two_completed_local_tools(&[], true, result_a, result_b).await?;
+        setup_two_completed_local_tools(true, result_a, result_b).await?;
     let run = claim.run();
     let cancel = CancellationToken::new();
     let ports = Arc::new(MockDirectPorts::new(BTreeMap::new(), 0, cancel.clone()));

@@ -33,14 +33,16 @@ pub(crate) use model_evidence::validate_envelope as validate_private_partial_env
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    cell::RefCell,
     collections::{BTreeSet, HashMap, VecDeque},
     hash::Hash,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
-const SPEC_CACHE_CAPACITY: usize = 1024;
-const SURFACE_CACHE_CAPACITY: usize = 256;
+// Process-wide shared bounded caches across writer + SQLite reader threads so
+// identical immutable RunSpec / CompositionSurface blobs are deserialized once
+// and total cross-thread memory stays strictly bounded.
+const SPEC_CACHE_CAPACITY: usize = 512;
+const SURFACE_CACHE_CAPACITY: usize = 128;
 
 struct BoundedCache<K, V> {
     entries: HashMap<K, V>,
@@ -77,12 +79,17 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
     }
 }
 
-thread_local! {
-    static SPEC_CACHE: RefCell<BoundedCache<(String, u64), Arc<RunSpec>>> =
-        RefCell::new(BoundedCache::new(SPEC_CACHE_CAPACITY));
-    static SURFACE_CACHE: RefCell<
-        BoundedCache<(String, u64), Arc<maka_agent_facts::composition::CompositionSurface>>,
-    > = RefCell::new(BoundedCache::new(SURFACE_CACHE_CAPACITY));
+type SharedBlobCache<V> = Mutex<BoundedCache<(String, u64), Arc<V>>>;
+
+fn spec_cache() -> &'static SharedBlobCache<RunSpec> {
+    static CACHE: OnceLock<SharedBlobCache<RunSpec>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedCache::new(SPEC_CACHE_CAPACITY)))
+}
+
+fn surface_cache() -> &'static SharedBlobCache<maka_agent_facts::composition::CompositionSurface> {
+    static CACHE: OnceLock<SharedBlobCache<maka_agent_facts::composition::CompositionSurface>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedCache::new(SURFACE_CACHE_CAPACITY)))
 }
 
 pub(crate) const HEADER_SCHEMA_VERSION: u32 = 2;
@@ -245,15 +252,21 @@ fn decode_surface_cached(
 ) -> Result<Arc<maka_agent_facts::composition::CompositionSurface>, StoreError> {
     content_id_cached(c, batch, reference)?;
     let key = (reference.digest.clone(), reference.bytes);
-    if let Some(cached) = SURFACE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+    if let Some(cached) = surface_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+    {
         return Ok(cached);
     }
     let value: maka_agent_facts::composition::CompositionSurface =
         decode_cached(c, batch, reference)?;
     let value = Arc::new(value);
-    SURFACE_CACHE.with(|cache| {
-        cache.borrow_mut().insert(key, Arc::clone(&value));
-    });
+    surface_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, Arc::clone(&value));
     Ok(value)
 }
 /// Fail-closed extraction of `payload.instructionsRef` from an owned external task descriptor.
@@ -370,7 +383,12 @@ pub(crate) fn spec(c: &Connection, run: RunId) -> Result<(RunSpec, ContentRef), 
     let bytes_len = u64::try_from(logical_bytes)
         .map_err(|_| invalid("canonical content length exceeds u64"))?;
     let key = (digest.clone(), bytes_len);
-    if let Some(cached) = SPEC_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+    if let Some(cached) = spec_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+    {
         return Ok((
             (*cached).clone(),
             ContentRef {
@@ -394,9 +412,10 @@ pub(crate) fn spec(c: &Connection, run: RunId) -> Result<(RunSpec, ContentRef), 
     }
     let value: RunSpec = serde_json::from_slice(&bytes)?;
     version(value.schema_version)?;
-    SPEC_CACHE.with(|cache| {
-        cache.borrow_mut().insert(key, Arc::new(value.clone()));
-    });
+    spec_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, Arc::new(value.clone()));
     Ok((
         value,
         ContentRef {

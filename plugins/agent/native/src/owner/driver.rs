@@ -62,7 +62,7 @@ pub(super) struct NativeDriver {
     pub(super) workers: TaskTracker,
     prepared: Mutex<BTreeMap<String, PreparedDispatch>>,
     step_tools: std::sync::Mutex<Option<(StepId, maka_tools::ToolCatalog)>>,
-    step_advertised: Mutex<Option<(StepId, Arc<HashSet<String>>)>>,
+    step_advertised: Mutex<Option<(StepId, HashSet<String>)>>,
     original_effects: effects::OriginalEffects,
     cleanup_signals_armed: std::sync::OnceLock<()>,
     external_effects: std::sync::OnceLock<super::driver_external_effects::NativeExternalEffects>,
@@ -730,13 +730,11 @@ impl NativeDriver {
                 .await?,
         )
         .map_err(RunError::Json)?;
-        let names: Arc<HashSet<String>> = Arc::new(
-            surface
-                .tools
-                .iter()
-                .map(|definition| definition.name.clone())
-                .collect(),
-        );
+        let names: HashSet<String> = surface
+            .tools
+            .iter()
+            .map(|definition| definition.name.clone())
+            .collect();
         let advertised = names.contains(&tool.call.name);
         *cache = Some((step, names));
         Ok(advertised)

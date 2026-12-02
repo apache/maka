@@ -2193,3 +2193,233 @@ fn context_overflow_does_not_register_model_wait_for_cleaned_up_open_proactive_s
         Action::Idle
     ));
 }
+
+fn returned_local_tool(attempt: ModelAttemptId, call: &str, result: ContentRef) -> Tool {
+    Tool {
+        key: ToolKey {
+            attempt,
+            call: call.into(),
+        },
+        call: ModelToolCall {
+            id: call.into(),
+            name: "read".into(),
+            input: ToolInput::Json(serde_json::Value::Null),
+            provider_options: None,
+            provider_executed: false,
+        },
+        decision: None,
+        approval_refusal: None,
+        original: None,
+        receipt: None,
+        provider_result: None,
+        local_returned: Some(maka_agent_state::fold::LocalReturn {
+            settlement: maka_agent_facts::tool_call::ToolSettlement::Returned,
+            result,
+            is_error: false,
+        }),
+        host_returned: None,
+        prohibited_before_host: None,
+        admitted: true,
+        accepted: None,
+    }
+}
+
+#[test]
+fn batch_accept_siblings_is_empty_during_recovery_failure_and_fence() {
+    let mut view = policy_view(None);
+    let attempt = ModelAttemptId::new();
+    let result = view.spec.input.clone();
+    let tool_a = returned_local_tool(attempt, "call_a", result.clone());
+    let tool_b = returned_local_tool(attempt, "call_b", result);
+    let key_a = tool_a.key.clone();
+    let key_b = tool_b.key.clone();
+    view.tools
+        .insert(maka_agent_state::fold::tool_key(&key_a), tool_a);
+    view.tools
+        .insert(maka_agent_state::fold::tool_key(&key_b), tool_b);
+
+    let live = Live::default();
+    let now = UnixMillis(10);
+    assert_eq!(
+        batch_accept_siblings(&view, &live, now, false, &key_a, &AcceptedResult::Succeeded),
+        vec![(key_b.clone(), AcceptedResult::Succeeded)]
+    );
+    assert!(
+        batch_accept_siblings(
+            &view,
+            &live,
+            now,
+            false,
+            &key_a,
+            &AcceptedResult::OutcomeUnknown,
+        )
+        .is_empty()
+    );
+    assert!(
+        batch_accept_siblings(&view, &live, now, true, &key_a, &AcceptedResult::Succeeded)
+            .is_empty(),
+        "fenced complete_at_budget path must not batch siblings"
+    );
+
+    let mut stopped = view.clone();
+    stopped.stopped = true;
+    assert!(
+        batch_accept_siblings(
+            &stopped,
+            &live,
+            now,
+            false,
+            &key_a,
+            &AcceptedResult::Succeeded,
+        )
+        .is_empty(),
+        "stopped fence must not batch siblings"
+    );
+
+    let mut past_deadline = view.clone();
+    past_deadline.spec.budget.deadline = Some(UnixMillis(10));
+    assert!(
+        batch_accept_siblings(
+            &past_deadline,
+            &live,
+            now,
+            false,
+            &key_a,
+            &AcceptedResult::Succeeded,
+        )
+        .is_empty(),
+        "deadline fence must not batch siblings"
+    );
+
+    let mut recovery_failed = view.clone();
+    recovery_failed.blockers.insert(
+        BlockerId::new(),
+        maka_agent_state::fold::Blocker {
+            reason: BlockerKind::UnsupportedProtocol {
+                protocol: "recovery-test".into(),
+                version: 1,
+            },
+            decision: None,
+            resolved_by: None,
+        },
+    );
+    assert!(recovery_failed.recovery_failure().is_some());
+    assert!(
+        batch_accept_siblings(
+            &recovery_failed,
+            &live,
+            now,
+            false,
+            &key_a,
+            &AcceptedResult::Succeeded,
+        )
+        .is_empty(),
+        "recovery_failure path must not batch ordinary siblings"
+    );
+}
+
+#[test]
+fn batch_accept_siblings_stops_at_first_unsettled_or_busy_sibling() {
+    let mut view = policy_view(None);
+    let attempt = ModelAttemptId::new();
+    let result = view.spec.input.clone();
+    let tool_a = returned_local_tool(attempt, "call_a", result.clone());
+    let tool_b = returned_local_tool(attempt, "call_b", result.clone());
+    let tool_c = returned_local_tool(attempt, "call_c", result.clone());
+    let key_a = tool_a.key.clone();
+    let key_b = tool_b.key.clone();
+    let key_c = tool_c.key.clone();
+    view.tools
+        .insert(maka_agent_state::fold::tool_key(&key_a), tool_a);
+    view.tools
+        .insert(maka_agent_state::fold::tool_key(&key_b), tool_b);
+    view.tools
+        .insert(maka_agent_state::fold::tool_key(&key_c), tool_c);
+
+    let live = Live::default();
+    let now = UnixMillis(10);
+    assert_eq!(
+        batch_accept_siblings(&view, &live, now, false, &key_a, &AcceptedResult::Succeeded),
+        vec![
+            (key_b.clone(), AcceptedResult::Succeeded),
+            (key_c.clone(), AcceptedResult::Succeeded),
+        ]
+    );
+
+    let mut already_accepted_b = view.clone();
+    already_accepted_b
+        .tools
+        .get_mut(&maka_agent_state::fold::tool_key(&key_b))
+        .unwrap()
+        .accepted = Some(maka_agent_state::fold::ToolAcceptance {
+        result,
+        outcome: AcceptedResult::Succeeded,
+    });
+    assert_eq!(
+        batch_accept_siblings(
+            &already_accepted_b,
+            &live,
+            now,
+            false,
+            &key_a,
+            &AcceptedResult::Succeeded,
+        ),
+        vec![(key_c.clone(), AcceptedResult::Succeeded)]
+    );
+
+    let mut unsettled_b = view.clone();
+    unsettled_b
+        .tools
+        .get_mut(&maka_agent_state::fold::tool_key(&key_b))
+        .unwrap()
+        .local_returned = None;
+    assert!(
+        batch_accept_siblings(
+            &unsettled_b,
+            &live,
+            now,
+            false,
+            &key_a,
+            &AcceptedResult::Succeeded,
+        )
+        .is_empty(),
+        "must stop at unsettled call_b instead of skipping ahead to call_c"
+    );
+
+    let mut unknown_b = view.clone();
+    unknown_b
+        .tools
+        .get_mut(&maka_agent_state::fold::tool_key(&key_b))
+        .unwrap()
+        .local_returned
+        .as_mut()
+        .unwrap()
+        .settlement = maka_agent_facts::tool_call::ToolSettlement::Unknown;
+    assert!(
+        batch_accept_siblings(
+            &unknown_b,
+            &live,
+            now,
+            false,
+            &key_a,
+            &AcceptedResult::Succeeded,
+        )
+        .is_empty(),
+        "must stop at unknown-settlement call_b instead of skipping ahead to call_c"
+    );
+
+    let mut busy_live = Live::default();
+    busy_live.work.insert(WorkKey::Tool(key_b));
+    assert!(
+        batch_accept_siblings(
+            &view,
+            &busy_live,
+            now,
+            false,
+            &key_a,
+            &AcceptedResult::Succeeded,
+        )
+        .is_empty(),
+        "must stop at busy call_b instead of skipping ahead to call_c"
+    );
+}
