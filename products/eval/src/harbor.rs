@@ -23,15 +23,107 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
+use maka_agent_facts::accounting::{ModelTotals, ToolTotals};
 use maka_agent_facts::execution::ThinkingLevel;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::guest::{GuestEvidence, GuestRunResult, Metering, UsageSettlement};
+use crate::guest::{GuestEvidence, GuestRunResult, Metering};
 
 const HARBOR_AGENT_PLUGIN_PY: &str = include_str!("../harbor/maka_host_agent.py");
 const TEARDOWN_GRACE_SEC: f64 = 30.0;
+pub(crate) const REQUIRED_BUNDLE_BINARIES: [&str; 3] = ["maka", "maka-python-worker", "maka-eval"];
+
+#[cfg(unix)]
+pub(crate) mod interrupt {
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+    static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+    static SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn handle_signal(sig: libc::c_int) {
+        let _ = RECEIVED_SIGNAL.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+        SIGNAL_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) struct Guard {
+        prev_int: libc::sigaction,
+        prev_term: libc::sigaction,
+    }
+
+    impl Guard {
+        pub(crate) fn install() -> Self {
+            RECEIVED_SIGNAL.store(0, Ordering::SeqCst);
+            SIGNAL_COUNT.store(0, Ordering::SeqCst);
+            // SAFETY: `handle_signal` only executes async-signal-safe atomic operations, and
+            // `sigaction` structs are zero-initialized before passing to `libc::sigaction`.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction =
+                    handle_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+
+                let mut prev_int: libc::sigaction = std::mem::zeroed();
+                let mut prev_term: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGINT, &action, &mut prev_int);
+                libc::sigaction(libc::SIGTERM, &action, &mut prev_term);
+                Self {
+                    prev_int,
+                    prev_term,
+                }
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: Restores the exact `sigaction` structs captured in `install()`.
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
+                libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub(crate) fn signal() -> Option<i32> {
+        match RECEIVED_SIGNAL.load(Ordering::SeqCst) {
+            0 => None,
+            sig => Some(sig),
+        }
+    }
+
+    pub(crate) fn force_kill_requested() -> bool {
+        SIGNAL_COUNT.load(Ordering::SeqCst) >= 2
+    }
+
+    pub(crate) fn signal_process_group(pgid: u32, sig: i32) {
+        let Ok(pid) = libc::pid_t::try_from(pgid) else {
+            return;
+        };
+        // SAFETY: `pgid` belongs to a child spawned with `process_group(0)` that has not yet
+        // been reaped, so the process group ID cannot have been recycled.
+        unsafe {
+            libc::kill(-pid, sig);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) mod interrupt {
+    pub(crate) struct Guard;
+
+    impl Guard {
+        pub(crate) fn install() -> Self {
+            Self
+        }
+    }
+
+    pub(crate) fn signal() -> Option<i32> {
+        None
+    }
+}
 
 #[derive(Debug, Clone)]
 struct VerifierEnvRef {
@@ -39,44 +131,139 @@ struct VerifierEnvRef {
     host_var: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "guestStatus",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum GuestOutcome {
+    Completed,
+    SubjectStopped { stop_reason: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum TrialOutcome {
+    Scored {
+        #[serde(flatten)]
+        guest: GuestOutcome,
+        reward: f64,
+        steps_observed: u32,
+        metering: Metering,
+        models: Box<ModelTotals>,
+        tools: ToolTotals,
+    },
+    InfraFailed {
+        error: String,
+    },
+}
+
+pub(crate) fn default_sandbox_mode() -> maka_sandbox::Mode {
+    maka_sandbox::Mode::DangerFullAccess
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, clap::Args)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SubjectConfig {
+    #[arg(long)]
+    pub bundle_dir: PathBuf,
+    #[arg(long)]
+    pub provider: String,
+    #[arg(long = "model")]
+    #[serde(alias = "model")]
+    pub model_id: String,
+    #[arg(long)]
+    pub api_key_env: String,
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[arg(long, value_parser = parse_thinking_level)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
+    #[arg(long, value_parser = parse_sandbox_mode, default_value = "danger-full-access")]
+    #[serde(default = "default_sandbox_mode")]
+    pub sandbox_mode: maka_sandbox::Mode,
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<NonZeroU32>,
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<NonZeroU64>,
+}
+
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct HarborRunOptions {
     #[arg(long = "task")]
     pub task_path: PathBuf,
-    #[arg(long)]
-    pub bundle_dir: PathBuf,
     #[arg(long = "out")]
     pub out_dir: PathBuf,
     #[arg(long, default_value = "harbor")]
     pub harbor_bin: String,
     #[arg(long)]
     pub force_build: bool,
-    #[arg(long)]
-    pub base_url: Option<String>,
-    #[arg(long)]
-    pub api_key_env: String,
-    #[arg(long)]
-    pub provider: String,
-    #[arg(long = "model")]
-    pub model_id: String,
-    #[arg(long, value_parser = parse_thinking_level)]
-    pub thinking_level: Option<ThinkingLevel>,
-    #[arg(long, value_parser = parse_sandbox_mode, default_value = "danger-full-access")]
-    pub sandbox_mode: maka_sandbox::Mode,
-    #[arg(long)]
-    pub max_steps: Option<NonZeroU32>,
-    #[arg(long)]
-    pub timeout_ms: Option<NonZeroU64>,
+    #[command(flatten)]
+    pub subject: SubjectConfig,
     #[arg(long = "verifier-env", value_name = "KEY[=${HOST_VAR}]")]
     pub verifier_env: Vec<String>,
 }
 
-fn parse_thinking_level(raw: &str) -> Result<ThinkingLevel, String> {
+pub(crate) fn parse_thinking_level(raw: &str) -> Result<ThinkingLevel, String> {
     serde_json::from_value(Value::String(raw.to_owned())).map_err(|e| e.to_string())
 }
 
-fn parse_sandbox_mode(raw: &str) -> Result<maka_sandbox::Mode, String> {
+pub(crate) fn parse_sandbox_mode(raw: &str) -> Result<maka_sandbox::Mode, String> {
     serde_json::from_value(Value::String(raw.to_owned())).map_err(|e| e.to_string())
+}
+
+pub(crate) fn validate_subject(subject: &mut SubjectConfig) -> Result<(), String> {
+    for (label, value) in [
+        ("provider", &subject.provider),
+        ("model", &subject.model_id),
+        ("api-key-env", &subject.api_key_env),
+    ] {
+        if value.trim().is_empty() {
+            return Err(format!("{label} must not be empty"));
+        }
+    }
+    if !is_valid_env_var_name(&subject.api_key_env) {
+        return Err(
+            "invalid api-key-env: expected an environment variable name [A-Za-z_][A-Za-z0-9_]*"
+                .into(),
+        );
+    }
+    if matches!(subject.api_key_env.as_str(), "ALL_PROXY" | "all_proxy") {
+        return Err(format!(
+            "api-key-env '{}' is stripped by maka-eval before invoking harbor",
+            subject.api_key_env
+        ));
+    }
+    subject.base_url = subject.base_url.take().filter(|s| !s.trim().is_empty());
+    let bundle_dir = std::fs::canonicalize(&subject.bundle_dir).map_err(|e| {
+        format!(
+            "failed to resolve bundle dir {}: {e}",
+            subject.bundle_dir.display()
+        )
+    })?;
+    for required in REQUIRED_BUNDLE_BINARIES {
+        let bin = bundle_dir.join(required);
+        if !bin.is_file() {
+            return Err(format!("bundle missing required binary: {}", bin.display()));
+        }
+    }
+    subject.bundle_dir = bundle_dir;
+    if std::env::var(&subject.api_key_env)
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        return Err("configured api-key-env variable is unset or empty".into());
+    }
+    Ok(())
 }
 
 fn is_valid_env_var_name(key: &str) -> bool {
@@ -128,9 +315,21 @@ struct TaskAgentToml {
     timeout_sec: Option<f64>,
 }
 
-fn read_task_timeout_ms(
+pub(crate) fn validate_task_toml(task_toml: &Path, validate_timeout: bool) -> Result<(), String> {
+    parse_task_timeout_ms(task_toml, validate_timeout).map(|_| ())
+}
+
+pub(crate) fn read_task_timeout_ms(
     task_toml: &Path,
     override_timeout_ms: Option<NonZeroU64>,
+) -> Result<Option<NonZeroU64>, String> {
+    let native = parse_task_timeout_ms(task_toml, override_timeout_ms.is_none())?;
+    Ok(override_timeout_ms.or(native))
+}
+
+fn parse_task_timeout_ms(
+    task_toml: &Path,
+    validate_timeout: bool,
 ) -> Result<Option<NonZeroU64>, String> {
     let raw = std::fs::read_to_string(task_toml)
         .map_err(|e| format!("failed to read {}: {e}", task_toml.display()))?;
@@ -138,12 +337,12 @@ fn read_task_timeout_ms(
         toml::from_str(&raw).map_err(|e| format!("invalid {}: {e}", task_toml.display()))?;
     if !parsed.steps.is_empty() {
         return Err(format!(
-            "multi-step tasks ([[steps]]) in {} are not supported by maka-eval run",
+            "multi-step tasks ([[steps]]) in {} are not supported by maka-eval",
             task_toml.display()
         ));
     }
-    if let Some(ms) = override_timeout_ms {
-        return Ok(Some(ms));
+    if !validate_timeout {
+        return Ok(None);
     }
     let Some(secs) = parsed.agent.and_then(|agent| agent.timeout_sec) else {
         return Ok(None);
@@ -166,54 +365,31 @@ fn read_task_timeout_ms(
 
 pub(crate) struct HarborRunOutcome {
     pub harbor_status: ExitStatus,
+    pub wall_duration_ms: u64,
     pub reward: Option<f64>,
     pub exception_info: Option<Value>,
     pub guest_result: Option<GuestRunResult>,
     pub guest_result_path: Option<PathBuf>,
     pub transcript_path: Option<PathBuf>,
-    pub harbor_result_path: PathBuf,
+    pub harbor_result: Result<PathBuf, String>,
+}
+
+struct EvidencedOutcome<'a> {
+    guest: GuestOutcome,
+    evidence: &'a GuestEvidence,
+    metering: Metering,
+    reward: f64,
 }
 
 impl HarborRunOutcome {
     pub(crate) fn settle(&self) -> (Value, Result<(), String>) {
-        let (guest_json, validation) = match &self.guest_result {
-            None => (
-                Value::Null,
-                check_harbor_outcome(self)
-                    .and(Err("missing guest-result.json from trial artifacts".into())),
-            ),
-            Some(GuestRunResult::InfraFailed {
-                infra_error,
-                evidence,
-            }) => (
-                build_guest_json(
-                    "infraFailed",
-                    Some(("infraError", infra_error)),
-                    evidence.as_deref(),
-                    None,
-                ),
-                Err(format!("guest infrastructure failed: {infra_error}")),
-            ),
-            Some(GuestRunResult::Completed {
-                evidence,
-                settlement,
-            }) => self.settle_evidenced("completed", None, evidence, settlement),
-            Some(GuestRunResult::SubjectStopped {
-                stop_reason,
-                evidence,
-                settlement,
-            }) => self.settle_evidenced(
-                "subjectStopped",
-                Some(("stopReason", stop_reason)),
-                evidence,
-                settlement,
-            ),
-        };
-
-        let reward = if validation.is_ok() {
-            self.reward
-        } else {
-            None
+        let guest_json = self
+            .guest_result
+            .as_ref()
+            .map_or(Value::Null, build_guest_json);
+        let (reward, validation) = match self.classify() {
+            Ok(ev) => (Some(ev.reward), Ok(())),
+            Err(err) => (None, Err(err)),
         };
         let summary = json!({
             "reward": reward,
@@ -221,41 +397,97 @@ impl HarborRunOutcome {
             "guest": guest_json,
             "guestResultPath": self.guest_result_path,
             "transcriptPath": self.transcript_path,
-            "harborResultPath": self.harbor_result_path,
+            "harborResultPath": self.harbor_result.as_ref().ok(),
         });
         (summary, validation)
     }
 
-    fn settle_evidenced(
-        &self,
-        status: &str,
-        reason_field: Option<(&str, &str)>,
-        evidence: &GuestEvidence,
-        settlement: &UsageSettlement,
-    ) -> (Value, Result<(), String>) {
-        let guest_json = build_guest_json(status, reason_field, Some(evidence), Some(settlement));
-        let validation = self.validate_evidenced();
-        (guest_json, validation)
+    pub(crate) fn settle_outcome(&self) -> TrialOutcome {
+        match self.classify() {
+            Ok(ev) => TrialOutcome::Scored {
+                guest: ev.guest,
+                reward: ev.reward,
+                steps_observed: ev.evidence.steps_observed,
+                metering: ev.metering,
+                models: Box::new(ev.evidence.host_usage.summary.models.clone()),
+                tools: ev.evidence.host_usage.summary.tools.clone(),
+            },
+            Err(error) => TrialOutcome::InfraFailed { error },
+        }
     }
 
-    fn validate_evidenced(&self) -> Result<(), String> {
-        check_harbor_outcome(self)?;
+    fn classify(&self) -> Result<EvidencedOutcome<'_>, String> {
+        let (guest, evidence, metering) = match &self.guest_result {
+            None => {
+                return Err(check_harbor_outcome(self)
+                    .err()
+                    .unwrap_or_else(|| "missing guest-result.json from trial artifacts".into()));
+            }
+            Some(GuestRunResult::InfraFailed { infra_error, .. }) => {
+                return Err(format!("guest infrastructure failed: {infra_error}"));
+            }
+            Some(GuestRunResult::Completed {
+                evidence,
+                settlement,
+            }) => (
+                GuestOutcome::Completed,
+                evidence.as_ref(),
+                settlement.metering,
+            ),
+            Some(GuestRunResult::SubjectStopped {
+                stop_reason,
+                evidence,
+                settlement,
+            }) => (
+                GuestOutcome::SubjectStopped {
+                    stop_reason: stop_reason.clone(),
+                },
+                evidence.as_ref(),
+                settlement.metering,
+            ),
+        };
+        let reward = check_harbor_outcome(self)?;
         if !self.transcript_path.as_ref().is_some_and(|p| p.is_file()) {
             return Err(format!(
                 "missing exported transcript.json artifact: {:?}",
                 self.transcript_path
             ));
         }
-        Ok(())
+        Ok(EvidencedOutcome {
+            guest,
+            evidence,
+            metering,
+            reward,
+        })
     }
 }
 
-fn build_guest_json(
-    status: &str,
-    reason_field: Option<(&str, &str)>,
-    evidence: Option<&GuestEvidence>,
-    settlement: Option<&UsageSettlement>,
-) -> Value {
+fn build_guest_json(guest: &GuestRunResult) -> Value {
+    let (status, reason_field, evidence, settlement) = match guest {
+        GuestRunResult::InfraFailed {
+            infra_error,
+            evidence,
+        } => (
+            "infraFailed",
+            Some(("infraError", infra_error.as_str())),
+            evidence.as_deref(),
+            None,
+        ),
+        GuestRunResult::Completed {
+            evidence,
+            settlement,
+        } => ("completed", None, Some(evidence.as_ref()), Some(settlement)),
+        GuestRunResult::SubjectStopped {
+            stop_reason,
+            evidence,
+            settlement,
+        } => (
+            "subjectStopped",
+            Some(("stopReason", stop_reason.as_str())),
+            Some(evidence.as_ref()),
+            Some(settlement),
+        ),
+    };
     let mut map = Map::new();
     map.insert("status".into(), json!(status));
     if let Some((key, value)) = reason_field {
@@ -309,7 +541,15 @@ fn resolve_verifier_env(
     Ok(entries)
 }
 
-pub(crate) fn run_trial(opts: &HarborRunOptions) -> Result<HarborRunOutcome, String> {
+pub(crate) fn validate_verifier_env(raw_entries: &[String]) -> Result<(), String> {
+    resolve_verifier_env(raw_entries, |var| std::env::var_os(var).is_some()).map(|_| ())
+}
+
+pub(crate) fn run_trial(
+    opts: &HarborRunOptions,
+    log_prefix: Option<&str>,
+    watch_interrupt: bool,
+) -> Result<HarborRunOutcome, String> {
     let verifier_env =
         resolve_verifier_env(&opts.verifier_env, |var| std::env::var_os(var).is_some())?;
 
@@ -326,28 +566,9 @@ pub(crate) fn run_trial(opts: &HarborRunOptions) -> Result<HarborRunOutcome, Str
             task_path.display()
         ));
     }
-    let effective_timeout_ms = read_task_timeout_ms(&task_toml, opts.timeout_ms)?;
-
-    let bundle_dir = std::fs::canonicalize(&opts.bundle_dir).map_err(|e| {
-        format!(
-            "failed to resolve bundle dir {}: {e}",
-            opts.bundle_dir.display()
-        )
-    })?;
-    for required in ["maka", "maka-python-worker", "maka-eval"] {
-        let bin = bundle_dir.join(required);
-        if !bin.is_file() {
-            return Err(format!("bundle missing required binary: {}", bin.display()));
-        }
-    }
-
-    let api_key = std::env::var(&opts.api_key_env).unwrap_or_default();
-    if api_key.trim().is_empty() {
-        return Err(format!(
-            "API key environment variable '{}' is unset or empty",
-            opts.api_key_env
-        ));
-    }
+    let mut subject = opts.subject.clone();
+    let effective_timeout_ms = read_task_timeout_ms(&task_toml, subject.timeout_ms)?;
+    validate_subject(&mut subject)?;
 
     std::fs::create_dir_all(&opts.out_dir)
         .map_err(|e| format!("failed to create out dir {}: {e}", opts.out_dir.display()))?;
@@ -360,17 +581,17 @@ pub(crate) fn run_trial(opts: &HarborRunOptions) -> Result<HarborRunOutcome, Str
     let harbor_plugin_dir = materialize_harbor_plugin(&out_dir)?;
     let mut agent_cfg = json!({
         "import_path": "maka_host_agent:MakaHostAgent",
-        "model_name": format!("{}/{}", opts.provider, opts.model_id),
+        "model_name": format!("{}/{}", subject.provider, subject.model_id),
         "skip_model_parsing": true,
         "kwargs": {
             // Named `endpoint_url` because Harbor `BaseAgent.preflight` rejects `kwargs["base_url"]` when `capabilities.base_url` is false.
-            "endpoint_url": opts.base_url,
-            "api_key_env": opts.api_key_env,
-            "provider": opts.provider,
-            "model_id": opts.model_id,
-            "thinking_level": opts.thinking_level,
-            "sandbox_mode": opts.sandbox_mode,
-            "max_steps": opts.max_steps.map(NonZeroU32::get),
+            "endpoint_url": subject.base_url,
+            "api_key_env": subject.api_key_env,
+            "provider": subject.provider,
+            "model_id": subject.model_id,
+            "thinking_level": subject.thinking_level,
+            "sandbox_mode": subject.sandbox_mode,
+            "max_steps": subject.max_steps.map(NonZeroU32::get),
             "timeout_ms": effective_timeout_ms.map(NonZeroU64::get),
         }
     });
@@ -409,7 +630,7 @@ pub(crate) fn run_trial(opts: &HarborRunOptions) -> Result<HarborRunOutcome, Str
             "mounts": [
                 {
                     "type": "bind",
-                    "source": bundle_dir,
+                    "source": subject.bundle_dir,
                     "target": "/opt/maka-agent",
                     "read_only": true
                 }
@@ -439,35 +660,68 @@ pub(crate) fn run_trial(opts: &HarborRunOptions) -> Result<HarborRunOutcome, Str
         .env("PYTHONPATH", pythonpath)
         .env_remove("all_proxy")
         .env_remove("ALL_PROXY")
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stdin(Stdio::null());
+    if let Some(prefix) = log_prefix {
+        let log = |ext| {
+            let p = out_dir.join(format!("{prefix}.{ext}.log"));
+            std::fs::File::create(&p).map_err(|e| format!("failed to create {}: {e}", p.display()))
+        };
+        harbor_cmd
+            .stdout(Stdio::from(log("stdout")?))
+            .stderr(Stdio::from(log("stderr")?));
+    } else {
+        harbor_cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
     for entry in &verifier_env {
         harbor_cmd.args([
             "--verifier-env",
             &format!("{}=${{{}}}", entry.target, entry.host_var),
         ]);
     }
-    let status = harbor_cmd
-        .status()
+    if watch_interrupt && let Some(sig) = interrupt::signal() {
+        return Err(format!("batch interrupted by signal {sig}"));
+    }
+    #[cfg(unix)]
+    if watch_interrupt {
+        use std::os::unix::process::CommandExt as _;
+        harbor_cmd.process_group(0);
+    }
+    let harbor_started = std::time::Instant::now();
+    let mut child = harbor_cmd
+        .spawn()
         .map_err(|e| format!("failed to spawn '{}': {e}", opts.harbor_bin))?;
+    let status = wait_for_harbor(&mut child, &opts.harbor_bin, watch_interrupt)?;
+    let wall_duration_ms = u64::try_from(harbor_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let job_dir = jobs_dir.join(&job_name);
-    let trial_result_path = find_trial_result_json(&job_dir)?.ok_or_else(|| {
-        format!(
-            "harbor exited ({status}) without producing a trial result.json under {}",
-            job_dir.display()
-        )
-    })?;
-
-    let raw_trial = std::fs::read_to_string(&trial_result_path)
-        .map_err(|e| format!("failed to read {}: {e}", trial_result_path.display()))?;
-    let trial_json: Value = serde_json::from_str(&raw_trial).map_err(|e| {
-        format!(
-            "invalid trial result.json {}: {e}",
-            trial_result_path.display()
-        )
-    })?;
+    let read_trial_result = || -> Result<(PathBuf, Value), String> {
+        let path = find_trial_result_json(&job_dir)?.ok_or_else(|| {
+            format!(
+                "harbor exited ({status}) without producing a trial result.json under {}",
+                job_dir.display()
+            )
+        })?;
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let json: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid trial result.json {}: {e}", path.display()))?;
+        Ok((path, json))
+    };
+    let (trial_result_path, trial_json) = match read_trial_result() {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return Ok(HarborRunOutcome {
+                harbor_status: status,
+                wall_duration_ms,
+                reward: None,
+                exception_info: None,
+                guest_result: None,
+                guest_result_path: None,
+                transcript_path: None,
+                harbor_result: Err(err),
+            });
+        }
+    };
 
     let reward = trial_json["verifier_result"]["rewards"]["reward"].as_f64();
     let exception_info = trial_json
@@ -509,16 +763,68 @@ pub(crate) fn run_trial(opts: &HarborRunOptions) -> Result<HarborRunOutcome, Str
 
     Ok(HarborRunOutcome {
         harbor_status: status,
+        wall_duration_ms,
         reward,
         exception_info,
         guest_result,
         guest_result_path,
         transcript_path,
-        harbor_result_path: trial_result_path,
+        harbor_result: Ok(trial_result_path),
     })
 }
 
-fn check_harbor_outcome(outcome: &HarborRunOutcome) -> Result<(), String> {
+fn wait_for_harbor(
+    child: &mut std::process::Child,
+    harbor_bin: &str,
+    watch_interrupt: bool,
+) -> Result<ExitStatus, String> {
+    if !watch_interrupt {
+        return child
+            .wait()
+            .map_err(|e| format!("failed waiting for '{harbor_bin}': {e}"));
+    }
+
+    #[cfg(unix)]
+    {
+        let mut forwarded_sig: Option<i32> = None;
+        let mut force_killed = false;
+        loop {
+            match child
+                .try_wait()
+                .map_err(|e| format!("failed waiting for '{harbor_bin}': {e}"))?
+            {
+                Some(status) => {
+                    if let Some(sig) = forwarded_sig {
+                        return Err(format!("batch interrupted by signal {sig}"));
+                    }
+                    return Ok(status);
+                }
+                None => {
+                    if let Some(sig) = interrupt::signal() {
+                        if forwarded_sig.is_none() {
+                            interrupt::signal_process_group(child.id(), sig);
+                            forwarded_sig = Some(sig);
+                        } else if interrupt::force_kill_requested() && !force_killed {
+                            interrupt::signal_process_group(child.id(), libc::SIGKILL);
+                            force_killed = true;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    child
+        .wait()
+        .map_err(|e| format!("failed waiting for '{harbor_bin}': {e}"))
+}
+
+fn check_harbor_outcome(outcome: &HarborRunOutcome) -> Result<f64, String> {
+    if let Err(err) = &outcome.harbor_result {
+        return Err(err.clone());
+    }
     if let Some(exc) = &outcome.exception_info {
         return Err(format!("harbor trial recorded exception: {exc}"));
     }
@@ -528,13 +834,12 @@ fn check_harbor_outcome(outcome: &HarborRunOutcome) -> Result<(), String> {
             outcome.harbor_status
         ));
     }
-    if !outcome.reward.is_some_and(f64::is_finite) {
-        return Err(format!(
-            "verifier did not produce a finite numeric reward: {:?}",
-            outcome.reward
-        ));
+    match outcome.reward {
+        Some(reward) if reward.is_finite() => Ok(reward),
+        other => Err(format!(
+            "verifier did not produce a finite numeric reward: {other:?}"
+        )),
     }
-    Ok(())
 }
 
 fn materialize_harbor_plugin(out_dir: &Path) -> Result<PathBuf, String> {
