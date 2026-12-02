@@ -193,14 +193,9 @@ impl Processes {
         }
         cancelled(cancellation)?;
         if !input.run_in_background {
-            let mut process = command.observe(input.timeout_ms, cancellation.clone())?;
-            let mut events_open = true;
-            let output = loop {
-                tokio::select! {
-                    event = process.events.recv(), if events_open => { if event.is_none() { events_open = false; } },
-                    output = &mut process.completion => break output?,
-                }
-            };
+            let output = command
+                .run_shell(input.timeout_ms, cancellation.clone())
+                .await?;
             return Ok(output.into_output(captured.executor.cwd().to_owned(), input.command));
         }
         let size = TerminalSize::new(80, 24).expect("terminal size");
