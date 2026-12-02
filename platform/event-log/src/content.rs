@@ -60,8 +60,7 @@ static ENCODER_DICT_V1: OnceLock<zstd::dict::EncoderDictionary<'static>> = OnceL
 static DECODER_DICT_V1: OnceLock<zstd::dict::DecoderDictionary<'static>> = OnceLock::new();
 
 const DECODE_CACHE_SHARDS: usize = 16;
-const DECODE_CACHE_MAX_ENTRIES_PER_SHARD: usize = 64;
-const DECODE_CACHE_MAX_BYTES_PER_SHARD: usize = 256 * 1024;
+const DECODE_CACHE_SLOTS_PER_SHARD: usize = 4;
 
 struct DecodedCacheEntry {
     hash: u64,
@@ -70,63 +69,17 @@ struct DecodedCacheEntry {
     decoded: Arc<[u8]>,
 }
 
-impl DecodedCacheEntry {
-    fn resident_bytes(&self) -> usize {
-        self.compressed.len().saturating_add(self.decoded.len())
-    }
-}
-
 struct DecodedCacheShard {
-    entries: std::collections::VecDeque<DecodedCacheEntry>,
-    bytes: usize,
+    entries: [Option<DecodedCacheEntry>; DECODE_CACHE_SLOTS_PER_SHARD],
+    next_evict: usize,
 }
 
 impl DecodedCacheShard {
     const fn new() -> Self {
         Self {
-            entries: std::collections::VecDeque::new(),
-            bytes: 0,
+            entries: [const { None }; DECODE_CACHE_SLOTS_PER_SHARD],
+            next_evict: 0,
         }
-    }
-
-    fn get(&mut self, hash: u64, encoding: i64, payload: &[u8]) -> Option<Arc<[u8]>> {
-        let pos = self.entries.iter().position(|slot| {
-            slot.hash == hash
-                && slot.encoding == encoding
-                && slot.compressed.len() == payload.len()
-                && slot.compressed.as_ref() == payload
-        })?;
-        let last = self.entries.len() - 1;
-        if pos != last
-            && let Some(entry) = self.entries.remove(pos)
-        {
-            let decoded = Arc::clone(&entry.decoded);
-            self.entries.push_back(entry);
-            return Some(decoded);
-        }
-        Some(Arc::clone(&self.entries[pos].decoded))
-    }
-
-    fn insert(&mut self, entry: DecodedCacheEntry) -> Arc<[u8]> {
-        if let Some(existing) = self.get(entry.hash, entry.encoding, &entry.compressed) {
-            return existing;
-        }
-        let decoded = Arc::clone(&entry.decoded);
-        let entry_bytes = entry.resident_bytes();
-        if entry_bytes > DECODE_CACHE_MAX_BYTES_PER_SHARD {
-            return decoded;
-        }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= DECODE_CACHE_MAX_ENTRIES_PER_SHARD
-                || self.bytes.saturating_add(entry_bytes) > DECODE_CACHE_MAX_BYTES_PER_SHARD)
-        {
-            if let Some(evicted) = self.entries.pop_front() {
-                self.bytes = self.bytes.saturating_sub(evicted.resident_bytes());
-            }
-        }
-        self.bytes = self.bytes.saturating_add(entry_bytes);
-        self.entries.push_back(entry);
-        decoded
     }
 }
 
@@ -171,11 +124,15 @@ fn decode_single_frame_cached(
     let hash = payload_cache_hash(encoding, payload);
     let shard = &decode_cache()[(hash as usize) & (DECODE_CACHE_SHARDS - 1)];
     {
-        let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(decoded) = guard.get(hash, encoding, payload)
-            && expected_len.is_none_or(|n| decoded.len() == n)
-        {
-            return Ok(decoded);
+        let guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in guard.entries.iter().flatten() {
+            if slot.hash == hash
+                && slot.encoding == encoding
+                && slot.compressed.as_ref() == payload
+                && expected_len.is_none_or(|n| slot.decoded.len() == n)
+            {
+                return Ok(Arc::clone(&slot.decoded));
+            }
         }
     }
     let decoded = decode_payload(payload, encoding, expected_len)?;
@@ -188,7 +145,14 @@ fn decode_single_frame_cached(
             decoded: Arc::clone(&decoded),
         };
         let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
-        return Ok(guard.insert(entry));
+        if let Some(existing) = guard.entries.iter().flatten().find(|slot| {
+            slot.hash == hash && slot.encoding == encoding && slot.compressed.as_ref() == payload
+        }) {
+            return Ok(Arc::clone(&existing.decoded));
+        }
+        let idx = guard.next_evict;
+        guard.entries[idx] = Some(entry);
+        guard.next_evict = (idx + 1) % DECODE_CACHE_SLOTS_PER_SHARD;
     }
     Ok(decoded)
 }

@@ -25,86 +25,10 @@ use crate::checkpoints::{WorkspaceCapture, WorkspaceEntry, WorkspaceSnapshot};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     path::Path,
 };
-
-const DIR_CACHE_CAPACITY: usize = 64;
-
-/// Bounded cache of open capability-rooted parent directory handles.
-/// Avoids O(N * depth) root-to-leaf `open_dir_nofollow` re-walks during
-/// workspace scan/capture/materialization while preserving nofollow semantics
-/// and keeping open file descriptors strictly bounded.
-struct DirCache<'a> {
-    root: &'a Dir,
-    entries: HashMap<String, Dir>,
-    order: VecDeque<String>,
-}
-
-impl<'a> DirCache<'a> {
-    fn new(root: &'a Dir) -> Self {
-        Self {
-            root,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    fn resolve<'b>(&mut self, path: &'b str) -> Result<(&Dir, &'b str), StoreError> {
-        relative(path)?;
-        let Some((dir_path, name)) = path.rsplit_once('/') else {
-            return Ok((self.root, path));
-        };
-        if !self.entries.contains_key(dir_path) {
-            self.ensure_dir(dir_path)?;
-        }
-        Ok((self.entries.get(dir_path).expect("cached parent dir"), name))
-    }
-
-    fn ensure_dir(&mut self, dir_path: &str) -> Result<(), StoreError> {
-        // Find the deepest already-cached ancestor prefix so we only open the
-        // remaining relative suffix via `open_dir_nofollow`.
-        let mut cursor = dir_path;
-        let mut suffix_parts = Vec::new();
-        while !cursor.is_empty() && !self.entries.contains_key(cursor) {
-            match cursor.rsplit_once('/') {
-                Some((parent, part)) => {
-                    suffix_parts.push(part);
-                    cursor = parent;
-                }
-                None => {
-                    suffix_parts.push(cursor);
-                    cursor = "";
-                }
-            }
-        }
-        suffix_parts.reverse();
-        let mut prefix = cursor.to_owned();
-        let mut current = if cursor.is_empty() {
-            self.root.try_clone()?
-        } else {
-            self.entries[cursor].try_clone()?
-        };
-        for part in suffix_parts {
-            current = current.open_dir_nofollow(part)?;
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(part);
-            if !self.entries.contains_key(&prefix) {
-                while self.entries.len() >= DIR_CACHE_CAPACITY {
-                    if let Some(oldest) = self.order.pop_front() {
-                        self.entries.remove(&oldest);
-                    }
-                }
-                self.entries.insert(prefix.clone(), current.try_clone()?);
-                self.order.push_back(prefix.clone());
-            }
-        }
-        Ok(())
-    }
-}
 
 fn excluded(name: &str) -> bool {
     matches!(
@@ -172,7 +96,6 @@ fn scan(dir: &Dir, root: &Path) -> Result<BTreeMap<String, String>, StoreError> 
         .build();
     let mut output = BTreeMap::new();
     let mut folded = BTreeSet::new();
-    let mut dirs = DirCache::new(dir);
     for entry in walk {
         let entry =
             entry.map_err(|error| invalid(format!("checkpoint workspace scan: {error}")))?;
@@ -194,8 +117,8 @@ fn scan(dir: &Dir, root: &Path) -> Result<BTreeMap<String, String>, StoreError> 
         if !folded.insert(path.to_lowercase()) {
             return Err(invalid("checkpoint workspace path collision"));
         }
-        let (parent, name) = dirs.resolve(path)?;
-        let metadata = parent.symlink_metadata(name)?;
+        let (parent, name) = parent(dir, path)?;
+        let metadata = parent.symlink_metadata(&name)?;
         if !metadata.is_dir() && !metadata.is_file() {
             return Err(invalid(
                 "checkpoint workspace links and special files are unsupported",
@@ -204,6 +127,17 @@ fn scan(dir: &Dir, root: &Path) -> Result<BTreeMap<String, String>, StoreError> 
         output.insert(path.to_owned(), stamp(&metadata)?);
     }
     Ok(output)
+}
+
+fn parent(dir: &Dir, path: &str) -> Result<(Dir, String), StoreError> {
+    relative(path)?;
+    let mut parts = path.split('/').collect::<Vec<_>>();
+    let name = parts.pop().unwrap().to_owned();
+    let mut current = dir.try_clone()?;
+    for part in parts {
+        current = current.open_dir_nofollow(part)?;
+    }
+    Ok((current, name))
 }
 
 pub(super) fn validate_alias(directory: &Dir, path: &Path) -> Result<(), StoreError> {
@@ -261,11 +195,10 @@ pub(super) fn capture(
     let before_root = stamp(&dir.dir_metadata()?)?;
     let before = scan(dir, &source_path)?;
     let mut entries = Vec::new();
-    let mut dirs = DirCache::new(dir);
     for (path, expected) in &before {
         objects.owner.validate_current()?;
-        let (parent, name) = dirs.resolve(path)?;
-        let metadata = parent.symlink_metadata(name)?;
+        let (parent, name) = parent(dir, path)?;
+        let metadata = parent.symlink_metadata(&name)?;
         if stamp(&metadata)? != *expected {
             return Err(invalid("checkpoint workspace changed during capture"));
         }
@@ -280,7 +213,7 @@ pub(super) fn capture(
             use cap_std::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NONBLOCK);
         }
-        let mut file = parent.open_with(name, &options)?;
+        let mut file = parent.open_with(&name, &options)?;
         if !file.metadata()?.is_file() || stamp(&file.metadata()?)? != *expected {
             return Err(invalid("checkpoint workspace file changed"));
         }
@@ -310,7 +243,7 @@ pub(super) fn capture(
             if extra != 0
                 || copied as u64 != metadata.len()
                 || stamp(&file.metadata()?)? != *expected
-                || stamp(&parent.symlink_metadata(name)?)? != *expected
+                || stamp(&parent.symlink_metadata(&name)?)? != *expected
             {
                 return Err(invalid("checkpoint workspace changed during capture"));
             }
@@ -346,7 +279,7 @@ pub(super) fn capture(
             }
             if copied != metadata.len()
                 || stamp(&file.metadata()?)? != *expected
-                || stamp(&parent.symlink_metadata(name)?)? != *expected
+                || stamp(&parent.symlink_metadata(&name)?)? != *expected
             {
                 return Err(invalid("checkpoint workspace changed during capture"));
             }
@@ -430,19 +363,18 @@ pub(super) fn materialize_entries(
     if dir.entries()?.next().is_some() {
         return Err(invalid("checkpoint workspace destination is occupied"));
     }
-    let mut dirs = DirCache::new(dir);
     for entry in &entries {
         match entry {
             WorkspaceEntry::Directory { path } => {
-                let (parent, name) = dirs.resolve(path)?;
-                parent.create_dir(name)?;
+                let (parent, name) = parent(dir, path)?;
+                parent.create_dir(&name)?;
             }
             WorkspaceEntry::File {
                 path,
                 object,
                 executable,
             } => {
-                let (parent, name) = dirs.resolve(path)?;
+                let (parent, name) = parent(dir, path)?;
                 let mut source = open(object)?;
                 let mut options = OpenOptions::new();
                 options
@@ -462,15 +394,13 @@ pub(super) fn materialize_entries(
             }
         }
     }
-    drop(dirs);
     // Inventory validation requires parents before children. Sync in reverse
     // order without holding one open descriptor per directory depth.
     #[cfg(unix)]
     {
-        let mut dirs = DirCache::new(dir);
         for entry in entries.iter().rev() {
             if let WorkspaceEntry::Directory { path } = entry {
-                let (parent, name) = dirs.resolve(path)?;
+                let (parent, name) = parent(dir, path)?;
                 parent.open_dir_nofollow(name)?.open(".")?.sync_all()?;
             }
         }

@@ -277,7 +277,7 @@ fn connect(directory: &Path) -> Result<Connection, StoreError> {
         | OpenFlags::SQLITE_OPEN_CREATE;
     let db = Connection::open_with_flags(directory.join("repository.sqlite"), flags)?;
     db.busy_timeout(Duration::from_secs(10))?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
     Ok(db)
 }
 impl SessionRepository for FileRepository {

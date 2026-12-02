@@ -166,10 +166,6 @@ impl OpenOptions {
         if !self.local() {
             let cache_kib: i64 = if self.read_only { -4096 } else { -16384 };
             connection.pragma_update(None, "cache_size", cache_kib)?;
-            if self.read_only {
-                // Read-only connections never open SAVEPOINT subjournals (no #7456 spill risk).
-                connection.pragma_update(None, "temp_store", "MEMORY")?;
-            }
         }
         for (name, value) in &self.pragmas {
             connection.pragma_update(None, name, value)?;
