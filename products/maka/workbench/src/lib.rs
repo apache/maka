@@ -4467,6 +4467,23 @@ mod tests {
 
     #[test]
     fn message_context_menu_copies_selection_across_chat_room_and_bot_replies() {
+        const ASSISTANT_TEXT: &str = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+        const USER_TEXT: &str = "User first second third fourth";
+        const ROOM_PLAIN_TEXT: &str = "Room one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty";
+        const ROOM_AGENT_PLAIN: &str = "Agent bold mercury venus earth mars jupiter saturn uranus neptune pluto ceres eris haumea makemake mercury venus earth mars jupiter saturn uranus neptune";
+        const BOT_TEXT: &str = "Bot apple banana cherry date elderberry fig grape honeydew kiwi lemon mango nectarine orange papaya quince raspberry strawberry tangerine";
+
+        let assert_excerpt =
+            |copied: &str, expected_body: &str, other_bodies: &[&str], label: &str| {
+                assert!(
+                    !copied.trim().is_empty()
+                        && expected_body.contains(copied)
+                        && copied.len() < expected_body.len()
+                        && other_bodies.iter().all(|other| !other.contains(copied)),
+                    "{label}: expected fresh partial excerpt from target message, got {copied:?}"
+                );
+            };
+
         let mut app = headless_fixture(
             "tests/fixtures/selection-context-copy.tsx",
             Size::new(px(800.0), px(900.0)),
@@ -4486,31 +4503,37 @@ mod tests {
                 .unwrap()
         );
         app.press("role:menuitem[Copy message]").unwrap();
-        let room_full = app.screen().clipboard().unwrap_or("").to_owned();
-        assert!(
-            room_full.starts_with("Room one two three") && room_full.ends_with("nineteen twenty")
-        );
+        assert_eq!(app.screen().clipboard(), Some(ROOM_PLAIN_TEXT));
 
-        // Selecting part of a Room human plain message exposes Copy selection and copies only the excerpt.
+        // Selecting part of a Room human plain message exposes Copy selection and copies only that excerpt,
+        // while right-clicking an unselected sibling message must not expose Copy selection.
         app.drag(
             "text:/Room one two three/",
             nsh_core::geometry::point(px(-120.0), px(0.0)),
             Default::default(),
         )
         .unwrap();
+        app.right_click("text:/Agent bold mercury/").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Copy selection]")
+                .unwrap()
+        );
+        app.press_key("escape").unwrap();
+
         app.right_click("text:/Room one two three/").unwrap();
         app.wait_for("role:menuitem[Copy selection]").unwrap();
         assert!(app.screen().matches("role:menuitem[Copy message]").unwrap());
         app.press("role:menuitem[Copy selection]").unwrap();
         let room_plain_sel = app.screen().clipboard().unwrap_or("").to_owned();
-        assert!(
-            !room_plain_sel.trim().is_empty()
-                && room_full.contains(&room_plain_sel)
-                && room_plain_sel.len() < room_full.len(),
-            "expected partial Room plain selection, got {room_plain_sel:?}"
+        assert_excerpt(
+            &room_plain_sel,
+            ROOM_PLAIN_TEXT,
+            &[ROOM_AGENT_PLAIN, BOT_TEXT, ASSISTANT_TEXT, USER_TEXT],
+            "room plain",
         );
 
-        // Selecting part of a Room agent Markdown message exposes Copy selection and copies only the excerpt.
+        // Selecting part of a Room agent Markdown message exposes Copy selection and copies only its excerpt.
         app.drag(
             "text:/Agent bold mercury/",
             nsh_core::geometry::point(px(-120.0), px(0.0)),
@@ -4521,11 +4544,11 @@ mod tests {
         app.wait_for("role:menuitem[Copy selection]").unwrap();
         app.press("role:menuitem[Copy selection]").unwrap();
         let room_md_sel = app.screen().clipboard().unwrap_or("").to_owned();
-        assert!(
-            !room_md_sel.trim().is_empty()
-                && !room_md_sel.starts_with("Agent **bold**")
-                && room_md_sel.len() < 80,
-            "expected partial Room Markdown selection, got {room_md_sel:?}"
+        assert_excerpt(
+            &room_md_sel,
+            ROOM_AGENT_PLAIN,
+            &[ROOM_PLAIN_TEXT, BOT_TEXT, ASSISTANT_TEXT, USER_TEXT],
+            "room markdown",
         );
 
         // BotReply exposes separate Copy selection (excerpt) and Copy message (full text) items.
@@ -4540,14 +4563,15 @@ mod tests {
         assert!(app.screen().matches("role:menuitem[Copy message]").unwrap());
         app.press("role:menuitem[Copy selection]").unwrap();
         let bot_sel = app.screen().clipboard().unwrap_or("").to_owned();
-        assert!(
-            !bot_sel.trim().is_empty() && !bot_sel.starts_with("Bot apple") && bot_sel.len() < 80,
-            "expected partial BotReply selection, got {bot_sel:?}"
+        assert_excerpt(
+            &bot_sel,
+            BOT_TEXT,
+            &[ROOM_PLAIN_TEXT, ROOM_AGENT_PLAIN, ASSISTANT_TEXT, USER_TEXT],
+            "bot reply",
         );
         app.right_click("text:/Bot apple banana/").unwrap();
         app.press("role:menuitem[Copy message]").unwrap();
-        let bot_full = app.screen().clipboard().unwrap_or("").to_owned();
-        assert!(bot_full.starts_with("Bot apple banana") && bot_full.ends_with("tangerine"));
+        assert_eq!(app.screen().clipboard(), Some(BOT_TEXT));
 
         // Standard MessageRow (assistant Markdown and user plain) keeps Copy selection working.
         app.drag(
@@ -4560,11 +4584,11 @@ mod tests {
         app.wait_for("role:menuitem[Copy selection]").unwrap();
         app.press("role:menuitem[Copy selection]").unwrap();
         let assistant_sel = app.screen().clipboard().unwrap_or("").to_owned();
-        assert!(
-            !assistant_sel.trim().is_empty()
-                && !assistant_sel.starts_with("Alpha beta")
-                && assistant_sel.len() < 80,
-            "expected partial assistant selection, got {assistant_sel:?}"
+        assert_excerpt(
+            &assistant_sel,
+            ASSISTANT_TEXT,
+            &[ROOM_PLAIN_TEXT, ROOM_AGENT_PLAIN, BOT_TEXT, USER_TEXT],
+            "assistant message",
         );
 
         app.drag(
@@ -4578,11 +4602,11 @@ mod tests {
         app.wait_for("role:menuitem[Copy selection]").unwrap();
         app.press("role:menuitem[Copy selection]").unwrap();
         let user_sel = app.screen().clipboard().unwrap_or("").to_owned();
-        assert!(
-            !user_sel.trim().is_empty()
-                && "User first second third fourth".contains(&user_sel)
-                && user_sel.len() < "User first second third fourth".len(),
-            "expected partial user selection, got {user_sel:?}"
+        assert_excerpt(
+            &user_sel,
+            USER_TEXT,
+            &[ROOM_PLAIN_TEXT, ROOM_AGENT_PLAIN, BOT_TEXT, ASSISTANT_TEXT],
+            "user message",
         );
     }
 }

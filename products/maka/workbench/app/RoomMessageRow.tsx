@@ -17,13 +17,14 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, effect, platform, signal, Text, View } from 'nsh';
+import { cleanup, effect, platform, signal, Text, View } from 'nsh';
 import { Button, ContextMenu, Input, MenuItem } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import { HistoryAttachments } from './Attachments';
 import { Icon } from './Icon';
 import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownBody } from './MarkdownBody';
+import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import { createMessageSelection } from './messageSelection';
 import { RoomDeliveryStrip } from './RoomPanels';
 import {
@@ -271,11 +272,14 @@ export function RoomMessageRow(props: {
     </>
   );
 
+  const copyText = (text: string) =>
+    void writeClipboardText(text).catch((reason) =>
+      props.onError ? props.onError(reason) : reportClipboardError(reason),
+    );
+
   const copySelection = () => {
     const passage = selection.current();
-    return passage
-      ? () => void Clipboard.writeText(passage).catch((reason) => props.onError?.(reason))
-      : null;
+    return passage ? () => copyText(passage) : null;
   };
 
   const contextMenuContent = () => (
@@ -352,11 +356,7 @@ export function RoomMessageRow(props: {
         <If when={Boolean(props.message().content.text)}>
           <MenuItem
             accessibilityLabel={tr('Copy message')}
-            onSelect={() =>
-              void Clipboard.writeText(props.message().content.text).catch((reason) =>
-                props.onError?.(reason),
-              )
-            }
+            onSelect={() => copyText(props.message().content.text)}
             style={{ ...menuRowStyle(), minWidth: 168 }}
             hoverStyle={menuRowHoverStyle()}
             focusStyle={menuRowHoverStyle()}

@@ -471,6 +471,21 @@ test('messageSelection keeps floating toolbar atomically mounted across mouse-do
   selection.dismissFloating();
   assert.equal(selection.floating(), null);
 
+  // Pure-whitespace selections stay available for Copy selection without showing the floating quote bar,
+  // and holdForMenu keeps the snapshot alive even when menu-item mouse-down clears live selection.
+  selection.set('    ', 'markdown', { pageBounds: bounds, dragging: false });
+  assert.equal(selection.current(), '    ');
+  assert.equal(selection.floating(), null);
+  selection.holdForMenu(true);
+  selection.set('', 'markdown');
+  assert.equal(
+    selection.current(),
+    '    ',
+    'menu snapshot must survive mouse-down selection clear',
+  );
+  selection.holdForMenu(false);
+  assert.equal(selection.current(), null);
+
   for (const fn of scope.toReversed()) fn();
   for (const fn of cleanups) fn();
 });
