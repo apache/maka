@@ -65,13 +65,13 @@ zstd = { workspace = true, optional = true }
 futures-util.workspace = true
 cua-driver-contract = { workspace = true, optional = true }
 cua-driver-sdk = { workspace = true, optional = true }
-cua-driver-core = { git = "https://github.com/maka-agent/cua", rev = "5fbb6e5bda568a79b48e6b3b2996a16fa3aba31e", optional = true }
+cua-driver-core = { git = "https://github.com/maka-agent/cua", rev = "7849385068d2c897bf219001fbf6169ee849398c", optional = true }
 serde.workspace = true
 uuid.workspace = true
 libc = { workspace = true, optional = true }
 reqwest.workspace = true
 base64 = "0.23.1"
-cursor-overlay = { git = "https://github.com/maka-agent/cua", rev = "5fbb6e5bda568a79b48e6b3b2996a16fa3aba31e", features = ["theme-authoring"], optional = true }
+cursor-overlay = { git = "https://github.com/maka-agent/cua", rev = "7849385068d2c897bf219001fbf6169ee849398c", features = ["theme-authoring"], optional = true }
 sha2 = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 serde_json.workspace = true
@@ -95,21 +95,21 @@ tracing-subscriber.workspace = true
 tiny-skia = { version = "0.11.4", features = ["png-format"] }
 
 [target.'cfg(windows)'.dependencies]
-platform-windows = { git = "https://github.com/maka-agent/cua", rev = "5fbb6e5bda568a79b48e6b3b2996a16fa3aba31e", optional = true }
+platform-windows = { git = "https://github.com/maka-agent/cua", rev = "7849385068d2c897bf219001fbf6169ee849398c", optional = true }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Storage_FileSystem"], optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-platform-linux = { git = "https://github.com/maka-agent/cua", rev = "5fbb6e5bda568a79b48e6b3b2996a16fa3aba31e", optional = true }
+platform-linux = { git = "https://github.com/maka-agent/cua", rev = "7849385068d2c897bf219001fbf6169ee849398c", optional = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 imagesize.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 unicode-segmentation = { workspace = true, optional = true }
-platform-macos = { git = "https://github.com/maka-agent/cua", rev = "5fbb6e5bda568a79b48e6b3b2996a16fa3aba31e", optional = true }
+platform-macos = { git = "https://github.com/maka-agent/cua", rev = "7849385068d2c897bf219001fbf6169ee849398c", optional = true }
 core-foundation = { version = "0.10.1", optional = true }
 objc2 = { version = "0.6.5" }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSString", "NSURL"] }

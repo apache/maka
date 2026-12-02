@@ -256,26 +256,42 @@ fn serve() -> Result<(), String> {
                         std::thread::sleep(Duration::from_millis(8));
                     }
                 }
-                let arrival_timed_out = if let Some([x, y]) = point
+                let arrival_failed = if let Some([x, y]) = point
                     && entries[&id].spec.enabled
                 {
                     // The renderer owns arrival. A queued MoveTo or a visible
                     // cursor does not acknowledge completion of its glide. On a
-                    // transient timeout, report a per-update failure without
+                    // transient timeout or non-presentation (suppressed, dropped,
+                    // or cancelled move), report a per-update failure without
                     // crashing the shared helper or poisoning later calls.
                     runtime.block_on(async {
+                        #[cfg(target_os = "macos")]
+                        let presented = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            platform::animate_cursor_to_presented(id.clone(), x, y),
+                        )
+                        .await
+                        .unwrap_or(false);
                         #[cfg(target_os = "linux")]
-                        let movement = platform::animate_cursor_to_for(id.clone(), x, y);
-                        #[cfg(not(target_os = "linux"))]
-                        let movement = platform::animate_cursor_to(id.clone(), x, y);
-                        tokio::time::timeout(Duration::from_secs(2), movement)
-                            .await
-                            .is_err()
+                        let presented = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            platform::animate_cursor_to_for(id.clone(), x, y),
+                        )
+                        .await
+                        .is_ok();
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                        let presented = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            platform::animate_cursor_to(id.clone(), x, y),
+                        )
+                        .await
+                        .is_ok();
+                        !presented
                     })
                 } else {
                     false
                 };
-                if arrival_timed_out {
+                if arrival_failed {
                     Response::UpdateFailed {
                         error: "cursor renderer did not acknowledge arrival".into(),
                     }
