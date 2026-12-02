@@ -19,9 +19,9 @@
 
 # UI Design Specification
 
-Maka is a desktop and terminal workspace for directing and supervising agents. The layout stays quiet, native, and compact: spacious where users read or make decisions, dense where side-by-side comparison matters. Activity, permissions, failures, and artifacts remain inspectable inline without turning the window into a telemetry dashboard.
+Maka is a desktop, terminal, and iPhone workspace for directing and supervising agents. The layout stays quiet, native, and compact: spacious where users read or make decisions, dense where side-by-side comparison matters. Activity, permissions, failures, and artifacts remain inspectable inline without turning the window into a telemetry dashboard.
 
-The [NSH design guide](third-party/nsh/website/docs/design-guides.md) sets the foundation; this document specifies Maka's rules on top of it. [`ui.tsx`](products/maka/workbench/app/ui.tsx) is the source of truth for design tokens—when prose and code diverge, update the wrong one in the same change. Terminal mode runs the same workbench on a character grid, gating desktop-only pixel geometry behind `platform.idiom === 'terminal'`.
+The [NSH design guide](third-party/nsh/website/docs/design-guides.md) sets the foundation; this document specifies Maka's rules on top of it and holds only rules that span screens—the per-screen motion inventories NSH requires belong in the pull request. [`ui.tsx`](products/maka/workbench/app/ui.tsx) is the source of truth for design tokens—when prose and code diverge, update the wrong one in the same change. Terminal mode runs the same workbench on a character grid, gating desktop-only pixel geometry behind `platform.idiom === 'terminal'`.
 
 ## Visual hierarchy
 
@@ -90,14 +90,12 @@ Sidebar navigation keeps core actions (`New conversation` with `squarePen`, `Sea
 ## Conversation stream
 
 - A new conversation leads with `HeroMark` (`56 pt`, `36 pt` when compact) stacked above the greeting in `displayTextStyle`, centered over the composer. The composer's Send is a round `action` button.
-
-- On iOS, approaching a pagination edge shows a quiet loading label in place, with a retry action only on failure. Prepending history keeps the reading position without animation; live updates follow the end only while the reader is there.
-
 - Assistant prose renders directly on the reading column without avatars.
 - Inter-agent messages render inside tool activity rows rather than user speech bubbles, collapsed by default with expandable source links and payloads.
 - Each turn renders a single summary header from start to finish: `Working for 22s` while running, updating in place to `Worked for 37s · 2 thoughts · 3 tools` and auto-collapsing to the final answer on clean completion (unless the user manually toggled it). Turns that fail, stop, or pause for user input lead with their terminal status (`Stopped after 12s`) and stay expanded.
 - Consecutive internal steps between assistant messages fold into an activity group (`Read files, ran commands`). On desktop, turns use two unindented lanes: a `24 pt` leading icon lane aligned with the reading column's left edge, and a content lane to its right. Expanded steps sit one lane inward behind a vertical guide line under the group icon.
 - Step status occupies a fixed trailing slot and surfaces only errors, rejections, stops, or active spinners. Shell tool cards show the working directory once, prefix commands with `$`, label output only for `stderr`, and display exit codes only when non-zero.
+- Loading older history keeps the reader's position; live output follows the end only while the reader is there.
 
 ## Floating overlays
 
@@ -116,87 +114,16 @@ All settings screens compose primitives from [`SettingsPage.tsx`](products/maka/
 - Switches and discrete pickers apply immediately; text inputs (names, keys, URLs, prompts) and coupled multi-field forms (server/model/proxy configs) commit via a sticky footer `Save` bar that appears once dirty. Navigating away with unsaved edits prompts for confirmation.
 - Pages load on mount and window focus without manual Refresh buttons; failed loads surface an inline `Retry` action and error reason. Healthy rows stay quiet; actionable issues highlight in `warning`.
 
-### Remote Access motion
+## iOS
 
-- Press, hover, focus and category selection reuse the shared Settings controls and rail.
-- The footer, revoke confirmation and loading state use the shared Settings body and loading indicator.
-- Relay rows and QR appear in place without moving focus; the QR stays still while visible so the camera can lock on.
-- Connection status, SAS and expiry update without animation; SAS appears above the QR, which remains scannable until the invitation is consumed or expires. No gestures or additional motion in reduced motion mode.
+The iPhone app keeps the same hierarchy and restraint, translated to touch.
+
+- **Native first** — Navigation pushes, back gestures, menus, sheets, alerts, segmented controls, and keyboard transitions use system presentation and dismissal; never reimplement them. Custom motion offers a Reduce Motion equivalent: continuous marks and shimmers turn static, transitions become immediate.
+- **Touch** — Every target is at least `44 pt`, even when the visible control is smaller, and nothing depends on hover. Primary actions (send, approve, submit) stay in thumb reach above the keyboard; a held press never changes its command.
+- **Glass and legibility** — Liquid Glass is the one exception to the no-glassmorphism rule, and only for system chrome: bars, the composer field, toolbars. Cards and actions over transcript media stay opaque so contrast never depends on what scrolls beneath. Pressing changes a control's fill without dimming its label; status over glass animates the text, not the surface.
+- **State in place** — Streamed status, counts, meters, and upload progress update in place without movement; no spinner or progress bar guesses at completion. Loading, error, and content share one frame. Placeholders wait `150 ms` before appearing, give way the moment content is ready, and never cover cached content. A failed change restores the last confirmed value.
+- **Focus and reach** — The composer reflows with its content and follows the keyboard, carrying the transcript only when pinned to the end. Revealing content never moves focus. On short viewports, secondary chrome folds into a menu or sheet so everything stays reachable without crowding the screen.
 
 ## Visual verification
 
-Inspect UI changes in the native desktop renderer across both light and dark themes at narrow and wide viewport widths. Shared-edge invariants belong in automated layout-bound assertions (such as `shell_shares_its_lines` in the desktop integration suite) rather than eyeball checks alone. On macOS, the offscreen test backend rasterizes Helvetica rather than SF Pro, so check optical text-to-icon centering in a real desktop window.
-
-## iPhone motion inventory
-
-| Change | Motion |
-| --- | --- |
-| Settings hierarchy, menus, confirmations and new-chat sheet | Native navigation, menu and sheet transitions; system owns back gestures and dismissal |
-| Computer, room and inbox selection | Native segmented selection or shared pill color transition (150 ms); replace target-bound data without animating stale rows |
-| Command and skill picker | Present the sheet from the floating composer, including above the keyboard. Search rows update in place; selecting a skill returns to the insertion point without sending. |
-| Drafts, progress and load failures | Keep form position, show progress/errors inline; no animation on streamed status updates |
-| First chat list, transcript, Pending and settings lists | Wait 150 ms before showing placeholders; one slow native opacity pulse per group, static under Reduce Motion. Swap to content without holding it back. |
-| Chats, transcript and Pending connection status | Inline text shimmer during dials and online backoff, solid under Reduce Motion; static offline state while waiting for a network. No transition or placeholder over cached chats. |
-| Conversation and Bot work | Desktop five-stroke mark (4 s) and native text shimmer; static mark and solid text under Reduce Motion |
-| Approval actions | Approval press at 0.96 scale with a short opacity transition; no scale under Reduce Motion |
-| Chat glass chrome | UIKit owns bar, menu and keyboard motion. The context pill does not intercept scroll gestures. The trailing bar items and More menu are native UIKit items. Composer, quote and sheet controls change fill without dimming their foregrounds. Jump to Latest scrolls, or jumps under Reduce Motion. |
-| Diff, review and camera controls | Navigation glass follows the scroll edge. Quote and approval actions stay in thumb reach while the document scrolls and reserve room for its last row. Camera chrome and sheet actions change fill without dimming labels; no extra entrance animation or focus change. |
-| Composer and transcript | Composer height, quotes, queue and live content reflow without a second animation. The composer and retained transcript rows follow NSH's keyboard transition when pinned to the tail. Keep the reading position otherwise. |
-| Predicted draft | A suggestion adds one measured row without moving focus. Typing hides it immediately; tapping it fills the editor without sending or opening the keyboard. Press feedback uses the composer tint in both motion modes. |
-| Short chat viewport | Context hides; quotes, pending sends, queue and Latest stay reachable in the composer menu. Sheets scroll above the keyboard and stay within the horizontal safe area. The quote sheet works offline. |
-
-Approvals stay in a one-row layout, with short press feedback and no actions after resolution. In review detail, approval and answer submission float above the details and follow the keyboard. Question fields and options stay on solid cards, with full-width wrapping in both the transcript and review. Pending uses the system segmented control (pill fallback off iOS); settings disclosures use the existing grouped rows and native confirmation dialogs.
-
-Computer settings use native pushes for editors, menus for workspace scope, and native alerts for destructive changes and project MCP consent. Lists refresh in place on return; saving and download status stay inline. System transitions honor Reduce Motion; no custom animation is needed for form or catalog updates.
-
-Side questions push a chat with the same composer and quote tray. The first accepted fork replaces the draft with its real conversation; back and edge swipe keep the main transcript mounted. The system owns selection menus, context menus and the side-question sheet. Quote and link chips, anchor counts and submission feedback update in place.
-
-### iOS chat: composer delivery dock
-
-The dock sits inside the measured floating composer: a brief delivery status for
-steer, a recoverable card on failure, and a single disclosure for the queue.
-On short viewports it opens in a sheet from the composer menu, with one scroll
-region for the whole dock. Showing the keyboard keeps an active queue edit in
-its current presentation unless the window itself rotates to a short viewport.
-Dock cards stay opaque so transcript media cannot lower action contrast. The
-composer's Send sits inside the glass field; the compact actions menu and
-keyboard toolbar use the same material without pulling focus from the draft.
-
-| Change | Motion | Reduced motion |
-| --- | --- | --- |
-| Send and dock action press/hover | Opaque fill changes; distinct 44pt targets, no hover-only actions. | Immediate feedback |
-| Keyboard toolbar press; model and compact menus | Translucent press tint for toolbar buttons; native menu presentation. | Immediate tint; system menu motion |
-| Draft wraps | The field grows above Send; the button holds its bottom inset. | Same |
-| Reconnecting over the composer glass | Pulse the letters, not the surface behind them. | Static status text |
-| Clear or remove a draft quote | The quote strip updates in place; a light tint matches other glass controls on press. | Same |
-| Sending → steering; queue count or preview changes | No movement for Host updates; keep the row's position | Same |
-| Steer status arrives or lands | Fast opacity enter/exit; no delayed removal from the transcript handoff | Immediate |
-| Queue disclosure, inline edit and review | Disclosure uses normal layout animation; editing and review reveal in place | Immediate |
-| Failure card / optimistic user bubble | Immediate feedback; no scripted scroll for queue actions | Same |
-| Composer context menu and More | Native presentation/dismissal | System setting |
-| Selection or drag release | None added | — |
-| In-flight RPC and waiting for next step | Pulsing mark for RPC; static mark while waiting | Static mark |
-
-### iOS chat: reply controls and usage
-
-| Change | Motion | Reduced motion |
-| --- | --- | --- |
-| Send, Stop and Continue | Opaque press tint and an in-place glyph swap in the 36pt control inside the input pill (44pt touch target). A held press never changes its command. | Same |
-| Model and More | UIKit presents the menu. Telemetry refreshes do not replace menu actions. The model checkmark stays on the confirmed selection until save completes. | System setting |
-| Thinking capsule | Opens above the measured composer, without moving the draft or transcript. The thumb and tick follow each step immediately, including Default; failure restores the confirmed step. Changing model or connection ends the drag. Compact layout dismisses the capsule. | Same |
-| Usage & Details | Opens only from More, at one visible sheet height. Usage and speed update in place. | System setting |
-
-### iOS chat: Session Goal
-
-Inspect and manage the Goal from the navigation menu. The portrait context
-pill may show its status, but never adds a row or takes a tap. The sheet keeps
-the objective and next action ahead of meter details and secondary actions.
-Its fields are separate from the chat draft, and the entire panel scrolls
-above the keyboard.
-
-| Change | Motion |
-| --- | --- |
-| Menu, sheet, swipe and destructive confirmation | Shared bottom sheet and platform menu/alert motion; honor Reduce Motion. |
-| Press and focus | Shared opaque button fill changes immediately, without dimming the text. No selection indicator. |
-| Form → details / budget editor → details | Replace in place and return to the top of the same scroll; no second sheet or focus grab. |
-| Saving, live status and meter updates | Keep controls in place while saving; update text without animating elapsed time or auto-scrolling. Confirm successful changes with a haptic. |
+Inspect UI changes in the native desktop renderer across both light and dark themes at narrow and wide viewport widths. Shared-edge invariants belong in automated layout-bound assertions (such as `shell_shares_its_lines` in the desktop integration suite) rather than eyeball checks alone. On macOS, the offscreen test backend rasterizes Helvetica rather than SF Pro, so check optical text-to-icon centering in a real desktop window. Check iOS changes on a device or simulator with Reduce Motion both off and on.
