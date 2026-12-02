@@ -1392,3 +1392,108 @@ async fn server_up_can_enroll_and_serve_a_colocated_host() {
     .await
     .expect("co-located Host test timed out");
 }
+
+#[tokio::test]
+async fn live_host_join_rejects_a_host_started_with_relay_override() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    timeout(Duration::from_secs(60), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let mut fixture = CandidateFixture::new(sandbox.root.clone());
+        let temp = tempfile::tempdir().unwrap();
+        let tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let pin = tls.cert_sha256();
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            relay_http: None,
+            relay_https: Some(addr),
+            api_http: None,
+            api_https: Some(addr),
+            credentials: Some(tls),
+            publish_pin: true,
+            ..local_options(temp.path())
+        })
+        .await
+        .unwrap();
+        let origin = &ready.server_url;
+        let relay_url = &ready.relay_urls[0].url;
+        let admin = ready.admin_token.as_deref().unwrap();
+        let client = MakaServerClient::new(origin, TlsTrust::LeafSha256(pin)).unwrap();
+        let pin_hex = hex::encode(pin);
+        let executable = crate::maka_executable();
+        let command = || {
+            command_for_in(
+                &executable,
+                &sandbox.home,
+                &sandbox.workspace,
+                sandbox.directory.path(),
+            )
+        };
+
+        let mut serve = command();
+        serve
+            .args(["host", "serve", "--root"])
+            .arg(&sandbox.root)
+            .args([
+                "--relay",
+                relay_url,
+                "--relay-cert-sha256",
+                &pin_hex,
+                "--relay-only",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        let mut child = serve.spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let started: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(started["socketPath"].is_string(), "{started}");
+
+        let invite = client
+            .invite(admin, &invite_request(InviteRole::Host))
+            .await
+            .unwrap();
+        let mut join = command();
+        join.args([
+            "host",
+            "join",
+            origin,
+            "--token",
+            &invite.token,
+            "--cert-sha256",
+            &pin_hex,
+            "--root",
+        ])
+        .arg(&sandbox.root);
+        let result = join.output().await.unwrap();
+        assert!(
+            !result.status.success(),
+            "live join should fail when Host is started with --relay: stdout={} stderr={}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("controlled by the Host command line"),
+            "{stderr}"
+        );
+        assert!(
+            !sandbox.root.join("maka-server.json").exists(),
+            "rejected live join must not persist membership"
+        );
+        assert!(
+            client.directory(admin).await.unwrap().hosts.is_empty(),
+            "rejected live join must not enroll the Host or burn the invite"
+        );
+
+        stop(child).await;
+        server.shutdown().await.unwrap();
+        assert!(fixture.cleanup());
+        sandbox.directory.close().unwrap();
+        temp.close().unwrap();
+    })
+    .await
+    .expect("relay-override live join rejection test timed out");
+}
