@@ -130,19 +130,26 @@ impl MakaServerReadClient {
         .await
     }
 
+    /// Pass the previous page's non-null `nextCursor` to resume the transcript.
+    /// A history change expires the cursor (409). A message that exceeds an empty page returns 413.
     pub async fn mirror_transcript(
         &self,
         token: &str,
         root: &RegisteredRootId,
         session: &str,
+        cursor: Option<&Value>,
+        limit: Option<u32>,
     ) -> Result<Value, ServerReadError> {
         if matches!(session, "" | "." | "..") {
             return Err(ServerReadError::InvalidSessionId);
         }
-        Self::json(
-            self.get(token, &["mirror", "sessions", root.as_str(), session], [])?
-                .timeout(Duration::from_secs(60)),
-        )
+        let cursor = cursor.map(Value::to_string);
+        let limit = limit.map(|value| value.to_string());
+        Self::json(self.get(
+            token,
+            &["mirror", "sessions", root.as_str(), session],
+            [("cursor", cursor.as_deref()), ("limit", limit.as_deref())],
+        )?)
         .await
     }
 

@@ -17,13 +17,14 @@
  * under the License.
  */
 
+mod mirror_sync;
 pub(super) mod remote_access;
 
 use clap::Args;
 use maka_event_log::root::{ROOT_MARKER, RootNamespaces, RootOwner};
 use maka_host_runtime::{
     HostError,
-    application::host::{Host, LifecycleMode, Options, websocket::WebSocketListener},
+    application::host::{LifecycleMode, Options, websocket::WebSocketListener},
 };
 use maka_remote_pairing::RelayEndpoint;
 use maka_remote_transport::{Relay, host::HostPeerTransport};
@@ -31,7 +32,6 @@ use serde_json::json;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -299,7 +299,7 @@ async fn serve_product(
         };
         let registration = host.publish_registration(&endpoint.path, websocket_addr)?;
         println!("{ready}");
-        let result = listen_with_routing(endpoint, websocket, host.clone(), cancellation, routing).await;
+        let result = listen_with_routing(endpoint, websocket, &product, cancellation, routing).await;
         result.and(registration.remove().map_err(Into::into))
     }.await;
     let cleanup = product.shutdown().await;
@@ -329,14 +329,14 @@ fn pairing_notices(
 pub(super) async fn listen(
     endpoint: super::endpoint::LocalEndpoint,
     websocket: Option<WebSocketListener>,
-    host: Arc<Host>,
+    product: &crate::application::ProductHost,
     cancellation: CancellationToken,
 ) -> Result<(), HostError> {
-    let routing = BackgroundRouting::load(host.root_owner().canonical_path()).await;
+    let routing = BackgroundRouting::load(product.host.root_owner().canonical_path()).await;
     listen_with_routing(
         endpoint,
         websocket,
-        host,
+        product,
         cancellation,
         ReadyRouting::Background(routing),
     )
@@ -346,10 +346,11 @@ pub(super) async fn listen(
 async fn listen_with_routing(
     endpoint: super::endpoint::LocalEndpoint,
     websocket: Option<WebSocketListener>,
-    host: Arc<Host>,
+    product: &crate::application::ProductHost,
     cancellation: CancellationToken,
     routing: ReadyRouting,
 ) -> Result<(), HostError> {
+    let host = &product.host;
     let (sender, ingress) = HostPeerTransport::ingress();
     let commands = host.remote_access_commands()?;
     let serving = host.serve_with_peers(
@@ -358,7 +359,14 @@ async fn listen_with_routing(
         Some(ingress),
         cancellation.clone(),
     );
-    let managing = remote_access::supervise(&host, sender, commands, cancellation.clone(), routing);
+    let managing = remote_access::supervise(
+        product,
+        &endpoint.path,
+        sender,
+        commands,
+        cancellation.clone(),
+        routing,
+    );
     tokio::pin!(serving, managing);
     tokio::select! {
         result = &mut serving => {

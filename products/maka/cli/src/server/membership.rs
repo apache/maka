@@ -46,6 +46,8 @@ pub(crate) struct Membership {
     pub(crate) host_token: String,
     pub(crate) relay_urls: Vec<RelayEndpoint>,
     pub(crate) relay_auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) no_mirror: bool,
     trust: ServerTrust,
 }
 
@@ -63,12 +65,29 @@ impl Membership {
         MakaServerClient::new(&self.server_url, tls_trust(&self.trust))
     }
 
+    pub(crate) async fn disable_mirror_if_requested(&self) -> Result<(), HostError> {
+        use maka_remote_transport::maka_server::{MirrorPush, MirrorPushed};
+
+        if self.no_mirror {
+            let client = self.client()?;
+            let previous_cursor = client.mirror_sync(&self.host_token, None).await?.cursor;
+            let result = client
+                .mirror_push(&self.host_token, &MirrorPush::Disable { previous_cursor })
+                .await?;
+            if !matches!(result, MirrorPushed::Disabled) {
+                return Err("Maka Server did not disable the Host mirror".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn receipt(&self) -> JoinedServer {
         JoinedServer {
             root_id: self.root_id.clone(),
             peer_id: self.peer_id.clone(),
             server_url: self.server_url.clone(),
             relay_urls: self.relay_urls.clone(),
+            mirror_enabled: !self.no_mirror,
         }
     }
 
@@ -156,6 +175,7 @@ pub(super) async fn join(owner: RootOwner, request: JoinServer) -> Result<Joined
     let identity = identity(&owner).await?;
     let membership = enroll(&owner, &identity, request).await?;
     membership.persist(owner).await?;
+    membership.disable_mirror_if_requested().await?;
     Ok(membership.receipt())
 }
 
@@ -179,13 +199,14 @@ pub(crate) async fn enroll(
     let joined = client
         .join_host(&request.invite, identity, root_id.clone(), name)
         .await?;
-    let membership = Membership::from_enrollment(
+    let mut membership = Membership::from_enrollment(
         root_id,
         peer_id.try_into()?,
         client.server_url(),
         request.trust,
         joined,
     );
+    membership.no_mirror = request.no_mirror;
     membership.relays()?;
     Ok(membership)
 }
@@ -241,6 +262,7 @@ impl Membership {
             host_token: joined.host_token,
             relay_urls: joined.relay_urls,
             relay_auth_token: joined.directory.relay_auth_token,
+            no_mirror: false,
             trust,
         }
     }
