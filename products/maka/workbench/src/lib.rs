@@ -4464,6 +4464,127 @@ mod tests {
         let t_long = tui.screen().layout("text:23h 59m").unwrap().unwrap();
         assert!(!t_long.clipped && t_long.bounds.right().0 <= 640.0);
     }
+
+    #[test]
+    fn message_context_menu_copies_selection_across_chat_room_and_bot_replies() {
+        let mut app = headless_fixture(
+            "tests/fixtures/selection-context-copy.tsx",
+            Size::new(px(800.0), px(900.0)),
+            false,
+        );
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:User first second third fourth").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Agent bold mercury/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+
+        // Without a selection, Room right-click offers only Copy message and copies the full body.
+        app.right_click("text:/Room one two three/").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Copy selection]")
+                .unwrap()
+        );
+        app.press("role:menuitem[Copy message]").unwrap();
+        let room_full = app.screen().clipboard().unwrap_or("").to_owned();
+        assert!(
+            room_full.starts_with("Room one two three") && room_full.ends_with("nineteen twenty")
+        );
+
+        // Selecting part of a Room human plain message exposes Copy selection and copies only the excerpt.
+        app.drag(
+            "text:/Room one two three/",
+            nsh_core::geometry::point(px(-120.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Room one two three/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        assert!(app.screen().matches("role:menuitem[Copy message]").unwrap());
+        app.press("role:menuitem[Copy selection]").unwrap();
+        let room_plain_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert!(
+            !room_plain_sel.trim().is_empty()
+                && room_full.contains(&room_plain_sel)
+                && room_plain_sel.len() < room_full.len(),
+            "expected partial Room plain selection, got {room_plain_sel:?}"
+        );
+
+        // Selecting part of a Room agent Markdown message exposes Copy selection and copies only the excerpt.
+        app.drag(
+            "text:/Agent bold mercury/",
+            nsh_core::geometry::point(px(-120.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Agent bold mercury/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        app.press("role:menuitem[Copy selection]").unwrap();
+        let room_md_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert!(
+            !room_md_sel.trim().is_empty()
+                && !room_md_sel.starts_with("Agent **bold**")
+                && room_md_sel.len() < 80,
+            "expected partial Room Markdown selection, got {room_md_sel:?}"
+        );
+
+        // BotReply exposes separate Copy selection (excerpt) and Copy message (full text) items.
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::geometry::point(px(-120.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        assert!(app.screen().matches("role:menuitem[Copy message]").unwrap());
+        app.press("role:menuitem[Copy selection]").unwrap();
+        let bot_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert!(
+            !bot_sel.trim().is_empty() && !bot_sel.starts_with("Bot apple") && bot_sel.len() < 80,
+            "expected partial BotReply selection, got {bot_sel:?}"
+        );
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.press("role:menuitem[Copy message]").unwrap();
+        let bot_full = app.screen().clipboard().unwrap_or("").to_owned();
+        assert!(bot_full.starts_with("Bot apple banana") && bot_full.ends_with("tangerine"));
+
+        // Standard MessageRow (assistant Markdown and user plain) keeps Copy selection working.
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::geometry::point(px(-120.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        app.press("role:menuitem[Copy selection]").unwrap();
+        let assistant_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert!(
+            !assistant_sel.trim().is_empty()
+                && !assistant_sel.starts_with("Alpha beta")
+                && assistant_sel.len() < 80,
+            "expected partial assistant selection, got {assistant_sel:?}"
+        );
+
+        app.drag(
+            "text:User first second third fourth",
+            nsh_core::geometry::point(px(-80.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:User first second third fourth")
+            .unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        app.press("role:menuitem[Copy selection]").unwrap();
+        let user_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert!(
+            !user_sel.trim().is_empty()
+                && "User first second third fourth".contains(&user_sel)
+                && user_sel.len() < "User first second third fourth".len(),
+            "expected partial user selection, got {user_sel:?}"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -35,7 +35,15 @@ import { Icon } from './Icon';
 export { BotWorking } from './BotWorking';
 import { splitSpecMarkdown } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
-import { C, chatBodyTextStyle, captionTextStyle } from './ui';
+import { createMessageSelection } from './messageSelection';
+import {
+  C,
+  captionTextStyle,
+  chatBodyTextStyle,
+  floatingStyle,
+  menuRowHoverStyle,
+  menuRowStyle,
+} from './ui';
 
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
 export function BotReply(props: {
@@ -77,9 +85,11 @@ export function BotReply(props: {
                 </If>
                 <Each of={segments()} key={(seg) => seg.key}>
                   {(seg) => {
-                    const selected = signal('');
-                    const menuText = signal('');
-                    let menuOpen = false;
+                    const selection = createMessageSelection();
+                    const copySelection = () => {
+                      const passage = selection.current();
+                      return passage ? () => void Clipboard.writeText(passage) : null;
+                    };
                     const initialSeg = seg();
                     const toc =
                       initialSeg.kind === 'markdown'
@@ -94,10 +104,10 @@ export function BotReply(props: {
                         when={seg().kind === 'spec'}
                         else={
                           <ContextMenu
-                            onOpenChange={({ open }) => {
-                              menuOpen = open;
-                              if (open) menuText.set(selected());
-                            }}
+                            offset={4}
+                            margin={8}
+                            popupStyle={floatingStyle()}
+                            onOpenChange={({ open }) => selection.holdForMenu(open)}
                             trigger={
                               <TextView
                                 ref={toc ? (node) => toc.onRef(node) : undefined}
@@ -132,9 +142,7 @@ export function BotReply(props: {
                                     : undefined;
                                 })()}
                                 selectable
-                                onSelectionChange={({ text }) => {
-                                  if (!menuOpen) selected.set(text);
-                                }}
+                                onSelectionChange={({ text }) => selection.set(text, 'markdown')}
                                 contentStyle={{ rowGap: 16 }}
                                 options={{ preserveLineBreaks: true }}
                                 labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
@@ -181,16 +189,44 @@ export function BotReply(props: {
                               />
                             }
                           >
+                            <If when={copySelection() !== null}>
+                              <MenuItem
+                                accessibilityLabel={tr('Copy selection')}
+                                onSelect={() => copySelection()?.()}
+                                style={{ ...menuRowStyle(), minWidth: 160 }}
+                                hoverStyle={menuRowHoverStyle()}
+                                focusStyle={menuRowHoverStyle()}
+                              >
+                                <Text style={{ ...captionTextStyle, color: C.text }}>
+                                  {tr('Copy selection')}
+                                </Text>
+                              </MenuItem>
+                            </If>
                             <MenuItem
-                              onSelect={() =>
-                                void Clipboard.writeText(menuText() || message().text)
-                              }
+                              accessibilityLabel={tr('Copy message')}
+                              onSelect={() => void Clipboard.writeText(message().text)}
+                              style={{ ...menuRowStyle(), minWidth: 160 }}
+                              hoverStyle={menuRowHoverStyle()}
+                              focusStyle={menuRowHoverStyle()}
                             >
-                              <Text>{tr('Copy message')}</Text>
+                              <Text style={{ ...captionTextStyle, color: C.text }}>
+                                {tr('Copy message')}
+                              </Text>
                             </MenuItem>
-                            <If when={!!props.quote && !!menuText().trim()}>
-                              <MenuItem onSelect={() => props.quote?.(message(), menuText())}>
-                                <Text>{tr('Quote selection')}</Text>
+                            <If when={!!props.quote && !!selection.current()?.trim()}>
+                              <MenuItem
+                                accessibilityLabel={tr('Quote selection')}
+                                onSelect={() => {
+                                  const passage = selection.current();
+                                  if (passage) props.quote?.(message(), passage);
+                                }}
+                                style={{ ...menuRowStyle(), minWidth: 160 }}
+                                hoverStyle={menuRowHoverStyle()}
+                                focusStyle={menuRowHoverStyle()}
+                              >
+                                <Text style={{ ...captionTextStyle, color: C.text }}>
+                                  {tr('Quote selection')}
+                                </Text>
                               </MenuItem>
                             </If>
                           </ContextMenu>
