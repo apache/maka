@@ -17,13 +17,15 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, effect, platform, signal, Text, View } from 'nsh';
+import { cleanup, effect, platform, signal, Text, View } from 'nsh';
 import { Button, ContextMenu, Input, MenuItem } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import { HistoryAttachments } from './Attachments';
 import { Icon } from './Icon';
 import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownBody } from './MarkdownBody';
+import { reportClipboardError, writeClipboardText } from './MessageCopy';
+import { createMessageSelection } from './messageSelection';
 import { RoomDeliveryStrip } from './RoomPanels';
 import {
   defaultDoubleClickReaction,
@@ -103,6 +105,7 @@ export function RoomMessageRow(props: {
 }) {
   const pickerOpen = signal(false);
   const editComposing = signal(false);
+  const selection = createMessageSelection();
   const highlight = createJumpHighlightValue();
   const enterStyle = useLiveMessageStyle(props.isLive());
   let lastHighlightTick = 0;
@@ -126,6 +129,10 @@ export function RoomMessageRow(props: {
   const isHuman = () => props.message().author.kind === 'human';
   const isDeleted = () => Boolean(props.message().deletedAt);
   const authorId = () => roomAuthorSession(props.message());
+
+  effect(() => {
+    if (isDeleted() || props.isEditing()) selection.clear();
+  });
   const isInspected = () => Boolean(authorId() && props.inspecting() === authorId());
 
   const handleDoubleClick = (event: { clickCount?: number }) => {
@@ -214,8 +221,13 @@ export function RoomMessageRow(props: {
           offset={4}
           margin={8}
           popupStyle={floatingStyle()}
+          onOpenChange={({ open }) => selection.holdForMenu(open)}
           trigger={
-            <View selectable>
+            <View
+              ref={(node) => selection.bindArea('body', node)}
+              selectable
+              onSelectionChange={(event) => selection.set(event.text, 'body')}
+            >
               <If
                 when={isHuman() && !roomTextNeedsMarkdown(props.message().content.text)}
                 else={
@@ -260,6 +272,16 @@ export function RoomMessageRow(props: {
     </>
   );
 
+  const copyText = (text: string) =>
+    void writeClipboardText(text).catch((reason) =>
+      props.onError ? props.onError(reason) : reportClipboardError(reason),
+    );
+
+  const copySelection = () => {
+    const passage = selection.current();
+    return passage ? () => copyText(passage) : null;
+  };
+
   const contextMenuContent = () => (
     <>
       <If when={!isDeleted()}>
@@ -299,6 +321,17 @@ export function RoomMessageRow(props: {
           </Each>
         </View>
       </If>
+      <If when={!isDeleted() && copySelection() !== null}>
+        <MenuItem
+          accessibilityLabel={tr('Copy selection')}
+          onSelect={() => copySelection()?.()}
+          style={{ ...menuRowStyle(), minWidth: 168 }}
+          hoverStyle={menuRowHoverStyle()}
+          focusStyle={menuRowHoverStyle()}
+        >
+          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Copy selection')}</Text>
+        </MenuItem>
+      </If>
       <MenuItem
         accessibilityLabel={tr('Reply to message')}
         onSelect={() => props.onReply(props.message())}
@@ -323,11 +356,7 @@ export function RoomMessageRow(props: {
         <If when={Boolean(props.message().content.text)}>
           <MenuItem
             accessibilityLabel={tr('Copy message')}
-            onSelect={() =>
-              void Clipboard.writeText(props.message().content.text).catch((reason) =>
-                props.onError?.(reason),
-              )
-            }
+            onSelect={() => copyText(props.message().content.text)}
             style={{ ...menuRowStyle(), minWidth: 168 }}
             hoverStyle={menuRowHoverStyle()}
             focusStyle={menuRowHoverStyle()}
@@ -384,6 +413,7 @@ export function RoomMessageRow(props: {
         offset={4}
         margin={8}
         popupStyle={floatingStyle()}
+        onOpenChange={({ open }) => selection.holdForMenu(open)}
         trigger={
           <View
             class="group"
