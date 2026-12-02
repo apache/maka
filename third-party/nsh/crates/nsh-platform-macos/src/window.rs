@@ -841,6 +841,14 @@ fn id_of(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
         .map(|(id, _)| *id)
 }
 
+pub(crate) fn awaiting_first_frame(surface: &Surface, window: &NSWindow) -> bool {
+    surface.windows.try_borrow().is_ok_and(|windows| {
+        windows
+            .values()
+            .any(|w| &*w.window == window && matches!(w.showing.get(), Showing::Waiting(_)))
+    })
+}
+
 /// The window of root view `root` as a root node id.
 fn window_id(surface: &Surface, root: &NshView) -> NodeId {
     if root.ns() == surface.root.ns() {
@@ -1759,7 +1767,7 @@ fn opening_position(
 
 /// A batch was applied: the windows waiting for their first frame show
 /// once one laid out at their size is in.
-pub(crate) fn batch_applied(surface: &Surface) {
+pub(crate) fn batch_applied(surface: &Rc<Surface>) {
     crate::box_none::batch_applied(surface);
     let ready: Vec<NodeId> = {
         let Ok(windows) = surface.windows.try_borrow() else {
@@ -1806,7 +1814,7 @@ pub(crate) fn laid_out(surface: &Surface, id: NodeId, size: Size<Points>) {
 
 /// Window `id` has its first frame (or waited long enough): it shows, in
 /// the mode it opens in.
-fn first_frame(surface: &Surface, id: NodeId) {
+fn first_frame(surface: &Rc<Surface>, id: NodeId) {
     let Some((window, activate, focus)) = surface.windows.try_borrow().ok().and_then(|windows| {
         let w = windows.get(&id)?;
         if w.showing.get() == Showing::Done {
@@ -1827,6 +1835,8 @@ fn first_frame(surface: &Surface, id: NodeId) {
     // The root has held the keyboard since the window was made (a field
     // the app focused meanwhile keeps it).
     order_front(surface, id, &window, activate, key, focus);
+    // A mounted NSTextField can report focus before AppKit can install its editor.
+    crate::text_input::end_batch(surface);
     with_watch(surface, id, |watch| {
         crate::window_state::shown(watch, &window)
     });
