@@ -438,7 +438,7 @@ impl MakaServer {
             )
             .await?;
         let request = client::host_join_request(&invite.token, identity, root_id, name)?;
-        Ok(self.api.join_host(&invite.token, request).await?)
+        Ok(self.api.join_local_host(&invite.token, request).await?)
     }
 
     pub async fn join(&mut self) -> Result<()> {

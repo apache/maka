@@ -2307,7 +2307,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     // Stage 1: Cold startup & in-place schema/data migrations.
     let maka_server = if let Some(fixture) = &manifest.maka_server {
         let (server, client, config_revision) =
-            maka_server_compat::reopen(capsule_dir, &dirs, fixture).await;
+            maka_server_compat::reopen(bin, capsule_dir, &dirs, fixture).await;
         Some((server, client, fixture, config_revision))
     } else {
         None

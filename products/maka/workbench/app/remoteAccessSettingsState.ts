@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Clipboard, platform, signal } from 'nsh';
+import { Clipboard, openUrl, platform, signal } from 'nsh';
 import { host } from 'maka/host';
 import { tr } from './locale';
 import { pairingQr } from './pairingQr';
@@ -53,11 +53,44 @@ type RelayDraft = {
   token: string;
 };
 type Draft = { enabled: boolean; relayOnly: boolean; relays: RelayDraft[] };
+type BuiltinServerBindMode = 'localOnly' | 'network';
+type BuiltinServerConfig = {
+  enabled: boolean;
+  apiPort: number;
+  relayPort: number;
+  bindMode: BuiltinServerBindMode;
+  advertiseHost: string | null;
+  allowInsecureHttp: boolean;
+};
+type BuiltinServerBlockedReason = 'externalServer' | 'invalidMembership' | 'cliOverride';
+type BuiltinServerStatus = {
+  config: BuiltinServerConfig;
+  state: 'stopped' | 'running' | 'error';
+  webUrl: string | null;
+  serverUrl: string | null;
+  certSha256: string | null;
+  adminToken: string | null;
+  error: string | null;
+  blockedReason: BuiltinServerBlockedReason | null;
+};
+type BuiltinServerDraft = {
+  enabled: boolean;
+  apiPort: string;
+  relayPort: string;
+  bindMode: BuiltinServerBindMode;
+  advertiseHost: string;
+  allowInsecureHttp: boolean;
+};
 
 export function createRemoteAccessSettings() {
   const status = signal<Status | null>(null);
   const devices = signal<Device[]>([]);
   const draft = signal<Draft | null>(null);
+  const builtinStatus = signal<BuiltinServerStatus | null>(null);
+  const builtinDraft = signal<BuiltinServerDraft | null>(null);
+  const builtinDirty = signal(false);
+  const builtinBusy = signal(false);
+  const builtinError = signal('');
   const pairing = signal<Pairing>({ kind: 'idle' });
   const activeInvite = () => {
     const value = pairing();
@@ -105,6 +138,23 @@ export function createRemoteAccessSettings() {
       caDerPath: relay.caDerPath ?? '',
     })),
   });
+  const fromBuiltinConfig = (config: BuiltinServerConfig): BuiltinServerDraft => ({
+    enabled: config.enabled,
+    apiPort: String(config.apiPort),
+    relayPort: String(config.relayPort),
+    bindMode: config.bindMode,
+    advertiseHost: config.advertiseHost ?? '',
+    allowInsecureHttp: config.allowInsecureHttp,
+  });
+  const resetBuiltin = (config: BuiltinServerConfig) => {
+    builtinDraft.set(fromBuiltinConfig(config));
+    builtinDirty.set(false);
+  };
+  const setBuiltinDraft = (next: BuiltinServerDraft) => {
+    builtinDraft.set(next);
+    builtinDirty.set(true);
+    builtinError.set('');
+  };
   const reset = (config: Config) => {
     draft.set(fromConfig(config));
     dirty.set(false);
@@ -113,7 +163,15 @@ export function createRemoteAccessSettings() {
     confirming.set(null);
     actionError.set('');
   };
-  const discarding = createSettingsDiscard(dirty, () => reset(status()!.config));
+  const anyDirty = () => dirty() || builtinDirty();
+  const anyBusy = () => busy() || builtinBusy();
+  const discardAll = () => {
+    if (dirty() && status()) reset(status()!.config);
+    if (builtinDirty() && builtinStatus()) resetBuiltin(builtinStatus()!.config);
+    actionError.set('');
+    builtinError.set('');
+  };
+  const discarding = createSettingsDiscard(anyDirty, discardAll);
   const setDraft = (value: Draft) => {
     draft.set(value);
     dirty.set(true);
@@ -126,14 +184,25 @@ export function createRemoteAccessSettings() {
     const inviteId = activeInvite()?.inviteId;
     const current = () => run === generation && id === observation;
     try {
-      const [next, peers] = await Promise.all([
+      const [next, peers, builtin] = await Promise.all([
         host.remoteAccessStatus(inviteId ?? null),
         host.listPairedDevices(),
+        typeof host.builtinServerStatus === 'function'
+          ? host.builtinServerStatus().catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (!current()) return;
       const live = next as Status;
       const previous = status()?.config;
       if (!dirty() && JSON.stringify(previous) !== JSON.stringify(live.config)) reset(live.config);
+      if (builtin) {
+        const liveBuiltin = builtin as BuiltinServerStatus;
+        const prevBuiltin = builtinStatus()?.config;
+        if (!builtinDirty() && JSON.stringify(prevBuiltin) !== JSON.stringify(liveBuiltin.config)) {
+          resetBuiltin(liveBuiltin.config);
+        }
+        builtinStatus.set(liveBuiltin);
+      }
       updateClock();
       if (inviteId && activeInvite()?.inviteId === inviteId) {
         if (live.inviteState === 'expired') pairing.set({ kind: 'expired' });
@@ -180,6 +249,50 @@ export function createRemoteAccessSettings() {
   };
   const relayAuth = (relay: RelayDraft) =>
     relay.auth === 'clear' && !hasSavedToken(relay) ? 'keep' : relay.auth;
+  const saveBuiltinInternal = () => {
+    const currentDraft = builtinDraft();
+    if (!currentDraft || builtinBusy()) return;
+    const validPort = (raw: string) =>
+      /^\d+$/.test(raw.trim()) && Number(raw) >= 1 && Number(raw) <= 65535;
+    if (!validPort(currentDraft.apiPort) || !validPort(currentDraft.relayPort)) {
+      builtinError.set(tr('Enter a port from 1 to 65535.'));
+      return;
+    }
+    const apiPort = Number(currentDraft.apiPort);
+    const relayPort = Number(currentDraft.relayPort);
+    if (apiPort === relayPort) {
+      builtinError.set(tr('Web & API port and Relay port must be different.'));
+      return;
+    }
+    const run = generation;
+    builtinBusy.set(true);
+    builtinError.set('');
+    void host
+      .updateBuiltinServer({
+        enabled: currentDraft.enabled,
+        apiPort,
+        relayPort,
+        bindMode: currentDraft.bindMode,
+        advertiseHost: currentDraft.advertiseHost.trim() || null,
+        allowInsecureHttp: currentDraft.allowInsecureHttp,
+      })
+      .then((updated) => {
+        if (run !== generation) return;
+        const nextStatus = updated as BuiltinServerStatus;
+        builtinStatus.set(nextStatus);
+        resetBuiltin(nextStatus.config);
+        void load(generation);
+      })
+      .catch((error) => {
+        if (run !== generation) return;
+        builtinError.set(String(error));
+        // Always refresh live status on failure so UI reflects real Host state.
+        void load(generation);
+      })
+      .finally(() => {
+        if (run === generation) builtinBusy.set(false);
+      });
+  };
   const canPair = () =>
     !loadError() && status()?.status === 'connected' && !!status()?.connectedRelays.length;
   const apply = async ({ enabled, relayOnly, relays }: Draft) => {
@@ -207,11 +320,18 @@ export function createRemoteAccessSettings() {
     status,
     devices,
     draft,
+    builtinStatus,
+    builtinDraft,
+    builtinDirty,
+    builtinBusy,
+    builtinError,
     pairing,
     activeInvite,
     confirming,
     busy,
     dirty,
+    anyDirty,
+    anyBusy,
     loadError,
     actionError,
     copied,
@@ -246,6 +366,11 @@ export function createRemoteAccessSettings() {
       busy.set(false);
       status.set(null);
       draft.set(null);
+      builtinStatus.set(null);
+      builtinDraft.set(null);
+      builtinDirty.set(false);
+      builtinBusy.set(false);
+      builtinError.set('');
       devices.set([]);
       confirming.set(null);
       pairing.set({ kind: 'idle' });
@@ -256,10 +381,7 @@ export function createRemoteAccessSettings() {
       discarding.clear();
     },
     refresh: () => load(generation),
-    discard() {
-      reset(status()!.config);
-      actionError.set('');
-    },
+    discard: discardAll,
     cancelRevoke,
     confirmRevoke(device: Device) {
       actionError.set('');
@@ -307,17 +429,23 @@ export function createRemoteAccessSettings() {
       const value = draft()!;
       setDraft({ ...value, relays: value.relays.filter((relay) => relay.id !== id) });
     },
-    save: () =>
-      void perform(async (current) => {
-        const next = draft()!;
-        const config = await apply(
-          next.enabled ? next : { ...fromConfig(status()!.config), enabled: false },
-        );
-        if (!current()) return;
-        pairing.set({ kind: 'idle' });
-        reset(config);
-        await load(generation);
-      }),
+    save: () => {
+      if (dirty() && !status()?.cliOverride) {
+        void perform(async (current) => {
+          const next = draft()!;
+          const config = await apply(
+            next.enabled ? next : { ...fromConfig(status()!.config), enabled: false },
+          );
+          if (!current()) return;
+          pairing.set({ kind: 'idle' });
+          reset(config);
+          await load(generation);
+        });
+      }
+      if (builtinDirty() && !builtinStatus()?.blockedReason) {
+        saveBuiltinInternal();
+      }
+    },
     retry: () =>
       void perform(async (current) => {
         await apply(fromConfig(status()!.config));
@@ -346,6 +474,42 @@ export function createRemoteAccessSettings() {
         confirming.set(null);
         await load(generation);
       }),
+    setBuiltinEnabled(enabled: boolean) {
+      const current = builtinDraft();
+      if (current) setBuiltinDraft({ ...current, enabled });
+    },
+    setBuiltinBindMode(bindMode: BuiltinServerBindMode) {
+      const current = builtinDraft();
+      if (current) setBuiltinDraft({ ...current, bindMode });
+    },
+    setBuiltinApiPort(apiPort: string) {
+      const current = builtinDraft();
+      if (current) setBuiltinDraft({ ...current, apiPort });
+    },
+    setBuiltinRelayPort(relayPort: string) {
+      const current = builtinDraft();
+      if (current) setBuiltinDraft({ ...current, relayPort });
+    },
+    setBuiltinAdvertiseHost(advertiseHost: string) {
+      const current = builtinDraft();
+      if (current) setBuiltinDraft({ ...current, advertiseHost });
+    },
+    setBuiltinAllowInsecureHttp(allowInsecureHttp: boolean) {
+      const current = builtinDraft();
+      if (current) setBuiltinDraft({ ...current, allowInsecureHttp });
+    },
+    discardBuiltin() {
+      const saved = builtinStatus()?.config;
+      if (saved) resetBuiltin(saved);
+      builtinError.set('');
+    },
+    saveBuiltin: () => saveBuiltinInternal(),
+    openBuiltinWebUrl() {
+      const url = builtinStatus()?.webUrl;
+      if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
+        void openUrl(url).catch((error) => builtinError.set(String(error)));
+      }
+    },
     async copy(key: string, value: string) {
       const run = generation;
       const request = ++copyRequest;

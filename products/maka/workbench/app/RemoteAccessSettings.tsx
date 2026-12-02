@@ -106,15 +106,20 @@ function RemoteAccessForm({ owner }: Props) {
       }
     >
       <SettingsBody
-        footerShown={owner.dirty()}
+        footerShown={owner.anyDirty()}
         footer={
           <SettingsFormFooter
             section={tr('Remote Access')}
             discard={owner.discard}
             saveLabel={tr('Save')}
             save={owner.save}
-            canSave={!disabled()}
-            busy={owner.busy()}
+            canSave={
+              !owner.anyBusy() &&
+              !owner.loadError() &&
+              ((owner.dirty() && !live().cliOverride) ||
+                (owner.builtinDirty() && !owner.builtinStatus()?.blockedReason))
+            }
+            busy={owner.anyBusy()}
           />
         }
       >
@@ -185,13 +190,16 @@ function RemoteAccessForm({ owner }: Props) {
             </SettingsAnchor>
           </SettingsSection>
         </SettingsAnchor>
+        <BuiltinServerSection owner={owner} />
         <SettingsAnchor id="configuration">
           <SettingsSection
             title={tr('Configuration')}
             note={
-              live().cliOverride
-                ? tr('Relay settings are controlled by Host launch flags.')
-                : undefined
+              owner.builtinStatus()?.state === 'running'
+                ? tr('Relay settings are managed by the built-in Maka Server.')
+                : live().cliOverride
+                  ? tr('Relay settings are controlled by Host launch flags.')
+                  : undefined
             }
           >
             <SettingsAnchor
@@ -360,6 +368,198 @@ function RemoteAccessForm({ owner }: Props) {
           </SettingsSection>
         </SettingsAnchor>
       </SettingsBody>
+    </If>
+  );
+}
+
+function BuiltinServerSection({ owner }: Props) {
+  const live = () => owner.builtinStatus();
+  const form = () => owner.builtinDraft();
+  const blocked = () => Boolean(live()?.blockedReason);
+  const disabled = () => owner.builtinBusy() || blocked();
+  const blockedNote = () => {
+    switch (live()?.blockedReason) {
+      case 'externalServer':
+        return tr('This computer is already joined to an external Maka Server.');
+      case 'invalidMembership':
+        return tr('Could not read Maka Server membership.');
+      case 'cliOverride':
+        return tr('Relay settings are controlled by Host launch flags.');
+      default:
+        return undefined;
+    }
+  };
+  const stateLabel = () => {
+    switch (live()?.state) {
+      case 'running':
+        return tr('Running');
+      case 'error':
+        return tr('Error');
+      default:
+        return tr('Off');
+    }
+  };
+  const validPort = (raw: string) =>
+    /^\d+$/.test(raw.trim()) && Number(raw) >= 1 && Number(raw) <= 65535;
+  const samePort = () => {
+    const f = form();
+    return (
+      !!f &&
+      validPort(f.apiPort) &&
+      validPort(f.relayPort) &&
+      Number(f.apiPort) === Number(f.relayPort)
+    );
+  };
+  return (
+    <If when={live() && form()}>
+      <SettingsAnchor id="maka-server">
+        <SettingsSection
+          title={tr('Maka Server')}
+          note={
+            blockedNote() ??
+            tr(
+              'Run a Maka Server inside this Desktop app so browsers and phones can connect directly without a CLI. It stops and updates together with Maka Desktop.',
+            )
+          }
+          noteWarns={live()?.blockedReason === 'invalidMembership'}
+        >
+          <SettingsRow
+            label={tr('Server status')}
+            trailing={
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  fontWeight: fontWeights.medium,
+                  color:
+                    live()!.state === 'running'
+                      ? C.success
+                      : live()!.state === 'error'
+                        ? C.danger
+                        : C.muted,
+                }}
+              >
+                {stateLabel()}
+              </Text>
+            }
+          />
+          <SettingsAnchor id="expose-maka-server">
+            <SettingsSwitch
+              label={tr('Expose this computer as a Maka Server')}
+              checked={form()!.enabled}
+              disabled={disabled()}
+              onPress={() => owner.setBuiltinEnabled(!form()!.enabled)}
+            />
+          </SettingsAnchor>
+          <If when={form()!.enabled}>
+            <SettingsSelect
+              label={tr('Network access')}
+              value={form()!.bindMode}
+              disabled={disabled()}
+              choices={[
+                { value: 'localOnly', title: tr('This computer only (127.0.0.1)') },
+                { value: 'network', title: tr('Local network / VPN (0.0.0.0)') },
+              ]}
+              change={(value) => owner.setBuiltinBindMode(value as 'localOnly' | 'network')}
+            />
+            <SettingsInput
+              label={tr('Web & API port')}
+              placeholder="3341"
+              value={form()!.apiPort}
+              disabled={disabled()}
+              error={
+                !validPort(form()!.apiPort)
+                  ? tr('Enter a port from 1 to 65535.')
+                  : samePort()
+                    ? tr('Web & API port and Relay port must be different.')
+                    : undefined
+              }
+              change={owner.setBuiltinApiPort}
+            />
+            <SettingsInput
+              label={tr('Relay port')}
+              placeholder="3340"
+              value={form()!.relayPort}
+              disabled={disabled()}
+              error={
+                !validPort(form()!.relayPort)
+                  ? tr('Enter a port from 1 to 65535.')
+                  : samePort()
+                    ? tr('Web & API port and Relay port must be different.')
+                    : undefined
+              }
+              change={owner.setBuiltinRelayPort}
+            />
+            <If when={form()!.bindMode === 'network'}>
+              <SettingsInput
+                label={tr('Advertise host')}
+                placeholder={tr('Auto-detect LAN IP')}
+                value={form()!.advertiseHost}
+                disabled={disabled()}
+                change={owner.setBuiltinAdvertiseHost}
+              />
+              <SettingsSwitch
+                label={tr('Allow plain HTTP on non-loopback network')}
+                description={tr(
+                  'Off uses automatic HTTPS with a self-signed certificate. Enable only on encrypted private networks such as Tailscale or WireGuard.',
+                )}
+                checked={form()!.allowInsecureHttp}
+                disabled={disabled()}
+                onPress={() => owner.setBuiltinAllowInsecureHttp(!form()!.allowInsecureHttp)}
+              />
+            </If>
+          </If>
+          <If when={owner.builtinError() || live()!.error}>
+            <SettingsRow
+              label={tr('Error')}
+              description={owner.builtinError() || live()!.error || undefined}
+              tone="danger"
+            />
+          </If>
+          <If when={live()!.state === 'running' && live()!.webUrl}>
+            <SettingsRow
+              label={tr('Web console')}
+              detail={<Text style={{ ...peerIdStyle, color: C.muted }}>{live()!.webUrl!}</Text>}
+              trailing={
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <SettingsButton label={tr('Open')} onPress={owner.openBuiltinWebUrl} />
+                  <SettingsButton
+                    label={owner.copied() === 'webUrl' ? tr('Copied') : tr('Copy')}
+                    onPress={() => void owner.copy('webUrl', live()!.webUrl!)}
+                  />
+                </View>
+              }
+            />
+          </If>
+          <If when={live()!.state === 'running' && live()!.adminToken}>
+            <SettingsRow
+              label={tr('Admin token')}
+              detail={<Text style={{ ...peerIdStyle, color: C.muted }}>••••••••••••••••</Text>}
+              trailing={
+                <SettingsButton
+                  label={owner.copied() === 'adminToken' ? tr('Copied') : tr('Copy')}
+                  onPress={() => void owner.copy('adminToken', live()!.adminToken!)}
+                />
+              }
+            />
+          </If>
+          <If when={live()!.state === 'running' && live()!.certSha256}>
+            <SettingsRow
+              label={tr('TLS fingerprint')}
+              detail={
+                <Text style={{ ...peerIdStyle, color: C.muted }}>
+                  {shortPeerId(live()!.certSha256!)}
+                </Text>
+              }
+              trailing={
+                <SettingsButton
+                  label={owner.copied() === 'certSha256' ? tr('Copied') : tr('Copy')}
+                  onPress={() => void owner.copy('certSha256', live()!.certSha256!)}
+                />
+              }
+            />
+          </If>
+        </SettingsSection>
+      </SettingsAnchor>
     </If>
   );
 }

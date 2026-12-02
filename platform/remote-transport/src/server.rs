@@ -36,6 +36,189 @@ pub struct RelayTls {
     key: PrivateKeyDer<'static>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredSelfSigned {
+    sans: Vec<String>,
+    cert_der: String,
+    key_der: String,
+}
+
+enum CommitNoclobberError {
+    AlreadyExists {
+        path: std::path::PathBuf,
+        sans: Vec<String>,
+    },
+    Other(Box<dyn std::error::Error + Send + Sync>),
+}
+
+enum LoadStoredError {
+    SanMismatch(Vec<u8>),
+    Fatal(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl From<LoadStoredError> for Box<dyn std::error::Error + Send + Sync> {
+    fn from(value: LoadStoredError) -> Self {
+        match value {
+            LoadStoredError::SanMismatch(_) => {
+                "the requested TLS SANs differ from server-tls.json".into()
+            }
+            LoadStoredError::Fatal(error) => error,
+        }
+    }
+}
+
+/// Error returned by `StagedTlsCommit::commit`.
+#[derive(Debug)]
+pub struct CommitTlsError {
+    pub error: Box<dyn std::error::Error + Send + Sync>,
+    /// True when `server-tls.json` was replaced with the candidate certificate and
+    /// restoring the previous on-disk identity also failed. Callers must NOT mint
+    /// a new replacement certificate or report a restored running identity.
+    pub identity_dirty: bool,
+}
+
+impl std::fmt::Display for CommitTlsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for CommitTlsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error.as_ref())
+    }
+}
+
+/// A newly generated or rotated self-signed TLS identity staged in memory.
+/// Dropping it leaves any previously persisted `server-tls.json` untouched;
+/// if directory sync fails after replacing the file during `commit`, any
+/// previous on-disk bytes are restored before returning the error.
+pub struct StagedTlsCommit {
+    state_dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+    sans: Vec<String>,
+    payload: Vec<u8>,
+    previous_bytes: Option<Vec<u8>>,
+}
+
+impl StagedTlsCommit {
+    fn write_tempfile(
+        state_dir: &std::path::Path,
+        payload: &[u8],
+    ) -> Result<tempfile::NamedTempFile> {
+        use std::io::Write;
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::PermissionsExt;
+            let private = std::fs::Permissions::from_mode(0o600);
+            let file = tempfile::Builder::new()
+                .permissions(private.clone())
+                .tempfile_in(state_dir)?;
+            file.as_file().set_permissions(private)?;
+            file
+        };
+        #[cfg(not(unix))]
+        let mut file = tempfile::NamedTempFile::new_in(state_dir)?;
+        file.write_all(payload)?;
+        file.as_file().sync_all()?;
+        Ok(file)
+    }
+
+    /// Atomically replace `server-tls.json` on disk after bind and config persistence succeed.
+    pub async fn commit(self) -> std::result::Result<(), CommitTlsError> {
+        self.commit_with_dir_sync(|state_dir| {
+            #[cfg(unix)]
+            std::fs::File::open(state_dir)?.sync_all()?;
+            #[cfg(not(unix))]
+            let _ = state_dir;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn commit_with_dir_sync<F>(
+        self,
+        mut sync_dir: F,
+    ) -> std::result::Result<(), CommitTlsError>
+    where
+        F: FnMut(&std::path::Path) -> std::io::Result<()> + Send + 'static,
+    {
+        tokio::task::spawn_blocking(move || {
+            let file = Self::write_tempfile(&self.state_dir, &self.payload).map_err(|error| {
+                CommitTlsError {
+                    error,
+                    identity_dirty: false,
+                }
+            })?;
+            file.persist(&self.path).map_err(|error| CommitTlsError {
+                error: error.error.into(),
+                identity_dirty: false,
+            })?;
+            if let Err(sync_err) = sync_dir(&self.state_dir) {
+                // Attempt to restore previous cert/key bytes and verify full durability before
+                // telling the caller it is safe to roll back to the previous TLS pin.
+                if let Some(previous) = &self.previous_bytes {
+                    let restore_result: Result<()> = (|| {
+                        let restore = Self::write_tempfile(&self.state_dir, previous)?;
+                        restore.persist(&self.path).map_err(|error| error.error)?;
+                        sync_dir(&self.state_dir)?;
+                        Ok(())
+                    })();
+                    return match restore_result {
+                        Ok(()) => Err(CommitTlsError {
+                            error: sync_err.into(),
+                            identity_dirty: false,
+                        }),
+                        Err(restore_err) => Err(CommitTlsError {
+                            error: format!(
+                                "failed to sync directory after replacing TLS identity ({sync_err}); restoring previous TLS identity also failed ({restore_err})"
+                            )
+                            .into(),
+                            identity_dirty: true,
+                        }),
+                    };
+                }
+                return Err(CommitTlsError {
+                    error: sync_err.into(),
+                    identity_dirty: true,
+                });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| CommitTlsError {
+            error: error.into(),
+            identity_dirty: true,
+        })?
+    }
+
+    async fn commit_noclobber(self) -> std::result::Result<(), CommitNoclobberError> {
+        tokio::task::spawn_blocking(move || {
+            let file = Self::write_tempfile(&self.state_dir, &self.payload)
+                .map_err(CommitNoclobberError::Other)?;
+            match file.persist_noclobber(&self.path) {
+                Ok(_) => {
+                    #[cfg(unix)]
+                    std::fs::File::open(&self.state_dir)
+                        .and_then(|dir| dir.sync_all())
+                        .map_err(|e| CommitNoclobberError::Other(e.into()))?;
+                    Ok(())
+                }
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(CommitNoclobberError::AlreadyExists {
+                        path: self.path,
+                        sans: self.sans,
+                    })
+                }
+                Err(error) => Err(CommitNoclobberError::Other(error.into())),
+            }
+        })
+        .await
+        .map_err(|e| CommitNoclobberError::Other(e.into()))?
+    }
+}
+
 impl RelayTls {
     pub fn from_pem(cert: &[u8], key: &[u8]) -> Result<Self> {
         let chain =
@@ -65,80 +248,111 @@ impl RelayTls {
         state_dir: std::path::PathBuf,
         sans: Vec<String>,
     ) -> Result<Self> {
-        use serde::{Deserialize, Serialize};
+        let (creds, staged) = Self::prepare_self_signed(state_dir, sans, false).await?;
+        if let Some(staged) = staged {
+            match staged.commit_noclobber().await {
+                Ok(()) => Ok(creds),
+                Err(CommitNoclobberError::AlreadyExists { path, sans }) => {
+                    tokio::task::spawn_blocking(move || {
+                        let meta = std::fs::symlink_metadata(&path)?;
+                        Self::load_stored(&path, meta, &sans).map_err(Into::into)
+                    })
+                    .await?
+                }
+                Err(CommitNoclobberError::Other(error)) => Err(error),
+            }
+        } else {
+            Ok(creds)
+        }
+    }
+
+    /// Reuse an existing self-signed certificate when its SANs match, or stage a rotated
+    /// candidate in memory without overwriting `server-tls.json` until the caller commits
+    /// after binding and saving configuration succeed.
+    pub async fn stage_self_signed_or_rotate(
+        state_dir: std::path::PathBuf,
+        sans: Vec<String>,
+    ) -> Result<(Self, Option<StagedTlsCommit>)> {
+        Self::prepare_self_signed(state_dir, sans, true).await
+    }
+
+    fn load_stored(
+        path: &std::path::Path,
+        metadata: std::fs::Metadata,
+        sans: &[String],
+    ) -> std::result::Result<Self, LoadStoredError> {
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
-        use std::{
-            fs,
-            io::{self, Write},
-        };
-
-        #[derive(Serialize, Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Stored {
-            sans: Vec<String>,
-            cert_der: String,
-            key_der: String,
+        if !metadata.is_file() {
+            return Err(LoadStoredError::Fatal(
+                "server-tls.json must be a regular file".into(),
+            ));
         }
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(LoadStoredError::Fatal(
+                "server-tls.json contains a private key and must be accessible only to the owner"
+                    .into(),
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|e| LoadStoredError::Fatal(e.into()))?;
+        let stored: StoredSelfSigned =
+            serde_json::from_slice(&bytes).map_err(|e| LoadStoredError::Fatal(e.into()))?;
+        if stored.sans != sans {
+            return Err(LoadStoredError::SanMismatch(bytes));
+        }
+        let cert_der =
+            hex::decode(stored.cert_der).map_err(|e| LoadStoredError::Fatal(e.into()))?;
+        let key_der = hex::decode(stored.key_der).map_err(|e| LoadStoredError::Fatal(e.into()))?;
+        let key = PrivateKeyDer::try_from(key_der)
+            .map_err(|e| LoadStoredError::Fatal(e.to_string().into()))?;
+        Ok(Self {
+            chain: vec![CertificateDer::from(cert_der)],
+            key,
+        })
+    }
 
-        let load = |path: &std::path::Path,
-                    metadata: fs::Metadata,
-                    sans: &[String]|
-         -> Result<Self> {
-            if !metadata.is_file() {
-                return Err("server-tls.json must be a regular file".into());
-            }
-            #[cfg(unix)]
-            if metadata.permissions().mode() & 0o077 != 0 {
-                return Err("server-tls.json contains a private key and must be accessible only to the owner".into());
-            }
-            let stored: Stored = serde_json::from_slice(&fs::read(path)?)?;
-            if stored.sans != sans {
-                return Err("the requested TLS SANs differ from server-tls.json".into());
-            }
-            Ok(Self {
-                chain: vec![CertificateDer::from(hex::decode(stored.cert_der)?)],
-                key: PrivateKeyDer::try_from(hex::decode(stored.key_der)?)?,
-            })
-        };
+    async fn prepare_self_signed(
+        state_dir: std::path::PathBuf,
+        sans: Vec<String>,
+        rotate_on_san_change: bool,
+    ) -> Result<(Self, Option<StagedTlsCommit>)> {
+        use std::{fs, io};
         tokio::task::spawn_blocking(move || {
             let state_dir = maka_event_log::root::prepare_directory(&state_dir)?;
             let path = state_dir.join("server-tls.json");
+            let mut previous_bytes = None;
             match fs::symlink_metadata(&path) {
-                Ok(metadata) => return load(&path, metadata, &sans),
+                Ok(metadata) => match Self::load_stored(&path, metadata, &sans) {
+                    Ok(creds) => return Ok((creds, None)),
+                    Err(LoadStoredError::SanMismatch(old_bytes)) if rotate_on_san_change => {
+                        tracing::info!(
+                            "staging rotated built-in Maka Server self-signed TLS certificate for updated SANs"
+                        );
+                        previous_bytes = Some(old_bytes);
+                    }
+                    Err(error) => return Err(error.into()),
+                },
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
             let credentials = Self::self_signed(sans.clone())?;
-            let stored = Stored {
-                sans,
+            let stored = StoredSelfSigned {
+                sans: sans.clone(),
                 cert_der: hex::encode(credentials.certificate_der()),
                 key_der: hex::encode(credentials.key.secret_der()),
             };
-            #[cfg(unix)]
-            let mut file = {
-                let private = fs::Permissions::from_mode(0o600);
-                let file = tempfile::Builder::new()
-                    .permissions(private.clone())
-                    .tempfile_in(&state_dir)?;
-                file.as_file().set_permissions(private)?;
-                file
-            };
-            #[cfg(not(unix))]
-            let mut file = tempfile::NamedTempFile::new_in(&state_dir)?;
-            file.write_all(&serde_json::to_vec(&stored)?)?;
-            file.as_file().sync_all()?;
-            match file.persist_noclobber(&path) {
-                Ok(_) => {
-                    #[cfg(unix)]
-                    fs::File::open(state_dir)?.sync_all()?;
-                    Ok(credentials)
-                }
-                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                    load(&path, fs::symlink_metadata(&path)?, &stored.sans)
-                }
-                Err(error) => Err(error.into()),
-            }
+            let payload = serde_json::to_vec(&stored)?;
+            Ok((
+                credentials,
+                Some(StagedTlsCommit {
+                    state_dir,
+                    path,
+                    sans,
+                    payload,
+                    previous_bytes,
+                }),
+            ))
         })
         .await?
     }
@@ -318,5 +532,95 @@ async fn serve_plain(listener: TcpListener, service: RelayService) -> Result<()>
                 tasks.spawn(service.clone().handle_connection(stream, None, IROH_ESTABLISH_TIMEOUT));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stage_rotation_restores_previous_pin_when_dir_sync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial_sans = vec!["127.0.0.1".to_owned(), "localhost".to_owned()];
+        let initial = RelayTls::persistent_self_signed(dir.path().to_owned(), initial_sans.clone())
+            .await
+            .unwrap();
+        let pin_a = initial.cert_sha256();
+
+        let rotated_sans = vec![
+            "127.0.0.1".to_owned(),
+            "localhost".to_owned(),
+            "maka-rotated.local".to_owned(),
+        ];
+        let (candidate, staged) =
+            RelayTls::stage_self_signed_or_rotate(dir.path().to_owned(), rotated_sans)
+                .await
+                .unwrap();
+        assert_ne!(candidate.cert_sha256(), pin_a);
+        let staged = staged.expect("SAN change must stage a rotated certificate");
+
+        let mut calls = 0usize;
+        let commit_err = staged
+            .commit_with_dir_sync(move |state_dir| {
+                calls += 1;
+                if calls == 1 {
+                    return Err(std::io::Error::other("injected dir sync failure"));
+                }
+                #[cfg(unix)]
+                std::fs::File::open(state_dir)?.sync_all()?;
+                #[cfg(not(unix))]
+                let _ = state_dir;
+                Ok(())
+            })
+            .await
+            .expect_err("injected directory sync failure must fail commit");
+        assert!(
+            !commit_err.identity_dirty,
+            "successful restore must report identity_dirty = false"
+        );
+
+        let reloaded = RelayTls::persistent_self_signed(dir.path().to_owned(), initial_sans)
+            .await
+            .unwrap();
+        assert_eq!(
+            reloaded.cert_sha256(),
+            pin_a,
+            "previous TLS pin A must be restored on disk when directory sync fails after persist"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_rotation_marks_identity_dirty_when_restore_also_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial_sans = vec!["127.0.0.1".to_owned(), "localhost".to_owned()];
+        let _initial = RelayTls::persistent_self_signed(dir.path().to_owned(), initial_sans)
+            .await
+            .unwrap();
+
+        let rotated_sans = vec![
+            "127.0.0.1".to_owned(),
+            "localhost".to_owned(),
+            "maka-rotated.local".to_owned(),
+        ];
+        let (_candidate, staged) =
+            RelayTls::stage_self_signed_or_rotate(dir.path().to_owned(), rotated_sans)
+                .await
+                .unwrap();
+        let staged = staged.expect("SAN change must stage a rotated certificate");
+
+        let commit_err = staged
+            .commit_with_dir_sync(|_| Err(std::io::Error::other("persistent storage failure")))
+            .await
+            .expect_err("persistent directory sync failure must fail commit");
+        assert!(
+            commit_err.identity_dirty,
+            "when restore also fails, identity_dirty must be true so rollback does not mint a third cert"
+        );
+        let msg = commit_err.to_string();
+        assert!(
+            msg.contains("restoring previous TLS identity also failed"),
+            "{msg}"
+        );
     }
 }

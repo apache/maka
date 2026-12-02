@@ -26,7 +26,8 @@ const fixtures = {
     return Object.assign(() => value, { set(next) { value = next; } });
   }
   export const platform = { idiom: 'desktop' };
-  export const Clipboard = { writeText: (value) => globalThis.remoteFixture.copy(value) };`,
+  export const Clipboard = { writeText: (value) => globalThis.remoteFixture.copy(value) };
+  export const openUrl = (url) => globalThis.remoteFixture.openUrl(url);`,
   'maka/host':
     'export const host = new Proxy({}, { get: (_, key) => globalThis.remoteFixture[key] });',
   './locale': 'export const tr = (key) => key;',
@@ -75,6 +76,23 @@ async function setup(t, ttl = 300_000) {
   const polled = [];
   const writes = [];
   const copies = [];
+  let builtinState = {
+    config: {
+      enabled: false,
+      apiPort: 3341,
+      relayPort: 3340,
+      bindMode: 'localOnly',
+      advertiseHost: null,
+      allowInsecureHttp: false,
+    },
+    state: 'stopped',
+    webUrl: null,
+    serverUrl: null,
+    certSha256: null,
+    adminToken: null,
+    error: null,
+    blockedReason: null,
+  };
   globalThis.remoteFixture = {
     remoteAccessStatus: async (inviteId) => {
       polled.push(inviteId);
@@ -108,9 +126,24 @@ async function setup(t, ttl = 300_000) {
       uri: 'maka://pair/v1?payload=test',
       expiresAtMs: started + ttl,
     }),
+    builtinServerStatus: async () => builtinState,
+    updateBuiltinServer: async (config) => {
+      builtinState = {
+        config,
+        state: config.enabled ? 'running' : 'stopped',
+        webUrl: config.enabled ? `http://127.0.0.1:${config.apiPort}/` : null,
+        serverUrl: config.enabled ? `http://127.0.0.1:${config.apiPort}` : null,
+        certSha256: null,
+        adminToken: config.enabled ? 'maka_adm_testtoken' : null,
+        error: null,
+        blockedReason: null,
+      };
+      return builtinState;
+    },
     copy: async (value) => {
       copies.push(value);
     },
+    openUrl: async () => ({ opened: true }),
   };
   const owner = createRemoteAccessSettings();
   owner.activate();
@@ -251,4 +284,22 @@ test('relay token actions follow normalized URL identity, not the edited row', a
   await flush();
   assert.equal(writes[0].value.relays[0].auth.kind, 'keep');
   assert.deepEqual(writes[0].tokens, [null]);
+});
+
+test('built-in Maka Server validates distinct ports and applies updates', async (t) => {
+  const { owner } = await setup(t);
+  assert.equal(owner.builtinStatus()?.state, 'stopped');
+  owner.setBuiltinEnabled(true);
+  owner.setBuiltinApiPort('3340');
+  owner.setBuiltinRelayPort('3340');
+  owner.saveBuiltin();
+  assert.equal(owner.builtinError(), 'Web & API port and Relay port must be different.');
+
+  owner.setBuiltinApiPort('3341');
+  owner.saveBuiltin();
+  await flush();
+  assert.equal(owner.builtinError(), '');
+  assert.equal(owner.builtinStatus()?.state, 'running');
+  assert.equal(owner.builtinStatus()?.webUrl, 'http://127.0.0.1:3341/');
+  assert.equal(owner.builtinDirty(), false);
 });

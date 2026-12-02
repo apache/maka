@@ -794,6 +794,17 @@ impl ApplicationHost {
         remote_access::control(this, remote_access::Action::Revoke(peer_id)).await
     }
 
+    pub async fn builtin_server_status(this: Instance<Self>) -> Result<JsonValue, String> {
+        remote_access::control(this, remote_access::Action::BuiltinServerStatus).await
+    }
+
+    pub async fn update_builtin_server(
+        this: Instance<Self>,
+        config: JsonValue,
+    ) -> Result<JsonValue, String> {
+        remote_access::update_builtin_server(this, config).await
+    }
+
     pub async fn community_plugins(
         this: Instance<Self>,
         query: String,
