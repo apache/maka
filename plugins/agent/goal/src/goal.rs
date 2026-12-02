@@ -165,6 +165,19 @@ impl ScheduleIndex {
             self.sessions.remove(&goal.session_id);
         }
     }
+
+    /// Deadlines strictly after `loaded_at`. Together with the `at <= loaded_at`
+    /// ready check this covers every `Due`, so a deadline crossed during a tick
+    /// schedules an immediate next tick instead of being lost between the two.
+    pub fn next_deadline(&self, loaded_at: u64) -> Option<u64> {
+        self.sessions
+            .values()
+            .filter_map(|entry| match entry {
+                Scheduled::Due { at } if *at > loaded_at => Some(*at),
+                _ => None,
+            })
+            .min()
+    }
 }
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -866,5 +879,34 @@ mod tests {
         assert_eq!(goal.status, Status::Paused);
         assert_eq!(goal.failures, 1);
         assert!(goal.display_note().contains("401 invalid API key"));
+    }
+
+    #[test]
+    fn next_deadline_is_strictly_after_loaded_at() {
+        let mut index = ScheduleIndex::default();
+        index
+            .sessions
+            .insert("at_10".into(), Scheduled::Due { at: 10 });
+        index
+            .sessions
+            .insert("at_20".into(), Scheduled::Due { at: 20 });
+        index
+            .sessions
+            .insert("at_30".into(), Scheduled::Due { at: 30 });
+        index.sessions.insert(
+            "waiting".into(),
+            Scheduled::Waiting {
+                run: maka_agent_facts::durable::RunId::new(),
+                stop: false,
+            },
+        );
+        index.sessions.insert("ready".into(), Scheduled::Ready);
+
+        assert_eq!(index.next_deadline(9), Some(10));
+        assert_eq!(index.next_deadline(19), Some(20));
+        // A deadline at `loaded_at` is handled as ready by this tick, so it must
+        // not also be scheduled as the next timer.
+        assert_eq!(index.next_deadline(20), Some(30));
+        assert_eq!(index.next_deadline(30), None);
     }
 }
