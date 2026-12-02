@@ -4521,10 +4521,21 @@ mod tests {
         );
         app.press_key("escape").unwrap();
 
+        // Click menu items through the pointer drag(0, 0) path so desktop selection_down
+        // clears live selection on mouse-down before onSelect runs, exercising holdForMenu.
+        let click_copy_selection = |app: &mut nsh_testing::Headless| {
+            app.drag(
+                "role:menuitem[Copy selection]",
+                nsh_core::geometry::point(px(0.0), px(0.0)),
+                Default::default(),
+            )
+            .unwrap();
+        };
+
         app.right_click("text:/Room one two three/").unwrap();
         app.wait_for("role:menuitem[Copy selection]").unwrap();
         assert!(app.screen().matches("role:menuitem[Copy message]").unwrap());
-        app.press("role:menuitem[Copy selection]").unwrap();
+        click_copy_selection(&mut app);
         let room_plain_sel = app.screen().clipboard().unwrap_or("").to_owned();
         assert_excerpt(
             &room_plain_sel,
@@ -4542,7 +4553,7 @@ mod tests {
         .unwrap();
         app.right_click("text:/Agent bold mercury/").unwrap();
         app.wait_for("role:menuitem[Copy selection]").unwrap();
-        app.press("role:menuitem[Copy selection]").unwrap();
+        click_copy_selection(&mut app);
         let room_md_sel = app.screen().clipboard().unwrap_or("").to_owned();
         assert_excerpt(
             &room_md_sel,
@@ -4561,7 +4572,7 @@ mod tests {
         app.right_click("text:/Bot apple banana/").unwrap();
         app.wait_for("role:menuitem[Copy selection]").unwrap();
         assert!(app.screen().matches("role:menuitem[Copy message]").unwrap());
-        app.press("role:menuitem[Copy selection]").unwrap();
+        click_copy_selection(&mut app);
         let bot_sel = app.screen().clipboard().unwrap_or("").to_owned();
         assert_excerpt(
             &bot_sel,
@@ -4582,7 +4593,7 @@ mod tests {
         .unwrap();
         app.right_click("text:/Alpha beta gamma/").unwrap();
         app.wait_for("role:menuitem[Copy selection]").unwrap();
-        app.press("role:menuitem[Copy selection]").unwrap();
+        click_copy_selection(&mut app);
         let assistant_sel = app.screen().clipboard().unwrap_or("").to_owned();
         assert_excerpt(
             &assistant_sel,
@@ -4600,7 +4611,7 @@ mod tests {
         app.right_click("text:User first second third fourth")
             .unwrap();
         app.wait_for("role:menuitem[Copy selection]").unwrap();
-        app.press("role:menuitem[Copy selection]").unwrap();
+        click_copy_selection(&mut app);
         let user_sel = app.screen().clipboard().unwrap_or("").to_owned();
         assert_excerpt(
             &user_sel,
