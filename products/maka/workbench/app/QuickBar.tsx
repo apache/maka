@@ -266,9 +266,10 @@ export function MakaMark(props: { size?: number }) {
 
 /** The mark a new conversation leads with: Maka's strokes in ink, fading toward the greeting
  * under it so the words lead. */
-export function HeroMark(props: { size: number }) {
+export function HeroMark(props: { size: number; testID?: string }) {
   return (
     <Canvas
+      testID={props.testID}
       accessibilityElementsHidden
       style={[{ width: props.size, height: props.size, flexShrink: 0 }, { pointerEvents: 'none' }]}
       draw={(context) => {

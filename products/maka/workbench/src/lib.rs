@@ -4645,6 +4645,9 @@ mod tests {
 }
 
 #[cfg(test)]
+mod composer_hero_tests;
+
+#[cfg(test)]
 mod composer_notices_tests;
 
 #[cfg(test)]
