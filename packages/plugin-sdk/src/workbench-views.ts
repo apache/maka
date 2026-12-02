@@ -18,6 +18,7 @@
  */
 
 import type {
+  AgentSession,
   AgentSessionKind,
   InstanceId,
   ModelSelection,
@@ -29,8 +30,22 @@ import type { ComposerViewInput } from './composer-view.js';
 export type * from './composer-view.js';
 export * from './workspace-view.js';
 
+export interface RoomDirectory {
+  rootId(): string;
+  roots(): readonly {
+    rootId: string;
+    name: string;
+    connected: boolean;
+    endpoints: readonly string[];
+  }[];
+  searchAgents(rootId: string, query: string): Promise<AgentSession[]>;
+  observeSession(rootId: string, sessionId: string): Promise<AgentSession>;
+  openAgent(rootId: string, sessionId: string): Promise<boolean>;
+}
+
 /** Routing and presentation operations owned by the selected workbench root. */
 export interface ConversationShell {
+  roomDirectory?: RoomDirectory;
   sessionId(): string | null;
   visible(): boolean;
   /** Pane visibility when the workbench can cover it without leaving the route. */
@@ -279,6 +294,7 @@ export interface RoomWorkspaceHandle {
 }
 
 export interface RoomWorkspaceInput<Element = unknown> {
+  directory?: RoomDirectory;
   sessionId(): string | null;
   selectRoom(sessionId: string | null): boolean;
   agentSessionId(): string | null;

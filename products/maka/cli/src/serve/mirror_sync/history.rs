@@ -148,7 +148,7 @@ impl Publisher<'_> {
                 .map(|message| {
                     let role = match message.author {
                         RoomAuthor::Human => "user",
-                        RoomAuthor::Session { .. } => "assistant",
+                        RoomAuthor::Session { .. } | RoomAuthor::Remote { .. } => "assistant",
                     };
                     MirrorMessagePart {
                         message: MirrorMessage {

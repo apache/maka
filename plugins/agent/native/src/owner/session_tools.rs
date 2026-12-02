@@ -663,7 +663,7 @@ impl Owner {
                     None => true,
                     Some(cid) => matches!(
                         &entry.origin,
-                        Some(MessageOrigin::Session { execution }) if execution.session_id == cid
+                        Some(MessageOrigin::Session { execution, .. }) if execution.session_id == cid
                     ),
                 };
                 queued_messages.push(QueuedMessageOverview {
@@ -1186,9 +1186,26 @@ impl Owner {
 
     pub async fn session_create_tool(
         self: &Arc<Self>,
+        mut input: SessionCreateInput,
+        operation: &RecoveryRef,
+        scope: &Scope,
+    ) -> Result<NativeMutation<SessionCreateOutput>, String> {
+        if let Some(target) = input.target_root.take() {
+            cross_root::validate_id(&target)?;
+            if target != self.data_source.state_domain {
+                return self.create_remote(input, target, operation, scope).await;
+            }
+        }
+        self.create_session_tool_local(input, operation, scope, None)
+            .await
+    }
+
+    pub(super) async fn create_session_tool_local(
+        self: &Arc<Self>,
         input: SessionCreateInput,
         operation: &RecoveryRef,
         scope: &Scope,
+        relay: Option<creation::Relay>,
     ) -> Result<NativeMutation<SessionCreateOutput>, String> {
         if let Some(fork_source) = input.fork_from {
             if input.kind.is_some()
@@ -1312,6 +1329,7 @@ impl Owner {
             },
             operation,
             scope,
+            relay,
         )
         .await
         .map_err(humanize_agent_error)
@@ -1319,10 +1337,17 @@ impl Owner {
 
     pub async fn session_send_tool(
         self: &Arc<Self>,
-        input: SessionSendInput,
+        mut input: SessionSendInput,
         operation: &RecoveryRef,
         scope: &Scope,
     ) -> Result<NativeMutation<SendResult>, String> {
+        let (root, session) = cross_root::session_target(input.root_id.take(), &input.session_id)?;
+        input.session_id = session;
+        if let Some(target) = root
+            && target != self.data_source.state_domain
+        {
+            return self.send_remote(input, target, operation, scope).await;
+        }
         let is_room = self
             .rooms()?
             .exists(&input.session_id)
@@ -1709,6 +1734,10 @@ fn fact_to_room_post_entry(
 ) -> RoomPostEntry {
     let author_name = match &m.author {
         RoomAuthor::Human => Some("Human".to_owned()),
+        RoomAuthor::Remote {
+            root_id,
+            session_id,
+        } => Some(format!("{root_id}/{session_id}")),
         RoomAuthor::Session { execution } => names
             .get(&execution.session_id)
             .cloned()
@@ -1752,6 +1781,7 @@ fn fact_to_room_post_entry(
         reply_to: m.reply_to,
         mentions: m.mentions,
         deliveries: m.deliveries,
+        published_evidence: m.published_evidence,
         delivery_states: m.delivery_states,
         reactions: m.reactions,
         pinned: m.pinned,
@@ -1786,6 +1816,10 @@ fn format_room_post_markdown(
     let mut out = String::new();
     let author = match &post.author {
         RoomAuthor::Human => "Human".to_owned(),
+        RoomAuthor::Remote {
+            root_id,
+            session_id,
+        } => format!("{root_id}/{session_id}"),
         RoomAuthor::Session { execution } => match &post.author_name {
             Some(name) if name != &execution.session_id => {
                 format!("{name} ({})", execution.session_id)

@@ -125,9 +125,8 @@ impl Owner {
             {
                 PreparedSend::Ready {
                     statement,
-                    value: SendResult::Queued { message_id, .. },
+                    value: super::send::QueuedSend { message_id, .. },
                 } => Ok((statement, message_id)),
-                PreparedSend::Ready { .. } => Err("agent_input_not_queued".to_owned()),
                 PreparedSend::Returned(SendResult::Rejected { reason, .. }) => Err(format!(
                     "agent input rejected: {}",
                     serde_json::to_value(reason).map_err(|e| e.to_string())?

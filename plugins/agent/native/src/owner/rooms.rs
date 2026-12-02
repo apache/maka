@@ -17,20 +17,23 @@
  * under the License.
  */
 
+use super::cross_root::{RoomRelay, outgoing, related_id, session_target};
 use super::send::{PreparedAgentSend, PreparedSend};
 use super::*;
+use maka_agent_api::contract::cross_root::{Action, MAX_HOPS, Operation};
 use maka_agent_facts::{
     artifact::ArtifactSource,
     attachment::{AttachmentKind, AttachmentRef, StorageRef},
-    durable::{RequestSpec, UnixMillis},
-    input::{RunInput, SessionReferenceKind, extract_session_references},
+    durable::{RequestSpec, RunOwner, UnixMillis},
+    input::{RunInput, SessionReferenceKind, extract_room_session_references},
     message::RootSourceMessage,
     read::ResourceAddress,
-    room::{RoomActor, RoomAuthor, RoomDelivery, RoomMember, RoomMessage},
+    room::{PublishedEvidence, RoomActor, RoomAuthor, RoomDelivery, RoomMember, RoomMessage},
 };
 use maka_agent_state::{
     artifacts::{ArtifactStore, CopyArtifact, CopySource, SessionScope},
-    room::{Post, RoomContextSnapshot, RoomStore},
+    cross_root::{Inbox, Outgoing},
+    room::{Post, RemoteMemberStatement, RoomContextSnapshot, RoomStore},
 };
 use maka_event_log::{
     StoreError,
@@ -38,8 +41,7 @@ use maka_event_log::{
 };
 use std::collections::{HashMap, HashSet};
 
-/// Maximum consecutive Agent-to-Agent mention hops inside a Room before requiring human input.
-pub(crate) const MAX_ROOM_AGENT_HOPS: u8 = 6;
+pub(crate) const MAX_ROOM_AGENT_HOPS: u8 = MAX_HOPS;
 const RECENT_CONTEXT_MESSAGES: u32 = 6;
 
 impl Owner {
@@ -140,7 +142,44 @@ impl Owner {
             });
         let at = UnixMillis(now().try_into().map_err(|_| "invalid clock")?);
 
+        let add_remote = matches!(&input.action, RoomManageAction::AddRemoteMember { .. });
         match input.action {
+            RoomManageAction::AddRemoteMember {
+                root_id,
+                session_id,
+            }
+            | RoomManageAction::RemoveRemoteMember {
+                root_id,
+                session_id,
+            } => {
+                if root_id == self.data_source.state_domain {
+                    return Err("Remote Room member must have a different home Root".into());
+                }
+                let address = ResourceAddress::Session {
+                    session_id: session_id.clone(),
+                    through: None,
+                }
+                .format_qualified(&root_id)?;
+                let statement = room.remote_member_statement(
+                    input.session_id,
+                    root_id,
+                    session_id,
+                    add_remote.then_some(at),
+                );
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |changed: bool| {
+                            let members = changed.then(|| address.clone()).into_iter().collect();
+                            map(if add_remote {
+                                RoomManageResult::MembersAdded { added: members }
+                            } else {
+                                RoomManageResult::MembersRemoved { removed: members }
+                            })
+                        }))
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
             RoomManageAction::SetTopic { topic } => {
                 let statement = room.set_topic_statement(input.session_id, topic);
                 let change = writer
@@ -270,20 +309,40 @@ impl Owner {
         }
     }
 
-    async fn caller_room_hop(&self, caller_session: &str, room_id: &str) -> Option<u8> {
-        let view = self.latest_session_run(caller_session).await.ok()??;
+    pub(super) async fn caller_room_hop(
+        &self,
+        caller: &ExecutionIdentity,
+        room_id: Option<&str>,
+    ) -> Result<Option<u8>, String> {
+        let view = self
+            .session_run(&caller.session_id, caller.run_id)
+            .await?
+            .filter(|view| view.spec.turn_id == caller.turn_id)
+            .ok_or("agent_calling_run_unavailable")?;
         let mut latest_hop = None;
-        let record_source = |source: &RootSourceMessage, latest: &mut Option<u8>| {
-            if let Some(MessageOrigin::Room {
-                session_id,
-                hop_count,
-                ..
-            }) = &source.message.origin
-                && session_id == room_id
-            {
-                *latest = Some(hop_count.unwrap_or(0));
-            }
-        };
+        let record_source =
+            |source: &RootSourceMessage, latest: &mut Option<u8>| match &source.message.origin {
+                Some(MessageOrigin::Room {
+                    root_id,
+                    session_id,
+                    author,
+                    hop_count,
+                    ..
+                }) if root_id.is_some()
+                    || matches!(author, RoomAuthor::Remote { .. })
+                    || room_id.is_none_or(|room| room == session_id) =>
+                {
+                    *latest = Some(hop_count.unwrap_or(0));
+                }
+                Some(
+                    MessageOrigin::CrossRoot { hop_count, .. }
+                    | MessageOrigin::Session {
+                        hop_count: Some(hop_count),
+                        ..
+                    },
+                ) => *latest = Some(*hop_count),
+                _ => {}
+            };
         if let Ok(raw) = self
             .durable
             .content(view.run, view.spec.input.clone())
@@ -332,7 +391,7 @@ impl Owner {
                 }
             }
         }
-        latest_hop
+        Ok(latest_hop)
     }
 
     async fn resolve_room_attachments(
@@ -440,9 +499,19 @@ impl Owner {
 
     pub(super) async fn send_room(
         self: &Arc<Self>,
+        input: Send,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        scope: &maka_capabilities::call::Scope,
+    ) -> Result<NativeMutation<SendResult>, String> {
+        self.send_room_relay(input, operation, scope, None).await
+    }
+
+    pub(super) async fn send_room_relay(
+        self: &Arc<Self>,
         mut input: Send,
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
+        relay: Option<RoomRelay>,
     ) -> Result<NativeMutation<SendResult>, String> {
         let session = self.scoped_session(scope, &input.session_id).await?;
         if session.archived {
@@ -466,13 +535,16 @@ impl Owner {
         let message_id = maka_operation_id::room_post(&input.session_id, &reference)
             .ok_or("agent_session_unavailable")?;
         let caller_agent = scope.identity.agent();
-        let author = caller_agent.map_or(RoomAuthor::Human, |execution| RoomAuthor::Session {
-            execution: execution.clone(),
-        });
+        let author = match &relay {
+            Some(relay) => relay.author.clone(),
+            None => caller_agent.map_or(RoomAuthor::Human, |execution| RoomAuthor::Session {
+                execution: execution.clone(),
+            }),
+        };
 
         // Merge explicit mentions with inline [@Name](maka://session/<id>) tokens from the body.
         // Plain [Name](maka://session/<id>) links and '#' room links stay navigable references without waking Agents.
-        for reference in extract_session_references(&input.message) {
+        for reference in extract_room_session_references(&input.message) {
             if reference.kind == SessionReferenceKind::Conversation
                 && reference.explicit_mention
                 && reference.session_id != input.session_id
@@ -480,11 +552,21 @@ impl Owner {
                 input.mentions.push(reference.session_id);
             }
         }
+        let local_root = &self.data_source.state_domain;
         let mut seen = HashSet::new();
-        input
-            .mentions
-            .retain(|session| seen.insert(session.clone()));
-
+        let mut remote = Vec::new();
+        let mut local = Vec::new();
+        for mention in std::mem::take(&mut input.mentions) {
+            let (root, id) = session_target(None, &mention)?;
+            match root.filter(|root| root != local_root) {
+                Some(root) if seen.insert((Some(root.clone()), id.clone())) => {
+                    remote.push((root, id))
+                }
+                None if seen.insert((None, id.clone())) => local.push(id),
+                _ => {}
+            }
+        }
+        input.mentions = local;
         let at = now();
         let artifacts = ArtifactStore::new(writer.clone());
         let (attachment_refs, sources, room_copies) = self
@@ -497,6 +579,29 @@ impl Owner {
                 &artifacts,
             )
             .await?;
+        let mut published_evidence = Vec::new();
+        if let Some(attachments) = &attachment_refs {
+            for (attachment, source) in attachments.iter().zip(&sources) {
+                let StorageRef::SessionFile {
+                    session_id,
+                    relative_path,
+                } = &attachment.storage_ref
+                else {
+                    unreachable!("Room attachments are durable Session copies");
+                };
+                let uri = ResourceAddress::SessionAttachment {
+                    session_id: session_id.clone(),
+                    attachment_id: relative_path.clone(),
+                }
+                .format_qualified(local_root)?;
+                published_evidence.push(PublishedEvidence {
+                    uri,
+                    name: attachment.name.clone(),
+                    digest: source.record().payload.digest.clone(),
+                    bytes: attachment.bytes,
+                });
+            }
+        }
         let mut content: MessageInput = input.message.clone().into();
         content.attachments = attachment_refs;
 
@@ -511,14 +616,16 @@ impl Owner {
         };
 
         // Only inspect durable steps for Agent-to-Agent hop count when this post actually wakes recipients.
-        let hop_count = if input.mentions.is_empty() {
+        let hop_count = if input.mentions.is_empty() && remote.is_empty() {
             None
+        } else if let Some(relay) = &relay {
+            Some(relay.hop)
         } else {
             match caller_agent {
                 None => Some(0),
                 Some(execution) => Some(
-                    self.caller_room_hop(&execution.session_id, &input.session_id)
-                        .await
+                    self.caller_room_hop(execution, Some(&input.session_id))
+                        .await?
                         .map_or(1, |prev| prev.saturating_add(1)),
                 ),
             }
@@ -560,6 +667,10 @@ impl Owner {
         if let Some(replied) = &replied {
             let replied_author = match &replied.author {
                 RoomAuthor::Human => "Human".to_owned(),
+                RoomAuthor::Remote {
+                    root_id,
+                    session_id,
+                } => format!("{root_id}/{session_id}"),
                 RoomAuthor::Session { execution } => names
                     .get(execution.session_id.as_str())
                     .map(|m| format!("{} ({})", m.title, execution.session_id))
@@ -594,6 +705,7 @@ impl Owner {
         }
 
         let origin = MessageOrigin::Room {
+            root_id: None,
             session_id: input.session_id.clone(),
             message_id: message_id.clone(),
             author: author.clone(),
@@ -733,7 +845,7 @@ impl Owner {
             match admission {
                 Ok((
                     PreparedSend::Ready {
-                        value: SendResult::Queued { message_id, .. },
+                        value: super::send::QueuedSend { message_id, .. },
                         mut statement,
                     },
                     copies,
@@ -783,6 +895,66 @@ impl Owner {
                 }),
             }
         }
+        let mut outgoing_requests = Vec::with_capacity(remote.len());
+        let remote_author = match &author {
+            RoomAuthor::Session { execution } => RoomAuthor::Remote {
+                root_id: local_root.clone(),
+                session_id: execution.session_id.clone(),
+            },
+            author => author.clone(),
+        };
+        for (root, target) in remote {
+            let address = ResourceAddress::Session {
+                session_id: target.clone(),
+                through: None,
+            }
+            .format_qualified(&root)?;
+            input.mentions.push(address.clone());
+            let self_mention = matches!(&author, RoomAuthor::Remote { root_id, session_id }
+                if *root_id == root && *session_id == target);
+            if hop_limit_exceeded || self_mention {
+                deliveries.push(RoomDelivery::Rejected {
+                    session_id: address,
+                    reason: if self_mention {
+                        "agent_room_self_mention"
+                    } else {
+                        "agent_room_hop_limit_reached"
+                    }
+                    .into(),
+                });
+                continue;
+            }
+            let op_id = related_id(
+                operation.operation,
+                &["room", &input.session_id, &root, &target],
+            );
+            let request = outgoing(Operation {
+                op_id,
+                source_root: local_root.clone(),
+                target_root: root.clone(),
+                hop_count: hop_count.expect("remote mentions determine a hop count"),
+                action: Action::Wake {
+                    source_room_id: input.session_id.clone(),
+                    source_message_id: message_id.clone(),
+                    target_session_id: target.clone(),
+                    author: remote_author.clone(),
+                    message: input.message.clone(),
+                    evidence: published_evidence.clone(),
+                },
+            })?;
+            let member = room.remote_member_statement(
+                input.session_id.clone(),
+                root.clone(),
+                target.clone(),
+                Some(UnixMillis(at.try_into().map_err(|_| "invalid clock")?)),
+            );
+            outgoing_requests.push((request, member));
+            deliveries.push(RoomDelivery::RemotePending {
+                root_id: root,
+                session_id: target,
+                op_id,
+            });
+        }
         let post = Post {
             session: input.session_id,
             id: message_id,
@@ -792,12 +964,16 @@ impl Owner {
             reply_to: input.reply_to,
             mentions: input.mentions,
             deliveries,
+            published_evidence,
         };
         let change = writer
             .prepare_result(|_| {
                 Ok(RoomPost {
                     room,
                     post,
+                    owner: self.run_owner(),
+                    inbox: relay.map(|relay| relay.inbox),
+                    outgoing_requests,
                     room_copies,
                     artifacts,
                     writer: writer.clone(),
@@ -854,6 +1030,10 @@ fn format_author_label(
 ) -> String {
     match author {
         RoomAuthor::Human => "Human".to_owned(),
+        RoomAuthor::Remote {
+            root_id,
+            session_id,
+        } => format!("{root_id}/{session_id}"),
         RoomAuthor::Session { execution } => match names.get(execution.session_id.as_str()) {
             Some(m) => {
                 if execution.session_id == target_id {
@@ -1042,6 +1222,9 @@ where
 struct RoomPost {
     room: RoomStore,
     post: Post,
+    owner: RunOwner,
+    inbox: Option<Inbox>,
+    outgoing_requests: Vec<(Outgoing, RemoteMemberStatement)>,
     room_copies: Vec<CopyArtifact>,
     artifacts: ArtifactStore,
     writer: maka_event_log::root_store::DataWriter,
@@ -1078,6 +1261,15 @@ impl Statement for RoomPost {
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
+        if let Some(inbox) = &self.inbox
+            && let Some(receipt) = inbox.read(connection)?
+        {
+            return Ok(Prepared {
+                value: serde_json::from_value(receipt)?,
+                changed: false,
+                notification: maka_event_log::writeback::Notification::NONE,
+            });
+        }
         let mut notification = maka_event_log::writeback::Notification::NONE;
         let mut changed = false;
         let mut post = self.post.clone();
@@ -1110,12 +1302,23 @@ impl Statement for RoomPost {
         }
         let session_id = post.session.clone();
         let posted = self.room.post_statement(post).execute(connection)?;
+        for (outgoing, member) in &self.outgoing_requests {
+            let member = member.execute(connection)?;
+            outgoing.insert(connection, &self.owner, Some(&session_id))?;
+            notification = notification.combine(member.notification);
+            changed = true;
+        }
+        let receipt = SendResult::Posted {
+            session_id,
+            message_id: posted.value.id,
+            deliveries: posted.value.deliveries,
+        };
+        if let Some(inbox) = &self.inbox {
+            inbox.record(connection, &serde_json::to_value(&receipt)?, None)?;
+            changed = true;
+        }
         Ok(Prepared {
-            value: SendResult::Posted {
-                session_id,
-                message_id: posted.value.id,
-                deliveries: posted.value.deliveries,
-            },
+            value: receipt,
             changed: changed || posted.changed,
             notification: notification.combine(posted.notification),
         })

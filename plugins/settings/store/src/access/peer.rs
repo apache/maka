@@ -21,6 +21,7 @@ use super::record::invalid;
 use crate::{ConfigurationStore, Result, TransactionMode};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// Canonical identity of the remote endpoint, as named by its transport.
@@ -45,6 +46,29 @@ impl PeerId {
 pub enum PeerAccessSync {
     Snapshot,
     Delta,
+}
+
+/// A directory Host grant is bound to both the deployment and the peer’s source Root.
+#[derive(PartialEq, Eq)]
+pub enum PeerGrant {
+    Device,
+    Root(String),
+}
+
+impl PeerGrant {
+    fn root_prefix(deployment: &str) -> String {
+        format!("{deployment}:root:")
+    }
+
+    pub fn for_deployment(grant: &str, deployment: &str) -> Option<Self> {
+        if grant == deployment {
+            return Some(Self::Device);
+        }
+        grant
+            .strip_prefix(&Self::root_prefix(deployment))
+            .filter(|root| !root.is_empty())
+            .map(|root| Self::Root(root.into()))
+    }
 }
 
 impl ConfigurationStore {
@@ -97,16 +121,32 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn host_peer_grant(
+        &self,
+        peer: PeerId,
+        deployment: String,
+    ) -> Result<Option<PeerGrant>> {
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            let grant: Option<String> = tx
+                .prepare_cached("SELECT host_grant FROM host_peer_access WHERE peer_id = ?")?
+                .query_row([peer.as_str()], |row| row.get(0))
+                .optional()?;
+            Ok(grant.and_then(|grant| PeerGrant::for_deployment(&grant, &deployment)))
+        })
+        .await
+    }
+
     pub async fn record_host_peer_activity(
         &self,
         peer: PeerId,
-        host_grant: String,
+        deployment: String,
         at: String,
     ) -> Result<bool> {
         self.transaction(TransactionMode::Immediate, move |tx| {
             Ok(tx.prepare_cached(
-                "UPDATE host_peer_access SET last_active_at = ? WHERE peer_id = ? AND host_grant = ?",
-            )?.execute(params![at, peer.as_str(), host_grant])? != 0)
+                "UPDATE host_peer_access SET last_active_at = ?1
+                 WHERE peer_id = ?2 AND (host_grant = ?3 OR substr(host_grant, 1, length(?4)) = ?4)",
+            )?.execute(params![at, peer.as_str(), deployment, PeerGrant::root_prefix(&deployment)])? != 0)
         }).await
     }
 
@@ -125,18 +165,23 @@ impl ConfigurationStore {
         .await
     }
 
-    /// Reconcile directory-owned grants under local revocation policy. Return grants removed.
+    /// Reconcile directory grants. Return peers whose existing grant changed or was removed.
     pub async fn sync_host_peer_access(
         &self,
         host_grant: String,
         mode: PeerAccessSync,
-        authorized: Vec<PeerId>,
+        devices: Vec<PeerId>,
+        hosts: BTreeMap<PeerId, String>,
         revoked: Vec<PeerId>,
     ) -> Result<Vec<PeerId>> {
         self.transaction(TransactionMode::Immediate, move |tx| {
             let mut removed = Vec::new();
             if mode == PeerAccessSync::Snapshot {
-                let peers: Vec<_> = authorized.iter().map(PeerId::as_str).collect();
+                let peers: Vec<_> = devices
+                    .iter()
+                    .chain(hosts.keys())
+                    .map(PeerId::as_str)
+                    .collect();
                 let peers = serde_json::to_string(&peers)?;
                 removed = tx
                     .prepare_cached(
@@ -147,17 +192,38 @@ impl ConfigurationStore {
                     .query_map([peers], |row| row.get(0).map(PeerId))?
                     .collect::<rusqlite::Result<_>>()?;
             }
-            let mut grant = tx.prepare_cached(
+            let mut update = tx.prepare_cached(
+                "UPDATE host_peer_access SET host_grant = ?2, directory_managed = 1
+                 WHERE peer_id = ?1 AND (directory_managed = 1 OR ?3)
+                   AND (host_grant <> ?2 OR directory_managed = 0)
+                 RETURNING peer_id",
+            )?;
+            let mut insert = tx.prepare_cached(
                 "INSERT INTO host_peer_access (peer_id, host_grant, directory_managed)
                  SELECT ?1, ?2, 1 WHERE NOT EXISTS (
                      SELECT 1 FROM host_peer_local_revocations WHERE peer_id = ?1
                  )
-                 ON CONFLICT (peer_id) DO UPDATE SET host_grant = excluded.host_grant
-                 WHERE host_peer_access.directory_managed = 1
-                   AND host_peer_access.host_grant <> excluded.host_grant",
+                 ON CONFLICT (peer_id) DO NOTHING",
             )?;
-            for peer in authorized {
-                grant.execute(params![peer.as_str(), &host_grant])?;
+            let root_prefix = PeerGrant::root_prefix(&host_grant);
+            let grants = devices
+                .iter()
+                .filter(|peer| !hosts.contains_key(*peer))
+                .map(|peer| (peer, None))
+                .chain(hosts.iter().map(|(peer, root)| (peer, Some(root))));
+            for (peer, root) in grants {
+                let root_grant = root.map(|root| format!("{root_prefix}{root}"));
+                let grant = root_grant.as_deref().unwrap_or(&host_grant);
+                let changed = update
+                    .query_row(params![peer.as_str(), grant, root.is_some()], |row| {
+                        row.get(0).map(PeerId)
+                    })
+                    .optional()?;
+                if let Some(peer) = changed {
+                    removed.push(peer);
+                } else {
+                    insert.execute(params![peer.as_str(), grant])?;
+                }
             }
 
             let mut remove = tx.prepare_cached(

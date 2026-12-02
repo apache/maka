@@ -393,6 +393,8 @@ struct Rig {
     uncertain_tool: bool,
     extra_tools: Vec<ToolRegistration>,
     native_grants: Vec<NativeGrant>,
+    root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
+    peer_address: Option<std::net::SocketAddr>,
     store: Option<Arc<RootStore>>,
     host: Option<Arc<Host>>,
     serving: Option<JoinHandle<Result<(), String>>>,
@@ -432,6 +434,8 @@ impl Rig {
             uncertain_tool: false,
             extra_tools: vec![],
             native_grants: vec![],
+            root_router: None,
+            peer_address: None,
             store: None,
             host: None,
             serving: None,
@@ -585,6 +589,9 @@ impl Rig {
             maka_providers::catalog::Snapshot::bundled()?,
         ));
         let mut registry = NativeRegistry::default();
+        if let Some(router) = &self.root_router {
+            registry.set_root_router(router.clone());
+        }
         if model_test {
             maka_settings_native::provide(&mut registry, catalog.clone())?;
             maka_files_native::provide(&mut registry)?;
@@ -790,6 +797,15 @@ impl Rig {
                 },
             },
         )]);
+        if self.root_router.is_some() {
+            use maka_agent_api::contract::cross_root::{DELIVER, READ};
+            endpoints
+                .get_mut("agent")
+                .unwrap()
+                .grant
+                .methods
+                .extend([DELIVER.into(), READ.into()]);
+        }
         if model_test {
             endpoints.insert(
                 "checkpoint_receipts".into(),
@@ -913,9 +929,21 @@ impl Rig {
         let socket =
             std::path::PathBuf::from(format!(r"\\.\pipe\maka-agent-test-{}", Uuid::new_v4()));
         let listener = LocalListener::bind(&socket)?;
+        let websocket = if self.root_router.is_some() {
+            let listener =
+                maka_host_runtime::application::host::websocket::WebSocketListener::bind(
+                    ([127, 0, 0, 1], 0).into(),
+                    vec![],
+                )
+                .await?;
+            self.peer_address = Some(listener.local_addr()?);
+            Some(listener)
+        } else {
+            None
+        };
         let cancel = self.stop_serving.clone();
         self.serving = Some(tokio::spawn(async move {
-            host.serve_local(listener, cancel).await
+            host.serve(listener, websocket, cancel).await
         }));
         self.client = Some(HostClient::connect(&socket, None).await?);
         Ok(())
@@ -11329,6 +11357,7 @@ async fn stop_cancels_an_unconsumed_completion_notice() {
                 &crate::owner::external_recovery::recovery_request_id(source.run_id),
                 |_| "Continue the interrupted turn.".into(),
                 maka_agent_facts::message::MessageOrigin::Session {
+                    hop_count: None,
                     execution: source.clone(),
                 },
             )

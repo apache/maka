@@ -52,6 +52,7 @@ mod archive;
 mod attachments;
 mod permissions;
 mod publication;
+pub mod resource;
 
 use maka_workspace_api::files::*;
 pub fn provide(registry: &mut NativeRegistry) -> Result<(), String> {
@@ -77,6 +78,8 @@ pub fn provide(registry: &mut NativeRegistry) -> Result<(), String> {
                         store: persistence.store().clone(),
                         writes,
                         state_root,
+                        root_id: root.root_id().to_owned(),
+                        root_router: context.root_router(),
                     }))
                 })();
                 match opened {
@@ -103,6 +106,8 @@ struct Files {
     store: Arc<RootStore>,
     writes: Arc<WriteCoordinator>,
     state_root: PathBuf,
+    root_id: String,
+    root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
 }
 impl Handler for Files {
     fn call(
@@ -112,6 +117,8 @@ impl Handler for Files {
         context: Context,
     ) -> BoxFuture<'static, HandlerResult> {
         let store = self.store.clone();
+        let local_root = self.root_id.clone();
+        let root_router = self.root_router.clone();
         let writes = self.writes.clone();
         let state_root = self.state_root.clone();
         let result = async move {
@@ -135,6 +142,7 @@ impl Handler for Files {
                 &store,
                 writes,
                 state_root,
+                (&local_root, root_router.as_deref()),
                 &name,
                 input,
                 native.access(),
@@ -247,10 +255,18 @@ pub enum Output {
     Json(Value),
     Image { bytes: Vec<u8>, mime_type: String },
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The file call uses the exact Root route, workspace, and work custody"
+)]
 async fn execute(
     root: &RootStore,
     writes: Arc<WriteCoordinator>,
     state_root: PathBuf,
+    (root_id, router): (
+        &str,
+        Option<&dyn maka_host_runtime::application::RootRouter>,
+    ),
     name: &str,
     input: Value,
     access: &dyn NativeCallAccess,
@@ -347,12 +363,17 @@ async fn execute(
         {
             use maka_agent_facts::read::ResourceAddress;
             cancelled(cancellation)?;
+            let address = match address {
+                ResourceAddress::RootSession(address) if address.root_id() != root_id => {
+                    return resource::routed_read(router, address.root_id(), read, cancellation)
+                        .await;
+                }
+                ResourceAddress::RootSession(address) => address.into_parts().1,
+                local => local,
+            };
             match address {
-                ResourceAddress::RootSession(address) => {
-                    return Err(failed(format!(
-                        "Read requires a route to Root '{}' for this resource",
-                        address.root_id()
-                    )));
+                ResourceAddress::RootSession(_) => {
+                    unreachable!("qualified address already resolved")
                 }
                 ResourceAddress::Task(id) => {
                     let canonical = ResourceAddress::Task(id)
@@ -390,42 +411,16 @@ async fn execute(
                 }
                 ResourceAddress::SessionAttachment {
                     session_id,
-                    mut attachment_id,
+                    attachment_id,
                 } => {
                     access.authorize_session_read(&session_id, context).await?;
-                    let scope = maka_agent_state::artifacts::SessionScope {
-                        owner: access.run_owner().clone(),
-                        session: session_id.clone(),
-                    };
-                    let artifacts = maka_agent_state::artifacts::ArtifactStore::new(
-                        root.data_writer_for_work(
-                            custody.as_ref(),
-                            &tool_context.execution.session_id,
-                        )
-                        .map_err(failed)?,
-                    );
-                    if !request.is_continuation() {
-                        let record = artifacts
-                            .resolve(scope.clone(), attachment_id)
-                            .await
-                            .map_err(failed)?
-                            .ok_or_else(|| {
-                                failed("Attachment was not found in the target Session")
-                            })?;
-                        if record.source != maka_agent_facts::artifact::ArtifactSource::UserUpload {
-                            return Err(failed("Attachment was not found in the target Session"));
-                        }
-                        attachment_id = record.id;
-                        request
-                            .bind_resource(&ResourceAddress::SessionAttachment {
-                                session_id: session_id.clone(),
-                                attachment_id: attachment_id.clone(),
-                            })
-                            .map_err(failed)?;
-                    }
-                    return attachments::read(
-                        &artifacts,
-                        scope,
+                    let writer = root
+                        .data_writer_for_work(custody.as_ref(), &tool_context.execution.session_id)
+                        .map_err(failed)?;
+                    return resource::read_attachment(
+                        writer,
+                        access.run_owner().clone(),
+                        session_id,
                         attachment_id,
                         request,
                         cancellation,
@@ -562,36 +557,15 @@ async fn execute(
                     let writer = root
                         .data_writer_for_work(custody.as_ref(), &tool_context.execution.session_id)
                         .map_err(failed)?;
-                    let history = maka_agent_state::session_history::SessionHistory::new(
+                    return resource::read_tool_result(
                         writer,
                         access.run_owner().clone(),
-                        session_id.clone(),
-                    );
-                    let cut = history.capture().await.map_err(failed)?;
-                    let source = history
-                        .resolve_tool_result(&cut, &event_id)
-                        .await
-                        .map_err(failed)?
-                        .ok_or_else(|| failed("Tool result was not found in the target Session"))?;
-                    if !request.is_continuation() {
-                        request
-                            .bind_resource(&ResourceAddress::SessionToolResult {
-                                session_id,
-                                event_id: source.item.recorded.id.to_string(),
-                            })
-                            .map_err(failed)?;
-                    }
-                    let page = archive::read(
-                        &history,
-                        &cut,
-                        &source.item,
-                        &source.tool_name,
-                        &request,
+                        session_id,
+                        event_id,
+                        request,
                         cancellation,
                     )
-                    .await?;
-                    cancelled(cancellation)?;
-                    return serde_json::to_value(page).map(Output::Json).map_err(failed);
+                    .await;
                 }
             }
         }

@@ -410,6 +410,111 @@ export type AgentDeletePresetOutput_ThinkingLevel =
   | 'xhigh'
   | 'max'
   | 'ultra';
+export type AgentDeliverRootOperationInput_Action =
+  | {
+      kind: 'create';
+      input: AgentDeliverRootOperationInput_AgentSessionCreateInput;
+    }
+  | {
+      kind: 'send';
+      input: AgentDeliverRootOperationInput_AgentSessionSendInput;
+      caller?: AgentDeliverRootOperationInput_ExecutionIdentity | null;
+    }
+  | {
+      kind: 'wake';
+      sourceRoomId: string;
+      sourceMessageId: string;
+      targetSessionId: string;
+      author: AgentDeliverRootOperationInput_AgentRoomAuthor;
+      message: string;
+      evidence: AgentDeliverRootOperationInput_AgentPublishedRoomEvidence[];
+    }
+  | {
+      kind: 'complete';
+      originalOpId: string;
+      destination: AgentDeliverRootOperationInput_CompletionDestination;
+      workerSessionId: string;
+      messageId: string;
+      status: AgentDeliverRootOperationInput_CompletionStatus;
+    };
+export type AgentDeliverRootOperationInput_AgentSessionKind = 'agent' | 'room';
+export type AgentDeliverRootOperationInput_AgentSessionWorkspaceTarget =
+  | {
+      kind: 'same';
+    }
+  | {
+      kind: 'worktree';
+      path?: string | null;
+    }
+  | {
+      kind: 'directory';
+      path: string;
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    }
+  | {
+      kind: 'project';
+      projectId: string;
+      path: string;
+    };
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentDeliverRootOperationInput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentDeliverRootOperationInput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentDeliverRootOperationInput_AgentExecutorSelection;
+    };
+export type AgentDeliverRootOperationInput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentDeliverRootOperationInput_ExecutorEffort = string;
+export type AgentDeliverRootOperationInput_AgentSendDelivery = 'steer' | 'queue';
+export type AgentDeliverRootOperationInput_AgentSessionNotifyMode = 'notify_caller' | 'none';
+export type AgentDeliverRootOperationInput_RunId = string;
+export type AgentDeliverRootOperationInput_AgentRoomAuthor =
+  | {
+      kind: 'human';
+    }
+  | {
+      kind: 'session';
+      execution: AgentDeliverRootOperationInput_ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
+    };
+export type AgentDeliverRootOperationInput_CompletionDestination =
+  | {
+      kind: 'room';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    };
+export type AgentDeliverRootOperationInput_CompletionStatus = 'completed' | 'failed' | 'cancelled';
 export type AgentExternalUsageLimitsOutput_UsageLimit =
   | {
       kind: 'window';
@@ -1455,6 +1560,16 @@ export type AgentRoomManageInput_AgentRoomManageAction =
       memberSessionIds: string[];
     }
   | {
+      kind: 'add_remote_member';
+      rootId: string;
+      sessionId: string;
+    }
+  | {
+      kind: 'remove_remote_member';
+      rootId: string;
+      sessionId: string;
+    }
+  | {
       kind: 'react';
       messageId: string;
       emoji: string;
@@ -1487,6 +1602,11 @@ export type AgentRoomSearchOutput_AgentRoomAuthor =
   | {
       kind: 'session';
       execution: AgentRoomSearchOutput_ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
     };
 export type AgentRoomSearchOutput_RunId = string;
 export type AgentRoomSearchOutput_AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
@@ -1500,6 +1620,12 @@ export type AgentRoomSearchOutput_RoomDelivery =
       kind: 'rejected';
       sessionId: string;
       reason: string;
+    }
+  | {
+      kind: 'remote_pending';
+      rootId: string;
+      sessionId: string;
+      opId: string;
     };
 export type AgentRoomSearchOutput_AgentRoomActor =
   | {
@@ -2117,6 +2243,11 @@ export type AgentSessionManageOutput_AgentRoomAuthor =
   | {
       kind: 'session';
       execution: AgentSessionManageOutput_ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
     };
 export type AgentSessionManageOutput_AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
 export type AgentSessionManageOutput_RoomDelivery =
@@ -2129,6 +2260,12 @@ export type AgentSessionManageOutput_RoomDelivery =
       kind: 'rejected';
       sessionId: string;
       reason: string;
+    }
+  | {
+      kind: 'remote_pending';
+      rootId: string;
+      sessionId: string;
+      opId: string;
     };
 export type AgentSessionManageOutput_AgentRoomActor =
   | {
@@ -2611,6 +2748,11 @@ export type AgentSessionReadOutput_AgentRoomAuthor =
   | {
       kind: 'session';
       execution: AgentSessionReadOutput_ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
     };
 export type AgentSessionReadOutput_AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
 export type AgentSessionReadOutput_RoomDelivery =
@@ -2623,6 +2765,12 @@ export type AgentSessionReadOutput_RoomDelivery =
       kind: 'rejected';
       sessionId: string;
       reason: string;
+    }
+  | {
+      kind: 'remote_pending';
+      rootId: string;
+      sessionId: string;
+      opId: string;
     };
 /**
  * Derived execution outcome for a Room mention delivery.
@@ -3515,6 +3663,14 @@ export interface ServiceMethods {
         | {
             kind: 'thinkingLevelUnavailable';
           };
+    };
+    deliverRootOperation: {
+      mode: 'mutation';
+      input: {
+        requestDigest: string;
+        operation: AgentDeliverRootOperationInput_Operation;
+      };
+      output: unknown;
     };
     diagnostics: {
       mode: 'query';
@@ -4430,6 +4586,20 @@ export interface ServiceMethods {
             text: string;
           };
     };
+    readRootResource: {
+      mode: 'query';
+      input: Runtime.ReadInput;
+      output:
+        | {
+            kind: 'page';
+            value: unknown;
+          }
+        | {
+            kind: 'image';
+            mimeType: string;
+            data: string;
+          };
+    };
     recall: {
       mode: 'subscription';
       input: Runtime.RecallQuery;
@@ -4670,6 +4840,18 @@ export interface ServiceMethods {
     sessionCreate: {
       mode: 'mutation';
       input: {
+        /**
+         * Root that will own the new Session. Workspace paths are resolved there.
+         */
+        targetRoot?: string | null;
+        /**
+         * Revision of the material the caller used to prepare this Session.
+         */
+        sourceRevision?: string | null;
+        /**
+         * Digest of an optional patch prepared by the caller.
+         */
+        patchDigest?: string | null;
         title: string;
         kind?: AgentSessionCreateInput_AgentSessionKind | null;
         labels?: string[];
@@ -4821,6 +5003,10 @@ export interface ServiceMethods {
     sessionSend: {
       mode: 'mutation';
       input: {
+        /**
+         * Owning Root, or use a Root-qualified Session URI in sessionId.
+         */
+        rootId?: string | null;
         sessionId: string;
         message: string;
         /**
@@ -6352,6 +6538,98 @@ export interface AgentDeletePresetOutput_ModelSelection {
   modelId: string;
   [k: string]: unknown | undefined;
 }
+export interface AgentDeliverRootOperationInput_Operation {
+  opId: string;
+  sourceRoot: string;
+  targetRoot: string;
+  hopCount: number;
+  action: AgentDeliverRootOperationInput_Action;
+}
+export interface AgentDeliverRootOperationInput_AgentSessionCreateInput {
+  /**
+   * Root that will own the new Session. Workspace paths are resolved there.
+   */
+  targetRoot?: string | null;
+  /**
+   * Revision of the material the caller used to prepare this Session.
+   */
+  sourceRevision?: string | null;
+  /**
+   * Digest of an optional patch prepared by the caller.
+   */
+  patchDigest?: string | null;
+  title: string;
+  kind?: AgentDeliverRootOperationInput_AgentSessionKind | null;
+  labels?: string[];
+  workspace?: AgentDeliverRootOperationInput_AgentSessionWorkspaceTarget | null;
+  presetId?: string | null;
+  backend?: AgentDeliverRootOperationInput_AgentBackendPreference | null;
+  automaticTitle?: boolean | null;
+  tools?: string[] | null;
+  /**
+   * Seed the new conversation from an existing Session prefix instead of starting empty.
+   */
+  forkFrom?: AgentDeliverRootOperationInput_AgentSessionForkFrom | null;
+}
+export interface AgentDeliverRootOperationInput_AgentExecutorSelection {
+  executor: string;
+  settings: AgentDeliverRootOperationInput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentDeliverRootOperationInput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentDeliverRootOperationInput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+export interface AgentDeliverRootOperationInput_AgentSessionForkFrom {
+  sessionId: string;
+  /**
+   * Optional turn boundary to fork through; defaults to the end of the source Session.
+   */
+  turnId?: string | null;
+  expectedRevision?: number | null;
+}
+export interface AgentDeliverRootOperationInput_AgentSessionSendInput {
+  /**
+   * Owning Root, or use a Root-qualified Session URI in sessionId.
+   */
+  rootId?: string | null;
+  sessionId: string;
+  message: string;
+  /**
+   * Defaults to steer (injects cleanly at the next step boundary without aborting in-flight tools).
+   * Pass queue to wait until the current turn finishes before delivering.
+   */
+  delivery?: AgentDeliverRootOperationInput_AgentSendDelivery | null;
+  /**
+   * For Agent callers sending to a worker Session, defaults to notify_caller. Pass none to silence.
+   */
+  onComplete?: AgentDeliverRootOperationInput_AgentSessionNotifyMode | null;
+  backend?: AgentDeliverRootOperationInput_AgentBackendPreference | null;
+  expectedRunId?: AgentDeliverRootOperationInput_RunId | null;
+  attachments?: string[];
+  /**
+   * Agent Session IDs to notify when posting in a Room.
+   */
+  mentions?: string[];
+  /**
+   * Existing Room messageId being replied to.
+   */
+  replyTo?: string | null;
+}
+export interface AgentDeliverRootOperationInput_ExecutionIdentity {
+  sessionId: string;
+  turnId: string;
+  runId: AgentDeliverRootOperationInput_RunId;
+}
+export interface AgentDeliverRootOperationInput_AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
+}
 export interface AgentExternalUsageLimitsOutput_UsageQuantity {
   used: number;
   limit: number;
@@ -7141,6 +7419,7 @@ export interface AgentRoomSearchOutput_AgentRoomMessage {
   replyTo?: string | null;
   mentions: string[];
   deliveries: AgentRoomSearchOutput_RoomDelivery[];
+  publishedEvidence?: AgentRoomSearchOutput_AgentPublishedRoomEvidence[];
   editedAt?: number | null;
   deletedAt?: number | null;
   reactions?: AgentRoomSearchOutput_AgentRoomReaction[];
@@ -7161,6 +7440,12 @@ export interface AgentRoomSearchOutput_AgentHistoryAttachment {
   mimeType: string;
   bytes: number;
   kind: AgentRoomSearchOutput_AttachmentKind;
+}
+export interface AgentRoomSearchOutput_AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
 }
 export interface AgentRoomSearchOutput_AgentRoomReaction {
   emoji: string;
@@ -7438,6 +7723,7 @@ export interface AgentSessionManageOutput_AgentRoomMessage {
   replyTo?: string | null;
   mentions: string[];
   deliveries: AgentSessionManageOutput_RoomDelivery[];
+  publishedEvidence?: AgentSessionManageOutput_AgentPublishedRoomEvidence[];
   editedAt?: number | null;
   deletedAt?: number | null;
   reactions?: AgentSessionManageOutput_AgentRoomReaction[];
@@ -7458,6 +7744,12 @@ export interface AgentSessionManageOutput_AgentHistoryAttachment {
   mimeType: string;
   bytes: number;
   kind: AgentSessionManageOutput_AttachmentKind;
+}
+export interface AgentSessionManageOutput_AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
 }
 export interface AgentSessionManageOutput_AgentRoomReaction {
   emoji: string;
@@ -7628,6 +7920,7 @@ export interface AgentSessionReadOutput_AgentRoomOverview {
   pinnedMessageIds?: string[];
 }
 export interface AgentSessionReadOutput_AgentRoomMember {
+  rootId?: string | null;
   sessionId: string;
   title: string;
   presetName?: string | null;
@@ -7663,6 +7956,7 @@ export interface AgentSessionReadOutput_AgentRoomPostEntry {
   replyTo?: string | null;
   mentions?: string[];
   deliveries?: AgentSessionReadOutput_RoomDelivery[];
+  publishedEvidence?: AgentSessionReadOutput_AgentPublishedRoomEvidence[];
   deliveryStates?: AgentSessionReadOutput_AgentRoomDeliveryState[];
   reactions?: AgentSessionReadOutput_AgentRoomReaction[];
   pinned?: boolean;
@@ -7678,6 +7972,12 @@ export interface AgentSessionReadOutput_AgentRoomAttachmentEntry {
    * Pass directly to Read({ path }) to inspect this Room attachment.
    */
   resourcePath?: string | null;
+}
+export interface AgentSessionReadOutput_AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
 }
 export interface AgentSessionReadOutput_AgentRoomReaction {
   emoji: string;

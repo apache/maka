@@ -137,6 +137,7 @@ export function RoomView(props: {
 
   const rooms = createRoomWorkspace({
     host: props.host,
+    directory: input.directory,
     selected,
     selectRoom: input.selectRoom,
     agentSession: input.agentSessionId,

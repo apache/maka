@@ -1356,7 +1356,7 @@ async fn workspace_write_mcp_tool_approvals_cas_and_read_only_floor() -> TestRes
                     &route,
                     &req_id,
                     |_| "Continue after recovery.".into(),
-                    maka_agent_facts::message::MessageOrigin::Session { execution: source.clone() },
+                    maka_agent_facts::message::MessageOrigin::Session { execution: source.clone(), hop_count: None },
                     maka_agent_state::queue::Placement::Followup,
                     None,
                     maka_agent_facts::durable::UnixMillis(crate::owner::now() as i64),

@@ -53,6 +53,7 @@ impl Owner {
             self.start_schedules();
             self.start_bot_wake();
             self.start_completion_notifications();
+            self.start_root_delivery();
         }
         let owner = self.clone();
         self.producers.spawn(async move { owner.schedule().await });

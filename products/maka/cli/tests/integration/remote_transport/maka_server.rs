@@ -58,6 +58,49 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+async fn agent_call(client: &Client, method: &str, input: Value) -> Result<Value, String> {
+    use maka_host_runtime::application::transport::Reply;
+    use maka_plugin_core::operation::{
+        OperationCleanup, OperationOutcome, OperationResult, Receipt,
+    };
+
+    let mut call = client
+        .call("agent", method.into(), input, Default::default())
+        .await?;
+    if let Err(error) = call.start().await {
+        call.close().await.unwrap();
+        return Err(error);
+    }
+    let reply = match call.receive().await.unwrap() {
+        Reply::Prepared { .. } => call
+            .confirm(json!({"fixture":"enrolled-root"}))
+            .await
+            .unwrap(),
+        reply => reply,
+    };
+    call.close().await.unwrap();
+    match reply {
+        Reply::Finished { result, cleanup } => {
+            cleanup.unwrap();
+            result
+        }
+        Reply::Mutation { reply, cleanup } => {
+            cleanup.unwrap();
+            match reply.receipt {
+                Receipt::Recorded {
+                    outcome: OperationOutcome::Returned { result },
+                    cleanup: OperationCleanup::Confirmed,
+                } => match result {
+                    OperationResult::Success { value } => Ok(value),
+                    OperationResult::Failure { diagnostic } => Err(diagnostic),
+                },
+                unexpected => panic!("unsettled Agent mutation: {unexpected:?}"),
+            }
+        }
+        unexpected => panic!("unexpected Agent reply: {unexpected:?}"),
+    }
+}
+
 #[tokio::test]
 async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restart() {
     timeout(Duration::from_secs(180), async {
@@ -241,7 +284,7 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         let relay = Relay::new(
             &directory.hosts[0].relay_urls[0],
             None,
-            directory.relay_auth_token,
+            directory.relay_auth_token.clone(),
         )
         .unwrap();
         let peers = PeerEndpoint::bind(&identity, &[relay], true).await.unwrap();
@@ -258,6 +301,49 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         let peer_b = route_to("Beta");
         let (connection_a, connection_b) =
             tokio::join!(connect(&peers, peer_a), connect(&peers, peer_b));
+
+        use maka_agent_api::contract::cross_root::{Action, DELIVER, DeliveryRequest, Operation, READ};
+        let root_a = local_a.source().state_domain.clone();
+        let root_b = local_b.source().state_domain.clone();
+        let created = agent_call(&local_a, "sessionCreate", json!({
+            "title":"Created through the enrolled Host", "kind":"room", "targetRoot":root_b,
+            "workspace":{"kind":"directory","path":b.workspace},
+        })).await.unwrap();
+        assert_eq!(created["kind"], "created", "{created}");
+        assert_eq!(created["session"]["dataSource"]["stateDomain"], root_b);
+        let public_session = created["session"]["id"].as_str().unwrap();
+        let posted = agent_call(&local_a, "sessionSend", json!({
+            "rootId":root_b, "sessionId":public_session, "message":"Room message from Alpha",
+        })).await.unwrap();
+        assert_eq!(posted["kind"], "posted", "{posted}");
+        let public_history = agent_call(&local_b, "history", json!({
+            "sessionId":public_session, "position":{"kind":"tail"},
+        })).await.unwrap();
+        assert!(public_history["page"]["items"].as_array().unwrap().iter().any(|message|
+            message["id"] == posted["messageId"] && message["content"]["text"] == "Room message from Alpha"
+        ), "{public_history}");
+
+
+        let private = agent_call(&local_b, "create", json!({
+            "title":"Private Room", "kind":"room", "incognito":true, "labels":[],
+            "workspace":{"kind":"directory","path":b.workspace},
+        })).await.unwrap();
+        assert_eq!(private["kind"], "created", "{private}");
+        let private_session = private["session"]["id"].as_str().unwrap();
+        let history = json!({"sessionId":private_session,"position":{"kind":"tail"}});
+        let read = |session| json!({"path":format!("maka://root/{root_b}/session/{session}")});
+        let delivery = |source_root: &str| {
+            let operation = Operation {
+                op_id: uuid::Uuid::new_v4(), source_root: source_root.into(), target_root: root_b.clone(),
+                hop_count: 0,
+                action: Action::Create { input: serde_json::from_value(json!({
+                    "title":"Invalid source claim", "kind":"room",
+                    "workspace":{"kind":"directory","path":b.workspace},
+                })).unwrap() },
+            };
+            let request_digest = maka_agent_facts::artifact::content_digest(&serde_json::to_vec(&operation).unwrap());
+            serde_json::to_value(DeliveryRequest { operation, request_digest }).unwrap()
+        };
 
         let peer_id = identity.public_key().to_string();
         let local_peer = PeerId::new(peer_id.clone()).unwrap();
@@ -296,9 +382,36 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         assert_revoked(&peers, peer_a).await;
         let mut still_connected = connection_b.connect_client().await.unwrap();
         read_logs(&mut still_connected).await;
+        let device_history = agent_call(&still_connected, "history", history.clone()).await.unwrap();
+        assert!(device_history["page"]["items"].is_array(), "{device_history}");
+        for (method, request) in [(READ, read(public_session)), (DELIVER, delivery(&root_a))] {
+            let denied = agent_call(&still_connected, method, request).await.unwrap_err();
+            assert!(denied.contains("cross_root_source_unbound"), "{denied}");
+        }
         still_connected.close().await.unwrap();
 
         first.quit(&mut local_a).await.unwrap();
+        let identity_file = a.root.join(maka_remote_pairing::HOST_IDENTITY_FILE);
+        let alpha_identity = tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&identity_file))
+            .await.unwrap().unwrap();
+        let relay = Relay::new(&directory.hosts[0].relay_urls[0], None, directory.relay_auth_token).unwrap();
+        let alpha_dialer = PeerEndpoint::bind(&alpha_identity, &[relay], true).await.unwrap();
+        let alpha_connection = alpha_dialer.connect(&parse_peer_id(peer_b).unwrap()).await.unwrap();
+        let mut authenticated_alpha = alpha_connection.connect_client().await.unwrap();
+        authenticated_alpha.refresh().await.unwrap();
+        assert!(authenticated_alpha.catalogue().describe("hostLogs").is_err());
+        let denied = agent_call(&authenticated_alpha, "history", history).await.unwrap_err();
+        assert!(denied.contains("method is not granted"), "{denied}");
+        let public = agent_call(&authenticated_alpha, READ, read(public_session)).await.unwrap();
+        assert_eq!(public["kind"], "page", "{public}");
+        let denied = agent_call(&authenticated_alpha, READ, read(private_session)).await.unwrap_err();
+        assert!(denied.contains("Private Sessions cannot be read across Roots"), "{denied}");
+        let denied = agent_call(&authenticated_alpha, DELIVER, delivery("different-root")).await.unwrap_err();
+        assert!(denied.contains("cross_root_source_peer_mismatch"), "{denied}");
+        authenticated_alpha.close().await.unwrap();
+        alpha_connection.close();
+        alpha_dialer.close().await;
+
         let mut candidate = command().into_std();
         candidate
             .args(["host", "candidate", "--root"])
@@ -799,8 +912,55 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
         let device_endpoint = PeerEndpoint::bind(&device, &[route], true).await.unwrap();
         wait_for_grant(&socket, local.epoch(), &retired_peer).await;
         wait_for_grant(&socket, local.epoch(), &device.public_key().to_string()).await;
-        let retired_connection = connect(&retired_endpoint, live_peer).await;
         let device_connection = connect(&device_endpoint, live_peer).await;
+        let retired_connection = retired_endpoint
+            .connect(&parse_peer_id(live_peer).unwrap())
+            .await
+            .unwrap();
+        use maka_agent_api::contract::cross_root::{
+            Action, DELIVER, DeliveryRequest, Operation, READ,
+        };
+        let live_root = local.source().state_domain.clone();
+        let mut retired_client = retired_connection.connect_client().await.unwrap();
+        let operation = Operation {
+            op_id: uuid::Uuid::new_v4(),
+            source_root: retired_root.to_string(),
+            target_root: live_root.clone(),
+            hop_count: 0,
+            action: Action::Create {
+                input: serde_json::from_value(json!({
+                    "kind":"room", "title":"Shared with Retired",
+                    "workspace":{"kind":"directory","path":sandbox.workspace},
+                }))
+                .unwrap(),
+            },
+        };
+        let request_digest =
+            maka_agent_facts::artifact::content_digest(&serde_json::to_vec(&operation).unwrap());
+        let created = agent_call(
+            &retired_client,
+            DELIVER,
+            serde_json::to_value(DeliveryRequest {
+                operation,
+                request_digest,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["kind"], "created", "{created}");
+        let shared_room = created["session"]["id"].as_str().unwrap();
+        let read = agent_call(
+            &retired_client,
+            READ,
+            json!({
+                "path":format!("maka://root/{live_root}/session/{shared_room}"),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read["kind"], "page", "{read}");
+
         let before = client.directory(&ordinary.device_token).await.unwrap();
         assert!(
             before
@@ -882,6 +1042,24 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
             .unwrap();
         assert!(retired_connection.access_revoked());
         assert_revoked(&retired_endpoint, live_peer).await;
+        assert!(
+            retired_client.refresh().await.is_err(),
+            "revoked session still accepts requests"
+        );
+        let denied = agent_call(
+            &local,
+            "sessionSend",
+            json!({
+                "rootId":retired_root, "sessionId":"remote-room", "message":"After revocation",
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            denied.contains("absent from the enrolled directory"),
+            "{denied}"
+        );
+
         let mut remote = device_connection.connect_client().await.unwrap();
         read_logs(&mut remote).await;
         remote.close().await.unwrap();

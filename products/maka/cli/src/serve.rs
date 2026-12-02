@@ -19,6 +19,7 @@
 
 mod mirror_sync;
 pub(super) mod remote_access;
+pub(super) mod root_routes;
 
 use clap::Args;
 use maka_event_log::root::{ROOT_MARKER, RootNamespaces, RootOwner};
@@ -32,6 +33,7 @@ use serde_json::json;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -201,6 +203,7 @@ pub(super) async fn run_owned(
         Some(address) => Some(WebSocketListener::bind(address, Vec::new()).await?),
         None => None,
     };
+    let router = Arc::new(root_routes::DirectoryRouter::default());
     let host = crate::application::open_host(
         owner,
         Options {
@@ -217,23 +220,24 @@ pub(super) async fn run_owned(
             })
             .unwrap_or(crate::application::Roots::Saved),
         None,
+        Some(router.clone()),
     )
     .await?;
-    serve_product(host, websocket, routing, cancellation).await
+    serve_product(host, websocket, routing, cancellation, router).await
 }
 enum Routing {
     Override(Remote),
     Background(BackgroundRouting),
 }
 
-enum BackgroundRouting {
+pub(super) enum BackgroundRouting {
     Saved,
     Joined(crate::server::Membership),
     InvalidMembership,
 }
 
 impl BackgroundRouting {
-    async fn load(root: &Path) -> Self {
+    pub(super) async fn load(root: &Path) -> Self {
         match crate::server::Membership::load(root.to_owned()).await {
             Ok(None) => Self::Saved,
             Ok(Some(membership)) => Self::Joined(membership),
@@ -255,6 +259,7 @@ async fn serve_product(
     websocket: Option<WebSocketListener>,
     routing: Routing,
     cancellation: CancellationToken,
+    router: Arc<root_routes::DirectoryRouter>,
 ) -> Result<(), HostError> {
     let result = async {
         let host = &product.host;
@@ -299,7 +304,7 @@ async fn serve_product(
         };
         let registration = host.publish_registration(&endpoint.path, websocket_addr)?;
         println!("{ready}");
-        let result = listen_with_routing(endpoint, websocket, &product, cancellation, routing).await;
+        let result = listen_with_routing(endpoint, websocket, &product, cancellation, routing, router).await;
         result.and(registration.remove().map_err(Into::into))
     }.await;
     let cleanup = product.shutdown().await;
@@ -331,14 +336,16 @@ pub(super) async fn listen(
     websocket: Option<WebSocketListener>,
     product: &crate::application::ProductHost,
     cancellation: CancellationToken,
+    routing: BackgroundRouting,
+    router: Arc<root_routes::DirectoryRouter>,
 ) -> Result<(), HostError> {
-    let routing = BackgroundRouting::load(product.host.root_owner().canonical_path()).await;
     listen_with_routing(
         endpoint,
         websocket,
         product,
         cancellation,
         ReadyRouting::Background(routing),
+        router,
     )
     .await
 }
@@ -349,6 +356,7 @@ async fn listen_with_routing(
     product: &crate::application::ProductHost,
     cancellation: CancellationToken,
     routing: ReadyRouting,
+    router: Arc<root_routes::DirectoryRouter>,
 ) -> Result<(), HostError> {
     let host = &product.host;
     let (sender, ingress) = HostPeerTransport::ingress();
@@ -366,6 +374,7 @@ async fn listen_with_routing(
         commands,
         cancellation.clone(),
         routing,
+        router,
     );
     tokio::pin!(serving, managing);
     tokio::select! {
