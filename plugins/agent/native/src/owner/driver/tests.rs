@@ -5886,14 +5886,17 @@ mod model_recovery {
                 } else {
                     None
                 };
+                let before = model.prefix_reuse_stats();
                 let mut hot = tokio::time::timeout(
                     Duration::from_secs(15),
                     model.prepare_step(&view, mode, driver, PrepareStepFor::Dispatch),
                 )
                 .await??;
+                // A miss rebuilds and retains a fresh prefix for the next continuation, so
+                // whether the predecessor's prefix was extended shows in the reuse counter.
                 assert_eq!(
-                    model.has_wire_prefix(),
-                    !changed_control && !resident_pressure
+                    model.prefix_reuse_stats().wire_hits - before.wire_hits,
+                    usize::from(!changed_control && !resident_pressure)
                 );
                 drop(pressure);
                 assert_eq!(hot.request.source_capture, oracle.request.source_capture);
