@@ -37,7 +37,13 @@ import { C, captionTextStyle, fontWeights, fontSizes } from './ui';
 function ComputerPermissionSetupEntry() {
   const params = shell.params as {
     settingsGuide?: { application: string; grant: Parameters<typeof systemPermissionName>[0] };
-    systemPermission?: { sessionId: string; requestId: string; request: SystemPermissionRequest };
+    systemPermission?: {
+      sessionId: string;
+      requestId: string;
+      request: SystemPermissionRequest;
+      remote: boolean;
+      computer?: string | null;
+    };
     nativeApplicationDrag?: boolean;
     languagePreference: {
       preference: LanguagePreference;
@@ -129,6 +135,8 @@ function ComputerPermissionSetupEntry() {
             client={computerPermissionClient(host, owner.sessionId, owner.requestId)}
             request={owner.request}
             presentation="window"
+            remote={owner.remote}
+            remoteComputer={owner.computer ?? undefined}
             nativeApplicationDrag={params.nativeApplicationDrag === true}
             onClose={async () => {
               await shell.call('computerPermissions.close');

@@ -47,7 +47,6 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use operation::Operations;
 
-const PAIR_SCHEME: &str = "maka://pair/v1?payload=";
 const RECEIPT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const UPLOAD_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
 const CHAT_MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -550,8 +549,8 @@ impl HostBridge {
         }
     }
 
-    pub fn queue_pairing_uri(&self, uri: String) {
-        if uri.starts_with(PAIR_SCHEME) {
+    pub fn queue_onboarding_uri(&self, uri: String) {
+        if uri.starts_with("maka://pair/v1?payload=") || uri.starts_with("maka://server/v1?") {
             *self.bridge.pending_uri.lock().expect("pairing URI lock") = Some(uri);
         }
     }
@@ -709,9 +708,9 @@ impl Bridge {
         if let Some(directory) = &state.directory {
             for host in &directory.hosts {
                 let root = host.root_id.as_str();
-                let status = connections
-                    .entry(root.to_owned())
-                    .or_insert_with(|| json!({"status": "offline", "autoReconnect": false}));
+                let status = connections.entry(root.to_owned()).or_insert_with(|| {
+                    json!({"status": "offline", "autoReconnect": !state.reconnect_paused(root, host.peer_id.as_str())})
+                });
                 hosts.push(json!({
                     "rootId": root, "hostName": host.display_name, "peerId": host.peer_id,
                     "endpoints": [], "mirrored": true, "status": status["status"],

@@ -47,7 +47,10 @@ use uuid::Uuid;
 
 const CATALOG: &str = "test.workbench.session_catalog";
 
-struct Sessions(String);
+struct Sessions {
+    label: String,
+    root: String,
+}
 
 impl Handler for Sessions {
     fn call(
@@ -56,16 +59,45 @@ impl Handler for Sessions {
         input: Value,
         _context: Context,
     ) -> Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>> {
-        assert_eq!(method, "observe");
-        let kind = match input["sessionId"].as_str() {
-            Some("shared-chat") => "agent",
-            Some("shared-room") => "room",
-            _ => panic!("unexpected session selector {input}"),
+        let result = match method.as_str() {
+            "observe" => {
+                let kind = match input["sessionId"].as_str() {
+                    Some("shared-chat") => "agent",
+                    Some("shared-room") => "room",
+                    _ => panic!("unexpected session selector {input}"),
+                };
+                json!({"session":{
+                    "id":input["sessionId"],"kind":kind,"title":format!("{} {kind}", self.label),
+                }})
+            }
+            "interaction" => {
+                assert_eq!(self.label, "Remote");
+                assert_eq!(
+                    input,
+                    json!({"sessionId":"shared-chat","requestId":"permission"})
+                );
+                json!({
+                    "execution":{
+                        "sessionId":"shared-chat","turnId":"turn",
+                        "runId":"6250e402-09a2-45c2-bb90-21b2a50541e7"
+                    },
+                    "requestId":"permission","createdAt":1,"outcome":null,
+                    "request":{
+                        "kind":"system_permission","toolUseId":"tool","application":"Remote Maka",
+                        "grants":["accessibility"],
+                        "applicationLocation":{
+                            "stateDomain":self.root,"fileUrl":"file:///Applications/Remote%20Maka.app",
+                        }
+                    },
+                })
+            }
+            "assistantPreferences" => {
+                assert_eq!(self.label, "Local");
+                json!({"language":"en","revision":1})
+            }
+            _ => panic!("unexpected method {method}"),
         };
-        let observed = json!({"session":{
-            "id":input["sessionId"],"kind":kind,"title":format!("{} {kind}", self.0),
-        }});
-        Box::pin(async move { Ok(observed.into()) })
+        Box::pin(async move { Ok(result.into()) })
     }
 }
 
@@ -108,7 +140,9 @@ impl Running {
         let catalog: Contract = serde_json::from_value(json!({
             "name":"maka.test.WorkbenchSessions", "version":1, "transport":"remote",
             "interface":{"kind":"service","methods":{
-                "observe":{"mode":"query","input":{"type":"object"},"output":{"type":"object"},"resources":{}}
+                "observe":{"mode":"query","input":{"type":"object"},"output":{"type":"object"},"resources":{}},
+                "interaction":{"mode":"query","input":{"type":"object"},"output":{"type":"object"},"resources":{}},
+                "assistantPreferences":{"mode":"query","input":{"type":"object"},"output":{"type":"object"},"resources":{}}
             }}
         })).unwrap();
         let probe = package(
@@ -136,23 +170,31 @@ impl Running {
                 "configuration":{"type":"object"},"exports":{},
                 "imports":{
                     "agent":{"contract":catalog,"cardinality":{"kind":"one"}},
+                    "settings":{"contract":catalog,"cardinality":{"kind":"one"}},
                     "receipts":{"contract":receipt_contract,"cardinality":{"kind":"one"}}
                 }
             }),
         );
+        let settings = label == "Local";
+        let root_for_probe = root_id.clone();
         let mut native = NativeRegistry::default();
         native
             .insert(
                 CATALOG.into(),
                 Arc::new(move |_, _| {
                     let contract = catalog.clone();
+                    let root = root_for_probe.clone();
                     Box::pin(async move {
                         NativeActivation {
                             exports: Ok(BTreeMap::from([(
                                 "Sessions".into(),
                                 Published {
                                     contract,
-                                    value: Arc::new(Sessions(label.into())) as Arc<dyn Handler>,
+                                    value: Arc::new(Sessions {
+                                        label: label.into(),
+                                        root,
+                                    })
+                                        as Arc<dyn Handler>,
                                 },
                             )])),
                             owner: Arc::new(()),
@@ -171,16 +213,24 @@ impl Running {
                 "gateway":{"key":consumer,"package":{"source":"pinned","package":gateway.application_ref()},"usePackage":"host",
                     "bindings":{
                         "agent":[{"kind":"instance","path":["catalog"],"export":"Sessions"}],
+                        "settings":[{"kind":"instance","path":["catalog"],"export":"Sessions"}],
                         "receipts":[{"kind":"instance","path":["receipts"],"export":"Receipts"}]
                     }}
             }})).unwrap(),
             vec![], vec![probe, receipts, gateway],
         ).await.unwrap();
+        let mut endpoints = json!({
+            "agent":{"consumer":[consumer],"import":"agent","grant":{"methods":["observe","interaction"],"recovery":false}},
+            "receipts":{"consumer":[consumer],"import":"receipts","grant":{"methods":["read"],"recovery":true}}
+        });
+        if settings {
+            endpoints["settings"] = json!({
+                "consumer":[consumer],"import":"settings",
+                "grant":{"methods":["assistantPreferences"],"recovery":false}
+            });
+        }
         let configuration = Configuration::PublicHost {
-            endpoints: serde_json::from_value(json!({
-                "agent":{"consumer":[consumer],"import":"agent","grant":{"methods":["observe"],"recovery":false}},
-                "receipts":{"consumer":[consumer],"import":"receipts","grant":{"methods":["read"],"recovery":true}}
-            })).unwrap(),
+            endpoints: serde_json::from_value(endpoints).unwrap(),
             native: Default::default(),
             product_methods: Default::default(),
         };
@@ -243,6 +293,24 @@ impl Running {
         }
     }
 
+    async fn connect(&self, shell: Instance<ApplicationHost>) -> Instance<ApplicationHost> {
+        ApplicationHost::connect_root(
+            shell.clone(),
+            ConnectRoot {
+                root_id: self.root.clone(),
+                endpoint: format!("ws://{}/runtime-host", self.address),
+                bearer: self.bearer.clone(),
+                name: Some("Remote".into()),
+                client_instance: None,
+            },
+        )
+        .await
+        .unwrap();
+        ApplicationHost::scope_root(shell, self.root.clone())
+            .await
+            .unwrap()
+    }
+
     async fn close(mut self) {
         self.client.close().await.unwrap();
         self.stop.cancel();
@@ -267,21 +335,7 @@ async fn workbench_application_scope_opens_remote_conversation_and_room_with_sha
         client: ApplicationClient::Root,
         initial_session: None,
     });
-    ApplicationHost::connect_root(
-        shell.clone(),
-        ConnectRoot {
-            root_id: remote.root.clone(),
-            endpoint: format!("ws://{}/runtime-host", remote.address),
-            bearer: remote.bearer.clone(),
-            name: Some("Remote".into()),
-            client_instance: None,
-        },
-    )
-    .await
-    .unwrap();
-    let scoped = ApplicationHost::scope_root(shell.clone(), remote.root.clone())
-        .await
-        .unwrap();
+    let scoped = remote.connect(shell.clone()).await;
     for (id, kind) in [("shared-chat", "agent"), ("shared-room", "room")] {
         assert_eq!(
             ApplicationHost::query(
@@ -307,6 +361,59 @@ async fn workbench_application_scope_opens_remote_conversation_and_room_with_sha
         );
     }
     drop(scoped);
+    bindings.close().await.unwrap();
+    remote.close().await;
+    local.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn remote_permission_request_reaches_the_desktop_with_no_local_application_drag() {
+    let local = Running::start("Local").await;
+    let remote = Running::start("Remote").await;
+    let bindings = Bindings::new(local.client.clone(), Handle::current());
+    let shell = Instance::new(ApplicationHost {
+        owner: bindings.owner.clone(),
+        client: ApplicationClient::Root,
+        initial_session: None,
+    });
+    let scoped = remote.connect(shell).await;
+    assert!(!scoped.with(ApplicationHost::system_permission_window));
+    let (sender, mut windows) = tokio::sync::mpsc::unbounded_channel();
+    bindings.set_system_permission_windows(sender);
+    assert!(scoped.with(ApplicationHost::system_permission_window));
+
+    ApplicationHost::open_system_permission_setup(
+        scoped.clone(),
+        "shared-chat".into(),
+        "permission".into(),
+    )
+    .await
+    .unwrap();
+    let window = windows
+        .try_recv()
+        .expect("desktop received the remote request");
+    let params = window.configuration().host.params();
+    assert_eq!(params["systemPermission"]["sessionId"], "shared-chat");
+    assert_eq!(params["systemPermission"]["requestId"], "permission");
+    assert_eq!(
+        params["systemPermission"]["request"]["application"],
+        "Remote Maka"
+    );
+    assert_eq!(params["systemPermission"]["remote"], true);
+    assert_eq!(params["systemPermission"]["computer"], "Remote");
+    assert_eq!(params["languagePreference"]["preference"], "en");
+    assert_eq!(window.application(), None);
+    assert_eq!(
+        ApplicationHost::system_permission_actions(
+            scoped,
+            "shared-chat".into(),
+            "permission".into(),
+        )
+        .await
+        .unwrap(),
+        Vec::<String>::new()
+    );
+    drop(window);
     bindings.close().await.unwrap();
     remote.close().await;
     local.close().await;

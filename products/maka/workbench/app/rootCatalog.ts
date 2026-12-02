@@ -19,38 +19,50 @@
 
 import { cleanup, computed, effect, signal } from 'nsh';
 import type {
-  AgentProject,
   AgentProjectCursor,
   AgentProjectsPage,
-  AgentSession,
   AgentSessionFilter,
   AgentSessionPage,
   AgentSessionPosition,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { rootClient, type RootSubscription } from './rootClient';
+import {
+  mirrorPage,
+  type MirrorProjects,
+  type MirrorSessions,
+} from '../../../../plugins/shared/makaServer';
+import { readMirror, rootClient, type RootSubscription } from './rootClient';
 import {
   checkoutKey,
   checkoutPath,
   groupLogicalProjects,
   mergeCatalogHeads,
   normalizeRepositoryIdentity,
+  type CatalogProject,
+  type CatalogSession,
   type RootInfo,
 } from './scopedRoots';
 import { errorMessage, UiError } from './text';
 
 const PAGE_SIZE = 32;
-type Window = { page: AgentSessionPage; sessions: AgentSession[] };
+type Window = {
+  page: { revision: string; after: string | null };
+  sessions: CatalogSession[];
+};
 type RootRead = {
   root: RootInfo;
   filter: AgentSessionFilter;
+  mirrored: boolean;
   stream?: RootSubscription<AgentSessionPage>;
   window?: Window;
+  mirrorCursor?: unknown | null;
+  mirrorSyncedAt?: number;
+  mirrorProjectNames?: Map<string, string>;
   cursors: Set<string>;
   extending?: Window;
   superseded?: Window;
   catalogError?: unknown;
   projectError?: unknown;
-  projects?: AgentProject[];
+  projects?: CatalogProject[];
 };
 
 const listInput = (
@@ -90,7 +102,7 @@ export function createRootCatalog(
   const loadProjects = async (read: RootRead) => {
     const root = rootClient(read.root.rootId);
     try {
-      const projects: AgentProject[] = [];
+      const projects: CatalogProject[] = [];
       let cursor: AgentProjectCursor | null = null;
       do {
         const page: AgentProjectsPage = await root.query('agent', 'projects', {
@@ -110,6 +122,92 @@ export function createRootCatalog(
       read.projectError = reason;
     }
     publish();
+  };
+
+  const toMirroredSessions = (
+    read: RootRead,
+    items: MirrorSessions['sessions'],
+    offset: number,
+  ): CatalogSession[] => {
+    const baseTime = read.mirrorSyncedAt ?? 0;
+    const projectNames = read.mirrorProjectNames ?? new Map<string, string>();
+    return items
+      .filter((item) => item.kind === 'agent')
+      .map((item, index) => ({
+        id: item.sessionId,
+        kind: item.kind,
+        title: item.title,
+        updatedAt: Math.max(0, baseTime - offset - index),
+        pinned: false,
+        activity: 'idle' as const,
+        workspace: {
+          path: (item.projectId ? projectNames.get(item.projectId) : undefined) ?? read.root.name,
+          projectId: item.projectId,
+          worktree: null,
+        },
+      }));
+  };
+
+  const loadMirrored = async (read: RootRead) => {
+    try {
+      const projectsReply = await readMirror({ kind: 'projects' });
+      if (!owns(read)) return;
+      const projectNames = new Map<string, string>();
+      const mirroredProjects: CatalogProject[] = [];
+      if (projectsReply.kind === 'ready') {
+        const value = projectsReply.value as MirrorProjects;
+        for (const group of value.projects) {
+          for (const checkout of group.checkouts) {
+            if (checkout.rootId !== read.root.rootId) continue;
+            projectNames.set(checkout.projectId, checkout.name);
+            mirroredProjects.push({
+              reference: { id: checkout.projectId },
+              name: checkout.name,
+              path: checkout.name,
+              available: true,
+              archived: false,
+            });
+            identities.set(
+              checkoutKey(read.root.rootId, checkout.name),
+              checkout.repoIdentity ?? null,
+            );
+          }
+        }
+      }
+      read.mirrorProjectNames = projectNames;
+      read.projects = mirroredProjects;
+
+      let result = await mirrorPage(readMirror, {
+        kind: 'sessions',
+        rootId: read.root.rootId,
+      });
+      if (!owns(read)) return;
+      if (result.reply.kind === 'changed') {
+        result = await mirrorPage(readMirror, {
+          kind: 'sessions',
+          rootId: read.root.rootId,
+        });
+        if (!owns(read)) return;
+      }
+      if (result.reply.kind !== 'ready') {
+        read.window = { page: { revision: 'mirror', after: null }, sessions: [] };
+        publish();
+        return;
+      }
+      const value = result.reply.value as MirrorSessions;
+      const coverage = value.coverage.find((item) => item.rootId === read.root.rootId);
+      read.mirrorSyncedAt = coverage?.lastSyncedAtMs ?? Date.now();
+      read.mirrorCursor = value.nextCursor;
+      const sessions = toMirroredSessions(read, value.sessions, 0);
+      read.window = {
+        page: { revision: 'mirror', after: value.nextCursor != null ? 'mirror' : null },
+        sessions,
+      };
+      read.catalogError = undefined;
+    } catch (reason) {
+      if (owns(read)) read.catalogError = reason;
+    }
+    if (owns(read)) publish();
   };
 
   const watch = async (read: RootRead) => {
@@ -156,17 +254,33 @@ export function createRootCatalog(
   };
 
   effect(() => {
-    const connected = active()
-      ? roots().filter((root) => root.connected && root.endpoints.includes('agent'))
-      : [];
+    const allRoots = active() ? roots() : [];
+    const connected = allRoots.filter((root) => root.connected && root.endpoints.includes('agent'));
     const currentFilter = filter();
+    const mirrored =
+      currentFilter === 'all' ? allRoots.filter((root) => !root.connected && root.mirrored) : [];
     restart();
     clear();
     for (const root of connected) {
-      const read: RootRead = { root, filter: currentFilter, cursors: new Set() };
+      const read: RootRead = {
+        root,
+        filter: currentFilter,
+        mirrored: false,
+        cursors: new Set(),
+      };
       sources.set(root.rootId, read);
       void watch(read);
       if (currentFilter === 'all') void loadProjects(read);
+    }
+    for (const root of mirrored) {
+      const read: RootRead = {
+        root,
+        filter: currentFilter,
+        mirrored: true,
+        cursors: new Set(),
+      };
+      sources.set(root.rootId, read);
+      void loadMirrored(read);
     }
     change.update((value) => value + 1);
   });
@@ -175,9 +289,38 @@ export function createRootCatalog(
     const previous = read.window;
     if (!previous?.page.after || read.extending === previous || read.superseded === previous)
       return;
-    const { after: cursor, revision } = previous.page;
     read.extending = previous;
     const current = () => owns(read) && read.window === previous;
+    if (read.mirrored) {
+      try {
+        const { reply, restarted } = await mirrorPage(readMirror, {
+          kind: 'sessions',
+          rootId: read.root.rootId,
+          cursor: read.mirrorCursor ?? undefined,
+        });
+        if (!current()) return;
+        if (reply.kind !== 'ready') {
+          read.mirrorCursor = null;
+          read.window = { page: { revision: 'mirror', after: null }, sessions: previous.sessions };
+          return;
+        }
+        const value = reply.value as MirrorSessions;
+        read.mirrorCursor = value.nextCursor;
+        const base = restarted ? [] : previous.sessions;
+        const added = toMirroredSessions(read, value.sessions, base.length);
+        read.window = {
+          page: { revision: 'mirror', after: value.nextCursor != null ? 'mirror' : null },
+          sessions: [...base, ...added],
+        };
+      } catch (reason) {
+        if (current()) read.catalogError = reason;
+      } finally {
+        if (read.extending === previous) read.extending = undefined;
+        if (owns(read)) publish();
+      }
+      return;
+    }
+    const { after: cursor, revision } = previous.page;
     try {
       const next = await rootClient(read.root.rootId).query(
         'agent',
@@ -236,6 +379,7 @@ export function createRootCatalog(
   function identifyCheckouts() {
     if (!alive || !active() || filter() !== 'all') return;
     for (const { ref, session } of merged().rows) {
+      if (sources.get(ref.rootId)?.mirrored) continue;
       const key = checkoutKey(ref.rootId, checkoutPath(session));
       if (identities.has(key) || inFlight.has(key)) continue;
       inFlight.add(key);

@@ -47,13 +47,32 @@ impl SystemPermissionWindow {
     }
 }
 
+fn desktop_owner(owner: &Arc<Owner>) -> Option<Arc<Owner>> {
+    match &owner.desktop_owner {
+        Some(parent) => parent.upgrade(),
+        None => Some(owner.clone()),
+    }
+}
+
+pub(super) fn available(owner: &Arc<Owner>) -> bool {
+    desktop_owner(owner).is_some_and(|desktop| {
+        desktop
+            .permission_windows
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|sender| !sender.is_closed())
+    })
+}
+
 pub(super) async fn open(
     owner: Arc<Owner>,
     source: ApplicationClient,
     session_id: String,
     request_id: String,
 ) -> Result<(), String> {
-    let sender = owner
+    let desktop = desktop_owner(&owner).ok_or("The system-permission window is unavailable")?;
+    let sender = desktop
         .permission_windows
         .lock()
         .unwrap()
@@ -71,9 +90,28 @@ pub(super) async fn open(
     if record.outcome.is_some() {
         return Err("This system-permission request has already finished".into());
     }
-    let application = if system_permission::actions(&record, &owner.client().source().state_domain)
-        .iter()
-        .any(|action| action == "reveal_application")
+    let remote = owner.filesystem == HostFilesystem::Remote
+        || client.source().state_domain != owner.local_root_id;
+    let computer = if remote {
+        desktop
+            .fleet
+            .roots()
+            .await
+            .ok()
+            .and_then(|roots| {
+                roots
+                    .into_iter()
+                    .find(|root| root.root_id.to_string() == client.source().state_domain)
+                    .map(|root| root.name)
+            })
+            .filter(|name| !name.trim().is_empty())
+    } else {
+        None
+    };
+    let application = if !remote
+        && system_permission::actions(&record, &owner.local_root_id)
+            .iter()
+            .any(|action| action == "reveal_application")
     {
         application_location
             .as_ref()
@@ -101,9 +139,10 @@ pub(super) async fn open(
     let source = ApplicationClient::Permission(client);
     let config = configuration(
         &owner,
+        &desktop,
         source,
         "systemPermission",
-        serde_json::json!({"sessionId":session_id,"requestId":request_id,"request":record.request}),
+        serde_json::json!({"sessionId":session_id,"requestId":request_id,"request":record.request,"remote":remote,"computer":computer}),
     )
     .await?;
     sender
@@ -118,11 +157,12 @@ pub(super) async fn open(
 
 async fn configuration(
     owner: &Arc<Owner>,
+    desktop: &Owner,
     source: ApplicationClient,
     parameter: &str,
     value: JsonValue,
 ) -> Result<EngineConfig, String> {
-    let preferences = owner
+    let preferences = desktop
         .client()
         .query("settings", "assistantPreferences", serde_json::json!({}))
         .await?;
@@ -221,6 +261,7 @@ pub(super) async fn show_guide(
     let application = application
         .filter(|p| p.is_absolute() && p.extension().is_some_and(|ext| ext == "app") && p.is_dir());
     let config = configuration(
+        owner,
         owner,
         source,
         "settingsGuide",

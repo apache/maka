@@ -33,10 +33,17 @@ export function creationTarget(roots: readonly RootInfo[], selectedRootId: strin
     ? roots.find(({ kind }) => kind === 'local')
     : roots.find(({ rootId }) => rootId === selectedRootId);
 }
-export type ScopedCatalogRow = { ref: ScopedSessionRef; session: AgentSession };
+export type CatalogSession = Pick<
+  AgentSession,
+  'id' | 'kind' | 'title' | 'updatedAt' | 'pinned' | 'activity' | 'workspace'
+>;
+export type CatalogProject = Pick<AgentProject, 'name' | 'path' | 'available' | 'archived'> & {
+  reference: { id: string };
+};
+export type ScopedCatalogRow = { ref: ScopedSessionRef; session: CatalogSession };
 export type CatalogSource = {
   rootId: string;
-  sessions: readonly AgentSession[];
+  sessions: readonly CatalogSession[];
   after: string | null;
 };
 
@@ -45,7 +52,7 @@ export const sessionKey = ({ rootId, sessionId }: ScopedSessionRef) =>
 
 export const checkoutKey = (rootId: string, path: string) => JSON.stringify([rootId, path]);
 
-export function checkoutPath(session: AgentSession): string {
+export function checkoutPath(session: CatalogSession): string {
   return session.workspace.worktree?.directory ?? session.workspace.path;
 }
 
@@ -144,11 +151,11 @@ export type LogicalProjectGroup = {
 
 export function groupLogicalProjects(
   rows: readonly ScopedCatalogRow[],
-  projects: ReadonlyMap<string, readonly AgentProject[]>,
+  projects: ReadonlyMap<string, readonly CatalogProject[]>,
   identities: ReadonlyMap<string, string | null>,
 ): LogicalProjectGroup[] {
   const groups = new Map<string, LogicalProjectGroup>();
-  const registrations = new Map<string, AgentProject>();
+  const registrations = new Map<string, CatalogProject>();
   const added = new Set<string>();
 
   const groupFor = (checkout: ProjectCheckout, name?: string) => {
