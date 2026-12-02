@@ -61,7 +61,6 @@ pub(crate) fn spawn_piped<A: AsRef<OsStr>>(
     environment: &BTreeMap<OsString, OsString>,
     cwd: &Path,
     directory: Option<RawFd>,
-    private_stdio: bool,
 ) -> io::Result<SpawnedPipe> {
     let program = string(executable.as_os_str().as_bytes())?;
     let argv_strings = std::iter::once(Ok(program.clone()))
@@ -91,7 +90,7 @@ pub(crate) fn spawn_piped<A: AsRef<OsStr>>(
     let child_stdout = move_above_stdio(stdout_write)?;
     let child_stderr = move_above_stdio(stderr_write)?;
 
-    let attributes = Attributes::new_pipe(private_stdio)?;
+    let attributes = Attributes::new_pipe()?;
     let actions = Actions::new_pipe(
         child_stdin.as_raw_fd(),
         child_stdout.as_raw_fd(),
@@ -126,7 +125,7 @@ pub(crate) fn spawn_piped<A: AsRef<OsStr>>(
         fn drop(&mut self) {
             if let Some(pid) = self.0.take() {
                 let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-                crate::group::reap_orphan(pid);
+                crate::group::reap_orphan(pid, tokio::runtime::Handle::try_current().ok());
             }
         }
     }
@@ -287,18 +286,19 @@ impl Attributes {
         }
     }
 
-    fn new_pipe(private_stdio: bool) -> io::Result<Self> {
+    fn new_pipe() -> io::Result<Self> {
         let mut value = std::mem::MaybeUninit::uninit();
         // SAFETY: native init writes one attribute object, owned until destroy.
+        // Always set POSIX_SPAWN_CLOEXEC_DEFAULT: piped launches never pass extra
+        // descriptors past 0/1/2, and this closes the non-atomic pipe()+CLOEXEC
+        // window under concurrent spawns.
         unsafe {
             check(libc::posix_spawnattr_init(value.as_mut_ptr()))?;
             let mut value = Self(value.assume_init());
-            let mut flags = libc::POSIX_SPAWN_SETPGROUP
+            let flags = libc::POSIX_SPAWN_SETPGROUP
                 | libc::POSIX_SPAWN_SETSIGDEF
-                | libc::POSIX_SPAWN_SETSIGMASK;
-            if private_stdio {
-                flags |= libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
-            }
+                | libc::POSIX_SPAWN_SETSIGMASK
+                | libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
             check(libc::posix_spawnattr_setflags(&mut value.0, flags as _))?;
             check(libc::posix_spawnattr_setpgroup(&mut value.0, 0))?;
             let mut sigdef = std::mem::MaybeUninit::uninit();
@@ -346,11 +346,21 @@ impl Actions {
     ) -> io::Result<Self> {
         let mut value = std::mem::MaybeUninit::uninit();
         // SAFETY: native init writes one file-actions object, owned until destroy.
-        // All pipe FDs are >= 3, so dup2 into 0/1/2 cannot collide and inherits
-        // only those three slots when POSIX_SPAWN_CLOEXEC_DEFAULT is active.
+        // Apply chdir/fchdir before dup2(0/1/2) so a dir_fd occupying 0/1/2 in a
+        // daemon with closed stdio is never clobbered first. All pipe FDs are >= 3,
+        // so dup2 into 0/1/2 cannot collide and inherits only 0/1/2 under
+        // POSIX_SPAWN_CLOEXEC_DEFAULT.
         unsafe {
             check(libc::posix_spawn_file_actions_init(value.as_mut_ptr()))?;
             let mut value = Self(value.assume_init());
+            if let Some(dir_fd) = directory {
+                check(posix_spawn_file_actions_addfchdir_np(&mut value.0, dir_fd))?;
+            } else if let Some(cwd) = cwd {
+                check(posix_spawn_file_actions_addchdir_np(
+                    &mut value.0,
+                    cwd.as_ptr(),
+                ))?;
+            }
             check(libc::posix_spawn_file_actions_adddup2(
                 &mut value.0,
                 stdin_fd,
@@ -366,14 +376,6 @@ impl Actions {
                 stderr_fd,
                 2,
             ))?;
-            if let Some(dir_fd) = directory {
-                check(posix_spawn_file_actions_addfchdir_np(&mut value.0, dir_fd))?;
-            } else if let Some(cwd) = cwd {
-                check(posix_spawn_file_actions_addchdir_np(
-                    &mut value.0,
-                    cwd.as_ptr(),
-                ))?;
-            }
             Ok(value)
         }
     }
@@ -430,7 +432,6 @@ mod tests {
             &env,
             Path::new("/"),
             Some(dir_file.as_raw_fd()),
-            true,
         )
         .unwrap();
         drop((extra_read, extra_write, dir_file));
@@ -464,7 +465,6 @@ mod tests {
             &env,
             Path::new("/tmp"),
             None,
-            true,
         ) {
             Ok(_) => panic!("missing executable must fail"),
             Err(error) => error,
@@ -478,12 +478,13 @@ mod tests {
             &env,
             Path::new("/tmp"),
             None,
-            true,
         )
         .unwrap();
         let pid = spawned.pid;
         let group = Group::from_pid(pid, changed);
-        drop(group);
+        // Dropping outside a Tokio runtime thread must still reap the child via
+        // the Handle captured at Group::from_pid.
+        std::thread::spawn(move || drop(group)).join().unwrap();
         crate::group::wait_group_closed(pid).await.unwrap();
     }
 }
