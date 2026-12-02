@@ -40,11 +40,21 @@ use tokio::{
 use uuid::Uuid;
 
 const ONLINE_FOR_MS: u64 = 90_000;
-const MIGRATIONS: &[Migration] = &[Migration::sql(
-    1,
-    "create server directory",
-    include_str!("../../migrations/0001_directory.sql"),
-)];
+const MIGRATIONS: &[Migration] = &[
+    Migration::sql(
+        1,
+        "create server directory",
+        include_str!("../../migrations/0001_directory.sql"),
+    ),
+    Migration::sql(
+        2,
+        "create shared configuration",
+        include_str!("../../migrations/0002_shared_config.sql"),
+    ),
+];
+
+pub(super) mod config;
+pub(super) mod web;
 
 type TransactionWork = Box<dyn FnOnce(&mut Connection) + Send>;
 
@@ -57,10 +67,12 @@ pub(super) struct Store {
 #[derive(Debug)]
 pub(super) enum Error {
     Unauthorized,
+    WebTicket,
     Forbidden,
     NotFound,
     TooLarge(&'static str),
     Conflict(&'static str),
+    ConfigConflict { actual: u64 },
     Invalid(&'static str),
     Unavailable(&'static str),
     Internal(Box<dyn std::error::Error + Send + Sync>),
@@ -69,8 +81,10 @@ pub(super) enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::WebTicket => f.write_str("invalid, expired or consumed Web ticket"),
             Self::Unauthorized => f.write_str("invalid or expired Bearer token"),
             Self::Forbidden => f.write_str("credential does not grant this operation"),
+            Self::ConfigConflict { .. } => f.write_str("shared configuration revision conflict"),
             Self::NotFound => f.write_str("mirror session not found"),
             Self::TooLarge(reason)
             | Self::Conflict(reason)
@@ -104,7 +118,7 @@ impl From<serde_json::Error> for Error {
 
 pub(super) type DbResult<T> = std::result::Result<T, Error>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct TokenHash([u8; 32]);
 
 impl TokenHash {
@@ -488,6 +502,7 @@ pub(super) fn heartbeat(
         .collect::<rusqlite::Result<_>>()?;
     let revoked_hosts = revoked_hosts(db, since)?;
     Ok(Heartbeat {
+        web_gateway: false,
         update_kind,
         directory_revision,
         authorized_devices,

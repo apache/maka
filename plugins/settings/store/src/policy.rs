@@ -88,6 +88,16 @@ impl ConfigurationStore {
         self.transaction(TransactionMode::Deferred, read).await
     }
 
+    /// Replaces the policy snapshot read by a caller that changes multiple preferences together.
+    pub async fn replace_runtime_policy(
+        &self,
+        expected_revision: u64,
+        policy: RuntimePolicy,
+    ) -> Result<RuntimePolicyMutationResult> {
+        self.update_policy(expected_revision, move |current| *current = policy)
+            .await
+    }
+
     /// Replaces chat defaults in the same root-owned transaction as its CAS.
     pub async fn set_chat_defaults(
         &self,

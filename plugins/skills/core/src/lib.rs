@@ -25,6 +25,8 @@ mod fields;
 mod invocation;
 mod resources;
 pub use resources::Resources;
+mod shared;
+pub use shared::{SHARED_CONFIG_STATE, validate_shared_skill};
 mod types;
 mod yaml;
 pub use types::*;

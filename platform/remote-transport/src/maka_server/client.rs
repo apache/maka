@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use std::{collections::HashMap, fmt, time::Duration};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub struct MakaServerClient {
     origin: Url,
     http: Client,
@@ -61,6 +62,7 @@ pub(super) fn origin(input: &str) -> Result<Url> {
 pub struct ApiError {
     pub status: reqwest::StatusCode,
     detail: Option<String>,
+    pub actual_revision: Option<u64>,
 }
 
 impl fmt::Display for ApiError {
@@ -68,6 +70,9 @@ impl fmt::Display for ApiError {
         write!(f, "Maka Server returned {}", self.status)?;
         if let Some(detail) = &self.detail {
             write!(f, ": {detail}")?;
+        }
+        if let Some(revision) = self.actual_revision {
+            write!(f, " (current revision {revision})")?;
         }
         Ok(())
     }
@@ -118,13 +123,18 @@ impl MakaServerClient {
             #[derive(serde::Deserialize)]
             struct ErrorBody {
                 error: String,
+                #[serde(rename = "actualRevision")]
+                actual_revision: Option<u64>,
             }
-            let detail = response
-                .json::<ErrorBody>()
-                .await
-                .ok()
-                .map(|body| body.error);
-            return Err(ApiError { status, detail }.into());
+            let body = response.json::<ErrorBody>().await.ok();
+            let actual_revision = body.as_ref().and_then(|body| body.actual_revision);
+            let detail = body.map(|body| body.error);
+            return Err(ApiError {
+                status,
+                detail,
+                actual_revision,
+            }
+            .into());
         }
         Ok(response)
     }
@@ -133,6 +143,87 @@ impl MakaServerClient {
         Ok(Self::send(request)
             .await?
             .json()
+            .await
+            .map_err(reqwest::Error::without_url)?)
+    }
+
+    pub async fn publish_config(
+        &self,
+        token: &str,
+        request: &PublishConfig,
+    ) -> Result<ConfigRevision> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/config/publish")
+                .bearer_auth(token)
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn latest_config(
+        &self,
+        token: &str,
+        since: Option<u64>,
+    ) -> Result<Option<SharedConfigSnapshot>> {
+        validate_bearer(token)?;
+        let mut url = self
+            .origin
+            .join("/api/v1/config/latest")
+            .expect("static API path");
+        if let Some(since) = since {
+            url.query_pairs_mut()
+                .append_pair("sinceRevision", &since.to_string());
+        }
+        let response = Self::send(self.http.get(url).bearer_auth(token)).await?;
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        Ok(Some(
+            response.json().await.map_err(reqwest::Error::without_url)?,
+        ))
+    }
+
+    pub fn supports_web_host_streams(&self) -> bool {
+        self.origin.scheme() == "https"
+    }
+
+    pub async fn web_host_control(&self, token: &str) -> Result<reqwest::Upgraded> {
+        self.web_host_upgrade(WEB_HOST_CONTROL_PATH, token).await
+    }
+
+    pub async fn web_host_stream(&self, token: &str, id: Uuid) -> Result<reqwest::Upgraded> {
+        self.web_host_upgrade(&format!("{WEB_HOST_STREAM_PATH}/{id}"), token)
+            .await
+    }
+
+    async fn web_host_upgrade(&self, endpoint: &str, token: &str) -> Result<reqwest::Upgraded> {
+        if !self.supports_web_host_streams() {
+            return Err("Host Web streams require HTTPS".into());
+        }
+        validate_bearer(token)?;
+        let response = self
+            .request(Method::GET, endpoint)
+            .bearer_auth(token)
+            .header(reqwest::header::CONNECTION, "upgrade")
+            .header(reqwest::header::UPGRADE, WEB_HOST_UPGRADE)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS
+            || !response
+                .headers()
+                .get(reqwest::header::UPGRADE)
+                .is_some_and(|header| header == WEB_HOST_UPGRADE)
+        {
+            return Err(format!(
+                "Maka Server refused Host Web stream ({})",
+                response.status()
+            )
+            .into());
+        }
+        Ok(response
+            .upgrade()
             .await
             .map_err(reqwest::Error::without_url)?)
     }

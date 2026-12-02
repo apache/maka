@@ -23,7 +23,7 @@ use maka_remote_transport::{
     TlsTrust,
     maka_server::{
         InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig,
-        MirrorSessionFilter, RegisteredRootId,
+        MirrorSessionFilter, PublishConfig, RegisteredRootId, SharedConfig, SharedSettings,
     },
     server::RelayTls,
 };
@@ -32,6 +32,8 @@ use serde_json::Value;
 use std::{net::SocketAddr, path::Path, time::Duration};
 
 const ADMIN: &str = "maka-directory-compat-fixture";
+const SNAPSHOT_NAME: &str = "Shared compatibility preferences";
+pub(super) const CONTINUATION_NAME: &str = "Shared compatibility preferences after upgrade";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Fixture {
@@ -40,6 +42,8 @@ pub(super) struct Fixture {
     pin: String,
     revision: u64,
     revoked: RevokedHost,
+    #[serde(default)]
+    shared_config_revision: Option<u64>,
 }
 
 async fn start(
@@ -66,6 +70,8 @@ async fn start(
         admin_token,
         notify_webhook: None,
         limits: Default::default(),
+        web_origins: Vec::new(),
+        web_limits: Default::default(),
     })
     .await
     .unwrap();
@@ -157,6 +163,7 @@ pub(super) async fn produce(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> F
         .revoked_hosts
         .try_into()
         .expect("one revoked Host");
+    let shared_config_revision = publish(&client, 0, SNAPSHOT_NAME).await;
     server.shutdown().await.unwrap();
     Fixture {
         root_id: joined["rootId"].as_str().unwrap().into(),
@@ -164,6 +171,7 @@ pub(super) async fn produce(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> F
         pin,
         revision,
         revoked,
+        shared_config_revision: Some(shared_config_revision),
     }
 }
 
@@ -171,7 +179,7 @@ pub(super) async fn reopen(
     capsule_dir: &Path,
     dirs: &EnvDirs,
     fixture: &Fixture,
-) -> (MakaServer, MakaServerClient) {
+) -> (MakaServer, MakaServerClient, u64) {
     let membership = tokio::fs::read(dirs.root.join("maka-server.json"))
         .await
         .unwrap();
@@ -203,7 +211,45 @@ pub(super) async fn reopen(
         membership["relayUrls"],
         serde_json::to_value(&host.relay_urls).unwrap()
     );
-    (server, client)
+    let snapshot = client.latest_config(ADMIN, None).await.unwrap();
+    assert_eq!(
+        snapshot.as_ref().map(|snapshot| snapshot.revision),
+        fixture.shared_config_revision
+    );
+    if let Some(snapshot) = snapshot {
+        assert_eq!(
+            snapshot.config.settings.display_name.as_deref(),
+            Some(SNAPSHOT_NAME)
+        );
+    }
+    let next = publish(
+        &client,
+        fixture.shared_config_revision.unwrap_or(0),
+        CONTINUATION_NAME,
+    )
+    .await;
+    (server, client, next)
+}
+
+async fn publish(client: &MakaServerClient, expected_revision: u64, name: &str) -> u64 {
+    let reply = client
+        .publish_config(
+            ADMIN,
+            &PublishConfig {
+                expected_revision,
+                config: SharedConfig {
+                    settings: SharedSettings {
+                        display_name: Some(name.into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.revision, expected_revision + 1);
+    reply.revision
 }
 
 pub(super) async fn verify_live(

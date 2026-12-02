@@ -124,6 +124,10 @@ impl ProductHost {
         let host = self.host.shutdown().await.map_err(HostError::from);
         catalog.and(host)
     }
+
+    pub(crate) fn provider_catalog(&self) -> Arc<maka_product_native::catalog::Catalog> {
+        self.catalog.catalog()
+    }
 }
 
 /// launchd starts Dock apps with a soft limit of 256 descriptors, which an idle

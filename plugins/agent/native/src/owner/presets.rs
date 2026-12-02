@@ -19,6 +19,7 @@
 
 use super::*;
 use maka_agent_api::preset::*;
+use maka_agent_facts::{configuration::ConnectionCatalogEntry, execution::ThinkingLevel};
 use maka_event_log::{
     StoreError,
     connection::Query,
@@ -195,6 +196,38 @@ impl Write {
         })
     }
 }
+
+/// Restore a previously saved preset after shared configuration adoption fails.
+/// Its model may have become unavailable since the original save.
+pub async fn restore_shared_preset(
+    store: &maka_event_log::root_store::RootStore,
+    deployment: &maka_plugin_core::deployment::DeploymentRef,
+    instance: &maka_plugin_core::composition::InstanceId,
+    expected: PresetRevision,
+    mut previous: Preset,
+) -> Result<PresetResult, StoreError> {
+    let scope = maka_agent_authority::session_namespace(
+        &deployment.state_domain,
+        deployment.deployment,
+        instance,
+    );
+    let revision = expected
+        .0
+        .checked_add(1)
+        .filter(|revision| {
+            *revision <= maka_agent_facts::configuration::validation::MAX_SAFE_INTEGER
+        })
+        .ok_or_else(|| StoreError::InvalidTransition("preset revision exhausted".into()))?;
+    previous.revision = PresetRevision(revision);
+    store
+        .data_writer()?
+        .write(Write {
+            scope,
+            change: Change::Update(previous, expected),
+        })
+        .await
+}
+
 impl Owner {
     pub(super) async fn model_availability(
         &self,
@@ -214,41 +247,22 @@ impl Owner {
             .catalog()
             .await
             .map_err(|e| e.to_string())?;
-        Self::preset_model_in_catalog(model, thinking, &catalog, snapshot).await
+        Ok(Self::preset_model_in_catalog(model, thinking, &catalog, snapshot).await)
     }
     async fn preset_model_in_catalog(
         model: &ModelSelection,
         thinking: Option<maka_agent_facts::execution::ThinkingLevel>,
         catalog: &maka_agent_facts::configuration::ConnectionCatalogSnapshot,
         snapshot: Arc<maka_providers::catalog::Snapshot>,
-    ) -> Result<PresetAvailability, String> {
-        let Some(row) = catalog.connections.iter().find(|r| {
-            r.connection_id == model.connection_id
-                && r.enabled
-                && r.enabled_model_ids.contains(&model.model_id)
-        }) else {
-            return Ok(PresetAvailability::ModelUnavailable);
+    ) -> PresetAvailability {
+        let Some(row) = catalog
+            .connections
+            .iter()
+            .find(|r| r.connection_id == model.connection_id)
+        else {
+            return PresetAvailability::ModelUnavailable;
         };
-        if maka_providers::definition(&row.provider, snapshot.clone()).is_err() {
-            return Ok(PresetAvailability::ModelUnavailable);
-        }
-        let overrides = row
-            .model_overrides
-            .as_ref()
-            .and_then(|all| all.get(&model.model_id))
-            .cloned();
-        let metadata =
-            match maka_providers::model_metadata(row, &model.model_id, overrides, snapshot).await {
-                Ok(value) => value,
-                Err(_) => return Ok(PresetAvailability::ModelUnavailable),
-            };
-        Ok(
-            if thinking.is_some_and(|level| !metadata.thinking_levels.contains(&level)) {
-                PresetAvailability::ThinkingLevelUnavailable
-            } else {
-                PresetAvailability::Available
-            },
-        )
+        preset_model_availability(row, &model.model_id, thinking, snapshot).await
     }
     pub(crate) async fn presets(&self) -> Result<Vec<PresetSummary>, String> {
         let mut rows = self
@@ -296,7 +310,7 @@ impl Owner {
                         &catalog,
                         snapshot.clone(),
                     )
-                    .await?;
+                    .await;
                     availability.insert(key, value.clone());
                     value
                 }
@@ -464,6 +478,34 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
     ) -> Result<NativeMutation<PresetResult>, String> {
         self.preset_change(Change::Delete(input), scope)
+    }
+}
+
+pub async fn preset_model_availability(
+    row: &ConnectionCatalogEntry,
+    model_id: &str,
+    thinking: Option<ThinkingLevel>,
+    snapshot: Arc<maka_providers::catalog::Snapshot>,
+) -> PresetAvailability {
+    if !row.enabled
+        || !row.enabled_model_ids.iter().any(|id| id == model_id)
+        || maka_providers::definition(&row.provider, snapshot.clone()).is_err()
+    {
+        return PresetAvailability::ModelUnavailable;
+    }
+    let overrides = row
+        .model_overrides
+        .as_ref()
+        .and_then(|all| all.get(model_id))
+        .cloned();
+    match maka_providers::model_metadata(row, model_id, overrides, snapshot).await {
+        Ok(metadata)
+            if thinking.is_some_and(|level| !metadata.thinking_levels.contains(&level)) =>
+        {
+            PresetAvailability::ThinkingLevelUnavailable
+        }
+        Ok(_) => PresetAvailability::Available,
+        Err(_) => PresetAvailability::ModelUnavailable,
     }
 }
 

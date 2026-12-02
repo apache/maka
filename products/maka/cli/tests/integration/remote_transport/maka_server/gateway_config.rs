@@ -1,0 +1,1098 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::{
+    DeviceIdentity, InviteRole, MakaServerClient, Sandbox, TlsTrust, command_for_in,
+    invite_request, output, spawn_ready, stop,
+};
+use futures_util::{SinkExt, StreamExt};
+use maka_event_log::root::{RootNamespaces, RootOwner};
+use maka_host_runtime::application::{
+    host::{
+        Client, VERSION,
+        protocol::{Opening, Request, Response},
+    },
+    transport::{Reply, wire},
+};
+use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
+use maka_remote_transport::maka_server::{HostJoined, RegisteredRootId, WebStreamOffer};
+use reqwest::{StatusCode, header};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{path::Path, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        handshake::client::generate_key,
+        protocol::{CloseFrame, Role, frame::coding::CloseCode},
+    },
+};
+
+const ORIGIN: &str = "https://maka.example.test";
+
+struct Server {
+    child: Child,
+    control: MakaServerClient,
+    http: reqwest::Client,
+    admin: String,
+    pin: String,
+}
+
+fn command(sandbox: &Sandbox, process: &str) -> Command {
+    let tmp = sandbox.directory.path().join(process);
+    std::fs::create_dir_all(&tmp).unwrap();
+    command_for_in(
+        &crate::maka_executable(),
+        &sandbox.home,
+        &sandbox.workspace,
+        &tmp,
+    )
+}
+
+impl Server {
+    async fn start(sandbox: &Sandbox, web: Option<&[&str]>) -> Self {
+        let state = sandbox.directory.path().join("server");
+        let mut server = command(sandbox, "s");
+        server
+            .args([
+                "server",
+                "up",
+                "--http",
+                "127.0.0.1:0",
+                "--api-https",
+                "127.0.0.1:0",
+                "--self-signed",
+                "--tls-san",
+                "127.0.0.1",
+                "--state-dir",
+            ])
+            .arg(&state);
+        if let Some(limits) = web {
+            server.args([
+                "--web-origin",
+                ORIGIN,
+                "--web-origin",
+                "http://localhost:3000",
+            ]);
+            server.args(limits);
+        }
+        let (child, ready) = spawn_ready(server, Stdio::inherit()).await;
+        let pin = ready["certSha256"].as_str().unwrap().to_owned();
+        let control = MakaServerClient::new(
+            ready["serverUrl"].as_str().unwrap(),
+            TlsTrust::LeafSha256(hex::decode(&pin).unwrap().try_into().unwrap()),
+        )
+        .unwrap();
+        let cert: Value = serde_json::from_slice(
+            &tokio::fs::read(state.join("server-tls.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let certificate = reqwest::Certificate::from_der(
+            &hex::decode(cert["certDer"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(certificate)
+            .build()
+            .unwrap();
+        Self {
+            child,
+            control,
+            http,
+            pin,
+            admin: ready["adminToken"].as_str().unwrap().to_owned(),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!(
+            "{}{}",
+            self.control.server_url(),
+            path.trim_start_matches('/')
+        )
+    }
+
+    async fn join(&self, sandbox: &Sandbox, opt_out: bool) -> Value {
+        let invite = self
+            .control
+            .invite(&self.admin, &invite_request(InviteRole::Host))
+            .await
+            .unwrap();
+        output(self.join_command(sandbox, &invite.token, opt_out)).await
+    }
+
+    fn join_command(&self, sandbox: &Sandbox, token: &str, opt_out: bool) -> Command {
+        let mut join = command(sandbox, "j");
+        join.args([
+            "host",
+            "join",
+            self.control.server_url(),
+            "--cert-sha256",
+            &self.pin,
+            "--token",
+            token,
+            "--no-mirror",
+            "--root",
+        ])
+        .arg(&sandbox.root);
+        if opt_out {
+            join.arg("--no-config-sync");
+        }
+        join
+    }
+
+    async fn ticket_response(&self, token: &str, root: &str) -> reqwest::Response {
+        self.http
+            .post(self.url("api/v1/web/ticket"))
+            .bearer_auth(token)
+            .header(header::ORIGIN, ORIGIN)
+            .json(&json!({"rootId":root}))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn ticket(&self, token: &str, root: &str) -> Value {
+        let response = self.ticket_response(token, root).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            ORIGIN
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        response.json().await.unwrap()
+    }
+
+    async fn ready_ticket(&self, token: &str, root: &str) -> String {
+        loop {
+            let ticket = self.ticket(token, root).await;
+            match ticket["status"].as_str() {
+                Some("ready") => {
+                    assert_eq!(ticket["expiresInSecs"], 60);
+                    let path = ticket["websocketPath"].as_str().unwrap();
+                    assert_eq!(
+                        path,
+                        format!(
+                            "/api/v1/web/ws?ticket={}",
+                            ticket["ticket"].as_str().unwrap()
+                        )
+                    );
+                    return path.into();
+                }
+                Some("host_offline") => sleep(Duration::from_millis(25)).await,
+                _ => panic!("unexpected ticket response: {ticket}"),
+            }
+        }
+    }
+
+    async fn enroll(&self, root: RegisteredRootId) -> HostJoined {
+        let invite = self
+            .control
+            .invite(&self.admin, &invite_request(InviteRole::Host))
+            .await
+            .unwrap();
+        self.control
+            .join_host(
+                &invite.token,
+                &DeviceIdentity::generate().unwrap(),
+                root,
+                "Web fixture".into(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn websocket(&self, path: &str, origin: &str) -> reqwest::Response {
+        self.http
+            .get(self.url(path))
+            .header(header::ORIGIN, origin)
+            .header(header::UPGRADE, "websocket")
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, generate_key())
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.without_url()))
+    }
+}
+
+async fn start_host(sandbox: &Sandbox) -> (Child, Value, Client) {
+    let mut host = command(sandbox, "h");
+    host.args(["host", "serve", "--root"]).arg(&sandbox.root);
+    let (child, ready) = spawn_ready(host, Stdio::inherit()).await;
+    let mut client = Client::connect(Path::new(ready["socketPath"].as_str().unwrap()), None)
+        .await
+        .unwrap();
+    while client
+        .catalogue()
+        .describe("settings")
+        .unwrap()
+        .registration_epoch
+        .is_none()
+    {
+        client.refresh().await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    (child, ready, client)
+}
+
+async fn cleanup_root(root: &Path) {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let namespaces = RootNamespaces::for_current_account().unwrap();
+        let owner = RootOwner::open_existing(&root, &namespaces).unwrap();
+        let control = owner.control_directory().to_owned();
+        let lock = owner.lock_path().to_owned();
+        drop(owner);
+        std::fs::remove_dir_all(control).unwrap();
+        std::fs::remove_file(lock).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn https_web_ticket_routes_host_rpc_once() {
+    timeout(Duration::from_secs(90), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let server = Server::start(&sandbox, Some(&[])).await;
+        let preflight = server
+            .http
+            .request(reqwest::Method::OPTIONS, server.url("api/v1/web/ticket"))
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "authorization,content-type",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            ORIGIN
+        );
+        let join = server.join(&sandbox, false).await;
+        let root = join["rootId"].as_str().unwrap();
+        let invite = server
+            .control
+            .invite(&server.admin, &invite_request(InviteRole::Device))
+            .await
+            .unwrap();
+        let device = DeviceIdentity::generate().unwrap();
+        let joined = server
+            .control
+            .join_device(&invite.token, &device, "Browser".into())
+            .await
+            .unwrap();
+        let (host, ready, mut local) = start_host(&sandbox).await;
+
+        let ticket = server.ready_ticket(&joined.device_token, root).await;
+        assert_eq!(
+            server
+                .websocket(&ticket, "https://unknown.example.test")
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let response = server.websocket(&ticket, ORIGIN).await;
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            server.websocket(&ticket, ORIGIN).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let mut websocket =
+            WebSocketStream::from_raw_socket(response.upgrade().await.unwrap(), Role::Client, None)
+                .await;
+        let mut opening = Vec::new();
+        wire::write(
+            &mut opening,
+            &Opening {
+                version: VERSION,
+                epoch: None,
+                client_instance: None,
+                request: Request::Status,
+            },
+        )
+        .await
+        .unwrap();
+        websocket
+            .send(Message::Binary(opening.into()))
+            .await
+            .unwrap();
+        let mut data = Vec::new();
+        loop {
+            let Message::Binary(frame) = websocket.next().await.unwrap().unwrap() else {
+                panic!("missing Host RPC reply")
+            };
+            data.extend_from_slice(&frame);
+            if data.len() >= 4
+                && data.len() - 4 >= u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize
+            {
+                break;
+            }
+        }
+        let Response::Status(status) = wire::Reader::new(data.as_slice()).read().await.unwrap()
+        else {
+            panic!("expected Host status RPC response");
+        };
+        assert_eq!(status.root_id, root);
+        assert_eq!(
+            status.epoch.to_string(),
+            ready["hostEpoch"].as_str().unwrap()
+        );
+        assert_eq!(status.pid.get(), host.id().unwrap());
+        drop(websocket);
+
+        // Use an idle tunnel so the browser initiates the closing handshake.
+        let ticket = server.ready_ticket(&joined.device_token, root).await;
+        let response = server.websocket(&ticket, ORIGIN).await;
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut websocket =
+            WebSocketStream::from_raw_socket(response.upgrade().await.unwrap(), Role::Client, None)
+                .await;
+        let close = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "done".into(),
+        };
+        websocket
+            .send(Message::Close(Some(close.clone())))
+            .await
+            .unwrap();
+        let reply = timeout(Duration::from_secs(3), websocket.next())
+            .await
+            .unwrap();
+        assert_eq!(reply.unwrap().unwrap(), Message::Close(Some(close)));
+        drop(websocket);
+
+        local.close().await.unwrap();
+        stop(host).await;
+        stop(server.child).await;
+        cleanup_root(&sandbox.root).await;
+    })
+    .await
+    .expect("Web gateway scenario timed out");
+}
+
+#[tokio::test]
+async fn browser_reads_offline_mirror_and_revocation_with_configured_gateway_limits() {
+    timeout(Duration::from_secs(30), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let server = Server::start(
+            &sandbox,
+            Some(&[
+                "--web-handshakes",
+                "2",
+                "--web-bridges",
+                "1",
+                "--web-tickets",
+                "3",
+                "--web-host-offers",
+                "1",
+            ]),
+        )
+        .await;
+        let first: RegisteredRootId = "a".repeat(64).parse().unwrap();
+        let second: RegisteredRootId = "b".repeat(64).parse().unwrap();
+        let first_token = server.enroll(first.clone()).await.host_token;
+        let second_token = server.enroll(second.clone()).await.host_token;
+        super::mirror::publish_history(
+            &server.control,
+            &second_token,
+            None,
+            "cached-session",
+            vec![super::mirror::part(
+                "msg",
+                1,
+                0,
+                "Read me after the Host disconnects.",
+            )],
+        )
+        .await;
+        let offline = |root: &RegisteredRootId| {
+            json!({
+                "status": "host_offline",
+                "mirrorPath": format!("/api/v1/mirror/sessions?root_id={root}"),
+            })
+        };
+        assert_eq!(
+            server.ticket(&server.admin, second.as_str()).await,
+            offline(&second)
+        );
+
+        let mut first_control =
+            BufReader::new(server.control.web_host_control(&first_token).await.unwrap());
+        let mut second_control = BufReader::new(
+            server
+                .control
+                .web_host_control(&second_token)
+                .await
+                .unwrap(),
+        );
+        let first_path = server.ready_ticket(&server.admin, first.as_str()).await;
+        let second_path = server.ready_ticket(&server.admin, second.as_str()).await;
+        let same_host = server.ready_ticket(&server.admin, first.as_str()).await;
+        let over = server.ticket_response(&server.admin, first.as_str()).await;
+        assert_eq!(over.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            over.json::<Value>().await.unwrap()["error"],
+            "Web ticket capacity reached"
+        );
+
+        let mut first_ws = Box::pin(server.websocket(&first_path, ORIGIN));
+        let first_offer = {
+            let first_attach = async {
+                let offer = next_offer(&mut first_control).await;
+                let over = server.websocket(&same_host, ORIGIN).await;
+                assert_eq!(over.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    over.json::<Value>().await.unwrap()["error"],
+                    "Host Web stream capacity reached"
+                );
+                offer
+            };
+            tokio::pin!(first_attach);
+            tokio::select! {
+                offer = &mut first_attach => offer,
+                _ = &mut first_ws => panic!("first handshake completed before attach"),
+            }
+        };
+        let revoke_path = server.ready_ticket(&server.admin, first.as_str()).await;
+        let mut second_ws = Box::pin(server.websocket(&second_path, ORIGIN));
+        let second_offer = {
+            let second_attach = next_offer(&mut second_control);
+            tokio::pin!(second_attach);
+            tokio::select! {
+                offer = &mut second_attach => offer,
+                _ = &mut second_ws => panic!("second handshake completed before attach"),
+            }
+        };
+        let over = server.websocket(&revoke_path, ORIGIN).await;
+        assert_eq!(over.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            over.json::<Value>().await.unwrap()["error"],
+            "WebSocket handshake capacity reached"
+        );
+
+        let (response, first_tunnel) = tokio::join!(
+            first_ws,
+            server.control.web_host_stream(&first_token, first_offer.id),
+        );
+        let first_tunnel = first_tunnel.unwrap();
+        let mut live = browser(response).await;
+        let (response, second_tunnel) = tokio::join!(
+            second_ws,
+            server
+                .control
+                .web_host_stream(&second_token, second_offer.id),
+        );
+        drop(second_tunnel.unwrap());
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"],
+            "WebSocket capacity reached"
+        );
+
+        assert!(
+            server
+                .control
+                .revoke_host(&server.admin, first.clone())
+                .await
+                .unwrap()
+                .revoked
+        );
+        let first_mirror = format!("/api/v1/mirror/sessions?root_id={first}");
+        assert_eq!(
+            host_unavailable_frame(&mut live, "host_revoked").await,
+            first_mirror
+        );
+        drop(first_tunnel);
+        for path in [
+            "/api/v1/web/hosts/control".to_owned(),
+            format!("/api/v1/web/hosts/stream/{}", first_offer.id),
+        ] {
+            let rejected = server
+                .http
+                .get(server.url(&path))
+                .bearer_auth(&first_token)
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, "maka-host-stream")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+        }
+        let mut revoked = browser(server.websocket(&revoke_path, ORIGIN).await).await;
+        assert_eq!(
+            host_unavailable_frame(&mut revoked, "host_revoked").await,
+            first_mirror
+        );
+        assert_eq!(
+            server.ticket(&server.admin, first.as_str()).await,
+            offline(&first)
+        );
+
+        let race = server.ready_ticket(&server.admin, second.as_str()).await;
+        drop(second_control);
+        let ticket = loop {
+            let ticket = server.ticket(&server.admin, second.as_str()).await;
+            if ticket["status"] == "host_offline" {
+                break ticket;
+            }
+            // Consume the racing ticket if the control EOF has not been processed yet.
+            let mut ws = browser(
+                server
+                    .websocket(ticket["websocketPath"].as_str().unwrap(), ORIGIN)
+                    .await,
+            )
+            .await;
+            assert_eq!(
+                host_unavailable_frame(&mut ws, "host_offline").await,
+                offline(&second)["mirrorPath"]
+            );
+        };
+        assert_eq!(ticket, offline(&second));
+        let mut ws = browser(server.websocket(&race, ORIGIN).await).await;
+        let mirror_path = host_unavailable_frame(&mut ws, "host_offline").await;
+        assert_eq!(mirror_path, ticket["mirrorPath"]);
+        let mirror = server
+            .http
+            .get(server.url(&mirror_path))
+            .bearer_auth(&server.admin)
+            .header(header::ORIGIN, ORIGIN)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            mirror.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            ORIGIN
+        );
+        let sessions: Value = mirror.json().await.unwrap();
+        assert_eq!(sessions["sessions"][0]["sessionId"], "cached-session");
+        assert_eq!(sessions["sessions"][0]["rootId"], second.as_str());
+        assert_eq!(sessions["coverage"][0]["online"], false);
+        let transcript = server
+            .control
+            .mirror_transcript(&server.admin, &second, "cached-session", None, None)
+            .await
+            .unwrap();
+        assert!(transcript.read_only_mirror);
+        assert!(!transcript.source_online);
+        assert_eq!(
+            transcript.messages[0].body_text,
+            "Read me after the Host disconnects."
+        );
+        stop(server.child).await;
+    })
+    .await
+    .expect("gateway capacity and revocation scenario timed out");
+}
+
+#[tokio::test]
+async fn browser_receives_host_shutdown_reason_after_data_eof() {
+    timeout(Duration::from_secs(30), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let server = Server::start(&sandbox, Some(&[])).await;
+        for (root_char, code) in [
+            ('a', "host_offline"),
+            ('b', "host_revoked"),
+            ('c', "stream_closed"),
+        ] {
+            let root: RegisteredRootId = root_char.to_string().repeat(64).parse().unwrap();
+            let token = server.enroll(root.clone()).await.host_token;
+            let mut control =
+                BufReader::new(server.control.web_host_control(&token).await.unwrap());
+            let path = server.ready_ticket(&server.admin, root.as_str()).await;
+            let (response, data) = tokio::join!(server.websocket(&path, ORIGIN), async {
+                let offer = next_offer(&mut control).await;
+                server
+                    .control
+                    .web_host_stream(&token, offer.id)
+                    .await
+                    .unwrap()
+            });
+            let mut browser = browser(response).await;
+            let mut data = data;
+            data.shutdown().await.unwrap();
+            // The gateway drops its data stream after observing EOF. Keep the
+            // control connection open until that happens to force the ordering.
+            match data.read(&mut [0]).await {
+                Ok(bytes) => assert_eq!(bytes, 0),
+                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof),
+            }
+            match code {
+                "host_revoked" => {
+                    assert!(
+                        server
+                            .control
+                            .revoke_host(&server.admin, root.clone())
+                            .await
+                            .unwrap()
+                            .revoked
+                    );
+                }
+                "host_offline" => drop(control),
+                _ => {
+                    // The control connection outlives the browser close handshake.
+                    let frame = browser_close_control(&mut browser).await;
+                    assert_eq!(
+                        frame,
+                        json!({
+                            "code": "stream_closed",
+                            "mirrorPath": format!("/api/v1/mirror/sessions?root_id={root}"),
+                            "ticketPath": "/api/v1/web/ticket",
+                        })
+                    );
+                    drop(control);
+                    continue;
+                }
+            }
+            let mirror = format!("/api/v1/mirror/sessions?root_id={root}");
+            assert_eq!(host_unavailable_frame(&mut browser, code).await, mirror);
+        }
+        stop(server.child).await;
+    })
+    .await
+    .expect("data-first Host shutdown scenario timed out");
+}
+
+async fn browser(response: reqwest::Response) -> WebSocketStream<reqwest::Upgraded> {
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    WebSocketStream::from_raw_socket(response.upgrade().await.unwrap(), Role::Client, None).await
+}
+
+async fn host_unavailable_frame(
+    browser: &mut WebSocketStream<reqwest::Upgraded>,
+    code: &str,
+) -> String {
+    let value = browser_close_control(browser).await;
+    assert_eq!(value["code"], code);
+    value["mirrorPath"].as_str().unwrap().to_owned()
+}
+
+async fn browser_close_control(browser: &mut WebSocketStream<reqwest::Upgraded>) -> Value {
+    let Message::Text(frame) = browser.next().await.unwrap().unwrap() else {
+        panic!("expected browser-readable Text control frame")
+    };
+    let Message::Close(Some(close)) = browser.next().await.unwrap().unwrap() else {
+        panic!("expected clean WebSocket close")
+    };
+    assert_eq!(close.code, CloseCode::Away);
+    browser.flush().await.unwrap();
+    serde_json::from_str(&frame).unwrap()
+}
+
+async fn next_offer(stream: &mut BufReader<reqwest::Upgraded>) -> WebStreamOffer {
+    let mut line = String::new();
+    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+    serde_json::from_str(&line).unwrap()
+}
+
+async fn call(client: &Client, endpoint: &str, method: &str, input: Value) -> Value {
+    let mut call = client
+        .call(endpoint, method.into(), input, Default::default())
+        .await
+        .unwrap_or_else(|error| panic!("{endpoint}.{method}: {error}"));
+    call.start().await.unwrap();
+    let reply = match call.receive().await.unwrap() {
+        Reply::Prepared { .. } => call.confirm(Value::Null).await.unwrap(),
+        reply => reply,
+    };
+    reply.cleanup().unwrap().as_ref().unwrap();
+    match reply {
+        Reply::Finished { result, .. } => {
+            result.unwrap_or_else(|error| panic!("{endpoint}.{method}: {error}"))
+        }
+        Reply::Mutation { reply, .. } => match reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } => value,
+            reply => panic!("unexpected Settings receipt: {reply:?}"),
+        },
+        reply => panic!("unexpected Settings reply: {reply:?}"),
+    }
+}
+
+#[tokio::test]
+async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
+    timeout(Duration::from_secs(90), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let server = Server::start(&sandbox, None).await;
+        assert_eq!(
+            server.join(&sandbox, true).await["configSyncEnabled"],
+            false
+        );
+        let file = sandbox.root.join("maka-server.json");
+        let before = tokio::fs::read(&file).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&before).unwrap()["noConfigSync"],
+            true
+        );
+        let rejected = server
+            .join_command(&sandbox, "maka_invalid_invite", false)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), before);
+        assert_eq!(
+            server.join(&sandbox, false).await["configSyncEnabled"],
+            true
+        );
+        let (host, _, mut local) = start_host(&sandbox).await;
+
+        let prefs = call(&local, "settings", "assistantPreferences", json!({})).await;
+        let shell = sandbox.directory.path().join("local-shell");
+        let sandbox_mode = "read-only";
+        let shell_config = json!({"preference":"auto","executable":shell,"titles":false});
+        let changed = call(
+            &local,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs["revision"],
+                "mutation": {"kind":"shell","value":shell_config},
+            }),
+        )
+        .await;
+        assert_eq!(changed["kind"], "committed");
+        let changed = call(
+            &local,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": changed["revision"],
+                "mutation": {"kind":"default_sandbox","mode":sandbox_mode},
+            }),
+        )
+        .await;
+        assert_eq!(changed["kind"], "committed");
+
+        const SKILL: &str = "---\nname: portable-review\ndescription: Review portable changes.\n---\nCheck the behavior through the public interface.\n";
+        let predictions = json!({
+            "enabled": false,
+            "ordinarySessionsOnly": true,
+            "liveSamplePercent": 20.0,
+            "catchUpSamplePercent": 10.0,
+            "prompt": "Predict the next action."
+        });
+        let search_skills = || json!({
+            "workspace": null, "query": "portable-review", "cursor": null,
+        });
+        let before = call(&local, "skills", "list", search_skills()).await;
+        assert_eq!(before["entries"], json!([]));
+        assert_eq!(call(&local, "agent", "presets", json!({})).await, json!([]));
+        let bundle = json!({
+            "settings":{
+                "displayName":"Shared Operator", "language":"ja",
+                "predictions": predictions, "compactionPrompt": "Keep decisions and constraints."
+            },
+            "skills":[{"name":"portable-review", "sha256":hex::encode(Sha256::digest(SKILL)), "markdown":SKILL}],
+            "modelAliases":{"review-model":{"connectionSlug":"portable-api","modelId":"gpt-4.1"}},
+            "connectionTemplates":[{
+                "slug":"portable-api", "name":"Portable API",
+                "provider":{
+                    "packageId":"maka.providers", "entryId":"maka.providers",
+                    "scope":"profile", "name":"openai-compatible"
+                },
+                "baseUrl":"https://models.example.test/v1",
+                "enabledModelIds":["gpt-4.1"],
+                "modelOverrides":{"gpt-4.1":{"apiProtocol":"openai-chat-completions"}}
+            }],
+            "presets":[{
+                "name":"Shared Review", "description":"Review a change",
+                "instruction":"Check observable behavior.", "modelAlias":"review-model", "enabled":false
+            }],
+            "encryptedCredentials":{"format":"fixture-envelope","ciphertext":"ciphertext-fixture"},
+        });
+        let path = sandbox.directory.path().join("bundle.json");
+        tokio::fs::write(&path, serde_json::to_vec(&bundle).unwrap())
+            .await
+            .unwrap();
+        let mut publish = command(&sandbox, "p");
+        publish
+            .args([
+                "server",
+                "config",
+                "publish",
+                "--server",
+                server.control.server_url(),
+                "--token",
+                &server.admin,
+                "--cert-sha256",
+                &server.pin,
+                "--expected-revision",
+                "0",
+                "--file",
+            ])
+            .arg(path);
+        assert_eq!(output(publish).await["revision"], 1);
+        let mut show = command(&sandbox, "v");
+        show.args([
+            "server",
+            "config",
+            "show",
+            "--server",
+            server.control.server_url(),
+            "--token",
+            &server.admin,
+            "--cert-sha256",
+            &server.pin,
+            "--since-revision",
+            "1",
+        ]);
+        assert_eq!(output(show).await, Value::Null);
+        let conflict = server
+            .http
+            .post(server.url("api/v1/config/publish"))
+            .bearer_auth(&server.admin)
+            .json(&json!({"expectedRevision":0,"config":{}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(conflict.json::<Value>().await.unwrap()["actualRevision"], 1);
+
+        let adopted_path = sandbox.root.join("shared-config.json");
+        let adopted = wait_for_adoption(&adopted_path, |state| state["adopted"]["revision"] == 1).await;
+        assert_eq!(
+            adopted["adopted"]["config"]["encryptedCredentials"],
+            bundle["encryptedCredentials"]
+        );
+        let assert_settings = |preferences: &Value, name: &str| {
+            assert_eq!(preferences["displayName"], name);
+            assert_eq!(preferences["language"], "ja");
+            assert_eq!(preferences["predictions"], predictions);
+            assert_eq!(preferences["compactionPrompt"], "Keep decisions and constraints.");
+            assert_eq!(preferences["shell"], shell_config);
+            assert_eq!(preferences["defaultSandboxMode"], sandbox_mode);
+        };
+        let preferences = call(&local, "settings", "assistantPreferences", json!({})).await;
+        assert_settings(&preferences, "Shared Operator");
+
+        let presets = call(&local, "agent", "presets", json!({})).await;
+        let [preset] = presets.as_array().unwrap().as_slice() else {
+            panic!("expected the shared preset in the live Agent catalog");
+        };
+        assert_eq!(preset["name"], "Shared Review");
+        let get_preset = || json!({"id": preset["id"]});
+        let detail = call(&local, "agent", "preset", get_preset()).await;
+        assert_eq!(detail["preset"]["name"], "Shared Review");
+        assert_eq!(detail["preset"]["description"], "Review a change");
+        assert_eq!(detail["preset"]["instruction"], "Check observable behavior.");
+        assert_eq!(detail["preset"]["enabled"], false);
+        assert_eq!(detail["preset"]["model"]["modelId"], "gpt-4.1");
+
+        let connection_id = detail["preset"]["model"]["connectionId"].as_str().unwrap();
+        let catalog = call(&local, "settings", "connections", json!({"kind":"start"})).await;
+        let row = catalog["connections"].as_array().unwrap().iter()
+            .find(|row| row["basis"]["connectionId"] == connection_id)
+            .expect("shared connection listed in the live catalog");
+        assert_eq!(row["slug"], "portable-api");
+        let connection = call(
+            &local, "settings", "connection",
+            json!({"connectionId":connection_id,"includeEditingFacts":true}),
+        ).await;
+        assert_eq!(connection["name"], "Portable API");
+        assert_eq!(connection["target"]["configuration"], json!({"baseUrl":"https://models.example.test/v1"}));
+        assert_eq!(connection["editing"]["enabledModelIds"], json!(["gpt-4.1"]));
+        assert!(!connection.to_string().contains("ciphertext-fixture"));
+        assert!(!catalog.to_string().contains("ciphertext-fixture"));
+
+        let skills = call(&local, "skills", "list", search_skills()).await;
+        let [skill] = skills["entries"].as_array().unwrap().as_slice() else {
+            panic!("expected the adopted skill in the live Skill catalog");
+        };
+        assert_eq!(skill["reference"], "shared:portable-review");
+        assert_eq!(skill["description"], "Review portable changes.");
+        let load_skill = || json!({
+            "workspace":null, "reference":skill["reference"], "revision":skills["revision"], "offset":0,
+        });
+        let loaded = call(&local, "skills", "read", load_skill()).await;
+        assert_eq!(loaded["kind"], "page");
+        assert_eq!(loaded["text"].as_str().unwrap().trim(), "Check the behavior through the public interface.");
+
+        let mut invalid = bundle.clone();
+        invalid["settings"]["displayName"] = "Recovered Operator".into();
+        invalid["presets"][0]["instruction"] = "Review the recovered revision.".into();
+        let mut new_connection = bundle["connectionTemplates"][0].clone();
+        new_connection["slug"] = "new-api".into();
+        new_connection["name"] = "New API".into();
+        // The existing alias still resolves against the local connection catalog.
+        invalid["connectionTemplates"] = json!([new_connection]);
+        invalid["modelAliases"]["new-model"] = json!({"connectionSlug":"missing-api","modelId":"gpt-4.1"});
+        invalid["presets"].as_array_mut().unwrap().push(json!({
+            "name":"New Review", "description":"Review with the new connection",
+            "modelAlias":"new-model", "enabled":false
+        }));
+        assert_eq!(publish_config(&server, 1, &invalid).await, 2);
+        let stale = wait_for_adoption(&adopted_path, |state| state["lastFailure"]["targetRevision"] == 2).await;
+        assert_eq!(stale["adopted"], adopted["adopted"]);
+        assert_eq!(call(&local, "settings", "assistantPreferences", json!({})).await, preferences);
+        assert_eq!(call(&local, "settings", "connections", json!({"kind":"start"})).await, catalog);
+        assert_eq!(call(&local, "agent", "presets", json!({})).await, presets);
+        assert_eq!(call(&local, "agent", "preset", get_preset()).await, detail);
+        assert_eq!(call(&local, "skills", "read", load_skill()).await, loaded);
+        assert_eq!(
+            stale["lastFailure"]["reason"],
+            "shared model alias new-model refers to unavailable local connection missing-api"
+        );
+
+        invalid["modelAliases"]["new-model"]["connectionSlug"] = "new-api".into();
+        assert_eq!(publish_config(&server, 2, &invalid).await, 3);
+        let recovered = wait_for_adoption(&adopted_path, |state| state["adopted"]["revision"] == 3).await;
+        assert_eq!(recovered.get("lastFailure"), None);
+        assert_eq!(call(&local, "agent", "preset", get_preset()).await["preset"]["instruction"], "Review the recovered revision.");
+        let catalog = call(&local, "settings", "connections", json!({"kind":"start"})).await;
+        let new_connection = catalog["connections"].as_array().unwrap().iter()
+            .find(|row| row["slug"] == "new-api").expect("recovered connection in the live catalog");
+        assert_eq!(new_connection["name"], "New API");
+        let presets = call(&local, "agent", "presets", json!({})).await;
+        let new_preset = presets.as_array().unwrap().iter()
+            .find(|preset| preset["name"] == "New Review").expect("recovered preset in the live catalog");
+        assert_eq!(new_preset["model"]["connectionId"], new_connection["basis"]["connectionId"]);
+        assert_eq!(new_preset["model"]["modelId"], "gpt-4.1");
+
+        // Inject the competing local save at the connection commit, after sync has
+        // read the policy revision and before it attempts the policy CAS.
+        let database = sandbox.root.join("configuration-rust.sqlite");
+        tokio::task::spawn_blocking(move || {
+            rusqlite::Connection::open(database)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER save_local_preferences AFTER INSERT ON connections
+                     WHEN NEW.slug = 'racing-api' AND
+                          (SELECT json_extract(document, '$.policy.personalization.displayName')
+                           FROM runtime_policy) = 'Recovered Operator'
+                     BEGIN
+                         UPDATE runtime_policy SET document = json_set(document,
+                             '$.revision', json_extract(document, '$.revision') + 1,
+                             '$.policy.personalization.displayName', 'Local Operator');
+                     END;",
+                )
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        let mut racing = invalid;
+        racing["settings"]["language"] = "fr".into();
+        racing["settings"].as_object_mut().unwrap().remove("displayName");
+        racing["connectionTemplates"][0]["slug"] = "racing-api".into();
+        racing["modelAliases"]["racing-model"] = json!({
+            "connectionSlug": "racing-api", "modelId": "gpt-4.1"
+        });
+        racing["presets"][0]["modelAlias"] = "racing-model".into();
+        racing["presets"][0]["instruction"] = "Review the retried revision.".into();
+        racing["presets"].as_array_mut().unwrap().push(json!({
+            "name": "Racing Review", "description": "Review with the retried connection",
+            "modelAlias": "racing-model", "enabled": false
+        }));
+        assert_eq!(publish_config(&server, 3, &racing).await, 4);
+        let failed = wait_for_adoption(&adopted_path, |state| state["lastFailure"]["targetRevision"] == 4).await;
+        assert_eq!(failed["adopted"], recovered["adopted"]);
+        assert_eq!(failed["lastFailure"]["reason"], "local Settings changed during adoption");
+        assert_settings(&call(&local, "settings", "assistantPreferences", json!({})).await, "Local Operator");
+        let failed_catalog = call(&local, "settings", "connections", json!({"kind":"start"})).await;
+        assert_eq!(failed_catalog["connections"], catalog["connections"]);
+        let failed_presets = call(&local, "agent", "presets", json!({})).await;
+        assert_eq!(failed_presets.as_array().unwrap().len(), 2);
+        let restored = call(&local, "agent", "preset", get_preset()).await;
+        assert_eq!(restored["preset"]["instruction"], "Review the recovered revision.");
+        assert_eq!(restored["preset"]["model"], detail["preset"]["model"]);
+
+        let retried = wait_for_adoption(&adopted_path, |state| state["adopted"]["revision"] == 4).await;
+        assert_eq!(retried.get("lastFailure"), None);
+        let retried_preferences = call(&local, "settings", "assistantPreferences", json!({})).await;
+        assert_eq!(retried_preferences["language"], "fr");
+        assert_eq!(retried_preferences["displayName"], "Local Operator");
+        let retried_catalog = call(&local, "settings", "connections", json!({"kind":"start"})).await;
+        let racing_connection = retried_catalog["connections"].as_array().unwrap().iter()
+            .find(|row| row["slug"] == "racing-api").expect("retried connection in the live catalog");
+        let retried_presets = call(&local, "agent", "presets", json!({})).await;
+        let racing_preset = retried_presets.as_array().unwrap().iter()
+            .find(|preset| preset["name"] == "Racing Review").expect("retried preset in the live catalog");
+        assert_eq!(racing_preset["model"]["connectionId"], racing_connection["basis"]["connectionId"]);
+        let updated = call(&local, "agent", "preset", get_preset()).await;
+        assert_eq!(updated["preset"]["instruction"], "Review the retried revision.");
+        assert_eq!(updated["preset"]["model"], racing_preset["model"]);
+
+        stop(server.child).await;
+        assert!(server.control.health().await.is_err());
+        assert_eq!(call(&local, "settings", "assistantPreferences", json!({})).await, retried_preferences);
+        local.close().await.unwrap();
+        stop(host).await;
+        let (offline, _, mut local) = start_host(&sandbox).await;
+        assert_eq!(call(&local, "settings", "assistantPreferences", json!({})).await, retried_preferences);
+        local.close().await.unwrap();
+        stop(offline).await;
+        cleanup_root(&sandbox.root).await;
+    })
+    .await
+    .expect("Shared config scenario timed out");
+}
+
+async fn wait_for_adoption(path: &Path, matches: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        match tokio::fs::read(path).await {
+            Ok(data) => {
+                let state = serde_json::from_slice(&data).unwrap();
+                if matches(&state) {
+                    return state;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("read shared config status: {error}"),
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn publish_config(server: &Server, expected_revision: u64, config: &Value) -> u64 {
+    let response: Value = server
+        .http
+        .post(server.url("api/v1/config/publish"))
+        .bearer_auth(&server.admin)
+        .json(&json!({"expectedRevision":expected_revision,"config":config}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    response["revision"].as_u64().unwrap()
+}

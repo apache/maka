@@ -9161,6 +9161,7 @@ dependencies = [
  "maka-sandbox",
  "maka-schema",
  "maka-settings-native",
+ "maka-skills",
  "maka-terminal-shell",
  "maka-tools",
  "maka-transport",
