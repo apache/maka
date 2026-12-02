@@ -396,6 +396,7 @@ impl Owner {
                 let configuration = StoredSessionConfiguration {
                     incognito: false,
                     parent_session_id: None,
+                    dossier_topic: None,
                     backend: Some(input.backend),
                     applied_preset: None,
                     compaction_prompt: None,

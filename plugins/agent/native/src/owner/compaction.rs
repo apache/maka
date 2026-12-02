@@ -296,6 +296,7 @@ impl super::driver::NativeDriver {
         let target_tools = owner.select_catalog_tools(
             &mcp.tools,
             Some(session),
+            metadata.configuration.dossier_topic.is_some(),
             view.spec.allowed_tools.as_deref(),
             source.accepted.editing_tools,
         );

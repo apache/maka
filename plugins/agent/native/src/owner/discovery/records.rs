@@ -437,7 +437,7 @@ impl scheduler::Scheduler {
     ) -> Result<Vec<Mutation>, String> {
         let result = match &job.phase {
             Phase::Investigating { result } => result.clone(),
-            Phase::Delivering | Phase::Stopping => return Ok(vec![]),
+            Phase::Delivering | Phase::Stopping { .. } => return Ok(vec![]),
         };
         if result.is_none() && job.checkpoint.is_none() {
             return Ok(vec![]);

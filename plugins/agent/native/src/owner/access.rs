@@ -502,6 +502,26 @@ impl RunAccess {
             return Err(ToolError::Failed("Run workspace binding changed".into()));
         }
         // Access mode is current configuration; actual effects enforce the Scope's sandbox floor.
+        // Reporting and reading the worker's own dossier store are intrinsic to the
+        // newly admitted investigation. An older worker Session may predate these names.
+        if owner
+            .scheduler
+            .investigation_profile(&self.execution.session_id)
+            .is_some()
+            && let Some(tools) = &mut current.tools
+            && let Some(admitted) = &self.spec.allowed_tools
+        {
+            for name in super::discovery::WORKER_TOOLS
+                .iter()
+                .chain(super::discovery::DOSSIER_READS)
+            {
+                if admitted.iter().any(|held| held == name)
+                    && !tools.iter().any(|held| held == name)
+                {
+                    tools.push((*name).to_owned());
+                }
+            }
+        }
         current.tools = intersect_tools(current.tools, self.spec.allowed_tools.clone());
         // These controls are granted by the registered Bot's identity.
         if let Some(tools) = &mut current.tools

@@ -515,6 +515,8 @@ export type AgentDeliverRootOperationInput_CompletionDestination =
       sessionId: string;
     };
 export type AgentDeliverRootOperationInput_CompletionStatus = 'completed' | 'failed' | 'cancelled';
+export type AgentDossierOutput_DossierSignal = 'red' | 'yellow' | 'green' | 'done';
+export type AgentDossiersOutput_DossierSignal = 'red' | 'yellow' | 'green' | 'done';
 export type AgentExternalUsageLimitsOutput_UsageLimit =
   | {
       kind: 'window';
@@ -2923,6 +2925,7 @@ export type AgentUpdatePresetOutput_ThinkingLevel =
   | 'xhigh'
   | 'max'
   | 'ultra';
+export type AgentWatchDossiersOutput_DossierSignal = 'red' | 'yellow' | 'green' | 'done';
 /**
  * Language preference: "auto" or a canonical BCP 47 locale tag.
  */
@@ -3455,6 +3458,16 @@ export interface ServiceMethods {
         publication?: AgentCheckpointReceiptOutput_AgentCheckpointPublication | null;
       };
     };
+    chooseDossierOption: {
+      mode: 'mutation';
+      input: {
+        topicId: string;
+        revision: number;
+        key: string;
+        resolve?: boolean | null;
+      };
+      output: null;
+    };
     codeDefinition: {
       mode: 'query';
       input: {
@@ -3681,6 +3694,31 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentDirectories;
       output: Runtime.AgentDirectoryPage;
+    };
+    dossier: {
+      mode: 'query';
+      input: {
+        topicId: string;
+      };
+      output: AgentDossierOutput_DossierDetail | null;
+    };
+    dossiers: {
+      mode: 'query';
+      input: {};
+      output: {
+        dossiers: AgentDossiersOutput_DossierSummary[];
+        notificationsEnabled: boolean;
+      };
+    };
+    dropDiscoveryLead: {
+      mode: 'mutation';
+      input: {
+        text: string;
+        paths?: string[];
+      };
+      output: {
+        topicId: string;
+      };
     };
     editQueue: {
       mode: 'mutation';
@@ -4408,6 +4446,15 @@ export interface ServiceMethods {
             reason: AgentOpenBotOutput_AgentBotRejection;
           };
     };
+    openDossierThread: {
+      mode: 'mutation';
+      input: {
+        topicId: string;
+      };
+      output: {
+        sessionId: string;
+      };
+    };
     pendingInteractions: {
       mode: 'query';
       input: Runtime.AgentSessionRead;
@@ -5060,6 +5107,30 @@ export interface ServiceMethods {
       };
       output: Runtime.AgentMetadataResult;
     };
+    setDiscoveryNotifications: {
+      mode: 'mutation';
+      input: {
+        enabled: boolean;
+      };
+      output: null;
+    };
+    setDossierMuted: {
+      mode: 'mutation';
+      input: {
+        topicId: string;
+        muted: boolean;
+      };
+      output: null;
+    };
+    setDossierResolved: {
+      mode: 'mutation';
+      input: {
+        topicId: string;
+        revision: number;
+        resolved: boolean;
+      };
+      output: null;
+    };
     setProjectMcpDecision: {
       mode: 'mutation';
       input: {
@@ -5300,6 +5371,15 @@ export interface ServiceMethods {
       mode: 'subscription';
       input: Runtime.AgentSessionRead;
       output: Runtime.AgentDiagnosticChange;
+    };
+    watchDossiers: {
+      mode: 'subscription';
+      input: {};
+      output: {
+        dossiers: AgentWatchDossiersOutput_DossierSummary[];
+        notificationsEnabled: boolean;
+        latestInterrupt?: AgentWatchDossiersOutput_DiscoveryInterrupt | null;
+      };
     };
     watchFiles: {
       mode: 'subscription';
@@ -6629,6 +6709,65 @@ export interface AgentDeliverRootOperationInput_AgentPublishedRoomEvidence {
   name: string;
   digest: string;
   bytes: number;
+}
+export interface AgentDossierOutput_DossierDetail {
+  topicId: string;
+  title: string;
+  signal: AgentDossierOutput_DossierSignal;
+  priorityWeight: number;
+  windowAt?: number | null;
+  revision: number;
+  summaryMd: string;
+  artifacts: AgentDossierOutput_DossierArtifact[];
+  linkedTaskIds: string[];
+  threadSessionId?: string | null;
+  muted: boolean;
+  lastCheckedAt: number;
+  lastMaterialChangeAt: number;
+  lastNotifiedRevision: number;
+  lastInterruptReason?: string | null;
+  lastInterruptAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+  revisions?: AgentDossierOutput_DossierRevision[];
+}
+export interface AgentDossierOutput_DossierArtifact {
+  path: string;
+  purpose: string;
+  sha256?: string | null;
+}
+export interface AgentDossierOutput_DossierRevision {
+  revision: number;
+  at: number;
+  title: string;
+  signal: AgentDossierOutput_DossierSignal;
+  summaryMd: string;
+  changeNote?: string | null;
+  artifacts?: AgentDossierOutput_DossierArtifact[];
+  choices?: AgentDossierOutput_DossierChoice[];
+  chosenKey?: string | null;
+  chosenAt?: number | null;
+}
+export interface AgentDossierOutput_DossierChoice {
+  key: string;
+  label: string;
+  detail?: string;
+  recommended?: boolean;
+  resolves?: boolean;
+  instruction: string;
+}
+export interface AgentDossiersOutput_DossierSummary {
+  topicId: string;
+  title: string;
+  signal: AgentDossiersOutput_DossierSignal;
+  windowAt?: number | null;
+  revision: number;
+  lastMaterialChangeAt: number;
+  muted: boolean;
+  artifactCount: number;
+  lastNotifiedRevision: number;
+  lastInterruptReason?: string | null;
+  lastInterruptAt?: number | null;
 }
 export interface AgentExternalUsageLimitsOutput_UsageQuantity {
   used: number;
@@ -8106,6 +8245,25 @@ export interface AgentWatchBotOutboxOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+}
+export interface AgentWatchDossiersOutput_DossierSummary {
+  topicId: string;
+  title: string;
+  signal: AgentWatchDossiersOutput_DossierSignal;
+  windowAt?: number | null;
+  revision: number;
+  lastMaterialChangeAt: number;
+  muted: boolean;
+  artifactCount: number;
+  lastNotifiedRevision: number;
+  lastInterruptReason?: string | null;
+  lastInterruptAt?: number | null;
+}
+export interface AgentWatchDossiersOutput_DiscoveryInterrupt {
+  topicId: string;
+  revision: number;
+  reason: string;
+  at: number;
 }
 export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {
   enabled: boolean;

@@ -140,6 +140,7 @@ struct CapturedRun {
     background_kind: BackgroundKind,
     tool_discovery: bool,
     allowed_tools: Option<Vec<String>>,
+    dossier_thread: bool,
     background: Option<ScheduledTarget>,
     background_sandbox_ceiling: Option<maka_sandbox::Sandbox>,
     internal_bindings: Arc<BTreeMap<String, Option<String>>>,
@@ -248,6 +249,7 @@ pub(crate) struct Owner {
     helper: std::path::PathBuf,
     pricing: Option<Arc<dyn maka_agent_engine::pricing::Pricing>>,
     pub(super) durable: maka_agent_state::Store,
+    pub(crate) discovery: maka_agent_state::discovery::DiscoveryStore,
     pub(super) services: maka_host_runtime::application::NativeServices,
     wake_notify: tokio::sync::Notify,
     physical_changes: tokio::sync::watch::Sender<()>,
@@ -498,6 +500,11 @@ impl Owner {
             deployment: data_source.deployment,
             namespace: data_source.namespace.clone(),
         };
+        let discovery = maka_agent_state::discovery::DiscoveryStore::new(
+            persistence.store().clone(),
+            &run_owner,
+        )
+        .map_err(|e| e.to_string())?;
         let auxiliary = auxiliary::Auxiliary::new(models.clone(), run_owner.clone());
         let code_executor = maka_tools::CodeExecutor::new(maka_code_runtime::CellLimits::default())
             .and_then(|executor| {
@@ -548,6 +555,13 @@ impl Owner {
         ));
         if settings.scheduled_tasks {
             additional.extend(scheduler.tools());
+        } else {
+            additional.extend(
+                scheduler
+                    .dossier_tools()
+                    .into_iter()
+                    .filter(|t| t.definition.name == discovery::READ),
+            );
         }
         let todo = Arc::new(todo::Todo::new(persistence.store().clone(), prefix.clone()));
         if settings.todo {
@@ -702,6 +716,7 @@ impl Owner {
             todo,
             bot,
             progress: Default::default(),
+            discovery,
             scheduler,
             recall,
             store: persistence.store().clone(),
@@ -1002,6 +1017,24 @@ impl Owner {
         })
         .await
     }
+    async fn default_session_permissions(&self) -> Result<WorkspacePermissions, String> {
+        let defaults = self
+            .configuration
+            .runtime_policy()
+            .await
+            .map_err(|_| "agent_settings_unavailable")?
+            .policy
+            .chat_defaults;
+        Ok(WorkspacePermissions {
+            access: match defaults.sandbox_mode {
+                SandboxMode::ReadOnly => WorkspaceAccess::ReadOnly,
+                SandboxMode::WorkspaceWrite => WorkspaceAccess::WorkspaceWrite,
+                SandboxMode::DangerFullAccess => WorkspaceAccess::DangerFullAccess,
+            },
+            request_permissions: self.settings.permissions.request_permissions,
+        })
+    }
+
     async fn create_inner(
         &self,
         input: Create,
@@ -1080,21 +1113,7 @@ impl Owner {
         let (incognito, parent_session_id, permissions, tool_ceiling, caller_fence) =
             match self.agent_caller(scope).await? {
                 None => {
-                    let defaults = self
-                        .configuration
-                        .runtime_policy()
-                        .await
-                        .map_err(|_| "agent_settings_unavailable")?
-                        .policy
-                        .chat_defaults;
-                    let permissions = WorkspacePermissions {
-                        access: match defaults.sandbox_mode {
-                            SandboxMode::ReadOnly => WorkspaceAccess::ReadOnly,
-                            SandboxMode::WorkspaceWrite => WorkspaceAccess::WorkspaceWrite,
-                            SandboxMode::DangerFullAccess => WorkspaceAccess::DangerFullAccess,
-                        },
-                        request_permissions: self.settings.permissions.request_permissions,
-                    };
+                    let permissions = self.default_session_permissions().await?;
                     (input.incognito, None, permissions, None, None)
                 }
                 Some(caller) => (
@@ -1124,73 +1143,81 @@ impl Owner {
                 ));
             }
         }
-        let (selected, project) = match input.workspace {
-            WorkspaceSelection::IsolatedGit { path } => {
-                let Some(workspace) = self.isolated_workspace(&path, operation, scope).await?
-                else {
-                    return Ok(creation::PreparedCreation::Rejected(
-                        Rejection::WorkspaceUnavailable,
-                    ));
-                };
-                (workspace, None)
-            }
-            WorkspaceSelection::Project { project_id, path } => {
-                let Some(prepared) = self.select_project(project_id, &path).await? else {
-                    return Ok(creation::PreparedCreation::Rejected(
-                        Rejection::WorkspaceUnavailable,
-                    ));
-                };
-                (prepared.workspace, Some(prepared.project))
-            }
-            WorkspaceSelection::Directory { path } => {
-                let Some(prepared) = self.create_project_workspace(&path).await? else {
-                    return Ok(creation::PreparedCreation::Rejected(
-                        Rejection::WorkspaceUnavailable,
-                    ));
-                };
-                (prepared.workspace, Some(prepared.project))
-            }
-            WorkspaceSelection::Session { session_id } => {
-                if !self.owns(&session_id) {
-                    return Ok(creation::PreparedCreation::Rejected(
-                        Rejection::SessionUnavailable,
-                    ));
+        let (selected, project) = if let creation::Purpose::Dossier {
+            workspace: Some((source, _)),
+            ..
+        } = &purpose
+        {
+            (source.clone(), None)
+        } else {
+            match input.workspace {
+                WorkspaceSelection::IsolatedGit { path } => {
+                    let Some(workspace) = self.isolated_workspace(&path, operation, scope).await?
+                    else {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::WorkspaceUnavailable,
+                        ));
+                    };
+                    (workspace, None)
                 }
-                let Some(session) = self
-                    .store
-                    .get_session::<StoredSessionConfiguration>(&session_id)
+                WorkspaceSelection::Project { project_id, path } => {
+                    let Some(prepared) = self.select_project(project_id, &path).await? else {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::WorkspaceUnavailable,
+                        ));
+                    };
+                    (prepared.workspace, Some(prepared.project))
+                }
+                WorkspaceSelection::Directory { path } => {
+                    let Some(prepared) = self.create_project_workspace(&path).await? else {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::WorkspaceUnavailable,
+                        ));
+                    };
+                    (prepared.workspace, Some(prepared.project))
+                }
+                WorkspaceSelection::Session { session_id } => {
+                    if !self.owns(&session_id) {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::SessionUnavailable,
+                        ));
+                    }
+                    let Some(session) = self
+                        .store
+                        .get_session::<StoredSessionConfiguration>(&session_id)
+                        .await
+                        .map_err(|_| "agent_store_unavailable")?
+                    else {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::SessionUnavailable,
+                        ));
+                    };
+                    let session = resolve_session(session)?;
+                    // A user may start a conversation in the workspace of one they archived;
+                    // an Agent may not derive from a conversation that was put away.
+                    if (session.archived && parent_session_id.is_some())
+                        || !self
+                            .project_accepts_session(&session.configuration.workspace)
+                            .await?
+                    {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::SessionUnavailable,
+                        ));
+                    }
+                    if workspace::validate(
+                        &self.workspace_roots,
+                        &session.configuration.workspace,
+                        &self.managed_worktrees,
+                    )
                     .await
-                    .map_err(|_| "agent_store_unavailable")?
-                else {
-                    return Ok(creation::PreparedCreation::Rejected(
-                        Rejection::SessionUnavailable,
-                    ));
-                };
-                let session = resolve_session(session)?;
-                // A user may start a conversation in the workspace of one they archived;
-                // an Agent may not derive from a conversation that was put away.
-                if (session.archived && parent_session_id.is_some())
-                    || !self
-                        .project_accepts_session(&session.configuration.workspace)
-                        .await?
-                {
-                    return Ok(creation::PreparedCreation::Rejected(
-                        Rejection::SessionUnavailable,
-                    ));
+                    .is_err()
+                    {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::WorkspaceUnavailable,
+                        ));
+                    }
+                    (session.configuration.workspace, None)
                 }
-                if workspace::validate(
-                    &self.workspace_roots,
-                    &session.configuration.workspace,
-                    &self.managed_worktrees,
-                )
-                .await
-                .is_err()
-                {
-                    return Ok(creation::PreparedCreation::Rejected(
-                        Rejection::WorkspaceUnavailable,
-                    ));
-                }
-                (session.configuration.workspace, None)
             }
         };
         if let Some(names) = &tools
@@ -1241,6 +1268,7 @@ impl Owner {
                 backend: backend.clone(),
                 applied_preset: applied_preset.clone(),
                 compaction_prompt: None,
+                dossier_topic: None,
                 collaboration_mode: CollaborationMode::Agent,
                 tools: tools.clone(),
                 title: input.title.clone(),
@@ -1401,6 +1429,7 @@ impl Owner {
         let selected = self.select_catalog_tools(
             &catalog.tools,
             Some(session),
+            basis.dossier_thread,
             basis.allowed_tools.as_deref(),
             editing,
         );
@@ -1414,6 +1443,7 @@ impl Owner {
         &self,
         catalog: &crate::tools::Declarations,
         session: Option<&str>,
+        dossier_thread: bool,
         allowed_tools: Option<&[String]>,
         editing: Option<maka_agent_facts::execution::EditingTools>,
     ) -> crate::tools::Declarations {
@@ -1426,7 +1456,9 @@ impl Owner {
             .filter(|name| {
                 let bot_only = *name == bot::SEND_USER || *name == bot::SLEEP;
                 let memory = *name == discovery::MEMORY;
-                (*name == discovery::COMPLETE && !investigation)
+                (discovery::WORKER_TOOLS.contains(name) && !investigation)
+                    || (matches!(*name, discovery::LIST | discovery::READ)
+                        && !(bot || investigation || dossier_thread && *name == discovery::READ))
                     || (memory && (!self.settings.scheduled_tasks || !(bot || investigation)))
                     || (bot_only && !bot)
                     || (!bot_only

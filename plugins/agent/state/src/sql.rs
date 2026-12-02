@@ -1797,6 +1797,9 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
     let batch_blobs = insert_blobs(c, &admission.contents)?;
     let id = put(c, &blob)?;
     let owner_json = serde_json::to_string(&view.spec.owner)?;
+    if let Some(dossier) = &admission.dossier {
+        dossier.admit(c, &owner_json, &view.spec.session_id)?;
+    }
     c.prepare_cached("INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,?,?,?,?)")?.execute(params![admission.run.to_string(),SCHEMA_VERSION,&owner_json,view.spec.session_id,id])?;
     for reference in view.spec.content_refs() {
         pin_cached(c, &batch_blobs, view.run, reference)?;

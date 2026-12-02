@@ -41,6 +41,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/discovery_compat.rs"]
+mod discovery_compat;
 #[path = "support/execution_compat.rs"]
 mod execution_compat;
 #[path = "support/host.rs"]
@@ -180,6 +182,10 @@ struct CapsuleManifest {
     room_pre_message: String,
     #[serde(default)]
     room_pre_remote_op: Option<String>,
+    #[serde(default)]
+    discovery: Option<DiscoveryCapsule>,
+    #[serde(default)]
+    delivering: Option<discovery_compat::Delivering>,
     preset_id: String,
     memory_id: String,
     memory_body: String,
@@ -215,6 +221,13 @@ struct CapsuleManifest {
     remote_relay_configured: bool,
     #[serde(default)]
     maka_server: Option<maka_server_compat::Fixture>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveryCapsule {
+    topic_id: String,
+    thread_session_id: String,
 }
 
 struct FixtureSecret;
@@ -496,6 +509,7 @@ async fn recall_search(client: &Client, term: &str) -> Value {
 #[derive(Clone)]
 enum MockMode {
     Produce {
+        root: PathBuf,
         nonce: String,
         tool_called: Arc<AtomicBool>,
     },
@@ -511,6 +525,11 @@ enum MockMode {
 
 fn handle_model_request(body: &Value, mode: &MockMode) -> TurnPlan {
     let messages = body["messages"].as_array().expect("messages array");
+    if let MockMode::Produce { root, nonce, .. } = mode
+        && let Some(turn) = discovery_compat::reply(body, root, nonce)
+    {
+        return turn;
+    }
     let has_exec = body["tools"]
         .as_array()
         .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "exec"));
@@ -538,7 +557,9 @@ fn handle_model_request(body: &Value, mode: &MockMode) -> TurnPlan {
     }
 
     match mode {
-        MockMode::Produce { nonce, tool_called } => {
+        MockMode::Produce {
+            nonce, tool_called, ..
+        } => {
             let call_id = format!("compat-pre-{nonce}");
             if let Some(tool_msg) = messages
                 .iter()
@@ -1405,6 +1426,107 @@ async fn remove_fixture_control(root: &Path) {
     .expect("remove fixture control directories");
 }
 
+async fn create_discovery_capsule(client: &Client, nonce: &str) -> DiscoveryCapsule {
+    let lead = call(
+        client,
+        "agent",
+        "dropDiscoveryLead",
+        json!({"text":format!("compat discovery {nonce}"), "paths":["annex.md"]}),
+        Attachments::new(),
+    )
+    .await;
+    let topic_id = lead["topicId"].as_str().unwrap().to_owned();
+    let thread = call(
+        client,
+        "agent",
+        "openDossierThread",
+        lead,
+        Attachments::new(),
+    )
+    .await;
+    let thread_session_id = thread["sessionId"].as_str().unwrap().to_owned();
+    call(
+        client,
+        "agent",
+        "setDiscoveryNotifications",
+        json!({"enabled":false}),
+        Attachments::new(),
+    )
+    .await;
+    call(
+        client,
+        "agent",
+        "setDossierMuted",
+        json!({"topicId":topic_id,"muted":true}),
+        Attachments::new(),
+    )
+    .await;
+    DiscoveryCapsule {
+        topic_id,
+        thread_session_id,
+    }
+}
+
+async fn verify_dossiers(
+    client: &Client,
+    saved: Option<&DiscoveryCapsule>,
+    nonce: &str,
+    post_nonce: &str,
+) {
+    let page = call(client, "agent", "dossiers", json!({}), Attachments::new()).await;
+    if let Some(saved) = saved {
+        assert_eq!(page["notificationsEnabled"], false);
+        let topic = json!({"topicId":saved.topic_id});
+        let detail = call(
+            client,
+            "agent",
+            "dossier",
+            topic.clone(),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(detail["muted"], true);
+        assert!(detail["summaryMd"].as_str().unwrap().contains(nonce));
+        assert_eq!(detail["revisions"][0]["summaryMd"], detail["summaryMd"]);
+        let thread = call(
+            client,
+            "agent",
+            "openDossierThread",
+            topic,
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(thread["sessionId"], saved.thread_session_id);
+        call(
+            client,
+            "agent",
+            "setDossierMuted",
+            json!({"topicId":saved.topic_id, "muted":false}),
+            Attachments::new(),
+        )
+        .await;
+    } else {
+        assert_eq!(page["notificationsEnabled"], true);
+        assert!(
+            !page["dossiers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["title"] == format!("compat discovery {nonce}"))
+        );
+    }
+    let lead = call(
+        client,
+        "agent",
+        "dropDiscoveryLead",
+        json!({"text":format!("post-upgrade discovery {post_nonce}")}),
+        Attachments::new(),
+    )
+    .await;
+    let detail = call(client, "agent", "dossier", lead, Attachments::new()).await;
+    assert_eq!(detail["revision"], 1);
+}
+
 async fn open_compat_settings(root: &Path) -> ConfigurationStore {
     ConfigurationStore::for_root(open_compat_root_owner(root).await)
         .await
@@ -1474,6 +1596,7 @@ async fn produce_capsule(
 
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let server = start_mock_server(MockMode::Produce {
+        root: dirs.root.clone(),
         nonce: nonce.clone(),
         tool_called: Arc::new(AtomicBool::new(false)),
     })
@@ -1754,6 +1877,15 @@ async fn produce_capsule(
         assert_eq!(remote_delivery["kind"], "remote_pending", "{room_post}");
         let room_pre_remote_op = remote_delivery["opId"].as_str().unwrap().to_owned();
 
+        let interface = &client.catalogue().describe("agent").unwrap().contract.interface;
+        let has_dossiers = matches!(interface, maka_plugin_core::contract::Interface::Service { methods }
+            if methods.contains_key("dropDiscoveryLead"));
+        let discovery = if has_dossiers {
+            Some(create_discovery_capsule(&client, &nonce).await)
+        } else {
+            None
+        };
+
         // 5. Subagent Preset.
         let preset = call(
             &client,
@@ -1906,8 +2038,10 @@ async fn produce_capsule(
         .await;
         assert_eq!(goal_created["kind"], "committed", "{goal_created}");
         let goal_id = goal_created["goalId"].as_str().unwrap().to_owned();
+        let delivering = discovery_compat::start(&client, &dirs, &connection_id, &nonce).await;
         let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
+        delivering.seal(&dirs.root);
         let legacy_pairing_revision = if force_bundle_update {
             publication.source = install_outdated_baseline(&dirs.root, &publication.source).await;
             Some(publication.source.revision)
@@ -1990,6 +2124,8 @@ async fn produce_capsule(
             room_id,
             room_pre_message,
             room_pre_remote_op: Some(room_pre_remote_op),
+            discovery,
+            delivering: Some(delivering),
             preset_id,
             memory_id,
             memory_body,
@@ -2364,6 +2500,9 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert_eq!(retried, json!({"kind":"duplicate","messageId":original}));
         }
 
+        if let Some(delivering) = &manifest.delivering {
+            delivering.verify(&client, &dirs.root).await;
+        }
         // Stage 2: Exhaustive read/deserialization sweep across every persisted domain.
         if let Some(id) = &manifest.script_task_id {
             wait_successful_script_check(&client, id).await;
@@ -2408,6 +2547,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             prefs["compactionPrompt"], COMPACTION_PROMPT,
             "assistantPreferences lost across upgrade: {prefs}"
         );
+
+        verify_dossiers(&client, manifest.discovery.as_ref(), &manifest.nonce, &post_nonce).await;
 
         // Sessions & full history deserialization.
         for session_id in [

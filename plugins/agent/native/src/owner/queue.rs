@@ -362,12 +362,12 @@ impl Owner {
         if busy {
             return Ok(());
         }
-        if let Some(run) = self
+        let previous = self
             .durable
             .latest_run(session.into())
             .await
-            .map_err(|e| e.to_string())?
-        {
+            .map_err(|e| e.to_string())?;
+        if let Some(run) = previous {
             let latest = self
                 .durable
                 .frontier(run)
@@ -444,6 +444,35 @@ impl Owner {
             }
             _ => None,
         };
+        let mut replacements: Vec<_> = replacement.into_iter().collect();
+        let mut dossier_revision = None;
+        if matches!(queued.spec.trigger, Trigger::Message { .. })
+            && let Some(topic) = &current.configuration.dossier_topic
+        {
+            let (version, unread) = self
+                .discovery
+                .thread_context(topic.clone(), session.into())
+                .await
+                .map_err(|e| e.to_string())?;
+            dossier_revision = Some((topic.clone(), version, unread.is_some()));
+            if let Some(revision) = unread {
+                let summary = format!(
+                    "Dossier {} rev {} [{}] {}\n{}{}",
+                    topic.0,
+                    revision.revision,
+                    revision.signal.as_str(),
+                    revision.title,
+                    revision.summary_md.chars().take(2048).collect::<String>(),
+                    revision
+                        .change_note
+                        .as_deref()
+                        .map(|n| format!("\n{}", n.chars().take(512).collect::<String>()))
+                        .unwrap_or_default()
+                );
+                self.seed_dossier_input(session, &mut queued, &summary, &mut replacements)
+                    .await?;
+            }
+        }
         let (lease, effects) = scope.accept(self.stop.child_token());
         let committed: Result<Option<RunId>, String> = async {
             let selected = lease.store();
@@ -456,9 +485,28 @@ impl Owner {
                 .durable
                 .with_data_writer(writer.clone())
                 .map_err(|error| error.to_string())?;
-            // A pending message has no admitted execution. Keep its identity,
-            // input and policy, and commit the current executor before consuming it.
-            let expected_revision = if let Some(descriptor) = replacement {
+            // Preserve submission identity when freezing the first thread context or refreshing an executor.
+            let mut dossier_update = None;
+            let expected_revision = if dossier_revision.is_some() && !replacements.is_empty() {
+                dossier_update = Some(maka_agent_state::queue::PreparedEnqueue {
+                    session: session.into(),
+                    command: QueueCommand {
+                        id: FactId::new(),
+                        at,
+                        expected_revision: queue.revision,
+                        edit: QueueEdit::Update {
+                            request: Box::new(queued.clone()),
+                        },
+                    },
+                    contents: replacements,
+                    followup: None,
+                    work_fence: None,
+                });
+                queue
+                    .revision
+                    .checked_add(1)
+                    .ok_or("agent_queue_revision_exhausted")?
+            } else if !replacements.is_empty() {
                 let update = state
                     .queue()
                     .execute(
@@ -471,7 +519,7 @@ impl Owner {
                                 request: Box::new(queued.clone()),
                             },
                         },
-                        vec![descriptor],
+                        replacements,
                     )
                     .await;
                 match update {
@@ -544,6 +592,10 @@ impl Owner {
             });
             if let Some(guard) = guard {
                 admission = admission.with_guard(guard);
+            }
+            if let Some((topic, version, mark_seen)) = dossier_revision {
+                admission =
+                    admission.with_dossier_revision(topic, version, mark_seen, dossier_update);
             }
             let run = admission.run();
             for retry in [false, true] {

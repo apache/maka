@@ -98,16 +98,16 @@ impl Scheduler {
         }];
         tools.push(self.discovery_tool());
         tools.push(self.discovery_memory_tool());
+        tools.extend(self.dossier_tools());
         tools
     }
 }
 impl ToolPreparer for Scheduler {
     fn names(&self) -> Vec<String> {
-        vec![
-            "ScheduledTask".into(),
-            super::super::discovery::COMPLETE.into(),
-            super::super::discovery::MEMORY.into(),
-        ]
+        std::iter::once("ScheduledTask")
+            .chain(super::super::discovery::VISIBLE_TOOLS.iter().copied())
+            .map(str::to_owned)
+            .collect()
     }
     fn prepare(
         &self,
@@ -117,6 +117,15 @@ impl ToolPreparer for Scheduler {
         cancellation: CancellationToken,
     ) -> PreparationFuture {
         let owner = self.link.get().and_then(Weak::upgrade);
+        if matches!(
+            name.as_str(),
+            super::super::discovery::UPSERT
+                | super::super::discovery::FINISH
+                | super::super::discovery::LIST
+                | super::super::discovery::READ
+        ) {
+            return self.prepare_dossier_tool(name, input, context, cancellation);
+        }
         if name == super::super::discovery::COMPLETE {
             return self.prepare_discovery(input, context, cancellation);
         }

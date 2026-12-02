@@ -24,6 +24,7 @@ pub mod cells;
 pub mod computer;
 pub mod cross_root;
 pub mod diagnostics;
+pub mod discovery;
 pub mod external_effects;
 pub mod external_publication;
 pub mod external_steering;
@@ -505,6 +506,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    maka_event_log::migration::Migration::sql(
+        74,
+        "owner-scoped discovery dossiers and revision history",
+        include_str!("../migrations/0074_discovery_dossiers.sql"),
+    ),
 ];
 
 fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {
@@ -601,7 +607,7 @@ mod migration_tests {
             .chain(super::MIGRATIONS)
             .copied()
             .collect();
-        for through in [0, 41].into_iter().chain(46..=69) {
+        for through in [0, 41].into_iter().chain(46..=74) {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("root.sqlite");
             let db = rusqlite::Connection::open(&path).unwrap();
@@ -625,6 +631,27 @@ mod migration_tests {
                 )
                 .unwrap();
             assert_eq!(identities, 0);
+            let tables: Vec<String> = db
+                .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'discovery_dossier%' ORDER BY name")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(
+                tables,
+                ["discovery_dossier_revisions", "discovery_dossiers"],
+                "after migration {through}"
+            );
+            let recorded: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version=74 AND success AND description=?)",
+                ["owner-scoped discovery dossiers and revision history"],
+                |row| row.get(0),
+            ).unwrap();
+            assert!(
+                recorded,
+                "dossier migration must occupy version 74 after {through}"
+            );
             for table in [
                 "agent_session_history",
                 "agent_recall_messages",

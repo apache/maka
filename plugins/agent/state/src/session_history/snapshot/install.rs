@@ -141,6 +141,7 @@ impl Statement for AdoptSnapshot {
             at: self.at,
             contents: self.contents.clone(),
             queue: None,
+            dossier: None,
             guard: None,
         };
         let (commit, _) = crate::sql::admit(c, admission)?;

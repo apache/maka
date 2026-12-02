@@ -5436,6 +5436,39 @@ export const contracts: {
           },
           resources: {},
         },
+        chooseDossierOption: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DossierChoose',
+            type: 'object',
+            properties: {
+              topicId: {
+                type: 'string',
+              },
+              revision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              key: {
+                type: 'string',
+              },
+              resolve: {
+                type: ['boolean', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['topicId', 'revision', 'key'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'null',
+            type: 'null',
+          },
+          resources: {},
+        },
         codeDefinition: {
           mode: 'query',
           input: {
@@ -11578,6 +11611,362 @@ export const contracts: {
                 required: ['name', 'path'],
               },
             },
+          },
+          resources: {},
+        },
+        dossier: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DossierRead',
+            type: 'object',
+            properties: {
+              topicId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['topicId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'Nullable_DossierDetail',
+            anyOf: [
+              {
+                $ref: '#/$defs/DossierDetail',
+              },
+              {
+                type: 'null',
+              },
+            ],
+            $defs: {
+              DossierDetail: {
+                type: 'object',
+                properties: {
+                  topicId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  signal: {
+                    $ref: '#/$defs/DossierSignal',
+                  },
+                  priorityWeight: {
+                    type: 'number',
+                    format: 'double',
+                  },
+                  windowAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  summaryMd: {
+                    type: 'string',
+                  },
+                  artifacts: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/DossierArtifact',
+                    },
+                  },
+                  linkedTaskIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  threadSessionId: {
+                    type: ['string', 'null'],
+                  },
+                  muted: {
+                    type: 'boolean',
+                  },
+                  lastCheckedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  lastMaterialChangeAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  lastNotifiedRevision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  lastInterruptReason: {
+                    type: ['string', 'null'],
+                  },
+                  lastInterruptAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  revisions: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/DossierRevision',
+                    },
+                    default: [],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'topicId',
+                  'title',
+                  'signal',
+                  'priorityWeight',
+                  'revision',
+                  'summaryMd',
+                  'artifacts',
+                  'linkedTaskIds',
+                  'muted',
+                  'lastCheckedAt',
+                  'lastMaterialChangeAt',
+                  'lastNotifiedRevision',
+                  'createdAt',
+                  'updatedAt',
+                ],
+              },
+              DossierSignal: {
+                type: 'string',
+                enum: ['red', 'yellow', 'green', 'done'],
+              },
+              DossierArtifact: {
+                type: 'object',
+                properties: {
+                  path: {
+                    type: 'string',
+                  },
+                  purpose: {
+                    type: 'string',
+                  },
+                  sha256: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['path', 'purpose'],
+              },
+              DossierRevision: {
+                type: 'object',
+                properties: {
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  at: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  signal: {
+                    $ref: '#/$defs/DossierSignal',
+                  },
+                  summaryMd: {
+                    type: 'string',
+                  },
+                  changeNote: {
+                    type: ['string', 'null'],
+                    default: null,
+                  },
+                  artifacts: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/DossierArtifact',
+                    },
+                    default: [],
+                  },
+                  choices: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/DossierChoice',
+                    },
+                    default: [],
+                  },
+                  chosenKey: {
+                    type: ['string', 'null'],
+                    default: null,
+                  },
+                  chosenAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                },
+                additionalProperties: false,
+                required: ['revision', 'at', 'title', 'signal', 'summaryMd'],
+              },
+              DossierChoice: {
+                type: 'object',
+                properties: {
+                  key: {
+                    type: 'string',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                  detail: {
+                    type: 'string',
+                    default: '',
+                  },
+                  recommended: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  resolves: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  instruction: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['key', 'label', 'instruction'],
+              },
+            },
+          },
+          resources: {},
+        },
+        dossiers: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DossiersRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'Dossiers',
+            type: 'object',
+            properties: {
+              dossiers: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/DossierSummary',
+                },
+              },
+              notificationsEnabled: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['dossiers', 'notificationsEnabled'],
+            $defs: {
+              DossierSummary: {
+                type: 'object',
+                properties: {
+                  topicId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  signal: {
+                    $ref: '#/$defs/DossierSignal',
+                  },
+                  windowAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  lastMaterialChangeAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  muted: {
+                    type: 'boolean',
+                  },
+                  artifactCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  lastNotifiedRevision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  lastInterruptReason: {
+                    type: ['string', 'null'],
+                  },
+                  lastInterruptAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'topicId',
+                  'title',
+                  'signal',
+                  'revision',
+                  'lastMaterialChangeAt',
+                  'muted',
+                  'artifactCount',
+                  'lastNotifiedRevision',
+                ],
+              },
+              DossierSignal: {
+                type: 'string',
+                enum: ['red', 'yellow', 'green', 'done'],
+              },
+            },
+          },
+          resources: {},
+        },
+        dropDiscoveryLead: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DiscoveryLead',
+            type: 'object',
+            properties: {
+              text: {
+                type: 'string',
+              },
+              paths: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+                default: [],
+              },
+            },
+            additionalProperties: false,
+            required: ['text'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DossierRead',
+            type: 'object',
+            properties: {
+              topicId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['topicId'],
           },
           resources: {},
         },
@@ -36841,6 +37230,34 @@ export const contracts: {
           },
           resources: {},
         },
+        openDossierThread: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DossierThreadOpen',
+            type: 'object',
+            properties: {
+              topicId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['topicId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DossierThread',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId'],
+          },
+          resources: {},
+        },
         pendingInteractions: {
           mode: 'query',
           input: {
@@ -57992,6 +58409,80 @@ export const contracts: {
           },
           resources: {},
         },
+        setDiscoveryNotifications: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DiscoveryNotifications',
+            type: 'object',
+            properties: {
+              enabled: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['enabled'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'null',
+            type: 'null',
+          },
+          resources: {},
+        },
+        setDossierMuted: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DossierMute',
+            type: 'object',
+            properties: {
+              topicId: {
+                type: 'string',
+              },
+              muted: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['topicId', 'muted'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'null',
+            type: 'null',
+          },
+          resources: {},
+        },
+        setDossierResolved: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DossierResolve',
+            type: 'object',
+            properties: {
+              topicId: {
+                type: 'string',
+              },
+              revision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              resolved: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['topicId', 'revision', 'resolved'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'null',
+            type: 'null',
+          },
+          resources: {},
+        },
         setProjectMcpDecision: {
           mode: 'mutation',
           input: {
@@ -62376,6 +62867,130 @@ export const contracts: {
             },
             additionalProperties: false,
             required: ['revision'],
+          },
+          resources: {},
+        },
+        watchDossiers: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DossiersRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'DossiersUpdate',
+            type: 'object',
+            properties: {
+              dossiers: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/DossierSummary',
+                },
+              },
+              notificationsEnabled: {
+                type: 'boolean',
+              },
+              latestInterrupt: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/DiscoveryInterrupt',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            additionalProperties: false,
+            required: ['dossiers', 'notificationsEnabled'],
+            $defs: {
+              DossierSummary: {
+                type: 'object',
+                properties: {
+                  topicId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  signal: {
+                    $ref: '#/$defs/DossierSignal',
+                  },
+                  windowAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  lastMaterialChangeAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  muted: {
+                    type: 'boolean',
+                  },
+                  artifactCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  lastNotifiedRevision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  lastInterruptReason: {
+                    type: ['string', 'null'],
+                  },
+                  lastInterruptAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'topicId',
+                  'title',
+                  'signal',
+                  'revision',
+                  'lastMaterialChangeAt',
+                  'muted',
+                  'artifactCount',
+                  'lastNotifiedRevision',
+                ],
+              },
+              DossierSignal: {
+                type: 'string',
+                enum: ['red', 'yellow', 'green', 'done'],
+              },
+              DiscoveryInterrupt: {
+                type: 'object',
+                properties: {
+                  topicId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  reason: {
+                    type: 'string',
+                  },
+                  at: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                },
+                additionalProperties: false,
+                required: ['topicId', 'revision', 'reason', 'at'],
+              },
+            },
           },
           resources: {},
         },
