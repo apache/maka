@@ -174,6 +174,30 @@ export type AgentCheckpointReceiptOutput_AgentHistoryCheckpointState =
   | {
       kind: 'unavailable';
     };
+export type AgentCheckpointReceiptOutput_AgentCheckpointContinuation =
+  | {
+      kind: 'ordinary_native_v1';
+    }
+  | {
+      kind: 'unavailable';
+      reason: AgentCheckpointReceiptOutput_AgentCheckpointContinuationRejection;
+    };
+export type AgentCheckpointReceiptOutput_AgentCheckpointContinuationRejection =
+  | 'not_certified'
+  | 'unmanaged'
+  | 'workspace_omitted'
+  | 'bot'
+  | 'checklist'
+  | 'schedule'
+  | 'goal'
+  | 'room'
+  | 'saved_cell_state'
+  | 'loaded_tools'
+  | 'standalone_cell'
+  | 'related_session'
+  | 'archived'
+  | 'unsupported_history'
+  | 'uncertified_history';
 export type AgentCheckpointReceiptOutput_AgentCheckpointWorkspaceConsistency =
   | 'caller_confirmed_quiescent'
   | 'unverified';
@@ -1003,6 +1027,11 @@ export type AgentPendingMemoriesOutput_MemoryTemporal =
       end?: number | null;
     };
 export type AgentPredictNextMessageInput_AgentPredictionTrigger = 'live' | 'catch_up';
+export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceConsistency =
+  | 'caller_confirmed_quiescent'
+  | 'unverified';
+export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceWarning =
+  'external_writers_not_fenced';
 export type AgentPresetOutput_PresetRevision = number;
 export type AgentPresetOutput_ThinkingLevel =
   | 'off'
@@ -1073,6 +1102,30 @@ export type AgentPublishCheckpointOutput_AgentHistoryCheckpointState =
   | {
       kind: 'unavailable';
     };
+export type AgentPublishCheckpointOutput_AgentCheckpointContinuation =
+  | {
+      kind: 'ordinary_native_v1';
+    }
+  | {
+      kind: 'unavailable';
+      reason: AgentPublishCheckpointOutput_AgentCheckpointContinuationRejection;
+    };
+export type AgentPublishCheckpointOutput_AgentCheckpointContinuationRejection =
+  | 'not_certified'
+  | 'unmanaged'
+  | 'workspace_omitted'
+  | 'bot'
+  | 'checklist'
+  | 'schedule'
+  | 'goal'
+  | 'room'
+  | 'saved_cell_state'
+  | 'loaded_tools'
+  | 'standalone_cell'
+  | 'related_session'
+  | 'archived'
+  | 'unsupported_history'
+  | 'uncertified_history';
 export type AgentPublishCheckpointOutput_AgentCheckpointWorkspaceConsistency =
   | 'caller_confirmed_quiescent'
   | 'unverified';
@@ -3037,6 +3090,26 @@ export type TerminalReadDisplayOutput_Color =
 
 export interface ServiceMethods {
   agent: {
+    activateCheckpoint: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        preparation: Runtime.RecoveryRef;
+        title: string;
+        permissions: Runtime.AgentWorkspacePermissions;
+        backend: Runtime.AgentBackendPreference;
+        /**
+         * Explicit target capabilities; source tool bindings and credentials are never adopted.
+         */
+        tools: string[];
+        acceptExternalWritersRisk: boolean;
+      };
+      output: {
+        session: Runtime.AgentSession;
+        logicalSessionId: string;
+        activation: string;
+      };
+    };
     askQuickQuestion: {
       mode: 'mutation';
       input: {
@@ -4209,6 +4282,25 @@ export interface ServiceMethods {
         suggestion?: string | null;
       };
     };
+    prepareCheckpoint: {
+      mode: 'mutation';
+      /**
+       * Prepare exactly the checkpoint selected by the target Host's execution grant.
+       * No live Session or execution is created by this operation.
+       */
+      input: {
+        sessionId: string;
+        parent: string;
+      };
+      output: {
+        operation: string;
+        sessionId: string;
+        logicalSessionId: string;
+        head: AgentPrepareCheckpointOutput_AgentHistoryCheckpointHead;
+        path: string;
+        workspace: AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceSnapshot | null;
+      };
+    };
     preset: {
       mode: 'query';
       input: {
@@ -4276,6 +4368,10 @@ export interface ServiceMethods {
       };
       output: {
         state: AgentPublishCheckpointOutput_AgentHistoryCheckpointState;
+        /**
+         * Source-certified eligibility of this exact snapshot, not execution authority.
+         */
+        continuation: AgentPublishCheckpointOutput_AgentCheckpointContinuation;
         /**
          * Cleanup failure does not undo a successful publication.
          */
@@ -6057,6 +6153,10 @@ export interface AgentCheckpointReceiptOutput_RecoveryContract {
 export interface AgentCheckpointReceiptOutput_AgentCheckpointPublication {
   state: AgentCheckpointReceiptOutput_AgentHistoryCheckpointState;
   /**
+   * Source-certified eligibility of this exact snapshot, not execution authority.
+   */
+  continuation: AgentCheckpointReceiptOutput_AgentCheckpointContinuation;
+  /**
    * Cleanup failure does not undo a successful publication.
    */
   cleanupPending: boolean;
@@ -6832,6 +6932,19 @@ export interface AgentPendingMemoriesOutput_MemoryMetadata {
   kind: AgentPendingMemoriesOutput_MemoryKind;
   statement: AgentPendingMemoriesOutput_MemoryStatement;
   temporal: AgentPendingMemoriesOutput_MemoryTemporal;
+}
+export interface AgentPrepareCheckpointOutput_AgentHistoryCheckpointHead {
+  revision: string;
+  manifest: AgentPrepareCheckpointOutput_AgentHistoryCheckpointObject;
+}
+export interface AgentPrepareCheckpointOutput_AgentHistoryCheckpointObject {
+  digest: string;
+  bytes: number;
+}
+export interface AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceSnapshot {
+  consistency: AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceConsistency;
+  warning: AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceWarning;
+  inventory: AgentPrepareCheckpointOutput_AgentHistoryCheckpointObject;
 }
 export interface AgentPresetOutput_PresetDetail {
   preset: AgentPresetOutput_Preset;

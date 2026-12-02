@@ -710,6 +710,8 @@ impl Rig {
                 "workReadiness",
                 "previewHistoryCheckpoint",
                 "publishCheckpoint",
+                "prepareCheckpoint",
+                "activateCheckpoint",
                 "queue",
                 "queueMessage",
                 "editQueue",
@@ -789,6 +791,17 @@ impl Rig {
             },
         )]);
         if model_test {
+            endpoints.insert(
+                "checkpoint_receipts".into(),
+                HostEndpoint {
+                    consumer: InstanceId(vec![gateway_key]),
+                    import: "agent".into(),
+                    grant: Grant {
+                        methods: ["checkpointReceipt".into()].into(),
+                        recovery: true,
+                    },
+                },
+            );
             endpoints.insert(
                 "receipts".into(),
                 HostEndpoint {
@@ -4608,6 +4621,7 @@ mod source_recovery {
 
 mod model_recovery {
     mod bot_tools;
+    mod checkpoint_handoff;
     mod codex_switch;
     mod compaction;
     mod discovery;
