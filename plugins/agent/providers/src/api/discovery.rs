@@ -116,6 +116,13 @@ pub(super) async fn discover(
                 RuntimeAdapter::OpenaiChat {}
                 | RuntimeAdapter::OpenaiResponses { .. }
                 | RuntimeAdapter::OpenaiCompatible { .. } => {
+                    if matches!(
+                        provider.facts.runtime_adapter,
+                        RuntimeAdapter::OpenaiResponses { .. }
+                    ) {
+                        let base = super::route::responses_base(url.path()).to_owned();
+                        url.set_path(&format!("{base}/"));
+                    }
                     if let Some(path) = path {
                         url = url.join(path).map_err(|_| invalid())?;
                         if url.origin() != endpoint(&configuration.base_url)?.origin() {
