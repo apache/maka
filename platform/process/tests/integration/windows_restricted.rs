@@ -75,8 +75,7 @@ async fn write_restriction_is_present_at_foreground_pipe_and_conpty_startup() {
             "#));
             plan
         };
-        let observed = command(false).observe(Some(10_000), CancellationToken::new()).unwrap();
-        let captured = observed.completion.await.unwrap();
+        let captured = command(false).run_shell(Some(10_000), CancellationToken::new()).await.unwrap();
         assert!(matches!(captured.outcome, ProcessOutcome::Exited(exit) if exit.code() == Some(17)), "{captured:?}");
         assert!(captured.stdout.contains("token-io"), "{captured:?}");
 
