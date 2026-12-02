@@ -25,7 +25,6 @@ import {
   radius,
   raisedShadow,
   textTooltip,
-  menuDetailTextStyle,
 } from '../../../../products/maka/workbench/app/ui';
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import { tr } from '../../../../products/maka/workbench/app/locale';
@@ -67,7 +66,6 @@ import {
   composerToolbarChevronSize,
   composerToolbarControlStyle,
   composerToolbarIconSize,
-  fontSizes,
 } from '../../../../products/maka/workbench/app/ui';
 import { LoadingIndicator } from '../../../../products/maka/workbench/app/Loading';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';

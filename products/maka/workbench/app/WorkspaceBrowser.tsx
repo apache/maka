@@ -63,7 +63,6 @@ import {
   controlDisabledStyle,
   floatingStyle,
   isDark,
-  menuDetailTextStyle,
   quietFocusStyle,
 } from './ui';
 import { Icon } from './Icon';
