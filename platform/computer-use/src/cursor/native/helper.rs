@@ -227,7 +227,7 @@ fn serve() -> Result<(), String> {
                     id.clone(),
                     Entry {
                         spec: cursor,
-                        point: point.or(previous),
+                        point: previous,
                     },
                 );
                 let desired_theme = entries[&id].spec.theme_id();
@@ -256,40 +256,46 @@ fn serve() -> Result<(), String> {
                         std::thread::sleep(Duration::from_millis(8));
                     }
                 }
-                if let Some([x, y]) = point
+                let arrival_timed_out = if let Some([x, y]) = point
                     && entries[&id].spec.enabled
                 {
-                    // The renderer owns arrival. If the decorative glide misses
-                    // its budget (e.g. display sleep or heavy WindowServer load),
-                    // snap the cursor in place rather than crashing the shared
-                    // helper process and poisoning subsequent operations.
-                    let arrived = runtime.block_on(async {
+                    // The renderer owns arrival. A queued MoveTo or a visible
+                    // cursor does not acknowledge completion of its glide. On a
+                    // transient timeout, report a per-update failure without
+                    // crashing the shared helper or poisoning later calls.
+                    runtime.block_on(async {
                         #[cfg(target_os = "linux")]
                         let movement = platform::animate_cursor_to_for(id.clone(), x, y);
                         #[cfg(not(target_os = "linux"))]
                         let movement = platform::animate_cursor_to(id.clone(), x, y);
                         tokio::time::timeout(Duration::from_secs(2), movement)
                             .await
-                            .is_ok()
-                    });
-                    if !arrived {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "Maka cursor: arrival acknowledgement timed out; snapping cursor"
-                        );
-                        send(&id, cursor_overlay::track_pointer_command(x, y));
+                            .is_err()
+                    })
+                } else {
+                    false
+                };
+                if arrival_timed_out {
+                    Response::UpdateFailed {
+                        error: "cursor renderer did not acknowledge arrival".into(),
                     }
-                }
-                send(
-                    &id,
-                    OverlayCommand::BeginAction {
-                        action,
-                        delivery: None,
-                        target: None,
-                    },
-                );
-                Response::Render {
-                    state: status(&id, &entries),
+                } else {
+                    if let Some(p) = point
+                        && let Some(entry) = entries.get_mut(&id)
+                    {
+                        entry.point = Some(p);
+                    }
+                    send(
+                        &id,
+                        OverlayCommand::BeginAction {
+                            action,
+                            delivery: None,
+                            target: None,
+                        },
+                    );
+                    Response::Render {
+                        state: status(&id, &entries),
+                    }
                 }
             }
         };
