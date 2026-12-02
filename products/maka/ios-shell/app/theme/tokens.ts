@@ -63,7 +63,7 @@ const light = {
   'glass-destructive': '#9C3040',
   'glass-destructive-pressed-bg': '#F4DFE3',
   'glass-action-bg': '#E3EEF7',
-  'glass-action-pressed-bg': '#CCDFEE',
+  'glass-action-pressed-bg': '#D9E8F2',
   primary: '#1A6AA8',
   'primary-foreground': '#FFFFFF',
   'primary-tint': 'rgba(26, 106, 168, 0.12)',
