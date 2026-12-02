@@ -564,7 +564,6 @@ impl Prepared {
             &plan.environment,
             plan.cwd.captured(),
             directory,
-            plan.private_stdio,
         )
     }
 
