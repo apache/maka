@@ -19,6 +19,7 @@
 
 //! Task timing owns durable plans; Agent remains the only execution owner.
 mod dispatch;
+pub(in crate::owner) use dispatch::Retry;
 mod repository;
 mod scripts;
 mod tools;
