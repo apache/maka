@@ -280,6 +280,14 @@ export function invalidateUsageLimits(host: object, target: UsageTarget) {
   void fetchEntry(entry);
 }
 
+export function invalidateExternalUsageLimits(host: object) {
+  const entries = hostEntries(host, false);
+  if (!entries) return;
+  for (const entry of [...entries.values()]) {
+    if (entry.target.kind === 'external') invalidateUsageLimits(host, entry.target);
+  }
+}
+
 export function watchUsageLimits(
   host: UsageLimitsHost,
   target: UsageTarget,
