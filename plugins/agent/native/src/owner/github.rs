@@ -1096,7 +1096,16 @@ impl Owner {
             .map_err(|_| "agent_github_network_unavailable".to_owned())?;
         let policy =
             maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-                .map_err(|_| "agent_github_network_invalid".to_owned())?;
+                .await
+                .map_err(|error| {
+                    match error {
+                        maka_network::Error::ProxyDiscovery(_) => {
+                            "agent_github_network_unavailable"
+                        }
+                        _ => "agent_github_network_invalid",
+                    }
+                    .to_owned()
+                })?;
         policy
             .client_builder()
             .redirect(reqwest::redirect::Policy::custom(|attempt| {

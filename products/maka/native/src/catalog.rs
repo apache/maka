@@ -287,6 +287,7 @@ impl Owner {
             .map_err(|_| "public catalog network configuration unavailable")?;
         let policy =
             maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+                .await
                 .map_err(|_| "public catalog network policy unavailable")?;
         let transport = match &self.transport {
             Some(transport) => transport.clone(),

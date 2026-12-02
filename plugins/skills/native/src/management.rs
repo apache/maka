@@ -55,6 +55,7 @@ impl Managed {
             &configuration.proxy,
             configuration.password.as_deref(),
         )
+        .await
         .map_err(|error| error.to_string())
     }
     fn lock(&self) -> Result<FileLease, String> {
