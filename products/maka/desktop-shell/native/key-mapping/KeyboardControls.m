@@ -22,7 +22,7 @@
 #import "KeyMapping.h"
 
 typedef void (*Emit)(const void *, uint8_t, uint16_t, uint8_t, uint8_t);
-enum { Recorder, Events, Mapping };
+enum { Recorder, Events, Mapping, Lease };
 enum { Down, Up, Modifiers, Focus, Blur, Status };
 enum { Busy = MK_UNAVAILABLE + 1, Cancelled };
 
@@ -82,6 +82,9 @@ static NSString *chord(uint16_t key, uint8_t modifiers) {
 }
 
 @interface MKKeyboardButton : NSButton
+@property(copy) NSUUID *token;
+@property NSUInteger generation;
+- (MKKeyboardButton *)lease;
 @property uint8_t kind;
 @property const void *context;
 @property Emit emit;
@@ -95,11 +98,13 @@ static NSString *chord(uint16_t key, uint8_t modifiers) {
 @end
 
 static __weak MKKeyboardButton *owner;
+static NSMutableDictionary<NSUUID *, MKKeyboardButton *> *leases;
 
 @implementation MKKeyboardButton
+- (MKKeyboardButton *)lease { return self.token ? leases[self.token] : nil; }
 - (void)updateTitle {
     if (self.kind == Mapping) {
-        self.title = owner == self ? label(@"Disable remapping", @"停用键位映射", @"停用鍵位映射") :
+        self.title = owner && owner == self.lease ? label(@"Disable remapping", @"停用键位映射", @"停用鍵位映射") :
             label(@"Review key mappings…", @"查看键位映射…", @"檢視鍵位映射…");
     } else if (self.kind == Recorder) {
         self.title = self.armed ? label(@"Press a key", @"请按键", @"請按鍵") :
@@ -129,12 +134,13 @@ static __weak MKKeyboardButton *owner;
     [center removeObserver:self name:NSWindowDidResignKeyNotification object:self.window];
     if (window != self.window) {
         [self disarm];
-        [self revoke];
+        if (self.kind != Lease) [self revoke];
     }
     if (window) [center addObserver:self selector:@selector(windowResigned:) name:NSWindowDidResignKeyNotification object:window];
     [super viewWillMoveToWindow:window];
 }
 - (void)revoke {
+    self.generation++;
     NSWindow *sheet = self.confirmation.window;
     self.confirmation = nil;
     [sheet.sheetParent endSheet:sheet returnCode:NSModalResponseCancel];
@@ -145,10 +151,20 @@ static __weak MKKeyboardButton *owner;
     }
 }
 - (void)review {
-    if (owner == self) { [self revoke]; [self report:MK_INACTIVE]; return; }
+    MKKeyboardButton *lease = self.lease;
+    if (!lease) { [self report:MK_UNAVAILABLE]; return; }
+    if (owner == lease) {
+        [lease revoke];
+        [lease report:MK_INACTIVE];
+        [self updateTitle];
+        [self report:MK_INACTIVE];
+        return;
+    }
     if (owner) { [self report:Busy]; return; }
     if (self.confirmation || self.window.attachedSheet) return;
     NSData *snapshot = self.rules;
+    NSUInteger generation = lease.generation;
+    if (![lease.rules isEqualToData:snapshot]) { [self report:MK_INVALID_RULES]; return; }
     size_t count = snapshot.length / sizeof(MKRule);
     if (!count) { [self report:MK_INVALID_RULES]; return; }
     const MKRule *rules = snapshot.bytes;
@@ -181,15 +197,22 @@ static __weak MKKeyboardButton *owner;
             [button report:Cancelled];
             return;
         }
-        if (owner) { [button report:Busy]; return; }
-        MKStatus status = maka_key_mapping_apply(snapshot.bytes, count);
-        if (status == MK_ACTIVE) owner = button;
+        uint16_t status = [button applyReviewed:snapshot lease:lease generation:generation];
         [button updateTitle];
         [button report:status];
     }];
 }
+- (uint16_t)applyReviewed:(NSData *)snapshot lease:(MKKeyboardButton *)lease generation:(NSUInteger)generation {
+    if (!self.emit || !lease || self.lease != lease || generation != lease.generation ||
+        ![lease.rules isEqualToData:snapshot]) return Cancelled;
+    if (owner) return Busy;
+    MKStatus status = maka_key_mapping_apply(snapshot.bytes, snapshot.length / sizeof(MKRule));
+    if (status == MK_ACTIVE) owner = lease;
+    [lease report:status];
+    return status;
+}
 - (void)press {
-    if (!self.emit || !self.window.isKeyWindow) return;
+    if (self.kind == Lease || !self.emit || !self.window.isKeyWindow) return;
     if (self.kind == Mapping) { [self review]; return; }
     if (self.armed) { [self disarm]; return; }
     if (![self.window makeFirstResponder:self]) return;
@@ -221,9 +244,16 @@ static __weak MKKeyboardButton *owner;
 - (void)flagsChanged:(NSEvent *)event { if (![self capture:event phase:Modifiers]) [super flagsChanged:event]; }
 @end
 
-void *mk_control_new(uint8_t kind, const void *context, Emit emit) {
+void *mk_control_new(uint8_t kind, const void *context, Emit emit, const uint8_t *leaseToken) {
     MKKeyboardButton *button = [MKKeyboardButton new];
     button.kind = kind;
+    if (kind == Lease) {
+        if (!leases) leases = [NSMutableDictionary dictionary];
+        button.token = [[NSUUID alloc] initWithUUIDBytes:leaseToken];
+        leases[button.token] = button;
+        button.enabled = NO;
+        button.hidden = YES;
+    }
     button.context = context;
     button.emit = emit;
     button.bezelStyle = NSBezelStyleRounded;
@@ -234,27 +264,40 @@ void *mk_control_new(uint8_t kind, const void *context, Emit emit) {
 }
 
 void mk_control_status(MKKeyboardButton *button) {
-    if (owner == button) {
+    if (!button.lease) { [button report:MK_UNAVAILABLE]; return; }
+    if (owner == button.lease) {
         MKStatus status = maka_key_mapping_status();
-        if (status != MK_ACTIVE) { owner = nil; [button updateTitle]; }
+        if (status != MK_ACTIVE) owner = nil;
+        [button updateTitle];
         [button report:status];
     } else {
         [button report:owner ? Busy : MK_INACTIVE];
     }
 }
+void mk_control_bind(MKKeyboardButton *button, const uint8_t *token) {
+    [button revoke];
+    button.token = token ? [[NSUUID alloc] initWithUUIDBytes:token] : nil;
+    [button updateTitle];
+    mk_control_status(button);
+}
 void mk_control_deactivate(MKKeyboardButton *button) {
     [button revoke];
-    [button report:MK_INACTIVE];
+    if (button.lease != button) {
+        [button.lease revoke];
+        [button.lease report:MK_INACTIVE];
+    }
+    mk_control_status(button);
 }
 void mk_control_rules(MKKeyboardButton *button, const MKRule *rules, size_t count) {
     NSData *next = [NSData dataWithBytes:rules length:count * sizeof(MKRule)];
     if ([button.rules isEqualToData:next]) return;
     [button revoke];
     button.rules = next;
-    [button report:count ? MK_INACTIVE : MK_INVALID_RULES];
+    if (!count) [button report:MK_INVALID_RULES]; else mk_control_status(button);
 }
 void mk_control_unmount(MKKeyboardButton *button) {
     button.emit = NULL;
     [button disarm];
     [button revoke];
+    if (button.kind == Lease) [leases removeObjectForKey:button.token];
 }

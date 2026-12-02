@@ -43,7 +43,9 @@ unsafe extern "C" {
         kind: u8,
         context: *const c_void,
         emit: extern "C" fn(*const c_void, u8, u16, u8, u8),
+        lease_token: *const u8,
     ) -> *mut NSView;
+    fn mk_control_bind(view: &NSView, token: *const u8);
     fn mk_control_rules(view: &NSView, rules: *const Rule, count: usize);
     fn mk_control_status(view: &NSView);
     fn mk_control_deactivate(view: &NSView);
@@ -67,11 +69,13 @@ enum Kind {
     Recorder,
     Events,
     Mapping,
+    Lease,
 }
 
 struct Control {
     view: Retained<NSView>,
-    _context: Box<ComponentContext>,
+    context: Box<ComponentContext>,
+    token: Option<uuid::Uuid>,
     kind: Kind,
 }
 
@@ -80,12 +84,18 @@ pub(super) fn register(components: &Components, mtm: MainThreadMarker) {
         ("maka.keyRecorder", Kind::Recorder),
         ("maka.keyEvents", Kind::Events),
         ("maka.keyMapping", Kind::Mapping),
+        ("maka.keyMappingLease", Kind::Lease),
     ] {
         components.register(
             name,
             Rc::new(move |ctx| {
                 let _main_thread = mtm;
-                ctx.set_size(200., 32.);
+                if kind == Kind::Lease {
+                    ctx.set_size(0., 0.);
+                } else {
+                    ctx.set_size(200., 32.);
+                }
+                let token = (kind == Kind::Lease).then(uuid::Uuid::new_v4);
                 let ctx = Box::new(ctx);
                 // SAFETY: the main-thread factory returns a +1 NSView and borrows the boxed context until unmount.
                 let view = unsafe {
@@ -93,12 +103,16 @@ pub(super) fn register(components: &Components, mtm: MainThreadMarker) {
                         kind as u8,
                         (&*ctx as *const ComponentContext).cast(),
                         emit,
+                        token
+                            .as_ref()
+                            .map_or(std::ptr::null(), |id| id.as_bytes().as_ptr()),
                     ))
                 }
                 .expect("allocate keyboard control");
                 Box::new(Control {
                     view,
-                    _context: ctx,
+                    context: ctx,
+                    token,
                     kind,
                 })
             }),
@@ -111,7 +125,21 @@ impl NativeComponent for Control {
         self.view.clone()
     }
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
-        if self.kind == Kind::Mapping && name == "rules" {
+        if self.kind == Kind::Mapping && name == "lease" {
+            let token = value
+                .and_then(JsonValue::as_str)
+                .and_then(|s| s.parse::<uuid::Uuid>().ok());
+            // SAFETY: the control copies the provided 16 bytes before returning.
+            unsafe {
+                mk_control_bind(
+                    &self.view,
+                    token
+                        .as_ref()
+                        .map_or(std::ptr::null(), |id| id.as_bytes().as_ptr()),
+                );
+            }
+        }
+        if matches!(self.kind, Kind::Mapping | Kind::Lease) && name == "rules" {
             let rules = value
                 .and_then(JsonValue::as_array)
                 .filter(|items| (1..=64).contains(&items.len()))
@@ -130,7 +158,12 @@ impl NativeComponent for Control {
         }
     }
     fn command(&mut self, name: &str, _args: &JsonValue) {
-        if self.kind == Kind::Mapping {
+        if name == "lease"
+            && let Some(token) = self.token
+        {
+            self.context.emit("lease", json!({"token":token}));
+        }
+        if matches!(self.kind, Kind::Mapping | Kind::Lease) {
             // SAFETY: all commands run on the mounted view's main thread.
             unsafe {
                 match name {
