@@ -172,6 +172,7 @@ const guideInset = 10;
 const nestInset = 16;
 // 16pt folderOpen icon + 8pt gap inside a project group row.
 const projectIndent = 24;
+const sidebarPadding = 12;
 // The line runs on past a row, or bends into the last one of its family.
 function GuideLine(props: { last(): boolean; height(): number; offset?: () => number }) {
   return (
@@ -774,9 +775,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         flex: 1,
         minHeight: 0,
         backgroundColor: C.chrome,
-        padding: 12,
+        padding: sidebarPadding,
         // Docked, its top row is the window's title bar there.
-        paddingTop: titleBarRow() ? 0 : 12,
+        paddingTop: titleBarRow() ? 0 : sidebarPadding,
         gap: 8,
       }}
     >
@@ -1305,7 +1306,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </Button>
       </If>
       <If when={platform.idiom !== 'terminal'}>
-        <View style={{ height: 1, backgroundColor: C.line, marginHorizontal: -12 }} />
+        <View style={{ height: 1, backgroundColor: C.line, marginHorizontal: -sidebarPadding }} />
       </If>
       <If
         when={
@@ -1327,8 +1328,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         }}
         each={rowIds()}
         // The scrollbar floats over the list's trailing edge; reach into the
-        // sidebar padding so it runs there, clear of the rows' times and buttons.
-        contentStyle={platform.idiom === 'terminal' ? undefined : { paddingRight: 12 }}
+        // sidebar padding so it runs there, clear of the rows' times and buttons,
+        // and 2pt in from the edge, clear of the docked sidebar's resize handle.
+        contentStyle={platform.idiom === 'terminal' ? undefined : { paddingRight: sidebarPadding }}
+        scrollbarInset={platform.idiom === 'terminal' ? undefined : { right: 2 }}
         estimatedItemSize={rowHeight()}
         empty={() => (
           <View
@@ -1382,7 +1385,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             </Button>
           </If>
         )}
-        style={{ flex: 1, minHeight: 32, marginRight: platform.idiom === 'terminal' ? 0 : -12 }}
+        style={{
+          flex: 1,
+          minHeight: 32,
+          marginRight: platform.idiom === 'terminal' ? 0 : -sidebarPadding,
+        }}
         accessibilityLabel={choosingWorkspace() ? tr('Workspace scopes') : tr('Conversations')}
       >
         {(id) => (
