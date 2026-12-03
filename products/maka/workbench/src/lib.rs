@@ -46,6 +46,7 @@ pub struct UiScale {
 }
 
 pub const MERMAID_CHUNK_ID: &str = "maka-mermaid.js";
+pub const SPEC_CORE_CHUNK_ID: &str = "maka-spec-core.js";
 
 fn bundle_source(frame: &[u8]) -> String {
     String::from_utf8(zstd::decode_all(frame).expect("bundled UI frame"))
@@ -54,6 +55,13 @@ fn bundle_source(frame: &[u8]) -> String {
 
 pub fn mermaid_chunk_source() -> String {
     bundle_source(include_bytes!(concat!(env!("OUT_DIR"), "/mermaid.js.zst")))
+}
+
+pub fn spec_core_chunk_source() -> String {
+    bundle_source(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/spec-core.js.zst"
+    )))
 }
 
 /// The common loader for trusted UI packages, without a product root or assets.

@@ -184,6 +184,11 @@ impl nsh_engine::ChunkLoader for Loader {
                 Ok(nsh_engine::ChunkSource::new(crate::mermaid_chunk_source()))
             });
         }
+        if id == crate::SPEC_CORE_CHUNK_ID {
+            return Box::pin(async move {
+                Ok(nsh_engine::ChunkSource::new(crate::spec_core_chunk_source()))
+            });
+        }
         let owner = self.0.clone();
         let id = id.to_owned();
         Box::pin(async move {

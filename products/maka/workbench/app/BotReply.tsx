@@ -33,7 +33,7 @@ import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './Compac
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
 export { BotWorking } from './BotWorking';
-import { splitSpecMarkdown } from './spec/session.ts';
+import { splitSpecMarkdown } from './spec/split.ts';
 import type { BindTextViewToc } from './turnToc';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import { createMessageSelection } from './messageSelection';

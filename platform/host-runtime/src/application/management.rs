@@ -20,7 +20,10 @@
 //! Explicitly composed management of a fixed deployment in the original Root.
 use super::*;
 use maka_event_log::root_store::RootStore;
-use maka_event_log::{StoreError, applications::validate_application};
+use maka_event_log::{
+    StoreError,
+    applications::{LoadedDeployment, validate_application},
+};
 use maka_plugin_core::contract::binary_resource_type;
 use maka_plugin_core::deployment::management::{
     DeploymentDocument, DeploymentDocumentChunk, DeploymentDocumentRead, DeploymentInstances,
@@ -54,6 +57,7 @@ impl ManagementTarget {
             source,
             store,
             writes: Arc::new(tokio::sync::Mutex::new(())),
+            initial_ui: None,
         }))
     }
 }
@@ -63,6 +67,7 @@ struct Manager {
     source: DeploymentRef,
     store: Arc<RootStore>,
     writes: Arc<tokio::sync::Mutex<()>>,
+    initial_ui: Option<Arc<maka_plugin_core::deployment::management::UiCatalog>>,
 }
 impl Manager {
     async fn metadata(
@@ -655,8 +660,17 @@ fn read_binary_resource(
     Ok(bytes)
 }
 
-pub(super) fn provide(native: &mut NativeRegistry) -> Result<()> {
-    provide_manager(native, self::native().implementation, None)
+pub(super) fn provide(
+    native: &mut NativeRegistry,
+    initial_ui: Option<Arc<maka_plugin_core::deployment::management::UiCatalog>>,
+) -> Result<()> {
+    provide_manager(native, self::native().implementation, None, initial_ui)
+}
+
+pub(super) fn build_ui_catalog(
+    loaded: &LoadedDeployment,
+) -> Result<maka_plugin_core::deployment::management::UiCatalog> {
+    ui::build_ui_catalog(loaded)
 }
 
 /// Makes a fixed target available to an explicitly composed native entry. This
@@ -666,13 +680,14 @@ pub fn provide_target(
     implementation: String,
     target: ManagementTarget,
 ) -> Result<()> {
-    provide_manager(native, implementation, Some(target))
+    provide_manager(native, implementation, Some(target), None)
 }
 
 fn provide_manager(
     native: &mut NativeRegistry,
     implementation: String,
     target: Option<ManagementTarget>,
+    initial_ui: Option<Arc<maka_plugin_core::deployment::management::UiCatalog>>,
 ) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -685,6 +700,7 @@ fn provide_manager(
         Arc::new(move |context, configuration| {
             let writes = writes.clone();
             let target = target.clone();
+            let initial_ui = initial_ui.clone();
             Box::pin(async move {
                 let manager = (|| {
                     serde_json::from_value::<Configuration>(configuration)
@@ -706,6 +722,7 @@ fn provide_manager(
                             source: persistence.source().clone(),
                             store: persistence.store().clone(),
                             writes,
+                            initial_ui,
                         },
                     };
                     Ok::<_, String>(Arc::new(manager))

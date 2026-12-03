@@ -32,7 +32,7 @@ import { SourceText } from './SourceText';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
-import { splitSpecMarkdown } from './spec/session.ts';
+import { splitSpecMarkdown } from './spec/split.ts';
 import type { BindTextViewToc } from './turnToc';
 import {
   C,

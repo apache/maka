@@ -18,16 +18,30 @@
  */
 
 import type { Spec } from '@json-render/core';
-import { cleanup, effect, signal, Text, untracked, View } from 'nsh';
+import { cleanup, effect, importModule, signal, Text, untracked, View } from 'nsh';
 import { Button, TextView } from 'nsh/base';
 import { tr } from './locale';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { mermaidExtensions } from './MermaidView';
 import { themeExtensions } from './ThemeCard';
 import { specComponentRegistry } from './spec/components.tsx';
+import type { SpecCore, SpecCoreModule, SpecSession } from './spec/coreChunk.ts';
 import { SpecRenderer } from './spec/runtime.tsx';
-import { SpecSession, type SpecFrame } from './spec/session.ts';
+import type { SpecFrame } from './spec/session.ts';
 import { C, captionTextStyle, controlFocusStyle, controlHoverStyle } from './ui';
+
+const SPEC_CORE_CHUNK_ID = 'maka-spec-core.js';
+let specCoreModule: Promise<SpecCoreModule> | null = null;
+
+function loadSpecCore(): Promise<SpecCoreModule> {
+  if (!specCoreModule) {
+    specCoreModule = importModule<SpecCoreModule>(SPEC_CORE_CHUNK_ID).catch((error) => {
+      specCoreModule = null;
+      throw error;
+    });
+  }
+  return specCoreModule;
+}
 
 export const specExtensions = [{ name: 'spec', language: 'spec' }];
 export const markdownExtensions = [...mermaidExtensions, ...specExtensions, ...themeExtensions];
@@ -38,32 +52,54 @@ export function SpecView(props: {
   sessionId?: string;
   openLink?(target: string, restoreFocus: () => boolean): Promise<void>;
 }) {
-  const session = new SpecSession();
-  const frame = signal<SpecFrame>(
-    session.ingest(
-      untracked(() => props.source()),
-      untracked(() => props.streaming?.() ?? false),
-    ),
-  );
+  const loaded = signal<{ core: SpecCore; session: SpecSession } | null>(null);
+  const frame = signal<SpecFrame>({ kind: 'loading' });
   const sourceShown = signal(false);
 
-  const unsubscribe = session.subscribeFrame(() => {
-    const latest = session.getFrame();
-    if (latest !== untracked(frame)) {
-      frame.set(latest);
-    }
-  });
+  let alive = true;
+  let unsubscribe: (() => void) | undefined;
+
+  void loadSpecCore().then(
+    (mod) => {
+      if (!alive) return;
+      const session = new mod.SpecSession();
+      unsubscribe = session.subscribeFrame(() => {
+        const latest = session.getFrame();
+        if (latest !== untracked(frame)) {
+          frame.set(latest);
+        }
+      });
+      const initial = session.ingest(
+        untracked(() => props.source()),
+        untracked(() => props.streaming?.() ?? false),
+      );
+      loaded.set({ core: mod.specCore, session });
+      frame.set(initial);
+    },
+    (error) => {
+      if (!alive) return;
+      frame.set({
+        kind: 'error',
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    },
+  );
 
   effect(() => {
     const src = props.source();
     const isStreaming = props.streaming?.() ?? false;
-    const next = session.ingest(src, isStreaming);
+    const current = loaded();
+    if (!current) return;
+    const next = current.session.ingest(src, isStreaming);
     if (next !== untracked(frame)) {
       frame.set(next);
     }
   });
 
-  cleanup(unsubscribe);
+  cleanup(() => {
+    alive = false;
+    unsubscribe?.();
+  });
 
   const sourceLabel = () => (sourceShown() ? tr('Hide spec source') : tr('Show spec source'));
   const readySpec = (): Spec | null => {
@@ -79,10 +115,11 @@ export function SpecView(props: {
 
   return (
     <View style={{ width: '100%', minWidth: 0, gap: 8 }}>
-      <If when={readySpec() !== null}>
+      <If when={readySpec() !== null && loaded() !== null}>
         <SpecRenderer
+          core={untracked(loaded)!.core}
           spec={() => readySpec()!}
-          session={session}
+          session={untracked(loaded)!.session}
           registry={specComponentRegistry}
           sessionId={props.sessionId}
           openLink={props.openLink}
