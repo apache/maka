@@ -89,7 +89,7 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     let Some(root) = crate::window::root_in(surface, &window) else {
         return false;
     };
-    if editing(&root, &window).is_none() {
+    if editing(surface, &root, &window).is_none() {
         return false;
     }
     crate::text_input::hold_nsevent(surface, event) || fires_now(surface, event)
@@ -122,7 +122,7 @@ fn matched(surface: &Rc<Surface>, event: &NSEvent, fallback: bool) -> bool {
     };
     // Before a binding acts: the focus it moves shows (`focus-visible:`).
     surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
-    let Some(editing) = editing(&root, &window) else {
+    let Some(editing) = editing(surface, &root, &window) else {
         return false;
     };
     let own = root.ns() != surface.root.ns();
@@ -223,7 +223,11 @@ fn composing(window: &NSWindow) -> bool {
 /// Where the keyboard focus is: `Some(true)` in a text input or hosted
 /// view of the surface (an AppKit view of its own), `Some(false)` on one
 /// of nsh's views or nowhere, `None` in another surface's views.
-fn editing(root: &crate::view::NshView, window: &NSWindow) -> Option<bool> {
+fn editing(surface: &Surface, root: &crate::view::NshView, window: &NSWindow) -> Option<bool> {
+    // AppKit's shared field editor may be hosted outside the NSH root.
+    if let Some(input) = crate::text_input::focused_input_view(surface, window) {
+        return input.ns().isDescendantOf(root.ns()).then_some(true);
+    }
     let Some(responder) = window.firstResponder() else {
         return Some(false);
     };
