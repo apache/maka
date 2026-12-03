@@ -297,21 +297,24 @@ impl Bindings {
                                 let Some(owner) = weak_owner.upgrade() else {
                                     break;
                                 };
-                                let _ = remote_access::sync_builtin_fleet(&owner).await;
-                                let _ = owner.fleet.refresh_directory().await;
-                                if owner.fleet.has_reconnecting_roots() {
-                                    tokio::select! {
-                                        () = owner_stop.cancelled() => break,
-                                        () = fleet_stop.cancelled() => break,
-                                        () = tokio::time::sleep(std::time::Duration::from_millis(1500)) => {}
-                                    }
-                                    if !owner_stop.is_cancelled()
-                                        && !fleet_stop.is_cancelled()
-                                        && owner.fleet.has_reconnecting_roots()
-                                    {
+                                tokio::select! {
+                                    biased;
+                                    () = owner_stop.cancelled() => break,
+                                    () = fleet_stop.cancelled() => break,
+                                    () = async {
+                                        let _ = remote_access::sync_builtin_fleet(&owner).await;
                                         let _ = owner.fleet.refresh_directory().await;
-                                    }
+                                        if owner.fleet.has_reconnecting_roots() {
+                                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                            if owner.fleet.has_reconnecting_roots() {
+                                                let _ = owner.fleet.refresh_directory().await;
+                                            }
+                                        }
+                                    } => {}
                                 }
+                                last_wall = std::time::SystemTime::now();
+                                last_mono = std::time::Instant::now();
+                                tick.reset();
                             }
                             None => break,
                         },
@@ -331,8 +334,20 @@ impl Bindings {
                                 let Some(owner) = weak_owner.upgrade() else {
                                     break;
                                 };
-                                let _ = remote_access::sync_builtin_fleet(&owner).await;
-                                let _ = owner.fleet.notify_network_change().await;
+                                tokio::select! {
+                                    biased;
+                                    () = owner_stop.cancelled() => break,
+                                    () = fleet_stop.cancelled() => break,
+                                    () = async {
+                                        let _ = remote_access::sync_builtin_fleet(&owner).await;
+                                        let _ = owner.fleet.notify_network_change().await;
+                                    } => {}
+                                }
+                                // Re-baseline clocks after I/O so slow HTTP/directory calls are never
+                                // misclassified as another sleep-resume cycle on the next tick.
+                                last_wall = std::time::SystemTime::now();
+                                last_mono = std::time::Instant::now();
+                                tick.reset();
                             }
                         }
                     }

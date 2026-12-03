@@ -94,7 +94,7 @@ import {
   indexRoomMembers,
   roomMemberKey,
 } from '../lib/roomFormat';
-import { decideReconnectAction } from '../lib/reconnectGrace';
+import { decideReconnectAction, RECONNECT_GRACE_MS } from '../lib/reconnectGrace';
 import { HostOfflineError, MakaWebRpcClient, MutationUnsettledError } from '../lib/webRpc';
 
 interface WorkspaceOption {
@@ -168,30 +168,86 @@ export function LiveChatView(props: {
   onOfflineRef.current = props.onOffline;
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
+  const graceStartedAtRef = useRef<number | null>(null);
+  const graceDeadlineTimerRef = useRef<number | null>(null);
   const activeClientRef = useRef<MakaWebRpcClient | null>(null);
+  const hasConnectedRef = useRef(false);
+  const connectSeqRef = useRef(0);
+  const downgradedRef = useRef(false);
 
   const currentSessionKind = (): 'agent' | 'room' =>
     sessionsRef.current.find((s) => s.id === selectedRef.current)?.kind === 'room'
       ? 'room'
       : 'agent';
 
-  const handleDisconnectRef = useRef<(code?: HostOfflineError['code']) => void>(() => {});
-  handleDisconnectRef.current = (code: HostOfflineError['code'] = 'disconnected') => {
-    const decision = decideReconnectAction(code, reconnectAttemptRef.current);
-    if (decision.kind === 'downgrade') {
-      reconnectAttemptRef.current = 0;
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-      onOfflineRef.current(selectedRef.current, currentSessionKind(), decision.code);
+  const clearGraceTimers = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (graceDeadlineTimerRef.current !== null) {
+      window.clearTimeout(graceDeadlineTimerRef.current);
+      graceDeadlineTimerRef.current = null;
+    }
+    graceStartedAtRef.current = null;
+    reconnectAttemptRef.current = 0;
+  }, []);
+
+  const downgradeNow = useCallback(
+    (code: HostOfflineError['code']) => {
+      if (downgradedRef.current) return;
+      downgradedRef.current = true;
+      connectSeqRef.current += 1;
+      clearGraceTimers();
+      const current = activeClientRef.current;
+      activeClientRef.current = null;
+      current?.close();
+      setRpc(null);
+      setReconnecting(false);
+      setConnecting(false);
+      onOfflineRef.current(selectedRef.current, currentSessionKind(), code);
+    },
+    [clearGraceTimers],
+  );
+
+  const handleDisconnectRef = useRef<
+    (code?: HostOfflineError['code'], sourceClient?: MakaWebRpcClient | null) => void
+  >(() => {});
+  handleDisconnectRef.current = (
+    code: HostOfflineError['code'] = 'disconnected',
+    sourceClient?: MakaWebRpcClient | null,
+  ) => {
+    if (downgradedRef.current) return;
+    // Ignore stale errors emitted by an already-replaced RPC client.
+    if (sourceClient !== undefined && sourceClient !== activeClientRef.current) {
       return;
     }
+    if (code === 'host_revoked' || code === 'host_offline') {
+      downgradeNow(code);
+      return;
+    }
+    // Deduplicate concurrent transient errors while a reconnect retry is already scheduled.
     if (reconnectTimerRef.current !== null) return;
+
+    const now = Date.now();
+    if (graceStartedAtRef.current === null) {
+      graceStartedAtRef.current = now;
+      graceDeadlineTimerRef.current = window.setTimeout(() => {
+        graceDeadlineTimerRef.current = null;
+        downgradeNow('disconnected');
+      }, RECONNECT_GRACE_MS);
+    }
+    const elapsedMs = now - graceStartedAtRef.current;
+    const decision = decideReconnectAction(code, reconnectAttemptRef.current, elapsedMs);
+    if (decision.kind === 'downgrade') {
+      downgradeNow(decision.code);
+      return;
+    }
     reconnectAttemptRef.current = decision.nextAttempt;
     setReconnecting(true);
-    activeClientRef.current?.close();
+    const current = activeClientRef.current;
     activeClientRef.current = null;
+    current?.close();
     setRpc(null);
     reconnectTimerRef.current = window.setTimeout(() => {
       reconnectTimerRef.current = null;
@@ -201,6 +257,7 @@ export function LiveChatView(props: {
 
   useEffect(() => {
     const onOnline = () => {
+      if (downgradedRef.current) return;
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
@@ -208,8 +265,11 @@ export function LiveChatView(props: {
       }
     };
     window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
-  }, []);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      clearGraceTimers();
+    };
+  }, [clearGraceTimers]);
 
   useEffect(() => {
     setSelectedId(props.initialSessionId);
@@ -223,51 +283,59 @@ export function LiveChatView(props: {
     [props.onSelectSession],
   );
 
-  // Connect anchor WebSocket for this online computer, with bounded reconnect on transient drops.
+  // Connect anchor WebSocket for this online computer, with a fixed-deadline grace window on drops.
   useEffect(() => {
     let active = true;
+    const seq = ++connectSeqRef.current;
     let client: MakaWebRpcClient | null = null;
     if (reconnectTimerRef.current !== null) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
-    const isRetry = reconnectAttemptRef.current > 0;
-    setConnecting(!isRetry);
-    setReconnecting(isRetry);
+    const inGrace = reconnectAttemptRef.current > 0 || graceStartedAtRef.current !== null;
+    setConnecting(!inGrace);
+    setReconnecting(inGrace);
     setError('');
     setRpc(null);
-    if (!isRetry) {
+    if (!inGrace) {
       setSessions([]);
       setSessionsAfter(null);
     }
 
     const handleDisconnect = (cause: HostOfflineError) => {
-      if (!active) return;
-      handleDisconnectRef.current(cause.code);
+      if (!active || seq !== connectSeqRef.current) return;
+      handleDisconnectRef.current(cause.code, client);
     };
 
     void MakaWebRpcClient.connect(props.api, props.host.rootId, {
       onDisconnect: handleDisconnect,
     })
       .then((connected) => {
-        if (!active) {
+        if (!active || seq !== connectSeqRef.current || downgradedRef.current) {
           connected.close();
           return;
         }
         client = connected;
         activeClientRef.current = connected;
-        reconnectAttemptRef.current = 0;
+        hasConnectedRef.current = true;
+        clearGraceTimers();
         setRpc(connected);
         setConnecting(false);
         setReconnecting(false);
       })
       .catch((cause) => {
-        if (!active) return;
+        if (!active || seq !== connectSeqRef.current || downgradedRef.current) return;
         if (cause instanceof HostOfflineError) {
-          handleDisconnect(cause);
+          handleDisconnectRef.current(cause.code);
           return;
         }
-        reconnectAttemptRef.current = 0;
+        // Network transport errors during a reconnect grace retry (e.g. fetch TypeError on Wi-Fi switch)
+        // stay inside the grace window instead of tearing down LiveSessionPane to a manual Retry screen.
+        if (inGrace || hasConnectedRef.current) {
+          handleDisconnectRef.current('disconnected');
+          return;
+        }
+        clearGraceTimers();
         setError(cause instanceof Error ? cause.message : String(cause));
         setConnecting(false);
         setReconnecting(false);
@@ -275,16 +343,12 @@ export function LiveChatView(props: {
 
     return () => {
       active = false;
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
       if (activeClientRef.current === client) {
         activeClientRef.current = null;
       }
       client?.close();
     };
-  }, [props.api, props.host.rootId, connectNonce]);
+  }, [props.api, props.host.rootId, connectNonce, clearGraceTimers]);
 
   const loadSessions = useCallback(
     async (
@@ -313,7 +377,7 @@ export function LiveChatView(props: {
         setSessionsAfter(page.after ? { cursor: page.after, revision: page.revision } : null);
       } catch (cause) {
         if (cause instanceof HostOfflineError) {
-          handleDisconnectRef.current(cause.code);
+          handleDisconnectRef.current(cause.code, client);
           return;
         }
         setError(cause instanceof Error ? cause.message : String(cause));
@@ -425,7 +489,7 @@ export function LiveChatView(props: {
           handleSelectSession(null);
           if (rpc) void loadSessions(rpc, null);
         }}
-        onOffline={(code) => handleDisconnectRef.current(code)}
+        onOffline={(code, sourceClient) => handleDisconnectRef.current(code, sourceClient)}
         onSessionUpdated={() => {
           if (rpc) void loadSessions(rpc, null);
         }}
@@ -463,16 +527,20 @@ export function LiveChatView(props: {
         ) : (
           <div className="flex min-w-0 items-center gap-2">
             <span
-              className={`h-2 w-2 shrink-0 rounded-full ${rpc ? 'bg-success' : 'bg-muted/60'}`}
+              className={`h-2 w-2 shrink-0 rounded-full ${rpc ? 'bg-success' : reconnecting ? 'animate-pulse bg-warning' : 'bg-muted/60'}`}
             />
             <h2 className="truncate text-[14px] font-semibold text-ink">
               {props.host.displayName}
             </h2>
-            {rpc && (
+            {rpc ? (
               <span className="rounded-[6px] bg-card px-1.5 py-0.5 text-[11px] font-medium text-muted">
                 {props.tr('Live')}
               </span>
-            )}
+            ) : reconnecting ? (
+              <span className="rounded-[6px] bg-card px-1.5 py-0.5 text-[11px] font-medium text-warning">
+                {props.tr('Reconnecting…')}
+              </span>
+            ) : null}
           </div>
         )}
         <button
@@ -589,7 +657,7 @@ export function LiveChatView(props: {
             setSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
             handleSelectSession(session.id, session.kind === 'room' ? 'room' : 'agent');
           }}
-          onOffline={(code) => handleDisconnectRef.current(code)}
+          onOffline={(code) => handleDisconnectRef.current(code, rpc)}
           tr={props.tr}
         />
       )}
@@ -611,7 +679,7 @@ function LiveSessionPane(props: {
   sendState: SessionSendState | null;
   onSendStateChange: (value: SessionSendState | null) => void;
   onBack: () => void;
-  onOffline: (code?: HostOfflineError['code']) => void;
+  onOffline: (code?: HostOfflineError['code'], sourceClient?: MakaWebRpcClient | null) => void;
   onSessionUpdated: () => void;
   tr: (key: string, params?: Record<string, string | number>) => string;
 }) {
@@ -653,6 +721,8 @@ function LiveSessionPane(props: {
   );
 
   // Keep callback/translator refs stable so parent directory polls/locale toggles never tear down agent.watch.
+  const rpcRef = useRef(props.rpc);
+  rpcRef.current = props.rpc;
   const onOfflineRef = useRef(props.onOffline);
   onOfflineRef.current = props.onOffline;
   const onSessionUpdatedRef = useRef(props.onSessionUpdated);
@@ -730,7 +800,9 @@ function LiveSessionPane(props: {
       }
       if (mountedRef.current) setInteractions(records);
     } catch (cause) {
-      if (cause instanceof HostOfflineError) onOfflineRef.current(cause.code);
+      if (cause instanceof HostOfflineError && client === rpcRef.current) {
+        onOfflineRef.current(cause.code, client);
+      }
     }
   }, [props.rpc, props.sessionId]);
 
@@ -951,7 +1023,7 @@ function LiveSessionPane(props: {
       } catch (cause) {
         if (!mountedRef.current) return;
         if (cause instanceof HostOfflineError) {
-          onOfflineRef.current(cause.code);
+          if (client === rpcRef.current) onOfflineRef.current(cause.code, client);
           return;
         }
         setError(cause instanceof Error ? cause.message : String(cause));
@@ -962,25 +1034,25 @@ function LiveSessionPane(props: {
     [props.rpc, props.sessionId, reconcileVisibleRoomPrefix],
   );
 
-  const requestSnapshotRefresh = useCallback(
-    async (showSpinner = false) => {
-      if (snapshotInFlightRef.current) {
-        snapshotPendingRef.current = true;
-        return;
+  const runSnapshotOnceRef = useRef(runSnapshotOnce);
+  runSnapshotOnceRef.current = runSnapshotOnce;
+
+  const requestSnapshotRefresh = useCallback(async (showSpinner = false) => {
+    if (snapshotInFlightRef.current) {
+      snapshotPendingRef.current = true;
+      return;
+    }
+    snapshotInFlightRef.current = true;
+    try {
+      await runSnapshotOnceRef.current(showSpinner);
+      while (snapshotPendingRef.current && mountedRef.current) {
+        snapshotPendingRef.current = false;
+        await runSnapshotOnceRef.current(false);
       }
-      snapshotInFlightRef.current = true;
-      try {
-        await runSnapshotOnce(showSpinner);
-        while (snapshotPendingRef.current && mountedRef.current) {
-          snapshotPendingRef.current = false;
-          await runSnapshotOnce(false);
-        }
-      } finally {
-        snapshotInFlightRef.current = false;
-      }
-    },
-    [runSnapshotOnce],
-  );
+    } finally {
+      snapshotInFlightRef.current = false;
+    }
+  }, []);
 
   const loadEarlierHistory = async () => {
     if (loadingEarlier || roomLoadingOlderRef.current) return;
@@ -1042,7 +1114,7 @@ function LiveSessionPane(props: {
     } catch (cause) {
       prependScrollHeightRef.current = null;
       if (cause instanceof HostOfflineError) {
-        onOfflineRef.current(cause.code);
+        if (client === rpcRef.current) onOfflineRef.current(cause.code, client);
         return;
       }
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -1110,7 +1182,7 @@ function LiveSessionPane(props: {
         (err) => {
           if (!active) return;
           if (err instanceof HostOfflineError) {
-            onOfflineRef.current(err.code);
+            if (client === rpcRef.current) onOfflineRef.current(err.code, client);
             return;
           }
           setWatchError(err.message || trRef.current('Live updates paused.'));
@@ -1214,7 +1286,7 @@ function LiveSessionPane(props: {
         return;
       }
       if (cause instanceof HostOfflineError) {
-        onOfflineRef.current(cause.code);
+        if (client === rpcRef.current) onOfflineRef.current(cause.code, client);
         return;
       }
       if (mountedRef.current) {
@@ -1237,7 +1309,7 @@ function LiveSessionPane(props: {
       });
     } catch (cause) {
       if (cause instanceof HostOfflineError) {
-        onOfflineRef.current(cause.code);
+        if (client === rpcRef.current) onOfflineRef.current(cause.code, client);
         return;
       }
       setActionError(cause instanceof Error ? cause.message : String(cause));
@@ -1270,7 +1342,7 @@ function LiveSessionPane(props: {
         return;
       }
       if (cause instanceof HostOfflineError) {
-        onOfflineRef.current(cause.code);
+        if (client === rpcRef.current) onOfflineRef.current(cause.code, client);
         return;
       }
       setActionError(cause instanceof Error ? cause.message : String(cause));
@@ -1760,7 +1832,7 @@ function LiveSessionPane(props: {
           members={roomMembers}
           hostNames={hostNames}
           onUpdated={() => void requestSnapshotRefresh(false)}
-          onOffline={(code) => onOfflineRef.current(code)}
+          onOffline={(code) => onOfflineRef.current(code, props.rpc)}
           tr={props.tr}
         />
       )}

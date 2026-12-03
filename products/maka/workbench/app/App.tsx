@@ -185,6 +185,38 @@ function App(
     return current.sessionId === null ? null : { ...current, sessionId: current.sessionId };
   };
   const scopedUi = signal<{ rootId: string; runtime: typeof runtime } | null>(null);
+  const mountedRemote = signal<{ rootId: string; admission: string } | null>(null);
+  effect(() => {
+    if (isLocal()) {
+      if (untracked(mountedRemote) !== null) mountedRemote.set(null);
+      return;
+    }
+    const cur = currentRoot();
+    if (cur?.connected) {
+      const admission = cur.admission ?? cur.rootId;
+      const prev = untracked(mountedRemote);
+      if (!prev || prev.rootId !== cur.rootId || prev.admission !== admission) {
+        mountedRemote.set({ rootId: cur.rootId, admission });
+      }
+      return;
+    }
+    if (cur?.state === 'reconnecting') {
+      const prev = untracked(mountedRemote);
+      if (prev && prev.rootId === cur.rootId) {
+        return;
+      }
+    }
+    if (untracked(mountedRemote) !== null) mountedRemote.set(null);
+  });
+  const currentReconnectingLive = () => {
+    const cur = currentRoot();
+    return (
+      !isLocal() &&
+      !cur?.connected &&
+      cur?.state === 'reconnecting' &&
+      mountedRemote()?.rootId === cur.rootId
+    );
+  };
   const viewRuntime = () =>
     isLocal() ? runtime : scopedUi()?.rootId === rootId() ? scopedUi()!.runtime : null;
   const attachScopedUi = (id: string, active: typeof runtime) => {
@@ -370,25 +402,43 @@ function App(
     persistSelection(next);
   };
   let directoryRefresh: Promise<void> | undefined;
-  const discover = () =>
-    (directoryRefresh ??= Promise.resolve()
+  const discover = () => {
+    // Reflect any local Fleet disconnect/reconnecting transitions immediately without waiting
+    // behind network directory/dial I/O.
+    void refreshRoots().catch(reportRoots);
+    return (directoryRefresh ??= Promise.resolve()
       .then(refreshDirectory)
       .catch(reportRoots)
       .then(refreshRoots)
       .finally(() => {
         directoryRefresh = undefined;
       }));
+  };
   const checkConnections = () => void discover().catch(reportRoots);
   const hasRemote = () => roots().some((root) => root.kind === 'remote');
-  const hasReconnectingRemote = () =>
+  const hasReconnectingRemote = computed(() =>
     roots().some(
       (root) => root.kind === 'remote' && !root.connected && root.state === 'reconnecting',
-    );
-  const hasOfflineRemote = () => roots().some((root) => root.kind === 'remote' && !root.connected);
+    ),
+  );
+  const directoryPollMs = computed(() =>
+    roots().some((root) => root.kind === 'remote' && !root.connected) ? 5_000 : 15_000,
+  );
   effect(() => {
-    const interval = hasReconnectingRemote() ? 1_000 : hasOfflineRemote() ? 5_000 : 15_000;
-    const timer = setInterval(checkConnections, interval);
+    const timer = setInterval(checkConnections, directoryPollMs());
     cleanup(() => clearInterval(timer));
+  });
+  effect(() => {
+    if (!hasReconnectingRemote()) return;
+    // Pure in-memory listRoots poll during the 4s grace window so recovery or expiry updates UI promptly.
+    const timer = setInterval(() => void refreshRoots().catch(reportRoots), 500);
+    cleanup(() => clearInterval(timer));
+  });
+  effect(() => {
+    if (isLocal()) return;
+    if (viewRuntime()?.updateError() != null) {
+      void refreshRoots().catch(reportRoots);
+    }
   });
   const rootCatalog = createRootCatalog(
     () => showComputers() && workspaceMode() === 'conversations' && !settingsOpened(),
@@ -1413,11 +1463,7 @@ function App(
             )
           }
         >
-          <If
-            when={
-              !isLocal() && !currentRoot()?.connected && currentRoot()?.state === 'reconnecting'
-            }
-          >
+          <If when={currentReconnectingLive()}>
             <View
               style={{
                 flexDirection: 'row',
@@ -1436,9 +1482,7 @@ function App(
             </View>
           </If>
           <If
-            when={
-              !isLocal() && !currentRoot()?.connected && currentRoot()?.state !== 'reconnecting'
-            }
+            when={!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()}
             else={
               <If
                 when={showEmptyRoot()}
@@ -1479,11 +1523,7 @@ function App(
       </WorkspaceSurface>
       <If when={workspaceMode() === 'rooms'}>
         <WorkspaceSurface visible={() => !settingsOpened()}>
-          <If
-            when={
-              !isLocal() && !currentRoot()?.connected && currentRoot()?.state === 'reconnecting'
-            }
-          >
+          <If when={currentReconnectingLive()}>
             <View
               style={{
                 flexDirection: 'row',
@@ -1502,9 +1542,7 @@ function App(
             </View>
           </If>
           <If
-            when={
-              !isLocal() && !currentRoot()?.connected && currentRoot()?.state !== 'reconnecting'
-            }
+            when={!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()}
             else={
               <If when={viewRuntime()?.ready()} else={<ConversationSkeleton />}>
                 {(() => {
@@ -1630,10 +1668,10 @@ function App(
         )}
       </If>
       <Each
-        of={!isLocal() && currentRoot()?.connected ? [currentRoot()!] : []}
-        key={(root) => root.admission ?? root.rootId}
+        of={mountedRemote() ? [mountedRemote()!] : []}
+        key={(item) => `${item.rootId}:${item.admission}`}
       >
-        {(root) => <ScopedUi rootId={root().rootId} attach={attachScopedUi} report={reportRoots} />}
+        {(item) => <ScopedUi rootId={item().rootId} attach={attachScopedUi} report={reportRoots} />}
       </Each>
       <If when={connection()}>
         <ConnectComputer

@@ -19,35 +19,55 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { decideReconnectAction, RECONNECT_DELAYS_MS } from '../src/lib/reconnectGrace.ts';
+import {
+  decideReconnectAction,
+  RECONNECT_DELAYS_MS,
+  RECONNECT_GRACE_MS,
+} from '../src/lib/reconnectGrace.ts';
 
-test('reconnectGrace retries transiently disconnected sockets within the 3-5s window before downgrading', () => {
-  const totalGrace = RECONNECT_DELAYS_MS.reduce((sum, ms) => sum + ms, 0);
-  assert.ok(totalGrace >= 3000 && totalGrace <= 5000, `unexpected grace window: ${totalGrace}ms`);
+test('reconnectGrace retries transiently disconnected sockets within the 3-5s hard deadline', () => {
+  assert.ok(
+    RECONNECT_GRACE_MS >= 3000 && RECONNECT_GRACE_MS <= 5000,
+    `unexpected grace window: ${RECONNECT_GRACE_MS}ms`,
+  );
 
   let attempt = 0;
+  let elapsed = 0;
   for (const expectedDelay of RECONNECT_DELAYS_MS) {
-    const step = decideReconnectAction('disconnected', attempt);
+    const step = decideReconnectAction('disconnected', attempt, elapsed);
     assert.deepEqual(step, {
       kind: 'reconnect',
       delayMs: expectedDelay,
       nextAttempt: attempt + 1,
     });
+    elapsed += expectedDelay;
     attempt = step.nextAttempt;
   }
 
-  assert.deepEqual(decideReconnectAction('disconnected', attempt), {
+  assert.deepEqual(decideReconnectAction('disconnected', attempt, elapsed), {
+    kind: 'downgrade',
+    code: 'disconnected',
+  });
+});
+
+test('reconnectGrace clamps retry delay to remaining deadline and downgrades once elapsed', () => {
+  assert.deepEqual(decideReconnectAction('disconnected', 1, RECONNECT_GRACE_MS - 300), {
+    kind: 'reconnect',
+    delayMs: 300,
+    nextAttempt: 2,
+  });
+  assert.deepEqual(decideReconnectAction('disconnected', 0, RECONNECT_GRACE_MS), {
     kind: 'downgrade',
     code: 'disconnected',
   });
 });
 
 test('reconnectGrace immediately downgrades definite offline and revoked errors', () => {
-  assert.deepEqual(decideReconnectAction('host_offline', 0), {
+  assert.deepEqual(decideReconnectAction('host_offline', 0, 0), {
     kind: 'downgrade',
     code: 'host_offline',
   });
-  assert.deepEqual(decideReconnectAction('host_revoked', 0), {
+  assert.deepEqual(decideReconnectAction('host_revoked', 0, 0), {
     kind: 'downgrade',
     code: 'host_revoked',
   });

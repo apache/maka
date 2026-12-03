@@ -241,11 +241,15 @@ fn apply_directory_if_current(
             continue;
         }
         let id: RootId = host.root_id.clone().into();
+        let now = Instant::now();
         let root = roots.entry(id.clone()).or_insert_with(|| Registration {
             name: host.display_name.clone(),
             server_peer: Some(host.peer_id.clone()),
-            online: host.online,
-            reconnecting_until: None,
+            disconnected: if host.online {
+                DisconnectedState::Connecting
+            } else {
+                DisconnectedState::Offline
+            },
             last_error: None,
             endpoints: Vec::new(),
             connection: None,
@@ -255,12 +259,15 @@ fn apply_directory_if_current(
         {
             connection.stop.cancel();
         }
-        if !host.online {
-            root.reconnecting_until = None;
-        }
         root.name.clone_from(&host.display_name);
         root.server_peer = Some(host.peer_id.clone());
-        root.online = host.online;
+        if !host.online {
+            root.disconnected = DisconnectedState::Offline;
+        } else if root.connection.is_none()
+            && !matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until)
+        {
+            root.disconnected = DisconnectedState::Connecting;
+        }
         if host.online && root.connection.is_none() {
             to_dial.push((id, host.clone()));
         }
@@ -268,10 +275,16 @@ fn apply_directory_if_current(
     Ok(to_dial)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DisconnectedState {
+    Offline,
+    Connecting,
+    Reconnecting { until: Instant },
+}
+
 struct Registration {
     server_peer: Option<ServerPeerId>,
-    online: bool,
-    reconnecting_until: Option<Instant>,
+    disconnected: DisconnectedState,
     last_error: Option<String>,
     name: String,
     endpoints: Vec<String>,
@@ -293,12 +306,18 @@ impl Registration {
                 }
                 None => (RootConnectionState::ConnectedDirect, None),
             }
-        } else if self.reconnecting_until.is_some_and(|until| now < until) {
-            (RootConnectionState::Reconnecting, None)
-        } else if self.online {
-            (RootConnectionState::Connecting, None)
         } else {
-            (RootConnectionState::Offline, None)
+            // Once a Reconnecting grace window expires, transition directly to Offline rather
+            // than falling back to Connecting so read-only Mirror browsing is never locked out.
+            match self.disconnected {
+                DisconnectedState::Reconnecting { until } if now < until => {
+                    (RootConnectionState::Reconnecting, None)
+                }
+                DisconnectedState::Reconnecting { .. } | DisconnectedState::Offline => {
+                    (RootConnectionState::Offline, None)
+                }
+                DisconnectedState::Connecting => (RootConnectionState::Connecting, None),
+            }
         };
         RootInfo {
             root_id: root_id.clone(),
@@ -506,7 +525,8 @@ impl FleetClient {
     pub fn has_reconnecting_roots(&self) -> bool {
         let now = Instant::now();
         self.remotes.lock().unwrap().values().any(|root| {
-            root.connection.is_none() && root.reconnecting_until.is_some_and(|until| now < until)
+            root.connection.is_none()
+                && matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until)
         })
     }
 
@@ -536,6 +556,9 @@ impl FleetClient {
             .flatten()
             .is_some()
         {}
+        if self.shutdown.is_cancelled() {
+            return Ok(());
+        }
         self.refresh_directory().await
     }
 
@@ -966,7 +989,11 @@ impl FleetClient {
         let Some((server, instance_id)) = self.active_server().await? else {
             return Ok(());
         };
-        let directory = Arc::new(server.directory().await.map_err(|err| {
+        let Some(directory_result) = self.shutdown.run_until_cancelled(server.directory()).await
+        else {
+            return Ok(());
+        };
+        let directory = Arc::new(directory_result.map_err(|err| {
             if let Some(id) = instance_id.as_deref() {
                 self.reject_ephemeral_if_auth_failed(id, &err);
             }
@@ -1021,10 +1048,9 @@ impl FleetClient {
                         {
                             root.last_error = Some(error.to_string());
                             let in_grace = !is_revoked
-                                && root.reconnecting_until.is_some_and(|until| now < until);
+                                && matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until);
                             if !in_grace {
-                                root.reconnecting_until = None;
-                                root.online = false;
+                                root.disconnected = DisconnectedState::Offline;
                             }
                         }
                     }
@@ -1137,8 +1163,7 @@ impl FleetClient {
             server_peer: remotes
                 .get(&root_id)
                 .and_then(|old| old.server_peer.clone()),
-            online: true,
-            reconnecting_until: None,
+            disconnected: DisconnectedState::Offline,
             last_error: None,
             name: name
                 .filter(|name| !name.trim().is_empty())
@@ -1179,12 +1204,12 @@ impl FleetClient {
                         root.last_error = Some(err.to_string());
                     }
                     if disconnected.is_some() && !is_revoked && root.server_peer.is_some() {
-                        root.reconnecting_until = Some(Instant::now() + RECONNECT_GRACE);
-                        root.online = true;
+                        root.disconnected = DisconnectedState::Reconnecting {
+                            until: Instant::now() + RECONNECT_GRACE,
+                        };
                         should_reconnect = true;
                     } else {
-                        root.reconnecting_until = None;
-                        root.online = false;
+                        root.disconnected = DisconnectedState::Offline;
                     }
                 }
             }

@@ -19,7 +19,10 @@
 
 import type { HostOfflineError } from './webRpc';
 
-/** Bounded 4.2s grace window before downgrading a transiently dropped Live view to read-only Mirror. */
+/** Hard upper bound (4.2s) from initial transient disconnect before downgrading to read-only Mirror. */
+export const RECONNECT_GRACE_MS = 4200;
+
+/** Retry backoff steps attempted within RECONNECT_GRACE_MS. */
 export const RECONNECT_DELAYS_MS: readonly number[] = [800, 1400, 2000];
 
 export type DisconnectDecision =
@@ -29,15 +32,21 @@ export type DisconnectDecision =
 export function decideReconnectAction(
   code: HostOfflineError['code'],
   attempt: number,
+  elapsedMs = 0,
   delays: readonly number[] = RECONNECT_DELAYS_MS,
+  graceMs: number = RECONNECT_GRACE_MS,
 ): DisconnectDecision {
   if (code === 'host_revoked' || code === 'host_offline') {
+    return { kind: 'downgrade', code };
+  }
+  const remaining = graceMs - elapsedMs;
+  if (remaining <= 0) {
     return { kind: 'downgrade', code };
   }
   if (attempt >= 0 && attempt < delays.length) {
     return {
       kind: 'reconnect',
-      delayMs: delays[attempt]!,
+      delayMs: Math.min(delays[attempt]!, remaining),
       nextAttempt: attempt + 1,
     };
   }

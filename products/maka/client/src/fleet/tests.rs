@@ -212,10 +212,11 @@ fn registration_connection_state_honors_reconnect_grace_window() {
         .try_into()
         .unwrap();
     let now = Instant::now();
-    let mut reg = Registration {
+    let reg = Registration {
         server_peer: Some(peer_id),
-        online: true,
-        reconnecting_until: Some(now + RECONNECT_GRACE),
+        disconnected: DisconnectedState::Reconnecting {
+            until: now + RECONNECT_GRACE,
+        },
         last_error: Some("connection reset".into()),
         name: "Studio".into(),
         endpoints: Vec::new(),
@@ -228,8 +229,8 @@ fn registration_connection_state_honors_reconnect_grace_window() {
     assert!(!during_grace.connected);
     assert_eq!(during_grace.last_error.as_deref(), Some("connection reset"));
 
-    // After RECONNECT_GRACE expires and online clears, state transitions cleanly to Offline.
-    reg.online = false;
+    // Once RECONNECT_GRACE expires, state transitions directly to Offline even if directory
+    // refresh failed or never ran — never stalling in Connecting.
     let after_grace = reg.info(&root_id, now + RECONNECT_GRACE + Duration::from_millis(10));
     assert_eq!(after_grace.state, RootConnectionState::Offline);
     assert!(!after_grace.connecting);

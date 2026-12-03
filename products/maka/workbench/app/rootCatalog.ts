@@ -253,12 +253,27 @@ export function createRootCatalog(
     sources.clear();
   };
 
+  let lastTopologyKey = '';
+
   effect(() => {
-    const allRoots = active() ? roots() : [];
+    const isActive = active();
+    const allRoots = isActive ? roots() : [];
     const connected = allRoots.filter((root) => root.connected && root.endpoints.includes('agent'));
     const currentFilter = filter();
     const mirrored =
-      currentFilter === 'all' ? allRoots.filter((root) => !root.connected && root.mirrored) : [];
+      currentFilter === 'all'
+        ? allRoots.filter(
+            (root) => !root.connected && root.mirrored && root.state !== 'reconnecting',
+          )
+        : [];
+    const topologyKey = JSON.stringify([
+      isActive,
+      currentFilter,
+      connected.map((root) => [root.rootId, root.admission ?? '', root.endpoints]),
+      mirrored.map((root) => root.rootId),
+    ]);
+    if (topologyKey === lastTopologyKey) return;
+    lastTopologyKey = topologyKey;
     restart();
     clear();
     for (const root of connected) {
