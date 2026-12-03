@@ -48,6 +48,7 @@ export interface ServerDeviceEntry {
   joinedAtMs: number;
   revokedAtMs: number | null;
   revision: number;
+  hostRootId?: string | null;
 }
 
 export interface DirectorySnapshot {

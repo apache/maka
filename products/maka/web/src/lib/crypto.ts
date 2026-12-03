@@ -81,11 +81,13 @@ export function buildServerInviteLink(params: {
   serverUrl: string;
   token: string;
   certSha256?: string | null;
+  role?: 'host' | 'device' | 'any';
 }): string {
   const query = new URLSearchParams();
   query.set('url', params.serverUrl);
   query.set('invite', params.token);
   if (params.certSha256) query.set('pin', params.certSha256);
+  if (params.role) query.set('role', params.role);
   return `maka://server/v1?${query.toString()}`;
 }
 

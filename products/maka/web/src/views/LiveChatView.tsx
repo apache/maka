@@ -1274,7 +1274,7 @@ function LiveSessionPane(props: {
       )}
 
       <div
-        className={`flex flex-col gap-2 rounded-[24px] border border-transparent bg-card p-2 transition-colors focus-within:border-accent ${
+        className={`flex flex-col gap-2 rounded-[24px] border border-line bg-card p-2 transition-colors focus-within:border-muted/45 ${
           isEmptyHero ? 'min-h-[120px] justify-between' : ''
         }`}
       >
@@ -1287,7 +1287,7 @@ function LiveSessionPane(props: {
           }}
           onKeyDown={handleKeyDown}
           placeholder={isRoom ? props.tr('Message room…') : props.tr('Message or run a task…')}
-          className="max-h-44 w-full resize-none bg-transparent px-2.5 pt-1.5 text-[16px] leading-[24px] text-ink placeholder:text-muted focus:outline-none md:text-[14px]"
+          className="max-h-44 w-full resize-none bg-transparent px-2.5 pt-1.5 text-[16px] leading-[24px] text-ink placeholder:text-muted outline-none focus:outline-none focus-visible:outline-none md:text-[14px]"
         />
         <div className="flex items-center gap-1">
           <div className="min-w-0 flex-1">
@@ -1301,7 +1301,7 @@ function LiveSessionPane(props: {
                   );
                   if (match) setSelectedBackend(match.selection);
                 }}
-                className="h-8 max-w-[220px] truncate rounded-[8px] bg-transparent px-2 text-[13px] text-secondary transition-colors hover:bg-pressed hover:text-ink focus:outline-none md:max-w-[260px]"
+                className="h-8 max-w-[220px] truncate rounded-[8px] bg-transparent px-2 text-[13px] text-secondary transition-colors hover:bg-pressed hover:text-ink outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 md:max-w-[260px]"
               >
                 {props.models.map((choice) => {
                   const key = backendKey(choice.selection);

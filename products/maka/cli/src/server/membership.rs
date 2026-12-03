@@ -20,12 +20,16 @@
 use maka_event_log::root::RootOwner;
 use maka_host_runtime::{
     HostError,
-    application::host::remote_access::{JoinServer, JoinedServer, ServerTrust},
+    application::host::remote_access::{
+        ExternalServerStatus, JoinServer, JoinedServer, ServerTrust,
+    },
 };
 use maka_remote_pairing::{DeviceIdentity, HOST_IDENTITY_FILE, RelayEndpoint};
 use maka_remote_transport::{
     Relay, TlsTrust,
-    maka_server::{HostJoined, MakaServer, MakaServerClient, RegisteredRootId, ServerPeerId},
+    maka_server::{
+        DeviceJoinRequest, HostJoined, MakaServer, MakaServerClient, RegisteredRootId, ServerPeerId,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -100,7 +104,7 @@ impl Membership {
         Ok(())
     }
 
-    pub(crate) fn receipt(&self) -> JoinedServer {
+    pub(crate) fn receipt_with_device_token(&self, device_token: Option<String>) -> JoinedServer {
         JoinedServer {
             root_id: self.root_id.clone(),
             peer_id: self.peer_id.clone(),
@@ -108,7 +112,38 @@ impl Membership {
             relay_urls: self.relay_urls.clone(),
             mirror_enabled: !self.no_mirror,
             config_sync_enabled: !self.no_config_sync,
+            device_token,
         }
+    }
+
+    pub(crate) fn external_status(&self) -> ExternalServerStatus {
+        let cert_sha256 = match &self.trust {
+            ServerTrust::LeafSha256(pin) => Some(hex::encode(pin)),
+            _ => None,
+        };
+        ExternalServerStatus {
+            server_url: self.server_url.clone(),
+            mirror_enabled: !self.no_mirror,
+            config_sync_enabled: !self.no_config_sync,
+            cert_sha256,
+        }
+    }
+
+    pub(crate) async fn remove(owner: Arc<RootOwner>) -> Result<(), HostError> {
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            owner.validate_current()?;
+            let dir = owner.canonical_path();
+            match std::fs::remove_file(dir.join(FILE)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            }
+            #[cfg(unix)]
+            std::fs::File::open(dir)?.sync_all()?;
+            Ok(())
+        })
+        .await??;
+        Ok(())
     }
 
     pub(crate) fn relays(&self) -> Result<Vec<Relay>, HostError> {
@@ -195,17 +230,17 @@ pub(super) fn root_name(path: &Path) -> String {
 
 pub(super) async fn join(owner: RootOwner, request: JoinServer) -> Result<JoinedServer, HostError> {
     let identity = identity(&owner).await?;
-    let membership = enroll(&owner, &identity, request).await?;
+    let (membership, device_token) = enroll(&owner, &identity, request).await?;
     membership.persist(owner).await?;
     membership.disable_mirror_if_requested().await?;
-    Ok(membership.receipt())
+    Ok(membership.receipt_with_device_token(device_token))
 }
 
 pub(crate) async fn enroll(
     owner: &RootOwner,
     identity: &DeviceIdentity,
     request: JoinServer,
-) -> Result<Membership, HostError> {
+) -> Result<(Membership, Option<String>), HostError> {
     let client = MakaServerClient::new_with_insecure_http(
         &request.server_url,
         tls_trust(&request.trust),
@@ -222,9 +257,21 @@ pub(crate) async fn enroll(
     let name = request
         .name
         .unwrap_or_else(|| root_name(owner.canonical_path()));
-    let joined = client
-        .join_host(&request.invite, identity, root_id.clone(), name)
+    let companion_device = request.companion_device.map(|dev| DeviceJoinRequest {
+        peer_id: dev.peer_id,
+        display_name: dev.display_name,
+        proof: dev.proof,
+    });
+    let mut joined = client
+        .join_host_with_device(
+            &request.invite,
+            identity,
+            root_id.clone(),
+            name,
+            companion_device,
+        )
         .await?;
+    let device_token = joined.device.take().map(|d| d.device_token);
     let mut membership = Membership::from_enrollment(
         root_id,
         peer_id.try_into()?,
@@ -236,7 +283,7 @@ pub(crate) async fn enroll(
     membership.no_config_sync = request.no_config_sync;
     membership.allow_insecure_http = request.allow_insecure_http;
     membership.relays()?;
-    Ok(membership)
+    Ok((membership, device_token))
 }
 
 pub(super) fn tls_trust(trust: &ServerTrust) -> TlsTrust {

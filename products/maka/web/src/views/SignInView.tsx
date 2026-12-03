@@ -19,7 +19,7 @@
 import { Tabs } from '@base-ui/react/tabs';
 import { parseServerInviteLink } from '@shared/makaServer';
 import { Globe } from 'lucide-react';
-import { type FormEvent, useRef, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { MakaMark } from '../components/MakaMark';
 import { ApiError, joinDeviceWithInvite, MakaServerApi, type WhoAmI } from '../lib/api';
 import { createDeviceEnrollmentProof } from '../lib/crypto';
@@ -29,11 +29,21 @@ export function SignInView(props: {
   locale: Locale;
   onChangeLocale: (locale: Locale) => void;
   tr: (key: string, params?: Record<string, string | number>) => string;
+  initialInviteToken?: string;
   onAuthenticated: (token: string, whoami: WhoAmI, persist: boolean) => void;
 }) {
-  const [tab, setTab] = useState<'token' | 'invite'>('token');
+  const initialInvite = props.initialInviteToken?.trim() ?? '';
+  const [tab, setTab] = useState<'token' | 'invite'>(() => (initialInvite ? 'invite' : 'token'));
   const [token, setToken] = useState('');
-  const [inviteInput, setInviteInput] = useState('');
+  const [inviteInput, setInviteInput] = useState(() => initialInvite);
+  useEffect(() => {
+    if (initialInvite) {
+      setTab('invite');
+      setInviteInput(initialInvite);
+      setMismatchOrigin(null);
+      pendingJoinRef.current = null;
+    }
+  }, [initialInvite]);
   const [deviceName, setDeviceName] = useState(() => defaultDeviceName());
   const [persist, setPersist] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -146,7 +156,7 @@ export function SignInView(props: {
               title={props.tr('Language')}
               value={props.locale}
               onChange={(e) => props.onChangeLocale(e.target.value as Locale)}
-              className="max-w-[116px] cursor-pointer truncate bg-transparent text-xs font-medium text-inherit focus:outline-none"
+              className="max-w-[116px] cursor-pointer truncate rounded bg-transparent text-xs font-medium text-inherit outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
             >
               {SUPPORTED_LOCALES.map((entry) => (
                 <option key={entry.tag} value={entry.tag} className="bg-canvas text-ink">

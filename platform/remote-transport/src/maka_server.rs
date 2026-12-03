@@ -23,7 +23,7 @@ mod directory;
 mod mirror;
 mod wire;
 
-pub use client::{ApiError, MakaServerClient};
+pub use client::{ApiError, MakaServerClient, device_join_request};
 pub use wire::*;
 
 use crate::{
@@ -43,7 +43,7 @@ use std::{
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::{
@@ -143,9 +143,26 @@ pub struct ServerReady {
     pub web_url: Option<String>,
 }
 
+#[derive(Clone)]
+pub struct MakaServerInviter {
+    // Weak reference ensures holding an inviter handle never prevents MakaServer::shutdown
+    // from dropping its Api/Store senders and closing the directory worker channel.
+    api: Weak<api::Api>,
+}
+
+impl MakaServerInviter {
+    pub async fn create_invite(&self, request: InviteRequest) -> Result<Invite> {
+        let api = self
+            .api
+            .upgrade()
+            .ok_or_else(|| "Maka Server is not running".to_owned())?;
+        Ok(api.invite(None, request).await?)
+    }
+}
+
 pub struct MakaServer {
     relay: RelayServer,
-    api: api::Api,
+    api: Arc<api::Api>,
     tasks: JoinSet<Result<()>>,
     directory_worker: tokio::task::JoinHandle<Result<()>>,
     stop: CancellationToken,
@@ -437,7 +454,7 @@ impl MakaServer {
                 }
             });
         }
-        let api = api::Api {
+        let api = Arc::new(api::Api {
             limits: options.limits,
             store,
             notifications,
@@ -448,10 +465,10 @@ impl MakaServer {
                 relay_urls,
                 relay_auth_token: options.relay_auth_token,
             }),
-        };
+        });
         if let Some(listener) = http {
             let allow_web_http = options.web_ui.is_some() || options.allow_insecure_http;
-            let router = api::router(api.clone(), allow_web_http, options.web_ui);
+            let router = api::router((*api).clone(), allow_web_http, options.web_ui);
             tasks.spawn(serve(
                 listener,
                 None,
@@ -462,7 +479,7 @@ impl MakaServer {
             ));
         }
         if let Some(listener) = https {
-            let router = api::router(api.clone(), true, options.web_ui);
+            let router = api::router((*api).clone(), true, options.web_ui);
             tasks.spawn(serve(
                 listener,
                 api_tls,
@@ -482,6 +499,14 @@ impl MakaServer {
             },
             ready,
         ))
+    }
+
+    /// Cloneable in-process handle for minting invitations on the owned server
+    /// without exposing the admin token over the network.
+    pub fn inviter(&self) -> MakaServerInviter {
+        MakaServerInviter {
+            api: Arc::downgrade(&self.api),
+        }
     }
 
     /// Bootstrap the optional co-located Host from the process that owns the server.

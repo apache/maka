@@ -1007,6 +1007,7 @@ impl HostJoin {
             no_mirror: self.no_mirror,
             no_config_sync: self.no_config_sync,
             allow_insecure_http,
+            companion_device: None,
         };
         let path = &self.root.root;
         let unavailable = |error: &HostError, kinds: &[ErrorKind]| {
