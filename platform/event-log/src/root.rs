@@ -169,6 +169,12 @@ pub fn verify_existing_private_directory(path: &Path) -> io::Result<()> {
     lock::existing_private_directory(path)
 }
 
+/// Compare two paths by underlying OS directory object identity (`(st_dev, st_ino)` on Unix,
+/// `(volume, file_index)` on Windows) rather than path strings.
+pub fn same_directory(a: &Path, b: &Path) -> io::Result<bool> {
+    lock::same_directory(a, b)
+}
+
 impl RootOwner {
     /// Invalidates capability reads in this live Root; never a grant or a physical proof.
     pub fn capability_changes(&self) -> tokio::sync::watch::Receiver<()> {

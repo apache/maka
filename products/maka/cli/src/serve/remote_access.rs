@@ -695,22 +695,28 @@ struct CommitLaunchError {
     config_disarmed: bool,
 }
 
-/// Returns true if the target built-in server shares (or might share) the same canonical
-/// state directory as `previous_config`. When switching from directory A to a distinct
-/// directory B, writing B's staged TLS never mutates A's TLS identity on disk.
-async fn same_canonical_state_dir(
+/// Returns true if the target built-in server refers to (or might refer to) the same
+/// underlying OS directory object as `previous_config` (`(st_dev, st_ino)` on Unix,
+/// `(volume, file_index)` on Windows). Distinct canonical path strings that alias the same
+/// directory (e.g. macOS `/System/Volumes/Data` firmlinks or bind mounts) still return true.
+/// Conservatively returns true when directory identity cannot be confirmed.
+async fn same_state_directory(
     owner: &maka_event_log::root::RootOwner,
-    target_canonical_dir: &Path,
+    target_dir: &Path,
     previous_config: &BuiltinServerConfig,
 ) -> bool {
-    let prev_raw = match previous_config.state_dir.as_deref() {
+    let prev_path = match previous_config.state_dir.as_deref() {
         Some(custom) => PathBuf::from(custom),
         None => owner.canonical_path().join(builtin_server::STATE_SUBDIR),
     };
-    match tokio::fs::canonicalize(&prev_raw).await {
-        Ok(prev_canonical) => prev_canonical == target_canonical_dir,
-        Err(_) => true,
-    }
+    let target_path = target_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        maka_event_log::root::same_directory(&prev_path, &target_path)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(true)
 }
 
 /// Unified crash-safe persistence for ALL built-in server launch paths
@@ -804,7 +810,7 @@ async fn commit_builtin_launch(
     save_when_no_tls: bool,
 ) -> Result<builtin_server::StartedBuiltin, CommitLaunchError> {
     let same_state_dir =
-        same_canonical_state_dir(&owner, &started.canonical_state_dir, disarm_base).await;
+        same_state_directory(&owner, &started.canonical_state_dir, disarm_base).await;
     let state_key = started.membership.config_sync_key.clone();
     let owner_for_reset = owner.clone();
     let result = commit_builtin_launch_with(
@@ -1692,10 +1698,10 @@ mod tests {
             "new self-signed directory B must stage a fresh TLS certificate"
         );
         let same_dir =
-            same_canonical_state_dir(&owner, &started_b.canonical_state_dir, &config_a).await;
+            same_state_directory(&owner, &started_b.canonical_state_dir, &config_a).await;
         assert!(
             !same_dir,
-            "distinct canonical state directories A and B must report same_state_dir == false"
+            "distinct state directories A and B must report same_state_dir == false"
         );
 
         let err = commit_builtin_launch_with(
@@ -1760,7 +1766,65 @@ mod tests {
             .await
             .unwrap();
 
-        // Same-directory TLS rotation with adoption reset failure must still mark identity_dirty.
+        // Same-directory TLS rotation (computed via same_state_directory, including aliases with
+        // distinct canonical path strings) must still mark identity_dirty on failure.
+        let alias_target = {
+            let canon_a = std::fs::canonicalize(&state_a).unwrap();
+            #[cfg(target_os = "macos")]
+            {
+                let firmlink = PathBuf::from("/System/Volumes/Data").join(
+                    canon_a
+                        .strip_prefix("/")
+                        .expect("canonical path must be absolute"),
+                );
+                if firmlink.exists() {
+                    let canon_firmlink = std::fs::canonicalize(&firmlink).unwrap();
+                    assert_ne!(
+                        canon_firmlink, canon_a,
+                        "macOS /System/Volumes/Data alias should produce a distinct canonical path string"
+                    );
+                    canon_firmlink
+                } else {
+                    canon_a
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                canon_a
+            }
+        };
+        let computed_same_dir = same_state_directory(&owner, &alias_target, &config_a).await;
+        assert!(
+            computed_same_dir,
+            "distinct path strings referring to the same OS directory object must report same_state_dir == true"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_a = dir_a.path().join("server-a-link");
+            std::os::unix::fs::symlink(&state_a, &link_a).unwrap();
+            assert!(
+                same_state_directory(&owner, &link_a, &config_a).await,
+                "symlink alias to the same state directory must report same_state_dir == true"
+            );
+        }
+
+        // Conservative fallback: when previous state_dir cannot be inspected, assume same_state_dir.
+        let missing_prev = BuiltinServerConfig {
+            state_dir: Some(
+                dir_a
+                    .path()
+                    .join("does-not-exist")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..config_a.clone()
+        };
+        assert!(
+            same_state_directory(&owner, &state_a, &missing_prev).await,
+            "uninspectable previous state_dir must conservatively report same_state_dir == true"
+        );
+
         let mut same_dir_staged = Some(());
         let same_dir_err = commit_builtin_launch_with(
             &mut same_dir_staged,
@@ -1768,7 +1832,7 @@ mod tests {
                 target_config: &config_a,
                 disarm_base: &config_a,
                 save_when_no_tls: true,
-                same_state_dir: true,
+                same_state_dir: computed_same_dir,
             },
             |cfg| {
                 let owner = owner.clone();
@@ -1782,7 +1846,7 @@ mod tests {
         .unwrap_err();
         assert!(
             same_dir_err.identity_dirty,
-            "in-place TLS rotation in the same state_dir must still guard against re-minting"
+            "in-place TLS rotation in the same state_dir (even via path alias) must guard against re-minting"
         );
     }
 }
