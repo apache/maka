@@ -914,11 +914,18 @@ impl Store {
         self.data.query(FindRun(run)).await
     }
     /// Whether a tool outside `except` returned a result or an error in this Run,
-    /// either as a direct call or inside a code cell.
-    pub async fn run_tool_returned(&self, run: RunId, except: &[&str]) -> Result<bool, StoreError> {
+    /// either as a direct call or inside a code cell. Calls made in the
+    /// `current` model attempt do not count: that model has not seen their results.
+    pub async fn run_tool_returned(
+        &self,
+        run: RunId,
+        current: Option<ModelAttemptId>,
+        except: &[&str],
+    ) -> Result<bool, StoreError> {
         self.data
             .query(RunToolReturned {
                 run,
+                current: current.map(|attempt| attempt.to_string()),
                 except: except.iter().map(|name| name.to_string()).collect(),
             })
             .await
@@ -1895,6 +1902,7 @@ impl Statement for Rebuild {
 
 struct RunToolReturned {
     run: RunId,
+    current: Option<String>,
     except: Vec<String>,
 }
 impl Query for RunToolReturned {
@@ -1903,18 +1911,19 @@ impl Query for RunToolReturned {
         let run = self.run.to_string();
         let direct: bool = c
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM agent_tools WHERE run=?1 AND pending=0 AND json_extract(body,'$.accepted.outcome.kind') IN ('succeeded','failed') AND json_extract(body,'$.call.name') NOT IN (SELECT value FROM json_each(?2)))",
+                "SELECT EXISTS(SELECT 1 FROM agent_tools WHERE run=?1 AND pending=0 AND json_extract(body,'$.accepted.outcome.kind') IN ('succeeded','failed') AND json_extract(body,'$.call.name') NOT IN (SELECT value FROM json_each(?2)) AND (?3 IS NULL OR json_extract(body,'$.key.attempt')<>?3))",
             )?
             .query_row(
-                rusqlite::params![run, serde_json::to_string(&self.except)?],
+                rusqlite::params![run, serde_json::to_string(&self.except)?, self.current],
                 |row| row.get(0),
             )?;
         if direct {
             return Ok(true);
         }
-        let mut cells =
-            c.prepare_cached("SELECT body, body_encoding FROM agent_cells WHERE run=?1")?;
-        let mut rows = cells.query([run])?;
+        let mut cells = c.prepare_cached(
+            "SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND (?2 IS NULL OR owner_attempt IS NOT ?2)",
+        )?;
+        let mut rows = cells.query(rusqlite::params![run, self.current])?;
         while let Some(row) = rows.next()? {
             let body = maka_event_log::content::decode_inline_text(row.get_ref(0)?, row.get(1)?)?;
             let cell: maka_agent_facts::cells::CellView = serde_json::from_str(&body)?;

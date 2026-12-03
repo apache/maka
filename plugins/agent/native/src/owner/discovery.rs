@@ -368,9 +368,13 @@ impl Owner {
         {
             return Ok(());
         }
+        let attempt = match &context.call.origin {
+            maka_agent_facts::tool_call::ToolOrigin::Provider { link } => Some(link.attempt),
+            _ => None,
+        };
         let returned = self
             .durable
-            .run_tool_returned(context.execution.run_id, NOT_EVIDENCE)
+            .run_tool_returned(context.execution.run_id, attempt, NOT_EVIDENCE)
             .await
             .map_err(|error| ToolRejection::PreparationFailed {
                 message: error.to_string(),
@@ -380,7 +384,7 @@ impl Owner {
         }
         Err(ToolRejection::PolicyDenied {
             message: format!(
-                "{COMPLETE} submits the result and ends the investigation, but no investigation tool has returned anything in this run yet. It is not a first step or a placeholder. Investigate with your other tools first (inside exec when they are not offered as separate functions), then call {COMPLETE} alone in a later step."
+                "{COMPLETE} submits the result and ends the investigation, but no investigation tool has returned anything to you in this run yet. It is not a first step or a placeholder. Investigate with your other tools first (inside exec when they are not offered as separate functions), then call {COMPLETE} alone in a later step."
             ),
         })
     }
