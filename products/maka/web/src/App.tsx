@@ -18,6 +18,7 @@
  */
 import type { SessionRef } from '@shared/makaServer';
 import {
+  HardDrive,
   LogOut,
   Menu,
   Monitor,
@@ -45,13 +46,15 @@ import { LiveChatView, type SessionSendState } from './views/LiveChatView';
 import { MirrorView } from './views/MirrorView';
 import { SearchView } from './views/SearchView';
 import { SignInView } from './views/SignInView';
+import { StorageView } from './views/StorageView';
 
 type ThemePreference = 'system' | 'light' | 'dark';
 type Route =
   | { kind: 'computer'; rootId: string; session: SessionRef | null }
   | { kind: 'search' }
   | { kind: 'fleet' }
-  | { kind: 'config' };
+  | { kind: 'config' }
+  | { kind: 'storage' };
 
 const TOKEN_STORAGE_KEY = 'maka.web.token';
 const THEME_STORAGE_KEY = 'maka.web.theme';
@@ -203,6 +206,9 @@ export function App() {
         setDirectory(snap);
         setBootError('');
         setRoute((prev) => {
+          if (window.location.hash === '#storage' && me.role === 'admin') {
+            return { kind: 'storage' };
+          }
           if (prev.kind === 'computer' && snap.hosts.some((h) => h.rootId === prev.rootId)) {
             return prev;
           }
@@ -393,6 +399,17 @@ export function App() {
             >
               <SlidersHorizontal className="h-4 w-4 shrink-0 text-muted" />
               <span>{tr('Shared config')}</span>
+            </button>
+          )}
+
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => selectRoute({ kind: 'storage' })}
+              className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13.5px] transition-colors ${route.kind === 'storage' ? 'bg-raised font-medium text-ink' : 'text-secondary hover:bg-surface hover:text-ink'}`}
+            >
+              <HardDrive className="h-4 w-4 shrink-0 text-muted" />
+              <span>{tr('Storage')}</span>
             </button>
           )}
         </div>
@@ -630,6 +647,16 @@ export function App() {
           {route.kind === 'config' && isAdmin && (
             <ConfigView api={api} onToast={showToast} tr={tr} />
           )}
+          {route.kind === 'storage' && isAdmin && (
+            <StorageView
+              api={api}
+              onOpenSession={(rootId, sessionId, kind) =>
+                selectRoute({ kind: 'computer', rootId, session: { rootId, sessionId, kind } })
+              }
+              onToast={showToast}
+              tr={tr}
+            />
+          )}
         </div>
 
         {/* Mobile bottom navigation bar (hidden inside active conversation for full-screen chat) */}
@@ -647,37 +674,47 @@ export function App() {
                   openDefaultComputer();
                 }
               }}
-              className={`flex min-w-[64px] flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[11px] font-medium transition-colors ${route.kind === 'computer' ? 'text-ink' : 'text-muted'}`}
+              className={`flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${route.kind === 'computer' ? 'text-ink' : 'text-muted'}`}
             >
               <Monitor className="h-5 w-5" />
-              <span>{tr('Computers')}</span>
+              <span className="truncate">{tr('Computers')}</span>
             </button>
             <button
               type="button"
               onClick={() => selectRoute({ kind: 'search' })}
-              className={`flex min-w-[64px] flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[11px] font-medium transition-colors ${route.kind === 'search' ? 'text-ink' : 'text-muted'}`}
+              className={`flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${route.kind === 'search' ? 'text-ink' : 'text-muted'}`}
             >
               <Search className="h-5 w-5" />
-              <span>{tr('Search')}</span>
+              <span className="truncate">{tr('Search')}</span>
             </button>
             {canManageFleet && (
               <button
                 type="button"
                 onClick={() => selectRoute({ kind: 'fleet' })}
-                className={`flex min-w-[64px] flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[11px] font-medium transition-colors ${route.kind === 'fleet' ? 'text-ink' : 'text-muted'}`}
+                className={`flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${route.kind === 'fleet' ? 'text-ink' : 'text-muted'}`}
               >
                 <Server className="h-5 w-5" />
-                <span>{tr('Fleet')}</span>
+                <span className="truncate">{tr('Fleet')}</span>
               </button>
             )}
             {isAdmin && (
               <button
                 type="button"
                 onClick={() => selectRoute({ kind: 'config' })}
-                className={`flex min-w-[64px] flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[11px] font-medium transition-colors ${route.kind === 'config' ? 'text-ink' : 'text-muted'}`}
+                className={`flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${route.kind === 'config' ? 'text-ink' : 'text-muted'}`}
               >
                 <SlidersHorizontal className="h-5 w-5" />
-                <span>{tr('Config')}</span>
+                <span className="truncate">{tr('Config')}</span>
+              </button>
+            )}
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => selectRoute({ kind: 'storage' })}
+                className={`flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${route.kind === 'storage' ? 'text-ink' : 'text-muted'}`}
+              >
+                <HardDrive className="h-5 w-5" />
+                <span className="truncate">{tr('Storage')}</span>
               </button>
             )}
           </nav>

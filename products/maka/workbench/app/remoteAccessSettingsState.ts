@@ -53,14 +53,26 @@ type RelayDraft = {
   token: string;
 };
 type Draft = { enabled: boolean; relayOnly: boolean; relays: RelayDraft[] };
-type BuiltinServerBindMode = 'localOnly' | 'network';
+type BuiltinServerBindMode = 'localOnly' | 'network' | 'custom';
+type BuiltinServerTlsMode = 'auto' | 'custom' | 'http';
 type BuiltinServerConfig = {
   enabled: boolean;
   apiPort: number;
   relayPort: number;
   bindMode: BuiltinServerBindMode;
+  bindIp?: string | null;
   advertiseHost: string | null;
   allowInsecureHttp: boolean;
+  quicPort?: number | null;
+  tlsCertPath?: string | null;
+  tlsKeyPath?: string | null;
+  tlsSans?: string[];
+  webEnabled?: boolean;
+  webOrigins?: string[];
+  relayAuthToken?: string | null;
+  notifyWebhook?: string | null;
+  stateDir?: string | null;
+  mirrorEnabled?: boolean;
 };
 type BuiltinServerBlockedReason = 'externalServer' | 'invalidMembership' | 'cliOverride';
 type BuiltinServerStatus = {
@@ -78,9 +90,42 @@ type BuiltinServerDraft = {
   apiPort: string;
   relayPort: string;
   bindMode: BuiltinServerBindMode;
+  bindIp: string;
   advertiseHost: string;
+  tlsMode: BuiltinServerTlsMode;
   allowInsecureHttp: boolean;
+  quicPort: string;
+  tlsCertPath: string;
+  tlsKeyPath: string;
+  tlsSans: string;
+  webEnabled: boolean;
+  webOrigins: string;
+  relayAuthToken: string;
+  notifyWebhook: string;
+  stateDir: string;
+  mirrorEnabled: boolean;
 };
+
+function parseCsvList(raw: string): string[] {
+  return raw
+    .split(/[,\n]/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+function isLoopbackIp(ip: string): boolean {
+  const trimmed = ip.trim();
+  return trimmed === '::1' || trimmed === '127.0.0.1' || /^127\.\d+\.\d+\.\d+$/.test(trimmed);
+}
+
+export function builtinDraftUsesHttps(draft: BuiltinServerDraft): boolean {
+  const loopback =
+    draft.bindMode === 'localOnly' || (draft.bindMode === 'custom' && isLoopbackIp(draft.bindIp));
+  if (loopback) {
+    return draft.tlsMode === 'custom';
+  }
+  return draft.tlsMode !== 'http';
+}
 
 export function createRemoteAccessSettings() {
   const status = signal<Status | null>(null);
@@ -138,14 +183,34 @@ export function createRemoteAccessSettings() {
       caDerPath: relay.caDerPath ?? '',
     })),
   });
-  const fromBuiltinConfig = (config: BuiltinServerConfig): BuiltinServerDraft => ({
-    enabled: config.enabled,
-    apiPort: String(config.apiPort),
-    relayPort: String(config.relayPort),
-    bindMode: config.bindMode,
-    advertiseHost: config.advertiseHost ?? '',
-    allowInsecureHttp: config.allowInsecureHttp,
-  });
+  const fromBuiltinConfig = (config: BuiltinServerConfig): BuiltinServerDraft => {
+    const hasCustomCert = Boolean(config.tlsCertPath || config.tlsKeyPath);
+    const tlsMode: BuiltinServerTlsMode = config.allowInsecureHttp
+      ? 'http'
+      : hasCustomCert
+        ? 'custom'
+        : 'auto';
+    return {
+      enabled: config.enabled,
+      apiPort: String(config.apiPort),
+      relayPort: String(config.relayPort),
+      bindMode: config.bindMode,
+      bindIp: config.bindIp ?? '',
+      advertiseHost: config.advertiseHost ?? '',
+      tlsMode,
+      allowInsecureHttp: config.allowInsecureHttp,
+      quicPort: config.quicPort != null ? String(config.quicPort) : '',
+      tlsCertPath: config.tlsCertPath ?? '',
+      tlsKeyPath: config.tlsKeyPath ?? '',
+      tlsSans: (config.tlsSans ?? []).join(', '),
+      webEnabled: config.webEnabled ?? true,
+      webOrigins: (config.webOrigins ?? []).join(', '),
+      relayAuthToken: config.relayAuthToken ?? '',
+      notifyWebhook: config.notifyWebhook ?? '',
+      stateDir: config.stateDir ?? '',
+      mirrorEnabled: config.mirrorEnabled ?? true,
+    };
+  };
   const resetBuiltin = (config: BuiltinServerConfig) => {
     builtinDraft.set(fromBuiltinConfig(config));
     builtinDirty.set(false);
@@ -264,6 +329,35 @@ export function createRemoteAccessSettings() {
       builtinError.set(tr('Web & API port and Relay port must be different.'));
       return;
     }
+    if (currentDraft.bindMode === 'custom' && !currentDraft.bindIp.trim()) {
+      builtinError.set(tr('Enter a bind IP address for custom network mode.'));
+      return;
+    }
+    const https = builtinDraftUsesHttps(currentDraft);
+    const quicRaw = currentDraft.quicPort.trim();
+    if (quicRaw) {
+      if (!validPort(quicRaw)) {
+        builtinError.set(tr('Enter a QUIC UDP port from 1 to 65535.'));
+        return;
+      }
+      if (!https) {
+        builtinError.set(tr('QUIC address discovery requires HTTPS to be enabled.'));
+        return;
+      }
+    }
+    const certPath =
+      currentDraft.tlsMode === 'custom' ? currentDraft.tlsCertPath.trim() || null : null;
+    const keyPath =
+      currentDraft.tlsMode === 'custom' ? currentDraft.tlsKeyPath.trim() || null : null;
+    if (currentDraft.tlsMode === 'custom' && (!certPath || !keyPath)) {
+      builtinError.set(tr('Custom TLS requires both certificate and private key paths.'));
+      return;
+    }
+    const relayAuthToken = currentDraft.relayAuthToken.trim() || null;
+    if (relayAuthToken && !https) {
+      builtinError.set(tr('Relay auth token requires HTTPS to be enabled.'));
+      return;
+    }
     const run = generation;
     builtinBusy.set(true);
     builtinError.set('');
@@ -273,8 +367,19 @@ export function createRemoteAccessSettings() {
         apiPort,
         relayPort,
         bindMode: currentDraft.bindMode,
+        bindIp: currentDraft.bindMode === 'custom' ? currentDraft.bindIp.trim() : null,
         advertiseHost: currentDraft.advertiseHost.trim() || null,
-        allowInsecureHttp: currentDraft.allowInsecureHttp,
+        allowInsecureHttp: currentDraft.tlsMode === 'http',
+        quicPort: quicRaw && https ? Number(quicRaw) : null,
+        tlsCertPath: certPath,
+        tlsKeyPath: keyPath,
+        tlsSans: currentDraft.tlsMode === 'auto' ? parseCsvList(currentDraft.tlsSans) : [],
+        webEnabled: currentDraft.webEnabled,
+        webOrigins: parseCsvList(currentDraft.webOrigins),
+        relayAuthToken: https ? relayAuthToken : null,
+        notifyWebhook: currentDraft.notifyWebhook.trim() || null,
+        stateDir: currentDraft.stateDir.trim() || null,
+        mirrorEnabled: currentDraft.mirrorEnabled,
       })
       .then((updated) => {
         if (run !== generation) return;
@@ -496,7 +601,31 @@ export function createRemoteAccessSettings() {
     },
     setBuiltinAllowInsecureHttp(allowInsecureHttp: boolean) {
       const current = builtinDraft();
-      if (current) setBuiltinDraft({ ...current, allowInsecureHttp });
+      if (current) {
+        setBuiltinDraft({
+          ...current,
+          allowInsecureHttp,
+          tlsMode: allowInsecureHttp
+            ? 'http'
+            : current.tlsMode === 'http'
+              ? 'auto'
+              : current.tlsMode,
+        });
+      }
+    },
+    setBuiltinTlsMode(tlsMode: BuiltinServerTlsMode) {
+      const current = builtinDraft();
+      if (current) {
+        setBuiltinDraft({
+          ...current,
+          tlsMode,
+          allowInsecureHttp: tlsMode === 'http',
+        });
+      }
+    },
+    editBuiltin(patch: Partial<BuiltinServerDraft>) {
+      const current = builtinDraft();
+      if (current) setBuiltinDraft({ ...current, ...patch });
     },
     discardBuiltin() {
       const saved = builtinStatus()?.config;
@@ -504,10 +633,11 @@ export function createRemoteAccessSettings() {
       builtinError.set('');
     },
     saveBuiltin: () => saveBuiltinInternal(),
-    openBuiltinWebUrl() {
+    openBuiltinWebUrl(hash?: string) {
       const url = builtinStatus()?.webUrl;
       if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
-        void openUrl(url).catch((error) => builtinError.set(String(error)));
+        const target = hash ? url.replace(/#.*$/, '') + '#' + hash : url;
+        void openUrl(target).catch((error) => builtinError.set(String(error)));
       }
     },
     async copy(key: string, value: string) {

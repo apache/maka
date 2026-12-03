@@ -31,14 +31,17 @@ use tokio::{
 };
 use uuid::Uuid;
 
+pub(in crate::maka_server) mod storage;
 mod transcript;
 
 pub(in crate::maka_server) use transcript::get_session_transcript;
 
-type Work = Box<dyn FnOnce(&mut Connection) + Send>;
+type Work = Box<dyn FnOnce(&mut Connection, &Path) + Send>;
 
 #[derive(Clone)]
-pub(in crate::maka_server) struct Store(mpsc::Sender<Work>);
+pub(in crate::maka_server) struct Store {
+    jobs: mpsc::Sender<Work>,
+}
 
 impl Store {
     pub(in crate::maka_server) async fn open(
@@ -50,10 +53,11 @@ impl Store {
         let (directory_closed, closing) = oneshot::channel();
         let worker = tokio::task::spawn_blocking(move || {
             let _lease = FileLease::acquire(&directory.join("server.lock"))?;
-            let mut db = open_database(&directory.join("mirror.sqlite"))?;
+            let db_path = directory.join("mirror.sqlite");
+            let mut db = open_database(&db_path)?;
             if ready.send(()).is_ok() {
                 while let Some(job) = work.blocking_recv() {
-                    job(&mut db);
+                    job(&mut db, &db_path);
                 }
             }
             let closed = db.close().map_err(|(_, error)| error);
@@ -62,7 +66,7 @@ impl Store {
             closed.map_err(Into::into)
         });
         match started.await {
-            Ok(()) => Ok((Self(jobs), worker, directory_closed)),
+            Ok(()) => Ok((Self { jobs }, worker, directory_closed)),
             Err(error) => {
                 drop(directory_closed);
                 worker.await??;
@@ -78,22 +82,45 @@ impl Store {
         Self::submit(self.reserve().await?, work).await
     }
 
-    pub(in crate::maka_server) async fn host_transaction<T: Send + 'static>(
+    pub(in crate::maka_server) async fn execute_connection<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Connection, &Path) -> DbResult<T> + Send + 'static,
+    ) -> DbResult<T> {
+        let permit = self.reserve().await?;
+        let (reply, received) = oneshot::channel();
+        permit.send(Box::new(move |db, path| {
+            if reply.is_closed() {
+                return;
+            }
+            let _ = reply.send(work(db, path));
+        }));
+        received
+            .await
+            .map_err(|error| Error::Internal(error.into()))?
+    }
+
+    pub(in crate::maka_server) async fn host_transaction_with_policy<T: Send + 'static>(
         &self,
         directory: &directory::Store,
         token: TokenHash,
-        work: impl FnOnce(&Transaction<'_>, &RegisteredRootId) -> DbResult<T> + Send + 'static,
+        work: impl FnOnce(&Transaction<'_>, &RegisteredRootId, MirrorSyncPolicy) -> DbResult<T>
+        + Send
+        + 'static,
     ) -> DbResult<T> {
         // The one-slot queue keeps revocation's barrier behind any job authorized here.
         let permit = self.reserve().await?;
-        let root = directory
-            .transaction(move |db, _| directory::host_root(db, token))
+        let (root, policy) = directory
+            .transaction(move |db, _| {
+                let root = directory::host_root(db, token)?;
+                let policy = directory::storage::effective_host_policy(db, root.as_str())?;
+                Ok((root, policy))
+            })
             .await?;
-        Self::submit(permit, move |db| work(db, &root)).await
+        Self::submit(permit, move |db| work(db, &root, policy)).await
     }
 
     async fn reserve(&self) -> DbResult<mpsc::Permit<'_, Work>> {
-        self.0
+        self.jobs
             .reserve()
             .await
             .map_err(|_| Error::Internal("mirror worker stopped".into()))
@@ -104,7 +131,7 @@ impl Store {
         work: impl FnOnce(&Transaction<'_>) -> DbResult<T> + Send + 'static,
     ) -> DbResult<T> {
         let (reply, received) = oneshot::channel();
-        permit.send(Box::new(move |db| {
+        permit.send(Box::new(move |db, _| {
             if reply.is_closed() {
                 return;
             }
@@ -199,6 +226,7 @@ pub(in crate::maka_server) fn sync(
     db: &Connection,
     root: &RegisteredRootId,
     cursor: Option<Uuid>,
+    policy: MirrorSyncPolicy,
 ) -> DbResult<MirrorSync> {
     let root = root.as_str();
     let (current, mirror_enabled) = root_status(db, root)?;
@@ -219,6 +247,7 @@ pub(in crate::maka_server) fn sync(
         cursor: current,
         mirror_enabled,
         inventory,
+        policy: Some(policy),
     })
 }
 
@@ -226,6 +255,7 @@ pub(in crate::maka_server) fn apply_push(
     db: &Transaction<'_>,
     root: &RegisteredRootId,
     push: MirrorPush,
+    policy: &MirrorSyncPolicy,
 ) -> DbResult<MirrorPushed> {
     let root = root.as_str();
     let now = now_ms().map_err(Error::Internal)?;
@@ -271,7 +301,12 @@ pub(in crate::maka_server) fn apply_push(
              last_synced_at_ms=excluded.last_synced_at_ms, mirror_enabled=1",
         params![root, cursor.to_string(), now],
     )?;
-    apply_delta(db, root, *delta)?;
+    if policy.paused {
+        // Drop incoming mirror writes while paused on the server, while still advancing
+        // synced_cursor so older Hosts that ignore MirrorSync.policy do not retry-loop.
+        return Ok(MirrorPushed::Applied { cursor });
+    }
+    apply_delta(db, root, *delta, policy, now)?;
     Ok(MirrorPushed::Applied { cursor })
 }
 
@@ -287,8 +322,23 @@ fn advance_list_revision(db: &Connection, root: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn apply_delta(db: &Connection, root: &str, delta: MirrorDelta) -> DbResult<()> {
+fn session_exists(db: &Connection, root: &str, session: &str) -> DbResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mirror_sessions WHERE root_id=?1 AND session_id=?2)",
+        params![root, session],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
+fn apply_delta(
+    db: &Connection,
+    root: &str,
+    delta: MirrorDelta,
+    policy: &MirrorSyncPolicy,
+    now: u64,
+) -> DbResult<()> {
     let mut list_changed = false;
+    let has_filters = policy.has_filters();
     for session in delta.removed_session_ids {
         list_changed |= db
             .prepare_cached("DELETE FROM mirror_sessions WHERE root_id=?1 AND session_id=?2")?
@@ -326,6 +376,20 @@ fn apply_delta(db: &Connection, root: &str, delta: MirrorDelta) -> DbResult<()> 
             ])? != 0;
     }
     for session in delta.sessions {
+        let active = session.activity != MirrorActivity::Idle;
+        if !policy.permits_session(
+            &session.session_id,
+            session.archived,
+            active,
+            session.updated_at_ms,
+            now,
+        ) {
+            list_changed |= db
+                .prepare_cached("DELETE FROM mirror_sessions WHERE root_id=?1 AND session_id=?2")?
+                .execute(params![root, session.session_id])?
+                != 0;
+            continue;
+        }
         list_changed |= db.prepare_cached(
             "INSERT INTO mirror_sessions (root_id,session_id,project_id,title,kind,activity,archived,pending_approvals_count,updated_at_ms)
              VALUES (?1,?2,?3,?4,?5,?6,?7,0,?8)
@@ -338,37 +402,53 @@ fn apply_delta(db: &Connection, root: &str, delta: MirrorDelta) -> DbResult<()> 
             session.kind as u8, session.activity as u8, session.archived, session.updated_at_ms])? != 0;
     }
     if let Some(history) = delta.history {
-        require_session(db, root, &history.session_id)?;
-        let mut history_changed = false;
-        for MirrorMessagePart { message, offset } in history.messages {
-            history_changed |= db.prepare_cached(
-                "INSERT INTO mirror_messages (root_id,session_id,sequence,source_message_id,body_offset,role,body_text,created_at_ms)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-                 ON CONFLICT(root_id,session_id,sequence) DO UPDATE SET
-                     source_message_id=excluded.source_message_id,body_offset=excluded.body_offset,
-                     role=excluded.role,body_text=excluded.body_text,created_at_ms=excluded.created_at_ms
-                 WHERE source_message_id!=excluded.source_message_id OR body_offset!=excluded.body_offset
-                    OR body_text!=excluded.body_text OR role!=excluded.role
-                    OR created_at_ms IS NOT excluded.created_at_ms",
-            )?.execute(params![root, history.session_id, message.sequence, message.message_id, offset, message.role,
-                message.body_text, message.created_at_ms])? != 0;
-        }
-        if let Some(after) = history.truncate_after {
-            history_changed |= db.prepare_cached(
-                "DELETE FROM mirror_messages WHERE root_id=?1 AND session_id=?2 AND sequence>?3",
-            )?
-            .execute(params![root, history.session_id, after])? != 0;
-        }
-        if history_changed {
-            db.prepare_cached(
-                "UPDATE mirror_sessions SET history_revision=lower(hex(randomblob(16)))
-                 WHERE root_id=?1 AND session_id=?2",
-            )?
-            .execute(params![root, history.session_id])?;
+        let present = session_exists(db, root, &history.session_id)?;
+        if !present {
+            if !has_filters {
+                return Err(Error::Invalid("mirror session does not exist"));
+            }
+        } else {
+            let mut history_changed = false;
+            for MirrorMessagePart { message, offset } in history.messages {
+                history_changed |= db.prepare_cached(
+                    "INSERT INTO mirror_messages (root_id,session_id,sequence,source_message_id,body_offset,role,body_text,created_at_ms)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                     ON CONFLICT(root_id,session_id,sequence) DO UPDATE SET
+                         source_message_id=excluded.source_message_id,body_offset=excluded.body_offset,
+                         role=excluded.role,body_text=excluded.body_text,created_at_ms=excluded.created_at_ms
+                     WHERE source_message_id!=excluded.source_message_id OR body_offset!=excluded.body_offset
+                        OR body_text!=excluded.body_text OR role!=excluded.role
+                        OR created_at_ms IS NOT excluded.created_at_ms",
+                )?.execute(params![root, history.session_id, message.sequence, message.message_id, offset, message.role,
+                    message.body_text, message.created_at_ms])? != 0;
+            }
+            if let Some(after) = history.truncate_after {
+                history_changed |= db.prepare_cached(
+                    "DELETE FROM mirror_messages WHERE root_id=?1 AND session_id=?2 AND sequence>?3",
+                )?
+                .execute(params![root, history.session_id, after])?
+                    != 0;
+            }
+            if history_changed {
+                db.prepare_cached(
+                    "UPDATE mirror_sessions SET history_revision=lower(hex(randomblob(16)))
+                     WHERE root_id=?1 AND session_id=?2",
+                )?
+                .execute(params![root, history.session_id])?;
+            }
         }
     }
     if let Some(approvals) = delta.approvals {
-        require_session(db, root, &approvals.session_id)?;
+        let present = session_exists(db, root, &approvals.session_id)?;
+        if !present {
+            if !has_filters {
+                return Err(Error::Invalid("mirror session does not exist"));
+            }
+            if list_changed {
+                advance_list_revision(db, root)?;
+            }
+            return Ok(());
+        }
         db.prepare_cached("DELETE FROM mirror_approvals WHERE root_id=?1 AND session_id=?2")?
             .execute(params![root, approvals.session_id])?;
         for approval in approvals.entries {
@@ -390,17 +470,6 @@ fn apply_delta(db: &Connection, root: &str, delta: MirrorDelta) -> DbResult<()> 
     }
     if list_changed {
         advance_list_revision(db, root)?;
-    }
-    Ok(())
-}
-
-fn require_session(db: &Connection, root: &str, session: &str) -> DbResult<()> {
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mirror_sessions WHERE root_id=?1 AND session_id=?2)",
-        params![root, session],
-        |row| row.get::<_, bool>(0),
-    )? {
-        return Err(Error::Invalid("mirror session does not exist"));
     }
     Ok(())
 }

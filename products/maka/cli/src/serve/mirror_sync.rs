@@ -44,7 +44,7 @@ use maka_host_runtime::{
 };
 use maka_remote_transport::maka_server::{
     MakaServerClient, MirrorActivity, MirrorApproval, MirrorApprovals, MirrorDelta, MirrorProject,
-    MirrorPush, MirrorPushed, MirrorSession, MirrorSessionKind,
+    MirrorPush, MirrorPushed, MirrorSession, MirrorSessionKind, MirrorSyncPolicy,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -110,6 +110,7 @@ pub(super) async fn run(
         projects: BTreeMap::new(),
         sessions: BTreeMap::new(),
         settings: None,
+        server_policy: MirrorSyncPolicy::default(),
         project_refresh: Instant::now(),
         catalog_dirty: true,
         project_records: Vec::new(),
@@ -131,6 +132,10 @@ pub(super) async fn run(
                     if status {
                         publisher.disable().await?;
                     }
+                    source = None;
+                    return Ok(());
+                }
+                if publisher.server_policy.paused {
                     source = None;
                     return Ok(());
                 }
@@ -212,6 +217,8 @@ impl<'a> Source<'a> {
     async fn catalog(
         &self,
         settings: &Settings,
+        server_policy: &MirrorSyncPolicy,
+        now_ms: u64,
     ) -> Result<BTreeMap<String, CatalogSession>, HostError> {
         let scope = CatalogScope::IdPrefix(self.prefix.clone());
         let filter = Filter {
@@ -238,7 +245,16 @@ impl<'a> Source<'a> {
                 )?;
                 if settings.permits(&record.metadata.id, &configuration) {
                     let item = CatalogSession::new(record, configuration)?;
-                    sessions.insert(item.session.session_id.clone(), item);
+                    let active = item.session.activity != MirrorActivity::Idle;
+                    if server_policy.permits_session(
+                        &item.session.session_id,
+                        item.session.archived,
+                        active,
+                        item.session.updated_at_ms,
+                        now_ms,
+                    ) {
+                        sessions.insert(item.session.session_id.clone(), item);
+                    }
                 }
             }
             let Some(next) = page.next_cursor else {
@@ -324,6 +340,7 @@ struct Publisher<'a> {
     projects: BTreeMap<String, Option<MirrorProject>>,
     sessions: BTreeMap<String, Option<KnownSession>>,
     settings: Option<Settings>,
+    server_policy: MirrorSyncPolicy,
     project_refresh: Instant,
     catalog_dirty: bool,
     project_records: Vec<ProjectRecord>,
@@ -332,6 +349,11 @@ struct Publisher<'a> {
 impl Publisher<'_> {
     async fn reconcile(&mut self) -> Result<bool, HostError> {
         let status = self.client.mirror_sync(self.token, self.cursor).await?;
+        let next_policy = status.policy.unwrap_or_default();
+        if next_policy != self.server_policy {
+            self.server_policy = next_policy;
+            self.catalog_dirty = true;
+        }
         if let Some(inventory) = status.inventory {
             self.cursor = status.cursor;
             self.projects = inventory
@@ -411,7 +433,12 @@ impl Publisher<'_> {
                 .cloned()
                 .collect::<Vec<_>>();
             self.remove_sessions(&excluded).await?;
-            let current = source.catalog(&settings).await?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let current = source
+                .catalog(&settings, &self.server_policy, now_ms)
+                .await?;
             let removed: Vec<_> = self
                 .sessions
                 .keys()

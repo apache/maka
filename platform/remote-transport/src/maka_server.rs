@@ -370,6 +370,58 @@ impl MakaServer {
             });
             send
         });
+        {
+            // Periodically enforce server-side retention policy and reclaim large freelists.
+            let sweep_store = store.clone();
+            let sweep_stop = stop.clone();
+            tasks.spawn(async move {
+                const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+                const AUTO_COMPACT_MIN_BYTES: u64 = 4 * 1024 * 1024;
+                loop {
+                    tokio::select! {
+                        () = sweep_stop.cancelled() => return Ok(()),
+                        () = tokio::time::sleep(SWEEP_INTERVAL) => {}
+                    }
+                    let policy_and_now = sweep_store
+                        .transaction(|db, now| {
+                            Ok((directory::storage::get_global_policy(db)?, now))
+                        })
+                        .await;
+                    let Ok((policy, now)) = policy_and_now else {
+                        continue;
+                    };
+                    if policy.retention_days.is_none() && !policy.exclude_archived {
+                        continue;
+                    }
+                    let _ = sweep_store
+                        .mirror
+                        .execute_connection(move |db, path| {
+                            let (removed_sessions, _) = {
+                                let tx = db.transaction()?;
+                                let pruned = mirror::storage::prune_by_policy(
+                                    &tx,
+                                    policy.retention_days,
+                                    policy.exclude_archived,
+                                    now,
+                                )?;
+                                tx.commit()?;
+                                pruned
+                            };
+                            if removed_sessions > 0 {
+                                let (active, reclaimable) = mirror::storage::page_metrics(db)?;
+                                let total = active.saturating_add(reclaimable);
+                                if reclaimable >= AUTO_COMPACT_MIN_BYTES
+                                    && reclaimable.saturating_mul(4) >= total
+                                {
+                                    let _ = mirror::storage::compact(db, path)?;
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await;
+                }
+            });
+        }
         let api = api::Api {
             limits: options.limits,
             store,

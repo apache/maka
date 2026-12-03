@@ -81,8 +81,8 @@ async fn push(
     deadline(async {
         api.store
             .mirror
-            .host_transaction(&api.store, token, move |db, root| {
-                mirror::apply_push(db, root, push)
+            .host_transaction_with_policy(&api.store, token, move |db, root, policy| {
+                mirror::apply_push(db, root, push, &policy)
             })
             .await
             .map(Json)
@@ -103,8 +103,8 @@ async fn sync(
     deadline(async {
         api.store
             .mirror
-            .host_transaction(&api.store, token, move |db, root| {
-                mirror::sync(db, root, cursor)
+            .host_transaction_with_policy(&api.store, token, move |db, root, policy| {
+                mirror::sync(db, root, cursor, policy)
             })
             .await
             .map(Json)

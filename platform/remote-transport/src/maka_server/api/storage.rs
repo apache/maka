@@ -1,0 +1,631 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::*;
+use crate::maka_server::{directory, mirror};
+use axum::{
+    extract::{Path, RawQuery},
+    routing::{delete, get, post, put},
+};
+use std::{collections::BTreeSet, future::Future};
+
+async fn deadline<T>(operation: impl Future<Output = ApiResult<T>>) -> ApiResult<T> {
+    tokio::time::timeout(Duration::from_secs(15), operation)
+        .await
+        .map_err(|_| Error::Unavailable("storage operation deadline exceeded"))?
+}
+
+async fn compact_deadline<T>(operation: impl Future<Output = ApiResult<T>>) -> ApiResult<T> {
+    tokio::time::timeout(Duration::from_secs(60), operation)
+        .await
+        .map_err(|_| Error::Unavailable("storage compaction deadline exceeded"))?
+}
+
+pub(super) fn router() -> Router<Api> {
+    Router::new()
+        .route("/api/v1/storage", get(overview))
+        .route("/api/v1/storage/policy/preview", post(preview_policy))
+        .route("/api/v1/storage/policy", put(update_policy))
+        .route("/api/v1/storage/hosts/{root_id}/pause", post(pause_host))
+        .route("/api/v1/storage/hosts/{root_id}", delete(delete_host))
+        .route("/api/v1/storage/prune-orphans", post(prune_orphans))
+        .route("/api/v1/storage/sessions/exclude", post(exclude_session))
+        .route("/api/v1/storage/sessions/restore", post(restore_session))
+        .route("/api/v1/storage/compact", post(compact))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+}
+
+async fn overview(State(api): State<Api>, headers: HeaderMap) -> ApiResult<Json<StorageOverview>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    deadline(async move {
+        let dir_path = api.store.db_path().to_owned();
+        let dir_snap = api
+            .store
+            .transaction(move |db, now| {
+                let db_bytes = mirror::storage::db_file_size(&dir_path);
+                directory::storage::snapshot(db, token, now, db_bytes)
+            })
+            .await?;
+        let mirror_stats = api
+            .store
+            .mirror
+            .execute_connection(|db, path| mirror::storage::inspect(db, path))
+            .await?;
+
+        let mut all_root_ids = BTreeSet::new();
+        for id in dir_snap.hosts.keys() {
+            all_root_ids.insert(id.clone());
+        }
+        for id in mirror_stats.roots.keys() {
+            all_root_ids.insert(id.clone());
+        }
+
+        let mut total_sessions = 0u64;
+        let mut archived_sessions = 0u64;
+        let mut total_messages = 0u64;
+        let mut total_content_bytes = 0u64;
+        let mut orphan_host_count = 0u64;
+        let mut orphan_sessions = 0u64;
+        let mut orphan_content_bytes = 0u64;
+        let mut hosts = Vec::with_capacity(all_root_ids.len());
+
+        for root_id in all_root_ids {
+            let dir_info = dir_snap.hosts.get(&root_id);
+            let m_info = mirror_stats.roots.get(&root_id);
+
+            let (display_name, status, mirror_paused) = match dir_info {
+                Some(info) if info.revoked => (
+                    info.display_name.clone(),
+                    StorageHostStatus::Revoked,
+                    info.mirror_paused,
+                ),
+                Some(info) if info.online => (
+                    info.display_name.clone(),
+                    StorageHostStatus::Online,
+                    info.mirror_paused,
+                ),
+                Some(info) => (
+                    info.display_name.clone(),
+                    StorageHostStatus::Offline,
+                    info.mirror_paused,
+                ),
+                None => (
+                    root_id.chars().take(12).collect::<String>(),
+                    StorageHostStatus::Orphan,
+                    false,
+                ),
+            };
+
+            let session_count = m_info.map_or(0, |m| m.session_count);
+            let archived_count = m_info.map_or(0, |m| m.archived_session_count);
+            let message_count = m_info.map_or(0, |m| m.message_count);
+            let content_bytes = m_info.map_or(0, |m| m.content_bytes);
+            let last_synced_at_ms = m_info.and_then(|m| m.last_synced_at_ms);
+
+            // Skip revoked hosts that already have zero residual mirror rows so the table stays clean.
+            if status == StorageHostStatus::Revoked && m_info.is_none() {
+                continue;
+            }
+
+            let mirror_state = if mirror_paused {
+                StorageHostMirrorState::Paused
+            } else {
+                match m_info {
+                    Some(m) if !m.mirror_enabled => StorageHostMirrorState::HostDisabled,
+                    Some(_) => StorageHostMirrorState::Active,
+                    None => StorageHostMirrorState::Empty,
+                }
+            };
+
+            total_sessions = total_sessions.saturating_add(session_count);
+            archived_sessions = archived_sessions.saturating_add(archived_count);
+            total_messages = total_messages.saturating_add(message_count);
+            total_content_bytes = total_content_bytes.saturating_add(content_bytes);
+
+            if matches!(
+                status,
+                StorageHostStatus::Revoked | StorageHostStatus::Orphan
+            ) {
+                orphan_host_count = orphan_host_count.saturating_add(1);
+                orphan_sessions = orphan_sessions.saturating_add(session_count);
+                orphan_content_bytes = orphan_content_bytes.saturating_add(content_bytes);
+            }
+
+            hosts.push(HostStorageSummary {
+                root_id,
+                display_name,
+                status,
+                mirror_state,
+                mirror_paused,
+                session_count,
+                archived_session_count: archived_count,
+                message_count,
+                content_bytes,
+                last_synced_at_ms,
+            });
+        }
+
+        // Sort heaviest storage consumers first, then by display name for deterministic layout.
+        hosts.sort_by(|a, b| {
+            b.content_bytes
+                .cmp(&a.content_bytes)
+                .then_with(|| b.session_count.cmp(&a.session_count))
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+
+        let host_label = |root_id: &str| -> String {
+            dir_snap
+                .hosts
+                .get(root_id)
+                .map(|h| h.display_name.clone())
+                .unwrap_or_else(|| root_id.chars().take(12).collect())
+        };
+
+        let largest_sessions = mirror_stats
+            .largest_sessions
+            .into_iter()
+            .map(|s| {
+                let host_display_name = host_label(&s.root_id);
+                LargeSessionSummary {
+                    root_id: s.root_id,
+                    host_display_name,
+                    session_id: s.session_id,
+                    title: s.title,
+                    kind: s.kind,
+                    archived: s.archived,
+                    active: s.active,
+                    message_count: s.message_count,
+                    content_bytes: s.content_bytes,
+                    updated_at_ms: s.updated_at_ms,
+                }
+            })
+            .collect();
+
+        let excluded_sessions = dir_snap
+            .excluded_sessions
+            .into_iter()
+            .map(|entry| {
+                let host_display_name = host_label(&entry.root_id);
+                ExcludedSessionEntry {
+                    root_id: entry.root_id,
+                    host_display_name,
+                    session_id: entry.session_id,
+                    title: entry.title,
+                    excluded_at_ms: entry.excluded_at_ms,
+                }
+            })
+            .collect();
+
+        Ok(Json(StorageOverview {
+            mirror_db_bytes: mirror_stats.mirror_db_bytes,
+            mirror_active_bytes: mirror_stats.mirror_active_bytes,
+            mirror_reclaimable_bytes: mirror_stats.mirror_reclaimable_bytes,
+            directory_db_bytes: dir_snap.directory_db_bytes,
+            total_sessions,
+            archived_sessions,
+            total_messages,
+            total_content_bytes,
+            orphan_host_count,
+            orphan_sessions,
+            orphan_content_bytes,
+            policy: dir_snap.policy,
+            hosts,
+            largest_sessions,
+            excluded_sessions,
+        }))
+    })
+    .await
+}
+
+async fn preview_policy(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<StoragePolicyPreviewRequest>,
+) -> ApiResult<Json<StoragePolicyPreview>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    deadline(async move {
+        let now = api
+            .store
+            .transaction(move |db, now| {
+                directory::storage::require_admin(db, token)?;
+                directory::storage::validate_retention_days(request.retention_days)?;
+                Ok(now)
+            })
+            .await?;
+        let preview = api
+            .store
+            .mirror
+            .transaction(move |db| {
+                mirror::storage::preview_policy(
+                    db,
+                    request.retention_days,
+                    request.exclude_archived,
+                    now,
+                )
+            })
+            .await?;
+        Ok(Json(preview))
+    })
+    .await
+}
+
+async fn update_policy(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<StoragePolicyUpdateRequest>,
+) -> ApiResult<Json<StorageActionResult>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    compact_deadline(async move {
+        let now = api
+            .store
+            .transaction(move |db, now| {
+                directory::storage::set_global_policy(
+                    db,
+                    token,
+                    request.retention_days,
+                    request.exclude_archived,
+                    now,
+                )?;
+                Ok(now)
+            })
+            .await?;
+        let result = api
+            .store
+            .mirror
+            .execute_connection(move |db, path| {
+                let bytes_before = mirror::storage::db_file_size(path);
+                let (removed_sessions, removed_messages) = {
+                    let tx = db.transaction()?;
+                    let pruned = mirror::storage::prune_by_policy(
+                        &tx,
+                        request.retention_days,
+                        request.exclude_archived,
+                        now,
+                    )?;
+                    tx.commit()?;
+                    pruned
+                };
+                let bytes_after = if request.compact && removed_sessions > 0 {
+                    mirror::storage::compact(db, path)?.1
+                } else {
+                    mirror::storage::db_file_size(path)
+                };
+                Ok(StorageActionResult {
+                    removed_roots: 0,
+                    removed_sessions,
+                    removed_messages,
+                    bytes_before,
+                    bytes_after,
+                    reclaimed_bytes: bytes_before.saturating_sub(bytes_after),
+                })
+            })
+            .await?;
+        Ok(Json(result))
+    })
+    .await
+}
+
+async fn pause_host(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(root_id): Path<String>,
+    TimedJson(request): TimedJson<HostMirrorPauseRequest>,
+) -> ApiResult<Json<StorageActionResult>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    let root_id: RegisteredRootId = root_id
+        .parse()
+        .map_err(|_| Error::Invalid("invalid root id"))?;
+    compact_deadline(async move {
+        let root_for_dir = root_id.clone();
+        api.store
+            .transaction(move |db, now| {
+                directory::storage::set_host_paused(
+                    db,
+                    token,
+                    root_for_dir.as_str(),
+                    request.paused,
+                    now,
+                )
+            })
+            .await?;
+        let result = api
+            .store
+            .mirror
+            .execute_connection(move |db, path| {
+                let bytes_before = mirror::storage::db_file_size(path);
+                if !(request.paused && request.purge_existing) {
+                    return Ok(StorageActionResult {
+                        bytes_before,
+                        bytes_after: bytes_before,
+                        ..Default::default()
+                    });
+                }
+                let (removed_roots, removed_sessions, removed_messages) = {
+                    let tx = db.transaction()?;
+                    let purged = mirror::storage::purge_root(&tx, root_id.as_str())?;
+                    tx.commit()?;
+                    purged
+                };
+                let bytes_after = if request.compact && (removed_roots > 0 || removed_sessions > 0)
+                {
+                    mirror::storage::compact(db, path)?.1
+                } else {
+                    mirror::storage::db_file_size(path)
+                };
+                Ok(StorageActionResult {
+                    removed_roots,
+                    removed_sessions,
+                    removed_messages,
+                    bytes_before,
+                    bytes_after,
+                    reclaimed_bytes: bytes_before.saturating_sub(bytes_after),
+                })
+            })
+            .await?;
+        Ok(Json(result))
+    })
+    .await
+}
+
+async fn delete_host(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(root_id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> ApiResult<Json<StorageActionResult>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    let root_id: RegisteredRootId = root_id
+        .parse()
+        .map_err(|_| Error::Invalid("invalid root id"))?;
+    let compact = query
+        .as_deref()
+        .and_then(|raw| {
+            url::form_urlencoded::parse(raw.as_bytes())
+                .find(|(k, _)| k == "compact")
+                .map(|(_, v)| v != "false" && v != "0")
+        })
+        .unwrap_or(true);
+    compact_deadline(async move {
+        let root_for_dir = root_id.clone();
+        api.store
+            .transaction(move |db, _| {
+                directory::storage::verify_host_deletable(db, token, root_for_dir.as_str())?;
+                Ok(())
+            })
+            .await?;
+        let result = api
+            .store
+            .mirror
+            .execute_connection(move |db, path| {
+                let bytes_before = mirror::storage::db_file_size(path);
+                let (removed_roots, removed_sessions, removed_messages) = {
+                    let tx = db.transaction()?;
+                    let purged = mirror::storage::purge_root(&tx, root_id.as_str())?;
+                    tx.commit()?;
+                    purged
+                };
+                let bytes_after = if compact && (removed_roots > 0 || removed_sessions > 0) {
+                    mirror::storage::compact(db, path)?.1
+                } else {
+                    mirror::storage::db_file_size(path)
+                };
+                Ok(StorageActionResult {
+                    removed_roots,
+                    removed_sessions,
+                    removed_messages,
+                    bytes_before,
+                    bytes_after,
+                    reclaimed_bytes: bytes_before.saturating_sub(bytes_after),
+                })
+            })
+            .await?;
+        Ok(Json(result))
+    })
+    .await
+}
+
+async fn prune_orphans(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<PruneOrphansRequest>,
+) -> ApiResult<Json<StorageActionResult>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    compact_deadline(async move {
+        let active_roots = api
+            .store
+            .transaction(move |db, _| directory::storage::active_root_ids(db, token))
+            .await?;
+        let (result, deleted_roots) = api
+            .store
+            .mirror
+            .execute_connection(move |db, path| {
+                let bytes_before = mirror::storage::db_file_size(path);
+                let (removed_roots, removed_sessions, removed_messages, orphans) = {
+                    let tx = db.transaction()?;
+                    let purged = mirror::storage::purge_orphan_roots(&tx, &active_roots)?;
+                    tx.commit()?;
+                    purged
+                };
+                let bytes_after = if request.compact && (removed_roots > 0 || removed_sessions > 0)
+                {
+                    mirror::storage::compact(db, path)?.1
+                } else {
+                    mirror::storage::db_file_size(path)
+                };
+                Ok((
+                    StorageActionResult {
+                        removed_roots,
+                        removed_sessions,
+                        removed_messages,
+                        bytes_before,
+                        bytes_after,
+                        reclaimed_bytes: bytes_before.saturating_sub(bytes_after),
+                    },
+                    orphans,
+                ))
+            })
+            .await?;
+        if !deleted_roots.is_empty() {
+            api.store
+                .transaction(move |db, _| {
+                    for root in deleted_roots {
+                        directory::storage::clear_host_policy_and_exclusions(db, &root)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(Json(result))
+    })
+    .await
+}
+
+async fn exclude_session(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<ExcludeSessionRequest>,
+) -> ApiResult<Json<StorageActionResult>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    if request.session_id.trim().is_empty() {
+        return Err(Error::Invalid("session id must not be empty"));
+    }
+    compact_deadline(async move {
+        // Record exclusion BEFORE deleting from mirror so any concurrent Host push immediately respects it.
+        let root_for_dir = request.root_id.clone();
+        let session_for_dir = request.session_id.clone();
+        api.store
+            .transaction(move |db, now| {
+                directory::storage::exclude_session(
+                    db,
+                    token,
+                    root_for_dir.as_str(),
+                    &session_for_dir,
+                    "",
+                    now,
+                )
+            })
+            .await?;
+        let root_for_mirror = request.root_id.clone();
+        let session_for_mirror = request.session_id.clone();
+        let (result, captured_title) = api
+            .store
+            .mirror
+            .execute_connection(move |db, path| {
+                let bytes_before = mirror::storage::db_file_size(path);
+                let (removed_sessions, removed_messages, title) = {
+                    let tx = db.transaction()?;
+                    let deleted = mirror::storage::delete_session(
+                        &tx,
+                        root_for_mirror.as_str(),
+                        &session_for_mirror,
+                    )?;
+                    tx.commit()?;
+                    deleted
+                };
+                let bytes_after = if request.compact && removed_sessions > 0 {
+                    mirror::storage::compact(db, path)?.1
+                } else {
+                    mirror::storage::db_file_size(path)
+                };
+                Ok((
+                    StorageActionResult {
+                        removed_roots: 0,
+                        removed_sessions,
+                        removed_messages,
+                        bytes_before,
+                        bytes_after,
+                        reclaimed_bytes: bytes_before.saturating_sub(bytes_after),
+                    },
+                    title,
+                ))
+            })
+            .await?;
+        // Backfill captured title into the exclusion entry so users can identify it if they restore later.
+        if let Some(title) = captured_title
+            && !title.is_empty()
+        {
+            let root_for_title = request.root_id;
+            let session_for_title = request.session_id;
+            let _ = api
+                .store
+                .transaction(move |db, now| {
+                    directory::storage::exclude_session(
+                        db,
+                        token,
+                        root_for_title.as_str(),
+                        &session_for_title,
+                        &title,
+                        now,
+                    )
+                })
+                .await;
+        }
+        Ok(Json(result))
+    })
+    .await
+}
+
+async fn restore_session(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<RestoreSessionRequest>,
+) -> ApiResult<Json<RestoreSessionResponse>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    deadline(async move {
+        let restored = api
+            .store
+            .transaction(move |db, _| {
+                directory::storage::restore_session(
+                    db,
+                    token,
+                    request.root_id.as_str(),
+                    &request.session_id,
+                )
+            })
+            .await?;
+        Ok(Json(RestoreSessionResponse { restored }))
+    })
+    .await
+}
+
+async fn compact(
+    State(api): State<Api>,
+    headers: HeaderMap,
+) -> ApiResult<Json<StorageActionResult>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    compact_deadline(async move {
+        api.store
+            .transaction(move |db, _| directory::storage::require_admin(db, token))
+            .await?;
+        let (bytes_before, bytes_after) = api
+            .store
+            .mirror
+            .execute_connection(mirror::storage::compact)
+            .await?;
+        Ok(Json(StorageActionResult {
+            removed_roots: 0,
+            removed_sessions: 0,
+            removed_messages: 0,
+            bytes_before,
+            bytes_after,
+            reclaimed_bytes: bytes_before.saturating_sub(bytes_after),
+        }))
+    })
+    .await
+}

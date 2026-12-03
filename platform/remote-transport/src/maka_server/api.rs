@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 
 mod config;
 mod mirror;
+mod storage;
 pub(super) mod web;
 
 #[derive(Clone)]
@@ -137,7 +138,8 @@ pub(super) fn router(api: Api, https: bool, web_ui: Option<&'static [WebAsset]>)
         .route("/api/v1/hosts/offline", post(offline))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .merge(mirror::router())
-        .merge(config::router());
+        .merge(config::router())
+        .merge(storage::router());
     let mount_web = https || web_ui.is_some();
     match api.web.as_ref().filter(|_| mount_web) {
         Some(gateway) => web::router(router, gateway.clone(), web_ui).with_state(api),
@@ -274,6 +276,8 @@ async fn revoke_host(
 ) -> ApiResult<Json<Revoked>> {
     let token = TokenHash::new(bearer(&headers)?);
     let web = api.web;
+    let purge_mirror = request.purge_mirror;
+    let root_for_mirror = request.root_id.clone();
     let revoked = api
         .store
         .transaction(move |db, now| {
@@ -282,11 +286,32 @@ async fn revoke_host(
             if let Some(gateway) = web {
                 gateway.disconnect_host(&root);
             }
+            if purge_mirror {
+                directory::storage::clear_host_policy_and_exclusions(db, root.as_str())?;
+            }
             Ok(revoked)
         })
         .await?;
-    // Finish any previously admitted mirror write before acknowledging revocation.
-    api.store.mirror.transaction(|_| Ok(())).await?;
+    // Finish any previously admitted mirror write before acknowledging revocation,
+    // and purge the revoked host's mirror rows if requested.
+    api.store
+        .mirror
+        .execute_connection(move |db, path| {
+            if !purge_mirror {
+                return Ok(());
+            }
+            let (removed_roots, removed_sessions, _) = {
+                let tx = db.transaction()?;
+                let purged = super::mirror::storage::purge_root(&tx, root_for_mirror.as_str())?;
+                tx.commit()?;
+                purged
+            };
+            if removed_roots > 0 || removed_sessions > 0 {
+                let _ = super::mirror::storage::compact(db, path)?;
+            }
+            Ok(())
+        })
+        .await?;
     Ok(Json(revoked))
 }
 

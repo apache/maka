@@ -79,6 +79,80 @@ export type WebTicket =
       mirrorPath: string;
     };
 
+export interface StoragePolicy {
+  retentionDays: number | null;
+  excludeArchived: boolean;
+  updatedAtMs: number | null;
+}
+
+export interface StoragePolicyPreview {
+  matchingSessions: number;
+  matchingMessages: number;
+  estimatedContentBytes: number;
+  protectedActiveSessions: number;
+}
+
+export interface HostStorageSummary {
+  rootId: string;
+  displayName: string;
+  status: 'online' | 'offline' | 'revoked' | 'orphan';
+  mirrorState: 'active' | 'paused' | 'hostDisabled' | 'empty';
+  mirrorPaused: boolean;
+  sessionCount: number;
+  archivedSessionCount: number;
+  messageCount: number;
+  contentBytes: number;
+  lastSyncedAtMs: number | null;
+}
+
+export interface LargeSessionSummary {
+  rootId: string;
+  hostDisplayName: string;
+  sessionId: string;
+  title: string;
+  kind: 'agent' | 'room';
+  archived: boolean;
+  active: boolean;
+  messageCount: number;
+  contentBytes: number;
+  updatedAtMs: number;
+}
+
+export interface ExcludedSessionEntry {
+  rootId: string;
+  hostDisplayName: string;
+  sessionId: string;
+  title: string;
+  excludedAtMs: number;
+}
+
+export interface StorageOverview {
+  mirrorDbBytes: number;
+  mirrorActiveBytes: number;
+  mirrorReclaimableBytes: number;
+  directoryDbBytes: number;
+  totalSessions: number;
+  archivedSessions: number;
+  totalMessages: number;
+  totalContentBytes: number;
+  orphanHostCount: number;
+  orphanSessions: number;
+  orphanContentBytes: number;
+  policy: StoragePolicy;
+  hosts: HostStorageSummary[];
+  largestSessions: LargeSessionSummary[];
+  excludedSessions: ExcludedSessionEntry[];
+}
+
+export interface StorageActionResult {
+  removedRoots: number;
+  removedSessions: number;
+  removedMessages: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  reclaimedBytes: number;
+}
+
 export interface SharedConfigSnapshot {
   revision: number;
   config: {
@@ -159,10 +233,86 @@ export class MakaServerApi {
     });
   }
 
-  revokeHost(rootId: string): Promise<{ revoked: boolean }> {
+  revokeHost(rootId: string, purgeMirror = false): Promise<{ revoked: boolean }> {
     return this.request('/api/v1/hosts/revoke', {
       method: 'POST',
-      body: JSON.stringify({ rootId }),
+      body: JSON.stringify({ rootId, purgeMirror }),
+    });
+  }
+
+  storageOverview(): Promise<StorageOverview> {
+    return this.request<StorageOverview>('/api/v1/storage');
+  }
+
+  storagePolicyPreview(input: {
+    retentionDays: number | null;
+    excludeArchived: boolean;
+  }): Promise<StoragePolicyPreview> {
+    return this.request<StoragePolicyPreview>('/api/v1/storage/policy/preview', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  storageUpdatePolicy(input: {
+    retentionDays: number | null;
+    excludeArchived: boolean;
+    compact?: boolean;
+  }): Promise<StorageActionResult> {
+    return this.request<StorageActionResult>('/api/v1/storage/policy', {
+      method: 'PUT',
+      body: JSON.stringify({ compact: true, ...input }),
+    });
+  }
+
+  storageSetHostPause(
+    rootId: string,
+    input: { paused: boolean; purgeExisting?: boolean; compact?: boolean },
+  ): Promise<StorageActionResult> {
+    return this.request<StorageActionResult>(
+      `/api/v1/storage/hosts/${encodeURIComponent(rootId)}/pause`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  storageDeleteHost(rootId: string, compact = true): Promise<StorageActionResult> {
+    return this.request<StorageActionResult>(
+      `/api/v1/storage/hosts/${encodeURIComponent(rootId)}?compact=${compact ? 'true' : 'false'}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  storagePruneOrphans(compact = true): Promise<StorageActionResult> {
+    return this.request<StorageActionResult>('/api/v1/storage/prune-orphans', {
+      method: 'POST',
+      body: JSON.stringify({ compact }),
+    });
+  }
+
+  storageExcludeSession(
+    rootId: string,
+    sessionId: string,
+    compact = true,
+  ): Promise<StorageActionResult> {
+    return this.request<StorageActionResult>('/api/v1/storage/sessions/exclude', {
+      method: 'POST',
+      body: JSON.stringify({ rootId, sessionId, compact }),
+    });
+  }
+
+  storageRestoreSession(rootId: string, sessionId: string): Promise<{ restored: boolean }> {
+    return this.request<{ restored: boolean }>('/api/v1/storage/sessions/restore', {
+      method: 'POST',
+      body: JSON.stringify({ rootId, sessionId }),
+    });
+  }
+
+  storageCompact(): Promise<StorageActionResult> {
+    return this.request<StorageActionResult>('/api/v1/storage/compact', {
+      method: 'POST',
     });
   }
 

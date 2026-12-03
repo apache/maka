@@ -272,7 +272,7 @@ pub(super) async fn supervise(
     };
     loop {
         enum LoopEvent {
-            Command(RemoteAccessCommand),
+            Command(Box<RemoteAccessCommand>),
             OverrideExited(Result<Result<(), HostError>, tokio::task::JoinError>),
             BuiltinExited(Result<Result<(), HostError>, tokio::task::JoinError>),
         }
@@ -292,11 +292,13 @@ pub(super) async fn supervise(
                 }
             } => event,
             command = commands.recv() => {
-                LoopEvent::Command(command.expect("Host owns the remote access command sender"))
+                LoopEvent::Command(Box::new(
+                    command.expect("Host owns the remote access command sender"),
+                ))
             }
         };
         let command = match event {
-            LoopEvent::Command(command) => command,
+            LoopEvent::Command(command) => *command,
             LoopEvent::OverrideExited(result) => {
                 host.remote_access_reset(false, false);
                 return result?;

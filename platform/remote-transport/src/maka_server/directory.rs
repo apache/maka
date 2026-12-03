@@ -51,9 +51,15 @@ const MIGRATIONS: &[Migration] = &[
         "create shared configuration",
         include_str!("../../migrations/0002_shared_config.sql"),
     ),
+    Migration::sql(
+        3,
+        "create mirror storage policy",
+        include_str!("../../migrations/0003_mirror_storage_policy.sql"),
+    ),
 ];
 
 pub(super) mod config;
+pub(super) mod storage;
 pub(super) mod web;
 
 type TransactionWork = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -62,6 +68,7 @@ type TransactionWork = Box<dyn FnOnce(&mut Connection) + Send>;
 pub(super) struct Store {
     jobs: mpsc::Sender<TransactionWork>,
     pub(super) mirror: mirror::Store,
+    db_path: std::sync::Arc<std::path::PathBuf>,
 }
 
 #[derive(Debug)]
@@ -159,6 +166,7 @@ impl Store {
     ) -> Result<(Self, JoinHandle<Result<()>>, Option<String>)> {
         let (mirror, mirror_worker, directory_closed) = mirror::Store::open(state_dir).await?;
         let directory = state_dir.to_owned();
+        let db_path = std::sync::Arc::new(state_dir.join("server.sqlite"));
         let (jobs, mut work) = mpsc::channel::<TransactionWork>(1);
         let (ready, started) = oneshot::channel();
         let worker = tokio::task::spawn_blocking(move || {
@@ -204,7 +212,19 @@ impl Store {
                 return Err(error.into());
             }
         };
-        Ok((Self { jobs, mirror }, worker, token))
+        Ok((
+            Self {
+                jobs,
+                mirror,
+                db_path,
+            },
+            worker,
+            token,
+        ))
+    }
+
+    pub(super) fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     pub(super) async fn transaction<T: Send + 'static>(

@@ -97,6 +97,7 @@ export function FleetView(props: {
   const [issued, setIssued] = useState<IssuedInvite | null>(null);
 
   const [revokeTarget, setRevokeTarget] = useState<RevokeTarget | null>(null);
+  const [revokePurgeMirror, setRevokePurgeMirror] = useState(false);
   const [revokeBusy, setRevokeBusy] = useState(false);
   const [revokeError, setRevokeError] = useState('');
 
@@ -136,11 +137,12 @@ export function FleetView(props: {
     setRevokeError('');
     try {
       if (revokeTarget.kind === 'host') {
-        await props.api.revokeHost(revokeTarget.id);
+        await props.api.revokeHost(revokeTarget.id, revokePurgeMirror);
       } else {
         await props.api.revokeDevice(revokeTarget.id);
       }
       setRevokeTarget(null);
+      setRevokePurgeMirror(false);
       props.onToast(props.tr('Revoked'));
       await props.onRefreshDirectory();
     } catch (cause) {
@@ -486,7 +488,10 @@ export function FleetView(props: {
       <ModalDialog
         open={Boolean(revokeTarget)}
         onOpenChange={(open) => {
-          if (!open) setRevokeTarget(null);
+          if (!open) {
+            setRevokeTarget(null);
+            setRevokePurgeMirror(false);
+          }
         }}
         title={revokeTarget ? props.tr('Revoke {name}?', { name: revokeTarget.name }) : ''}
         closeLabel={props.tr('Close')}
@@ -495,6 +500,26 @@ export function FleetView(props: {
           <p className="text-[13px] text-secondary">
             {props.tr('Active connections will be disconnected immediately.')}
           </p>
+          {revokeTarget?.kind === 'host' && (
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg bg-card px-3 py-2.5 text-[13px] text-secondary">
+              <input
+                type="checkbox"
+                checked={revokePurgeMirror}
+                onChange={(e) => setRevokePurgeMirror(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded accent-accent"
+              />
+              <span className="space-y-0.5">
+                <span className="block font-medium text-ink">
+                  {props.tr('Also delete mirrored history on this server')}
+                </span>
+                <span className="block text-xs text-muted">
+                  {props.tr(
+                    'Frees server disk space immediately. Local conversations on that computer are unaffected.',
+                  )}
+                </span>
+              </span>
+            </label>
+          )}
           {revokeError && (
             <div role="alert" className="rounded-lg bg-surface px-3 py-2 text-[13px] text-danger">
               {revokeError}

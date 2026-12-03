@@ -357,6 +357,10 @@
       "platform/remote-transport/migrations/0002_shared_config.sql": {
         "version": 2,
         "sha384": "8c9de59b2b5424d96874f402a578978628d475a00fa43d2ab91b48d798b4a62697a5fc7082d11578ae6e6b574b0ea301"
+      },
+      "platform/remote-transport/migrations/0003_mirror_storage_policy.sql": {
+        "version": 3,
+        "sha384": "ee901e6151ca734304bfc1ab1d7733b0c00f97c7faf3bba848c2e14a5cd0136bd0a42aca27459e59f35f9be5486b06c8"
       }
     }
   }

@@ -276,6 +276,7 @@ pub(crate) async fn enroll_builtin_local(
     server_url: &str,
     trust: ServerTrust,
     allow_insecure_http: bool,
+    no_mirror: bool,
 ) -> Result<Membership, HostError> {
     let root_id: RegisteredRootId = owner.root_id().parse()?;
     let peer_id = identity.public_key().to_string();
@@ -285,6 +286,7 @@ pub(crate) async fn enroll_builtin_local(
     let mut membership =
         Membership::from_enrollment(root_id, peer_id.try_into()?, server_url, trust, joined);
     membership.allow_insecure_http = allow_insecure_http;
+    membership.no_mirror = no_mirror;
     membership.ephemeral = true;
     membership.relays()?;
     Ok(membership)

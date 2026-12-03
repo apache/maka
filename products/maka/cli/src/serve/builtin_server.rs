@@ -109,6 +109,43 @@ where
     Ok(())
 }
 
+fn clean_opt(slot: &mut Option<String>) {
+    if let Some(value) = slot.as_mut() {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            *slot = None;
+        } else {
+            *value = trimmed.to_owned();
+        }
+    }
+}
+
+fn effective_bind_ip(config: &BuiltinServerConfig) -> Result<IpAddr, String> {
+    match config.bind_mode {
+        BuiltinServerBindMode::LocalOnly => Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        BuiltinServerBindMode::Network => Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        BuiltinServerBindMode::Custom => {
+            let raw = config
+                .bind_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Custom bind mode requires a valid IP address".to_owned())?;
+            raw.parse::<IpAddr>()
+                .map_err(|_| format!("Invalid bind IP address: {raw}"))
+        }
+    }
+}
+
+fn uses_https(config: &BuiltinServerConfig, bind_ip: IpAddr) -> bool {
+    let has_custom_tls = config.tls_cert_path.is_some() || config.tls_key_path.is_some();
+    if bind_ip.is_loopback() {
+        has_custom_tls && !config.allow_insecure_http
+    } else {
+        !config.allow_insecure_http
+    }
+}
+
 pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), String> {
     if config.api_port == 0 || config.relay_port == 0 {
         return Err("API and relay ports must be between 1 and 65535".into());
@@ -116,22 +153,102 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
     if config.api_port == config.relay_port {
         return Err("API and relay ports must be different".into());
     }
-    if let Some(host) = config.advertise_host.as_mut() {
-        let trimmed = host.trim();
+    clean_opt(&mut config.bind_ip);
+    if config.bind_mode != BuiltinServerBindMode::Custom {
+        config.bind_ip = None;
+    }
+    let bind_ip = effective_bind_ip(config)?;
+
+    clean_opt(&mut config.advertise_host);
+    if let Some(host) = &config.advertise_host
+        && (host.contains("://") || host.contains('/') || host.chars().any(char::is_whitespace))
+    {
+        return Err(
+            "Advertise host must be a bare hostname or IP address without a scheme or port".into(),
+        );
+    }
+
+    clean_opt(&mut config.tls_cert_path);
+    clean_opt(&mut config.tls_key_path);
+    if config.tls_cert_path.is_some() != config.tls_key_path.is_some() {
+        return Err("Custom TLS requires both a certificate path and a private key path".into());
+    }
+    if config.allow_insecure_http && config.tls_cert_path.is_some() {
+        return Err("Plain HTTP cannot be combined with a custom TLS certificate".into());
+    }
+
+    let mut clean_sans = Vec::with_capacity(config.tls_sans.len());
+    for raw in &config.tls_sans {
+        let trimmed = raw.trim();
         if trimmed.is_empty() {
-            config.advertise_host = None;
-        } else if trimmed.contains("://")
+            continue;
+        }
+        if trimmed.contains("://")
             || trimmed.contains('/')
             || trimmed.chars().any(char::is_whitespace)
         {
-            return Err(
-                "Advertise host must be a bare hostname or IP address without a scheme or port"
-                    .into(),
-            );
-        } else {
-            *host = trimmed.to_owned();
+            return Err(format!(
+                "Invalid TLS SAN entry '{trimmed}': use a bare hostname or IP address"
+            ));
+        }
+        if !clean_sans.iter().any(|existing| existing == trimmed) {
+            clean_sans.push(trimmed.to_owned());
         }
     }
+    config.tls_sans = clean_sans;
+
+    let mut clean_origins = Vec::with_capacity(config.web_origins.len());
+    for raw in &config.web_origins {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|_| format!("Invalid web origin URL: {trimmed}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(format!(
+                "Web origin must be an http:// or https:// origin: {trimmed}"
+            ));
+        }
+        let origin = parsed.origin().ascii_serialization();
+        if !clean_origins.iter().any(|existing| existing == &origin) {
+            clean_origins.push(origin);
+        }
+    }
+    config.web_origins = clean_origins;
+
+    clean_opt(&mut config.relay_auth_token);
+    clean_opt(&mut config.notify_webhook);
+    if let Some(webhook) = &config.notify_webhook {
+        let parsed = reqwest::Url::parse(webhook).map_err(|_| {
+            "Notification webhook must be a valid http:// or https:// URL".to_owned()
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("Notification webhook must use http:// or https://".into());
+        }
+    }
+    clean_opt(&mut config.state_dir);
+
+    let https = uses_https(config, bind_ip);
+    if let Some(port) = config.quic_port {
+        if port == 0 {
+            return Err("QUIC UDP port must be between 1 and 65535".into());
+        }
+        if !https {
+            return Err("QUIC address discovery requires HTTPS to be enabled".into());
+        }
+    }
+    if let Some(token) = &config.relay_auth_token {
+        if !https {
+            return Err("Relay auth token requires HTTPS to be enabled".into());
+        }
+        if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(
+                "Relay auth token must not contain whitespace or control characters".into(),
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -153,97 +270,135 @@ pub(super) async fn start(
     config: BuiltinServerConfig,
     stop: &CancellationToken,
 ) -> Result<StartedBuiltin, HostError> {
-    let state_dir = owner.canonical_path().join(STATE_SUBDIR);
+    let state_dir = config
+        .state_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| owner.canonical_path().join(STATE_SUBDIR));
     let admin_token = load_or_create_admin_token(&state_dir).await?;
+    let bind_ip = effective_bind_ip(&config).map_err(HostError::from)?;
+    let https = uses_https(&config, bind_ip);
+    let advertise_host = if bind_ip.is_loopback() {
+        config.advertise_host.clone()
+    } else if bind_ip.is_unspecified() {
+        config.advertise_host.clone().or_else(detect_lan_ipv4)
+    } else {
+        config
+            .advertise_host
+            .clone()
+            .or_else(|| Some(bind_ip.to_string()))
+    };
 
     let (
         relay_http,
         relay_https,
+        quic,
         api_http,
         api_https,
         credentials,
         staged_tls,
         publish_pin,
-        advertise_host,
         allow_insecure_http,
-    ) = match config.bind_mode {
-        BuiltinServerBindMode::LocalOnly => (
-            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, config.relay_port))),
-            None,
-            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, config.api_port))),
-            None,
-            None,
-            None,
-            false,
-            None,
-            false,
-        ),
-        BuiltinServerBindMode::Network => {
-            let advertise = config.advertise_host.clone().or_else(detect_lan_ipv4);
-            if config.allow_insecure_http {
-                (
-                    Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, config.relay_port))),
-                    None,
-                    Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, config.api_port))),
-                    None,
-                    None,
-                    None,
-                    false,
-                    advertise,
-                    true,
-                )
-            } else {
+    ) = if https {
+        let (tls, staged, publish_pin) = match (&config.tls_cert_path, &config.tls_key_path) {
+            (Some(cert_path), Some(key_path)) => {
+                let cert_path = PathBuf::from(cert_path);
+                let key_path = PathBuf::from(key_path);
+                let tls = tokio::task::spawn_blocking(move || -> Result<RelayTls, HostError> {
+                    let cert = std::fs::read(&cert_path)?;
+                    let key = std::fs::read(&key_path)?;
+                    RelayTls::from_pem(&cert, &key)
+                })
+                .await??;
+                (tls, None, false)
+            }
+            _ => {
                 let mut sans = vec!["127.0.0.1".to_owned(), "localhost".to_owned()];
-                if let Some(host) = &advertise
+                if !bind_ip.is_unspecified() {
+                    let ip_str = bind_ip.to_string();
+                    if !sans.iter().any(|existing| existing == &ip_str) {
+                        sans.push(ip_str);
+                    }
+                }
+                if let Some(host) = &advertise_host
                     && !sans.iter().any(|existing| existing == host)
                 {
                     sans.push(host.clone());
                 }
+                for extra in &config.tls_sans {
+                    if !sans.iter().any(|existing| existing == extra) {
+                        sans.push(extra.clone());
+                    }
+                }
                 let (tls, staged) =
                     RelayTls::stage_self_signed_or_rotate(state_dir.clone(), sans).await?;
-                (
-                    None,
-                    Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, config.relay_port))),
-                    None,
-                    Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, config.api_port))),
-                    Some(tls),
-                    staged,
-                    true,
-                    advertise,
-                    false,
-                )
+                (tls, staged, true)
             }
-        }
+        };
+        (
+            None,
+            Some(SocketAddr::from((bind_ip, config.relay_port))),
+            config
+                .quic_port
+                .map(|port| SocketAddr::from((bind_ip, port))),
+            None,
+            Some(SocketAddr::from((bind_ip, config.api_port))),
+            Some(tls),
+            staged,
+            publish_pin,
+            false,
+        )
+    } else {
+        let insecure = !bind_ip.is_loopback() && config.allow_insecure_http;
+        (
+            Some(SocketAddr::from((bind_ip, config.relay_port))),
+            None,
+            None,
+            Some(SocketAddr::from((bind_ip, config.api_port))),
+            None,
+            None,
+            None,
+            false,
+            insecure,
+        )
     };
+
+    let notify_webhook = config
+        .notify_webhook
+        .as_deref()
+        .map(reqwest::Url::parse)
+        .transpose()?;
 
     let (server, ready) = MakaServer::bind(MakaServerConfig {
         state_dir,
         relay_http,
         relay_https,
-        quic: None,
+        quic,
         api_http,
         api_https,
         advertise_host,
         credentials,
         publish_pin,
-        relay_auth_token: None,
+        relay_auth_token: config.relay_auth_token.clone(),
         admin_token: Some(admin_token.clone()),
-        notify_webhook: None,
+        notify_webhook,
         limits: Default::default(),
-        web_origins: Vec::new(),
+        web_origins: config.web_origins.clone(),
         web_limits: WebGatewayLimits::default(),
-        web_ui: Some(embedded_web_assets()),
+        web_ui: config.web_enabled.then(embedded_web_assets),
         allow_insecure_http,
     })
     .await?;
 
-    let trust = if publish_pin && ready.api_https_addr.is_some() {
+    // Pin the exact local leaf certificate when connecting the local Host over HTTPS so
+    // custom CA certificates (whose SANs may only list a public domain) still enroll cleanly.
+    let trust = if ready.api_https_addr.is_some() {
         let mut pin = [0u8; 32];
         hex::decode_to_slice(
             ready
                 .cert_sha256
                 .as_deref()
-                .ok_or("missing self-signed TLS fingerprint")?,
+                .ok_or("missing HTTPS TLS fingerprint")?,
             &mut pin,
         )?;
         ServerTrust::LeafSha256(pin)
@@ -251,11 +406,22 @@ pub(super) async fn start(
         ServerTrust::System
     };
 
-    // Connect the local Host over loopback to its own built-in server so sync works even if LAN IP changes.
+    // Connect the local Host over loopback (or the bound specific IP) so sync survives LAN IP changes.
+    let local_connect_host = if bind_ip.is_unspecified() {
+        if bind_ip.is_ipv6() {
+            "[::1]".to_owned()
+        } else {
+            "127.0.0.1".to_owned()
+        }
+    } else if bind_ip.is_ipv6() {
+        format!("[{bind_ip}]")
+    } else {
+        bind_ip.to_string()
+    };
     let local_api_url = if let Some(addr) = ready.api_https_addr {
-        format!("https://127.0.0.1:{}", addr.port())
+        format!("https://{local_connect_host}:{}", addr.port())
     } else if let Some(addr) = ready.api_http_addr {
-        format!("http://127.0.0.1:{}", addr.port())
+        format!("http://{local_connect_host}:{}", addr.port())
     } else {
         ready.server_url.clone()
     };
@@ -267,6 +433,7 @@ pub(super) async fn start(
         &local_api_url,
         trust,
         allow_insecure_http,
+        !config.mirror_enabled,
     )
     .await
     {

@@ -217,6 +217,7 @@ async fn produce_builtin(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> Buil
             bind_mode: BuiltinServerBindMode::Network,
             advertise_host: Some("127.0.0.1".into()),
             allow_insecure_http: false,
+            ..Default::default()
         },
     )
     .await
@@ -260,6 +261,18 @@ async fn produce_builtin(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> Buil
         .await
         .unwrap();
 
+    // Persist a server storage retention policy inside the capsule so upgrade_compat verifies migration 0003 survival.
+    api.storage_update_policy(
+        &admin_token,
+        &maka_remote_transport::maka_server::StoragePolicyUpdateRequest {
+            retention_days: Some(90),
+            exclude_archived: true,
+            compact: false,
+        },
+    )
+    .await
+    .expect("persist storage policy in built-in server capsule");
+
     drop(client);
     host.cleanup().await.expect("builtin-server Host cleanup");
     BuiltinFixture {
@@ -298,6 +311,14 @@ async fn verify_builtin_reopen(
     hex::decode_to_slice(&fixture.pin, &mut pin).unwrap();
 
     let api = MakaServerClient::new(&server_url, TlsTrust::LeafSha256(pin)).unwrap();
+    // Storage policy persisted before restart must survive cold reopen intact.
+    let storage = api
+        .storage_overview(&fixture.admin_token)
+        .await
+        .expect("read storage overview after reopen");
+    assert_eq!(storage.policy.retention_days, Some(90));
+    assert!(storage.policy.exclude_archived);
+
     // Existing member device must still authenticate with its saved token and pinned TLS cert.
     let member_dir = api.directory(&fixture.device_token).await.unwrap();
     assert!(

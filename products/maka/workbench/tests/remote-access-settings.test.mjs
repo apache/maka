@@ -302,4 +302,51 @@ test('built-in Maka Server validates distinct ports and applies updates', async 
   assert.equal(owner.builtinStatus()?.state, 'running');
   assert.equal(owner.builtinStatus()?.webUrl, 'http://127.0.0.1:3341/');
   assert.equal(owner.builtinDirty(), false);
+
+  // Custom bind IP, TLS cert validation, QUIC/relay-auth HTTPS guard, and Storage deep-link.
+  const opened = [];
+  globalThis.remoteFixture.openUrl = async (url) => opened.push(url);
+  owner.openBuiltinWebUrl('storage');
+  assert.deepEqual(opened, ['http://127.0.0.1:3341/#storage']);
+
+  owner.setBuiltinBindMode('custom');
+  owner.editBuiltin({ bindIp: '' });
+  owner.saveBuiltin();
+  assert.equal(owner.builtinError(), 'Enter a bind IP address for custom network mode.');
+
+  owner.editBuiltin({ bindIp: '100.64.0.5' });
+  owner.setBuiltinTlsMode('http');
+  owner.editBuiltin({ quicPort: '3340' });
+  owner.saveBuiltin();
+  assert.equal(owner.builtinError(), 'QUIC address discovery requires HTTPS to be enabled.');
+
+  owner.setBuiltinTlsMode('custom');
+  owner.editBuiltin({ tlsCertPath: '/etc/maka/cert.pem', tlsKeyPath: '' });
+  owner.saveBuiltin();
+  assert.equal(owner.builtinError(), 'Custom TLS requires both certificate and private key paths.');
+
+  owner.editBuiltin({
+    tlsKeyPath: '/etc/maka/key.pem',
+    quicPort: '3342',
+    relayAuthToken: 'secret-token',
+    webEnabled: true,
+    webOrigins: 'https://maka.example.com, https://console.example.com',
+    notifyWebhook: 'https://hooks.example.com/maka',
+    stateDir: '/var/lib/maka-server',
+    mirrorEnabled: false,
+  });
+  owner.saveBuiltin();
+  await flush();
+  assert.equal(owner.builtinError(), '');
+  const saved = owner.builtinStatus().config;
+  assert.equal(saved.bindMode, 'custom');
+  assert.equal(saved.bindIp, '100.64.0.5');
+  assert.equal(saved.quicPort, 3342);
+  assert.equal(saved.tlsCertPath, '/etc/maka/cert.pem');
+  assert.equal(saved.tlsKeyPath, '/etc/maka/key.pem');
+  assert.equal(saved.relayAuthToken, 'secret-token');
+  assert.deepEqual(saved.webOrigins, ['https://maka.example.com', 'https://console.example.com']);
+  assert.equal(saved.notifyWebhook, 'https://hooks.example.com/maka');
+  assert.equal(saved.stateDir, '/var/lib/maka-server');
+  assert.equal(saved.mirrorEnabled, false);
 });

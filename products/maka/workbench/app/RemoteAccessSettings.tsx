@@ -18,7 +18,7 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { Canvas, Text, View, platform } from 'nsh';
+import { Canvas, Text, View, platform, signal } from 'nsh';
 import { SettingsSkeleton } from './Loading';
 import { messageDateTime, tr } from './locale';
 import {
@@ -35,7 +35,7 @@ import {
   SettingsSelect,
   SettingsSwitch,
 } from './SettingsPage';
-import type { RemoteAccessSettingsOwner } from './remoteAccessSettingsState';
+import { builtinDraftUsesHttps, type RemoteAccessSettingsOwner } from './remoteAccessSettingsState';
 import { C, captionTextStyle, fontWeights, fontSizes } from './ui';
 
 type Props = { owner: RemoteAccessSettingsOwner };
@@ -373,10 +373,15 @@ function RemoteAccessForm({ owner }: Props) {
 }
 
 function BuiltinServerSection({ owner }: Props) {
+  const showAdvanced = signal(false);
   const live = () => owner.builtinStatus();
   const form = () => owner.builtinDraft();
   const blocked = () => Boolean(live()?.blockedReason);
   const disabled = () => owner.builtinBusy() || blocked();
+  const usesHttps = () => {
+    const f = form();
+    return f ? builtinDraftUsesHttps(f) : false;
+  };
   const blockedNote = () => {
     switch (live()?.blockedReason) {
       case 'externalServer':
@@ -458,9 +463,29 @@ function BuiltinServerSection({ owner }: Props) {
               choices={[
                 { value: 'localOnly', title: tr('This computer only (127.0.0.1)') },
                 { value: 'network', title: tr('Local network / VPN (0.0.0.0)') },
+                { value: 'custom', title: tr('Custom IP address') },
               ]}
-              change={(value) => owner.setBuiltinBindMode(value as 'localOnly' | 'network')}
+              change={(value) =>
+                owner.setBuiltinBindMode(value as 'localOnly' | 'network' | 'custom')
+              }
             />
+            <If when={form()!.bindMode === 'custom'}>
+              <SettingsInput
+                label={tr('Bind IP address')}
+                description={tr(
+                  'Listen on a specific interface IP such as a Tailscale or LAN address.',
+                )}
+                placeholder="100.64.0.5"
+                value={form()!.bindIp}
+                disabled={disabled()}
+                error={
+                  !form()!.bindIp.trim()
+                    ? tr('Enter a bind IP address for custom network mode.')
+                    : undefined
+                }
+                change={(bindIp) => owner.editBuiltin({ bindIp })}
+              />
+            </If>
             <SettingsInput
               label={tr('Web & API port')}
               placeholder="3341"
@@ -489,22 +514,155 @@ function BuiltinServerSection({ owner }: Props) {
               }
               change={owner.setBuiltinRelayPort}
             />
-            <If when={form()!.bindMode === 'network'}>
+            <If when={form()!.bindMode !== 'localOnly'}>
               <SettingsInput
                 label={tr('Advertise host')}
+                description={tr('Public hostname or IP shared in invite links and relay routes.')}
                 placeholder={tr('Auto-detect LAN IP')}
                 value={form()!.advertiseHost}
                 disabled={disabled()}
                 change={owner.setBuiltinAdvertiseHost}
               />
-              <SettingsSwitch
-                label={tr('Allow plain HTTP on non-loopback network')}
-                description={tr(
-                  'Off uses automatic HTTPS with a self-signed certificate. Enable only on encrypted private networks such as Tailscale or WireGuard.',
-                )}
-                checked={form()!.allowInsecureHttp}
+              <SettingsSelect
+                label={tr('TLS & transport')}
+                description={
+                  form()!.tlsMode === 'http'
+                    ? tr(
+                        'Plain HTTP without TLS. Use only on encrypted private networks such as Tailscale or WireGuard, or behind a TLS reverse proxy.',
+                      )
+                    : form()!.tlsMode === 'custom'
+                      ? tr('Serve HTTPS using your own PEM certificate and private key.')
+                      : tr(
+                          'Automatic HTTPS with a self-signed certificate managed in state directory.',
+                        )
+                }
+                value={form()!.tlsMode}
                 disabled={disabled()}
-                onPress={() => owner.setBuiltinAllowInsecureHttp(!form()!.allowInsecureHttp)}
+                choices={[
+                  { value: 'auto', title: tr('Automatic HTTPS (self-signed)') },
+                  { value: 'custom', title: tr('Custom TLS certificate (PEM)') },
+                  { value: 'http', title: tr('Plain HTTP (no HTTPS)') },
+                ]}
+                change={(value) => owner.setBuiltinTlsMode(value as 'auto' | 'custom' | 'http')}
+              />
+              <If when={form()!.tlsMode === 'custom'}>
+                <SettingsInput
+                  label={tr('TLS certificate path')}
+                  placeholder="/path/to/fullchain.pem"
+                  value={form()!.tlsCertPath}
+                  disabled={disabled()}
+                  change={(tlsCertPath) => owner.editBuiltin({ tlsCertPath })}
+                />
+                <SettingsInput
+                  label={tr('TLS private key path')}
+                  placeholder="/path/to/privkey.pem"
+                  value={form()!.tlsKeyPath}
+                  disabled={disabled()}
+                  change={(tlsKeyPath) => owner.editBuiltin({ tlsKeyPath })}
+                />
+              </If>
+            </If>
+            <SettingsRow
+              label={tr('Advanced server options')}
+              description={tr(
+                'Web console, local mirror sync, QUIC discovery, custom SANs, relay auth, webhook, and data directory.',
+              )}
+              trailing={
+                <SettingsButton
+                  label={showAdvanced() ? tr('Hide') : tr('Show')}
+                  tone="quiet"
+                  onPress={() => showAdvanced.set(!showAdvanced())}
+                />
+              }
+            />
+            <If when={showAdvanced()}>
+              <SettingsSwitch
+                label={tr('Serve Web console')}
+                description={tr(
+                  'Expose the built-in browser console and live chat UI on the API port.',
+                )}
+                checked={form()!.webEnabled}
+                disabled={disabled()}
+                onPress={() => owner.editBuiltin({ webEnabled: !form()!.webEnabled })}
+              />
+              <SettingsSwitch
+                label={tr('Mirror local conversations')}
+                description={tr(
+                  'Sync this computer’s conversations to the server’s offline mirror and search index.',
+                )}
+                checked={form()!.mirrorEnabled}
+                disabled={disabled()}
+                onPress={() => owner.editBuiltin({ mirrorEnabled: !form()!.mirrorEnabled })}
+              />
+              <SettingsInput
+                label={tr('QUIC UDP port')}
+                description={
+                  usesHttps()
+                    ? tr('Optional UDP port for QUIC address discovery.')
+                    : tr('Requires HTTPS to be enabled.')
+                }
+                placeholder="3340"
+                value={form()!.quicPort}
+                disabled={disabled() || !usesHttps()}
+                error={
+                  form()!.quicPort.trim() && !validPort(form()!.quicPort)
+                    ? tr('Enter a QUIC UDP port from 1 to 65535.')
+                    : undefined
+                }
+                change={(quicPort) => owner.editBuiltin({ quicPort })}
+              />
+              <If when={form()!.bindMode !== 'localOnly' && form()!.tlsMode === 'auto'}>
+                <SettingsInput
+                  label={tr('Extra TLS SANs')}
+                  description={tr(
+                    'Comma-separated extra hostnames or IP addresses included in the self-signed certificate.',
+                  )}
+                  placeholder="maka.local, 100.64.0.5"
+                  value={form()!.tlsSans}
+                  disabled={disabled()}
+                  change={(tlsSans) => owner.editBuiltin({ tlsSans })}
+                />
+              </If>
+              <SettingsInput
+                label={tr('Relay auth token')}
+                description={
+                  usesHttps()
+                    ? tr('Optional Bearer token required by HTTPS relay clients.')
+                    : tr('Requires HTTPS to be enabled.')
+                }
+                placeholder={tr('Optional Bearer token')}
+                masked
+                value={form()!.relayAuthToken}
+                disabled={disabled() || !usesHttps()}
+                change={(relayAuthToken) => owner.editBuiltin({ relayAuthToken })}
+              />
+              <SettingsInput
+                label={tr('Additional web origins')}
+                description={tr(
+                  'Comma-separated http:// or https:// browser origins allowed by the Web gateway.',
+                )}
+                placeholder="https://maka.example.com"
+                value={form()!.webOrigins}
+                disabled={disabled()}
+                change={(webOrigins) => owner.editBuiltin({ webOrigins })}
+              />
+              <SettingsInput
+                label={tr('Notification webhook URL')}
+                description={tr('Optional HTTP/HTTPS endpoint for JSON notification POSTs.')}
+                placeholder="https://hooks.example.com/maka"
+                value={form()!.notifyWebhook}
+                disabled={disabled()}
+                change={(notifyWebhook) => owner.editBuiltin({ notifyWebhook })}
+              />
+              <SettingsInput
+                label={tr('Custom data directory')}
+                description={tr(
+                  'Leave empty to store server databases under this Root’s maka-server folder.',
+                )}
+                placeholder={tr('Default (<root>/maka-server)')}
+                value={form()!.stateDir}
+                disabled={disabled()}
+                change={(stateDir) => owner.editBuiltin({ stateDir })}
               />
             </If>
           </If>
@@ -521,12 +679,29 @@ function BuiltinServerSection({ owner }: Props) {
               detail={<Text style={{ ...peerIdStyle, color: C.muted }}>{live()!.webUrl!}</Text>}
               trailing={
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                  <SettingsButton label={tr('Open')} onPress={owner.openBuiltinWebUrl} />
+                  <SettingsButton label={tr('Open')} onPress={() => owner.openBuiltinWebUrl()} />
+                  <SettingsButton
+                    label={tr('Storage')}
+                    tone="quiet"
+                    onPress={() => owner.openBuiltinWebUrl('storage')}
+                  />
                   <SettingsButton
                     label={owner.copied() === 'webUrl' ? tr('Copied') : tr('Copy')}
                     onPress={() => void owner.copy('webUrl', live()!.webUrl!)}
                   />
                 </View>
+              }
+            />
+          </If>
+          <If when={live()!.state === 'running' && !live()!.webUrl && live()!.serverUrl}>
+            <SettingsRow
+              label={tr('Server URL')}
+              detail={<Text style={{ ...peerIdStyle, color: C.muted }}>{live()!.serverUrl!}</Text>}
+              trailing={
+                <SettingsButton
+                  label={owner.copied() === 'serverUrl' ? tr('Copied') : tr('Copy')}
+                  onPress={() => void owner.copy('serverUrl', live()!.serverUrl!)}
+                />
               }
             />
           </If>
