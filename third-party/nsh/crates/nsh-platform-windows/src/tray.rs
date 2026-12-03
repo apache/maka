@@ -48,8 +48,8 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CreateIconIndirect, DestroyIcon, GA_ROOT, GetAncestor, GetWindowTextW, HICON,
-                ICON_SMALL, ICONINFO, IDI_APPLICATION, LoadIconW, RegisterWindowMessageW,
-                SM_CXSMICON, SendMessageW, WM_CONTEXTMENU, WM_GETICON,
+                ICONINFO, IDI_APPLICATION, LoadIconW, RegisterWindowMessageW, SM_CXSMICON,
+                WM_CONTEXTMENU,
             },
         },
     },
@@ -365,18 +365,16 @@ fn icon_size(hwnd: HWND) -> (u32, f32) {
 }
 
 /// The app's icon: the executable's first icon resource, which packaging
-/// writes, else the window's small icon (the app's `.ico`), else Windows'
-/// application icon. Shared, never destroyed here.
+/// writes, else the window's startup small icon (the app's `.ico`, never an
+/// active runtime override), else Windows' application icon. Shared, never
+/// destroyed here.
 fn app_icon(hwnd: HWND) -> Icon {
-    // SAFETY: plain calls; resource 1 is the icon packaging writes, and the
-    // window's icon is kept by whoever set it while the window lives.
+    // SAFETY: plain calls; resource 1 is the icon packaging writes, and
+    // startup_small_icon only returns a process-lived startup icon.
     let handle = unsafe {
         LoadIconW(Some(crate::window::instance()), PCWSTR(1 as _))
             .ok()
-            .or_else(|| {
-                let icon = SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_SMALL as usize)), None);
-                (icon.0 != 0).then_some(HICON(icon.0 as _))
-            })
+            .or_else(|| crate::window_icons::startup_small_icon(hwnd))
             .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
             .unwrap_or_default()
     };
