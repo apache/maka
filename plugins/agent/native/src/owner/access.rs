@@ -283,10 +283,10 @@ impl RunAccess {
             .store
             .checkpoint_execution()
             .map(|execution| execution.grant().permissions.sandbox.clone());
-        let configuration_protection = self
+        let private_path_protection = self
             .owner()
             .map_err(ToolError::Failed)?
-            .configuration_protection
+            .private_path_protection
             .clone();
         let approved = if file_approvals {
             self.spec.filesystem_approval_ceiling.clone()
@@ -331,10 +331,10 @@ impl RunAccess {
             }
             if !matches!(base, Sandbox::Disabled) {
                 base = base
-                    .intersect(&configuration_protection)
+                    .intersect(&private_path_protection)
                     .map_err(|error| error.to_string())?;
                 approval = approval
-                    .map(|sandbox| sandbox.intersect(&configuration_protection))
+                    .map(|sandbox| sandbox.intersect(&private_path_protection))
                     .transpose()
                     .map_err(|error| error.to_string())?;
             }

@@ -249,7 +249,7 @@ pub(crate) struct Owner {
     pricing: Option<Arc<dyn maka_agent_engine::pricing::Pricing>>,
     activation_budget: Option<maka_agent_facts::durable::Budget>,
     initial_permissions: Option<WorkspacePermissions>,
-    configuration_protection: maka_sandbox::Sandbox,
+    private_path_protection: maka_sandbox::Sandbox,
     pub(super) durable: maka_agent_state::Store,
     pub(super) services: maka_host_runtime::application::NativeServices,
     wake_notify: tokio::sync::Notify,
@@ -520,19 +520,26 @@ impl Owner {
             &settings.executors,
             settings.external.as_ref(),
         )?;
-        let configuration_protection = match &resources.configuration_root {
-            Some(root) => maka_sandbox::Sandbox::Managed {
-                filesystem: maka_sandbox::filesystem::Policy {
-                    default: maka_sandbox::filesystem::Access::Write,
-                    rules: vec![maka_sandbox::filesystem::Rule::subtree(
-                        root.canonical_path(),
-                        maka_sandbox::filesystem::Access::Deny,
-                    )],
-                    deny_globs: vec![],
-                },
-                network: maka_sandbox::Network::Allowed,
+        let private_paths = resources.private_paths.into_iter().chain(
+            resources
+                .configuration_root
+                .as_ref()
+                .map(|root| root.canonical_path().to_owned()),
+        );
+        let private_path_protection = maka_sandbox::Sandbox::Managed {
+            filesystem: maka_sandbox::filesystem::Policy {
+                default: maka_sandbox::filesystem::Access::Write,
+                rules: private_paths
+                    .map(|path| {
+                        maka_sandbox::filesystem::Rule::subtree(
+                            path,
+                            maka_sandbox::filesystem::Access::Deny,
+                        )
+                    })
+                    .collect(),
+                deny_globs: vec![],
             },
-            None => maka_sandbox::Sandbox::Disabled,
+            network: maka_sandbox::Network::Allowed,
         };
         let configuration = Arc::new(
             ConfigurationStore::for_root(resources.configuration_root.unwrap_or(root))
@@ -715,7 +722,7 @@ impl Owner {
             pricing: resources.pricing,
             activation_budget: resources.budget,
             initial_permissions: resources.initial_permissions,
-            configuration_protection,
+            private_path_protection,
             goals,
             auxiliary,
             quick_answer: Mutex::default(),
@@ -1261,21 +1268,9 @@ impl Owner {
             }) {
                 return Err("agent_checkpoint_tools_unavailable".into());
             }
-            let root = self
-                .store
-                .owned_root()
-                .map_err(|error| error.to_string())?
-                .canonical_path()
-                .to_owned();
-            let workspace = selected.clone();
-            let access = permissions.access;
-            let (requested, _) =
-                tokio::task::spawn_blocking(move || workspace::sandbox(&workspace, access, &root))
-                    .await
-                    .map_err(|error| error.to_string())??;
-            let requested = requested
-                .intersect(scope.sandbox_floor())
-                .map_err(|error| error.to_string())?;
+            let requested = self
+                .requested_workspace_sandbox(&selected, permissions.access, scope.sandbox_floor())
+                .await?;
             if !grant
                 .permissions
                 .sandbox
@@ -1289,21 +1284,9 @@ impl Owner {
             && names.iter().any(|name| !self.tools.contains(name))
         {
             // A ceiling containing only baseline tools never starts project servers.
-            let root = self
-                .store
-                .owned_root()
-                .map_err(|error| error.to_string())?
-                .canonical_path()
-                .to_path_buf();
-            let workspace = selected.clone();
-            let access = permissions.access;
-            let (sandbox, _) =
-                tokio::task::spawn_blocking(move || workspace::sandbox(&workspace, access, &root))
-                    .await
-                    .map_err(|error| error.to_string())??;
-            let floor = sandbox
-                .intersect(scope.sandbox_floor())
-                .map_err(|error| error.to_string())?;
+            let floor = self
+                .requested_workspace_sandbox(&selected, permissions.access, scope.sandbox_floor())
+                .await?;
             let catalog = self.mcp_projects.available(&selected, &floor).await?;
             if names
                 .iter()

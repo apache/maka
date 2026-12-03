@@ -139,4 +139,9 @@ pub async fn verify(bin: &Path, directory: &Path, dirs: &EnvDirs, saved: &Capsul
         .arg(directory.join("activation-repository"));
     let output = invoke(receipt, &saved.query).await;
     assert_eq!(output[0]["publication"]["head"], saved.head);
+    assert_eq!(
+        std::fs::read(directory.join("activation-state/activation.json")).unwrap(),
+        bytes,
+        "status and detached receipt must not rewrite the historical activation journal"
+    );
 }

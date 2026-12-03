@@ -73,6 +73,8 @@ pub fn provide_with_pricing(
 #[derive(Clone, Default)]
 pub struct Resources {
     pub configuration_root: Option<Arc<maka_event_log::root::RootOwner>>,
+    /// Host-owned directories that managed tools must never read or write.
+    pub private_paths: Vec<std::path::PathBuf>,
     pub budget: Option<maka_agent_facts::durable::Budget>,
     pub initial_permissions: Option<maka_agent_api::contract::WorkspacePermissions>,
     pub pricing: Option<Arc<dyn maka_agent_engine::pricing::Pricing>>,

@@ -75,7 +75,11 @@ Example for a worker whose surrounding environment supplies isolation:
 
 `disabled` does not establish OS isolation. The trusted launcher can instead
 supply a restricted `managed` sandbox ceiling. Requested base permissions and
-explicit tools must fit that ceiling. Interactive permission escalation is not
+explicit tools must fit that ceiling after applying the Host's private-path
+restrictions. Managed tools cannot read or write the injected configuration Root
+or shared checkpoint repository, even if the ceiling otherwise allows host reads.
+Explicit denials for those paths are accepted on both creation and continuation;
+other excess permissions are still rejected. Interactive permission escalation is not
 available in this protocol. The token budget uses the existing Run budget; the
 wall-clock execution budget is 1–600 seconds, with no automatic model retries.
 Resource shutdown follows execution and must be confirmed before success.
@@ -159,10 +163,14 @@ A SIGTERM/SIGINT during execution requests cleanup; killing the process cannot
 produce a terminal event or manufacture `Stopped` evidence.
 
 The caller's `activation.json` stores original operation references **before**
-confirmation. Repeating the exact request returns the original outcome and never
-sends a second message. Changing input, paths or identity conflicts. An unfinished
-execution is not automatically retried; only an already-submitted publication
-can be reconciled at its safe boundary.
+confirmation. Repeating the exact request never sends a second message. Before
+a grant is saved, interrupted preparation can continue: no Host has started yet.
+Once a grant is durable, replay only observes the original authority receipt and
+stop status; it never starts a replacement Host or acknowledges the old generation
+as stopped. A committed checkpoint with unconfirmed cleanup remains
+`blocked/cleanup_unconfirmed`, including after lease expiry. Without a committed
+result, unfinished execution remains `blocked/recovery_required`. Changing input,
+paths or identity conflicts.
 
 ```sh
 maka activation status --state-root /workers/a/state

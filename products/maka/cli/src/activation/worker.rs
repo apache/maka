@@ -20,8 +20,8 @@
 use super::journal::{Operation, Paths};
 use super::*;
 use maka_agent_api::contract::{
-    CheckpointReceipt, Created, ExecutionState, HistoryCheckpointInventory, HistoryCheckpointState,
-    SendResult, Work, WorkReadiness,
+    CheckpointPublication, Created, ExecutionState, HistoryCheckpointInventory,
+    HistoryCheckpointState, SendResult, Work, WorkReadiness,
 };
 use maka_event_log::{
     checkpoints::{
@@ -161,18 +161,23 @@ pub(super) async fn execute(args: Run, request: Request) -> Result<Outcome, Host
         ))
     })
     .await??;
-    let (mut journal, fresh) = Journal::open(owner.clone(), request.clone(), paths).await?;
-    if journal.record.outcome.is_some() {
-        return observed_outcome(&journal.record)
+    let mut journal = Journal::open(owner.clone(), request.clone(), paths).await?;
+    if journal.record.outcome.is_some() || journal.record.grant.is_some() {
+        // A new process cannot certify that the previous environment stopped.
+        // A persisted grant is the boundary after which replay is observation only.
+        return Ok(observed_outcome(&journal.record)
             .await?
             .0
-            .ok_or_else(|| "activation_outcome_missing".into());
+            .unwrap_or(Outcome::Blocked {
+                reason: BlockedReason::RecoveryRequired,
+                checkpoint: None,
+            }));
     }
     let repository_path = journal.record.paths.repository.clone();
     let repository = Arc::new(
         tokio::task::spawn_blocking(move || FileRepository::open(&repository_path)).await??,
     );
-    let (loaded, selection) = if journal.record.grant.is_none() {
+    let (loaded, selection) = {
         let store =
             maka_transport::open_store(owner.clone(), &maka_product_native::root_migrations())
                 .await?;
@@ -187,10 +192,6 @@ pub(super) async fn execute(args: Run, request: Request) -> Result<Outcome, Host
         let cleanup = store.shutdown().await;
         cleanup?;
         prepared?
-    } else {
-        // Loaded only below, after restoring the original execution capability.
-        // Do not reopen a managed Root with an unmanaged default repository.
-        return resume(journal, config_owner, repository).await;
     };
     let Configuration::PublicHost { endpoints, .. } = &selection;
     let endpoint = endpoints
@@ -312,32 +313,15 @@ pub(super) async fn execute(args: Run, request: Request) -> Result<Outcome, Host
     }
     // Application preparation never starts a producer. The first actual Host starts
     // only after its exact scope, native Session and execution grant are durable.
-    start(
-        journal,
-        config_owner,
-        repository,
-        Some((loaded, selection)),
-        fresh,
-    )
-    .await
+    start(journal, config_owner, repository, loaded, selection).await
 }
 
-async fn resume(
-    journal: Journal,
-    config: Arc<RootOwner>,
-    repository: Arc<FileRepository>,
-) -> Result<Outcome, HostError> {
-    start(journal, config, repository, None, false).await
-}
 async fn start(
     mut journal: Journal,
     config: Arc<RootOwner>,
     repository: Arc<FileRepository>,
-    prepared: Option<(
-        maka_event_log::applications::LoadedDeployment,
-        Configuration,
-    )>,
-    fresh: bool,
+    loaded: maka_event_log::applications::LoadedDeployment,
+    selection: Configuration,
 ) -> Result<Outcome, HostError> {
     let grant = Arc::new(
         journal
@@ -346,29 +330,6 @@ async fn start(
             .clone()
             .ok_or("activation_grant_missing")?,
     );
-    if !fresh {
-        if let Some(outcome) = committed(repository.as_ref(), &journal).await?
-            && matches!(
-                repository.observe(grant.clone()).await?,
-                maka_event_log::checkpoints::execution::Status::Stopped
-            )
-        {
-            journal.record.cleanup_confirmed = true;
-            return terminal(&mut journal, outcome).await;
-        }
-        // Restarting arbitrary unfinished work could replay external effects. Only a
-        // publication submitted after a completed Run has a safe reconciliation path.
-        if !journal.record.operations.contains_key("publishCheckpoint") {
-            return terminal(
-                &mut journal,
-                Outcome::Blocked {
-                    reason: BlockedReason::RecoveryRequired,
-                    checkpoint: None,
-                },
-            )
-            .await;
-        }
-    }
     let mut opened_store = None;
     let mut startup_cleanup = Ok(());
     let startup: Result<_, HostError> = async {
@@ -396,20 +357,6 @@ async fn start(
             })?,
         );
         opened_store = Some(store.clone());
-        let (loaded, selection) = match prepared {
-            Some(prepared) => prepared,
-            None => {
-                let launch = store
-                    .application_launch()
-                    .await?
-                    .ok_or("activation_application_missing")?;
-                let loaded = store
-                    .load_application(launch.deployment)
-                    .await?
-                    .ok_or("activation_application_missing")?;
-                (loaded, serde_json::from_value(launch.configuration)?)
-            }
-        };
         let at: u64 = SystemTime::now()
             .duration_since(UNIX_EPOCH)?
             .as_millis()
@@ -423,6 +370,7 @@ async fn start(
                 )),
             }),
             initial_permissions: Some(journal.record.request.permissions.clone()),
+            private_paths: vec![journal.record.paths.repository.clone()],
             ..Default::default()
         };
         crate::application::open_activation_host(store, loaded, selection, config, resources)
@@ -446,7 +394,7 @@ async fn start(
                 cleanup: startup_cleanup,
             };
             journal.record.cleanup_confirmed =
-                fresh && stop_startup(repository.as_ref(), &stopped).await.is_ok();
+                stop_startup(repository.as_ref(), &stopped).await.is_ok();
             let outcome = if journal.record.cleanup_confirmed {
                 Outcome::FatalFailure {
                     reason: "activation_start_failed".into(),
@@ -473,7 +421,7 @@ async fn start(
                 biased;
                 _ = interrupted.cancelled() => Ok(Ok(Outcome::RetryableFailure { reason: "interrupted".into() })),
                 result = tokio::time::timeout(Duration::from_millis(journal.record.request.timeout_millis), async {
-                    if fresh { drive(&client, &mut journal).await } else { recover(&client, &mut journal).await }
+                    drive(&client, &mut journal).await
                 }) => result,
             };
             let closed = client.close().await;
@@ -726,44 +674,24 @@ async fn drive(client: &Client, journal: &mut Journal) -> Result<Outcome, HostEr
         Start::New => None,
         Start::Resume { revision, .. } => Some(revision.0),
     };
-    mutate(client, journal, "publishCheckpoint", json!({"sessionId":session,"expectedRevision":expected,
-        "confirmedSubtreeDigest":preview.subtree_digest,"workspaceConsistency":"caller_confirmed_quiescent"})).await?;
-    recover(client, journal).await
-}
-async fn recover(client: &Client, journal: &mut Journal) -> Result<Outcome, HostError> {
-    // Never replay a stimulus or prepare a replacement publication. Only consult
-    // the exact original operation that this caller durably held before confirm.
-    let Some(operation) = journal.record.operations.get("publishCheckpoint") else {
-        return Ok(Outcome::Blocked {
-            reason: BlockedReason::RecoveryRequired,
-            checkpoint: None,
-        });
-    };
-    let receipt: CheckpointReceipt = crate::run::query(
-        client,
-        "agent",
-        "checkpointReceipt",
-        json!({"reference":operation.reference,"input":operation.input}),
-    )
-    .await?;
-    if let Some(publication) = receipt.publication {
-        match publication.state {
-            HistoryCheckpointState::Published { head } => {
-                return Ok(Outcome::Completed {
-                    checkpoint: publication::Checkpoint::new(
-                        serde_json::from_value(serde_json::to_value(head)?)?,
-                        publication.continuation,
-                    ),
-                });
-            }
-            HistoryCheckpointState::Conflict { .. } => {
-                return Ok(Outcome::Blocked {
-                    reason: BlockedReason::HeadChanged,
-                    checkpoint: None,
-                });
-            }
-            _ => {}
+    let publication: CheckpointPublication = serde_json::from_value(mutate(client, journal, "publishCheckpoint", json!({"sessionId":session,"expectedRevision":expected,
+        "confirmedSubtreeDigest":preview.subtree_digest,"workspaceConsistency":"caller_confirmed_quiescent"})).await?)?;
+    match publication.state {
+        HistoryCheckpointState::Published { head } => {
+            return Ok(Outcome::Completed {
+                checkpoint: publication::Checkpoint::new(
+                    serde_json::from_value(serde_json::to_value(head)?)?,
+                    publication.continuation,
+                ),
+            });
         }
+        HistoryCheckpointState::Conflict { .. } => {
+            return Ok(Outcome::Blocked {
+                reason: BlockedReason::HeadChanged,
+                checkpoint: None,
+            });
+        }
+        _ => {}
     }
     Ok(Outcome::Blocked {
         reason: BlockedReason::RecoveryRequired,

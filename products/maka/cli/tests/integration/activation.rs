@@ -727,51 +727,110 @@ async fn activation_lost_commit_response_is_queryable_after_worker_termination()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn activation_managed_tools_cannot_read_the_injected_configuration_root() {
-    let config_path = Arc::new(std::sync::Mutex::new(String::new()));
-    let captured = config_path.clone();
+async fn activation_managed_tools_protect_private_paths_on_create_and_resume() {
+    use maka_sandbox::{
+        Network, Sandbox,
+        filesystem::{Access, Policy, Rule},
+    };
+    let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = paths.clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
     let mock = start_mock_ai(move |req, _| {
-        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-            let path = captured.lock().unwrap().clone();
-            let code = format!("const result = await tools.Read({{path:{}}}); if (result.kind === 'completed') throw new Error('configuration root readable'); text('configuration protected');",serde_json::to_string(&path).unwrap());
-            TurnPlan::new().push_tool_call("private-read","exec",json!({"code":code,"yield_time_ms":15000,"max_output_tokens":2000})).finish(FinishReason::ToolCalls)
+        let call = counted.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            return TurnPlan::new().push_text("ordinary checkpoint").finish(FinishReason::Stop);
+        }
+        if call % 2 == 1 {
+            let paths = captured.lock().unwrap().clone();
+            let code = format!("for (const path of {}) {{ const result = await tools.Read({{path}}); if (result.kind === 'completed') throw new Error('private path readable'); }} text('private paths protected'); text(await tools.Read({{path:'answer.txt'}}));",serde_json::to_string(&paths).unwrap());
+            TurnPlan::new().push_tool_call(format!("private-read-{call}"),"exec",json!({"code":code,"yield_time_ms":15000,"max_output_tokens":2000})).finish(FinishReason::ToolCalls)
         } else {
             let messages = req.raw_body["messages"].to_string();
-            assert!(messages.contains("configuration protected"),"{messages}");
+            assert!(messages.contains("private paths protected"),"{messages}");
+            assert!(messages.contains("readable workspace proof"),"{messages}");
             assert!(!messages.contains("private-fixture-secret"));
             TurnPlan::new().push_text("protected").finish(FinishReason::Stop)
         }
     }).await;
     let mut env = TestEnv::new();
     let config = env.init_root("config", &mock.base_url(), "danger-full-access");
-    let private = config.join("private-fixture.txt");
-    std::fs::write(&private, "private-fixture-secret").unwrap();
-    *config_path.lock().unwrap() = private.to_str().unwrap().into();
+    let repository = env.base_dir().join("repository");
+    std::fs::create_dir(&repository).unwrap();
+    for directory in [&config, &repository] {
+        let private = directory.join("private-fixture.txt");
+        std::fs::write(&private, "private-fixture-secret").unwrap();
+        paths.lock().unwrap().push(private);
+    }
+    std::fs::write(env.workspace.join("answer.txt"), "readable workspace proof").unwrap();
     let mut input = request();
     input["permissions"]["access"] = json!("read_only");
-    input["ceiling"]["sandbox"] = json!({"kind":"managed","filesystem":{"default":"read","rules":[],"denyGlobs":[]},"network":"allowed"});
-    input["tools"] = json!(["Read"]);
-    input["ceiling"]["tools"] = input["tools"].clone();
-    let output = run(
+    input["ceiling"]["sandbox"] = serde_json::to_value(Sandbox::Managed {
+        filesystem: Policy {
+            default: Access::Read,
+            rules: vec![],
+            deny_globs: vec![],
+        },
+        network: Network::Allowed,
+    })
+    .unwrap();
+    let source = run(
         command(
             &env,
-            &env.base_dir().join("private-read"),
+            &env.base_dir().join("source"),
             &env.workspace,
             &config,
-            &env.base_dir().join("repository"),
+            &repository,
         ),
         &input,
     )
     .await;
-    assert_eq!(
-        terminal(&output)["status"],
-        "completed",
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(terminal(&source)["status"], "completed");
+    let identity = events(&source)
+        .into_iter()
+        .find(|e| e["type"] == "session_ready")
+        .unwrap()["binding"]["identity"]
+        .clone();
+    input["tools"] = json!(["Read"]);
+    input["ceiling"]["tools"] = input["tools"].clone();
+    for index in 0..3 {
+        input["activationId"] = json!(Uuid::new_v4());
+        if index > 0 {
+            input["ceiling"]["sandbox"] = serde_json::to_value(Sandbox::Managed {
+                filesystem: Policy {
+                    default: Access::Read,
+                    rules: vec![
+                        Rule::subtree(&config, Access::Deny),
+                        Rule::subtree(&repository, Access::Deny),
+                    ],
+                    deny_globs: vec![],
+                },
+                network: Network::Allowed,
+            })
+            .unwrap();
+        }
+        if index == 2 {
+            input["start"] = json!({"kind":"resume","identity":identity,"revision":terminal(&source)["checkpoint"]["revision"]});
+        }
+        let output = run(
+            command(
+                &env,
+                &env.base_dir().join(format!("private-read-{index}")),
+                &env.workspace,
+                &config,
+                &repository,
+            ),
+            &input,
+        )
+        .await;
+        assert_eq!(
+            terminal(&output)["status"],
+            "completed",
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -874,4 +933,156 @@ async fn activation_failed_startup_stops_its_grant_and_allows_the_next_handoff()
         input["start"]["revision"] = terminal(&successor)["checkpoint"]["revision"].clone();
         input["activationId"] = json!(Uuid::new_v4());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_retries_initial_journal_before_grant_on_create_and_resume() {
+    use maka_event_log::root::{RootNamespaces, RootOwner};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let mock = start_mock_ai(move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        TurnPlan::new()
+            .push_text("continued preparation")
+            .finish(FinishReason::Stop)
+    })
+    .await;
+    let mut env = TestEnv::new();
+    let config = env.init_root("config", &mock.base_url(), "danger-full-access");
+    let repository = env.base_dir().join("repository");
+    let mut input = request();
+    for index in 0..2 {
+        let state = env.base_dir().join(format!("preparing-{index}"));
+        drop(RootOwner::create(&state, &RootNamespaces::for_current_account().unwrap()).unwrap());
+        // Exact durable boundary after Journal::open and before the first claim.
+        let preparing = json!({"request":input,"paths":{"workspace":env.workspace,"configuration":config,"repository":repository},
+            "binding":null,"grant":null,"phase":"preparing","operations":{},"outcome":null,"cleanup_confirmed":false});
+        std::fs::write(
+            state.join("activation.json"),
+            serde_json::to_vec(&preparing).unwrap(),
+        )
+        .unwrap();
+        let output = run(
+            command(&env, &state, &env.workspace, &config, &repository),
+            &input,
+        )
+        .await;
+        let result = terminal(&output);
+        assert_eq!(
+            result["status"],
+            "completed",
+            "{result}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let replay = run(
+            command(&env, &state, &env.workspace, &config, &repository),
+            &input,
+        )
+        .await;
+        assert_eq!(terminal(&replay), result);
+        assert_eq!(calls.load(Ordering::SeqCst), index + 1);
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(state.join("activation.json")).unwrap()).unwrap();
+        assert_eq!(record["cleanup_confirmed"], true);
+        let identity = events(&output)
+            .into_iter()
+            .find(|e| e["type"] == "session_ready")
+            .unwrap()["binding"]["identity"]
+            .clone();
+        input["activationId"] = json!(Uuid::new_v4());
+        input["start"] = json!({"kind":"resume","identity":identity,"revision":result["checkpoint"]["revision"]});
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_publication_replay_never_certifies_an_unconfirmed_environment() {
+    use maka_event_log::checkpoints::{
+        execution::{ExecutionAuthority, Grant, Status},
+        repository::files::FileRepository,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let mock = start_mock_ai(move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        TurnPlan::new()
+            .push_text("durable publication")
+            .finish(FinishReason::Stop)
+    })
+    .await;
+    let mut env = TestEnv::new();
+    let config = env.init_root("config", &mock.base_url(), "danger-full-access");
+    let repository = env.base_dir().join("repository");
+    let state = env.base_dir().join("original-worker");
+    let input = request();
+    let output = run(
+        command(&env, &state, &env.workspace, &config, &repository),
+        &input,
+    )
+    .await;
+    let result = terminal(&output);
+    assert_eq!(result["status"], "completed");
+    // Retain the real publication, but reconstruct the crash boundary before
+    // stop acknowledgement / terminal journal persistence. No new Host owns it.
+    let journal_path = state.join("activation.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    record["outcome"] = Value::Null;
+    record["cleanup_confirmed"] = json!(false);
+    record["operations"]["publishCheckpoint"]["result"] = Value::Null;
+    record["phase"] = json!("publication_prepared");
+    let journal = serde_json::to_vec(&record).unwrap();
+    std::fs::write(&journal_path, &journal).unwrap();
+    let grant: Grant = serde_json::from_value(record["grant"].clone()).unwrap();
+    let database = rusqlite::Connection::open(repository.join("repository.sqlite")).unwrap();
+    let authority = FileRepository::open(&repository).unwrap();
+    for expires in [i64::MAX, 1] {
+        database.execute("UPDATE checkpoint_executions SET state='active',expires_at=? WHERE activation_id=?", rusqlite::params![expires,grant.activation.to_string()]).unwrap();
+        let replay = run(
+            command(&env, &state, &env.workspace, &config, &repository),
+            &input,
+        )
+        .await;
+        assert_eq!(
+            terminal(&replay),
+            json!({"status":"blocked","reason":"cleanup_unconfirmed","checkpoint":result["checkpoint"]})
+        );
+        assert_ne!(
+            authority.observe(Arc::new(grant.clone())).await.unwrap(),
+            Status::Stopped
+        );
+        assert_eq!(std::fs::read(&journal_path).unwrap(), journal);
+    }
+    let identity = record["binding"]["identity"].clone();
+    let mut successor = input.clone();
+    successor["activationId"] = json!(Uuid::new_v4());
+    successor["start"] =
+        json!({"kind":"resume","identity":identity,"revision":result["checkpoint"]["revision"]});
+    let competing = run(
+        command(
+            &env,
+            &env.base_dir().join("successor"),
+            &env.workspace,
+            &config,
+            &repository,
+        ),
+        &successor,
+    )
+    .await;
+    assert_eq!(
+        terminal(&competing),
+        json!({"status":"blocked","reason":"execution_busy"})
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Stop evidence from the original environment restores completed observation.
+    database
+        .execute(
+            "UPDATE checkpoint_executions SET state='stopped' WHERE activation_id=?",
+            [grant.activation.to_string()],
+        )
+        .unwrap();
+    let stopped = run(
+        command(&env, &state, &env.workspace, &config, &repository),
+        &input,
+    )
+    .await;
+    assert_eq!(terminal(&stopped), result);
 }

@@ -60,7 +60,7 @@ impl Journal {
         owner: Arc<RootOwner>,
         request: Request,
         paths: Paths,
-    ) -> Result<(Self, bool), HostError> {
+    ) -> Result<Self, HostError> {
         let original = owner.clone();
         let saved = tokio::task::spawn_blocking(move || {
             original.validate_current()?;
@@ -80,7 +80,7 @@ impl Journal {
             {
                 return Err("activation_request_conflict".into());
             }
-            return Ok((Self { owner, record }, false));
+            return Ok(Self { owner, record });
         }
         let journal = Self {
             owner,
@@ -96,7 +96,7 @@ impl Journal {
             },
         };
         journal.save().await?;
-        Ok((journal, true))
+        Ok(journal)
     }
     pub async fn save(&self) -> Result<(), HostError> {
         let owner = self.owner.clone();
