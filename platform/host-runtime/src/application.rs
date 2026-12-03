@@ -37,8 +37,8 @@ pub use caller::Caller;
 pub use completion::{HandlerError, HandlerResult, HandlerValue};
 pub use context::Context;
 pub use native_context::{
-    NativeContext, NativePersistence, NativeRequest, NativeServices, RootCallError,
-    RootIngressGrant, RootRouter, SelectedNativeMethod,
+    NativeContext, NativePersistence, NativeRequest, NativeServices, PeerRootSummary,
+    RootCallError, RootIngressGrant, RootRouter, SelectedNativeMethod,
 };
 pub use resource_ingress::{
     CallResources, RESOURCE_CHUNK_LIMIT, ResourceCapture, ResourceCapturer, ResourceDescriptor,
@@ -49,7 +49,7 @@ pub use maka_plugin_core::contract::ServiceTarget;
 pub use subscriptions::Subscription;
 
 use futures_util::future::BoxFuture;
-use maka_capabilities::call::Attachments;
+pub use maka_capabilities::call::Attachments;
 use maka_capabilities::call::Issuer;
 use maka_capabilities::call::Scope;
 use maka_event_log::applications::intents::{CallerConfirmation, CallerIntent, RecordedIntent};

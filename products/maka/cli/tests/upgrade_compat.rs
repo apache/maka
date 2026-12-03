@@ -1740,6 +1740,24 @@ async fn produce_capsule(
         .await;
         assert_eq!(room["kind"], "created", "{room}");
         let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+        let remote_member = call(
+            &client,
+            "agent",
+            "roomManage",
+            json!({
+                "sessionId": room_id,
+                "action": {
+                    "kind": "add_remote_member",
+                    "rootId": "compat-offline-root",
+                    "sessionId": "compat-worker",
+                    "memberTitle": "Compat Worker",
+                    "rootName": "Compat Offline Host"
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(remote_member["kind"], "members_added", "{remote_member}");
         let room_pre_message = format!("compat-room-pre-{nonce}");
         let room_post = call(
             &client,
@@ -3056,7 +3074,59 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 "sessionId": "compat-worker",
                 "opId": op_id,
             }));
+            assert_eq!(
+                pre["deliveryStates"][0]["kind"],
+                "queued",
+                "RemotePending outbox item must project into deliveryStates after migration 0074: {pre}"
+            );
+            assert_eq!(
+                pre["deliveryStates"][0]["sessionId"],
+                "maka://root/compat-offline-root/session/compat-worker",
+                "{pre}"
+            );
         }
+        let remote_meta_update = call(
+            &client,
+            "agent",
+            "roomManage",
+            json!({
+                "sessionId": manifest.room_id,
+                "action": {
+                    "kind": "add_remote_member",
+                    "rootId": "compat-offline-root",
+                    "sessionId": "compat-worker",
+                    "memberTitle": "Compat Worker Upgraded",
+                    "rootName": "Compat Offline Host"
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            remote_meta_update["kind"], "members_added",
+            "{remote_meta_update}"
+        );
+        let upgraded_room_state = call(
+            &client,
+            "agent",
+            "roomState",
+            json!({ "sessionId": manifest.room_id }),
+            Attachments::new(),
+        )
+        .await;
+        assert!(
+            upgraded_room_state["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| {
+                    m["rootId"] == "compat-offline-root"
+                        && m["sessionId"] == "compat-worker"
+                        && m["title"] == "Compat Worker Upgraded"
+                        && m["rootName"] == "Compat Offline Host"
+                }),
+            "migration 0074 remote member metadata missing from roomState: {upgraded_room_state}"
+        );
         let publication = room_items.iter()
             .find(|post| post["id"] == room_post["messageId"]).unwrap();
         assert_eq!(publication["publishedEvidence"][0]["digest"], evidence_digest);
@@ -3112,6 +3182,18 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                     continue;
                 }
                 matched_continuation_run = true;
+                if let Some(op_id) = &manifest.room_pre_remote_op {
+                    let (target_root, attempts, remote_status): (Option<String>, i64, Option<String>) = conn
+                        .query_row(
+                            "SELECT target_root, attempts, remote_status FROM agent_cross_root_outbox WHERE op_id = ?1",
+                            [op_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .expect("migration 0074 outbox columns must exist and backfill target_root");
+                    assert_eq!(target_root.as_deref(), Some("compat-offline-root"));
+                    assert!(attempts >= 0);
+                    assert_eq!(remote_status, None);
+                }
                 let max_id_before = pre_upgrade_max_content_id.get(&db).copied().unwrap_or(0);
                 let newly_compressed: i64 = conn
                     .query_row(

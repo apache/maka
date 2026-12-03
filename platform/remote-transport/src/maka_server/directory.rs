@@ -61,6 +61,11 @@ const MIGRATIONS: &[Migration] = &[
         "link companion devices to host root",
         include_str!("../../migrations/0004_companion_device_host_root.sql"),
     ),
+    Migration::sql(
+        5,
+        "track published host liveness separately from last heartbeat",
+        include_str!("../../migrations/0005_host_liveness.sql"),
+    ),
 ];
 
 pub(super) mod config;
@@ -304,12 +309,22 @@ pub(super) fn require_host(db: &Connection, token: TokenHash) -> DbResult<()> {
 }
 
 pub(super) fn offline(db: &Connection, token: TokenHash) -> DbResult<()> {
-    if db.execute(
-        "UPDATE hosts SET last_heartbeat_at_ms = NULL WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
-        [token.bytes()],
-    )? == 0
-    {
+    let was_online: Option<bool> = db
+        .query_row(
+            "SELECT liveness_online != 0 FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
+            [token.bytes()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(was_online) = was_online else {
         return Err(Error::Unauthorized);
+    };
+    if was_online {
+        advance(db)?;
+        db.execute(
+            "UPDATE hosts SET liveness_online = 0 WHERE token_hash = ?1",
+            [token.bytes()],
+        )?;
     }
     Ok(())
 }
@@ -328,14 +343,16 @@ pub(super) fn mirror_hosts(
     authenticate(db, token)?;
     Ok(db
         .prepare_cached(
-            "SELECT root_id,display_name,CASE WHEN revoked_at_ms IS NULL THEN last_heartbeat_at_ms END
+            "SELECT root_id,display_name,
+                    CASE WHEN revoked_at_ms IS NULL THEN liveness_online != 0 ELSE 0 END,
+                    CASE WHEN revoked_at_ms IS NULL THEN last_heartbeat_at_ms END
              FROM hosts ORDER BY root_id",
         )?
         .query_map([], |row| {
             Ok(MirrorHost {
                 root_id: root_id(row, 0)?,
                 display_name: row.get(1)?,
-                online: is_online(row.get(2)?, now),
+                online: is_online(row.get(2)?, row.get(3)?, now),
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
@@ -349,16 +366,19 @@ pub(super) fn mirror_host_online(
 ) -> DbResult<bool> {
     authenticate(db, token)?;
     db.query_row(
-        "SELECT CASE WHEN revoked_at_ms IS NULL THEN last_heartbeat_at_ms END FROM hosts WHERE root_id=?1",
+        "SELECT CASE WHEN revoked_at_ms IS NULL THEN liveness_online != 0 ELSE 0 END,
+                CASE WHEN revoked_at_ms IS NULL THEN last_heartbeat_at_ms END
+         FROM hosts WHERE root_id=?1",
         [root.as_str()],
-        |row| Ok(is_online(row.get(0)?, now)),
+        |row| Ok(is_online(row.get(0)?, row.get(1)?, now)),
     )
     .optional()?
     .ok_or(Error::NotFound)
 }
 
-fn is_online(last_heartbeat_at_ms: Option<u64>, now: u64) -> bool {
-    last_heartbeat_at_ms.is_some_and(|last| now.saturating_sub(last) < ONLINE_FOR_MS)
+fn is_online(liveness_online: bool, last_heartbeat_at_ms: Option<u64>, now: u64) -> bool {
+    liveness_online
+        && last_heartbeat_at_ms.is_some_and(|last| now.saturating_sub(last) < ONLINE_FOR_MS)
 }
 
 pub(super) fn invite(
@@ -545,7 +565,7 @@ pub(super) fn join_host(db: &Connection, params: HostJoinParams<'_>) -> DbResult
          VALUES (?1, ?2, ?3, ?4, ?5, '[]', ?6, ?7)
          ON CONFLICT (root_id) DO UPDATE SET token_hash = excluded.token_hash,
          display_name = excluded.display_name, relay_urls_json = excluded.relay_urls_json,
-         capabilities_json = '[]', last_heartbeat_at_ms = NULL, revoked_at_ms = NULL,
+         capabilities_json = '[]', last_heartbeat_at_ms = NULL, liveness_online = 0, revoked_at_ms = NULL,
          revision = excluded.revision",
         params![root, peer, member.bytes(), request.display_name, serde_json::to_string(relays)?, now, revision],
     )?;
@@ -584,22 +604,52 @@ pub(super) fn heartbeat(
 ) -> DbResult<Heartbeat> {
     let routes = serde_json::to_string(&request.relay_urls)?;
     let caps = serde_json::to_string(&request.capabilities)?;
-    let changed: bool = db.query_row(
-        "SELECT relay_urls_json != ?2 OR capabilities_json != ?3 FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
-        params![token.bytes(), routes, caps],
-        |row| row.get(0),
-    ).optional()?.ok_or(Error::Unauthorized)?;
+    let (routes_or_caps_changed, prev_heartbeat, was_liveness_online): (bool, Option<u64>, bool) =
+        db.query_row(
+            "SELECT relay_urls_json != ?2 OR capabilities_json != ?3, last_heartbeat_at_ms, liveness_online != 0
+             FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
+            params![token.bytes(), routes, caps],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or(Error::Unauthorized)?;
+    let self_changed =
+        routes_or_caps_changed || !is_online(was_liveness_online, prev_heartbeat, now);
+    // Flip timed-out peers' published liveness flag once without erasing their last_heartbeat_at_ms
+    // so steady-state heartbeats notify observers of the offline transition exactly once while
+    // preserving Fleet's historical "Last seen" timestamp.
+    let expired_others = if let Some(cutoff) = now.checked_sub(ONLINE_FOR_MS) {
+        db.execute(
+            "UPDATE hosts
+             SET liveness_online = 0
+             WHERE revoked_at_ms IS NULL
+               AND liveness_online != 0
+               AND last_heartbeat_at_ms IS NOT NULL
+               AND last_heartbeat_at_ms <= ?1
+               AND token_hash <> ?2",
+            params![cutoff, token.bytes()],
+        )? > 0
+    } else {
+        false
+    };
     let previous_revision = revision(db)?;
-    let directory_revision = if changed {
+    let directory_revision = if self_changed {
         let next = advance(db)?;
         db.execute(
-            "UPDATE hosts SET last_heartbeat_at_ms = ?2, relay_urls_json = ?3, capabilities_json = ?4, revision = ?5 WHERE token_hash = ?1",
+            "UPDATE hosts SET last_heartbeat_at_ms = ?2, liveness_online = 1, relay_urls_json = ?3, capabilities_json = ?4, revision = ?5 WHERE token_hash = ?1",
             params![token.bytes(), now, routes, caps, next],
+        )?;
+        next
+    } else if expired_others {
+        let next = advance(db)?;
+        db.execute(
+            "UPDATE hosts SET last_heartbeat_at_ms = ?2, liveness_online = 1 WHERE token_hash = ?1",
+            params![token.bytes(), now],
         )?;
         next
     } else {
         db.execute(
-            "UPDATE hosts SET last_heartbeat_at_ms = ?2 WHERE token_hash = ?1",
+            "UPDATE hosts SET last_heartbeat_at_ms = ?2, liveness_online = 1 WHERE token_hash = ?1",
             params![token.bytes(), now],
         )?;
         previous_revision
@@ -705,7 +755,7 @@ pub(super) fn revoke_host(
     require_control(db, token)?;
     let root = request.root_id.as_str();
     let host_changed = db.execute(
-        "UPDATE hosts SET revoked_at_ms = ?2, last_heartbeat_at_ms = NULL
+        "UPDATE hosts SET revoked_at_ms = ?2, last_heartbeat_at_ms = NULL, liveness_online = 0
          WHERE root_id = ?1 AND revoked_at_ms IS NULL",
         params![root, now],
     )? != 0;
@@ -779,10 +829,11 @@ pub(super) fn snapshot(
         authenticate(db, token)?;
     }
     let hosts = db.prepare_cached(
-        "SELECT root_id, peer_id, display_name, relay_urls_json, capabilities_json, last_heartbeat_at_ms, joined_at_ms, revision
+        "SELECT root_id, peer_id, display_name, relay_urls_json, capabilities_json, last_heartbeat_at_ms, joined_at_ms, revision, liveness_online != 0
          FROM hosts WHERE revoked_at_ms IS NULL ORDER BY root_id",
     )?.query_map([], |row| {
         let last_heartbeat_at_ms = row.get(5)?;
+        let liveness_online: bool = row.get(8)?;
         Ok(ServerHostEntry {
             root_id: root_id(row, 0)?,
             peer_id: peer_id(row, 1)?,
@@ -793,7 +844,7 @@ pub(super) fn snapshot(
             joined_at_ms: row.get(6)?,
             revoked_at_ms: None,
             revision: row.get(7)?,
-            online: is_online(last_heartbeat_at_ms, now),
+            online: is_online(liveness_online, last_heartbeat_at_ms, now),
         })
     })?.collect::<rusqlite::Result<_>>()?;
     let (devices, revoked_peers) = devices(db, 0)?;
@@ -894,4 +945,162 @@ fn json_column<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Re
 
 fn conversion(index: usize, error: Box<dyn std::error::Error + Send + Sync>) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(index, Type::Text, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        run(&db, MIGRATIONS).unwrap();
+        db.execute(
+            "INSERT INTO meta (singleton, admin_token_hash) VALUES (1, ?1)",
+            [TokenHash::new("admin").bytes()],
+        )
+        .unwrap();
+        db
+    }
+
+    fn insert_host(db: &Connection, root: &str, peer: &str, token: TokenHash) {
+        let rev = advance(db).unwrap();
+        db.execute(
+            "INSERT INTO hosts (root_id, peer_id, display_name, token_hash, relay_urls_json, capabilities_json, last_heartbeat_at_ms, joined_at_ms, revision)
+             VALUES (?1, ?2, ?1, ?3, '[]', '[]', NULL, 1000, ?4)",
+            params![root, peer, token.bytes(), rev],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn heartbeat_and_offline_advance_revision_only_on_liveness_transitions() {
+        let db = seed_db();
+        let tok_a = TokenHash::new("host-a");
+        let tok_b = TokenHash::new("host-b");
+        let root_a = "aa".repeat(32);
+        let root_b = "bb".repeat(32);
+        insert_host(&db, &root_a, &"a".repeat(64), tok_a);
+        insert_host(&db, &root_b, &"b".repeat(64), tok_b);
+        let initial = revision(&db).unwrap();
+
+        let req = |since| HeartbeatRequest {
+            relay_urls: vec![],
+            capabilities: vec![],
+            since_revision: since,
+        };
+
+        // First heartbeat transitions Host A from offline -> online, advancing directory_revision.
+        let hb_a1 = heartbeat(&db, tok_a, req(Some(initial)), 1_000_000, vec![], None).unwrap();
+        assert!(hb_a1.directory_revision > initial);
+
+        // Steady-state heartbeat within ONLINE_FOR_MS does not advance directory_revision.
+        let hb_a2 = heartbeat(
+            &db,
+            tok_a,
+            req(Some(hb_a1.directory_revision)),
+            1_020_000,
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(hb_a2.directory_revision, hb_a1.directory_revision);
+
+        // Host B coming online advances directory_revision so Host A observes the transition.
+        let hb_b1 = heartbeat(&db, tok_b, req(None), 1_025_000, vec![], None).unwrap();
+        assert!(hb_b1.directory_revision > hb_a2.directory_revision);
+
+        // Explicit offline transitions Host B online -> offline and advances directory_revision once.
+        offline(&db, tok_b).unwrap();
+        let after_offline = revision(&db).unwrap();
+        assert!(after_offline > hb_b1.directory_revision);
+        offline(&db, tok_b).unwrap();
+        assert_eq!(revision(&db).unwrap(), after_offline);
+
+        // Host B comes back online (advancing both directory_revision and Host B's row revision),
+        // then times out past ONLINE_FOR_MS without calling offline().
+        let hb_b2 = heartbeat(&db, tok_b, req(None), 1_030_000, vec![], None).unwrap();
+        assert!(hb_b2.directory_revision > after_offline);
+        let snap_online = snapshot(&db, None, 1_030_000, None).unwrap();
+        let b_online = snap_online
+            .hosts
+            .iter()
+            .find(|h| h.root_id.as_str() == root_b)
+            .unwrap();
+        assert!(b_online.online);
+        assert_eq!(b_online.revision, hb_b2.directory_revision);
+
+        // Host A continues steady-state heartbeats every 30s while Host B stops heartbeating.
+        // Before Host B's timeout expires, directory_revision stays unchanged.
+        let hb_a_mid1 = heartbeat(
+            &db,
+            tok_a,
+            req(Some(hb_b2.directory_revision)),
+            1_060_000,
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(hb_a_mid1.directory_revision, hb_b2.directory_revision);
+        let hb_a_mid2 = heartbeat(
+            &db,
+            tok_a,
+            req(Some(hb_a_mid1.directory_revision)),
+            1_090_000,
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(hb_a_mid2.directory_revision, hb_b2.directory_revision);
+
+        // Once past Host B's ONLINE_FOR_MS deadline (1_030_000 + 90_000 = 1_120_000), Host A's next
+        // normal heartbeat advances directory_revision ONCE so A refreshes its directory cache and
+        // observes Host B offline, while Host B's last_heartbeat_at_ms ("Last seen") stays intact.
+        let after_timeout = 1_030_000 + ONLINE_FOR_MS;
+        let hb_a_expire = heartbeat(
+            &db,
+            tok_a,
+            req(Some(hb_a_mid2.directory_revision)),
+            after_timeout,
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert!(hb_a_expire.directory_revision > hb_a_mid2.directory_revision);
+        let snap_timed_out = snapshot(&db, None, after_timeout, None).unwrap();
+        let b_timed_out = snap_timed_out
+            .hosts
+            .iter()
+            .find(|h| h.root_id.as_str() == root_b)
+            .unwrap();
+        assert!(!b_timed_out.online);
+        assert_eq!(b_timed_out.last_heartbeat_at_ms, Some(1_030_000));
+
+        // Subsequent steady-state heartbeats from Host A do not keep advancing directory_revision.
+        let hb_a_steady = heartbeat(
+            &db,
+            tok_a,
+            req(Some(hb_a_expire.directory_revision)),
+            after_timeout + 15_000,
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hb_a_steady.directory_revision,
+            hb_a_expire.directory_revision
+        );
+
+        // When Host B reconnects after timeout, directory_revision and Host B's row revision both advance
+        // so peer DirectoryRouters detect the fresh online incarnation even if they missed offline.
+        let hb_b3 = heartbeat(&db, tok_b, req(None), after_timeout + 20_000, vec![], None).unwrap();
+        assert!(hb_b3.directory_revision > hb_a_steady.directory_revision);
+        let snap_reconnected = snapshot(&db, None, after_timeout + 20_000, None).unwrap();
+        let b_reconnected = snap_reconnected
+            .hosts
+            .iter()
+            .find(|h| h.root_id.as_str() == root_b)
+            .unwrap();
+        assert!(b_reconnected.online);
+        assert!(b_reconnected.revision > b_online.revision);
+    }
 }

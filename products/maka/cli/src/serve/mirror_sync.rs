@@ -232,6 +232,7 @@ impl<'a> Source<'a> {
             needs_you_only: false,
             room: None,
             side: SideQuestions::Any,
+            exclude_incognito: false,
         };
         let mut position = Position::Start;
         let mut revision = None;

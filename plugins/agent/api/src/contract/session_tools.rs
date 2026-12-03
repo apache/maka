@@ -103,10 +103,22 @@ pub enum SessionToolScope {
     Archived,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRemotePeerSummary")]
+pub struct RemotePeerSummary {
+    pub root_id: String,
+    pub name: String,
+    pub online: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionListInput")]
 pub struct SessionListInput {
+    /// Optional peer Root ID (64-char hex) to list non-private Sessions on another computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
     #[serde(default)]
     pub kind: Option<SessionKind>,
     #[serde(default)]
@@ -135,6 +147,9 @@ pub struct SessionListOutput {
     pub sessions: Vec<SessionSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// Other computers enrolled on the same Maka Server (returned on local listings).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<RemotePeerSummary>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]

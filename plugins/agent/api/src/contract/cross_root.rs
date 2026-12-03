@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{SessionCreateInput, SessionSendInput};
+use super::{SendDelivery, SessionCreateInput, SessionSendInput};
 use maka_agent_facts::{
     durable::ExecutionIdentity,
     room::{PublishedEvidence, RoomAuthor},
@@ -27,8 +27,25 @@ use serde::{Deserialize, Serialize};
 
 pub const ENDPOINT: &str = "agent";
 pub const READ: &str = "readRootResource";
+pub const LIST: &str = "listRootSessions";
 pub const DELIVER: &str = "deliverRootOperation";
 pub const MAX_HOPS: u8 = 6;
+
+/// Metadata manifest for a binary attachment streamed alongside a cross-Root
+/// Send or Wake call. Only this manifest (never raw bytes) is persisted in the
+/// outbox and hashed into `request_digest`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CrossRootAttachment {
+    /// Attachment stream key in the Host transport `Attachments` map.
+    pub key: String,
+    /// Source Session artifact ID on the originating Root (used when streaming on dispatch).
+    pub source_artifact_id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub bytes: u64,
+    pub digest: String,
+}
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -61,6 +78,8 @@ pub enum Action {
     Send {
         input: Box<SessionSendInput>,
         caller: Option<ExecutionIdentity>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<CrossRootAttachment>,
     },
     Wake {
         source_room_id: String,
@@ -69,6 +88,12 @@ pub enum Action {
         author: RoomAuthor,
         message: String,
         evidence: Vec<PublishedEvidence>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_envelope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<SendDelivery>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<CrossRootAttachment>,
     },
     Complete {
         original_op_id: uuid::Uuid,
@@ -76,6 +101,8 @@ pub enum Action {
         worker_session_id: String,
         message_id: String,
         status: CompletionStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 

@@ -465,15 +465,17 @@ async fn execute(
                 ResourceAddress::Session {
                     session_id,
                     through,
+                    before,
                 } => {
                     let (rendered, pinned_through) = access
-                        .render_session_resource(&session_id, through, context)
+                        .render_session_resource(&session_id, through, before.as_deref(), context)
                         .await?;
                     if !request.is_continuation() {
                         request
                             .bind_resource(&ResourceAddress::Session {
                                 session_id,
                                 through: pinned_through,
+                                before,
                             })
                             .map_err(failed)?;
                     }
