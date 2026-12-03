@@ -150,6 +150,22 @@ test('theme changes during an in-flight apply settle on the latest native appear
   assert.deepEqual(events, ['forest', 'ink']);
 });
 
+test('preview tracks the active app icon across startup, choices, split modes, and removals', async (t) => {
+  const { icons, fixture } = await setup(t, JSON.stringify({ light: 'ink' }));
+  const catalog = [
+    { id: 'sky', preview: 'data:image/png;base64,sky' },
+    { id: 'ink', preview: 'data:image/png;base64,ink' },
+    { id: 'custom:1', preview: 'data:image/png;base64,custom1' },
+  ];
+  fixture.listAppIcons = async () => catalog;
+  await icons.follow('light');
+  assert.equal(icons.preview(), 'data:image/png;base64,ink');
+  await icons.choose('light', 'custom:1');
+  assert.equal(icons.preview(), 'data:image/png;base64,custom1');
+  await icons.remove('custom:1');
+  assert.equal(icons.preview(), 'data:image/png;base64,sky');
+});
+
 test('a selection replaces malformed saved JSON and survives restart', async (t) => {
   const { icons, restart, events } = await setup(t, '{');
   await icons.follow('dark');

@@ -204,6 +204,7 @@ import { createScopedCatalog } from '../../../../products/maka/workbench/app/sco
 import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
 import {
   applicationMenu,
+  hasTopChromeBar,
   ownTitleBar,
   PANEL_INSET,
 } from '../../../../products/maka/workbench/app/chrome';
@@ -4019,7 +4020,10 @@ export function createConversationUi(
                           platform.idiom === 'terminal'
                             ? { backgroundColor: C.background }
                             : // The panel's inset keeps the header on the window controls' center line.
-                              { backgroundColor: C.chrome, paddingTop: PANEL_INSET }
+                              {
+                                backgroundColor: C.chrome,
+                                paddingTop: hasTopChromeBar() ? 0 : PANEL_INSET,
+                              }
                         }
                       >
                         <Header

@@ -32,7 +32,7 @@ import {
   type ViewStyle,
 } from 'nsh';
 import { Button, Popover } from 'nsh/base';
-import { PANEL_INSET, TITLE_BAR_HEIGHT } from './chrome';
+import { hasTopChromeBar, PANEL_INSET, TITLE_BAR_HEIGHT, windowTitleBarHeight } from './chrome';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import {
@@ -498,7 +498,11 @@ export function Toaster(props: {
           style={[
             {
               position: 'absolute',
-              top: props.top ?? PANEL_INSET + TITLE_BAR_HEIGHT + 8,
+              top:
+                props.top ??
+                (hasTopChromeBar()
+                  ? windowTitleBarHeight() + 8
+                  : PANEL_INSET + TITLE_BAR_HEIGHT + 8),
               right: props.right ?? PANEL_INSET + 16,
               width: cardWidth(),
               height: stackHeight(),

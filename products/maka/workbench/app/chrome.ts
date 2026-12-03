@@ -26,8 +26,15 @@ import { appUpdater } from './appUpdater';
 import { tr } from './locale';
 
 export const ownTitleBar = isAvailable && platform.desktop && platform.idiom !== 'terminal';
-/** The headers' height, which the system's window controls are centered in. */
+/** The headers' height on macOS, which the system's traffic lights are centered in. */
 export const TITLE_BAR_HEIGHT = 48;
+/** Dedicated top chrome bar height on Windows/Linux where window controls sit on the right. */
+export const TOP_CHROME_HEIGHT = 38;
+/** True on Windows/Linux desktop where a dedicated top chrome bar owns the window controls strip. */
+export const hasTopChromeBar = () => ownTitleBar && platform.os !== 'macos';
+/** Native window title bar height matching the active desktop chrome layout. */
+export const windowTitleBarHeight = () =>
+  hasTopChromeBar() ? TOP_CHROME_HEIGHT : TITLE_BAR_HEIGHT;
 /** Minimum content size matching desktop-shell's `MIN_SIZE` (narrowest layout the sidebar folds for). */
 export const WINDOW_MIN_SIZE = { width: 640, height: 480 } as const;
 /** How far the desktop's content panel sits from the window's top, right and bottom edges. */
@@ -44,15 +51,18 @@ export function windowTitle(title: () => string | null) {
 /** Room for the window controls at the left end of a header along the top edge. */
 export const controlsLeft = (atLeftEdge: boolean) =>
   ownTitleBar && atLeftEdge ? titleBar().left : 0;
-/** Room for the window controls at the right end (Windows and Linux). */
-export const controlsRight = (atRightEdge: boolean) =>
+/** Raw OS window controls width at the right edge (used by the top chrome bar and fullscreen overlays). */
+export const rawControlsRight = (atRightEdge: boolean) =>
   ownTitleBar && atRightEdge ? titleBar().right : 0;
+/** Room for the window controls at the right end of an inner header (0 when the top chrome bar owns them). */
+export const controlsRight = (atRightEdge: boolean) =>
+  hasTopChromeBar() ? 0 : rawControlsRight(atRightEdge);
 /** Top inset for a card at the right edge of the content panel. */
 export const cardTopInset = (atRightEdge: boolean) =>
   controlsRight(atRightEdge) > 0 ? Math.max(12, titleBar().height - PANEL_INSET + 4) : 12;
 /** A dialog's top padding, kept clear of the window controls. */
 export const dialogTop = (padding: number) =>
-  ownTitleBar ? Math.max(padding, TITLE_BAR_HEIGHT) : padding;
+  ownTitleBar ? Math.max(padding, windowTitleBarHeight()) : padding;
 /** Makes a header move the window, as the system's title bar does. */
 export const windowDrag = ownTitleBar ? { windowDrag: true } : undefined;
 

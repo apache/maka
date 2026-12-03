@@ -32,7 +32,7 @@ import { HostProvider, type Host } from '../../../../products/maka/workbench/app
 import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
 import { WindowDialog } from '../../../../products/maka/workbench/app/ModalDialog';
 import { C, Header } from '../../../../products/maka/workbench/app/ui';
-import { PANEL_INSET } from '../../../../products/maka/workbench/app/chrome';
+import { hasTopChromeBar, PANEL_INSET } from '../../../../products/maka/workbench/app/chrome';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { createResources } from '../../../workspace/workspace-files/ui/resources';
 import { ResourcePane } from '../../../workspace/workspace-files/ui/ResourcePane';
@@ -254,7 +254,7 @@ export function RoomView(props: {
           style={{ flex: 1, backgroundColor: C.scrim }}
         >
           <View style={{ flex: 1, width: '100%', maxWidth: 320, backgroundColor: C.chrome }}>
-            <View style={{ paddingTop: PANEL_INSET }}>
+            <View style={{ paddingTop: hasTopChromeBar() ? 0 : PANEL_INSET }}>
               <Header
                 title={tr('Rooms')}
                 browser={{

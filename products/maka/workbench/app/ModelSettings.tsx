@@ -54,7 +54,14 @@ import type { SettingsOperations } from './settingsOperations';
 import { contributionTitle } from './plugins/context';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { controlsRight, ownTitleBar, PANEL_INSET, TITLE_BAR_HEIGHT, windowDrag } from './chrome';
+import {
+  controlsRight,
+  hasTopChromeBar,
+  ownTitleBar,
+  PANEL_INSET,
+  TITLE_BAR_HEIGHT,
+  windowDrag,
+} from './chrome';
 import { InlineCallout } from './Feedback';
 import { hasOpenModalSurface } from './ModalDialog';
 import { toast } from './toastStore';
@@ -513,7 +520,7 @@ export function ModelSettings(props: {
     </Each>
   );
   const narrowBackBar = () => {
-    if (ownTitleBar) {
+    if (ownTitleBar && !hasTopChromeBar()) {
       return (
         <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
           <View
@@ -536,7 +543,7 @@ export function ModelSettings(props: {
           flexDirection: 'row',
           alignItems: 'center',
           paddingHorizontal: 8,
-          paddingTop: 8,
+          paddingTop: hasTopChromeBar() ? 4 : 8,
         }}
       >
         {backToApp(false)}
@@ -601,12 +608,18 @@ export function ModelSettings(props: {
             width: 224,
             flexShrink: 0,
             backgroundColor: terminal ? C.background : C.chrome,
-            paddingTop: terminal ? 0 : ownTitleBar ? 0 : 12,
+            paddingTop: terminal
+              ? 0
+              : ownTitleBar && !hasTopChromeBar()
+                ? 0
+                : hasTopChromeBar()
+                  ? 4
+                  : 12,
             gap: terminal ? 0 : 8,
             ...(terminal ? { borderRightWidth: 1, borderRightColor: C.line } : {}),
           }}
         >
-          {ownTitleBar ? (
+          {ownTitleBar && !hasTopChromeBar() ? (
             <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
               <View />
             </TitleBar>
@@ -642,14 +655,14 @@ export function ModelSettings(props: {
           minHeight: 0,
           margin: terminal ? 0 : PANEL_INSET,
           marginLeft: terminal || rail() ? 0 : PANEL_INSET,
-          marginTop: terminal ? 0 : rail() ? PANEL_INSET : 0,
+          marginTop: terminal ? 0 : hasTopChromeBar() ? 0 : rail() ? PANEL_INSET : 0,
           ...(terminal && rail() ? { paddingLeft: 16 } : {}),
           backgroundColor: terminal ? undefined : C.panel,
           borderRadius: terminal ? 0 : radius(12),
           overflow: 'hidden',
         }}
       >
-        <View desktop={rail() ? windowDrag : undefined}>
+        <View desktop={rail() && !hasTopChromeBar() ? windowDrag : undefined}>
           <View
             style={{
               width: '100%',

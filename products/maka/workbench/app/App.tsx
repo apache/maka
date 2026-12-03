@@ -23,6 +23,7 @@ import {
   computed,
   createAnimatedValue,
   effect,
+  Image,
   keymap,
   platform,
   reduceMotion,
@@ -64,6 +65,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { currentWindow } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
+import { appIcons } from './appIcons';
 import { appUpdater } from './appUpdater';
 import {
   createQuickTools,
@@ -71,7 +73,16 @@ import {
   QuickToolsSettings,
   type QuickTools,
 } from './QuickTools';
-import { ownTitleBar, routeRootCreation, windowTitle } from './chrome';
+import logo from './assets/maka.png';
+import {
+  hasTopChromeBar,
+  ownTitleBar,
+  rawControlsRight,
+  routeRootCreation,
+  TOP_CHROME_HEIGHT,
+  windowDrag,
+  windowTitle,
+} from './chrome';
 import {
   createPreviewDialog,
   createSidebarHover,
@@ -100,7 +111,9 @@ import {
   quietFocusStyle,
   radius,
   raisedControlStyle,
+  SidebarToggle,
   fontSizes,
+  fontWeights,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { InteractionAction } from './InteractionComposer';
@@ -1388,6 +1401,7 @@ function App(
       };
     }),
   );
+  let topChromeSidebarHovered = false;
   return (
     <View
       style={{
@@ -1396,6 +1410,57 @@ function App(
         backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
       }}
     >
+      <If when={hasTopChromeBar()}>
+        <View
+          testID="top-chrome-bar"
+          desktop={windowDrag}
+          style={{
+            height: TOP_CHROME_HEIGHT,
+            flexShrink: 0,
+            flexDirection: 'row',
+            alignItems: 'center',
+            paddingLeft: 12,
+            paddingRight: rawControlsRight(true) + 8,
+            gap: 8,
+            backgroundColor: C.chrome,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <Image
+              src={appIcons.preview() ?? logo}
+              style={[{ width: 18, height: 18 }, { objectFit: 'contain' }]}
+            />
+            <Text
+              style={{
+                fontSize: fontSizes.caption,
+                fontWeight: fontWeights.semibold,
+                color: C.text,
+              }}
+            >
+              Maka
+            </Text>
+          </View>
+          <If when={!settingsOpened()}>
+            <SidebarToggle
+              expanded={sidebarExpanded()}
+              hover={(inside) => {
+                topChromeSidebarHovered = inside;
+                if (!sidebarExpanded()) sidebarHover.hover(inside);
+              }}
+              toggle={() => {
+                if (sidebarExpanded()) {
+                  if (topChromeSidebarHovered) sidebarHover.suppressUntilExit();
+                  sidebarExpanded.set(false);
+                } else {
+                  sidebarHover.close();
+                  sidebarExpanded.set(true);
+                }
+              }}
+            />
+          </If>
+          <View style={{ flex: 1, minWidth: 0 }} />
+        </View>
+      </If>
       <If when={ownTitleBar}>
         <QuickLauncher
           quick={props.quick}

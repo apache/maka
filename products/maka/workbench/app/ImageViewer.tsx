@@ -20,7 +20,7 @@
 import { cleanup, createAnimatedValue, Image, inputAction, keymap, signal, Text, View } from 'nsh';
 import type { PinchEvent, PressEvent, ViewRef, WheelEvent } from 'nsh';
 import { Button } from 'nsh/base';
-import { controlsLeft, controlsRight, ownTitleBar, TITLE_BAR_HEIGHT } from './chrome';
+import { controlsLeft, ownTitleBar, rawControlsRight, windowTitleBarHeight } from './chrome';
 import { WindowDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -377,11 +377,11 @@ export function ImageViewer(props: {
           top: 0,
           left: 0,
           right: 0,
-          minHeight: TITLE_BAR_HEIGHT,
+          minHeight: windowTitleBarHeight(),
           paddingTop: 6,
           paddingBottom: 6,
           paddingLeft: 16 + controlsLeft(true),
-          paddingRight: 16 + controlsRight(true),
+          paddingRight: 16 + rawControlsRight(true),
         }
       : { top: 16, left: 16, right: 16 }),
   } as const;
@@ -400,15 +400,15 @@ export function ImageViewer(props: {
       >
         <Canvas />
         {/* Light mode on Windows/Linux draws dark window caption glyphs in the top-right corner; back them with chrome fill so they remain visible over the dark viewer. */}
-        <If when={ownTitleBar && !isDark() && controlsRight(true) > 0}>
+        <If when={ownTitleBar && !isDark() && rawControlsRight(true) > 0}>
           <View
             style={[
               {
                 position: 'absolute',
                 top: 0,
                 right: 0,
-                width: controlsRight(true),
-                height: TITLE_BAR_HEIGHT,
+                width: rawControlsRight(true),
+                height: windowTitleBarHeight(),
                 backgroundColor: C.chrome,
                 borderBottomLeftRadius: radius(8),
               },

@@ -2602,7 +2602,7 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
     <If when={activeCount() > 0}>
       <Button
         accessibilityLabel={tr('Automations ({count})', { count: activeCount() })}
-        tooltip={textTooltip(() => tr('Automations ({count})', { count: activeCount() }))}
+        tooltip={textTooltip(() => tr('Automations ({count})', { count: activeCount() }), 'bottom')}
         onPress={props.open}
         style={{
           ...toolbarControlStyle(),

@@ -31,7 +31,7 @@ import {
 import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
 import { C, lineWidth, radius } from './ui';
 import { tr } from './locale';
-import { cardTopInset, dialogTop, PANEL_INSET, windowDrag } from './chrome';
+import { cardTopInset, dialogTop, hasTopChromeBar, PANEL_INSET, windowDrag } from './chrome';
 import { WindowDialog } from './ModalDialog';
 
 const CELL = 8;
@@ -261,6 +261,7 @@ export function Workbench(props: {
                 flex: 1,
                 minHeight: 0,
                 margin: INSET,
+                marginTop: hasTopChromeBar() ? 0 : INSET,
                 marginLeft: browser() ? 0 : INSET,
                 borderRadius: radius(12),
                 overflow: 'hidden',
