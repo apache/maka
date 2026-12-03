@@ -47,7 +47,7 @@ pub(super) async fn routed_read(
     let reply = tokio::select! {
         biased;
         () = stop.cancelled() => return Err(failed("Workspace file operation cancelled")),
-        result = router.call(target_root, ENDPOINT, READ, input, None) => result.map_err(failed)?,
+        result = router.call(target_root, ENDPOINT, READ, input, Default::default(), None) => result.map_err(failed)?,
     };
     Ok(match serde_json::from_value(reply).map_err(failed)? {
         ReadOutput::Page { value } => Output::Json(value),

@@ -808,13 +808,12 @@ impl Rig {
             },
         )]);
         if self.root_router.is_some() {
-            use maka_agent_api::contract::cross_root::{DELIVER, READ};
-            endpoints
-                .get_mut("agent")
-                .unwrap()
-                .grant
-                .methods
-                .extend([DELIVER.into(), READ.into()]);
+            use maka_agent_api::contract::cross_root::{DELIVER, LIST, READ};
+            endpoints.get_mut("agent").unwrap().grant.methods.extend([
+                DELIVER.into(),
+                READ.into(),
+                LIST.into(),
+            ]);
         }
         if model_test {
             endpoints.insert(

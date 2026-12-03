@@ -28,6 +28,8 @@ import type {
   AgentModelChoice,
   AgentObservation,
   AgentProject,
+  AgentRoomDeliveryState,
+  AgentRoomMember,
   AgentRoomMessage,
   AgentSendResult,
   AgentSession,
@@ -48,7 +50,9 @@ import {
   Plus,
   ShieldAlert,
   Square,
+  Users,
   Wrench,
+  X,
 } from 'lucide-react';
 import {
   type FormEvent,
@@ -56,6 +60,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -80,6 +85,15 @@ import {
   refreshRoomStaleAnchors,
   visibleRoomItems,
 } from '../lib/preview';
+import {
+  buildHostNameMap,
+  formatDeliveryTarget,
+  formatRoomAuthor,
+  formatRoomMemberName,
+  formatRoomMentionToken,
+  indexRoomMembers,
+  roomMemberKey,
+} from '../lib/roomFormat';
 import { HostOfflineError, MakaWebRpcClient, MutationUnsettledError } from '../lib/webRpc';
 
 interface WorkspaceOption {
@@ -114,6 +128,7 @@ export type SessionSendState = { status: 'sending' } | { status: 'unsettled'; re
 export function LiveChatView(props: {
   api: MakaServerApi;
   host: ServerHostEntry;
+  hosts: ServerHostEntry[];
   initialSessionId: string | null;
   onSelectSession: (sessionId: string | null, kind?: 'agent' | 'room') => void;
   onOffline: (
@@ -376,6 +391,8 @@ export function LiveChatView(props: {
         key={selectedId}
         rpc={rpc}
         host={props.host}
+        hosts={props.hosts}
+        localSessions={sessions}
         sessionId={selectedId}
         sessionHint={activeSession}
         models={models}
@@ -558,6 +575,8 @@ export function LiveChatView(props: {
 function LiveSessionPane(props: {
   rpc: MakaWebRpcClient;
   host: ServerHostEntry;
+  hosts: ServerHostEntry[];
+  localSessions: AgentSession[];
   sessionId: string;
   sessionHint: AgentSession | null;
   models: AgentModelChoice[];
@@ -576,7 +595,10 @@ function LiveSessionPane(props: {
   const [roomBeforeId, setRoomBeforeId] = useState<string | null>(null);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [roomItems, setRoomItems] = useState<AgentRoomMessage[]>([]);
-  const [roomParticipants, setRoomParticipants] = useState<Map<string, string>>(new Map());
+  const [roomPageParticipants, setRoomPageParticipants] = useState<AgentRoomMember[]>([]);
+  const [roomMembers, setRoomMembers] = useState<AgentRoomMember[]>([]);
+  const [roomMembersOpen, setRoomMembersOpen] = useState(false);
+  const [expandedDeliveryKey, setExpandedDeliveryKey] = useState<string | null>(null);
   const [interactions, setInteractions] = useState<InteractionRecord[]>([]);
   const [respondingId, setRespondingId] = useState<string | null>(null);
   const [preview, setPreview] = useState<LivePreviewSnapshot>(EMPTY_PREVIEW);
@@ -831,13 +853,17 @@ function LiveSessionPane(props: {
           if (reconciledTail.resetToTail) {
             roomStaleAnchorsRef.current.clear();
           }
-          const map = new Map<string, string>();
-          for (const p of hist.page.participants ?? []) {
-            if ('sessionId' in p && 'title' in p) {
-              map.set(String(p.sessionId), String(p.title));
+          setRoomPageParticipants(hist.page.participants ?? []);
+          try {
+            const state = await props.rpc.agentQuery('roomState', {
+              sessionId: props.sessionId,
+            });
+            if (mountedRef.current && seq === snapshotSeqRef.current) {
+              setRoomMembers(state.members ?? []);
             }
+          } catch {
+            // Fall back to page participants if roomState is momentarily unavailable.
           }
-          setRoomParticipants(map);
           setEntries([]);
           setBeforeCursor(null);
 
@@ -956,6 +982,15 @@ function LiveSessionPane(props: {
         roomWindowRef.current = res.next;
         setRoomItems(visibleRoomItems(res.next.raw));
         setRoomBeforeId(res.next.beforeId);
+        if (page.page.participants?.length) {
+          setRoomPageParticipants((prev) => {
+            const byKey = indexRoomMembers(prev);
+            for (const p of page.page.participants ?? []) {
+              byKey.set(roomMemberKey(p), p);
+            }
+            return [...byKey.values()];
+          });
+        }
       } else if (page.kind === 'ready') {
         const older = page.chunks ?? [];
         olderChunksRef.current = combineHistoryChunks(older, olderChunksRef.current);
@@ -1208,6 +1243,27 @@ function LiveSessionPane(props: {
 
   const isEmptyHero = !loading && !isRoom && entries.length === 0 && !showLivePreview;
 
+  const hostNames = useMemo(() => buildHostNameMap(props.hosts), [props.hosts]);
+  const memberIndex = useMemo(() => {
+    const merged = indexRoomMembers(roomPageParticipants);
+    for (const member of roomMembers) {
+      merged.set(roomMemberKey(member), member);
+    }
+    return merged;
+  }, [roomMembers, roomPageParticipants]);
+  const activeRoomMembers = useMemo(() => roomMembers.filter((m) => !m.unavailable), [roomMembers]);
+  const insertMention = useCallback(
+    (member: AgentRoomMember) => {
+      const token = formatRoomMentionToken(member, hostNames);
+      setDraft((prev) => {
+        if (!prev.trim()) return `${token} `;
+        const sep = prev.endsWith(' ') || prev.endsWith('\n') ? '' : ' ';
+        return `${prev}${sep}${token} `;
+      });
+    },
+    [hostNames, setDraft],
+  );
+
   // Desktop Composer card: 24px radius, 8px padding, concentric 32px (16px radius) round primary button.
   const composerBlock = (
     <div className="mx-auto w-full max-w-[740px] space-y-2.5">
@@ -1278,6 +1334,26 @@ function LiveSessionPane(props: {
           isEmptyHero ? 'min-h-[120px] justify-between' : ''
         }`}
       >
+        {isRoom && activeRoomMembers.length > 0 && (
+          <div className="flex items-center gap-1.5 overflow-x-auto px-1.5 pt-1">
+            {activeRoomMembers.map((member) => {
+              const key = roomMemberKey(member);
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => insertMention(member)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full bg-panel px-2.5 py-0.5 text-[11px] font-medium text-secondary transition-colors hover:bg-pressed hover:text-ink"
+                >
+                  <span className="text-muted">@</span>
+                  <span className="max-w-[180px] truncate">
+                    {formatRoomMemberName(member, hostNames)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
         <textarea
           rows={isEmptyHero ? 3 : 2}
           value={draft}
@@ -1365,6 +1441,17 @@ function LiveSessionPane(props: {
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2 pr-2 text-xs text-muted md:pr-0">
+          {isRoom && (
+            <button
+              type="button"
+              onClick={() => setRoomMembersOpen(true)}
+              aria-label={props.tr('Room members')}
+              className="inline-flex h-8 items-center gap-1.5 rounded-[8px] px-2.5 text-xs font-medium text-secondary transition-colors hover:bg-card hover:text-ink"
+            >
+              <Users className="h-3.5 w-3.5" />
+              <span>{activeRoomMembers.length}</span>
+            </button>
+          )}
           {activeRunId && (
             <span className="inline-flex items-center gap-1.5 text-accent-text">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1425,18 +1512,15 @@ function LiveSessionPane(props: {
                       </div>
                     )}
                     {roomItems.map((item) => {
-                      const authorId =
-                        item.author.kind === 'human'
-                          ? null
-                          : item.author.kind === 'session'
-                            ? item.author.execution.sessionId
-                            : item.author.sessionId;
-                      const sender =
-                        authorId === null
-                          ? props.tr('You')
-                          : (roomParticipants.get(authorId) ?? authorId);
+                      const sender = formatRoomAuthor(
+                        item.author,
+                        memberIndex,
+                        hostNames,
+                        props.tr('You'),
+                      );
+                      const states = item.deliveryStates ?? [];
                       return (
-                        <article key={item.id} className="space-y-1">
+                        <article key={item.id} className="space-y-1.5">
                           <div className="flex items-center gap-2 text-xs text-muted">
                             <span className="font-medium text-secondary">{sender}</span>
                             <span>{formatRelative(item.at)}</span>
@@ -1448,6 +1532,31 @@ function LiveSessionPane(props: {
                               copiedLabel={props.tr('Copied')}
                             />
                           </div>
+                          {states.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                              {states.map((state, idx) => {
+                                const pillKey = `${item.id}:${state.sessionId}:${idx}`;
+                                return (
+                                  <RoomDeliveryPill
+                                    key={pillKey}
+                                    state={state}
+                                    targetLabel={formatDeliveryTarget(
+                                      state.sessionId,
+                                      memberIndex,
+                                      hostNames,
+                                    )}
+                                    expanded={expandedDeliveryKey === pillKey}
+                                    onToggle={() =>
+                                      setExpandedDeliveryKey((prev) =>
+                                        prev === pillKey ? null : pillKey,
+                                      )
+                                    }
+                                    tr={props.tr}
+                                  />
+                                );
+                              })}
+                            </div>
+                          )}
                         </article>
                       );
                     })}
@@ -1577,7 +1686,479 @@ function LiveSessionPane(props: {
           </footer>
         </>
       )}
+
+      {isRoom && (
+        <RoomMembersDialog
+          open={roomMembersOpen}
+          onOpenChange={setRoomMembersOpen}
+          rpc={props.rpc}
+          roomId={props.sessionId}
+          host={props.host}
+          hosts={props.hosts}
+          localSessions={props.localSessions}
+          members={roomMembers}
+          hostNames={hostNames}
+          onUpdated={() => void requestSnapshotRefresh(false)}
+          onOffline={(code) => onOfflineRef.current(code)}
+          tr={props.tr}
+        />
+      )}
     </div>
+  );
+}
+
+function RoomDeliveryPill(props: {
+  state: AgentRoomDeliveryState;
+  targetLabel: string;
+  expanded: boolean;
+  onToggle: () => void;
+  tr: (key: string, params?: Record<string, string | number>) => string;
+}) {
+  const { state } = props;
+  let statusLabel = '';
+  let tone = 'bg-card text-muted';
+  let spinning = false;
+  let reason: string | null = null;
+
+  switch (state.kind) {
+    case 'queued':
+      statusLabel = props.tr('Queued');
+      break;
+    case 'working':
+      statusLabel = props.tr('Working');
+      tone = 'bg-card text-accent-text';
+      spinning = true;
+      break;
+    case 'waiting':
+      statusLabel = props.tr('Waiting');
+      tone = 'bg-card text-warning';
+      break;
+    case 'replied':
+      statusLabel = props.tr('Replied');
+      tone = 'bg-card text-success';
+      break;
+    case 'reacted':
+      statusLabel = state.emoji;
+      break;
+    case 'silent':
+      statusLabel = props.tr('Finished');
+      break;
+    case 'stopped':
+      statusLabel = props.tr('Stopped');
+      break;
+    case 'failed':
+      statusLabel = props.tr('Failed');
+      tone = 'bg-card text-danger';
+      reason = state.reason ?? null;
+      break;
+    case 'rejected':
+      statusLabel = props.tr('Rejected');
+      tone = 'bg-card text-danger';
+      reason = state.reason;
+      break;
+  }
+
+  const content = (
+    <>
+      {spinning && <Loader2 className="h-3 w-3 shrink-0 animate-spin" />}
+      <span className="max-w-[180px] truncate text-secondary">{props.targetLabel}</span>
+      <span>·</span>
+      <span>{statusLabel}</span>
+    </>
+  );
+
+  if (!reason) {
+    return (
+      <span
+        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${tone}`}
+      >
+        {content}
+      </span>
+    );
+  }
+
+  return (
+    <div className="inline-flex flex-col items-start gap-1">
+      <button
+        type="button"
+        aria-expanded={props.expanded}
+        onClick={props.onToggle}
+        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-85 ${tone}`}
+      >
+        {content}
+      </button>
+      {props.expanded && (
+        <span className="max-w-[360px] rounded-[8px] bg-card px-2.5 py-1 text-[11px] break-words text-danger">
+          {reason}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function RoomMembersDialog(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  rpc: MakaWebRpcClient;
+  roomId: string;
+  host: ServerHostEntry;
+  hosts: ServerHostEntry[];
+  localSessions: AgentSession[];
+  members: AgentRoomMember[];
+  hostNames: ReadonlyMap<string, string>;
+  onUpdated: () => void;
+  onOffline: (code?: HostOfflineError['code']) => void;
+  tr: (key: string, params?: Record<string, string | number>) => string;
+}) {
+  const [selectedRootId, setSelectedRootId] = useState<string>(props.host.rootId);
+  const [remoteAgents, setRemoteAgents] = useState<
+    Array<{ id: string; title: string; workspacePath: string }>
+  >([]);
+  const [remoteNextCursor, setRemoteNextCursor] = useState<string | null>(null);
+  const [loadingRemote, setLoadingRemote] = useState(false);
+  const [loadingMoreRemote, setLoadingMoreRemote] = useState(false);
+  const [candidateQuery, setCandidateQuery] = useState('');
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [dialogError, setDialogError] = useState('');
+  const remoteRequestSeqRef = useRef(0);
+  const onOfflineRef = useRef(props.onOffline);
+  onOfflineRef.current = props.onOffline;
+
+  const availableHosts = useMemo(() => {
+    const others = props.hosts.filter(
+      (h) => h.rootId !== props.host.rootId && h.online && h.revokedAtMs === null,
+    );
+    return [props.host, ...others];
+  }, [props.host, props.hosts]);
+
+  useEffect(() => {
+    if (!availableHosts.some((h) => h.rootId === selectedRootId)) {
+      setSelectedRootId(props.host.rootId);
+    }
+  }, [availableHosts, selectedRootId, props.host.rootId]);
+
+  const memberKeys = useMemo(
+    () => new Set(props.members.filter((m) => !m.unavailable).map((m) => roomMemberKey(m))),
+    [props.members],
+  );
+
+  useEffect(() => {
+    if (!props.open) return;
+    const seq = ++remoteRequestSeqRef.current;
+    setDialogError('');
+    setRemoteNextCursor(null);
+    setLoadingMoreRemote(false);
+    if (selectedRootId === props.host.rootId) {
+      setRemoteAgents([]);
+      setLoadingRemote(false);
+      return;
+    }
+    const query = candidateQuery.trim() || null;
+    setLoadingRemote(true);
+    void props.rpc
+      .agentQuery('sessionList', {
+        rootId: selectedRootId,
+        kind: 'agent',
+        query,
+        limit: 50,
+      })
+      .then((res) => {
+        if (seq !== remoteRequestSeqRef.current) return;
+        setRemoteAgents(
+          (res.sessions ?? [])
+            .filter((s) => !s.archived && s.kind === 'agent')
+            .map((s) => ({ id: s.id, title: s.title, workspacePath: s.workspacePath })),
+        );
+        setRemoteNextCursor(res.nextCursor ?? null);
+      })
+      .catch((cause) => {
+        if (seq !== remoteRequestSeqRef.current) return;
+        if (cause instanceof HostOfflineError) {
+          onOfflineRef.current(cause.code);
+          return;
+        }
+        setRemoteAgents([]);
+        setDialogError(cause instanceof Error ? cause.message : String(cause));
+      })
+      .finally(() => {
+        if (seq === remoteRequestSeqRef.current) setLoadingRemote(false);
+      });
+    return () => {
+      remoteRequestSeqRef.current += 1;
+    };
+  }, [props.open, selectedRootId, candidateQuery, props.host.rootId, props.rpc]);
+
+  const loadMoreRemoteAgents = async () => {
+    if (!remoteNextCursor || loadingMoreRemote || selectedRootId === props.host.rootId) return;
+    const seq = remoteRequestSeqRef.current;
+    setLoadingMoreRemote(true);
+    setDialogError('');
+    try {
+      const res = await props.rpc.agentQuery('sessionList', {
+        rootId: selectedRootId,
+        kind: 'agent',
+        query: candidateQuery.trim() || null,
+        cursor: remoteNextCursor,
+        limit: 50,
+      });
+      if (seq !== remoteRequestSeqRef.current) return;
+      const incoming = (res.sessions ?? [])
+        .filter((s) => !s.archived && s.kind === 'agent')
+        .map((s) => ({ id: s.id, title: s.title, workspacePath: s.workspacePath }));
+      setRemoteAgents((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        const merged = [...prev];
+        for (const item of incoming) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            merged.push(item);
+          }
+        }
+        return merged;
+      });
+      setRemoteNextCursor(res.nextCursor ?? null);
+    } catch (cause) {
+      if (seq !== remoteRequestSeqRef.current) return;
+      if (cause instanceof HostOfflineError) {
+        props.onOffline(cause.code);
+        return;
+      }
+      setDialogError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (seq === remoteRequestSeqRef.current) setLoadingMoreRemote(false);
+    }
+  };
+
+  const candidates = useMemo(() => {
+    const isLocal = selectedRootId === props.host.rootId;
+    const queryLower = candidateQuery.trim().toLowerCase();
+    const raw = isLocal
+      ? props.localSessions
+          .filter((s) => {
+            if (s.kind !== 'agent' || s.archived) return false;
+            if (!queryLower) return true;
+            return (
+              s.title.toLowerCase().includes(queryLower) ||
+              s.workspace.path.toLowerCase().includes(queryLower)
+            );
+          })
+          .map((s) => ({ id: s.id, title: s.title, workspacePath: s.workspace.path }))
+      : remoteAgents;
+    return raw.filter((item) => {
+      const key = isLocal ? item.id : `maka://root/${selectedRootId}/session/${item.id}`;
+      return !memberKeys.has(key);
+    });
+  }, [
+    selectedRootId,
+    candidateQuery,
+    props.host.rootId,
+    props.localSessions,
+    remoteAgents,
+    memberKeys,
+  ]);
+
+  const addMember = async (candidate: { id: string; title: string }) => {
+    const isLocal = selectedRootId === props.host.rootId;
+    const key = isLocal ? candidate.id : `maka://root/${selectedRootId}/session/${candidate.id}`;
+    setBusyKey(key);
+    setDialogError('');
+    try {
+      const targetHost = availableHosts.find((h) => h.rootId === selectedRootId);
+      await props.rpc.agentMutate('roomManage', {
+        sessionId: props.roomId,
+        action: isLocal
+          ? { kind: 'add_members', memberSessionIds: [candidate.id] }
+          : {
+              kind: 'add_remote_member',
+              rootId: selectedRootId,
+              sessionId: candidate.id,
+              memberTitle: candidate.title,
+              rootName: targetHost?.displayName ?? null,
+            },
+      });
+      props.onUpdated();
+    } catch (cause) {
+      if (cause instanceof HostOfflineError) {
+        props.onOffline(cause.code);
+        return;
+      }
+      setDialogError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const removeMember = async (member: AgentRoomMember) => {
+    const key = roomMemberKey(member);
+    setBusyKey(key);
+    setDialogError('');
+    try {
+      await props.rpc.agentMutate('roomManage', {
+        sessionId: props.roomId,
+        action: member.rootId
+          ? { kind: 'remove_remote_member', rootId: member.rootId, sessionId: member.sessionId }
+          : { kind: 'remove_members', memberSessionIds: [member.sessionId] },
+      });
+      props.onUpdated();
+    } catch (cause) {
+      if (cause instanceof HostOfflineError) {
+        props.onOffline(cause.code);
+        return;
+      }
+      setDialogError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const activeMembers = props.members.filter((m) => !m.unavailable);
+
+  return (
+    <ModalDialog
+      open={props.open}
+      onOpenChange={props.onOpenChange}
+      title={props.tr('Room members')}
+      closeLabel={props.tr('Close')}
+    >
+      <div className="space-y-4">
+        {dialogError && (
+          <div role="alert" className="rounded-[10px] bg-card px-3 py-2 text-xs text-danger">
+            {dialogError}
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          {activeMembers.length === 0 ? (
+            <p className="py-2 text-xs text-muted">{props.tr('No members yet.')}</p>
+          ) : (
+            activeMembers.map((member) => {
+              const key = roomMemberKey(member);
+              const remoteHost = member.rootId
+                ? props.hosts.find((h) => h.rootId === member.rootId)
+                : null;
+              const online = member.rootId ? Boolean(remoteHost?.online) : true;
+              return (
+                <div
+                  key={key}
+                  className="flex items-center justify-between gap-2 rounded-[10px] bg-card px-3 py-2"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={`h-2 w-2 shrink-0 rounded-full ${online ? 'bg-success' : 'bg-muted/50'}`}
+                    />
+                    <span className="truncate text-[13px] font-medium text-ink">
+                      {formatRoomMemberName(member, props.hostNames)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyKey !== null}
+                    onClick={() => void removeMember(member)}
+                    aria-label={`${props.tr('Remove')} ${formatRoomMemberName(member, props.hostNames)}`}
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-pressed hover:text-ink disabled:opacity-40"
+                  >
+                    {busyKey === key ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <X className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="space-y-2 border-t border-line pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-secondary">{props.tr('Add member')}</span>
+            {availableHosts.length > 1 && (
+              <select
+                aria-label={props.tr('Computer')}
+                value={selectedRootId}
+                onChange={(e) => setSelectedRootId(e.target.value)}
+                className="h-7 max-w-[200px] truncate rounded-[7px] bg-card px-2 text-xs text-ink outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+              >
+                {availableHosts.map((h) => (
+                  <option key={h.rootId} value={h.rootId}>
+                    {h.displayName}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          <input
+            type="search"
+            value={candidateQuery}
+            onChange={(e) => setCandidateQuery(e.target.value)}
+            placeholder={props.tr('Search')}
+            aria-label={props.tr('Search')}
+            className="h-8 w-full rounded-[8px] border border-line bg-panel px-2.5 text-xs text-ink placeholder:text-muted outline-none focus-visible:border-accent"
+          />
+
+          {selectedRootId !== props.host.rootId && loadingRemote ? (
+            <div className="flex justify-center py-4">
+              <Loader2 className="h-4 w-4 animate-spin text-muted" />
+            </div>
+          ) : (
+            <>
+              {candidates.length === 0 ? (
+                <p className="py-2 text-xs text-muted">
+                  {props.tr('No available agents on this computer.')}
+                </p>
+              ) : (
+                <div className="max-h-52 space-y-1 overflow-y-auto">
+                  {candidates.map((candidate) => {
+                    const isLocal = selectedRootId === props.host.rootId;
+                    const key = isLocal
+                      ? candidate.id
+                      : `maka://root/${selectedRootId}/session/${candidate.id}`;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        disabled={busyKey !== null}
+                        onClick={() => void addMember(candidate)}
+                        className="flex w-full items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-left transition-colors hover:bg-card disabled:opacity-40"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate text-[13px] font-medium text-ink">
+                            {candidate.title}
+                          </div>
+                          {candidate.workspacePath && (
+                            <div className="truncate text-[11px] text-muted">
+                              {candidate.workspacePath}
+                            </div>
+                          )}
+                        </div>
+                        {busyKey === key ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted" />
+                        ) : (
+                          <Plus className="h-3.5 w-3.5 shrink-0 text-muted" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {selectedRootId !== props.host.rootId && remoteNextCursor && (
+                <div className="flex justify-center pt-1">
+                  <button
+                    type="button"
+                    disabled={loadingMoreRemote}
+                    onClick={() => void loadMoreRemoteAgents()}
+                    className="h-7 rounded-[7px] bg-card px-3 text-[11px] font-medium text-secondary hover:bg-card-raised hover:text-ink disabled:opacity-40"
+                  >
+                    {loadingMoreRemote ? props.tr('Loading…') : props.tr('Load more')}
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </ModalDialog>
   );
 }
 

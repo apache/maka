@@ -505,6 +505,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    maka_event_log::migration::Migration {
+        version: 74,
+        description: "cross-Root outbox per-root backoff, completion state, and remote member titles",
+        sql: include_str!("../migrations/0074_cross_root_room_upgrade.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {

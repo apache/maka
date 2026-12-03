@@ -519,7 +519,7 @@ impl PreparedEnqueue {
     /// Room steering never drops deliveries due to a sub-millisecond Run step advancement.
     pub fn execute_for_room(&self, c: &Connection) -> Result<Prepared<QueueCommit>, StoreError> {
         let mut command = self.command.clone();
-        if self.followup.is_none() && matches!(command.edit, QueueEdit::Enqueue { .. }) {
+        if matches!(command.edit, QueueEdit::Enqueue { .. }) {
             sql::refresh_room_enqueue(c, &self.session, &mut command)?;
         }
         self.execute_with_command(c, command)

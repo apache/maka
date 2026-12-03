@@ -531,7 +531,7 @@ pub(in crate::maka_server) fn snapshot(
     let mut hosts = BTreeMap::new();
     {
         let mut stmt = db.prepare_cached(
-            "SELECT root_id, display_name, last_heartbeat_at_ms, revoked_at_ms FROM hosts",
+            "SELECT root_id, display_name, last_heartbeat_at_ms, revoked_at_ms, liveness_online != 0 FROM hosts",
         )?;
         for row in stmt.query_map([], |row| {
             Ok((
@@ -539,12 +539,14 @@ pub(in crate::maka_server) fn snapshot(
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<u64>>(2)?,
                 row.get::<_, Option<u64>>(3)?,
+                row.get::<_, bool>(4)?,
             ))
         })? {
-            let (root_id, display_name, last_heartbeat, revoked_at) = row?;
+            let (root_id, display_name, last_heartbeat, revoked_at, liveness_online) = row?;
             let revoked = revoked_at.is_some();
             let online = !revoked
-                && last_heartbeat.is_some_and(|seen| now.saturating_sub(seen) <= ONLINE_FOR_MS);
+                && liveness_online
+                && last_heartbeat.is_some_and(|seen| now.saturating_sub(seen) < ONLINE_FOR_MS);
             let mirror_paused = paused_map.get(&root_id).copied().unwrap_or(false);
             hosts.insert(
                 root_id,
