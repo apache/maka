@@ -591,6 +591,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
               ? {}
               : {
                   opacity: completion.opened() === null ? 1 : 0,
+                  pointerEvents: completion.opened() === null ? 'auto' : 'none',
                   transitionProperty: 'opacity',
                   transitionDuration: 120,
                 }),

@@ -18,6 +18,7 @@
  */
 
 import { cleanup, keymap, mount, signal, Text, View } from 'nsh';
+import type { ComposerViewInput } from '../../../../../packages/plugin-sdk/src/composer-view';
 import { Composer } from '../../../../../plugins/agent/composer/ui/Composer';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
@@ -28,6 +29,53 @@ function Fixture() {
 
   const needsConnection = signal(false);
   const settingsCalls = signal(0);
+  const helpCalls = signal(0);
+  const draft = signal('');
+
+  const backend = {
+    kind: 'model',
+    connectionId: 'fixture',
+    modelId: 'fixture',
+    thinkingLevel: null,
+  } as const;
+  const unused = () => {
+    throw new Error('Unexpected pending composer action');
+  };
+  const pending: NonNullable<ReturnType<NonNullable<ComposerViewInput['pending']>>> = {
+    id: 'pending',
+    workspace: () => '/fixture',
+    backend: () => backend,
+    modelDetails: () => ({
+      kind: 'ready',
+      choice: { selection: backend, sourceName: 'Fixture', label: 'Fixture', thinkingLevels: [] },
+    }),
+    permissions: {
+      id: 'pending',
+      access: () => null,
+      requestPermissions: () => null,
+      pending: () => false,
+      selectAccess: unused,
+      selectRequests: unused,
+    },
+    draft,
+    changeDraft: (text: string) => draft.set(text),
+    confirmation: () => 'fixture',
+    sending: () => false,
+    ready: () => true,
+    files: () => [],
+    picking: () => false,
+    intake: unused,
+    reportError: unused,
+    removeFile: unused,
+    openPicker: unused,
+    submit: unused,
+    completion: {
+      files: null,
+      sessions: async () => [],
+      pathLabel: unused,
+      skills: async () => ({ skills: [] }),
+    },
+  };
 
   cleanup(
     keymap.bind(
@@ -41,13 +89,22 @@ function Fixture() {
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
       <Text>{`settings:${settingsCalls()}`}</Text>
+      <Text>{`help:${helpCalls()}`}</Text>
       <Composer
         active={() => true}
         session={() => null}
+        pending={() => pending}
         stopAction={() => () => {}}
         needsConnection={needsConnection}
         attach={() => {}}
-        commands={() => []}
+        commands={() => [
+          {
+            id: 'help',
+            trigger: 'help',
+            title: 'Show help',
+            run: () => helpCalls.set(helpCalls() + 1),
+          },
+        ]}
         models={<View />}
         settings={() => settingsCalls.set(settingsCalls() + 1)}
         chooseWorkspace={() => {}}

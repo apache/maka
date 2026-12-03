@@ -18,12 +18,17 @@
  */
 
 use nsh_core::{
-    Bounds, Points, Size,
+    Bounds, MountItem, NodeId, PointerEvents, Points, Size,
     element::Instance,
     platform::{Environment, Idiom, Os},
     prelude::px,
 };
 use nsh_testing::Headless;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 #[nsh_core::element::class]
 struct HeroHost;
@@ -99,6 +104,16 @@ fn assert_horizontally_centered(name: &str, item: Bounds<Points>, container: Bou
 #[test]
 fn desktop_composer_hero_centers_mark_greeting_and_connection_prompt() {
     let mut app = start(Idiom::Desktop);
+    let pointer_events = Arc::new(Mutex::new(HashMap::<NodeId, PointerEvents>::new()));
+    let tracked = Arc::clone(&pointer_events);
+    app.observe(move |_step, batch| {
+        let mut map = tracked.lock().unwrap();
+        for item in &batch.items {
+            if let MountItem::ViewProps { id, props } = item {
+                map.insert(*id, props.pointer_events);
+            }
+        }
+    });
     app.wait_for("text:Make something remarkable.").unwrap();
 
     let hero = bounds(&app, "id:composer-hero");
@@ -151,6 +166,50 @@ fn desktop_composer_hero_centers_mark_greeting_and_connection_prompt() {
 
     app.press("label:Add a model connection").unwrap();
     app.wait_for("text:settings:1").unwrap();
+
+    // Open the completion menu: the faded hero disables pointer hit-testing so clicks where the
+    // CTA sits cannot trigger settings, and restores hit-testing once the menu closes.
+    let hero_id = app.screen().id("id:composer-hero").unwrap();
+    app.type_text("id:message", "/").unwrap();
+    app.wait_for("text:/help").unwrap();
+    assert_eq!(
+        app.screen()
+            .view_style("id:composer-hero")
+            .unwrap()
+            .unwrap()
+            .opacity,
+        0.0
+    );
+    assert_eq!(
+        pointer_events.lock().unwrap().get(&hero_id).copied(),
+        Some(PointerEvents::None),
+        "faded composer-hero must mount pointerEvents: none while completion is open"
+    );
+
+    app.press("label:Add a model connection").unwrap();
+    app.wait_for("text:help:1").unwrap();
+    app.wait_for_gone("text:/help", Duration::from_secs(2))
+        .unwrap();
+    assert!(
+        app.shows("settings:1"),
+        "clicking where the faded CTA sits must not trigger settings while completion is open"
+    );
+    assert_eq!(
+        app.screen()
+            .view_style("id:composer-hero")
+            .unwrap()
+            .unwrap()
+            .opacity,
+        1.0
+    );
+    assert_eq!(
+        pointer_events.lock().unwrap().get(&hero_id).copied(),
+        Some(PointerEvents::Auto),
+        "composer-hero must restore pointerEvents: auto after completion closes"
+    );
+
+    app.press("label:Add a model connection").unwrap();
+    app.wait_for("text:settings:2").unwrap();
 }
 
 #[test]
