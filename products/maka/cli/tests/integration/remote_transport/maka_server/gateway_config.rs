@@ -1582,6 +1582,7 @@ async fn builtin_server_enables_web_ui_enrolls_local_host_persists_across_restar
                 bind_mode: BuiltinServerBindMode::LocalOnly,
                 advertise_host: None,
                 allow_insecure_http: false,
+                ..Default::default()
             },
         )
         .await
@@ -1670,6 +1671,7 @@ async fn builtin_server_enables_web_ui_enrolls_local_host_persists_across_restar
                 bind_mode: BuiltinServerBindMode::Network,
                 advertise_host: Some("127.0.0.1".into()),
                 allow_insecure_http: false,
+                ..Default::default()
             },
         )
         .await
@@ -1759,9 +1761,1674 @@ async fn builtin_server_enables_web_ui_enrolls_local_host_persists_across_restar
             .unwrap();
         assert_eq!(after_disarmed_restart.state, BuiltinServerState::Stopped);
         assert!(after_disarmed_restart.cert_sha256.is_none());
+
+        // Desktop settings >= CLI parity: validation rejects invalid combos and supports custom IP + headless/no-mirror.
+        assert!(
+            Client::update_builtin_server(
+                socket_3,
+                epoch_3,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::LocalOnly,
+                    quic_port: Some(relay_port),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err(),
+            "QUIC port must be rejected without HTTPS"
+        );
+        assert!(
+            Client::update_builtin_server(
+                socket_3,
+                epoch_3,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Network,
+                    tls_cert_path: Some("/nonexistent/cert.pem".into()),
+                    tls_key_path: None,
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err(),
+            "custom TLS cert without key must be rejected"
+        );
+        let custom_headless = Client::update_builtin_server(
+            socket_3,
+            epoch_3,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Custom,
+                bind_ip: Some("127.0.0.1".into()),
+                web_enabled: false,
+                mirror_enabled: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(custom_headless.state, BuiltinServerState::Running);
+        assert!(custom_headless.web_url.is_none(), "web_enabled=false must omit web_url");
+        assert!(custom_headless.server_url.is_some());
+
         drop(client_3);
         stop(host_child_3).await;
     })
     .await
     .expect("builtin_server_enables_web_ui_enrolls_local_host_persists_across_restart_and_stops timed out");
+}
+
+#[tokio::test]
+async fn storage_management_enforces_retention_pause_exclusions_orphans_and_compact() {
+    use maka_remote_transport::maka_server::{
+        ExcludeSessionRequest, HostMirrorPauseRequest, InviteRequest, MakaServer, MakaServerConfig,
+        MirrorActivity, MirrorDelta, MirrorHistory, MirrorMessage, MirrorMessagePart, MirrorPush,
+        MirrorPushed, MirrorSession, MirrorSessionKind, PruneOrphansRequest, RestoreSessionRequest,
+        StorageHostStatus, StoragePolicyPreviewRequest, StoragePolicyUpdateRequest,
+    };
+
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let state = tempfile::tempdir().unwrap();
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            state_dir: state.path().to_owned(),
+            relay_http: Some("127.0.0.1:0".parse().unwrap()),
+            relay_https: None,
+            quic: None,
+            api_http: Some("127.0.0.1:0".parse().unwrap()),
+            api_https: None,
+            advertise_host: None,
+            credentials: None,
+            publish_pin: false,
+            relay_auth_token: None,
+            admin_token: Some("maka_adm_storage_test_token_0000000001".into()),
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: Vec::new(),
+            web_limits: Default::default(),
+            web_ui: None,
+            allow_insecure_http: false,
+        })
+        .await
+        .unwrap();
+
+        let admin = "maka_adm_storage_test_token_0000000001";
+        let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+
+        let enroll_host = |name: &str| {
+            let client = client.clone();
+            let name = name.to_owned();
+            async move {
+                let invite = client
+                    .invite(
+                        admin,
+                        &InviteRequest {
+                            role: InviteRole::Host,
+                            label: Some(name.clone()),
+                            ttl_secs: 60,
+                            max_uses: 1,
+                            control: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let id = DeviceIdentity::generate().unwrap();
+                let root_id: RegisteredRootId = format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                )
+                .parse()
+                .unwrap();
+                let joined = client
+                    .join_host(&invite.token, &id, root_id.clone(), name)
+                    .await
+                    .unwrap();
+                (root_id, joined.host_token)
+            }
+        };
+
+        let (root_a, token_a) = enroll_host("Workstation A").await;
+        let (root_b, token_b) = enroll_host("Retired Laptop B").await;
+        let (root_c, token_c) = enroll_host("Temp Host C").await;
+
+        // Non-admin host token must be rejected from /api/v1/storage (403 Forbidden).
+        assert!(client.storage_overview(&token_a).await.is_err());
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let day_ms: u64 = 86_400_000;
+
+        let push_session =
+            |token: &str, prev: Option<uuid::Uuid>, session: MirrorSession, body: String| {
+                let client = client.clone();
+                let token = token.to_owned();
+                async move {
+                    let c1 = uuid::Uuid::new_v4();
+                    let sid = session.session_id.clone();
+                    let r1 = client
+                        .mirror_push(
+                            &token,
+                            &MirrorPush::Update {
+                                previous_cursor: prev,
+                                cursor: c1,
+                                delta: Box::new(MirrorDelta {
+                                    sessions: vec![session],
+                                    history: Some(MirrorHistory {
+                                        session_id: sid,
+                                        messages: vec![MirrorMessagePart {
+                                            message: MirrorMessage {
+                                                message_id: "m-1".into(),
+                                                sequence: 0,
+                                                role: "assistant".into(),
+                                                body_text: body,
+                                                created_at_ms: Some(now_ms),
+                                            },
+                                            offset: 0,
+                                        }],
+                                        truncate_after: Some(0),
+                                    }),
+                                    ..Default::default()
+                                }),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    assert!(matches!(r1, MirrorPushed::Applied { cursor } if cursor == c1));
+                    c1
+                }
+            };
+
+        let mk_sess =
+            |id: &str, title: &str, activity: MirrorActivity, archived: bool, updated: u64| {
+                MirrorSession {
+                    session_id: id.into(),
+                    project_id: None,
+                    title: title.into(),
+                    kind: MirrorSessionKind::Agent,
+                    activity,
+                    archived,
+                    pending_approvals_count: 0,
+                    updated_at_ms: updated,
+                }
+            };
+
+        // Host A: 4 sessions (giant recent, 60d old idle, recent archived idle, 60d old ACTIVE).
+        let mut cur_a = None;
+        cur_a = Some(
+            push_session(
+                &token_a,
+                cur_a,
+                mk_sess(
+                    "s-giant",
+                    "Giant Debug Log",
+                    MirrorActivity::Idle,
+                    false,
+                    now_ms,
+                ),
+                "x".repeat(64 * 1024),
+            )
+            .await,
+        );
+        cur_a = Some(
+            push_session(
+                &token_a,
+                cur_a,
+                mk_sess(
+                    "s-old-idle",
+                    "Old Idle Chat",
+                    MirrorActivity::Idle,
+                    false,
+                    now_ms - 60 * day_ms,
+                ),
+                "old idle body".repeat(100),
+            )
+            .await,
+        );
+        cur_a = Some(
+            push_session(
+                &token_a,
+                cur_a,
+                mk_sess(
+                    "s-archived",
+                    "Archived Thread",
+                    MirrorActivity::Idle,
+                    true,
+                    now_ms,
+                ),
+                "archived body".repeat(100),
+            )
+            .await,
+        );
+        cur_a = Some(
+            push_session(
+                &token_a,
+                cur_a,
+                mk_sess(
+                    "s-old-active",
+                    "Running Long Task",
+                    MirrorActivity::Working,
+                    false,
+                    now_ms - 60 * day_ms,
+                ),
+                "running body".repeat(100),
+            )
+            .await,
+        );
+
+        // Host B: 1 session with a 2-part logical message (must count as 1 logical message, not 2).
+        let cur_b = uuid::Uuid::new_v4();
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &token_b,
+                    &MirrorPush::Update {
+                        previous_cursor: None,
+                        cursor: cur_b,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![mk_sess(
+                                "s-b1",
+                                "Laptop B Notes",
+                                MirrorActivity::Idle,
+                                false,
+                                now_ms,
+                            )],
+                            history: Some(MirrorHistory {
+                                session_id: "s-b1".into(),
+                                messages: vec![
+                                    MirrorMessagePart {
+                                        message: MirrorMessage {
+                                            message_id: "m-multi".into(),
+                                            sequence: 0,
+                                            role: "assistant".into(),
+                                            body_text: "b".repeat(4096),
+                                            created_at_ms: Some(now_ms),
+                                        },
+                                        offset: 0,
+                                    },
+                                    MirrorMessagePart {
+                                        message: MirrorMessage {
+                                            message_id: "m-multi".into(),
+                                            sequence: 1,
+                                            role: "assistant".into(),
+                                            body_text: "b".repeat(4096),
+                                            created_at_ms: Some(now_ms),
+                                        },
+                                        offset: 4096,
+                                    },
+                                ],
+                                truncate_after: Some(1),
+                            }),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == cur_b
+        ));
+        let cur_c = push_session(
+            &token_c,
+            None,
+            mk_sess("s-c1", "Temp C Notes", MirrorActivity::Idle, false, now_ms),
+            "c".repeat(4096),
+        )
+        .await;
+
+        // 1. Overview reflects all 3 hosts, logical message count (6), and ranks Giant Debug Log #1.
+        let ov1 = client.storage_overview(admin).await.unwrap();
+        assert_eq!(ov1.total_sessions, 6);
+        assert_eq!(ov1.total_messages, 6);
+        assert_eq!(ov1.archived_sessions, 1);
+        assert_eq!(ov1.orphan_host_count, 0);
+        assert_eq!(ov1.largest_sessions[0].session_id, "s-giant");
+        assert_eq!(ov1.largest_sessions[0].host_display_name, "Workstation A");
+
+        // 2. Dry-run preview matches old idle + archived (2), protects old active (1), deletes nothing.
+        let preview = client
+            .storage_policy_preview(
+                admin,
+                &StoragePolicyPreviewRequest {
+                    retention_days: Some(30),
+                    preserve_retention: false,
+                    exclude_archived: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.matching_sessions, 2);
+        assert_eq!(preview.protected_active_sessions, 1);
+        assert_eq!(
+            client.storage_overview(admin).await.unwrap().total_sessions,
+            6
+        );
+
+        // 3. Apply policy: prunes the 2 sessions, keeps active old session, and blocks legacy re-upload!
+        let pol_res = client
+            .storage_update_policy(
+                admin,
+                &StoragePolicyUpdateRequest {
+                    retention_days: Some(30),
+                    preserve_retention: false,
+                    exclude_archived: Some(true),
+                    compact: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pol_res.removed_sessions, 2);
+        assert_eq!(
+            client.storage_overview(admin).await.unwrap().total_sessions,
+            4
+        );
+
+        // Policy update must rotate synced_cursor so online Hosts reconcile cleanly.
+        let sync_after_policy = client.mirror_sync(&token_a, cur_a).await.unwrap();
+        assert!(
+            sync_after_policy.inventory.is_some(),
+            "policy update must rotate synced_cursor to trigger inventory reconciliation"
+        );
+        assert_ne!(sync_after_policy.cursor, cur_a);
+        cur_a = sync_after_policy.cursor;
+
+        // Even if an older Host pushes an expired/archived session, Server filters it silently while advancing cursor!
+        cur_a = Some(
+            push_session(
+                &token_a,
+                cur_a,
+                mk_sess(
+                    "s-old-reupload",
+                    "Should Be Filtered",
+                    MirrorActivity::Idle,
+                    false,
+                    now_ms - 90 * day_ms,
+                ),
+                "ignored".into(),
+            )
+            .await,
+        );
+        assert_eq!(
+            client.storage_overview(admin).await.unwrap().total_sessions,
+            4
+        );
+
+        // 4. Exclude giant session -> rotates cursor, records title, blocks re-upload -> then restore rotates cursor!
+        let ex_res = client
+            .storage_exclude_session(
+                admin,
+                &ExcludeSessionRequest {
+                    root_id: root_a.clone(),
+                    session_id: "s-giant".into(),
+                    compact: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ex_res.removed_sessions, 1);
+        let sync_after_ex = client.mirror_sync(&token_a, cur_a).await.unwrap();
+        assert!(
+            sync_after_ex.inventory.is_some(),
+            "exclude must rotate synced_cursor"
+        );
+        cur_a = sync_after_ex.cursor;
+
+        let ov_ex = client.storage_overview(admin).await.unwrap();
+        assert_eq!(ov_ex.total_sessions, 3);
+        assert_eq!(ov_ex.excluded_sessions.len(), 1);
+        assert_eq!(ov_ex.excluded_sessions[0].title, "Giant Debug Log");
+
+        cur_a = Some(
+            push_session(
+                &token_a,
+                cur_a,
+                mk_sess(
+                    "s-giant",
+                    "Giant Debug Log",
+                    MirrorActivity::Idle,
+                    false,
+                    now_ms,
+                ),
+                "reupload attempt".into(),
+            )
+            .await,
+        );
+        assert_eq!(
+            client.storage_overview(admin).await.unwrap().total_sessions,
+            3,
+            "excluded session must not re-enter mirror on push"
+        );
+
+        let restored = client
+            .storage_restore_session(
+                admin,
+                &RestoreSessionRequest {
+                    root_id: root_a.clone(),
+                    session_id: "s-giant".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(restored.restored);
+        let sync_after_restore = client.mirror_sync(&token_a, cur_a).await.unwrap();
+        assert!(
+            sync_after_restore.inventory.is_some(),
+            "restore must rotate synced_cursor so online Host re-uploads full transcript"
+        );
+        cur_a = sync_after_restore.cursor;
+        let _ = cur_a;
+
+        // 5. Pause with keep_existing blocks additive writes while STILL honoring Host privacy retractions!
+        client
+            .storage_set_host_pause(
+                admin,
+                &root_c,
+                &HostMirrorPauseRequest {
+                    paused: true,
+                    purge_existing: false,
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        let c_paused = client.mirror_sync(&token_c, Some(cur_c)).await.unwrap();
+        assert!(c_paused.policy.as_ref().is_some_and(|p| p.paused));
+        // Additive push while paused is dropped, but removed_session_ids retraction succeeds!
+        let c_next = uuid::Uuid::new_v4();
+        let retracted = client
+            .mirror_push(
+                &token_c,
+                &MirrorPush::Update {
+                    previous_cursor: c_paused.cursor,
+                    cursor: c_next,
+                    delta: Box::new(MirrorDelta {
+                        removed_session_ids: vec!["s-c1".into()],
+                        sessions: vec![mk_sess(
+                            "s-c2-blocked",
+                            "Blocked Additive",
+                            MirrorActivity::Idle,
+                            false,
+                            now_ms,
+                        )],
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(retracted, MirrorPushed::Applied { cursor } if cursor == c_next));
+        let ov_c_retracted = client.storage_overview(admin).await.unwrap();
+        let host_c_summary = ov_c_retracted
+            .hosts
+            .iter()
+            .find(|h| h.root_id == root_c.as_str())
+            .unwrap();
+        assert_eq!(
+            host_c_summary.session_count, 0,
+            "privacy retraction must delete existing session while paused and drop additive writes"
+        );
+        // Resume Host C and confirm synced_cursor rotates so Host C reconciles cleanly.
+        client
+            .storage_set_host_pause(
+                admin,
+                &root_c,
+                &HostMirrorPauseRequest {
+                    paused: false,
+                    purge_existing: false,
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        let c_resumed = client.mirror_sync(&token_c, Some(c_next)).await.unwrap();
+        assert!(
+            c_resumed.inventory.is_some(),
+            "resume must rotate synced_cursor"
+        );
+        let _ = push_session(
+            &token_c,
+            c_resumed.cursor,
+            mk_sess("s-c1", "Temp C Notes", MirrorActivity::Idle, false, now_ms),
+            "c".repeat(4096),
+        )
+        .await;
+
+        // 6. Guard: deleting active unpaused Host A fails with 409; pausing & clearing succeeds and blocks pushes!
+        assert!(
+            client
+                .storage_delete_host(admin, &root_a, true)
+                .await
+                .is_err()
+        );
+        let pause_res = client
+            .storage_set_host_pause(
+                admin,
+                &root_a,
+                &HostMirrorPauseRequest {
+                    paused: true,
+                    purge_existing: true,
+                    compact: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pause_res.removed_roots, 1);
+        let sync_paused = client.mirror_sync(&token_a, None).await.unwrap();
+        assert!(sync_paused.policy.as_ref().is_some_and(|p| p.paused));
+
+        // Legacy push while paused must store zero sessions!
+        let _ = push_session(
+            &token_a,
+            sync_paused.cursor,
+            mk_sess(
+                "s-while-paused",
+                "Blocked",
+                MirrorActivity::Idle,
+                false,
+                now_ms,
+            ),
+            "blocked".into(),
+        )
+        .await;
+        let ov_paused = client.storage_overview(admin).await.unwrap();
+        let host_a_summary = ov_paused
+            .hosts
+            .iter()
+            .find(|h| h.root_id == root_a.as_str())
+            .unwrap();
+        assert!(host_a_summary.mirror_paused);
+        assert_eq!(host_a_summary.session_count, 0);
+
+        // Resume Host A.
+        client
+            .storage_set_host_pause(
+                admin,
+                &root_a,
+                &HostMirrorPauseRequest {
+                    paused: false,
+                    purge_existing: false,
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        let sync_resumed = client.mirror_sync(&token_a, None).await.unwrap();
+        assert!(sync_resumed.policy.as_ref().is_some_and(|p| !p.paused));
+
+        // 7. Revoke Host B without purge -> shows as orphan -> prune-orphans clears it!
+        client.revoke_host(admin, root_b.clone()).await.unwrap();
+        let ov_orphan = client.storage_overview(admin).await.unwrap();
+        assert_eq!(ov_orphan.orphan_host_count, 1);
+        let host_b = ov_orphan
+            .hosts
+            .iter()
+            .find(|h| h.root_id == root_b.as_str())
+            .unwrap();
+        assert_eq!(host_b.status, StorageHostStatus::Revoked);
+
+        let prune_res = client
+            .storage_prune_orphans(admin, &PruneOrphansRequest { compact: true })
+            .await
+            .unwrap();
+        assert_eq!(prune_res.removed_roots, 1);
+        assert_eq!(
+            client
+                .storage_overview(admin)
+                .await
+                .unwrap()
+                .orphan_host_count,
+            0
+        );
+
+        // 8. Control device MUST be rejected (403) before revoking when purge_mirror=true!
+        let ctrl_invite = client
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Device,
+                    label: Some("Control Tablet".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: true,
+                },
+            )
+            .await
+            .unwrap();
+        let ctrl_joined = client
+            .join_device(
+                &ctrl_invite.token,
+                &DeviceIdentity::generate().unwrap(),
+                "Control Tablet".into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            client
+                .revoke_host_with_options(&ctrl_joined.device_token, root_c.clone(), true)
+                .await
+                .is_err(),
+            "Control device must not be allowed to revoke_host with purge_mirror=true"
+        );
+        let dir_after_denied = client.directory(admin).await.unwrap();
+        assert!(
+            dir_after_denied.hosts.iter().any(|h| h.root_id == root_c),
+            "failed purge_mirror authorization must NOT revoke the host as a side effect"
+        );
+
+        // 9. Admin revoke Host C WITH purge_mirror=true -> immediately clears Host C's mirror!
+        client
+            .revoke_host_with_options(admin, root_c.clone(), true)
+            .await
+            .unwrap();
+        let ov_final = client.storage_overview(admin).await.unwrap();
+        assert_eq!(ov_final.orphan_host_count, 0);
+        assert_eq!(ov_final.total_sessions, 0);
+
+        // 10. Explicit compact endpoint works cleanly.
+        let compact_res = client.storage_compact(admin).await.unwrap();
+        assert!(compact_res.bytes_after <= compact_res.bytes_before);
+
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .expect("storage_management_enforces_retention_pause_exclusions_orphans_and_compact timed out");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn builtin_server_custom_pem_dns_state_dir_guards_and_relay_token_redaction() {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerState,
+    };
+
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let (host_child, ready, client) = start_host(&sandbox).await;
+        let socket = Path::new(ready["socketPath"].as_str().unwrap());
+        let epoch = client.epoch();
+
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let relay_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        drop(api_listener);
+        drop(relay_listener);
+
+        // 1. Relative state_dir must be rejected.
+        assert!(
+            Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    state_dir: Some("relative/server-state".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err(),
+            "relative custom state_dir must be rejected"
+        );
+
+        // 2. Existing CLI server state_dir containing server.sqlite without builtin-admin.token must be rejected.
+        let cli_dir = tempfile::tempdir().unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(cli_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        std::fs::write(cli_dir.path().join("server.sqlite"), b"existing-cli-db").unwrap();
+        assert!(
+            Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    state_dir: Some(cli_dir.path().display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err(),
+            "built-in server must refuse to take over a standalone CLI server.sqlite directory"
+        );
+        assert!(
+            !cli_dir.path().join("builtin-admin.token").exists(),
+            "refused takeover must not create builtin-admin.token"
+        );
+
+        // 3. Domain-only custom PEM cert (no 127.0.0.1 SAN) + relay_auth_token redaction & keep/clear!
+        let pem_dir = tempfile::tempdir().unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["maka.example.com".to_owned()]).unwrap();
+        let cert_path = pem_dir.path().join("cert.pem");
+        let key_path = pem_dir.path().join("key.pem");
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+        let started = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Custom,
+                bind_ip: Some("127.0.0.1".into()),
+                advertise_host: Some("maka.example.com".into()),
+                tls_cert_path: Some(cert_path.display().to_string()),
+                tls_key_path: Some(key_path.display().to_string()),
+                relay_auth_token: Some("secret-relay-bearer-1234".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("custom domain PEM cert must enroll local Host cleanly via local_override");
+        assert_eq!(started.state, BuiltinServerState::Running);
+        assert!(started.has_relay_auth_token);
+        assert!(
+            started.config.relay_auth_token.is_none(),
+            "relay_auth_token must be redacted over IPC"
+        );
+
+        // Updating an unrelated field without resending token must preserve has_relay_auth_token.
+        let kept = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                mirror_enabled: false,
+                ..started.config.clone()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept.state, BuiltinServerState::Running);
+        assert!(kept.has_relay_auth_token);
+        assert!(kept.config.relay_auth_token.is_none());
+
+        // Explicit clear removes the relay auth token.
+        let cleared = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                relay_auth_token_clear: true,
+                ..kept.config.clone()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared.state, BuiltinServerState::Running);
+        assert!(!cleared.has_relay_auth_token);
+
+        drop(client);
+        stop(host_child).await;
+    })
+    .await
+    .expect("builtin_server_custom_pem_dns_state_dir_guards_and_relay_token_redaction timed out");
+}
+
+#[tokio::test]
+async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
+    use maka_remote_transport::maka_server::{
+        InviteRequest, MakaServer, MakaServerConfig, MirrorActivity, MirrorDelta, MirrorHistory,
+        MirrorMessage, MirrorMessagePart, MirrorPush, MirrorPushed, MirrorSession,
+        MirrorSessionKind, StoragePolicyUpdateRequest,
+    };
+
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let state = tempfile::tempdir().unwrap();
+        let admin = "maka_adm_round3_storage_test_token_001";
+        let bind_server = |dir: &Path| {
+            let dir = dir.to_owned();
+            async move {
+                MakaServer::bind(MakaServerConfig {
+                    state_dir: dir,
+                    relay_http: Some("127.0.0.1:0".parse().unwrap()),
+                    relay_https: None,
+                    quic: None,
+                    api_http: Some("127.0.0.1:0".parse().unwrap()),
+                    api_https: None,
+                    advertise_host: None,
+                    credentials: None,
+                    publish_pin: false,
+                    relay_auth_token: None,
+                    admin_token: Some(admin.into()),
+                    notify_webhook: None,
+                    limits: Default::default(),
+                    web_origins: Vec::new(),
+                    web_limits: Default::default(),
+                    web_ui: None,
+                    allow_insecure_http: false,
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        let (server, ready) = bind_server(state.path()).await;
+        let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+
+        let invite = client
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Host,
+                    label: Some("Archive Host".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: false,
+                },
+            )
+            .await
+            .unwrap();
+        let root_id: RegisteredRootId = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+        .parse()
+        .unwrap();
+        let host_identity = DeviceIdentity::generate().unwrap();
+        let host_token = client
+            .join_host(
+                &invite.token,
+                &host_identity,
+                root_id.clone(),
+                "Archive Host".into(),
+            )
+            .await
+            .unwrap()
+            .host_token;
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        // 1. Atomic partial policy merge: set retention=30, then patch exclude_archived=true with preserve_retention=true.
+        client
+            .storage_update_policy(
+                admin,
+                &StoragePolicyUpdateRequest {
+                    retention_days: Some(30),
+                    preserve_retention: false,
+                    exclude_archived: Some(false),
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        client
+            .storage_update_policy(
+                admin,
+                &StoragePolicyUpdateRequest {
+                    retention_days: None,
+                    preserve_retention: true,
+                    exclude_archived: Some(true),
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        let ov_pol = client.storage_overview(admin).await.unwrap();
+        assert_eq!(ov_pol.policy.retention_days, Some(30));
+        assert!(ov_pol.policy.exclude_archived);
+
+        // 1b. Normal 2-step push (metadata-only followed immediately by history) of multiple new
+        //     sessions under an active retention/archive policy MUST NOT rotate synced_cursor or
+        //     cause CursorMismatch!
+        let mut norm_cursor = client.mirror_sync(&host_token, None).await.unwrap().cursor;
+        for sid in ["s-norm-1", "s-norm-2"] {
+            let c_meta = uuid::Uuid::new_v4();
+            assert!(matches!(
+                client
+                    .mirror_push(
+                        &host_token,
+                        &MirrorPush::Update {
+                            previous_cursor: norm_cursor,
+                            cursor: c_meta,
+                            delta: Box::new(MirrorDelta {
+                                sessions: vec![MirrorSession {
+                                    session_id: sid.into(),
+                                    project_id: None,
+                                    title: sid.into(),
+                                    kind: MirrorSessionKind::Agent,
+                                    activity: MirrorActivity::Idle,
+                                    archived: false,
+                                    pending_approvals_count: 0,
+                                    updated_at_ms: now_ms,
+                                }],
+                                history: None,
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                MirrorPushed::Applied { cursor } if cursor == c_meta
+            ));
+            let c_hist = uuid::Uuid::new_v4();
+            assert!(
+                matches!(
+                    client
+                        .mirror_push(
+                            &host_token,
+                            &MirrorPush::Update {
+                                previous_cursor: Some(c_meta),
+                                cursor: c_hist,
+                                delta: Box::new(MirrorDelta {
+                                    history: Some(MirrorHistory {
+                                        session_id: sid.into(),
+                                        messages: vec![MirrorMessagePart {
+                                            message: MirrorMessage {
+                                                message_id: format!("m-{sid}"),
+                                                sequence: 0,
+                                                role: "assistant".into(),
+                                                body_text: format!("hello from {sid}"),
+                                                created_at_ms: Some(now_ms),
+                                            },
+                                            offset: 0,
+                                        }],
+                                        truncate_after: Some(0),
+                                    }),
+                                    ..Default::default()
+                                }),
+                            },
+                        )
+                        .await
+                        .unwrap(),
+                    MirrorPushed::Applied { cursor } if cursor == c_hist
+                ),
+                "normal 2-step metadata->history push must NOT trigger CursorMismatch under active policy"
+            );
+            norm_cursor = Some(c_hist);
+        }
+        assert!(
+            client
+                .mirror_sync(&host_token, norm_cursor)
+                .await
+                .unwrap()
+                .inventory
+                .is_none(),
+            "normal 2-step pushes must keep synced_cursor stable"
+        );
+
+        // 2. Upload normal session with transcript -> archive it -> verify server deletes it AND rotates cursor ->
+        //    reconcile drops it from inventory -> unarchive re-uploads full transcript!
+        let sync0 = client.mirror_sync(&host_token, None).await.unwrap();
+        let c1 = uuid::Uuid::new_v4();
+        let original_body = "Important historical transcript prefix.";
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &host_token,
+                    &MirrorPush::Update {
+                        previous_cursor: sync0.cursor,
+                        cursor: c1,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![MirrorSession {
+                                session_id: "s-arch".into(),
+                                project_id: None,
+                                title: "Archive Cycle".into(),
+                                kind: MirrorSessionKind::Agent,
+                                activity: MirrorActivity::Idle,
+                                archived: false,
+                                pending_approvals_count: 0,
+                                updated_at_ms: now_ms,
+                            }],
+                            history: Some(MirrorHistory {
+                                session_id: "s-arch".into(),
+                                messages: vec![MirrorMessagePart {
+                                    message: MirrorMessage {
+                                        message_id: "m-arch-1".into(),
+                                        sequence: 0,
+                                        role: "assistant".into(),
+                                        body_text: original_body.into(),
+                                        created_at_ms: Some(now_ms),
+                                    },
+                                    offset: 0,
+                                }],
+                                truncate_after: Some(0),
+                            }),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == c1
+        ));
+
+        // Host sends metadata transition archived=true under exclude_archived=true.
+        let c2 = uuid::Uuid::new_v4();
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &host_token,
+                    &MirrorPush::Update {
+                        previous_cursor: Some(c1),
+                        cursor: c2,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![MirrorSession {
+                                session_id: "s-arch".into(),
+                                project_id: None,
+                                title: "Archive Cycle".into(),
+                                kind: MirrorSessionKind::Agent,
+                                activity: MirrorActivity::Idle,
+                                archived: true,
+                                pending_approvals_count: 0,
+                                updated_at_ms: now_ms + 1,
+                            }],
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == c2
+        ));
+        // Transcript must be gone immediately, and synced_cursor must have rotated away from c2!
+        assert!(
+            client
+                .mirror_transcript(admin, &root_id, "s-arch", None, None)
+                .await
+                .is_err(),
+            "archived session must be removed from mirror immediately"
+        );
+        let sync_after_arch = client.mirror_sync(&host_token, Some(c2)).await.unwrap();
+        let inv = sync_after_arch
+            .inventory
+            .expect("deleting an existing session by policy must rotate synced_cursor");
+        assert!(
+            !inv.session_ids.iter().any(|id| id == "s-arch"),
+            "archived session must be absent from reconciled inventory"
+        );
+
+        // 2b. Legacy Host full cycle: WHILE STILL ARCHIVED, a legacy Host (unaware of server_policy)
+        //     pushes s-arch(archived=true) + history again and caches HistoryState. Server must drop both
+        //     and NOT spin synced_cursor while archived.
+        let c_still_arch = uuid::Uuid::new_v4();
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &host_token,
+                    &MirrorPush::Update {
+                        previous_cursor: sync_after_arch.cursor,
+                        cursor: c_still_arch,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![MirrorSession {
+                                session_id: "s-arch".into(),
+                                project_id: None,
+                                title: "Archive Cycle".into(),
+                                kind: MirrorSessionKind::Agent,
+                                activity: MirrorActivity::Idle,
+                                archived: true,
+                                pending_approvals_count: 0,
+                                updated_at_ms: now_ms + 1,
+                            }],
+                            history: Some(MirrorHistory {
+                                session_id: "s-arch".into(),
+                                messages: vec![MirrorMessagePart {
+                                    message: MirrorMessage {
+                                        message_id: "m-arch-1".into(),
+                                        sequence: 0,
+                                        role: "assistant".into(),
+                                        body_text: original_body.into(),
+                                        created_at_ms: Some(now_ms),
+                                    },
+                                    offset: 0,
+                                }],
+                                truncate_after: Some(0),
+                            }),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == c_still_arch
+        ));
+        let sync_still_arch = client
+            .mirror_sync(&host_token, Some(c_still_arch))
+            .await
+            .unwrap();
+        assert!(
+            sync_still_arch.inventory.is_none(),
+            "repeating an archived push must not spin synced_cursor while still archived"
+        );
+
+        // 2c. Now user unarchives s-arch without modifying messages: legacy Host sends metadata ONLY
+        //     (history: None, because its cached HistoryState reported Unchanged).
+        //     Server inserts s-arch and MUST rotate synced_cursor so legacy Host resets KnownSession = None!
+        let c_unarch_meta = uuid::Uuid::new_v4();
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &host_token,
+                    &MirrorPush::Update {
+                        previous_cursor: Some(c_still_arch),
+                        cursor: c_unarch_meta,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![MirrorSession {
+                                session_id: "s-arch".into(),
+                                project_id: None,
+                                title: "Archive Cycle".into(),
+                                kind: MirrorSessionKind::Agent,
+                                activity: MirrorActivity::Idle,
+                                archived: false,
+                                pending_approvals_count: 0,
+                                updated_at_ms: now_ms + 2,
+                            }],
+                            history: None,
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == c_unarch_meta
+        ));
+        let sync_after_unarch = client
+            .mirror_sync(&host_token, Some(c_unarch_meta))
+            .await
+            .unwrap();
+        let inv_unarch = sync_after_unarch
+            .inventory
+            .expect("re-admitting a previously dropped session without history must rotate synced_cursor");
+        assert!(inv_unarch.session_ids.iter().any(|id| id == "s-arch"));
+
+        // Legacy Host now sees inventory with s-arch -> resets KnownSession=None -> uploads full transcript!
+        let c_full = uuid::Uuid::new_v4();
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &host_token,
+                    &MirrorPush::Update {
+                        previous_cursor: sync_after_unarch.cursor,
+                        cursor: c_full,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![MirrorSession {
+                                session_id: "s-arch".into(),
+                                project_id: None,
+                                title: "Archive Cycle".into(),
+                                kind: MirrorSessionKind::Agent,
+                                activity: MirrorActivity::Idle,
+                                archived: false,
+                                pending_approvals_count: 0,
+                                updated_at_ms: now_ms + 2,
+                            }],
+                            history: Some(MirrorHistory {
+                                session_id: "s-arch".into(),
+                                messages: vec![MirrorMessagePart {
+                                    message: MirrorMessage {
+                                        message_id: "m-arch-1".into(),
+                                        sequence: 0,
+                                        role: "assistant".into(),
+                                        body_text: original_body.into(),
+                                        created_at_ms: Some(now_ms),
+                                    },
+                                    offset: 0,
+                                }],
+                                truncate_after: Some(0),
+                            }),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == c_full
+        ));
+        assert!(
+            client
+                .mirror_sync(&host_token, Some(c_full))
+                .await
+                .unwrap()
+                .inventory
+                .is_none(),
+            "once full history is uploaded, cursor must converge with no extra rotation"
+        );
+        let restored_transcript = client
+            .mirror_transcript(admin, &root_id, "s-arch", None, None)
+            .await
+            .unwrap();
+        assert_eq!(restored_transcript.messages.len(), 1);
+        assert_eq!(restored_transcript.messages[0].body_text, original_body);
+
+        // 2b. Batch recovery after relaxing policy: multiple dropped sessions must NOT cause
+        //     per-session CursorMismatch storms once policy change rotates the root cursor.
+        let mut drop_cursor = c_full;
+        for sid in ["s-batch-a", "s-batch-b", "s-batch-c"] {
+            let next = uuid::Uuid::new_v4();
+            assert!(matches!(
+                client
+                    .mirror_push(
+                        &host_token,
+                        &MirrorPush::Update {
+                            previous_cursor: Some(drop_cursor),
+                            cursor: next,
+                            delta: Box::new(MirrorDelta {
+                                sessions: vec![MirrorSession {
+                                    session_id: sid.into(),
+                                    project_id: None,
+                                    title: format!("Batch {sid}"),
+                                    kind: MirrorSessionKind::Agent,
+                                    activity: MirrorActivity::Idle,
+                                    archived: true,
+                                    pending_approvals_count: 0,
+                                    updated_at_ms: now_ms + 3,
+                                }],
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                MirrorPushed::Applied { cursor } if cursor == next
+            ));
+            drop_cursor = next;
+        }
+        // Admin relaxes exclude_archived -> false; rotate_all_cursors must clear stale dropped
+        // markers in the same transaction so one inventory lets the Host upload all 3 sequentially.
+        client
+            .storage_update_policy(
+                admin,
+                &StoragePolicyUpdateRequest {
+                    retention_days: Some(30),
+                    preserve_retention: false,
+                    exclude_archived: Some(false),
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        let sync_relaxed = client
+            .mirror_sync(&host_token, Some(drop_cursor))
+            .await
+            .unwrap();
+        assert!(
+            sync_relaxed.inventory.is_some(),
+            "relaxing policy must issue one inventory reconciliation"
+        );
+        let mut batch_cursor = sync_relaxed.cursor;
+        for (idx, sid) in ["s-batch-a", "s-batch-b", "s-batch-c"].iter().enumerate() {
+            let meta_c = uuid::Uuid::new_v4();
+            assert!(matches!(
+                client
+                    .mirror_push(
+                        &host_token,
+                        &MirrorPush::Update {
+                            previous_cursor: batch_cursor,
+                            cursor: meta_c,
+                            delta: Box::new(MirrorDelta {
+                                sessions: vec![MirrorSession {
+                                    session_id: (*sid).into(),
+                                    project_id: None,
+                                    title: format!("Batch {sid}"),
+                                    kind: MirrorSessionKind::Agent,
+                                    activity: MirrorActivity::Idle,
+                                    archived: true,
+                                    pending_approvals_count: 0,
+                                    updated_at_ms: now_ms + 4 + idx as u64,
+                                }],
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                MirrorPushed::Applied { cursor } if cursor == meta_c
+            ));
+            let hist_c = uuid::Uuid::new_v4();
+            assert!(matches!(
+                client
+                    .mirror_push(
+                        &host_token,
+                        &MirrorPush::Update {
+                            previous_cursor: Some(meta_c),
+                            cursor: hist_c,
+                            delta: Box::new(MirrorDelta {
+                                history: Some(MirrorHistory {
+                                    session_id: (*sid).into(),
+                                    messages: vec![MirrorMessagePart {
+                                        message: MirrorMessage {
+                                            message_id: format!("m-{sid}"),
+                                            sequence: 0,
+                                            role: "assistant".into(),
+                                            body_text: format!("restored body for {sid}"),
+                                            created_at_ms: Some(now_ms + 4),
+                                        },
+                                        offset: 0,
+                                    }],
+                                    truncate_after: Some(0),
+                                }),
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                MirrorPushed::Applied { cursor } if cursor == hist_c
+            ));
+            batch_cursor = Some(hist_c);
+        }
+        assert!(
+            client
+                .mirror_sync(&host_token, batch_cursor)
+                .await
+                .unwrap()
+                .inventory
+                .is_none(),
+            "batch recovery after policy relaxation must complete in one pass with zero CursorMismatch"
+        );
+        for sid in ["s-batch-a", "s-batch-b", "s-batch-c"] {
+            let tr = client
+                .mirror_transcript(admin, &root_id, sid, None, None)
+                .await
+                .unwrap();
+            assert_eq!(tr.messages.len(), 1);
+            assert_eq!(tr.messages[0].body_text, format!("restored body for {sid}"));
+        }
+
+        // 3. Outbox strictly-once (watermark GC) + paused re-enroll preservation + crash recovery:
+        //    (a) Even while the Host IS paused (so active_unpaused guard would allow purge) AND
+        //        a real subsequent outbox mutation claims op_id > 2000 via the live API path,
+        //        an already-applied pending op_id=1 in mirror_applied_ops MUST survive watermark
+        //        GC and prevent re-deleting the paused root on restart!
+        {
+            let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();
+            let mir_db = rusqlite::Connection::open(state.path().join("mirror.sqlite")).unwrap();
+            dir_db
+                .execute(
+                    "INSERT OR REPLACE INTO mirror_host_policy (root_id, mirror_paused, updated_at_ms)
+                     VALUES (?1, 1, ?2)",
+                    rusqlite::params![root_id.as_str(), now_ms],
+                )
+                .unwrap();
+            dir_db
+                .execute(
+                    "INSERT INTO mirror_pending_ops (id, kind, root_id, session_id, created_at_ms)
+                     VALUES (1, 'delete_root', ?1, NULL, ?2)",
+                    rusqlite::params![root_id.as_str(), now_ms],
+                )
+                .unwrap();
+            dir_db
+                .execute(
+                    "UPDATE sqlite_sequence SET seq = 2000 WHERE name = 'mirror_pending_ops'",
+                    [],
+                )
+                .unwrap();
+            mir_db
+                .execute("INSERT INTO mirror_applied_ops (op_id) VALUES (1)", [])
+                .unwrap();
+        }
+        // Trigger a real high-ID (> 2000) outbox claim + watermark GC through the live API.
+        client
+            .storage_update_policy(
+                admin,
+                &StoragePolicyUpdateRequest {
+                    retention_days: Some(30),
+                    preserve_retention: false,
+                    exclude_archived: Some(false),
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+
+        let (reopened_1, ready_1) = bind_server(state.path()).await;
+        let client_1 = MakaServerClient::new(&ready_1.server_url, TlsTrust::System).unwrap();
+        assert_eq!(
+            client_1.storage_overview(admin).await.unwrap().total_sessions,
+            6,
+            "mirror_applied_ops(1) must survive live high-ID outbox claim/GC and prevent re-deleting paused root"
+        );
+        //    (b) Re-enrolling a still-paused Host MUST NOT cancel an unapplied pending DeleteRoot!
+        let rejoin_invite = client_1
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Host,
+                    label: Some("Archive Host Re-enroll".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: false,
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();
+            dir_db
+                .execute(
+                    "INSERT INTO mirror_pending_ops (id, kind, root_id, session_id, created_at_ms)
+                     VALUES (2005, 'delete_root', ?1, NULL, ?2)",
+                    rusqlite::params![root_id.as_str(), now_ms],
+                )
+                .unwrap();
+        }
+        client_1
+            .join_host(
+                &rejoin_invite.token,
+                &host_identity,
+                root_id.clone(),
+                "Archive Host Re-enrolled".into(),
+            )
+            .await
+            .unwrap();
+        reopened_1.shutdown().await.unwrap();
+
+        let (reopened_2, ready_2) = bind_server(state.path()).await;
+        let client_2 = MakaServerClient::new(&ready_2.server_url, TlsTrust::System).unwrap();
+        assert_eq!(
+            client_2.storage_overview(admin).await.unwrap().total_sessions,
+            0,
+            "re-enrolling a still-paused Host must preserve its pending DeleteRoot purge across restart"
+        );
+        {
+            let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();
+            let remaining: i64 = dir_db
+                .query_row("SELECT COUNT(*) FROM mirror_pending_ops", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(remaining, 0, "replayed pending ops must be cleared");
+        }
+        reopened_2.shutdown().await.unwrap();
+    })
+    .await
+    .expect("storage_archive_unarchive_outbox_replay_and_atomic_partial_policy timed out");
+}
+
+#[tokio::test]
+async fn builtin_server_preserves_ipv4_pin_supports_ipv4_pem_and_clears_stale_shared_skills() {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerState,
+    };
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let sandbox = Sandbox::new().await.unwrap();
+
+        let (host_child, ready, client) = start_host(&sandbox).await;
+
+        // 1. Pre-create baseline IPv4 self-signed cert (exact SAN list from pre-PR main: 127.0.0.1 + localhost).
+        let default_state_dir = sandbox.root.join("maka-server");
+        std::fs::create_dir_all(&default_state_dir).unwrap();
+        let baseline_tls = maka_remote_transport::server::RelayTls::persistent_self_signed(
+            default_state_dir.clone(),
+            vec!["127.0.0.1".into(), "localhost".into()],
+        )
+        .await
+        .unwrap();
+        let baseline_pin = hex::encode(baseline_tls.cert_sha256());
+        let socket = Path::new(ready["socketPath"].as_str().unwrap());
+        let epoch = client.epoch();
+
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let relay_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        drop(api_listener);
+        drop(relay_listener);
+
+        let started = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Network,
+                advertise_host: Some("127.0.0.1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.state, BuiltinServerState::Running);
+        assert_eq!(
+            started.cert_sha256.as_deref(),
+            Some(baseline_pin.as_str()),
+            "upgrading an existing IPv4 self-signed built-in server must NOT rotate its TLS cert pin"
+        );
+
+        // 2. Publish a real shared skill on Built-in Server A, wait for the Host to adopt and
+        //    discover it on disk, then switch to a fresh private custom state_dir B (empty server)
+        //    and verify Server A's stale shared skill is cleared on disk!
+        let admin_a = started.admin_token.clone().unwrap();
+        let url_a = started.server_url.clone().unwrap();
+        let mut pin_a = [0u8; 32];
+        hex::decode_to_slice(&baseline_pin, &mut pin_a).unwrap();
+        let api_a = MakaServerClient::new(&url_a, TlsTrust::LeafSha256(pin_a)).unwrap();
+        api_a
+            .publish_config(
+                &admin_a,
+                &maka_remote_transport::maka_server::PublishConfig {
+                    expected_revision: 0,
+                    config: maka_remote_transport::maka_server::SharedConfig {
+                        skills: {
+                            use sha2::Digest as _;
+                            let md = "---
+name: server-a-skill
+description: from server A
+---
+body";
+                            vec![maka_remote_transport::maka_server::SharedSkill {
+                                name: "server-a-skill".into(),
+                                markdown: md.into(),
+                                sha256: hex::encode(sha2::Sha256::digest(md.as_bytes())),
+                            }]
+                        },
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let mut snap = maka_skills::DiscoverySnapshot::default();
+                if snap.include_shared_skills(&sandbox.root, 0).is_ok()
+                    && snap.inventory.iter().any(|s| s.location.id == "server-a-skill")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("Host did not adopt Server A's shared skill");
+        let fresh_state_parent = tempfile::tempdir().unwrap();
+        let fresh_state_dir = fresh_state_parent.path().join("server-b");
+        let switched = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::LocalOnly,
+                state_dir: Some(fresh_state_dir.display().to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(switched.state, BuiltinServerState::Running);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut snap = maka_skills::DiscoverySnapshot::default();
+                if snap.include_shared_skills(&sandbox.root, 0).is_ok()
+                    && snap.inventory.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("switching built-in state_dir to an empty server must clear stale shared skills on disk");
+
+        // 3. Custom PEM with a non-127.0.0.1 local IPv4-only SAN on 0.0.0.0 must pass local health probe
+        //    (proves local Host validates against the advertised IP SAN rather than falling back to 127.0.0.1).
+        #[cfg(unix)]
+        {
+            let non_default_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+                .ok()
+                .and_then(|sock| {
+                    sock.connect("8.8.8.8:80").ok()?;
+                    match sock.local_addr().ok()?.ip() {
+                        std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
+                            Some(ip.to_string())
+                        }
+                        _ => None,
+                    }
+                })
+                .or_else(|| {
+                    std::net::TcpListener::bind("127.0.0.2:0")
+                        .ok()
+                        .map(|_| "127.0.0.2".to_owned())
+                })
+                .unwrap_or_else(|| "127.0.0.1".to_owned());
+
+            let pem_dir = tempfile::tempdir().unwrap();
+            let cert = rcgen::generate_simple_self_signed(vec![non_default_ip.clone()]).unwrap();
+            let cert_path = pem_dir.path().join("ip-cert.pem");
+            let key_path = pem_dir.path().join("ip-key.pem");
+            std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+            std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+            let ipv4_pem = Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Network,
+                    advertise_host: Some(non_default_ip),
+                    tls_cert_path: Some(cert_path.display().to_string()),
+                    tls_key_path: Some(key_path.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("custom PEM with non-127.0.0.1 IPv4-only SAN on 0.0.0.0 must pass local health probe");
+            assert_eq!(ipv4_pem.state, BuiltinServerState::Running);
+        }
+
+        drop(client);
+        stop(host_child).await;
+    })
+    .await
+    .expect("builtin_server_preserves_ipv4_pin_supports_ipv4_pem_and_clears_stale_shared_skills timed out");
 }

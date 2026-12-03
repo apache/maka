@@ -73,12 +73,17 @@ pub struct JoinedServer {
     pub config_sync_enabled: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BuiltinServerBindMode {
     #[default]
     LocalOnly,
     Network,
+    Custom,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,9 +95,33 @@ pub struct BuiltinServerConfig {
     #[serde(default)]
     pub bind_mode: BuiltinServerBindMode,
     #[serde(default)]
+    pub bind_ip: Option<String>,
+    #[serde(default)]
     pub advertise_host: Option<String>,
     #[serde(default)]
     pub allow_insecure_http: bool,
+    #[serde(default)]
+    pub quic_port: Option<u16>,
+    #[serde(default)]
+    pub tls_cert_path: Option<String>,
+    #[serde(default)]
+    pub tls_key_path: Option<String>,
+    #[serde(default)]
+    pub tls_sans: Vec<String>,
+    #[serde(default = "default_true")]
+    pub web_enabled: bool,
+    #[serde(default)]
+    pub web_origins: Vec<String>,
+    #[serde(default)]
+    pub relay_auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay_auth_token_clear: bool,
+    #[serde(default)]
+    pub notify_webhook: Option<String>,
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub mirror_enabled: bool,
 }
 
 impl Default for BuiltinServerConfig {
@@ -102,8 +131,20 @@ impl Default for BuiltinServerConfig {
             api_port: 3341,
             relay_port: 3340,
             bind_mode: BuiltinServerBindMode::LocalOnly,
+            bind_ip: None,
             advertise_host: None,
             allow_insecure_http: false,
+            quic_port: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+            tls_sans: Vec::new(),
+            web_enabled: true,
+            web_origins: Vec::new(),
+            relay_auth_token: None,
+            relay_auth_token_clear: false,
+            notify_webhook: None,
+            state_dir: None,
+            mirror_enabled: true,
         }
     }
 }
@@ -129,6 +170,8 @@ pub enum BuiltinServerBlockedReason {
 #[serde(rename_all = "camelCase")]
 pub struct BuiltinServerStatus {
     pub config: BuiltinServerConfig,
+    #[serde(default)]
+    pub has_relay_auth_token: bool,
     pub state: BuiltinServerState,
     pub web_url: Option<String>,
     pub server_url: Option<String>,
@@ -136,6 +179,17 @@ pub struct BuiltinServerStatus {
     pub admin_token: Option<String>,
     pub error: Option<String>,
     pub blocked_reason: Option<BuiltinServerBlockedReason>,
+}
+
+impl BuiltinServerStatus {
+    /// Strip plaintext relay auth token before exposing status over IPC while preserving
+    /// whether a token is configured.
+    pub fn redacted(mut self) -> Self {
+        self.has_relay_auth_token |= self.config.relay_auth_token.is_some();
+        self.config.relay_auth_token = None;
+        self.config.relay_auth_token_clear = false;
+        self
+    }
 }
 
 pub enum RemoteAccessCommand {
@@ -280,7 +334,7 @@ impl Host {
     }
 
     pub fn set_builtin_server_status(&self, status: BuiltinServerStatus) {
-        self.remote_access.state.lock().unwrap().builtin_server = status;
+        self.remote_access.state.lock().unwrap().builtin_server = status.redacted();
     }
 
     pub fn builtin_server_status(&self) -> BuiltinServerStatus {

@@ -18,12 +18,16 @@
  */
 import { Tabs } from '@base-ui/react/tabs';
 import { parseServerInviteLink } from '@shared/makaServer';
+import { Globe } from 'lucide-react';
 import { type FormEvent, useRef, useState } from 'react';
 import { MakaMark } from '../components/MakaMark';
 import { ApiError, joinDeviceWithInvite, MakaServerApi, type WhoAmI } from '../lib/api';
 import { createDeviceEnrollmentProof } from '../lib/crypto';
+import { type Locale, SUPPORTED_LOCALES } from '../lib/i18n';
 
 export function SignInView(props: {
+  locale: Locale;
+  onChangeLocale: (locale: Locale) => void;
   tr: (key: string, params?: Record<string, string | number>) => string;
   onAuthenticated: (token: string, whoami: WhoAmI, persist: boolean) => void;
 }) {
@@ -125,14 +129,32 @@ export function SignInView(props: {
   return (
     <div className="flex min-h-full items-center justify-center bg-chrome px-4 py-10">
       <div className="w-full max-w-[380px] rounded-[12px] border border-line bg-floating p-6 shadow-dialog">
-        <div className="mb-5 flex items-center gap-2.5">
-          <MakaMark size={26} />
-          <div className="min-w-0">
-            <h1 className="text-[15px] font-semibold tracking-[-0.01em] text-ink">
-              {props.tr('Maka Server')}
-            </h1>
-            <div className="truncate font-mono text-xs text-muted">{window.location.host}</div>
+        <div className="mb-5 flex items-center justify-between gap-2.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <MakaMark size={26} />
+            <div className="min-w-0">
+              <h1 className="text-[15px] font-semibold tracking-[-0.01em] text-ink">
+                {props.tr('Maka Server')}
+              </h1>
+              <div className="truncate font-mono text-xs text-muted">{window.location.host}</div>
+            </div>
           </div>
+          <label className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted hover:bg-surface hover:text-ink">
+            <Globe className="h-3.5 w-3.5 shrink-0 pointer-events-none" aria-hidden="true" />
+            <select
+              aria-label={props.tr('Language')}
+              title={props.tr('Language')}
+              value={props.locale}
+              onChange={(e) => props.onChangeLocale(e.target.value as Locale)}
+              className="max-w-[116px] cursor-pointer truncate bg-transparent text-xs font-medium text-inherit focus:outline-none"
+            >
+              {SUPPORTED_LOCALES.map((entry) => (
+                <option key={entry.tag} value={entry.tag} className="bg-canvas text-ink">
+                  {entry.autonym}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
 
         <Tabs.Root

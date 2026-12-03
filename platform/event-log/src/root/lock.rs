@@ -83,6 +83,50 @@ pub(super) fn identity(metadata: &Metadata) -> io::Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
+/// Compare two paths by underlying OS directory object identity rather than path strings,
+/// so symlinks, bind mounts, and macOS firmlinks pointing to the same directory return true.
+pub(super) fn same_directory(a: &Path, b: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        let meta_a = std::fs::metadata(a)?;
+        let meta_b = std::fs::metadata(b)?;
+        if !meta_a.is_dir() || !meta_b.is_dir() {
+            return Err(io::Error::other("path is not a directory"));
+        }
+        Ok(identity(&meta_a)? == identity(&meta_b)?)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+        };
+        let open_dir = |path: &Path| -> io::Result<File> {
+            let file = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)?;
+            if !file.metadata()?.is_dir() {
+                return Err(io::Error::other("path is not a directory"));
+            }
+            Ok(file)
+        };
+        let fa = open_dir(a)?;
+        let fb = open_dir(b)?;
+        let id_a = super::windows::file_identity(&fa)?;
+        let id_b = super::windows::file_identity(&fb)?;
+        Ok((id_a.volume, id_a.index) == (id_b.volume, id_b.index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "directory identity comparison is unsupported on this platform",
+        ))
+    }
+}
+
 pub(super) fn open_regular(path: &Path, create: bool) -> io::Result<File> {
     open_regular_with(path, create, create)
 }
