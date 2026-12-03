@@ -3555,5 +3555,7 @@
   "Will default to: {title}": "Defaults to “{title}”",
   "{count} finished": "{count} finished",
   "{count} runs": "{count} runs",
-  "Delete all finished automations?": "Delete all finished automations?"
+  "Delete all finished automations?": "Delete all finished automations?",
+  "Direct": "Direct",
+  "Reconnecting…": "Reconnecting…"
 }

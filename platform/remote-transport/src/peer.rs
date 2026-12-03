@@ -38,8 +38,30 @@ use maka_remote_pairing::{
 use rustls::pki_types::ServerName;
 use std::{
     collections::{BTreeMap, HashMap},
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
+
+/// Interval used by sleep-resume watchers to detect host suspension via clock jumps.
+pub const SLEEP_WATCH_TICK: Duration = Duration::from_secs(2);
+
+const SLEEP_JUMP_MARGIN: Duration = Duration::from_secs(4);
+
+/// Returns true when either wall-clock or monotonic time jumped significantly further than
+/// the expected sleep tick, indicating the OS suspended the process (e.g. laptop lid sleep).
+pub fn sleep_resume_detected(
+    prev_wall: SystemTime,
+    now_wall: SystemTime,
+    prev_mono: Instant,
+    now_mono: Instant,
+    tick: Duration,
+) -> bool {
+    let threshold = tick.saturating_add(SLEEP_JUMP_MARGIN);
+    let wall_jumped = now_wall
+        .duration_since(prev_wall)
+        .is_ok_and(|delta| delta > threshold);
+    let mono_jumped = now_mono.saturating_duration_since(prev_mono) > threshold;
+    wall_jumped || mono_jumped
+}
 use tokio::{
     io::{Join, join},
     task::JoinSet,
@@ -721,5 +743,48 @@ mod tests {
         })
         .await
         .expect("pinned relay validity check timed out");
+    }
+
+    #[test]
+    fn sleep_resume_detected_triggers_only_on_clock_jumps_beyond_margin() {
+        let base_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let base_mono = Instant::now();
+        let tick = SLEEP_WATCH_TICK;
+
+        // Normal jitter within tick + margin does not trigger.
+        assert!(!sleep_resume_detected(
+            base_wall,
+            base_wall + tick + Duration::from_secs(1),
+            base_mono,
+            base_mono + tick + Duration::from_secs(1),
+            tick,
+        ));
+
+        // Wall-clock jump past threshold (macOS sleep where Instant pauses) triggers.
+        assert!(sleep_resume_detected(
+            base_wall,
+            base_wall + tick + Duration::from_secs(5),
+            base_mono,
+            base_mono + tick,
+            tick,
+        ));
+
+        // Monotonic jump past threshold (OSes where Instant includes suspend time) triggers.
+        assert!(sleep_resume_detected(
+            base_wall,
+            base_wall + tick,
+            base_mono,
+            base_mono + tick + Duration::from_secs(5),
+            tick,
+        ));
+
+        // Backward wall-clock adjustment (NTP step) does not spuriously trigger.
+        assert!(!sleep_resume_detected(
+            base_wall,
+            base_wall - Duration::from_secs(30),
+            base_mono,
+            base_mono + tick,
+            tick,
+        ));
     }
 }

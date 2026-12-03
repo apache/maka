@@ -18,7 +18,10 @@
  */
 
 use super::{ApplicationClient, ApplicationHost, Owner, execute};
-use maka_app_client::{RootKind as FleetRootKind, RootSubscription as Subscription};
+use maka_app_client::{
+    RootConnectionState as FleetConnectionState, RootKind as FleetRootKind,
+    RootSubscription as Subscription,
+};
 use nsh_core::{JsonValue, prelude::*};
 use std::sync::Arc;
 
@@ -28,11 +31,24 @@ pub enum RootKind {
     Remote,
 }
 
+#[derive(PropEnum)]
+pub enum RootConnectionState {
+    Local,
+    Direct,
+    Relay,
+    Connecting,
+    Reconnecting,
+    Offline,
+}
+
 #[derive(JsObject)]
 pub struct RootInfo {
     pub root_id: String,
     pub name: String,
     pub kind: RootKind,
+    pub state: RootConnectionState,
+    pub rtt_ms: Option<u32>,
+    pub last_error: Option<String>,
     pub connected: bool,
     pub connecting: bool,
     pub mirrored: bool,
@@ -50,6 +66,16 @@ impl RootInfo {
                 FleetRootKind::Local => RootKind::Local,
                 FleetRootKind::Remote => RootKind::Remote,
             },
+            state: match info.state {
+                FleetConnectionState::Local => RootConnectionState::Local,
+                FleetConnectionState::ConnectedDirect => RootConnectionState::Direct,
+                FleetConnectionState::ConnectedRelay => RootConnectionState::Relay,
+                FleetConnectionState::Connecting => RootConnectionState::Connecting,
+                FleetConnectionState::Reconnecting => RootConnectionState::Reconnecting,
+                FleetConnectionState::Offline => RootConnectionState::Offline,
+            },
+            rtt_ms: info.rtt_ms,
+            last_error: info.last_error,
             connected: info.connected,
             connecting: info.connecting,
             mirrored: info.mirrored,

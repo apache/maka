@@ -201,3 +201,37 @@ fn stale_directory_response_after_rejection_cleanup_leaves_fleet_empty() {
         "stale directory must not repopulate revoked set after cleanup"
     );
 }
+
+#[test]
+fn registration_connection_state_honors_reconnect_grace_window() {
+    let root_id: RootId = "c".repeat(64).parse().unwrap();
+    let peer_id: ServerPeerId = DeviceIdentity::generate()
+        .unwrap()
+        .public_key()
+        .to_string()
+        .try_into()
+        .unwrap();
+    let now = Instant::now();
+    let mut reg = Registration {
+        server_peer: Some(peer_id),
+        online: true,
+        reconnecting_until: Some(now + RECONNECT_GRACE),
+        last_error: Some("connection reset".into()),
+        name: "Studio".into(),
+        endpoints: Vec::new(),
+        connection: None,
+    };
+
+    let during_grace = reg.info(&root_id, now + Duration::from_secs(2));
+    assert_eq!(during_grace.state, RootConnectionState::Reconnecting);
+    assert!(during_grace.connecting);
+    assert!(!during_grace.connected);
+    assert_eq!(during_grace.last_error.as_deref(), Some("connection reset"));
+
+    // After RECONNECT_GRACE expires and online clears, state transitions cleanly to Offline.
+    reg.online = false;
+    let after_grace = reg.info(&root_id, now + RECONNECT_GRACE + Duration::from_millis(10));
+    assert_eq!(after_grace.state, RootConnectionState::Offline);
+    assert!(!after_grace.connecting);
+    assert!(!after_grace.connected);
+}

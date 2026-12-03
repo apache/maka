@@ -37,6 +37,10 @@ export type RootSubscription<T> = {
 // The native RootInfo constructor only emits the two Root kinds.
 export const scopeRoot = (rootId: string) => host.scopeRoot(rootId);
 export const refreshDirectory = () => host.refreshDirectory();
+export const notifyNetworkChange = () =>
+  typeof host.notifyNetworkChange === 'function'
+    ? host.notifyNetworkChange()
+    : host.refreshDirectory();
 export const enrollServer = (
   input: import('../../../../plugins/shared/makaServer').ServerEnrollment,
 ) => host.enrollServer(input);

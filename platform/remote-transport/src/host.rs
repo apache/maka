@@ -132,6 +132,10 @@ impl HostPeerTransport {
         });
         let mut active: BTreeMap<PeerId, HashMap<Id, Connection>> = BTreeMap::new();
         let mut home = self.peer.endpoint.home_relay_status();
+        let mut sleep_tick = tokio::time::interval(crate::SLEEP_WATCH_TICK);
+        sleep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_wall = std::time::SystemTime::now();
+        let mut last_mono = std::time::Instant::now();
         let result: Result<()> = async {
             self.host.set_native_relays(self.peer.connected_relays(&home.get()))?;
             loop {
@@ -139,6 +143,23 @@ impl HostPeerTransport {
                     biased;
                     () = cancel.cancelled() => return Ok(()),
                     () = ingress.closed() => return Ok(()),
+                    _ = sleep_tick.tick() => {
+                        let now_wall = std::time::SystemTime::now();
+                        let now_mono = std::time::Instant::now();
+                        let resumed = crate::sleep_resume_detected(
+                            last_wall,
+                            now_wall,
+                            last_mono,
+                            now_mono,
+                            crate::SLEEP_WATCH_TICK,
+                        );
+                        last_wall = now_wall;
+                        last_mono = now_mono;
+                        if resumed {
+                            tracing::info!("sleep resume detected on Host peer transport; refreshing network routes");
+                            self.peer.network_change().await;
+                        }
+                    }
                     statuses = home.updated() => {
                         self.host.set_native_relays(self.peer.connected_relays(&statuses?))?;
                     }

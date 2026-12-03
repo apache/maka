@@ -111,6 +111,7 @@ import {
   connectRoot,
   listRoots,
   mutateRoot,
+  notifyNetworkChange,
   pendingRootWrites,
   refreshDirectory,
   rootClient,
@@ -378,9 +379,14 @@ function App(
         directoryRefresh = undefined;
       }));
   const checkConnections = () => void discover().catch(reportRoots);
+  const hasRemote = () => roots().some((root) => root.kind === 'remote');
+  const hasReconnectingRemote = () =>
+    roots().some(
+      (root) => root.kind === 'remote' && !root.connected && root.state === 'reconnecting',
+    );
   const hasOfflineRemote = () => roots().some((root) => root.kind === 'remote' && !root.connected);
   effect(() => {
-    const interval = hasOfflineRemote() ? 5_000 : 15_000;
+    const interval = hasReconnectingRemote() ? 1_000 : hasOfflineRemote() ? 5_000 : 15_000;
     const timer = setInterval(checkConnections, interval);
     cleanup(() => clearInterval(timer));
   });
@@ -394,8 +400,16 @@ function App(
   let wasFocused = Boolean(mainWindow.state()?.focused);
   effect(() => {
     const focused = Boolean(mainWindow.state()?.focused);
-    if (focused && !wasFocused && (showComputers() || hasOfflineRemote())) {
-      checkConnections();
+    if (focused && !wasFocused) {
+      if (hasRemote()) {
+        void Promise.resolve()
+          .then(notifyNetworkChange)
+          .catch(reportRoots)
+          .then(refreshRoots)
+          .catch(reportRoots);
+      } else if (showComputers()) {
+        checkConnections();
+      }
     }
     wasFocused = focused;
   });
@@ -1400,7 +1414,31 @@ function App(
           }
         >
           <If
-            when={!isLocal() && !currentRoot()?.connected}
+            when={
+              !isLocal() && !currentRoot()?.connected && currentRoot()?.state === 'reconnecting'
+            }
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                backgroundColor: C.raised,
+                borderBottomWidth: 1,
+                borderBottomColor: C.border,
+              }}
+            >
+              <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
+                {tr('Reconnecting…')}
+              </Text>
+            </View>
+          </If>
+          <If
+            when={
+              !isLocal() && !currentRoot()?.connected && currentRoot()?.state !== 'reconnecting'
+            }
             else={
               <If
                 when={showEmptyRoot()}
@@ -1442,7 +1480,31 @@ function App(
       <If when={workspaceMode() === 'rooms'}>
         <WorkspaceSurface visible={() => !settingsOpened()}>
           <If
-            when={!isLocal() && !currentRoot()?.connected}
+            when={
+              !isLocal() && !currentRoot()?.connected && currentRoot()?.state === 'reconnecting'
+            }
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                backgroundColor: C.raised,
+                borderBottomWidth: 1,
+                borderBottomColor: C.border,
+              }}
+            >
+              <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
+                {tr('Reconnecting…')}
+              </Text>
+            </View>
+          </If>
+          <If
+            when={
+              !isLocal() && !currentRoot()?.connected && currentRoot()?.state !== 'reconnecting'
+            }
             else={
               <If when={viewRuntime()?.ready()} else={<ConversationSkeleton />}>
                 {(() => {

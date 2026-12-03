@@ -130,6 +130,13 @@ impl DirectoryRouter {
     pub(super) fn set_dialer(&self, dialer: Option<Arc<PeerEndpoint>>) {
         *self.dialer.write().unwrap() = dialer;
     }
+
+    pub(super) async fn network_change(&self) {
+        let dialer = self.dialer.read().unwrap().clone();
+        if let Some(dialer) = dialer {
+            dialer.network_change().await;
+        }
+    }
 }
 
 impl RootRouter for DirectoryRouter {

@@ -94,6 +94,7 @@ import {
   indexRoomMembers,
   roomMemberKey,
 } from '../lib/roomFormat';
+import { decideReconnectAction } from '../lib/reconnectGrace';
 import { HostOfflineError, MakaWebRpcClient, MutationUnsettledError } from '../lib/webRpc';
 
 interface WorkspaceOption {
@@ -101,8 +102,6 @@ interface WorkspaceOption {
   label: string;
   selection: AgentWorkspaceSelection;
 }
-
-const RECONNECT_DELAYS_MS = [1000, 2000];
 
 function formatRelative(ms?: number | null): string {
   if (!ms) return '';
@@ -169,11 +168,48 @@ export function LiveChatView(props: {
   onOfflineRef.current = props.onOffline;
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
+  const activeClientRef = useRef<MakaWebRpcClient | null>(null);
 
   const currentSessionKind = (): 'agent' | 'room' =>
     sessionsRef.current.find((s) => s.id === selectedRef.current)?.kind === 'room'
       ? 'room'
       : 'agent';
+
+  const handleDisconnectRef = useRef<(code?: HostOfflineError['code']) => void>(() => {});
+  handleDisconnectRef.current = (code: HostOfflineError['code'] = 'disconnected') => {
+    const decision = decideReconnectAction(code, reconnectAttemptRef.current);
+    if (decision.kind === 'downgrade') {
+      reconnectAttemptRef.current = 0;
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      onOfflineRef.current(selectedRef.current, currentSessionKind(), decision.code);
+      return;
+    }
+    if (reconnectTimerRef.current !== null) return;
+    reconnectAttemptRef.current = decision.nextAttempt;
+    setReconnecting(true);
+    activeClientRef.current?.close();
+    activeClientRef.current = null;
+    setRpc(null);
+    reconnectTimerRef.current = window.setTimeout(() => {
+      reconnectTimerRef.current = null;
+      setConnectNonce((n) => n + 1);
+    }, decision.delayMs);
+  };
+
+  useEffect(() => {
+    const onOnline = () => {
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+        setConnectNonce((n) => n + 1);
+      }
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, []);
 
   useEffect(() => {
     setSelectedId(props.initialSessionId);
@@ -207,25 +243,7 @@ export function LiveChatView(props: {
 
     const handleDisconnect = (cause: HostOfflineError) => {
       if (!active) return;
-      // Definite offline / revocation immediately transitions to read-only mirror.
-      if (cause.code === 'host_revoked' || cause.code === 'host_offline') {
-        reconnectAttemptRef.current = 0;
-        onOfflineRef.current(selectedRef.current, currentSessionKind(), cause.code);
-        return;
-      }
-      // Transient socket / stream drop: attempt bounded in-place reconnect first.
-      const attempt = reconnectAttemptRef.current;
-      if (attempt < RECONNECT_DELAYS_MS.length) {
-        reconnectAttemptRef.current = attempt + 1;
-        setReconnecting(true);
-        setRpc(null);
-        reconnectTimerRef.current = window.setTimeout(() => {
-          if (active) setConnectNonce((n) => n + 1);
-        }, RECONNECT_DELAYS_MS[attempt]!);
-        return;
-      }
-      reconnectAttemptRef.current = 0;
-      onOfflineRef.current(selectedRef.current, currentSessionKind(), cause.code);
+      handleDisconnectRef.current(cause.code);
     };
 
     void MakaWebRpcClient.connect(props.api, props.host.rootId, {
@@ -237,6 +255,7 @@ export function LiveChatView(props: {
           return;
         }
         client = connected;
+        activeClientRef.current = connected;
         reconnectAttemptRef.current = 0;
         setRpc(connected);
         setConnecting(false);
@@ -259,6 +278,9 @@ export function LiveChatView(props: {
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
+      }
+      if (activeClientRef.current === client) {
+        activeClientRef.current = null;
       }
       client?.close();
     };
@@ -291,7 +313,7 @@ export function LiveChatView(props: {
         setSessionsAfter(page.after ? { cursor: page.after, revision: page.revision } : null);
       } catch (cause) {
         if (cause instanceof HostOfflineError) {
-          onOfflineRef.current(selectedRef.current, currentSessionKind(), cause.code);
+          handleDisconnectRef.current(cause.code);
           return;
         }
         setError(cause instanceof Error ? cause.message : String(cause));
@@ -364,7 +386,7 @@ export function LiveChatView(props: {
 
   const activeSession = sessions.find((s) => s.id === selectedId) ?? null;
 
-  if (connecting || reconnecting) {
+  if (connecting) {
     return (
       <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-panel">
         <header className="flex h-12 shrink-0 items-center justify-between gap-3 px-4 md:px-5">
@@ -374,9 +396,7 @@ export function LiveChatView(props: {
               {props.host.displayName}
             </h2>
           </div>
-          <span className="text-xs text-muted">
-            {reconnecting ? props.tr('Reconnecting…') : props.tr('Connecting…')}
-          </span>
+          <span className="text-xs text-muted">{props.tr('Connecting…')}</span>
         </header>
         <div className="flex flex-1 items-center justify-center">
           <Loader2 className="h-5 w-5 animate-spin text-muted" />
@@ -385,11 +405,12 @@ export function LiveChatView(props: {
     );
   }
 
-  if (rpc && selectedId) {
+  if ((rpc || reconnecting) && selectedId) {
     return (
       <LiveSessionPane
         key={selectedId}
         rpc={rpc}
+        reconnecting={reconnecting}
         host={props.host}
         hosts={props.hosts}
         localSessions={sessions}
@@ -402,12 +423,12 @@ export function LiveChatView(props: {
         onSendStateChange={(next) => props.setSendState(selectedId, next)}
         onBack={() => {
           handleSelectSession(null);
-          void loadSessions(rpc, null);
+          if (rpc) void loadSessions(rpc, null);
         }}
-        onOffline={(code) =>
-          props.onOffline(selectedId, activeSession?.kind === 'room' ? 'room' : 'agent', code)
-        }
-        onSessionUpdated={() => void loadSessions(rpc, null)}
+        onOffline={(code) => handleDisconnectRef.current(code)}
+        onSessionUpdated={() => {
+          if (rpc) void loadSessions(rpc, null);
+        }}
         tr={props.tr}
       />
     );
@@ -423,17 +444,21 @@ export function LiveChatView(props: {
             className="flex min-w-0 items-center gap-2 rounded-[8px] py-1.5 pr-2 text-left transition-colors hover:bg-card md:pointer-events-none md:py-0 md:pr-0"
           >
             <span
-              className={`h-2 w-2 shrink-0 rounded-full ${rpc ? 'bg-success' : 'bg-muted/60'}`}
+              className={`h-2 w-2 shrink-0 rounded-full ${rpc ? 'bg-success' : reconnecting ? 'animate-pulse bg-warning' : 'bg-muted/60'}`}
             />
             <h2 className="truncate text-[14px] font-semibold text-ink">
               {props.host.displayName}
             </h2>
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted md:hidden" />
-            {rpc && (
+            {rpc ? (
               <span className="rounded-[6px] bg-card px-1.5 py-0.5 text-[11px] font-medium text-muted">
                 {props.tr('Live')}
               </span>
-            )}
+            ) : reconnecting ? (
+              <span className="rounded-[6px] bg-card px-1.5 py-0.5 text-[11px] font-medium text-warning">
+                {props.tr('Reconnecting…')}
+              </span>
+            ) : null}
           </button>
         ) : (
           <div className="flex min-w-0 items-center gap-2">
@@ -564,7 +589,7 @@ export function LiveChatView(props: {
             setSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
             handleSelectSession(session.id, session.kind === 'room' ? 'room' : 'agent');
           }}
-          onOffline={(code) => props.onOffline(null, 'agent', code)}
+          onOffline={(code) => handleDisconnectRef.current(code)}
           tr={props.tr}
         />
       )}
@@ -573,7 +598,8 @@ export function LiveChatView(props: {
 }
 
 function LiveSessionPane(props: {
-  rpc: MakaWebRpcClient;
+  rpc: MakaWebRpcClient | null;
+  reconnecting: boolean;
   host: ServerHostEntry;
   hosts: ServerHostEntry[];
   localSessions: AgentSession[];
@@ -658,6 +684,7 @@ function LiveSessionPane(props: {
   const snapshotInFlightRef = useRef(false);
   const snapshotPendingRef = useRef(false);
   const mountedRef = useRef(true);
+  const hasLoadedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -685,13 +712,15 @@ function LiveSessionPane(props: {
   }, [isRoom, observation, props.sessionHint, props.models]);
 
   const loadInteractions = useCallback(async () => {
+    const client = props.rpc;
+    if (!client) return;
     try {
-      const pending = await props.rpc.agentQuery('pendingInteractions', {
+      const pending = await client.agentQuery('pendingInteractions', {
         sessionId: props.sessionId,
       });
       const records: InteractionRecord[] = [];
       for (const item of pending.entries ?? []) {
-        const rec = await props.rpc
+        const rec = await client
           .agentQuery('interaction', {
             sessionId: props.sessionId,
             requestId: item.requestId,
@@ -739,10 +768,12 @@ function LiveSessionPane(props: {
             .slice(0, 2);
         }
 
+        const client = props.rpc;
+        if (!client) return;
         const { succeeded } = await refreshRoomStaleAnchors(
           batch,
           async (messageId) => {
-            const page = await props.rpc.agentQuery('history', {
+            const page = await client.agentQuery('history', {
               sessionId: props.sessionId,
               through,
               position: { kind: 'message', messageId },
@@ -791,14 +822,16 @@ function LiveSessionPane(props: {
 
   const runSnapshotOnce = useCallback(
     async (showSpinner: boolean) => {
+      const client = props.rpc;
+      if (!client) return;
       const seq = ++snapshotSeqRef.current;
       if (showSpinner && mountedRef.current) setLoading(true);
       try {
         // Read observe first, then pin history to obs.through so observe/history/watch share one fence.
-        const obs = await props.rpc.agentQuery('observe', {
+        const obs = await client.agentQuery('observe', {
           sessionId: props.sessionId,
         });
-        const hist = await props.rpc.agentQuery('history', {
+        const hist = await client.agentQuery('history', {
           sessionId: props.sessionId,
           through: obs.through,
           position: { kind: 'tail' },
@@ -807,6 +840,7 @@ function LiveSessionPane(props: {
         });
         if (!mountedRef.current || seq !== snapshotSeqRef.current) return;
 
+        hasLoadedRef.current = true;
         setObservation(obs);
         throughRef.current = obs.through;
 
@@ -823,7 +857,7 @@ function LiveSessionPane(props: {
             tailItems,
             preserveOlderAtStart,
             async (messageId) => {
-              const gapPage = await props.rpc.agentQuery('history', {
+              const gapPage = await client.agentQuery('history', {
                 sessionId: props.sessionId,
                 through: obs.through,
                 position: { kind: 'before_message', messageId },
@@ -855,7 +889,7 @@ function LiveSessionPane(props: {
           }
           setRoomPageParticipants(hist.page.participants ?? []);
           try {
-            const state = await props.rpc.agentQuery('roomState', {
+            const state = await client.agentQuery('roomState', {
               sessionId: props.sessionId,
             });
             if (mountedRef.current && seq === snapshotSeqRef.current) {
@@ -957,8 +991,14 @@ function LiveSessionPane(props: {
     const capturedWindowEpoch = roomWindowRef.current.windowEpoch;
     const el = scrollRef.current;
     if (el) prependScrollHeightRef.current = el.scrollHeight;
+    const client = props.rpc;
+    if (!client) {
+      roomLoadingOlderRef.current = false;
+      setLoadingEarlier(false);
+      return;
+    }
     try {
-      const page = await props.rpc.agentQuery('history', {
+      const page = await client.agentQuery('history', {
         sessionId: props.sessionId,
         through: throughRef.current || null,
         position: isRoom
@@ -1014,30 +1054,35 @@ function LiveSessionPane(props: {
 
   // Open agent.watch strictly on (rpc, sessionId, watchNonce) — never torn down by parent re-renders.
   useEffect(() => {
+    const client = props.rpc;
+    if (!client) return;
     let active = true;
-    previewAcc.current.reset();
-    olderChunksRef.current = [];
-    rawChunksRef.current = [];
-    roomWindowRef.current = {
-      raw: [],
-      beforeId: null,
-      hasOlder: false,
-      windowEpoch: roomWindowRef.current.windowEpoch + 1,
-    };
-    roomLoadingOlderRef.current = false;
-    roomStaleAnchorsRef.current.clear();
-    roomLastRevisionRef.current = null;
-    setPreview(EMPTY_PREVIEW);
-    setInteractions([]);
-    setBeforeCursor(null);
+    const isInitialLoad = !hasLoadedRef.current;
+    if (isInitialLoad) {
+      previewAcc.current.reset();
+      olderChunksRef.current = [];
+      rawChunksRef.current = [];
+      roomWindowRef.current = {
+        raw: [],
+        beforeId: null,
+        hasOlder: false,
+        windowEpoch: roomWindowRef.current.windowEpoch + 1,
+      };
+      roomLoadingOlderRef.current = false;
+      roomStaleAnchorsRef.current.clear();
+      roomLastRevisionRef.current = null;
+      setPreview(EMPTY_PREVIEW);
+      setInteractions([]);
+      setBeforeCursor(null);
+      pinnedToBottomRef.current = true;
+    }
     setWatchError('');
-    pinnedToBottomRef.current = true;
 
     let stopWatch: (() => void) | null = null;
-    void requestSnapshotRefresh(true).then(() => {
+    void requestSnapshotRefresh(isInitialLoad).then(() => {
       if (!active) return;
       void loadInteractions();
-      stopWatch = props.rpc.agentSubscribe(
+      stopWatch = client.agentSubscribe(
         'watch',
         { sessionId: props.sessionId, after: throughRef.current },
         (page) => {
@@ -1119,8 +1164,13 @@ function LiveSessionPane(props: {
     setActionError('');
     pinnedToBottomRef.current = true;
     let settled = true;
+    const client = props.rpc;
+    if (!client) {
+      setSendState(null);
+      return;
+    }
     try {
-      const result = await props.rpc.agentMutate('send', {
+      const result = await client.agentMutate('send', {
         sessionId: props.sessionId,
         message: text,
         mentions: [],
@@ -1176,11 +1226,12 @@ function LiveSessionPane(props: {
   };
 
   const stopRun = async () => {
-    if (!activeRunId || stopping) return;
+    const client = props.rpc;
+    if (!client || !activeRunId || stopping) return;
     setStopping(true);
     setActionError('');
     try {
-      await props.rpc.agentMutate('stop', {
+      await client.agentMutate('stop', {
         sessionId: props.sessionId,
         runId: activeRunId,
       });
@@ -1196,11 +1247,12 @@ function LiveSessionPane(props: {
   };
 
   const respondInteraction = async (requestId: string, answer: InteractionAnswer) => {
-    if (respondingId) return;
+    const client = props.rpc;
+    if (!client || respondingId) return;
     setRespondingId(requestId);
     setActionError('');
     try {
-      const result = await props.rpc.agentMutate('respond', {
+      const result = await client.agentMutate('respond', {
         sessionId: props.sessionId,
         requestId,
         answer,
@@ -1394,7 +1446,7 @@ function LiveSessionPane(props: {
           {activeRunId && !draft.trim() ? (
             <button
               type="button"
-              disabled={stopping}
+              disabled={stopping || !props.rpc}
               onClick={() => void stopRun()}
               aria-label={props.tr('Stop')}
               className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-action text-on-action transition-colors before:absolute before:-inset-1.5 hover:bg-action-hover disabled:bg-pressed disabled:text-muted md:before:inset-0"
@@ -1404,7 +1456,7 @@ function LiveSessionPane(props: {
           ) : (
             <button
               type="button"
-              disabled={sending || Boolean(unsettledSend) || !draft.trim()}
+              disabled={!props.rpc || sending || Boolean(unsettledSend) || !draft.trim()}
               onClick={() => void sendMessage()}
               aria-label={props.tr('Send')}
               className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-action text-on-action transition-colors before:absolute before:-inset-1.5 hover:bg-action-hover disabled:bg-pressed disabled:text-muted md:before:inset-0"
@@ -1458,10 +1510,19 @@ function LiveSessionPane(props: {
               <span className="hidden sm:inline">{props.tr('Working…')}</span>
             </span>
           )}
-          <span className="hidden items-center gap-1.5 md:inline-flex">
-            <span className={`h-2 w-2 rounded-full ${watchError ? 'bg-warning' : 'bg-success'}`} />
-            <span>{props.host.displayName}</span>
-          </span>
+          {props.reconnecting ? (
+            <span className="inline-flex items-center gap-1.5 text-warning">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-warning" />
+              <span>{props.tr('Reconnecting…')}</span>
+            </span>
+          ) : (
+            <span className="hidden items-center gap-1.5 md:inline-flex">
+              <span
+                className={`h-2 w-2 rounded-full ${watchError ? 'bg-warning' : 'bg-success'}`}
+              />
+              <span>{props.host.displayName}</span>
+            </span>
+          )}
         </div>
       </header>
 
@@ -1687,7 +1748,7 @@ function LiveSessionPane(props: {
         </>
       )}
 
-      {isRoom && (
+      {isRoom && props.rpc && (
         <RoomMembersDialog
           open={roomMembersOpen}
           onOpenChange={setRoomMembersOpen}

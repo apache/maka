@@ -3555,5 +3555,7 @@
   "Will default to: {title}": "Predefinito: «{title}»",
   "{count} finished": "{count} completate",
   "{count} runs": "{count} esecuzioni",
-  "Delete all finished automations?": "Eliminare tutte le automazioni terminate?"
+  "Delete all finished automations?": "Eliminare tutte le automazioni terminate?",
+  "Direct": "Diretta",
+  "Reconnecting…": "Riconnessione…"
 }
