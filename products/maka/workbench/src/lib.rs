@@ -958,6 +958,146 @@ mod tests {
     }
 
     #[test]
+    fn general_settings_dictation_microphone_search_and_reveal_routing() {
+        #[nsh_core::element::class]
+        struct DictationSettingsHost;
+        #[nsh_core::element::class]
+        impl DictationSettingsHost {
+            #[getter]
+            pub fn system_locale(&self) -> String {
+                "en".into()
+            }
+
+            #[getter]
+            pub fn root_id(&self) -> String {
+                "local".into()
+            }
+
+            pub fn refresh_directory(&self) {}
+
+            pub fn list_roots(&self) -> Vec<crate::bindings::RootInfo> {
+                vec![]
+            }
+
+            pub fn dictation_storage_prefix(&self) -> String {
+                "test-general-dictation:".into()
+            }
+
+            pub fn dictation_microphones(&self) -> Vec<serde_json::Value> {
+                vec![serde_json::json!({
+                    "id": "usb-studio-mic",
+                    "name": "Studio USB Mic",
+                })]
+            }
+
+            pub fn legacy_dictation_key(&self) -> bool {
+                false
+            }
+
+            pub fn query(
+                &self,
+                _domain: String,
+                _name: String,
+                _args: serde_json::Value,
+            ) -> Vec<serde_json::Value> {
+                Vec::new()
+            }
+        }
+
+        let start = |os: nsh_core::platform::Os, idiom: nsh_core::platform::Idiom| {
+            let mut registry = crate::bindings::ui_registry();
+            registry.value("host", || {
+                nsh_core::element::Instance::new(DictationSettingsHost)
+            });
+            let sets = vec![nsh_base::registry(), registry];
+            let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+                entry: std::path::Path::new("tests/fixtures/general-dictation-settings.tsx")
+                    .canonicalize()
+                    .unwrap(),
+                minify: false,
+                split: false,
+                ui_sets: sets
+                    .iter()
+                    .flat_map(nsh_core::element::Registry::sets)
+                    .map(Into::into)
+                    .collect(),
+                asset_root_from: Some(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+            let config = nsh_engine::EngineConfig {
+                viewport: Size::new(px(900.0), px(700.0)),
+                environment: Environment {
+                    os,
+                    idiom,
+                    native_focus_scopes: true,
+                    fallback_key_bindings: true,
+                    ..Environment::default()
+                },
+                ui_sets: sets,
+                ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+            };
+            nsh_testing::Headless::start(config).unwrap()
+        };
+
+        // macOS desktop: general.search() includes microphone (English + Chinese), and
+        // revealTarget('microphone') routes directly into Settings > General > Dictation.
+        let mut mac_desktop = start(
+            nsh_core::platform::Os::MacOs,
+            nsh_core::platform::Idiom::Desktop,
+        );
+        mac_desktop
+            .wait_for("text:search-has-microphone:true")
+            .unwrap();
+        let keywords = mac_desktop
+            .screen()
+            .texts()
+            .into_iter()
+            .find(|text| text.starts_with("search-mic-keywords:"))
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            keywords.contains("Microphone"),
+            "missing English keyword: {keywords}"
+        );
+        assert!(
+            keywords.contains("麦克风"),
+            "missing Chinese keyword: {keywords}"
+        );
+        mac_desktop.wait_for("text:Dictation").unwrap();
+        // Search for "麦克风" in the real Settings search bar and confirm it routes via
+        // revealTarget('microphone') directly into Settings > General > Dictation.
+        mac_desktop
+            .type_text("label:Search settings", "麦克风")
+            .unwrap();
+        mac_desktop.press_key("enter").unwrap();
+        mac_desktop.wait_for("text:Enable dictation").unwrap();
+        mac_desktop.wait_for("text:Microphone").unwrap();
+        mac_desktop.wait_for("text:Follow system input").unwrap();
+
+        // Non-desktop macOS (terminal) and non-macOS platforms filter out microphone from general search.
+        for (os, idiom) in [
+            (
+                nsh_core::platform::Os::MacOs,
+                nsh_core::platform::Idiom::Terminal,
+            ),
+            (
+                nsh_core::platform::Os::Linux,
+                nsh_core::platform::Idiom::Desktop,
+            ),
+            (
+                nsh_core::platform::Os::Windows,
+                nsh_core::platform::Idiom::Desktop,
+            ),
+        ] {
+            let mut app = start(os, idiom);
+            app.wait_for("text:search-has-microphone:false").unwrap();
+        }
+    }
+
+    #[test]
     fn recycled_completion_cells_refresh_labels_and_press_actions() {
         let mut app = fixture("composer-completion.tsx");
         app.wait_for("role:button[skill-00]").unwrap();

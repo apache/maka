@@ -29,9 +29,16 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+#[derive(Clone, Copy)]
+enum RecorderMode {
+    FailStart,
+    RetryThenSucceed,
+    NoAudioRecorded,
+}
+
 #[nsh_core::element::class]
 struct FixtureDictation {
-    fail_first: bool,
+    mode: RecorderMode,
     attempts: AtomicUsize,
 }
 #[nsh_core::element::class]
@@ -52,10 +59,10 @@ impl FixtureDictation {
 
     pub fn finish(&self) -> Result<String, String> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
-        if self.fail_first && attempt == 0 {
-            Err("Offline".into())
-        } else {
-            Ok(" dictated".into())
+        match self.mode {
+            RecorderMode::NoAudioRecorded => Err("dictation.error.no_audio_recorded".into()),
+            RecorderMode::RetryThenSucceed if attempt == 0 => Err("Offline".into()),
+            _ => Ok(" dictated".into()),
         }
     }
 }
@@ -64,7 +71,7 @@ impl FixtureDictation {
 struct NoticesHost {
     requested: std::cell::Cell<bool>,
     granted: Arc<AtomicBool>,
-    retry_recorder: bool,
+    recorder_mode: RecorderMode,
 }
 #[nsh_core::element::class]
 impl NoticesHost {
@@ -102,13 +109,12 @@ impl NoticesHost {
     }
 
     pub fn message_dictation(&self) -> Result<Instance<FixtureDictation>, String> {
-        if self.retry_recorder {
-            Ok(Instance::new(FixtureDictation {
-                fail_first: true,
+        match self.recorder_mode {
+            RecorderMode::FailStart => Err("Reached the fixture recorder".into()),
+            mode => Ok(Instance::new(FixtureDictation {
+                mode,
                 attempts: AtomicUsize::new(0),
-            }))
-        } else {
-            Err("Reached the fixture recorder".into())
+            })),
         }
     }
 
@@ -118,21 +124,25 @@ impl NoticesHost {
 }
 
 fn start(idiom: Idiom) -> Headless {
-    start_with_host(idiom, Arc::default(), false)
+    start_with_host(idiom, Arc::default(), RecorderMode::FailStart)
 }
 
 fn start_with_microphone(idiom: Idiom, granted: Arc<AtomicBool>) -> Headless {
-    start_with_host(idiom, granted, false)
+    start_with_host(idiom, granted, RecorderMode::FailStart)
 }
 
-fn start_with_host(idiom: Idiom, granted: Arc<AtomicBool>, retry_recorder: bool) -> Headless {
+fn start_with_host(
+    idiom: Idiom,
+    granted: Arc<AtomicBool>,
+    recorder_mode: RecorderMode,
+) -> Headless {
     let mut registry = crate::bindings::ui_registry();
     registry.class::<FixtureDictation>();
     registry.value("host", move || {
         Instance::new(NoticesHost {
             requested: Default::default(),
             granted: granted.clone(),
-            retry_recorder,
+            recorder_mode,
         })
     });
     let sets = vec![nsh_base::registry(), registry];
@@ -391,7 +401,7 @@ fn microphone_permission_keeps_composer_editable_and_sendable() {
 #[test]
 fn dictation_retry_keeps_composer_unblocked_and_allows_retry_or_send() {
     let granted = Arc::new(AtomicBool::new(true));
-    let mut app = start_with_host(Idiom::Desktop, granted, true);
+    let mut app = start_with_host(Idiom::Desktop, granted, RecorderMode::RetryThenSucceed);
     app.wait_for("label:Send message").unwrap();
     app.press_key("f9").unwrap();
 
@@ -419,4 +429,66 @@ fn dictation_retry_keeps_composer_unblocked_and_allows_retry_or_send() {
     app.press("label:Dismiss").unwrap();
     assert!(app.settle());
     assert!(!app.screen().matches("text:Transcription failed").unwrap());
+}
+
+#[test]
+fn dictation_no_audio_error_returns_to_idle_with_dismissible_shelf() {
+    let granted = Arc::new(AtomicBool::new(true));
+    let mut app = start_with_host(Idiom::Desktop, granted, RecorderMode::NoAudioRecorded);
+    app.wait_for("label:Send message").unwrap();
+    app.press_key("f9").unwrap();
+
+    app.press("label:Dictate a message").unwrap();
+    app.wait_for("label:Finish and transcribe").unwrap();
+    app.press("label:Finish and transcribe").unwrap();
+
+    // No-audio errors return directly to idle with a dismissible ComposerShelf error (not retry).
+    app.wait_for("text:No microphone audio was recorded.")
+        .unwrap();
+    assert!(!app.screen().matches("text:Transcription failed").unwrap());
+    assert!(!app.screen().matches("label:Retry transcription").unwrap());
+    assert!(app.screen().enabled("label:Send message").unwrap());
+    assert!(app.screen().enabled("label:Dictate a message").unwrap());
+
+    app.press("label:Dismiss").unwrap();
+    assert!(app.settle());
+    assert!(
+        !app.screen()
+            .matches("text:No microphone audio was recorded.")
+            .unwrap()
+    );
+}
+
+#[test]
+fn dictation_retry_after_transcribe_and_send_only_inserts_without_autosending() {
+    let granted = Arc::new(AtomicBool::new(true));
+    let mut app = start_with_host(Idiom::Desktop, granted, RecorderMode::RetryThenSucceed);
+    app.wait_for("label:Send message").unwrap();
+    app.press_key("f9").unwrap();
+
+    // Clear the initial draft so expected === "" when dictation starts.
+    app.type_text("label:Message composer", " ").unwrap();
+    app.press_key("mod+a").unwrap();
+    app.press_key("backspace").unwrap();
+
+    // Start recording and choose "Transcribe and send" (finish(true)) -> fails into retry.
+    app.press("label:Dictate a message").unwrap();
+    app.wait_for("label:Transcribe and send").unwrap();
+    app.press("label:Transcribe and send").unwrap();
+    app.wait_for("text:Transcription failed").unwrap();
+    app.wait_for("text:Offline").unwrap();
+
+    // User manually types and sends a message during retry, then draft is empty again.
+    app.type_text("label:Message composer", "manual reply")
+        .unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:submissions:1").unwrap();
+    app.press_key("mod+a").unwrap();
+    app.press_key("backspace").unwrap();
+
+    // Clicking Retry transcription must only insert into the draft and never auto-send.
+    app.press("label:Retry transcription").unwrap();
+    app.wait_for("text: dictated").unwrap();
+    assert!(!app.screen().matches("text:Transcription failed").unwrap());
+    assert!(app.screen().matches("text:submissions:1").unwrap());
 }

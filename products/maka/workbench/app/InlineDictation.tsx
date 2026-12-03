@@ -286,6 +286,11 @@ function controller(id: string, open: () => Recording) {
         phase.set('insert');
       } catch (reason) {
         if (recorder === native) {
+          if (errorMessage(reason) === 'dictation.error.no_audio_recorded') {
+            cancel();
+            view?.error(localizeDictationError(reason));
+            return;
+          }
           const localized = localizeDictationError(reason);
           error.set(typeof localized === 'string' ? localized : errorMessage(localized));
           phase.set('retry');
@@ -320,7 +325,7 @@ export function dictationRetryStatus(
     action: {
       label: tr('Retry transcription'),
       primary: true,
-      onPress: () => void state.finish(),
+      onPress: () => void state.finish(false),
     },
     onDismiss: state.cancel,
   };
