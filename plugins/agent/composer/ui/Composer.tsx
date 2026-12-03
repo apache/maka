@@ -626,7 +626,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
               flexWrap: platform.idiom === 'terminal' ? 'wrap' : 'nowrap',
               alignItems: 'center',
               justifyContent: 'center',
-              gap: platform.idiom === 'terminal' ? 12 : compact() ? 12 : 20,
+              gap: platform.idiom === 'terminal' ? 12 : 4,
               paddingTop: compact() ? 8 : 16,
               paddingBottom: noConnections() ? 0 : compact() ? 8 : 16,
             }}

@@ -126,9 +126,10 @@ fn desktop_composer_hero_centers_mark_greeting_and_connection_prompt() {
     );
     assert_horizontally_centered("HeroMark", mark, hero);
     assert_horizontally_centered("greeting", greeting, hero);
+    let mark_greeting_gap = f32::from(greeting.top() - mark.bottom());
     assert!(
-        mark.bottom() < greeting.top(),
-        "HeroMark should stack above the greeting on desktop (mark={mark:?}, greeting={greeting:?})"
+        mark_greeting_gap > 0.0 && mark_greeting_gap <= 8.0,
+        "HeroMark should sit tightly above the greeting on desktop (gap={mark_greeting_gap}, mark={mark:?}, greeting={greeting:?})"
     );
     assert!(
         !app.screen()
