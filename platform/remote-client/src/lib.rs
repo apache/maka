@@ -45,4 +45,4 @@ pub use store::{HostProfile, SavedHosts};
 pub use maka_remote_pairing::{
     DeviceIdentity, PairingNameError, directory::*, validate_pairing_name,
 };
-pub use maka_remote_transport::{PathSummary, TlsTrust};
+pub use maka_remote_transport::{PathSummary, SLEEP_WATCH_TICK, TlsTrust, sleep_resume_detected};

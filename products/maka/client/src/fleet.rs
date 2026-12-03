@@ -43,9 +43,9 @@ use std::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Mutex, OnceCell, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
@@ -53,6 +53,7 @@ use uuid::Uuid;
 mod tests;
 
 const WORKBENCH_SCOPE: &str = "workbench";
+const RECONNECT_GRACE: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootKind {
@@ -60,11 +61,25 @@ pub enum RootKind {
     Remote,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootConnectionState {
+    Local,
+    ConnectedDirect,
+    ConnectedRelay,
+    Connecting,
+    Reconnecting,
+    Offline,
+}
+
 #[derive(Clone, Debug)]
 pub struct RootInfo {
     pub root_id: RootId,
     pub name: String,
     pub kind: RootKind,
+    pub state: RootConnectionState,
+    pub rtt_ms: Option<u32>,
+    pub last_error: Option<String>,
     pub connected: bool,
     pub connecting: bool,
     pub mirrored: bool,
@@ -156,6 +171,8 @@ pub struct FleetClient {
     server_epoch: AtomicU64,
     server_update: Mutex<()>,
     revoked: StdMutex<HashSet<RootId>>,
+    reconnect_tx: mpsc::Sender<()>,
+    reconnect_rx: StdMutex<Option<mpsc::Receiver<()>>>,
     shutdown: CancellationToken,
     anchors: TaskTracker,
 }
@@ -224,10 +241,16 @@ fn apply_directory_if_current(
             continue;
         }
         let id: RootId = host.root_id.clone().into();
+        let now = Instant::now();
         let root = roots.entry(id.clone()).or_insert_with(|| Registration {
             name: host.display_name.clone(),
             server_peer: Some(host.peer_id.clone()),
-            online: host.online,
+            disconnected: if host.online {
+                DisconnectedState::Connecting
+            } else {
+                DisconnectedState::Offline
+            },
+            last_error: None,
             endpoints: Vec::new(),
             connection: None,
         });
@@ -238,7 +261,13 @@ fn apply_directory_if_current(
         }
         root.name.clone_from(&host.display_name);
         root.server_peer = Some(host.peer_id.clone());
-        root.online = host.online;
+        if !host.online {
+            root.disconnected = DisconnectedState::Offline;
+        } else if root.connection.is_none()
+            && !matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until)
+        {
+            root.disconnected = DisconnectedState::Connecting;
+        }
         if host.online && root.connection.is_none() {
             to_dial.push((id, host.clone()));
         }
@@ -246,22 +275,62 @@ fn apply_directory_if_current(
     Ok(to_dial)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DisconnectedState {
+    Offline,
+    Connecting,
+    Reconnecting { until: Instant },
+}
+
 struct Registration {
     server_peer: Option<ServerPeerId>,
-    online: bool,
+    disconnected: DisconnectedState,
+    last_error: Option<String>,
     name: String,
     endpoints: Vec<String>,
     connection: Option<Arc<RemoteRoot>>,
 }
 
 impl Registration {
-    fn info(&self, root_id: &RootId) -> RootInfo {
+    fn info(&self, root_id: &RootId, now: Instant) -> RootInfo {
+        let (state, rtt_ms) = if let Some(conn) = &self.connection {
+            match conn.calls.path_summary() {
+                Some(summary) => {
+                    let state = if summary.direct {
+                        RootConnectionState::ConnectedDirect
+                    } else {
+                        RootConnectionState::ConnectedRelay
+                    };
+                    let rtt = summary.rtt.as_millis().min(u32::MAX as u128) as u32;
+                    (state, Some(rtt))
+                }
+                None => (RootConnectionState::ConnectedDirect, None),
+            }
+        } else {
+            // Once a Reconnecting grace window expires, transition directly to Offline rather
+            // than falling back to Connecting so read-only Mirror browsing is never locked out.
+            match self.disconnected {
+                DisconnectedState::Reconnecting { until } if now < until => {
+                    (RootConnectionState::Reconnecting, None)
+                }
+                DisconnectedState::Reconnecting { .. } | DisconnectedState::Offline => {
+                    (RootConnectionState::Offline, None)
+                }
+                DisconnectedState::Connecting => (RootConnectionState::Connecting, None),
+            }
+        };
         RootInfo {
             root_id: root_id.clone(),
             name: self.name.clone(),
             kind: RootKind::Remote,
+            state,
+            rtt_ms,
+            last_error: self.last_error.clone(),
             connected: self.connection.is_some(),
-            connecting: self.online && self.connection.is_none(),
+            connecting: matches!(
+                state,
+                RootConnectionState::Connecting | RootConnectionState::Reconnecting
+            ),
             mirrored: self.server_peer.is_some(),
             admission: self
                 .connection
@@ -428,6 +497,7 @@ impl Drop for RemoteRoot {
 
 impl FleetClient {
     pub fn new(local: Client) -> Self {
+        let (reconnect_tx, reconnect_rx) = mpsc::channel(1);
         Self {
             local,
             remotes: Default::default(),
@@ -437,9 +507,59 @@ impl FleetClient {
             server_epoch: AtomicU64::new(0),
             server_update: Mutex::new(()),
             revoked: StdMutex::new(HashSet::new()),
+            reconnect_tx,
+            reconnect_rx: StdMutex::new(Some(reconnect_rx)),
             shutdown: CancellationToken::new(),
             anchors: TaskTracker::new(),
         }
+    }
+
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.child_token()
+    }
+
+    pub fn take_reconnect_rx(&self) -> Option<mpsc::Receiver<()>> {
+        self.reconnect_rx.lock().unwrap().take()
+    }
+
+    pub fn has_reconnecting_roots(&self) -> bool {
+        let now = Instant::now();
+        self.remotes.lock().unwrap().values().any(|root| {
+            root.connection.is_none()
+                && matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until)
+        })
+    }
+
+    /// Prompt all active QUIC peer endpoints to refresh routes (e.g. after sleep resume or
+    /// Wi-Fi change) and immediately re-run directory sync to recover disconnected peers.
+    pub async fn notify_network_change(&self) -> Result<()> {
+        if self.shutdown.is_cancelled() {
+            return Ok(());
+        }
+        let active_handles: Vec<RemoteCallHandle> = self
+            .remotes
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|root| root.connection.as_ref().map(|conn| conn.calls.clone()))
+            .collect();
+        let mut tasks = tokio::task::JoinSet::new();
+        for calls in active_handles {
+            tasks.spawn(async move {
+                calls.network_change().await;
+            });
+        }
+        while self
+            .shutdown
+            .run_until_cancelled(tasks.join_next())
+            .await
+            .flatten()
+            .is_some()
+        {}
+        if self.shutdown.is_cancelled() {
+            return Ok(());
+        }
+        self.refresh_directory().await
     }
 
     pub fn local(&self) -> &Client {
@@ -452,6 +572,9 @@ impl FleetClient {
             root_id: self.local.source().state_domain.parse().map_err(error)?,
             name: default_host_name(),
             kind: RootKind::Local,
+            state: RootConnectionState::Local,
+            rtt_ms: None,
+            last_error: None,
             connected: true,
             connecting: false,
             mirrored: false,
@@ -461,13 +584,14 @@ impl FleetClient {
     }
 
     pub async fn roots(&self) -> Result<Vec<RootInfo>> {
+        let now = Instant::now();
         let mut roots = vec![self.local_info().await?];
         roots.extend(
             self.remotes
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|(id, root)| root.info(id)),
+                .map(|(id, root)| root.info(id, now)),
         );
         Ok(roots)
     }
@@ -865,7 +989,11 @@ impl FleetClient {
         let Some((server, instance_id)) = self.active_server().await? else {
             return Ok(());
         };
-        let directory = Arc::new(server.directory().await.map_err(|err| {
+        let Some(directory_result) = self.shutdown.run_until_cancelled(server.directory()).await
+        else {
+            return Ok(());
+        };
+        let directory = Arc::new(directory_result.map_err(|err| {
             if let Some(id) = instance_id.as_deref() {
                 self.reject_ephemeral_if_auth_failed(id, &err);
             }
@@ -910,13 +1038,20 @@ impl FleetClient {
                     )?;
                 }
                 Err(error) => {
+                    let is_revoked = matches!(error, RemoteClientError::PeerAccessRevoked);
                     if self.server_epoch.load(Ordering::Acquire) == expected_epoch {
+                        let now = Instant::now();
                         let mut roots = self.remotes.lock().unwrap();
                         if let Some(root) = roots.get_mut(&id)
                             && root.server_peer.as_ref() == Some(&expected_peer)
                             && root.connection.is_none()
                         {
-                            root.online = false;
+                            root.last_error = Some(error.to_string());
+                            let in_grace = !is_revoked
+                                && matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until);
+                            if !in_grace {
+                                root.disconnected = DisconnectedState::Offline;
+                            }
                         }
                     }
                     eprintln!("Connect to Maka Server Root {id}: {error}");
@@ -1028,7 +1163,8 @@ impl FleetClient {
             server_peer: remotes
                 .get(&root_id)
                 .and_then(|old| old.server_peer.clone()),
-            online: true,
+            disconnected: DisconnectedState::Offline,
+            last_error: None,
             name: name
                 .filter(|name| !name.trim().is_empty())
                 .or_else(|| remotes.get(&root_id).map(|root| root.name.clone()))
@@ -1036,19 +1172,21 @@ impl FleetClient {
             endpoints: connection.endpoint_names(),
             connection: Some(root.clone()),
         };
-        let info = registration.info(&root_id);
+        let info = registration.info(&root_id, Instant::now());
         if let Some(previous) = remotes.insert(root_id.clone(), registration)
             && let Some(old) = previous.connection
         {
             old.stop.cancel();
         }
         let registry = Arc::downgrade(&self.remotes);
+        let reconnect_tx = self.reconnect_tx.clone();
         self.anchors.spawn(async move {
             let disconnected = tokio::select! {
                 biased;
                 () = stop.cancelled() => None,
                 result = connection.disconnected() => Some(result),
             };
+            let mut should_reconnect = false;
             if let Some(registry) = registry.upgrade() {
                 let mut roots = registry.lock().unwrap();
                 if let Some(root) = roots.get_mut(&root_id)
@@ -1058,8 +1196,25 @@ impl FleetClient {
                         .is_some_and(|root| root.session == session)
                 {
                     root.connection = None;
-                    root.online = false;
+                    let is_revoked = matches!(
+                        &disconnected,
+                        Some(Err(RemoteClientError::PeerAccessRevoked))
+                    );
+                    if let Some(Err(err)) = &disconnected {
+                        root.last_error = Some(err.to_string());
+                    }
+                    if disconnected.is_some() && !is_revoked && root.server_peer.is_some() {
+                        root.disconnected = DisconnectedState::Reconnecting {
+                            until: Instant::now() + RECONNECT_GRACE,
+                        };
+                        should_reconnect = true;
+                    } else {
+                        root.disconnected = DisconnectedState::Offline;
+                    }
                 }
+            }
+            if should_reconnect {
+                let _ = reconnect_tx.try_send(());
             }
             stop.cancel();
             if let Some(application) = root.application.get() {

@@ -512,6 +512,11 @@ function RemoteAccessForm({ owner }: Props) {
 
 function BuiltinServerSection({ owner }: Props) {
   const showAdvanced = signal(false);
+  const revealedAdminToken = signal<string | null>(null);
+  const adminTokenShown = () => {
+    const token = live()?.adminToken;
+    return Boolean(token) && revealedAdminToken() === token;
+  };
   const live = () => owner.builtinStatus();
   const form = () => owner.builtinDraft();
   const blocked = () => Boolean(live()?.blockedReason);
@@ -815,6 +820,39 @@ function BuiltinServerSection({ owner }: Props) {
               />
             </If>
 
+            <If when={live()!.state === 'running' && live()!.adminToken}>
+              <SettingsRow
+                label={tr('Admin token')}
+                detail={
+                  <Text
+                    style={{
+                      ...peerIdStyle,
+                      color: C.muted,
+                      numberOfLines: 2,
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {adminTokenShown() ? live()!.adminToken! : '••••••••••••••••'}
+                  </Text>
+                }
+                trailing={
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <SettingsButton
+                      label={adminTokenShown() ? tr('Hide') : tr('Show')}
+                      tone="quiet"
+                      onPress={() =>
+                        revealedAdminToken.set(adminTokenShown() ? null : live()!.adminToken!)
+                      }
+                    />
+                    <SettingsButton
+                      label={owner.copied() === 'adminToken' ? tr('Copied') : tr('Copy')}
+                      onPress={() => void owner.copy('adminToken', live()!.adminToken!)}
+                    />
+                  </View>
+                }
+              />
+            </If>
+
             <SettingsRow
               label={tr('Advanced server options')}
               description={tr(
@@ -1005,18 +1043,7 @@ function BuiltinServerSection({ owner }: Props) {
                 disabled={disabled()}
                 change={(stateDir) => owner.editBuiltin({ stateDir })}
               />
-              <If when={live()!.state === 'running' && live()!.adminToken}>
-                <SettingsRow
-                  label={tr('Admin token')}
-                  detail={<Text style={{ ...peerIdStyle, color: C.muted }}>••••••••••••••••</Text>}
-                  trailing={
-                    <SettingsButton
-                      label={owner.copied() === 'adminToken' ? tr('Copied') : tr('Copy')}
-                      onPress={() => void owner.copy('adminToken', live()!.adminToken!)}
-                    />
-                  }
-                />
-              </If>
+
               <If when={live()!.state === 'running' && live()!.certSha256}>
                 <SettingsRow
                   label={tr('TLS fingerprint')}

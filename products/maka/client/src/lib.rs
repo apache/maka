@@ -21,8 +21,9 @@
 mod fleet;
 mod journal;
 pub use fleet::{
-    BuiltinAttachState, FleetClient, FleetServerStatus, PendingRootMutation, RootInfo, RootKind,
-    RootMutation, RootScope, RootSubscription, ScopedDirectorySnapshot, ServerScope, WebSocketRoot,
+    BuiltinAttachState, FleetClient, FleetServerStatus, PendingRootMutation, RootConnectionState,
+    RootInfo, RootKind, RootMutation, RootScope, RootSubscription, ScopedDirectorySnapshot,
+    ServerScope, WebSocketRoot,
 };
 pub use journal::{
     Draft, DraftAttachment, DraftEdit, DraftKey, DraftReference, Journal, Operation, RecentModel,
@@ -42,6 +43,7 @@ use maka_plugin_core::{
     operation::{OperationReply, RecoveryContract, receipt_reader_contract},
 };
 pub use maka_remote_client::{InvalidRootId, MirrorRequest, RootId, ServerEnrollment};
+pub use maka_remote_client::{SLEEP_WATCH_TICK, sleep_resume_detected};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{

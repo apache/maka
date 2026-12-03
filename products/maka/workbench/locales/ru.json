@@ -3555,5 +3555,7 @@
   "Will default to: {title}": "По умолчанию: «{title}»",
   "{count} finished": "Завершено: {count}",
   "{count} runs": "Запусков: {count}",
-  "Delete all finished automations?": "Удалить все завершённые автоматизации?"
+  "Delete all finished automations?": "Удалить все завершённые автоматизации?",
+  "Direct": "Напрямую",
+  "Reconnecting…": "Переподключение…"
 }

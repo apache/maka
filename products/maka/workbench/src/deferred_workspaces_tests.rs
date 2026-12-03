@@ -52,6 +52,7 @@ impl DeferredHost {
     }
     pub fn refresh(&self) {}
     pub fn refresh_directory(&self) {}
+    pub fn notify_network_change(&self) {}
     pub fn list_roots(&self) -> Vec<crate::bindings::RootInfo> {
         let Some(admission) = &self.0 else {
             return vec![];
@@ -61,6 +62,13 @@ impl DeferredHost {
             root_id: "remote".into(),
             name: "Remote computer".into(),
             kind: crate::bindings::RootKind::Remote,
+            state: if generation != 0 {
+                crate::bindings::RootConnectionState::Direct
+            } else {
+                crate::bindings::RootConnectionState::Offline
+            },
+            rtt_ms: (generation != 0).then_some(12),
+            last_error: None,
             connected: generation != 0,
             connecting: false,
             mirrored: true,

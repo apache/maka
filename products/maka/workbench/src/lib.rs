@@ -130,6 +130,8 @@ mod tests {
 
         pub fn refresh_directory(&self) {}
 
+        pub fn notify_network_change(&self) {}
+
         pub fn list_roots(&self) -> Vec<crate::bindings::RootInfo> {
             vec![]
         }
@@ -974,6 +976,8 @@ mod tests {
             }
 
             pub fn refresh_directory(&self) {}
+
+            pub fn notify_network_change(&self) {}
 
             pub fn list_roots(&self) -> Vec<crate::bindings::RootInfo> {
                 vec![]

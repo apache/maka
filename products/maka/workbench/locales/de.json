@@ -3555,5 +3555,7 @@
   "Will default to: {title}": "Standardname: „{title}“",
   "{count} finished": "{count} beendet",
   "{count} runs": "{count} Ausführungen",
-  "Delete all finished automations?": "Alle abgeschlossenen Automatisierungen löschen?"
+  "Delete all finished automations?": "Alle abgeschlossenen Automatisierungen löschen?",
+  "Direct": "Direkt",
+  "Reconnecting…": "Verbindung wird wiederhergestellt…"
 }
