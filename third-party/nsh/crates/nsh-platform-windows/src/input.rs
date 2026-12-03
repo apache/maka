@@ -2195,6 +2195,16 @@ fn down(
         mode: Mode::Idle,
         moved: false,
     };
+    // A mouse-down listener can capture the field's selection before the
+    // default focus transfer blurs it. Native items handle their own down.
+    let mouse_down = p
+        .press
+        .as_ref()
+        .filter(|press| !touch && p.item.is_none() && press.events.contains(EventKind::PressDown));
+    let focus_after_press = mouse_down.is_some();
+    // Pressing an explicitly non-focusable control is not a click on blank space.
+    let press_keeps_field =
+        mouse_down.is_some_and(|press| press.view.state().props.focusable == Some(false));
     let mut focus = |p: &Pointer| {
         focus_hit();
         match &p.item {
@@ -2206,7 +2216,8 @@ fn down(
             _ => {
                 if let Some(target) = crate::keyboard::focus_target(surface, &p.target) {
                     crate::keyboard::focus_pointer(surface, &target);
-                } else if !matches!(p.item, Some(Item::Text(_) | Item::Area(..)))
+                } else if !press_keeps_field
+                    && !matches!(p.item, Some(Item::Text(_) | Item::Area(..)))
                     && let Some(field) = crate::text_input::focused(surface)
                 {
                     // A press on no stop (blank space) leaves the field of its
@@ -2220,13 +2231,6 @@ fn down(
             }
         }
     };
-    // A mouse-down listener can capture the field's selection before the
-    // default focus transfer blurs it. Native items handle their own down.
-    let focus_after_press = !touch
-        && p.item.is_none()
-        && p.press
-            .as_ref()
-            .is_some_and(|press| press.events.contains(EventKind::PressDown));
     if !focus_after_press {
         focus(&p);
     }
@@ -3506,7 +3510,7 @@ mod tests {
     /// A click on blank space (no stop of the keyboard focus) blurs the
     /// field that has the focus; a click on the field keeps it.
     #[test]
-    fn a_click_on_blank_space_blurs_the_field() {
+    fn a_drag_on_editor_content_keeps_focus_but_blank_space_blurs_the_field() {
         let surface = Surface::new(nsh_core::platform::Environment::default());
         surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
         let field = view(
@@ -3563,6 +3567,50 @@ mod tests {
         // Ctrl+C copies the selection around it.
         click(200.0, 350.0);
         assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
+        // The rich editor's content takes the press; its sibling input owns the keys.
+        let content = view(
+            &surface.root,
+            6,
+            ViewKind::View,
+            rect(0.0, 50.0, 200.0, 40.0),
+        );
+        content.state_mut().props.focusable = Some(false);
+        content.state_mut().events.set(EventKind::PressDown, true);
+        content.state_mut().events.set(EventKind::Touch, true);
+        drag_text(&surface, 60.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
+
+        content.state_mut().events.set(EventKind::Touch, false);
+        click(10.0, 60.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
+
+        // The Quote button reads the selection on mouse-down before taking focus.
+        let button = view(
+            &surface.root,
+            7,
+            ViewKind::View,
+            rect(220.0, 50.0, 100.0, 40.0),
+        );
+        button.state_mut().events.set(EventKind::Press, true);
+        button.state_mut().events.set(EventKind::PressDown, true);
+        field.state_mut().events.set(EventKind::Blur, true);
+        surface.record_events();
+        click(230.0, 60.0);
+        let order: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(_, kind, _)| {
+                matches!(kind, EventKind::PressDown | EventKind::Blur).then_some(kind)
+            })
+            .collect();
+        assert_eq!(order, [EventKind::PressDown, EventKind::Blur]);
+        assert_eq!(
+            crate::keyboard::focused_in(&surface, surface.root.id()),
+            Some(button)
+        );
+
+        click(10.0, 10.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(field));
         click(200.0, 200.0);
         assert_eq!(crate::text_input::focused(&surface), None);
     }
