@@ -248,16 +248,17 @@ async fn preview_policy(
                 &api.store,
                 move |db, now| {
                     directory::storage::require_admin(db, token)?;
-                    directory::storage::validate_retention_days(request.retention_days)?;
-                    Ok(now)
+                    let (effective_days, effective_exclude) =
+                        directory::storage::resolve_effective_policy_patch(
+                            db,
+                            request.preserve_retention,
+                            request.retention_days,
+                            request.exclude_archived,
+                        )?;
+                    Ok((effective_days, effective_exclude, now))
                 },
-                move |db, _, now| {
-                    mirror::storage::preview_policy(
-                        db,
-                        request.retention_days,
-                        request.exclude_archived,
-                        now,
-                    )
+                move |db, _, (effective_days, effective_exclude, now)| {
+                    mirror::storage::preview_policy(db, effective_days, effective_exclude, now)
                 },
             )
             .await?;
@@ -276,26 +277,34 @@ async fn update_policy(
         let result = api
             .store
             .mirror
-            .with_directory_and_connection(
+            .with_directory_outbox_and_connection(
                 &api.store,
                 move |db, now| {
-                    directory::storage::set_global_policy(
+                    let effective = directory::storage::set_global_policy(
                         db,
                         token,
+                        request.preserve_retention,
                         request.retention_days,
                         request.exclude_archived,
                         now,
                     )?;
-                    Ok(now)
+                    let op_id = directory::storage::enqueue_pending_op(
+                        db,
+                        directory::storage::PendingMirrorOpKind::PrunePolicy,
+                        None,
+                        None,
+                        now,
+                    )?;
+                    Ok(((effective, now), Some(op_id)))
                 },
-                move |db, path, now| {
+                move |db, path, (effective, now)| {
                     let bytes_before = mirror::storage::db_file_size(path);
                     let (removed_sessions, removed_messages) = {
                         let tx = db.transaction()?;
                         let pruned = mirror::storage::prune_by_policy(
                             &tx,
-                            request.retention_days,
-                            request.exclude_archived,
+                            effective.retention_days,
+                            effective.exclude_archived,
                             now,
                         )?;
                         // Rotate all root cursors so live Hosts reconcile both tightened
@@ -340,7 +349,7 @@ async fn pause_host(
         let result = api
             .store
             .mirror
-            .with_directory_and_connection(
+            .with_directory_outbox_and_connection(
                 &api.store,
                 move |db, now| {
                     directory::storage::set_host_paused(
@@ -349,7 +358,27 @@ async fn pause_host(
                         root_for_dir.as_str(),
                         request.paused,
                         now,
-                    )
+                    )?;
+                    let op_id = if !request.paused {
+                        Some(directory::storage::enqueue_pending_op(
+                            db,
+                            directory::storage::PendingMirrorOpKind::RotateRootCursor,
+                            Some(root_for_dir.as_str()),
+                            None,
+                            now,
+                        )?)
+                    } else if request.purge_existing {
+                        Some(directory::storage::enqueue_pending_op(
+                            db,
+                            directory::storage::PendingMirrorOpKind::DeleteRoot,
+                            Some(root_for_dir.as_str()),
+                            None,
+                            now,
+                        )?)
+                    } else {
+                        None
+                    };
+                    Ok(((), op_id))
                 },
                 move |db, path, ()| {
                     let bytes_before = mirror::storage::db_file_size(path);
@@ -468,12 +497,19 @@ async fn prune_orphans(
         let result = api
             .store
             .mirror
-            .with_directory_and_connection(
+            .with_directory_outbox_and_connection(
                 &api.store,
-                move |db, _| {
+                move |db, now| {
                     let active_roots = directory::storage::active_root_ids(db, token)?;
                     directory::storage::clear_orphan_policies_and_exclusions(db)?;
-                    Ok(active_roots)
+                    let op_id = directory::storage::enqueue_pending_op(
+                        db,
+                        directory::storage::PendingMirrorOpKind::PruneOrphans,
+                        None,
+                        None,
+                        now,
+                    )?;
+                    Ok((active_roots, Some(op_id)))
                 },
                 move |db, path, active_roots| {
                     let bytes_before = mirror::storage::db_file_size(path);
@@ -522,7 +558,7 @@ async fn exclude_session(
         let (result, captured_title) = api
             .store
             .mirror
-            .with_directory_and_connection(
+            .with_directory_outbox_and_connection(
                 &api.store,
                 move |db, now| {
                     directory::storage::exclude_session(
@@ -532,7 +568,15 @@ async fn exclude_session(
                         &session_for_dir,
                         "",
                         now,
-                    )
+                    )?;
+                    let op_id = directory::storage::enqueue_pending_op(
+                        db,
+                        directory::storage::PendingMirrorOpKind::DeleteSession,
+                        Some(root_for_dir.as_str()),
+                        Some(&session_for_dir),
+                        now,
+                    )?;
+                    Ok(((), Some(op_id)))
                 },
                 move |db, path, ()| {
                     let bytes_before = mirror::storage::db_file_size(path);
@@ -604,15 +648,27 @@ async fn restore_session(
         let restored = api
             .store
             .mirror
-            .with_directory_and_connection(
+            .with_directory_outbox_and_connection(
                 &api.store,
-                move |db, _| {
-                    directory::storage::restore_session(
+                move |db, now| {
+                    let restored = directory::storage::restore_session(
                         db,
                         token,
                         root_for_dir.as_str(),
                         &session_for_dir,
-                    )
+                    )?;
+                    let op_id = if restored {
+                        Some(directory::storage::enqueue_pending_op(
+                            db,
+                            directory::storage::PendingMirrorOpKind::RotateRootCursor,
+                            Some(root_for_dir.as_str()),
+                            None,
+                            now,
+                        )?)
+                    } else {
+                        None
+                    };
+                    Ok((restored, op_id))
                 },
                 move |db, _, restored| {
                     if restored {

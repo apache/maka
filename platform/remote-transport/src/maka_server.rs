@@ -331,6 +331,8 @@ impl MakaServer {
             .await??;
             let (store, worker, admin_token) =
                 directory::Store::open(&state_dir, options.admin_token).await?;
+            // Replay any crash-interrupted directory->mirror storage mutations before serving traffic.
+            store.mirror.replay_pending_ops(&store).await?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                 relay_urls,
                 store,
@@ -381,6 +383,9 @@ impl MakaServer {
                     tokio::select! {
                         () = sweep_stop.cancelled() => return Ok(()),
                         () = tokio::time::sleep(SWEEP_INTERVAL) => {}
+                    }
+                    if let Err(error) = sweep_store.mirror.replay_pending_ops(&sweep_store).await {
+                        tracing::warn!(%error, "mirror pending ops replay failed during sweep");
                     }
                     let _ = sweep_store
                         .mirror

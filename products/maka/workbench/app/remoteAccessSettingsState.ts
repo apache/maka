@@ -358,11 +358,11 @@ export function createRemoteAccessSettings() {
         relayAuthTokenClear = true;
       } else if (currentDraft.relayAuthAction === 'replace') {
         const trimmed = currentDraft.relayAuthToken.trim();
-        if (trimmed) {
-          relayAuthToken = trimmed;
-        } else if (builtinStatus()?.hasRelayAuthToken) {
-          relayAuthTokenClear = true;
+        if (!trimmed) {
+          builtinError.set(tr('Enter a Bearer token, or choose Keep or Clear.'));
+          return;
         }
+        relayAuthToken = trimmed;
       }
     }
     const run = generation;

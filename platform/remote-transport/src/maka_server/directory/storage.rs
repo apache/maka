@@ -79,15 +79,130 @@ pub(in crate::maka_server) fn get_global_policy(db: &Connection) -> DbResult<Sto
     Ok(row.unwrap_or_default())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::maka_server) enum PendingMirrorOpKind {
+    DeleteRoot,
+    PruneOrphans,
+    DeleteSession,
+    PrunePolicy,
+    RotateRootCursor,
+}
+
+impl PendingMirrorOpKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::DeleteRoot => "delete_root",
+            Self::PruneOrphans => "prune_orphans",
+            Self::DeleteSession => "delete_session",
+            Self::PrunePolicy => "prune_policy",
+            Self::RotateRootCursor => "rotate_root_cursor",
+        }
+    }
+
+    fn from_str(raw: &str) -> Option<Self> {
+        match raw {
+            "delete_root" => Some(Self::DeleteRoot),
+            "prune_orphans" => Some(Self::PruneOrphans),
+            "delete_session" => Some(Self::DeleteSession),
+            "prune_policy" => Some(Self::PrunePolicy),
+            "rotate_root_cursor" => Some(Self::RotateRootCursor),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::maka_server) struct PendingMirrorOp {
+    pub id: i64,
+    pub kind: PendingMirrorOpKind,
+    pub root_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
+pub(in crate::maka_server) fn enqueue_pending_op(
+    db: &Connection,
+    kind: PendingMirrorOpKind,
+    root_id: Option<&str>,
+    session_id: Option<&str>,
+    now: u64,
+) -> DbResult<i64> {
+    db.execute(
+        "INSERT INTO mirror_pending_ops (kind, root_id, session_id, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![kind.as_str(), root_id, session_id, now],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+
+pub(in crate::maka_server) fn list_pending_ops(db: &Connection) -> DbResult<Vec<PendingMirrorOp>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id, kind, root_id, session_id FROM mirror_pending_ops ORDER BY id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut ops = Vec::with_capacity(rows.len());
+    for (id, kind_raw, root_id, session_id) in rows {
+        let Some(kind) = PendingMirrorOpKind::from_str(&kind_raw) else {
+            return Err(Error::Internal(
+                format!("unknown mirror_pending_ops kind: {kind_raw}").into(),
+            ));
+        };
+        ops.push(PendingMirrorOp {
+            id,
+            kind,
+            root_id,
+            session_id,
+        });
+    }
+    Ok(ops)
+}
+
+pub(in crate::maka_server) fn complete_pending_op(db: &Connection, id: i64) -> DbResult<()> {
+    db.execute("DELETE FROM mirror_pending_ops WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+pub(in crate::maka_server) fn resolve_effective_policy_patch(
+    db: &Connection,
+    preserve_retention: bool,
+    retention_days: Option<u32>,
+    exclude_archived: Option<bool>,
+) -> DbResult<(Option<u32>, bool)> {
+    let current = if preserve_retention || exclude_archived.is_none() {
+        Some(get_global_policy(db)?)
+    } else {
+        None
+    };
+    let effective_days = if preserve_retention {
+        current.as_ref().and_then(|p| p.retention_days)
+    } else {
+        retention_days
+    };
+    validate_retention_days(effective_days)?;
+    let effective_exclude =
+        exclude_archived.unwrap_or_else(|| current.as_ref().is_some_and(|p| p.exclude_archived));
+    Ok((effective_days, effective_exclude))
+}
+
 pub(in crate::maka_server) fn set_global_policy(
     db: &Connection,
     token: TokenHash,
+    preserve_retention: bool,
     retention_days: Option<u32>,
-    exclude_archived: bool,
+    exclude_archived: Option<bool>,
     now: u64,
 ) -> DbResult<StoragePolicy> {
     require_admin(db, token)?;
-    validate_retention_days(retention_days)?;
+    let (effective_days, effective_exclude) =
+        resolve_effective_policy_patch(db, preserve_retention, retention_days, exclude_archived)?;
     db.execute(
         "INSERT INTO mirror_storage_policy (singleton, retention_days, exclude_archived, updated_at_ms)
          VALUES (1, ?1, ?2, ?3)
@@ -95,11 +210,11 @@ pub(in crate::maka_server) fn set_global_policy(
              retention_days = excluded.retention_days,
              exclude_archived = excluded.exclude_archived,
              updated_at_ms = excluded.updated_at_ms",
-        params![retention_days, i64::from(exclude_archived), now],
+        params![effective_days, i64::from(effective_exclude), now],
     )?;
     Ok(StoragePolicy {
-        retention_days,
-        exclude_archived,
+        retention_days: effective_days,
+        exclude_archived: effective_exclude,
         updated_at_ms: Some(now),
     })
 }
@@ -414,14 +529,20 @@ pub(in crate::maka_server) fn snapshot(
     })
 }
 
-pub(in crate::maka_server) fn active_root_ids(
+pub(in crate::maka_server) fn active_root_ids_unchecked(
     db: &Connection,
-    token: TokenHash,
 ) -> DbResult<BTreeSet<String>> {
-    require_admin(db, token)?;
     let mut stmt = db.prepare_cached("SELECT root_id FROM hosts WHERE revoked_at_ms IS NULL")?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<BTreeSet<String>>>()?;
     Ok(rows)
+}
+
+pub(in crate::maka_server) fn active_root_ids(
+    db: &Connection,
+    token: TokenHash,
+) -> DbResult<BTreeSet<String>> {
+    require_admin(db, token)?;
+    active_root_ids_unchecked(db)
 }

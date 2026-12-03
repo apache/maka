@@ -274,7 +274,8 @@ async fn produce_builtin(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> Buil
         &admin_token,
         &maka_remote_transport::maka_server::StoragePolicyUpdateRequest {
             retention_days: Some(90),
-            exclude_archived: true,
+            preserve_retention: false,
+            exclude_archived: Some(true),
             compact: false,
         },
     )

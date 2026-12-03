@@ -3360,5 +3360,6 @@
   "TLS & transport": "TLS & transport",
   "TLS certificate path": "TLS certificate path",
   "TLS private key path": "TLS private key path",
-  "Web console, local mirror sync, QUIC discovery, custom SANs, relay auth, webhook, and data directory.": "Web console, local mirror sync, QUIC discovery, custom SANs, relay auth, webhook, and data directory."
+  "Web console, local mirror sync, QUIC discovery, custom SANs, relay auth, webhook, and data directory.": "Web console, local mirror sync, QUIC discovery, custom SANs, relay auth, webhook, and data directory.",
+  "Enter a Bearer token, or choose Keep or Clear.": "Enter a Bearer token, or choose Keep or Clear."
 }

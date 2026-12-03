@@ -612,11 +612,12 @@ export function StorageView(props: {
                         <button
                           key={preset.labelKey}
                           type="button"
+                          disabled={isBusy}
                           onClick={() => {
                             setRetentionDays(preset.value);
                             setCustomDaysInput('');
                           }}
-                          className={`h-10 rounded-lg px-3.5 text-[13px] font-medium transition-colors md:h-8 md:px-3 ${
+                          className={`h-10 rounded-lg px-3.5 text-[13px] font-medium transition-colors disabled:opacity-40 md:h-8 md:px-3 ${
                             active
                               ? 'bg-action text-on-action'
                               : 'bg-panel text-secondary hover:bg-card-raised hover:text-ink'
@@ -632,10 +633,11 @@ export function StorageView(props: {
                         min={1}
                         max={3650}
                         value={customDaysInput}
+                        disabled={isBusy}
                         onChange={(e) => setCustomDaysInput(e.target.value)}
                         placeholder={props.tr('Custom days')}
                         aria-label={props.tr('Custom retention days')}
-                        className="h-10 w-28 rounded-lg border border-line bg-canvas px-2.5 text-[13px] tabular-nums text-ink placeholder:text-muted/60 focus:border-accent focus:outline-none md:h-8"
+                        className="h-10 w-28 rounded-lg border border-line bg-canvas px-2.5 text-[13px] tabular-nums text-ink placeholder:text-muted/60 focus:border-accent focus:outline-none disabled:opacity-40 md:h-8"
                       />
                     </div>
                   </div>
@@ -666,8 +668,9 @@ export function StorageView(props: {
                   <input
                     type="checkbox"
                     checked={excludeArchived}
+                    disabled={isBusy}
                     onChange={(e) => setExcludeArchived(e.target.checked)}
-                    className="mt-1 h-4 w-4 shrink-0 rounded accent-accent"
+                    className="mt-1 h-4 w-4 shrink-0 rounded accent-accent disabled:opacity-40"
                   />
                 </label>
 

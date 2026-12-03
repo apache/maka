@@ -37,3 +37,11 @@ CREATE TABLE mirror_excluded_sessions (
     excluded_at_ms INTEGER NOT NULL,
     PRIMARY KEY (root_id, session_id)
 ) WITHOUT ROWID, STRICT;
+
+CREATE TABLE mirror_pending_ops (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('delete_root', 'prune_orphans', 'delete_session', 'prune_policy', 'rotate_root_cursor')),
+    root_id TEXT,
+    session_id TEXT,
+    created_at_ms INTEGER NOT NULL
+) STRICT;

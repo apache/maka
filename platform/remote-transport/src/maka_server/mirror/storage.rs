@@ -418,8 +418,8 @@ pub(in crate::maka_server) fn delete_session(
     )? as u64;
     if removed != 0 {
         advance_list_revision(db, root_id)?;
-        rotate_root_cursor(db, root_id)?;
     }
+    rotate_root_cursor(db, root_id)?;
     Ok((removed, messages, title))
 }
 

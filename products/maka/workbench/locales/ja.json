@@ -3360,5 +3360,6 @@
   "TLS & transport": "TLS とトランスポート",
   "TLS certificate path": "TLS 証明書パス",
   "TLS private key path": "TLS 秘密鍵パス",
-  "Web console, local mirror sync, QUIC discovery, custom SANs, relay auth, webhook, and data directory.": "Web コンソール、ローカルミラー同期、QUIC 検出、カスタム SAN、リレー認証、Webhook、データディレクトリ。"
+  "Web console, local mirror sync, QUIC discovery, custom SANs, relay auth, webhook, and data directory.": "Web コンソール、ローカルミラー同期、QUIC 検出、カスタム SAN、リレー認証、Webhook、データディレクトリ。",
+  "Enter a Bearer token, or choose Keep or Clear.": "Bearer トークンを入力するか、「維持」または「クリア」を選択してください。"
 }

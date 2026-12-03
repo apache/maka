@@ -92,13 +92,22 @@ pub(super) async fn run(
     let root = host.root_owner();
     let path = root.canonical_path().join(maka_skills::SHARED_CONFIG_STATE);
     let mut state = match read::<AdoptionState>(&path).await {
-        Ok(adopted) => adopted
-            .filter(|state| state.server_url == state_key)
-            .unwrap_or_else(|| AdoptionState {
+        Ok(Some(existing)) if existing.server_url == state_key => existing,
+        Ok(previous) => {
+            let fresh = AdoptionState {
                 server_url: state_key.to_owned(),
                 adopted: None,
                 last_failure: None,
-            }),
+            };
+            // Persist the reset immediately so stale shared skills from a previous server or
+            // built-in state_dir are never discovered if the new server has no published config.
+            if previous.is_some()
+                && let Err(error) = write(root, &path, &fresh).await
+            {
+                log::warn!("Could not reset local shared configuration state: {error}");
+            }
+            fresh
+        }
         Err(error) => {
             log::warn!("Could not read local shared configuration state: {error}");
             return;

@@ -158,6 +158,17 @@ pub fn prepare_directory(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize()
 }
 
+/// Create a private owner-only directory (mode 0700 on Unix, owner-only DACL on Windows).
+pub fn create_private_directory(path: &Path) -> io::Result<()> {
+    lock::private_directory(path)
+}
+
+/// Verify an existing directory is a real private directory owned by the current account
+/// without modifying its permissions/ACL (mode 0700 on Unix, owner SID + private DACL on Windows).
+pub fn verify_existing_private_directory(path: &Path) -> io::Result<()> {
+    lock::existing_private_directory(path)
+}
+
 impl RootOwner {
     /// Invalidates capability reads in this live Root; never a grant or a physical proof.
     pub fn capability_changes(&self) -> tokio::sync::watch::Receiver<()> {

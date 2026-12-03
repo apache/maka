@@ -350,6 +350,13 @@ test('built-in Maka Server validates distinct ports and applies updates', async 
   assert.equal(saved.tlsKeyPath, '/etc/maka/key.pem');
   assert.equal(saved.relayAuthToken, null);
   assert.equal(owner.builtinStatus().hasRelayAuthToken, true);
+
+  // Empty/whitespace Replace must be rejected before submit rather than silently clearing the saved token.
+  owner.editBuiltin({ relayAuthAction: 'replace', relayAuthToken: '   ' });
+  owner.saveBuiltin();
+  assert.equal(owner.builtinError(), 'Enter a Bearer token, or choose Keep or Clear.');
+  assert.equal(owner.builtinStatus().hasRelayAuthToken, true);
+  owner.editBuiltin({ relayAuthAction: 'keep', relayAuthToken: '' });
   assert.deepEqual(saved.webOrigins, ['https://maka.example.com', 'https://console.example.com']);
   assert.equal(saved.notifyWebhook, 'https://hooks.example.com/maka');
   assert.equal(saved.stateDir, '/var/lib/maka-server');

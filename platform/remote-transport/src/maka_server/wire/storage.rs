@@ -97,22 +97,32 @@ pub struct StoragePolicy {
     pub updated_at_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoragePolicyUpdateRequest {
-    pub retention_days: Option<u32>,
     #[serde(default)]
-    pub exclude_archived: bool,
+    pub retention_days: Option<u32>,
+    /// When true, atomically preserve the server's current retention_days inside the write tx.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_retention: bool,
+    /// When None, atomically preserve the server's current exclude_archived inside the write tx.
+    #[serde(default)]
+    pub exclude_archived: Option<bool>,
     #[serde(default = "default_true")]
     pub compact: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoragePolicyPreviewRequest {
-    pub retention_days: Option<u32>,
     #[serde(default)]
-    pub exclude_archived: bool,
+    pub retention_days: Option<u32>,
+    /// When true, preview using the server's current retention_days.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_retention: bool,
+    /// When None, preview using the server's current exclude_archived setting.
+    #[serde(default)]
+    pub exclude_archived: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

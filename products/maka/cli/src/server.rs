@@ -670,26 +670,14 @@ impl ServerCommand {
                     no_compact,
                 } => {
                     let client = connection.trust.client(&connection.server).await?;
-                    let retention_specified = keep_forever || retention_days.is_some();
-                    let archive_specified = exclude_archived || include_archived;
-                    let current = if !retention_specified || !archive_specified {
-                        Some(client.storage_overview(&connection.token).await?.policy)
-                    } else {
-                        None
-                    };
-                    let days = if keep_forever {
-                        None
-                    } else if retention_days.is_some() {
-                        retention_days
-                    } else {
-                        current.as_ref().and_then(|p| p.retention_days)
-                    };
+                    let preserve_retention = !keep_forever && retention_days.is_none();
+                    let days = if keep_forever { None } else { retention_days };
                     let exclude_archived = if exclude_archived {
-                        true
+                        Some(true)
                     } else if include_archived {
-                        false
+                        Some(false)
                     } else {
-                        current.as_ref().is_some_and(|p| p.exclude_archived)
+                        None
                     };
                     if dry_run {
                         let out = client
@@ -697,6 +685,7 @@ impl ServerCommand {
                                 &connection.token,
                                 &StoragePolicyPreviewRequest {
                                     retention_days: days,
+                                    preserve_retention,
                                     exclude_archived,
                                 },
                             )
@@ -708,6 +697,7 @@ impl ServerCommand {
                                 &connection.token,
                                 &StoragePolicyUpdateRequest {
                                     retention_days: days,
+                                    preserve_retention,
                                     exclude_archived,
                                     compact: !no_compact,
                                 },

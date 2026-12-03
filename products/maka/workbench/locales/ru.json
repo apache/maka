@@ -3360,5 +3360,6 @@
   "TLS & transport": "TLS и транспорт",
   "TLS certificate path": "Путь к сертификату TLS",
   "TLS private key path": "Путь к закрытому ключу TLS",
-  "Web console, local mirror sync, QUIC discovery, custom SANs, relay auth, webhook, and data directory.": "Веб-консоль, локальное зеркалирование, обнаружение QUIC, доп. SAN, авторизация ретранслятора, webhook и каталог данных."
+  "Web console, local mirror sync, QUIC discovery, custom SANs, relay auth, webhook, and data directory.": "Веб-консоль, локальное зеркалирование, обнаружение QUIC, доп. SAN, авторизация ретранслятора, webhook и каталог данных.",
+  "Enter a Bearer token, or choose Keep or Clear.": "Введите Bearer-токен или выберите «Сохранить» либо «Очистить»."
 }

@@ -3360,5 +3360,6 @@
   "TLS & transport": "TLS 與傳輸方式",
   "TLS certificate path": "TLS 憑證路徑",
   "TLS private key path": "TLS 私鑰路徑",
-  "Web console, local mirror sync, QUIC discovery, custom SANs, relay auth, webhook, and data directory.": "Web 主控台開關、本機鏡像同步、QUIC 探索、自訂 SAN、中繼驗證、Webhook 與資料目錄。"
+  "Web console, local mirror sync, QUIC discovery, custom SANs, relay auth, webhook, and data directory.": "Web 主控台開關、本機鏡像同步、QUIC 探索、自訂 SAN、中繼驗證、Webhook 與資料目錄。",
+  "Enter a Bearer token, or choose Keep or Clear.": "請輸入 Bearer 權杖，或選擇保留或清除。"
 }

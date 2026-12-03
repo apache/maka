@@ -284,7 +284,7 @@ async fn revoke_host(
     let revoked = api
         .store
         .mirror
-        .with_directory_and_connection(
+        .with_directory_outbox_and_connection(
             &api.store,
             move |db, now| {
                 if purge_mirror {
@@ -295,10 +295,19 @@ async fn revoke_host(
                 if let Some(gateway) = web {
                     gateway.disconnect_host(&root);
                 }
-                if purge_mirror {
+                let op_id = if purge_mirror {
                     directory::storage::clear_host_policy_and_exclusions(db, root.as_str())?;
-                }
-                Ok(revoked)
+                    Some(directory::storage::enqueue_pending_op(
+                        db,
+                        directory::storage::PendingMirrorOpKind::DeleteRoot,
+                        Some(root.as_str()),
+                        None,
+                        now,
+                    )?)
+                } else {
+                    None
+                };
+                Ok((revoked, op_id))
             },
             move |db, path, revoked| {
                 if !purge_mirror {

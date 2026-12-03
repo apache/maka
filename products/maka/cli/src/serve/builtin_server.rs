@@ -363,11 +363,10 @@ pub(super) async fn start(
                 (tls, None, false)
             }
             _ => {
-                let mut sans = vec![
-                    "127.0.0.1".to_owned(),
-                    "::1".to_owned(),
-                    "localhost".to_owned(),
-                ];
+                let mut sans = vec!["127.0.0.1".to_owned(), "localhost".to_owned()];
+                if bind_ip.is_ipv6() {
+                    sans.push("::1".to_owned());
+                }
                 if !bind_ip.is_unspecified() {
                     let ip_str = bind_ip.to_string();
                     if !sans.iter().any(|existing| existing == &ip_str) {
@@ -476,14 +475,21 @@ pub(super) async fn start(
     };
     let (local_api_url, local_override) = if let Some(addr) = ready.api_https_addr {
         let local_addr = SocketAddr::new(local_connect_ip, addr.port());
-        let dns_host = config
-            .tls_cert_path
-            .is_some()
-            .then_some(advertise_host.as_deref())
-            .flatten()
-            .filter(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().is_err());
-        if let Some(host) = dns_host {
-            (format!("https://{host}:{}", addr.port()), Some(local_addr))
+        if config.tls_cert_path.is_some()
+            && let Some(host) = advertise_host.as_deref()
+        {
+            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+                // Custom PEM with an IP SAN (e.g. LAN IPv4 on 0.0.0.0): connect to the advertised
+                // IP directly so TLS SAN + leaf-pin checks validate against the certificate's IP SAN.
+                (
+                    format!("https://{}", SocketAddr::new(ip, addr.port())),
+                    None,
+                )
+            } else {
+                // Custom PEM with a DNS SAN: keep the hostname in the URL and bind it to the local
+                // listener via local_override so SNI, SAN, and leaf-pin checks all pass locally.
+                (format!("https://{host}:{}", addr.port()), Some(local_addr))
+            }
         } else {
             (format!("https://{local_addr}"), None)
         }
@@ -639,46 +645,23 @@ fn prepare_private_state_dir(dir: &Path, is_custom: bool) -> Result<PathBuf, Hos
                         .into(),
                 );
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                // SAFETY: geteuid() has no preconditions and returns the effective UID of this process.
-                let uid = unsafe { libc::geteuid() };
-                if meta.uid() != uid {
-                    return Err(
-                        "Built-in server state directory must be owned by the current user".into(),
-                    );
-                }
-                if meta.mode() & 0o077 != 0 {
-                    if is_custom {
-                        return Err(
-                            "Existing custom state directory must be private (mode 0700, owner-only)"
-                                .into(),
-                        );
-                    }
-                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-                }
+            if is_custom {
+                // Verify owner and owner-only permissions/DACL on both Unix and Windows without
+                // modifying the ACL/mode of an existing user-chosen directory.
+                maka_event_log::root::verify_existing_private_directory(dir).map_err(|error| {
+                    format!(
+                        "Existing custom state directory must be private to this account: {error}"
+                    )
+                })?;
+            } else {
+                // Default <root>/maka-server directory is owned by this Root; ensure private ACL/mode.
+                maka_event_log::root::create_private_directory(dir)?;
             }
-            #[cfg(not(unix))]
-            let _ = is_custom;
             Ok(dir.canonicalize()?)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir)?;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-                Ok(dir.canonicalize()?)
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = is_custom;
-                Ok(maka_event_log::root::prepare_directory(dir)?)
-            }
+            maka_event_log::root::create_private_directory(dir)?;
+            Ok(dir.canonicalize()?)
         }
         Err(error) => Err(error.into()),
     }

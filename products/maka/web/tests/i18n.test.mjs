@@ -22,7 +22,9 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { parseServerInviteLink } from '../../../../plugins/shared/makaServer.ts';
 import en from '../locales/en.json' with { type: 'json' };
+import { formatInteractionRejection } from '../src/lib/approval.ts';
 import { SUPPORTED_LOCALES, translate } from '../src/lib/i18n.ts';
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -85,4 +87,38 @@ test('every tr() key in web src exists in locales/en.json', () => {
     }
   }
   assert.deepEqual(missing, []);
+});
+
+test('dynamic approval rejection and invite parsing error keys are localized across locales', () => {
+  const reasons = [
+    'not_your_child',
+    'human_action_required',
+    'authorization_changed',
+    'permission_requests_disabled',
+    'closed',
+    'unavailable',
+    'invalid_answer',
+    'unsupported',
+    'custom_reason',
+  ];
+  let inviteErrorMessage = '';
+  try {
+    parseServerInviteLink('maka://server/v1?broken=1');
+  } catch (err) {
+    inviteErrorMessage = err instanceof Error ? err.message : String(err);
+  }
+  assert.ok(inviteErrorMessage in en, `missing invite error key: ${inviteErrorMessage}`);
+  for (const tag of ['zh-CN', 'zh-TW', 'ja', 'ko', 'de', 'fr', 'es', 'pt-BR', 'ru', 'it']) {
+    const tr = (k, p) => translate(tag, k, p);
+    for (const reason of reasons) {
+      const enText = formatInteractionRejection(reason, (k, p) => translate('en', k, p));
+      const locText = formatInteractionRejection(reason, tr);
+      assert.notEqual(locText, enText, `untranslated rejection ${reason} in ${tag}`);
+    }
+    assert.notEqual(
+      translate(tag, inviteErrorMessage),
+      inviteErrorMessage,
+      `untranslated invite error in ${tag}`,
+    );
+  }
 });

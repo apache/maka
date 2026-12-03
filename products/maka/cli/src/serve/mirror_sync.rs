@@ -483,14 +483,20 @@ impl Publisher<'_> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             for (_, item) in sessions {
+                let already_mirrored = self.sessions.contains_key(&item.session.session_id);
                 let active = item.session.activity != MirrorActivity::Idle;
-                if !self.server_policy.permits_session(
-                    &item.session.session_id,
-                    item.session.archived,
-                    active,
-                    item.session.updated_at_ms,
-                    now_ms,
-                ) {
+                // Only skip uploading sessions that are not yet on the server; for already-mirrored
+                // sessions, always deliver metadata updates (such as archiving) so the server
+                // enforces policy with its own clock and rotates synced_cursor on deletion.
+                if !already_mirrored
+                    && !self.server_policy.permits_session(
+                        &item.session.session_id,
+                        item.session.archived,
+                        active,
+                        item.session.updated_at_ms,
+                        now_ms,
+                    )
+                {
                     continue;
                 }
                 self.refresh_session(source, item).await?;
