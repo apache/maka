@@ -961,15 +961,23 @@ impl Handler for Agent {
                     }
                 }
             }),
-            "schedules" => json_rpc(&mut args, |owner, input, _context| async move {
-                encode(owner.schedules(decode(input)?).await?)
+            "schedules" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.schedules(decode(input)?, context.scope()).await?)
             }),
             "watchSchedules" => json_rpc(&mut args, |owner, input, context| async move {
                 let mut changes = owner.schedule_changes();
                 let query: ScheduleRead = decode(input)?;
+                if matches!(
+                    query,
+                    ScheduleRead::PreviewDiscovery { .. }
+                        | ScheduleRead::PreviewSchedule { .. }
+                        | ScheduleRead::TestScript { .. }
+                ) {
+                    return Err("scheduler_watch_unsupported".into());
+                }
                 loop {
                     changes.borrow_and_update();
-                    let value = encode(owner.schedules(query.clone()).await?)?;
+                    let value = encode(owner.schedules(query.clone(), context.scope()).await?)?;
                     context.emit(value).await?;
                     tokio::select! {
                         biased;

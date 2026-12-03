@@ -188,6 +188,7 @@ import {
 } from '../../../../products/maka/workbench/app/conversationGroups';
 import { workspaceSessions } from '../../../../products/maka/workbench/app/sessionNesting';
 import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
+import { Automations } from '../../../../products/maka/workbench/app/Automations';
 import {
   WorkspaceBrowser,
   type WorkspaceBrowserProps,
@@ -2459,14 +2460,41 @@ export function createConversationUi(
       if (alive) switching.set(false);
     }
   };
+  const automationsView = signal<{ sessionId: string | null } | null>(null);
+  const automationsOpen = () => !side && automationsView() !== null;
+  const closeAutomations = () => {
+    if (automationsView() !== null) automationsView.set(null);
+  };
+  const openAutomations = (sessionFilter: string | null = null) => {
+    if (side) return;
+    const current = overlay();
+    if (current?.kind === 'sessions') closeOverlay(current.instance);
+    automationsView.set({ sessionId: sessionFilter });
+  };
+  let automationsLastSelected = selected();
+  effect(() => {
+    const next = selected();
+    if (next !== automationsLastSelected) {
+      automationsLastSelected = next;
+      automationsView.set(null);
+    }
+  });
   const selectBrowsed = async (id: string, origin: string | null) => {
     const current = overlay();
     const instance = current?.kind === 'sessions' ? current.instance : null;
+    if (automationsOpen() && id === selected()) {
+      closeAutomations();
+      if (instance !== null) closeOverlay(instance);
+      browserFocus.set(false);
+      handle()?.focus();
+      return true;
+    }
     const source = { sessionId: origin, instance: current?.instance ?? null };
     const side = await openBrowsedSide(id, source);
     if (side === 'blocked') return false;
     if (side === null && (!(await switchSession(id, source)) || !alive || selected() !== id))
       return false;
+    closeAutomations();
     if (instance !== null) closeOverlay(instance);
     browserFocus.set(false);
     if (side === null) handle()?.focus();
@@ -2580,14 +2608,25 @@ export function createConversationUi(
     changeSession: async (action, origin) => {
       await changeBrowsedSession(action, origin);
     },
-    create,
-    newConversation: (sessionId) => invokeCommand({ id: 'new', sessionId }),
+    create: async (workspace, expectedSessionId, label) => {
+      closeAutomations();
+      await create(workspace, expectedSessionId, label);
+    },
+    newConversation: (sessionId) => {
+      closeAutomations();
+      invokeCommand({ id: 'new', sessionId });
+    },
     addProject: projectRegistration.addProject,
     addingProject: projectRegistration.adding,
     renameProject: openRenameProject,
     removeProject: startRemoveProject,
     projectActionBusy,
-    openBot: (sessionId) => invokeCommand({ id: 'bot', sessionId }),
+    openBot: (sessionId) => {
+      closeAutomations();
+      invokeCommand({ id: 'bot', sessionId });
+    },
+    automationsActive: automationsOpen,
+    openAutomations: side ? undefined : () => openAutomations(null),
     botSession,
     botWorkers: botWorkers.sessions,
     bubbledChildren,
@@ -2787,7 +2826,7 @@ export function createConversationUi(
     if (alive && selected() === id) card.close();
   };
   const sessionHandle: ConversationSessionHandle = {
-    title: () => handle()?.title() ?? null,
+    title: () => (automationsOpen() ? tr('Automations') : (handle()?.title() ?? null)),
     appendToDraft(text) {
       const owner = handle();
       if (!owner?.editable()) return false;
@@ -2915,6 +2954,7 @@ export function createConversationUi(
       platform.idiom !== 'terminal' &&
       state?.visible === true &&
       !state.minimized &&
+      !automationsOpen() &&
       !reloading() &&
       (surface?.paneVisible?.() ?? surface?.visible() ?? false)
     );
@@ -2949,7 +2989,7 @@ export function createConversationUi(
     return owner.sendExternalPrompt(quoteList.length > 0 ? { text, quotes: quoteList } : text);
   };
   const previewHandle = {
-    shown: resources.shown,
+    shown: () => !automationsOpen() && resources.shown(),
     fullscreen: resources.fullscreen,
     setFullscreen: resources.setFullscreen,
     close: () => workspace()?.close(),
@@ -3341,353 +3381,394 @@ export function createConversationUi(
                 }}
               />
             </If>
-            <If when={selected() === null && input.compact === undefined}>
-              <View>
-                <Header
-                  title=""
-                  commands={inputAction(invokeCommand, {
-                    id: 'commands',
-                    sessionId: null,
-                  })}
-                  browser={browserHeader(null)}
-                />
-              </View>
-            </If>
-            <Each of={selected() ? [selected()!] : []} key={(id: string) => id}>
-              {(id) => (
-                <Conversation
-                  chooseModel={() => open({ kind: 'models', sessionId: id() })}
-                  compact={input.compact !== undefined}
-                  side={input.compact?.side !== undefined}
-                  askBeside={shell()?.askBeside}
-                  openSideQuestion={shell()?.openSideQuestion}
-                  sideQuestionId={shell()?.sideQuestionId}
-                  client={host.session(id())}
-                  connectionLost={connectionLost}
-                  botSession={botSession}
-                  visible={() => selected() === id() && paneVisible()}
-                  foreground={foreground}
-                  control={control}
-                  continuationPending={() =>
-                    !controlsKnown() ||
-                    controls().some(
-                      (original) =>
-                        original.method === 'continueRun' && original.sessionId === id(),
-                    )
-                  }
-                  fork={async (action) => {
-                    await changeBrowsedSession(action, id());
-                  }}
-                  changeSession={async (action) => {
-                    await changeBrowsedSession(action, id());
-                  }}
-                  sessionActionBusy={() => switching() || busy()}
-                  openBeside={shell()?.openBeside}
-                  besideSessionIds={() => shell()?.besideSessionIds?.() ?? []}
-                  // A fork made to edit or regenerate opens in the window: a side
-                  // question's card would lose it, so it offers neither.
-                  edit={
-                    input.compact?.side !== undefined
-                      ? undefined
-                      : (action, text, send) => changeBrowsedSession(action, id(), { text, send })
-                  }
-                  firstMessage={() => {
-                    const prefill = prefills.get(id());
-                    if (!prefill?.send) return null;
-                    return {
-                      text: prefill.text,
-                      quotes: prefill.quotes,
-                      files: prefill.files?.map((file) => {
-                        const meta = file.metadata() as { name: string; bytes: number };
-                        return {
-                          name: meta.name,
-                          bytes: meta.bytes,
-                          image: Boolean(file.imageUri()),
-                        };
-                      }),
-                    };
-                  }}
-                  takePrefill={(available: boolean) => {
-                    const prefill = prefills.get(id()) ?? null;
-                    prefills.delete(id());
-                    const current = submission();
-                    const handoff =
-                      current.kind === 'handing_off' && current.sessionId === id() ? current : null;
-                    if (!available) {
-                      if (handoff) {
-                        submission.set({ kind: 'idle' });
-                        void shell()!.openSession(null).catch(report);
-                      }
-                      if (prefill)
-                        report(
-                          new UiError(
-                            'The draft changed before confirmation. Send again to confirm it.',
-                          ),
-                        );
-                      return null;
+            <View
+              style={
+                input.compact
+                  ? { flexShrink: 1, minHeight: 0 }
+                  : {
+                      flex: 1,
+                      minHeight: 0,
+                      display: automationsOpen() ? 'none' : 'flex',
                     }
-                    if (handoff) {
-                      pending.set(null);
-                      submission.set(
-                        handoff.task === 'pending'
-                          ? { kind: 'finishing', attempt: handoff.attempt }
-                          : { kind: 'idle' },
-                      );
-                    }
-                    return prefill;
-                  }}
-                  commands={inputAction(invokeCommand, {
-                    id: 'commands',
-                    sessionId: id(),
-                  })}
-                  browser={() => browserHeader(id())}
-                  files={
-                    workspace()
-                      ? inputAction(invokeCommand, {
-                          id: 'files',
-                          sessionId: id(),
-                        })
-                      : undefined
-                  }
-                  changes={
-                    workspace()
-                      ? inputAction(resources.openChanges, {
-                          sessionId: id(),
-                        })
-                      : undefined
-                  }
-                  stage={() =>
-                    workspace()
-                      ? {
-                          open: resources.shown(),
-                          toggle: () => resources.toggleStage({ sessionId: id() }),
-                        }
-                      : undefined
-                  }
-                  activeWorktree={() => resources.activeWorktree(id())}
-                  selectWorktree={(worktreePath) =>
-                    resources.selectWorktree({ sessionId: id(), worktreePath })
-                  }
-                  sources={() => resources.sources(id())}
-                  openChangesWithWorktree={
-                    workspace()
-                      ? (worktreePath) => resources.openChanges({ sessionId: id(), worktreePath })
-                      : undefined
-                  }
-                  openLaunchpad={
-                    workspace() ? () => resources.openLaunchpad({ sessionId: id() }) : undefined
-                  }
-                  openPullRequest={
-                    workspace()
-                      ? (target) => resources.openPullRequest({ sessionId: id(), ...target })
-                      : undefined
-                  }
-                  openPreset={(preset, backend) =>
-                    open({ kind: 'preset', sessionId: id(), preset, backend })
-                  }
-                  filesOpener={(node) => resources.attachOpener(id(), node)}
-                  previewImage={previewImage}
-                  previewTerminal={(ref, restoreFocus) => previewTerminal(id(), ref, restoreFocus)}
-                  openLink={(target, restoreFocus, source) =>
-                    openLink(id(), target, restoreFocus, source)
-                  }
-                  rootName={(id) => roomRootLabel(shell()?.roomDirectory?.roots() ?? [], id)}
-                  knownSession={(sessionId) =>
-                    browsing.sessions().find((session) => session.id === sessionId)
-                  }
-                  openSessionBeside={
-                    shell()?.openBeside ??
-                    (side
-                      ? (sessionId) => {
-                          void shell()?.openSession(sessionId).catch(report);
-                        }
-                      : undefined)
-                  }
-                  openSessionHere={(sessionId) => {
-                    void shell()?.openSession(sessionId).catch(report);
-                  }}
-                  focusComposer={focusComposer}
-                  stopAction={stopAction}
-                  restartBot={restartBot}
-                  attach={(next) => {
-                    handle.set(next);
-                    const request = pendingReveal;
-                    if (request !== null && request.sessionId === next.sessionId) {
-                      pendingReveal = null;
-                      void next
-                        .reveal(request.anchor, request.current)
-                        .then(request.resolve, request.reject);
-                    }
-                  }}
-                  detach={(previous) => {
-                    if (handle() === previous) {
-                      handle.set(null);
-                    }
-                  }}
-                />
-              )}
-            </Each>
-            <If when={input.compact !== undefined}>{request}</If>
-            <If when={input.compact?.side !== undefined}>
-              <If when={sideSettled()}>
-                <SideReactions
-                  followUp={(item) => {
-                    const session = composerSession();
-                    if (session && !session.sendBlock()) session.submit({ text: item.message });
-                  }}
-                  attached={sideAttached}
-                  attach={() => {
-                    const id = selected();
-                    if (id === null) return;
-                    if (
-                      input.compact!.side!.attach(
-                        `${sessionInvocation({ id, title: handle()?.title() ?? '', kind: 'agent' })} `,
+              }
+            >
+              <If when={selected() === null && input.compact === undefined}>
+                <View>
+                  <Header
+                    title=""
+                    commands={inputAction(invokeCommand, {
+                      id: 'commands',
+                      sessionId: null,
+                    })}
+                    browser={browserHeader(null)}
+                  />
+                </View>
+              </If>
+              <Each of={selected() ? [selected()!] : []} key={(id: string) => id}>
+                {(id) => (
+                  <Conversation
+                    chooseModel={() => open({ kind: 'models', sessionId: id() })}
+                    openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
+                    compact={input.compact !== undefined}
+                    side={input.compact?.side !== undefined}
+                    askBeside={shell()?.askBeside}
+                    openSideQuestion={shell()?.openSideQuestion}
+                    sideQuestionId={shell()?.sideQuestionId}
+                    client={host.session(id())}
+                    connectionLost={connectionLost}
+                    botSession={botSession}
+                    visible={() => selected() === id() && paneVisible() && !automationsOpen()}
+                    foreground={foreground}
+                    control={control}
+                    continuationPending={() =>
+                      !controlsKnown() ||
+                      controls().some(
+                        (original) =>
+                          original.method === 'continueRun' && original.sessionId === id(),
                       )
-                    )
-                      sideAttached.set(true);
+                    }
+                    fork={async (action) => {
+                      await changeBrowsedSession(action, id());
+                    }}
+                    changeSession={async (action) => {
+                      await changeBrowsedSession(action, id());
+                    }}
+                    sessionActionBusy={() => switching() || busy()}
+                    openBeside={shell()?.openBeside}
+                    besideSessionIds={() => shell()?.besideSessionIds?.() ?? []}
+                    // A fork made to edit or regenerate opens in the window: a side
+                    // question's card would lose it, so it offers neither.
+                    edit={
+                      input.compact?.side !== undefined
+                        ? undefined
+                        : (action, text, send) => changeBrowsedSession(action, id(), { text, send })
+                    }
+                    firstMessage={() => {
+                      const prefill = prefills.get(id());
+                      if (!prefill?.send) return null;
+                      return {
+                        text: prefill.text,
+                        quotes: prefill.quotes,
+                        files: prefill.files?.map((file) => {
+                          const meta = file.metadata() as { name: string; bytes: number };
+                          return {
+                            name: meta.name,
+                            bytes: meta.bytes,
+                            image: Boolean(file.imageUri()),
+                          };
+                        }),
+                      };
+                    }}
+                    takePrefill={(available: boolean) => {
+                      const prefill = prefills.get(id()) ?? null;
+                      prefills.delete(id());
+                      const current = submission();
+                      const handoff =
+                        current.kind === 'handing_off' && current.sessionId === id()
+                          ? current
+                          : null;
+                      if (!available) {
+                        if (handoff) {
+                          submission.set({ kind: 'idle' });
+                          void shell()!.openSession(null).catch(report);
+                        }
+                        if (prefill)
+                          report(
+                            new UiError(
+                              'The draft changed before confirmation. Send again to confirm it.',
+                            ),
+                          );
+                        return null;
+                      }
+                      if (handoff) {
+                        pending.set(null);
+                        submission.set(
+                          handoff.task === 'pending'
+                            ? { kind: 'finishing', attempt: handoff.attempt }
+                            : { kind: 'idle' },
+                        );
+                      }
+                      return prefill;
+                    }}
+                    commands={inputAction(invokeCommand, {
+                      id: 'commands',
+                      sessionId: id(),
+                    })}
+                    browser={() => browserHeader(id())}
+                    files={
+                      workspace()
+                        ? inputAction(invokeCommand, {
+                            id: 'files',
+                            sessionId: id(),
+                          })
+                        : undefined
+                    }
+                    changes={
+                      workspace()
+                        ? inputAction(resources.openChanges, {
+                            sessionId: id(),
+                          })
+                        : undefined
+                    }
+                    stage={() =>
+                      workspace()
+                        ? {
+                            open: resources.shown(),
+                            toggle: () => resources.toggleStage({ sessionId: id() }),
+                          }
+                        : undefined
+                    }
+                    activeWorktree={() => resources.activeWorktree(id())}
+                    selectWorktree={(worktreePath) =>
+                      resources.selectWorktree({ sessionId: id(), worktreePath })
+                    }
+                    sources={() => resources.sources(id())}
+                    openChangesWithWorktree={
+                      workspace()
+                        ? (worktreePath) => resources.openChanges({ sessionId: id(), worktreePath })
+                        : undefined
+                    }
+                    openLaunchpad={
+                      workspace() ? () => resources.openLaunchpad({ sessionId: id() }) : undefined
+                    }
+                    openPullRequest={
+                      workspace()
+                        ? (target) => resources.openPullRequest({ sessionId: id(), ...target })
+                        : undefined
+                    }
+                    openPreset={(preset, backend) =>
+                      open({ kind: 'preset', sessionId: id(), preset, backend })
+                    }
+                    filesOpener={(node) => resources.attachOpener(id(), node)}
+                    previewImage={previewImage}
+                    previewTerminal={(ref, restoreFocus) =>
+                      previewTerminal(id(), ref, restoreFocus)
+                    }
+                    openLink={(target, restoreFocus, source) =>
+                      openLink(id(), target, restoreFocus, source)
+                    }
+                    rootName={(id) => roomRootLabel(shell()?.roomDirectory?.roots() ?? [], id)}
+                    knownSession={(sessionId) =>
+                      browsing.sessions().find((session) => session.id === sessionId)
+                    }
+                    openSessionBeside={
+                      shell()?.openBeside ??
+                      (side
+                        ? (sessionId) => {
+                            void shell()?.openSession(sessionId).catch(report);
+                          }
+                        : undefined)
+                    }
+                    openSessionHere={(sessionId) => {
+                      void shell()?.openSession(sessionId).catch(report);
+                    }}
+                    focusComposer={focusComposer}
+                    stopAction={stopAction}
+                    restartBot={restartBot}
+                    attach={(next) => {
+                      handle.set(next);
+                      const request = pendingReveal;
+                      if (request !== null && request.sessionId === next.sessionId) {
+                        pendingReveal = null;
+                        void next
+                          .reveal(request.anchor, request.current)
+                          .then(request.resolve, request.reject);
+                      }
+                    }}
+                    detach={(previous) => {
+                      if (handle() === previous) {
+                        handle.set(null);
+                      }
+                    }}
+                  />
+                )}
+              </Each>
+              <If when={input.compact !== undefined}>{request}</If>
+              <If when={input.compact?.side !== undefined}>
+                <If when={sideSettled()}>
+                  <SideReactions
+                    followUp={(item) => {
+                      const session = composerSession();
+                      if (session && !session.sendBlock()) session.submit({ text: item.message });
+                    }}
+                    attached={sideAttached}
+                    attach={() => {
+                      const id = selected();
+                      if (id === null) return;
+                      if (
+                        input.compact!.side!.attach(
+                          `${sessionInvocation({ id, title: handle()?.title() ?? '', kind: 'agent' })} `,
+                        )
+                      )
+                        sideAttached.set(true);
+                    }}
+                    resolve={input.compact!.close}
+                    archive={() => void discardSide(input.compact!).catch(report)}
+                  />
+                </If>
+                <SideComposer
+                  session={composerSession}
+                  stop={() => stopAction()()}
+                  attach={(node) => {
+                    compactInput = node;
                   }}
-                  resolve={input.compact!.close}
-                  archive={() => void discardSide(input.compact!).catch(report)}
                 />
               </If>
-              <SideComposer
-                session={composerSession}
-                stop={() => stopAction()()}
-                attach={(node) => {
-                  compactInput = node;
-                }}
-              />
-            </If>
-            <If when={input.compact === undefined}>
-              <ComposerView
-                dropFiles={(drop) => {
-                  dropFiles = drop;
-                }}
-                fileDragging={fileDragging}
-                blocked={reloading}
-                active={() => overlay() === null && !reloading() && (shell()?.visible() ?? false)}
-                session={composerSession}
-                pending={() =>
-                  selected() === null && pendingWorkspace() ? pendingComposer() : null
-                }
-                stopAction={stopAction}
-                needsConnection={noConnections}
-                request={request}
-                shelfStatus={shelfStatus}
-                attach={(node) => {
-                  for (const unbind of unbindEditorKeys.splice(0)) unbind();
-                  editor = node;
-                  bindKeys(side ? paneRoot : undefined, node);
-                }}
-                commands={composerCommands}
-                models={
-                  <>
-                    <If when={selected() === null && pendingWorkspace() !== null}>
-                      <ModelSelect
-                        owner={pendingModel}
-                        instance={pendingModelInstance}
-                        current={() => alive && selected() === null && pendingWorkspace() !== null}
-                        toggle={() =>
-                          pendingModelInstance.set(
-                            pendingModelInstance() === null ? ++overlayInstance : null,
-                          )
-                        }
-                        close={(instance) => {
-                          if (pendingModelInstance() !== instance) return false;
-                          pendingModelInstance.set(null);
-                          return true;
+              <If when={input.compact === undefined}>
+                <ComposerView
+                  dropFiles={(drop) => {
+                    dropFiles = drop;
+                  }}
+                  fileDragging={fileDragging}
+                  blocked={reloading}
+                  active={() =>
+                    !automationsOpen() &&
+                    overlay() === null &&
+                    !reloading() &&
+                    (shell()?.visible() ?? false)
+                  }
+                  session={composerSession}
+                  pending={() =>
+                    selected() === null && pendingWorkspace() ? pendingComposer() : null
+                  }
+                  stopAction={stopAction}
+                  needsConnection={noConnections}
+                  request={request}
+                  shelfStatus={shelfStatus}
+                  attach={(node) => {
+                    for (const unbind of unbindEditorKeys.splice(0)) unbind();
+                    editor = node;
+                    bindKeys(side ? paneRoot : undefined, node);
+                  }}
+                  commands={composerCommands}
+                  models={
+                    <>
+                      <If when={selected() === null && pendingWorkspace() !== null}>
+                        <ModelSelect
+                          owner={pendingModel}
+                          instance={pendingModelInstance}
+                          current={() =>
+                            alive && selected() === null && pendingWorkspace() !== null
+                          }
+                          toggle={() =>
+                            pendingModelInstance.set(
+                              pendingModelInstance() === null ? ++overlayInstance : null,
+                            )
+                          }
+                          close={(instance) => {
+                            if (pendingModelInstance() !== instance) return false;
+                            pendingModelInstance.set(null);
+                            return true;
+                          }}
+                          manage={({ instance }) => {
+                            if (pendingModelInstance() !== instance) return;
+                            pendingModelInstance.set(null);
+                            shell()?.openSettings();
+                          }}
+                          select={async (_instance, backend, label) => {
+                            if (pendingSending()) return;
+                            const nextLabel =
+                              label ??
+                              (sameRoute(pendingBackend(), backend) ? pendingBackendLabel() : null);
+                            updatePending({
+                              backend,
+                              backendLabel: nextLabel,
+                              modelChosen: true,
+                              rememberedModel: false,
+                            });
+                            rememberModel(backend, nextLabel);
+                            await pendingModel.refreshModel();
+                          }}
+                        />
+                      </If>
+                      <Each<ConversationHandle>
+                        of={handle() ? [handle()!] : []}
+                        key={(owner: ConversationHandle) => owner.sessionId}
+                      >
+                        {(item) => {
+                          const owner = item();
+                          return (
+                            <ModelSelect
+                              owner={owner}
+                              running={() => owner.run() !== null}
+                              instance={() => {
+                                const current = overlay();
+                                return current?.kind === 'models' &&
+                                  current.sessionId === owner.sessionId
+                                  ? current.instance
+                                  : null;
+                              }}
+                              current={() => selected() === owner.sessionId && handle() === owner}
+                              toggle={toggleModels}
+                              close={(instance) => closeModels(owner, instance)}
+                              manage={manageModels}
+                              select={(instance, backend) => chooseModel(owner, instance, backend)}
+                            />
+                          );
                         }}
-                        manage={({ instance }) => {
-                          if (pendingModelInstance() !== instance) return;
-                          pendingModelInstance.set(null);
-                          shell()?.openSettings();
-                        }}
-                        select={async (_instance, backend, label) => {
-                          if (pendingSending()) return;
-                          const nextLabel =
-                            label ??
-                            (sameRoute(pendingBackend(), backend) ? pendingBackendLabel() : null);
-                          updatePending({
-                            backend,
-                            backendLabel: nextLabel,
-                            modelChosen: true,
-                            rememberedModel: false,
-                          });
-                          rememberModel(backend, nextLabel);
-                          await pendingModel.refreshModel();
+                      </Each>
+                    </>
+                  }
+                  chooseWorkspace={inputAction(invokeCommand, {
+                    id: 'workspace',
+                    sessionId: selected(),
+                  })}
+                  usageLimits={
+                    platform.idiom === 'terminal' ? undefined : (
+                      <ComposerUsageLimits
+                        backend={() => usageComposer()?.backend() ?? null}
+                        model={() => {
+                          const details = usageComposer()?.modelDetails();
+                          return details?.kind === 'ready' ? details.choice.label : null;
                         }}
                       />
-                    </If>
-                    <Each<ConversationHandle>
-                      of={handle() ? [handle()!] : []}
-                      key={(owner: ConversationHandle) => owner.sessionId}
-                    >
-                      {(item) => {
-                        const owner = item();
-                        return (
-                          <ModelSelect
-                            owner={owner}
-                            running={() => owner.run() !== null}
-                            instance={() => {
-                              const current = overlay();
-                              return current?.kind === 'models' &&
-                                current.sessionId === owner.sessionId
-                                ? current.instance
-                                : null;
-                            }}
-                            current={() => selected() === owner.sessionId && handle() === owner}
-                            toggle={toggleModels}
-                            close={(instance) => closeModels(owner, instance)}
-                            manage={manageModels}
-                            select={(instance, backend) => chooseModel(owner, instance, backend)}
-                          />
-                        );
-                      }}
-                    </Each>
-                  </>
-                }
-                chooseWorkspace={inputAction(invokeCommand, {
-                  id: 'workspace',
-                  sessionId: selected(),
-                })}
-                usageLimits={
-                  platform.idiom === 'terminal' ? undefined : (
-                    <ComposerUsageLimits
-                      backend={() => usageComposer()?.backend() ?? null}
-                      model={() => {
-                        const details = usageComposer()?.modelDetails();
-                        return details?.kind === 'ready' ? details.choice.label : null;
-                      }}
-                    />
-                  )
-                }
-                workspacePicker={
-                  platform.idiom === 'terminal' || side ? undefined : (
-                    <RecentWorkspaces
-                      path={() =>
-                        selected() === null
-                          ? pendingWorkspaceLabel()
-                          : (handle()?.workspace() ?? '')
-                      }
-                      recent={recentWorkspaces}
-                      open={recentOpen}
-                      changed={(open) => recentOpen.set(open)}
-                      disabled={() => pendingSending() || pendingFileBusy()}
-                      choose={(item) => {
-                        recentOpen.set(false);
-                        void create({ kind: 'directory', path: item.path }, selected(), item.path);
-                      }}
-                      browse={() => {
-                        recentOpen.set(false);
-                        invokeOwn('workspace');
-                      }}
-                    />
-                  )
-                }
-                settings={inputAction(invokeCommand, {
-                  id: 'settings',
-                  sessionId: selected(),
-                })}
+                    )
+                  }
+                  workspacePicker={
+                    platform.idiom === 'terminal' || side ? undefined : (
+                      <RecentWorkspaces
+                        path={() =>
+                          selected() === null
+                            ? pendingWorkspaceLabel()
+                            : (handle()?.workspace() ?? '')
+                        }
+                        recent={recentWorkspaces}
+                        open={recentOpen}
+                        changed={(open) => recentOpen.set(open)}
+                        disabled={() => pendingSending() || pendingFileBusy()}
+                        choose={(item) => {
+                          recentOpen.set(false);
+                          void create(
+                            { kind: 'directory', path: item.path },
+                            selected(),
+                            item.path,
+                          );
+                        }}
+                        browse={() => {
+                          recentOpen.set(false);
+                          invokeOwn('workspace');
+                        }}
+                      />
+                    )
+                  }
+                  settings={inputAction(invokeCommand, {
+                    id: 'settings',
+                    sessionId: selected(),
+                  })}
+                />
+              </If>
+            </View>
+            <If when={input.compact === undefined && automationsOpen()}>
+              <Automations
+                selected={selected}
+                sessionFilter={() => automationsView()?.sessionId ?? null}
+                clearSessionFilter={() => automationsView.set({ sessionId: null })}
+                browserHeader={() => browserHeader(selected())}
+                commands={() => invokeOwn('commands')}
+                openConversation={(id) => {
+                  closeAutomations();
+                  void selectBrowsed(id, selected());
+                }}
               />
             </If>
 

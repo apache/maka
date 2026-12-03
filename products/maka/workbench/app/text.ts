@@ -109,8 +109,29 @@ export function errorText(reason: unknown, fallback: MessageKey, values?: UiText
         'Maka does not have permission to read that file. Allow access in System Settings or save a copy to an accessible folder.',
       );
     case 'agent_observation_closed':
+    case 'scheduler_observation_closed':
     case 'agent_closed':
       return message('Connection interrupted. Your draft is kept.');
+    case 'scheduler_disabled':
+      return message('Automations are disabled in settings.');
+    case 'scheduler_authorization_changed':
+      return message('Target conversation settings changed. Edit and save to resume.');
+    case 'scheduler_task_missing':
+      return message('This automation no longer exists.');
+    case 'scheduler_trigger_pending':
+      return message('This automation is delivering a message. Try again in a moment.');
+    case 'scheduler_task_not_ready':
+      return message('This automation is not ready to run right now.');
+    case 'scheduler_execution_unavailable':
+      return message(
+        'The target conversation is unavailable. Edit to pick an active conversation.',
+      );
+    case 'scheduler_task_terminal':
+      return message('Finished automations cannot be edited.');
+    case 'one-shot trigger must be in the future':
+      return message('Automation time must be in the future');
+    case 'expiry must be a future timestamp':
+      return message('Expiry time must be in the future');
     case 'agent_store_unavailable':
       return message('Conversation data is temporarily unavailable. Try reconnecting.');
     case 'agent_catalog_unavailable':

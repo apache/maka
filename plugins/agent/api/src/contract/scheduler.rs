@@ -167,6 +167,18 @@ pub enum ScheduleRead {
         effect: ScheduledEffect,
         task_id: Option<String>,
     },
+    PreviewSchedule {
+        schedule: TaskSchedule,
+        timezone: String,
+        #[serde(default)]
+        count: Option<u8>,
+    },
+    TestScript {
+        session_id: String,
+        source: String,
+        #[serde(default)]
+        task_id: Option<String>,
+    },
     Discovery {
         session_id: String,
         cursor: Option<String>,
@@ -175,10 +187,68 @@ pub enum ScheduleRead {
     List {
         cursor: Option<String>,
         expected_revision: Option<u64>,
+        #[serde(default)]
+        session_id: Option<String>,
     },
     Get {
         task_id: String,
     },
+}
+/// Compact schedule projection for list summaries (omits script source bodies).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentScheduleSummary")]
+pub enum ScheduleSummary {
+    Once {
+        run_at: i64,
+    },
+    Interval {
+        every_seconds: u32,
+        cadence: maka_scheduler::schedule::IntervalCadence,
+    },
+    Calendar {
+        recurrence: maka_scheduler::schedule::Recurrence,
+        anchor_at: i64,
+    },
+    Cron {
+        expression: String,
+    },
+    Script {
+        every_seconds: u32,
+    },
+}
+impl From<&TaskSchedule> for ScheduleSummary {
+    fn from(value: &TaskSchedule) -> Self {
+        match value {
+            TaskSchedule::Once { run_at } => Self::Once { run_at: *run_at },
+            TaskSchedule::Interval {
+                every_seconds,
+                cadence,
+                ..
+            } => Self::Interval {
+                every_seconds: *every_seconds,
+                cadence: *cadence,
+            },
+            TaskSchedule::Calendar {
+                recurrence,
+                anchor_at,
+            } => Self::Calendar {
+                recurrence: *recurrence,
+                anchor_at: *anchor_at,
+            },
+            TaskSchedule::Cron { expression, .. } => Self::Cron {
+                expression: expression.clone(),
+            },
+            TaskSchedule::Script { every_seconds, .. } => Self::Script {
+                every_seconds: *every_seconds,
+            },
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -188,6 +258,12 @@ pub struct ScheduledSummary {
     pub revision: u64,
     pub title: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
+    pub workspace_path: String,
+    pub schedule: ScheduleSummary,
+    pub timezone: String,
+    pub starts_new_session: bool,
     pub script: bool,
     pub approved: bool,
     pub status: maka_scheduler::task::Status,
@@ -195,6 +271,12 @@ pub struct ScheduledSummary {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background_followup: bool,
     pub next_fire_at: Option<i64>,
+    pub last_fire_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<maka_scheduler::task::Outcome>,
+    pub fire_count: u32,
+    pub created_at: i64,
+    pub updated_at: i64,
     pub pending_fire: Option<String>,
     pub last_error: Option<String>,
 }
@@ -246,6 +328,19 @@ pub enum Schedules {
         /// Previously approved names for this plan and profile, if any.
         #[serde(skip_serializing_if = "Option::is_none")]
         approved_names: Option<Vec<String>>,
+    },
+    SchedulePreview {
+        next_fires: Vec<i64>,
+    },
+    ScriptTest {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        triggered: Option<bool>,
+        stdout: String,
+        stderr: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        duration_ms: u64,
     },
     Page {
         revision: u64,
@@ -302,6 +397,11 @@ pub enum ScheduleChange {
         task_id: String,
         revision: u64,
     },
+    /// Atomically remove all completed or expired non-discovery automations with no pending fire.
+    ClearFinished {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
 }
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -313,6 +413,7 @@ pub enum ScheduleChange {
 #[schemars(rename = "AgentScheduleResult")]
 pub enum ScheduleResult {
     Committed { task_id: String, revision: u64 },
+    Cleared { count: u32, revision: u64 },
     Conflict { actual: Option<u64> },
     Rejected { reason: String },
 }

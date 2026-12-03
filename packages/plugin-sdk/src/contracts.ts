@@ -45983,6 +45983,23 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['kind', 'taskId', 'revision'],
               },
+              {
+                description:
+                  'Atomically remove all completed or expired non-discovery automations with no pending fire.',
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'clear_finished',
+                  },
+                  sessionId: {
+                    type: ['string', 'null'],
+                    default: null,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind'],
+              },
             ],
             $defs: {
               AgentScheduledInput: {
@@ -46503,6 +46520,27 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'cleared',
+                  },
+                  count: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'count', 'revision'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'conflict',
                   },
                   actual: {
@@ -46560,6 +46598,51 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'preview_schedule',
+                  },
+                  schedule: {
+                    $ref: '#/$defs/Schedule',
+                  },
+                  timezone: {
+                    type: 'string',
+                  },
+                  count: {
+                    type: ['integer', 'null'],
+                    format: 'uint8',
+                    minimum: 0,
+                    maximum: 255,
+                    default: null,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'schedule', 'timezone'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'test_script',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  source: {
+                    type: 'string',
+                  },
+                  taskId: {
+                    type: ['string', 'null'],
+                    default: null,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId', 'source'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'discovery',
                   },
                   sessionId: {
@@ -46591,6 +46674,10 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'uint64',
                     minimum: 0,
+                  },
+                  sessionId: {
+                    type: ['string', 'null'],
+                    default: null,
                   },
                 },
                 additionalProperties: false,
@@ -46932,6 +47019,116 @@ export const contracts: {
                   'other',
                 ],
               },
+              Schedule: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'script',
+                      },
+                      source: {
+                        type: 'string',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                        default: 60,
+                      },
+                      startAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'source', 'startAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'once',
+                      },
+                      runAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'runAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'interval',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                      startAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                      cadence: {
+                        $ref: '#/$defs/IntervalCadence',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'everySeconds', 'startAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'calendar',
+                      },
+                      recurrence: {
+                        $ref: '#/$defs/Recurrence',
+                      },
+                      anchorAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'recurrence', 'anchorAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'cron',
+                      },
+                      expression: {
+                        type: 'string',
+                      },
+                      startAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'expression', 'startAt'],
+                  },
+                ],
+              },
+              IntervalCadence: {
+                type: 'string',
+                enum: ['fixed', 'after_completion'],
+              },
+              Recurrence: {
+                type: 'string',
+                enum: ['daily', 'weekly', 'monthly'],
+              },
             },
           },
           output: {
@@ -46970,6 +47167,55 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'names', 'groups'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'schedule_preview',
+                  },
+                  nextFires: {
+                    type: 'array',
+                    items: {
+                      type: 'integer',
+                      format: 'int64',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'nextFires'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'script_test',
+                  },
+                  ok: {
+                    type: 'boolean',
+                  },
+                  triggered: {
+                    type: ['boolean', 'null'],
+                  },
+                  stdout: {
+                    type: 'string',
+                  },
+                  stderr: {
+                    type: 'string',
+                  },
+                  error: {
+                    type: ['string', 'null'],
+                  },
+                  durationMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'ok', 'stdout', 'stderr', 'durationMs'],
               },
               {
                 type: 'object',
@@ -47068,6 +47314,21 @@ export const contracts: {
                   sessionId: {
                     type: 'string',
                   },
+                  sessionTitle: {
+                    type: ['string', 'null'],
+                  },
+                  workspacePath: {
+                    type: 'string',
+                  },
+                  schedule: {
+                    $ref: '#/$defs/AgentScheduleSummary',
+                  },
+                  timezone: {
+                    type: 'string',
+                  },
+                  startsNewSession: {
+                    type: 'boolean',
+                  },
                   script: {
                     type: 'boolean',
                   },
@@ -47085,6 +47346,33 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'int64',
                   },
+                  lastFireAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  lastOutcome: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Outcome',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  fireCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
                   pendingFire: {
                     type: ['string', 'null'],
                   },
@@ -47093,11 +47381,126 @@ export const contracts: {
                   },
                 },
                 additionalProperties: false,
-                required: ['id', 'revision', 'title', 'sessionId', 'script', 'approved', 'status'],
+                required: [
+                  'id',
+                  'revision',
+                  'title',
+                  'sessionId',
+                  'workspacePath',
+                  'schedule',
+                  'timezone',
+                  'startsNewSession',
+                  'script',
+                  'approved',
+                  'status',
+                  'fireCount',
+                  'createdAt',
+                  'updatedAt',
+                ],
+              },
+              AgentScheduleSummary: {
+                description:
+                  'Compact schedule projection for list summaries (omits script source bodies).',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'once',
+                      },
+                      runAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'runAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'interval',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                      cadence: {
+                        $ref: '#/$defs/IntervalCadence',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'everySeconds', 'cadence'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'calendar',
+                      },
+                      recurrence: {
+                        $ref: '#/$defs/Recurrence',
+                      },
+                      anchorAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'recurrence', 'anchorAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'cron',
+                      },
+                      expression: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'expression'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'script',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'everySeconds'],
+                  },
+                ],
+              },
+              IntervalCadence: {
+                type: 'string',
+                enum: ['fixed', 'after_completion'],
+              },
+              Recurrence: {
+                type: 'string',
+                enum: ['daily', 'weekly', 'monthly'],
               },
               Status: {
                 type: 'string',
                 enum: ['active', 'paused', 'completed', 'expired'],
+              },
+              Outcome: {
+                type: 'string',
+                enum: ['ok', 'failed', 'blocked'],
               },
               AgentScheduledDetail: {
                 type: 'object',
@@ -47354,14 +47757,6 @@ export const contracts: {
                     required: ['kind', 'expression', 'startAt'],
                   },
                 ],
-              },
-              IntervalCadence: {
-                type: 'string',
-                enum: ['fixed', 'after_completion'],
-              },
-              Recurrence: {
-                type: 'string',
-                enum: ['daily', 'weekly', 'monthly'],
               },
               AgentScheduledEffect: {
                 oneOf: [
@@ -47739,10 +48134,6 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'at', 'outcome', 'message'],
-              },
-              Outcome: {
-                type: 'string',
-                enum: ['ok', 'failed', 'blocked'],
               },
               RunId: {
                 type: 'string',
@@ -62908,6 +63299,51 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'preview_schedule',
+                  },
+                  schedule: {
+                    $ref: '#/$defs/Schedule',
+                  },
+                  timezone: {
+                    type: 'string',
+                  },
+                  count: {
+                    type: ['integer', 'null'],
+                    format: 'uint8',
+                    minimum: 0,
+                    maximum: 255,
+                    default: null,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'schedule', 'timezone'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'test_script',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  source: {
+                    type: 'string',
+                  },
+                  taskId: {
+                    type: ['string', 'null'],
+                    default: null,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId', 'source'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'discovery',
                   },
                   sessionId: {
@@ -62939,6 +63375,10 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'uint64',
                     minimum: 0,
+                  },
+                  sessionId: {
+                    type: ['string', 'null'],
+                    default: null,
                   },
                 },
                 additionalProperties: false,
@@ -63280,6 +63720,116 @@ export const contracts: {
                   'other',
                 ],
               },
+              Schedule: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'script',
+                      },
+                      source: {
+                        type: 'string',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                        default: 60,
+                      },
+                      startAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'source', 'startAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'once',
+                      },
+                      runAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'runAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'interval',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                      startAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                      cadence: {
+                        $ref: '#/$defs/IntervalCadence',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'everySeconds', 'startAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'calendar',
+                      },
+                      recurrence: {
+                        $ref: '#/$defs/Recurrence',
+                      },
+                      anchorAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'recurrence', 'anchorAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'cron',
+                      },
+                      expression: {
+                        type: 'string',
+                      },
+                      startAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'expression', 'startAt'],
+                  },
+                ],
+              },
+              IntervalCadence: {
+                type: 'string',
+                enum: ['fixed', 'after_completion'],
+              },
+              Recurrence: {
+                type: 'string',
+                enum: ['daily', 'weekly', 'monthly'],
+              },
             },
           },
           output: {
@@ -63318,6 +63868,55 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'names', 'groups'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'schedule_preview',
+                  },
+                  nextFires: {
+                    type: 'array',
+                    items: {
+                      type: 'integer',
+                      format: 'int64',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'nextFires'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'script_test',
+                  },
+                  ok: {
+                    type: 'boolean',
+                  },
+                  triggered: {
+                    type: ['boolean', 'null'],
+                  },
+                  stdout: {
+                    type: 'string',
+                  },
+                  stderr: {
+                    type: 'string',
+                  },
+                  error: {
+                    type: ['string', 'null'],
+                  },
+                  durationMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'ok', 'stdout', 'stderr', 'durationMs'],
               },
               {
                 type: 'object',
@@ -63416,6 +64015,21 @@ export const contracts: {
                   sessionId: {
                     type: 'string',
                   },
+                  sessionTitle: {
+                    type: ['string', 'null'],
+                  },
+                  workspacePath: {
+                    type: 'string',
+                  },
+                  schedule: {
+                    $ref: '#/$defs/AgentScheduleSummary',
+                  },
+                  timezone: {
+                    type: 'string',
+                  },
+                  startsNewSession: {
+                    type: 'boolean',
+                  },
                   script: {
                     type: 'boolean',
                   },
@@ -63433,6 +64047,33 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'int64',
                   },
+                  lastFireAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  lastOutcome: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Outcome',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  fireCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
                   pendingFire: {
                     type: ['string', 'null'],
                   },
@@ -63441,11 +64082,126 @@ export const contracts: {
                   },
                 },
                 additionalProperties: false,
-                required: ['id', 'revision', 'title', 'sessionId', 'script', 'approved', 'status'],
+                required: [
+                  'id',
+                  'revision',
+                  'title',
+                  'sessionId',
+                  'workspacePath',
+                  'schedule',
+                  'timezone',
+                  'startsNewSession',
+                  'script',
+                  'approved',
+                  'status',
+                  'fireCount',
+                  'createdAt',
+                  'updatedAt',
+                ],
+              },
+              AgentScheduleSummary: {
+                description:
+                  'Compact schedule projection for list summaries (omits script source bodies).',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'once',
+                      },
+                      runAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'runAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'interval',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                      cadence: {
+                        $ref: '#/$defs/IntervalCadence',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'everySeconds', 'cadence'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'calendar',
+                      },
+                      recurrence: {
+                        $ref: '#/$defs/Recurrence',
+                      },
+                      anchorAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'recurrence', 'anchorAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'cron',
+                      },
+                      expression: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'expression'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'script',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'everySeconds'],
+                  },
+                ],
+              },
+              IntervalCadence: {
+                type: 'string',
+                enum: ['fixed', 'after_completion'],
+              },
+              Recurrence: {
+                type: 'string',
+                enum: ['daily', 'weekly', 'monthly'],
               },
               Status: {
                 type: 'string',
                 enum: ['active', 'paused', 'completed', 'expired'],
+              },
+              Outcome: {
+                type: 'string',
+                enum: ['ok', 'failed', 'blocked'],
               },
               AgentScheduledDetail: {
                 type: 'object',
@@ -63702,14 +64458,6 @@ export const contracts: {
                     required: ['kind', 'expression', 'startAt'],
                   },
                 ],
-              },
-              IntervalCadence: {
-                type: 'string',
-                enum: ['fixed', 'after_completion'],
-              },
-              Recurrence: {
-                type: 'string',
-                enum: ['daily', 'weekly', 'monthly'],
               },
               AgentScheduledEffect: {
                 oneOf: [
@@ -64087,10 +64835,6 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'at', 'outcome', 'message'],
-              },
-              Outcome: {
-                type: 'string',
-                enum: ['ok', 'failed', 'blocked'],
               },
               RunId: {
                 type: 'string',

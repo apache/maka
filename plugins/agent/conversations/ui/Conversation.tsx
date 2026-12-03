@@ -226,6 +226,7 @@ import {
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
 import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
 import { sameValue } from '../../../shared/value';
+import { SessionAutomationsBadge } from '../../../../products/maka/workbench/app/Automations';
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import {
   botOutlineSources,
@@ -477,6 +478,8 @@ type ConversationProps = {
   /** Starts the Bot over; offered only on the Bot's own conversation. */
   restartBot?(): Promise<void>;
   chooseModel?(): void;
+  /** Opens the Automations workspace scoped to this conversation. */
+  openAutomations?(sessionId: string): void;
   /** Shows only the latest exchange, as tall as its content, with no header. */
   compact?: boolean;
 };
@@ -6189,6 +6192,12 @@ export function Conversation(props: ConversationProps) {
         actions={
           isBotHeader() && props.restartBot ? (
             <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
+              <If when={props.openAutomations}>
+                <SessionAutomationsBadge
+                  sessionId={sessionId}
+                  open={() => props.openAutomations?.(sessionId)}
+                />
+              </If>
               <DiscoveryPanel
                 host={host}
                 sessionId={sessionId}
@@ -6200,15 +6209,23 @@ export function Conversation(props: ConversationProps) {
               <BotRestart restart={props.restartBot} />
             </View>
           ) : platform.idiom !== 'terminal' ? (
-            <SessionFamilyTrigger
-              children={familyChildren}
-              workspacePath={() => workspace()}
-              openSession={openFamilySession}
-              onSessionAction={props.changeSession ? handleFamilyAction : undefined}
-              canOpenBeside={canOpenFamilyBeside}
-              disabled={familyActionsDisabled}
-              visible={props.visible}
-            />
+            <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
+              <If when={props.openAutomations}>
+                <SessionAutomationsBadge
+                  sessionId={sessionId}
+                  open={() => props.openAutomations?.(sessionId)}
+                />
+              </If>
+              <SessionFamilyTrigger
+                children={familyChildren}
+                workspacePath={() => workspace()}
+                openSession={openFamilySession}
+                onSessionAction={props.changeSession ? handleFamilyAction : undefined}
+                canOpenBeside={canOpenFamilyBeside}
+                disabled={familyActionsDisabled}
+                visible={props.visible}
+              />
+            </View>
           ) : undefined
         }
         views={

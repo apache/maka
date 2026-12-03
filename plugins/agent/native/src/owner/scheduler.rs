@@ -276,11 +276,86 @@ impl Owner {
             .collect()
     }
 
+    async fn hydrate_summary_sessions(&self, tasks: &mut [ScheduledSummary]) {
+        let mut titles: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        for task in tasks.iter() {
+            if !titles.contains_key(&task.session_id) {
+                let title = self
+                    .session(&task.session_id)
+                    .await
+                    .ok()
+                    .map(|session| session.configuration.title);
+                titles.insert(task.session_id.clone(), title);
+            }
+        }
+        for task in tasks.iter_mut() {
+            if let Some(Some(title)) = titles.get(&task.session_id) {
+                task.session_title = Some(title.clone());
+            }
+        }
+    }
+
     pub fn schedule_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.scheduler.changed.subscribe()
     }
-    pub async fn schedules(&self, input: ScheduleRead) -> Result<Schedules, String> {
+    pub async fn schedules(
+        &self,
+        input: ScheduleRead,
+        scope: &maka_capabilities::call::Scope,
+    ) -> Result<Schedules, String> {
         let scheduler = &self.scheduler;
+        if let ScheduleRead::PreviewSchedule {
+            schedule,
+            timezone,
+            count,
+        } = input
+        {
+            let limit = usize::from(count.unwrap_or(3).clamp(1, 5));
+            let next_fires = schedule
+                .preview_next(now() as i64, &timezone, limit)
+                .map_err(reason)?;
+            return Ok(Schedules::SchedulePreview { next_fires });
+        }
+        if let ScheduleRead::TestScript {
+            session_id,
+            source,
+            task_id,
+        } = input
+        {
+            if scope.identity.agent().is_some() {
+                return Err("scheduler_use_tool".into());
+            }
+            if !self.settings.scheduled_tasks {
+                return Err("scheduler_disabled".into());
+            }
+            let session = self.session(&session_id).await?;
+            if session.archived {
+                return Err("scheduler_authorization_changed".into());
+            }
+            let saved = match &task_id {
+                Some(id) => scheduler.change_basis(id).await?,
+                None => None,
+            };
+            let ceiling = saved
+                .as_ref()
+                .and_then(|saved| saved.plan.authorization.as_ref())
+                .and_then(Approval::sandbox_ceiling)
+                .cloned()
+                .unwrap_or(maka_sandbox::Sandbox::Disabled);
+            let cancel = self.stop.child_token();
+            let stop_watch = scope.cancellation.clone();
+            let cancel_forward = cancel.clone();
+            let guard = tokio::spawn(async move {
+                stop_watch.cancelled().await;
+                cancel_forward.cancel();
+            });
+            let result = self
+                .test_script_preview(&session.configuration, &ceiling, source, cancel)
+                .await;
+            guard.abort();
+            return result;
+        }
         if let ScheduleRead::PreviewDiscovery { effect, task_id } = input {
             let ScheduledEffect::Discovery {
                 target,
@@ -347,14 +422,65 @@ impl Owner {
             _ => None,
         };
         match input {
-            ScheduleRead::PreviewDiscovery { .. } => {
+            ScheduleRead::PreviewDiscovery { .. }
+            | ScheduleRead::PreviewSchedule { .. }
+            | ScheduleRead::TestScript { .. } => {
                 unreachable!("handled before acquiring the schedule lock")
             }
             ScheduleRead::List {
                 cursor,
                 expected_revision,
+                session_id,
+            } => {
+                let revision = catalog.revision.unwrap_or(0);
+                if expected_revision.is_some_and(|expected| expected != revision) {
+                    return Ok(Schedules::Changed { revision });
+                }
+                if cursor.is_some() && expected_revision.is_none() {
+                    return Err("scheduler_cursor_invalid".into());
+                }
+                let mut entries: Vec<&Saved> = catalog
+                    .plans
+                    .values()
+                    .filter(|saved| {
+                        !matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. })
+                            && session_id.as_ref().is_none_or(|target| {
+                                saved.plan.task.effect.target().session_id == *target
+                            })
+                    })
+                    .collect();
+                entries.sort_by(|a, b| compare_list_entries(a, b));
+                let start = match cursor.as_deref() {
+                    Some(after) => {
+                        match entries.iter().position(|saved| saved.plan.task.id == after) {
+                            Some(index) => index + 1,
+                            None => entries.len(),
+                        }
+                    }
+                    None => 0,
+                };
+                const LIST_PAGE_SIZE: usize = 50;
+                let remaining = &entries[start..];
+                let has_more = remaining.len() > LIST_PAGE_SIZE;
+                let mut tasks: Vec<ScheduledSummary> = remaining
+                    .iter()
+                    .take(LIST_PAGE_SIZE)
+                    .map(|saved| saved.summary())
+                    .collect();
+                let next_cursor = has_more
+                    .then(|| tasks.last().map(|row| row.id.clone()))
+                    .flatten();
+                drop(entries);
+                drop(catalog);
+                drop(_gate);
+                self.hydrate_summary_sessions(&mut tasks).await;
+                Ok(Schedules::Page {
+                    revision,
+                    tasks,
+                    next_cursor,
+                })
             }
-            | ScheduleRead::Discovery {
+            ScheduleRead::Discovery {
                 cursor,
                 expected_revision,
                 ..
@@ -373,7 +499,7 @@ impl Owner {
                         ScheduledEffect::Discovery { target, .. } => {
                             discovery_session.as_ref() == Some(&target.session_id)
                         }
-                        _ => discovery_session.is_none(),
+                        _ => false,
                     };
                     if !matches_view {
                         continue;
@@ -427,6 +553,7 @@ impl Owner {
         let job = self.workers.spawn(async move {
             let id = match &input {
                 ScheduleChange::Create { .. } => format!("task-{}", owner.operation_id(&operation)),
+                ScheduleChange::ClearFinished { .. } => String::new(),
                 ScheduleChange::Update { task_id, .. }
                 | ScheduleChange::Approve { task_id, .. }
                 | ScheduleChange::Pause { task_id, .. }
@@ -565,9 +692,57 @@ struct PreparedBackgroundGrant {
     metadata: Option<maka_event_log::root_store::SessionRevisionGuard>,
     effect: ScheduledEffect,
 }
+fn summary_bucket(saved: &Saved) -> u8 {
+    let task = &saved.plan.task;
+    match task.status {
+        Status::Active | Status::Paused
+            if saved.plan.pending.is_some() || task.last_error.is_some() =>
+        {
+            0
+        }
+        Status::Active => 1,
+        Status::Paused => 2,
+        Status::Completed | Status::Expired => 3,
+    }
+}
+
+fn compare_list_entries(a: &Saved, b: &Saved) -> std::cmp::Ordering {
+    let bucket_a = summary_bucket(a);
+    let bucket_b = summary_bucket(b);
+    bucket_a.cmp(&bucket_b).then_with(|| match bucket_a {
+        0 => b
+            .plan
+            .pending
+            .is_some()
+            .cmp(&a.plan.pending.is_some())
+            .then_with(|| b.plan.task.updated_at.cmp(&a.plan.task.updated_at))
+            .then_with(|| a.plan.task.id.cmp(&b.plan.task.id)),
+        1 => a
+            .plan
+            .task
+            .next_fire_at
+            .unwrap_or(i64::MAX)
+            .cmp(&b.plan.task.next_fire_at.unwrap_or(i64::MAX))
+            .then_with(|| a.plan.task.id.cmp(&b.plan.task.id)),
+        2 => b
+            .plan
+            .task
+            .updated_at
+            .cmp(&a.plan.task.updated_at)
+            .then_with(|| a.plan.task.id.cmp(&b.plan.task.id)),
+        _ => b
+            .plan
+            .task
+            .last_fire_at
+            .unwrap_or(b.plan.task.updated_at)
+            .cmp(&a.plan.task.last_fire_at.unwrap_or(a.plan.task.updated_at))
+            .then_with(|| a.plan.task.id.cmp(&b.plan.task.id)),
+    })
+}
+
 fn expected_revision(input: &ScheduleChange) -> Option<u64> {
     match input {
-        ScheduleChange::Create { .. } => None,
+        ScheduleChange::Create { .. } | ScheduleChange::ClearFinished { .. } => None,
         ScheduleChange::Update { revision, .. }
         | ScheduleChange::Approve { revision, .. }
         | ScheduleChange::Pause { revision, .. }
@@ -658,6 +833,9 @@ fn schedule_candidate(
                 return Err("scheduler_trigger_pending".into());
             }
             return Ok(None);
+        }
+        ScheduleChange::ClearFinished { .. } => {
+            unreachable!("ClearFinished executes as an atomic catalog sweep")
         }
     };
     candidate.validate().map_err(reason)?;

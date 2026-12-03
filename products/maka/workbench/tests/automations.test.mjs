@@ -1,0 +1,263 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  calendarAnchorMs,
+  countAutomations,
+  createEditorDraft,
+  deriveAutomationTitle,
+  filterAutomations,
+  intervalToUnit,
+  msToWallClock,
+  unitToSeconds,
+  validateAndBuildInput,
+  wallClockToMs,
+} from '../app/automationsCore.ts';
+
+const modelSession = {
+  id: 's-1',
+  title: 'Refactor API',
+  archived: false,
+  workspace: { kind: 'directory', path: '/Users/dev/maka' },
+  permissions: { access: 'workspace_write', requestPermissions: false },
+  boundaryRevision: 2,
+  binding: {},
+  backend: {
+    kind: 'model',
+    connectionId: 'main',
+    modelId: 'gpt-5',
+    thinkingLevel: null,
+  },
+};
+
+test('wall-clock conversion honors the selected IANA timezone rather than ambient local offset', () => {
+  // 2026-07-15 09:30 in America/New_York (EDT = UTC-4) must be 13:30 UTC.
+  const nyMs = wallClockToMs(
+    { year: 2026, month: 7, day: 15, hour: 9, minute: 30 },
+    'America/New_York',
+  );
+  assert.equal(nyMs, Date.UTC(2026, 6, 15, 13, 30));
+  const roundTrip = msToWallClock(nyMs, 'America/New_York');
+  assert.deepEqual(roundTrip, {
+    year: 2026,
+    month: 7,
+    day: 15,
+    hour: 9,
+    minute: 30,
+    weekday: 3, // Wednesday
+  });
+
+  // Same wall clock in Asia/Shanghai (UTC+8) must be 01:30 UTC.
+  const shMs = wallClockToMs(
+    { year: 2026, month: 7, day: 15, hour: 9, minute: 30 },
+    'Asia/Shanghai',
+  );
+  assert.equal(shMs, Date.UTC(2026, 6, 15, 1, 30));
+  assert.equal(
+    wallClockToMs({ year: 2026, month: 7, day: 15, hour: 9, minute: 30 }, 'Bad/Zone'),
+    null,
+  );
+});
+
+test('calendar anchors preserve weekday, month-end day 31, and existing anchors when unchanged', () => {
+  const wedAnchor = calendarAnchorMs(
+    'weekly',
+    { hour: 14, minute: 15, weekday: 3, dayOfMonth: 1 },
+    'Asia/Shanghai',
+  );
+  assert.ok(wedAnchor !== null);
+  const wedClock = msToWallClock(wedAnchor, 'Asia/Shanghai');
+  assert.equal(wedClock.weekday, 3);
+  assert.equal(wedClock.hour, 14);
+  assert.equal(wedClock.minute, 15);
+
+  const monthEnd = calendarAnchorMs(
+    'monthly',
+    { hour: 9, minute: 0, weekday: 1, dayOfMonth: 31 },
+    'UTC',
+  );
+  assert.ok(monthEnd !== null);
+  const endClock = msToWallClock(monthEnd, 'UTC');
+  assert.equal(endClock.day, 31);
+  assert.equal(endClock.hour, 9);
+
+  // Unchanged calendar edit preserves an existing future anchor timestamp.
+  const futureAnchor = Date.UTC(2027, 4, 10, 9, 0);
+  const preserved = calendarAnchorMs(
+    'daily',
+    { hour: 9, minute: 0, weekday: 1, dayOfMonth: 10 },
+    'UTC',
+    {
+      schedule: { kind: 'calendar', recurrence: 'daily', anchorAt: futureAnchor },
+      timezone: 'UTC',
+    },
+  );
+  assert.equal(preserved, futureAnchor);
+});
+
+test('interval unit decomposition and bounds checking', () => {
+  assert.deepEqual(intervalToUnit(86400), { amount: 1, unit: 'days' });
+  assert.deepEqual(intervalToUnit(7200), { amount: 2, unit: 'hours' });
+  assert.deepEqual(intervalToUnit(1800), { amount: 30, unit: 'minutes' });
+  assert.deepEqual(intervalToUnit(45), { amount: 45, unit: 'seconds' });
+  assert.equal(unitToSeconds(2, 'hours'), 7200);
+  assert.equal(unitToSeconds(0, 'minutes'), null);
+  assert.equal(unitToSeconds(1.5, 'hours'), null);
+  assert.equal(unitToSeconds(1_000_000, 'days'), null);
+});
+
+test('new drafts default to steering delivery, derive titles from message, and duplicate bumps past once-times', () => {
+  const now = Date.UTC(2026, 11, 3, 4, 0, 0);
+  const created = createEditorDraft(null, 's-1', 'Asia/Shanghai', now, 'create');
+  assert.equal(created.deliveryMode, 'same_session');
+  assert.equal(created.busyBehavior, 'steering');
+  assert.equal(created.timezone, 'Asia/Shanghai');
+
+  const built = validateAndBuildInput(
+    { ...created, title: '', intentBody: 'Check CI status\nSummarize failures' },
+    modelSession,
+    null,
+    now,
+  );
+  assert.ok(built.input !== null);
+  assert.equal(built.input.task.title, 'Check CI status');
+  assert.equal(built.input.task.effect.kind, 'session');
+  assert.equal(built.input.task.effect.delivery, 'steering');
+  assert.equal(deriveAutomationTitle('', '  '), '');
+
+  // Duplicating a completed past once-task shifts the scheduled time into the future.
+  const pastDetail = {
+    revision: 2,
+    timezone: 'UTC',
+    misfire: 'skip',
+    approved: true,
+    task: {
+      id: 't-old',
+      title: 'One-off check',
+      intent: { kind: 'text', body: 'Run once' },
+      schedule: { kind: 'once', runAt: now - 60_000 },
+      effect: {
+        kind: 'session',
+        delivery: 'followup',
+        target: {
+          sessionId: 's-1',
+          workspace: modelSession.workspace,
+          permissions: modelSession.permissions,
+          boundaryRevision: 2,
+          binding: {},
+        },
+        model: { connectionId: 'main', modelId: 'gpt-5' },
+        thinkingLevel: null,
+      },
+      status: 'completed',
+      fireCount: 1,
+      createdBy: { kind: 'user' },
+      createdAt: now - 120_000,
+      updatedAt: now - 60_000,
+      runs: [],
+    },
+  };
+  const dup = createEditorDraft(pastDetail, 's-1', 'UTC', now, 'duplicate');
+  assert.equal(dup.triggerKind, 'once');
+  const dupBuilt = validateAndBuildInput(dup, modelSession, null, now);
+  assert.ok(dupBuilt.input !== null);
+  assert.equal(dupBuilt.input.task.schedule.kind, 'once');
+  assert.ok(dupBuilt.input.task.schedule.runAt > now);
+});
+
+test('counts and filters distinguish active, finished, clearable finished, and session scope', () => {
+  const base = {
+    revision: 1,
+    workspacePath: '/Users/dev/maka',
+    schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
+    timezone: 'UTC',
+    startsNewSession: false,
+    script: false,
+    approved: true,
+    fireCount: 1,
+    createdAt: 1,
+    updatedAt: 2,
+  };
+  const tasks = [
+    {
+      ...base,
+      id: '1',
+      title: 'Daily standup',
+      sessionId: 's1',
+      sessionTitle: 'Core',
+      status: 'active',
+    },
+    {
+      ...base,
+      id: '2',
+      title: 'Paused check',
+      sessionId: 's1',
+      sessionTitle: 'Core',
+      status: 'paused',
+    },
+    {
+      ...base,
+      id: '3',
+      title: 'Done task',
+      sessionId: 's1',
+      sessionTitle: 'Core',
+      status: 'completed',
+    },
+    {
+      ...base,
+      id: '4',
+      title: 'Expired task',
+      sessionId: 's2',
+      sessionTitle: 'Docs',
+      status: 'expired',
+    },
+    {
+      ...base,
+      id: '5',
+      title: 'Delivering done',
+      sessionId: 's1',
+      sessionTitle: 'Core',
+      status: 'completed',
+      pendingFire: 'f1',
+    },
+  ];
+
+  assert.deepEqual(countAutomations(tasks, null), {
+    active: 2,
+    finished: 3,
+    clearableFinished: 2,
+    all: 5,
+  });
+  assert.deepEqual(countAutomations(tasks, 's1'), {
+    active: 2,
+    finished: 2,
+    clearableFinished: 1,
+    all: 4,
+  });
+  assert.deepEqual(
+    filterAutomations(tasks, { tab: 'finished', query: 'docs', sessionId: null }).map((t) => t.id),
+    ['4'],
+  );
+  assert.deepEqual(
+    filterAutomations(tasks, { tab: 'active', query: '', sessionId: 's1' }).map((t) => t.id),
+    ['1', '2'],
+  );
+});

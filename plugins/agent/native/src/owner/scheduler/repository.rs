@@ -524,6 +524,108 @@ impl ScheduleMutation {
             mutations,
         ))
     }
+    fn execute_clear_finished(
+        &self,
+        connection: &rusqlite::Connection,
+        session_id: Option<&str>,
+    ) -> Result<Prepared<ScheduleCompletion>, StoreError> {
+        let index_record =
+            self.scheduler
+                .storage
+                .read_in_transaction(connection, "index", &self.writer)?;
+        let index_revision = index_record.as_ref().map(|record| record.revision);
+        let index: Index = index_record
+            .and_then(|record| record.data.value().cloned())
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or(Index { ids: vec![] });
+        let ready_record =
+            self.scheduler
+                .storage
+                .read_in_transaction(connection, "ready", &self.writer)?;
+        let ready_revision = ready_record.as_ref().map(|record| record.revision);
+        let mut ready =
+            if let Some(value) = ready_record.as_ref().and_then(|record| record.data.value()) {
+                serde_json::from_value::<ReadyIndex>(value.clone())?
+            } else {
+                let mut rebuilt = ReadyIndex::default();
+                for id in &index.ids {
+                    if let Some(saved) = self.read(connection, id)? {
+                        rebuilt.update(id, None, Some(&saved.plan));
+                    }
+                }
+                rebuilt
+            };
+
+        let mut remaining = Vec::with_capacity(index.ids.len());
+        let mut deleted = Vec::new();
+        for id in &index.ids {
+            let Some(saved) = self.read(connection, id)? else {
+                continue;
+            };
+            let is_discovery = matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. });
+            let is_finished = matches!(saved.plan.task.status, Status::Completed | Status::Expired);
+            let matches_session = session_id
+                .is_none_or(|target| saved.plan.task.effect.target().session_id == target);
+            if !is_discovery && is_finished && saved.plan.pending.is_none() && matches_session {
+                ready.update(id, Some(&saved.plan), None);
+                deleted.push((id.clone(), saved.revision));
+            } else {
+                remaining.push(id.clone());
+            }
+        }
+
+        if deleted.is_empty() {
+            return Ok(Prepared {
+                value: ScheduleCompletion {
+                    result: ScheduleResult::Cleared {
+                        count: 0,
+                        revision: index_revision.unwrap_or(0),
+                    },
+                    scheduler: self.scheduler.clone(),
+                    index_revision: None,
+                },
+                changed: false,
+                notification: Notification::NONE,
+            });
+        }
+
+        let count = deleted.len() as u32;
+        let mut mutations = Vec::with_capacity(deleted.len() + 2);
+        mutations.push(Mutation {
+            key: "index".into(),
+            expected_revision: index_revision,
+            data: value(&Index { ids: remaining }).map_err(StoreError::InvalidTransition)?,
+        });
+        for (id, revision) in deleted {
+            mutations.push(Mutation {
+                key: task_key(&id),
+                expected_revision: Some(revision),
+                data: Data::Deleted,
+            });
+        }
+        mutations.push(Mutation {
+            key: "ready".into(),
+            expected_revision: ready_revision,
+            data: value(&ready).map_err(StoreError::InvalidTransition)?,
+        });
+
+        let prepared = self
+            .scheduler
+            .storage
+            .prepare_statement(mutations, &self.writer)?
+            .execute(connection)?;
+        let revision = prepared.value[0].revision;
+        Ok(Prepared {
+            value: ScheduleCompletion {
+                result: ScheduleResult::Cleared { count, revision },
+                scheduler: self.scheduler.clone(),
+                index_revision: Some(revision),
+            },
+            changed: prepared.changed,
+            notification: prepared.notification,
+        })
+    }
 }
 #[derive(Serialize)]
 #[serde(transparent)]
@@ -544,6 +646,9 @@ impl Statement for ScheduleMutation {
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<ScheduleCompletion>, StoreError> {
+        if let ScheduleChange::ClearFinished { session_id } = &self.input {
+            return self.execute_clear_finished(connection, session_id.as_deref());
+        }
         let saved = self.read(connection, &self.id)?;
         let (result, mutations) = self.apply(connection, saved)?;
         let (changed, notification, index_revision) = if mutations.is_empty() {
@@ -590,11 +695,17 @@ impl Statement for ScheduleMutation {
 }
 impl Saved {
     pub fn summary(&self) -> ScheduledSummary {
+        let target = self.plan.task.effect.target();
         ScheduledSummary {
             id: self.plan.task.id.clone(),
             revision: self.plan.edit_revision,
             title: self.plan.task.title.clone(),
-            session_id: self.plan.task.effect.target().session_id.clone(),
+            session_id: target.session_id.clone(),
+            session_title: None,
+            workspace_path: target.workspace.path.clone(),
+            schedule: ScheduleSummary::from(&self.plan.task.schedule),
+            timezone: self.plan.timezone.clone(),
+            starts_new_session: matches!(self.plan.task.effect, ScheduledEffect::AgentRun { .. }),
             script: matches!(self.plan.task.schedule, TaskSchedule::Script { .. }),
             approved: self.plan.authorization.is_some(),
             status: self.plan.task.status,
@@ -604,6 +715,11 @@ impl Saved {
                 && (self.plan.authorization.is_some()
                     || matches!(self.plan.task.status, Status::Completed | Status::Expired)),
             next_fire_at: self.plan.task.next_fire_at,
+            last_fire_at: self.plan.task.last_fire_at,
+            last_outcome: self.plan.task.runs.first().map(|run| run.outcome),
+            fire_count: self.plan.task.fire_count,
+            created_at: self.plan.task.created_at,
+            updated_at: self.plan.task.updated_at,
             pending_fire: self.plan.pending.as_ref().map(|fire| fire.id.clone()),
             last_error: self.plan.task.last_error.clone(),
         }
@@ -662,6 +778,202 @@ mod wake_tests {
             ready.next_after(1_001),
             None,
             "do not spin on an already processed deadline"
+        );
+    }
+
+    fn test_target(session_id: &str) -> ScheduledTarget {
+        ScheduledTarget {
+            session_id: session_id.into(),
+            workspace: Workspace {
+                worktree: None,
+                project_id: None,
+                path: "/tmp/maka-test".into(),
+            },
+            permissions: WorkspacePermissions {
+                access: WorkspaceAccess::WorkspaceWrite,
+                request_permissions: false,
+            },
+            boundary_revision: 1,
+            binding: maka_sandbox::workspace::BindingStamp {
+                id: uuid::Uuid::from_u128(1),
+                permission_epoch: 1,
+            },
+        }
+    }
+
+    fn test_plan(id: &str, session_id: &str, discovery: bool, status: Status) -> Plan {
+        let model = ModelSelection {
+            connection_id: "default".into(),
+            model_id: "test".into(),
+            service_tier: None,
+        };
+        let effect = if discovery {
+            ScheduledEffect::Discovery {
+                target: test_target(session_id),
+                model,
+                thinking_level: None,
+                worker_tools: DiscoveryWorkerTools::ReadOnly,
+                selected_tools: None,
+            }
+        } else {
+            ScheduledEffect::Session {
+                delivery: AutomationDelivery::Steering,
+                target: test_target(session_id),
+                model,
+                thinking_level: None,
+            }
+        };
+        let mut plan = Plan::create(
+            id.into(),
+            maka_scheduler::task::Create {
+                title: id.into(),
+                intent_body: "check".into(),
+                schedule: TaskSchedule::Once { run_at: 2_000 },
+                effect,
+                max_fires: None,
+                expires_at: None,
+            },
+            Creator::User,
+            "UTC".into(),
+            1_000,
+        )
+        .unwrap();
+        plan.task.status = status;
+        if matches!(status, Status::Completed | Status::Expired) {
+            plan.task.next_fire_at = None;
+        }
+        plan
+    }
+
+    #[tokio::test]
+    async fn clear_finished_atomically_deletes_only_eligible_terminal_automations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = maka_event_log::root::RootOwner::create(
+            &temp.path().join("root"),
+            &maka_event_log::root::RootNamespaces {
+                ownership: temp.path().join("owners"),
+                control: temp.path().join("control"),
+            },
+        )
+        .unwrap();
+        let store = Arc::new(
+            RootStore::open(Arc::new(root), maka_event_log::ROOT_MIGRATIONS)
+                .await
+                .unwrap(),
+        );
+        let scheduler = Arc::new(Scheduler::new(store.clone(), "clear-test/".into()));
+        let mut catalog = scheduler.load().await.unwrap();
+
+        let active = test_plan("active", "s1", false, Status::Active);
+        let paused = test_plan("paused", "s1", false, Status::Paused);
+        let completed_s1 = test_plan("completed-s1", "s1", false, Status::Completed);
+        let expired_s1 = test_plan("expired-s1", "s1", false, Status::Expired);
+        let completed_s2 = test_plan("completed-s2", "s2", false, Status::Completed);
+        let completed_discovery = test_plan("discovery-done", "s1", true, Status::Completed);
+        let mut pending_done = test_plan("pending-done", "s1", false, Status::Active);
+        pending_done.claim(2_000).unwrap();
+        pending_done.task.status = Status::Completed;
+
+        for plan in [
+            active,
+            paused,
+            completed_s1,
+            expired_s1,
+            completed_s2,
+            completed_discovery,
+            pending_done,
+        ] {
+            let id = plan.task.id.clone();
+            scheduler
+                .commit(&mut catalog, &id, Some(plan), None)
+                .await
+                .unwrap();
+        }
+
+        let run_clear = |session_id: Option<String>| {
+            let store = store.clone();
+            let scheduler = scheduler.clone();
+            async move {
+                let writer = store.data_writer().unwrap();
+                let gate = Arc::new(scheduler.gate.clone().lock_owned().await);
+                writer
+                    .write(ScheduleMutation {
+                        scheduler,
+                        gate,
+                        writer: writer.clone(),
+                        input: ScheduleChange::ClearFinished { session_id },
+                        id: String::new(),
+                        approval: Ok(None),
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Scoped clear for s1 removes only completed-s1 & expired-s1.
+        let first = run_clear(Some("s1".into())).await;
+        assert!(matches!(first, ScheduleResult::Cleared { count: 2, .. }));
+
+        let after_s1 = scheduler.load().await.unwrap();
+        assert!(!after_s1.plans.contains_key("completed-s1"));
+        assert!(!after_s1.plans.contains_key("expired-s1"));
+        assert!(after_s1.plans.contains_key("active"));
+        assert!(after_s1.plans.contains_key("paused"));
+        assert!(after_s1.plans.contains_key("pending-done"));
+        assert!(after_s1.plans.contains_key("discovery-done"));
+        assert!(after_s1.plans.contains_key("completed-s2"));
+
+        // Global clear removes remaining completed-s2.
+        let second = run_clear(None).await;
+        assert!(matches!(second, ScheduleResult::Cleared { count: 1, .. }));
+
+        // Repeating clear is a clean no-op with count 0.
+        let third = run_clear(None).await;
+        assert!(matches!(third, ScheduleResult::Cleared { count: 0, .. }));
+    }
+
+    #[test]
+    fn list_ordering_places_urgent_then_active_then_paused_then_finished() {
+        let mut errored = test_plan("errored", "s1", false, Status::Active);
+        errored.task.last_error = Some("failed".into());
+        errored.task.updated_at = 5_000;
+
+        let mut active_later = test_plan("active-later", "s1", false, Status::Active);
+        active_later.task.next_fire_at = Some(9_000);
+
+        let mut active_sooner = test_plan("active-sooner", "s1", false, Status::Active);
+        active_sooner.task.next_fire_at = Some(3_000);
+
+        let mut paused = test_plan("paused", "s1", false, Status::Paused);
+        paused.task.updated_at = 4_000;
+
+        let mut finished_old = test_plan("finished-old", "s1", false, Status::Completed);
+        finished_old.task.last_fire_at = Some(1_000);
+
+        let mut finished_new = test_plan("finished-new", "s1", false, Status::Expired);
+        finished_new.task.updated_at = 8_000;
+
+        let mut items = [
+            finished_old,
+            paused,
+            active_later,
+            finished_new,
+            active_sooner,
+            errored,
+        ]
+        .map(|plan| Saved { revision: 1, plan });
+        items.sort_by(compare_list_entries);
+        let ordered: Vec<&str> = items.iter().map(|s| s.plan.task.id.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "errored",
+                "active-sooner",
+                "active-later",
+                "paused",
+                "finished-new",
+                "finished-old",
+            ]
         );
     }
 }

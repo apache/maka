@@ -122,6 +122,48 @@ impl Owner {
         .await
     }
 
+    pub(super) async fn test_script_preview(
+        &self,
+        config: &ResolvedConfiguration,
+        ceiling: &Sandbox,
+        source: String,
+        cancellation: CancellationToken,
+    ) -> Result<Schedules, String> {
+        TaskSchedule::Script {
+            source: source.clone(),
+            every_seconds: 60,
+            start_at: 0,
+        }
+        .validate()
+        .map_err(reason)?;
+        let start = Instant::now();
+        let execution = self
+            .check_automation(config, ceiling, source, None, cancellation)
+            .await
+            .map_err(reason)?;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let stdout = diagnostic(&execution.stdout).to_owned();
+        let stderr = diagnostic(&execution.stderr).to_owned();
+        Ok(match execution.result {
+            Ok(outcome) => Schedules::ScriptTest {
+                ok: true,
+                triggered: Some(outcome.triggered),
+                stdout,
+                stderr,
+                error: None,
+                duration_ms,
+            },
+            Err(error) => Schedules::ScriptTest {
+                ok: false,
+                triggered: None,
+                stdout,
+                stderr,
+                error: Some(error),
+                duration_ms,
+            },
+        })
+    }
+
     pub(super) async fn test_script(
         &self,
         config: &ResolvedConfiguration,
