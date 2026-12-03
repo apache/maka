@@ -961,6 +961,27 @@ impl CellChild {
                     result.settlement == ToolSettlement::Returned && !result.is_error
                 })
     }
+    /// The tool gave the cell a result or an error.
+    pub fn returned(&self) -> bool {
+        self.rejected.is_none()
+            && (self
+                .local_result
+                .as_ref()
+                .or(self.provider_result.as_ref())
+                .is_some_and(|result| {
+                    matches!(
+                        result.settlement,
+                        ToolSettlement::Returned | ToolSettlement::Failed
+                    )
+                })
+                || matches!(
+                    self.reply.as_ref().map(|reply| &reply.receipt),
+                    Some(Receipt::Recorded {
+                        outcome: OperationOutcome::Returned { .. },
+                        ..
+                    })
+                ))
+    }
     pub fn physical_cleanup_confirmed(&self) -> bool {
         self.rejected.is_some()
             || self

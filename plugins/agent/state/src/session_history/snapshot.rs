@@ -35,6 +35,8 @@ pub enum ContinuationCapture {
 }
 
 mod archive;
+mod wire;
+pub use wire::read_archive_manifest;
 mod capture;
 pub(crate) mod catalog;
 mod checkpoint;

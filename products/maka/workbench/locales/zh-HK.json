@@ -448,7 +448,6 @@
   "appIcon.label.hazard": "警示色",
   "appIcon.label.forest": "森林",
   "appIcon.help.default": "Maka 的預設標誌",
-  "appIcon.help.mono": "以灰階呈現，讓 Dock 看起來更低調",
   "appIcon.help.sky": "以品牌藍色繪成的幾何 M 字標誌",
   "appIcon.help.cyan": "帶青調的藍色",
   "appIcon.help.ice": "由淺藍漸變至深藍",
@@ -462,7 +461,6 @@
   "appIcon.help.alpine": "晴空下的雪峰",
   "appIcon.help.dusk": "黃昏下的雪峰",
   "appIcon.help.night": "夜幕下的雪峰",
-  "appIcon.help.midnight": "深藍底配明亮標誌，在深色 Dock 上輪廓依然分明",
   "appIcon.help.carbon": "純黑背景，OLED 螢幕上只見標誌",
   "appIcon.help.slate": "冷色石板灰襯托淺灰標誌",
   "appIcon.help.obsidian": "紫黑漸變背景配淡紫色標誌",
@@ -490,5 +488,15 @@
   "appIcon.split": "在深色模式使用另一個圖示",
   "appIcon.importHelp": "請選擇 PNG 或 JPEG 圖片，正方形圖片效果最佳。",
   "appIcon.label.custom": "已匯入的圖示",
-  "appIcon.help.custom": "你匯入的圖片"
+  "appIcon.help.custom": "你匯入的圖片",
+  "Connect your computers, browsers, and phones through a Maka Server so all your sessions stay reachable from one place.": "透過 Maka Server 將你的多部電腦、瀏覽器與手機連成一體，隨時在同一處存取全部工作階段。",
+  "64 hex characters": "64 位十六進制字元",
+  "CA certificate path (optional)": "CA 證書路徑（選填）",
+  "Built-in Maka Server": "內置 Maka Server",
+  "Local network & VPN": "區域網絡與 VPN",
+  "Paste this link into Maka Desktop on another computer, or run the CLI command on a headless server.": "將此連結貼上到另一部電腦的 Maka Desktop 中，或在無介面伺服器上執行下方 CLI 命令。",
+  "Scan this QR code in Maka on iPhone, or copy the link for another device.": "使用 iPhone 版 Maka 掃描此二維碼，或複製連結給其他裝置。",
+  "Custom bind IP, ports, TLS certificates, QUIC, relay token, webhooks, and data directory.": "自訂監聽 IP、連接埠、TLS 證書、QUIC、中繼權杖、Webhook 與資料目錄。",
+  "Comma-separated extra DNS names or IP addresses embedded in the self-signed certificate.": "以逗號分隔的額外 DNS 名稱或 IP 位址，將寫入自簽證書的 SAN。",
+  "Online": "在線"
 }

@@ -38,8 +38,8 @@ fn main() {
     }
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("build output"));
     let crate_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        embed_app_icons(&crate_dir, &output);
+    if let Ok(os @ ("macos" | "windows")) = std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        embed_app_icons(&crate_dir, &output, os);
     }
     let repo = crate_dir
         .parent()
@@ -125,7 +125,7 @@ fn main() {
     }
 }
 
-fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path) {
+fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path, os: &str) {
     let directory = crate_dir.join("assets/app-icons");
     println!("cargo:rerun-if-changed={}", directory.display());
     let mut icons: Vec<_> = std::fs::read_dir(directory)
@@ -146,8 +146,10 @@ fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path) {
                 .save(&thumb)
                 .expect("write app icon preview");
         }
+        // Win32 needs window-sized images, not the full 1024px Dock artwork.
+        let native = if os == "windows" { &thumb } else { &path };
         catalog.push_str(&format!(
-            "({id:?}, include_bytes!({path:?}), include_bytes!({thumb:?})),\n"
+            "({id:?}, include_bytes!({native:?}), include_bytes!({thumb:?})),\n"
         ));
     }
     catalog.push(']');

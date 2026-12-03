@@ -120,7 +120,7 @@ export function FleetView(props: {
         label,
         ttlSecs,
         maxUses: Math.max(1, Math.min(100, Number(maxUses) || 1)),
-        control: role !== 'host' && control,
+        control,
       });
       setIssued(result);
     } catch (cause) {
@@ -153,11 +153,13 @@ export function FleetView(props: {
   const hosts: ServerHostEntry[] = props.directory.hosts;
   const devices: ServerDeviceEntry[] = props.directory.devices;
   const issuedPin = issued?.certSha256 ?? props.whoami.certSha256 ?? null;
+  const hostByRootId = new Map(hosts.map((host) => [host.rootId, host]));
   const issuedLink = issued
     ? buildServerInviteLink({
         serverUrl: issued.serverUrl,
         token: issued.token,
         certSha256: issuedPin,
+        role: issued.role,
       })
     : '';
   const issuedHostCommand = issued
@@ -299,6 +301,11 @@ export function FleetView(props: {
                               {props.tr('Control')}
                             </span>
                           )}
+                          {device.hostRootId && hostByRootId.has(device.hostRootId) && (
+                            <span className="rounded bg-panel px-1.5 py-0.5 text-[11px] text-muted">
+                              {hostByRootId.get(device.hostRootId)!.displayName}
+                            </span>
+                          )}
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted">
                           <span className="font-mono">{shortId(device.peerId)}</span>
@@ -410,17 +417,15 @@ export function FleetView(props: {
               />
             </label>
 
-            {role !== 'host' && (
-              <label className="flex cursor-pointer items-center gap-2 text-[13px] text-secondary">
-                <input
-                  type="checkbox"
-                  checked={control}
-                  onChange={(e) => setControl(e.target.checked)}
-                  className="h-4 w-4 rounded accent-accent"
-                />
-                <span>{props.tr('Allow revoking devices')}</span>
-              </label>
-            )}
+            <label className="flex cursor-pointer items-center gap-2 text-[13px] text-secondary">
+              <input
+                type="checkbox"
+                checked={control}
+                onChange={(e) => setControl(e.target.checked)}
+                className="h-4 w-4 rounded accent-accent"
+              />
+              <span>{props.tr('Allow revoking devices')}</span>
+            </label>
 
             {inviteError && (
               <div role="alert" className="rounded-lg bg-surface px-3 py-2 text-[13px] text-danger">

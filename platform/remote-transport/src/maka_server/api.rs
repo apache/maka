@@ -406,13 +406,25 @@ impl Api {
     async fn join_host_inner(
         &self,
         invite: &str,
-        request: HostJoinRequest,
+        mut request: HostJoinRequest,
         allow_rejoin_revoked: bool,
     ) -> ApiResult<HostJoined> {
         let host_token = Enrollment::Host(&request.root_id)
             .token(&request.peer_id, invite, &request.proof)
             .map_err(|_| Error::Unauthorized)?;
         let member = TokenHash::new(&host_token);
+        let companion = match request.device.take() {
+            Some(dev) => {
+                let dev_token = Enrollment::Device
+                    .token(&dev.peer_id, invite, &dev.proof)
+                    .map_err(|_| Error::Unauthorized)?;
+                let dev_hash = TokenHash::new(&dev_token);
+                Some((dev, dev_hash, dev_token))
+            }
+            None => None,
+        };
+        let dev_token_out = companion.as_ref().map(|(_, _, t)| t.clone());
+        let companion_for_db = companion.map(|(dev, hash, _)| (dev, hash));
         let invite = TokenHash::new(invite);
         let public = self.public.clone();
         let directory = self
@@ -420,20 +432,28 @@ impl Api {
             .transaction(move |db, now| {
                 directory::join_host(
                     db,
-                    request,
-                    invite,
-                    member,
-                    &public.relay_urls,
-                    now,
-                    allow_rejoin_revoked,
+                    directory::HostJoinParams {
+                        request,
+                        invite,
+                        member,
+                        companion: companion_for_db,
+                        relays: &public.relay_urls,
+                        now,
+                        allow_rejoin_revoked,
+                    },
                 )?;
                 directory::snapshot(db, None, now, public.relay_auth_token.clone())
             })
             .await?;
+        let device = dev_token_out.map(|device_token| DeviceJoined {
+            device_token,
+            directory: directory.clone(),
+        });
         Ok(HostJoined {
             host_token,
             directory,
             relay_urls: self.public.relay_urls.clone(),
+            device,
         })
     }
 }
