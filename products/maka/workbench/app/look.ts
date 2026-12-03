@@ -502,6 +502,7 @@ export type LookTokens = {
   raised: string;
   sidebar: string;
   line: string;
+  lineSoft: string;
   pressed: string;
   text: string;
   secondary: string;
@@ -541,7 +542,9 @@ function deriveTokens(colors: LookColors): LookTokens {
   return {
     ...tones,
     sidebar: colors.card ?? below,
-    line: colors.border ?? pressed,
+    // The ink at an opacity, as the default's lines are, unless a border was picked.
+    line: colors.border ?? `${text}${dark ? '1c' : '17'}`,
+    lineSoft: colors.border ? mix(content, colors.border, 0.6) : `${text}${dark ? '12' : '0f'}`,
     pressed,
     text,
     secondary: mix(text, muted, 0.5),

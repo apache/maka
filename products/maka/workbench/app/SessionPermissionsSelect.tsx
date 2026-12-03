@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { radius, textTooltip } from './ui';
+import { PILL, quietFocusStyle, radius, stateLayer, textTooltip } from './ui';
 import { inputAction, Scroll, signal, Text, View } from 'nsh';
 import { Button, Popover } from 'nsh/base';
 import { windowSize } from 'nsh';
@@ -216,7 +216,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
           )}
           style={
             iconOnly()
-              ? { ...composerIconSlot, borderRadius: radius(8) }
+              ? { ...composerIconSlot, borderRadius: radius(PILL) }
               : {
                   ...composerToolbarControlStyle(),
                   maxWidth: '100%',
@@ -226,8 +226,8 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                   gap: 4,
                 }
           }
-          hoverStyle={{ backgroundColor: C.pressed }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
           <If when={access()}>

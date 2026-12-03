@@ -28,7 +28,8 @@ import {
   C,
   captionTextStyle,
   codeTextStyle,
-  isDark,
+  layered,
+  PILL,
   quietFocusStyle,
   radius,
   fontWeights,
@@ -125,7 +126,7 @@ function CodeText(props: {
             </Text>
             <View
               style={[
-                { width: 1, alignSelf: 'stretch', backgroundColor: C.line },
+                { width: 1, alignSelf: 'stretch', backgroundColor: C.lineSoft },
                 { pointerEvents: 'none' },
               ]}
             />
@@ -645,12 +646,12 @@ function Sections(props: {
                       minHeight: 28,
                       paddingHorizontal: 10,
                       paddingVertical: 4,
-                      borderRadius: radius(8),
+                      borderRadius: radius(PILL),
                       backgroundColor: C.cardRaised,
                       marginTop: 8,
                     }}
-                    hoverStyle={isDark() ? { opacity: 0.82 } : { backgroundColor: C.pressed }}
-                    activeStyle={{ opacity: 0.68 }}
+                    hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
+                    activeStyle={{ backgroundColor: layered(C.cardRaised, 'press') }}
                     focusStyle={quietFocusStyle()}
                   >
                     <Text

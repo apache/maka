@@ -37,9 +37,11 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
-  quietActiveStyle,
+  layered,
   quietFocusStyle,
   radius,
+  sheetStyle,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -320,7 +322,7 @@ export function StageLaunchpad(props: {
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={{ backgroundColor: C.cardRaised }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
                 focusStyle={quietFocusStyle()}
               >
                 <Icon name="close" size={12} color={C.muted} />
@@ -340,8 +342,7 @@ export function StageLaunchpad(props: {
           >
             <View
               style={{
-                borderRadius: radius(12),
-                backgroundColor: C.card,
+                ...sheetStyle(12),
                 padding: 4,
                 gap: 2,
               }}
@@ -369,7 +370,7 @@ export function StageLaunchpad(props: {
                     alignItems: 'center',
                     gap: 8,
                   }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
+                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="pullRequest" size={14} color={C.accentText} />
@@ -399,7 +400,7 @@ export function StageLaunchpad(props: {
                       alignItems: 'center',
                       gap: 8,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
+                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon
@@ -436,7 +437,7 @@ export function StageLaunchpad(props: {
                       alignItems: 'center',
                       gap: 8,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
+                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon name="gitBranch" size={14} color={C.secondary} />
@@ -478,7 +479,7 @@ export function StageLaunchpad(props: {
                         alignItems: 'center',
                         gap: 8,
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
+                      hoverStyle={{ backgroundColor: stateLayer('hover') }}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="file" size={14} color={C.muted} />
@@ -526,13 +527,12 @@ export function StageLaunchpad(props: {
                     flexGrow: 1,
                     height: 76,
                     padding: 12,
-                    borderRadius: radius(12),
-                    backgroundColor: C.card,
+                    ...sheetStyle(12),
                     justifyContent: 'space-between',
                     alignItems: 'flex-start',
                   }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
-                  activeStyle={quietActiveStyle()}
+                  hoverStyle={{ backgroundColor: layered(C.sheet, 'hover') }}
+                  activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name={card().icon} size={16} color={C.secondary} />
@@ -570,14 +570,13 @@ export function StageLaunchpad(props: {
                       flexGrow: 1,
                       minHeight: 76,
                       padding: 12,
-                      borderRadius: radius(12),
-                      backgroundColor: C.card,
+                      ...sheetStyle(12),
                       justifyContent: 'space-between',
                       alignItems: 'flex-start',
                       gap: 8,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
-                    activeStyle={quietActiveStyle()}
+                    hoverStyle={{ backgroundColor: layered(C.sheet, 'hover') }}
+                    activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
                     focusStyle={quietFocusStyle()}
                   >
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -616,14 +615,13 @@ export function StageLaunchpad(props: {
                         flexGrow: 1,
                         minHeight: 76,
                         padding: 12,
-                        borderRadius: radius(12),
-                        backgroundColor: C.card,
+                        ...sheetStyle(12),
                         justifyContent: 'space-between',
                         alignItems: 'flex-start',
                         gap: 8,
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
-                      activeStyle={quietActiveStyle()}
+                      hoverStyle={{ backgroundColor: layered(C.sheet, 'hover') }}
+                      activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
                       focusStyle={quietFocusStyle()}
                     >
                       <View

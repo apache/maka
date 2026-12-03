@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { lineWidth, radius, textTooltip } from './ui';
+import { lineWidth, quietFocusStyle, radius, stateLayer, textTooltip } from './ui';
 import { Tooltip } from 'nsh/base';
 import { createText } from './text';
 import { cleanup, inputAction, signal, Text, View, Image } from 'nsh';
@@ -247,8 +247,8 @@ export function ImageThumbnail(props: {
           <Button
             onPress={inputAction(retry, action)}
             style={controlStyle()}
-            hoverStyle={{ backgroundColor: C.raised }}
-            focusStyle={{ backgroundColor: C.pressed }}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
+            focusStyle={quietFocusStyle()}
           >
             <Text style={{ color: C.accentText }}>{tr('Retry image')}</Text>
           </Button>

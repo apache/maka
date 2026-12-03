@@ -6092,7 +6092,7 @@ export function Conversation(props: ConversationProps) {
           flexShrink: 1,
           minHeight: 0,
           borderTopWidth: historyList().length && !props.side ? 1 : 0,
-          borderTopColor: C.line,
+          borderTopColor: C.lineSoft,
         }}
       >
         <List
@@ -6637,9 +6637,9 @@ export function Conversation(props: ConversationProps) {
                   flexShrink: 0,
                   minHeight: 0,
                   borderLeftWidth: trajectorySideBySide() ? 1 : 0,
-                  borderLeftColor: C.line,
+                  borderLeftColor: C.lineSoft,
                   borderTopWidth: trajectorySideBySide() ? 0 : 1,
-                  borderTopColor: C.line,
+                  borderTopColor: C.lineSoft,
                 }}
               >
                 {details}

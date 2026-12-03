@@ -19,6 +19,9 @@
 
 import {
   actionFocusStyle,
+  composerFieldStyle,
+  composerTrayStyle,
+  COMPOSER_TRAY_INSET,
   displayTextStyle,
   fontSizes,
   fontWeights,
@@ -67,6 +70,8 @@ import {
   composerToolbarChevronSize,
   composerToolbarControlStyle,
   composerToolbarIconSize,
+  quietFocusStyle,
+  stateLayer,
 } from '../../../../products/maka/workbench/app/ui';
 import { LoadingIndicator } from '../../../../products/maka/workbench/app/Loading';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
@@ -198,6 +203,8 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     return () => bindings.forEach((unbind) => unbind());
   });
   const hero = () => props.session() === null || props.session()!.empty();
+  // A focused composer darkens its field's ring instead of drawing the accent.
+  const editorFocused = signal(false);
   // On the desktop the card's 8-point inset makes its corners concentric with the 32-point round buttons.
   const cardRadius = () => (platform.idiom === 'terminal' && compact() ? 16 : radius(24));
   // Desktop only: the terminal keeps its start pane as it is.
@@ -394,8 +401,10 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                   gap: platform.idiom === 'terminal' ? 8 : 4,
                 }
           }
-          hoverStyle={{ backgroundColor: platform.idiom === 'terminal' ? C.card : C.pressed }}
-          focusStyle={{ backgroundColor: platform.idiom === 'terminal' ? C.raised : C.pressed }}
+          hoverStyle={{
+            backgroundColor: platform.idiom === 'terminal' ? C.card : stateLayer('hover'),
+          }}
+          focusStyle={quietFocusStyle()}
         >
           <Icon
             name="folder"
@@ -479,7 +488,8 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       hoverStyle={{ backgroundColor: C.actionHover }}
       focusStyle={actionFocusStyle()}
       activeStyle={{ backgroundColor: C.action }}
-      disabledStyle={{ backgroundColor: C.pressed }}
+      // Disabled, Send drops to the hover layer rather than fading its ink.
+      disabledStyle={{ backgroundColor: stateLayer('hover') }}
     >
       <If
         when={stopPrimary() ? props.session()!.stopping() : confirming()}
@@ -487,7 +497,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           <Icon
             name={stopPrimary() ? 'stop' : continuationSource() !== null ? 'play' : 'send'}
             size={composerToolbarIconSize}
-            color={primaryDisabled() ? C.muted : C.onAction}
+            color={primaryDisabled() && platform.idiom === 'terminal' ? C.muted : C.onAction}
           />
         }
       >
@@ -609,7 +619,11 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           style={{
             flexShrink: 0,
             gap: compact() ? 8 : noConnections() ? 12 : 16,
-            paddingBottom: noConnections() ? (compact() ? 16 : 24) : 12,
+            // The tray's band counts toward the space under the hero, so the field sits where
+            // it would without one.
+            paddingBottom:
+              (noConnections() ? (compact() ? 16 : 24) : 12) -
+              (platform.idiom === 'terminal' ? 0 : COMPOSER_TRAY_INSET),
             ...(platform.idiom === 'terminal'
               ? {}
               : {
@@ -674,8 +688,8 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                   alignItems: 'center',
                   gap: 8,
                 }}
-                hoverStyle={{ backgroundColor: C.card }}
-                focusStyle={{ backgroundColor: C.raised }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                focusStyle={quietFocusStyle()}
               >
                 <Text style={{ color: C.muted, fontSize: fontSizes.secondary }}>
                   {tr('Connections & models')}
@@ -726,7 +740,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         </View>
       </If>
       {props.request}
-      <View style={{ flexShrink: 0 }}>
+      <View style={{ flexShrink: 0, ...composerTrayStyle(24) }}>
         <If when={props.session() === null && shelfStatuses().length > 0}>
           <ComposerShelf inset={24}>
             <Each of={shelfStatuses()} key="index">
@@ -770,15 +784,11 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           accessibilityLabel={tr('Conversation composer')}
           style={{
             flexShrink: 0,
-            backgroundColor: platform.idiom === 'terminal' ? C.raised : C.card,
+            ...(platform.idiom === 'terminal'
+              ? { backgroundColor: C.raised, borderWidth: lineWidth(), borderColor: C.line }
+              : composerFieldStyle(editorFocused())),
             borderRadius: cardRadius(),
-            borderWidth: lineWidth(),
-            ...raisedShadow(),
-            borderColor: fileDragging()
-              ? C.accent
-              : platform.idiom === 'terminal'
-                ? C.line
-                : C.card,
+            ...(fileDragging() ? { borderColor: C.accent } : {}),
             ...(platform.idiom === 'terminal'
               ? {
                   paddingHorizontal: 16,
@@ -1007,20 +1017,16 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                         onFileDragLeave={
                           owner || local ? () => draggingOverEditor.set(false) : undefined
                         }
-                        onFocus={
-                          owner
-                            ? () => completion.pasteFocus(owner)
-                            : local
-                              ? () => paste?.focus(local)
-                              : undefined
-                        }
-                        onBlur={
-                          owner
-                            ? () => completion.pasteBlur(owner)
-                            : local
-                              ? () => paste?.blur(local)
-                              : undefined
-                        }
+                        onFocus={() => {
+                          editorFocused.set(true);
+                          if (owner) completion.pasteFocus(owner);
+                          else if (local) paste?.focus(local);
+                        }}
+                        onBlur={() => {
+                          editorFocused.set(false);
+                          if (owner) completion.pasteBlur(owner);
+                          else if (local) paste?.blur(local);
+                        }}
                         onSelectionChange={(event) => {
                           selection.set({ ...event });
                           const target = owner ?? local;
@@ -1146,9 +1152,9 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                     ...composerIconSlot,
                     borderRadius: composerIconSlot.height / 2,
                   }}
-                  hoverStyle={{ backgroundColor: C.pressed }}
-                  focusStyle={{ backgroundColor: C.pressed }}
-                  activeStyle={{ backgroundColor: C.surface }}
+                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                  focusStyle={quietFocusStyle()}
+                  activeStyle={{ backgroundColor: stateLayer('press') }}
                 >
                   <Icon name="plus" size={composerToolbarIconSize} color={C.secondary} />
                 </Button>
@@ -1272,8 +1278,8 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                       ...composerIconSlot,
                       borderRadius: composerIconSlot.height / 2,
                     }}
-                    hoverStyle={{ backgroundColor: C.pressed }}
-                    focusStyle={{ backgroundColor: C.pressed }}
+                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                    focusStyle={quietFocusStyle()}
                   >
                     <Icon name="mic" size={composerToolbarIconSize} color={C.secondary} />
                   </Button>

@@ -57,16 +57,20 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
-  controlFocusStyle,
   controlStyle,
   floatingStyle,
   Header,
   inputTextStyle,
+  layered,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
+  PILL,
+  quietFocusStyle,
   radius,
+  selectedRowStyle,
   SidebarTitleRow,
+  stateLayer,
   type BrowserHeader,
   fontWeights,
   fontSizes,
@@ -593,8 +597,8 @@ export function createRoomWorkspace(options: {
             padding: 10,
             borderRadius: radius(10),
           }}
-          hoverStyle={{ backgroundColor: C.surface }}
-          focusStyle={controlFocusStyle()}
+          hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+          focusStyle={quietFocusStyle()}
         >
           <Icon name="plus" color={C.secondary} />
           <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('New room')}</Text>
@@ -639,10 +643,10 @@ export function createRoomWorkspace(options: {
               gap: 6,
               paddingHorizontal: 8,
               paddingVertical: 5,
-              borderRadius: radius(8),
+              borderRadius: radius(PILL),
               backgroundColor: C.surface,
             }}
-            hoverStyle={{ backgroundColor: C.raised }}
+            hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
           >
             <Icon name="back" size={12} color={C.secondary} />
             <Text style={{ ...captionTextStyle, color: C.secondary }}>
@@ -678,10 +682,15 @@ export function createRoomWorkspace(options: {
                       paddingHorizontal: 10,
                       paddingVertical: 8,
                       borderRadius: radius(10),
-                      backgroundColor: selected() === session().id ? C.surface : 'transparent',
+                      backgroundColor: 'transparent',
+                      ...(selected() === session().id ? selectedRowStyle() : {}),
                     }}
-                    hoverStyle={{ backgroundColor: C.surface }}
-                    focusStyle={controlFocusStyle()}
+                    hoverStyle={{
+                      backgroundColor: stateLayer(
+                        selected() === session().id ? 'selected' : 'quiet',
+                      ),
+                    }}
+                    focusStyle={quietFocusStyle()}
                   >
                     <SidebarRoomGlyph
                       members={roomMembersMap().get(session().id) ?? []}
@@ -748,8 +757,8 @@ export function createRoomWorkspace(options: {
                 marginTop: 6,
                 borderRadius: radius(8),
               }}
-              hoverStyle={{ backgroundColor: C.surface }}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+              focusStyle={quietFocusStyle()}
             >
               <Icon name="archive" size={13} color={C.muted} />
               <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Archived rooms')}</Text>
@@ -771,8 +780,8 @@ export function createRoomWorkspace(options: {
               padding: 10,
               borderRadius: radius(10),
             }}
-            hoverStyle={{ backgroundColor: C.surface }}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+            focusStyle={quietFocusStyle()}
           >
             <Icon name="settings" color={C.secondary} />
             <Text style={{ ...bodyTextStyle, color: C.secondary }}>{tr('Settings')}</Text>
@@ -794,7 +803,7 @@ export function createRoomWorkspace(options: {
               accessibilityLabel={tr('New room')}
               onPress={newRoom}
               style={{ ...controlStyle(), paddingHorizontal: 16, backgroundColor: C.surface }}
-              hoverStyle={{ backgroundColor: C.raised }}
+              hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
             >
               <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('New room')}</Text>
             </Button>
@@ -879,7 +888,7 @@ export function createRoomWorkspace(options: {
                 accessibilityLabel={tr('Change workspace')}
                 onPress={() => choosingWorkspace.set(true)}
                 style={controlStyle()}
-                hoverStyle={{ backgroundColor: C.surface }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
               >
                 <Text style={{ ...captionTextStyle, color: C.accentText }}>
                   {createWorkspace() ? tr('Change workspace') : tr('Choose workspace')}
@@ -1687,7 +1696,7 @@ export function RoomTimeline(props: {
                 disabled={loadingEarlier()}
                 onPress={() => void earlier()}
                 style={{ ...controlStyle(), alignSelf: 'center', marginBottom: 12 }}
-                hoverStyle={{ backgroundColor: C.surface }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
               >
                 <Text style={{ ...captionTextStyle, color: C.secondary }}>
                   {tr('Earlier messages')}
@@ -1768,7 +1777,7 @@ export function RoomTimeline(props: {
                 disabled={loadingNewer()}
                 onPress={() => void newer()}
                 style={{ ...controlStyle(), alignSelf: 'center', marginTop: 12 }}
-                hoverStyle={{ backgroundColor: C.surface }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
               >
                 <Text style={{ ...captionTextStyle, color: C.secondary }}>
                   {tr('Newer messages')}
@@ -1792,7 +1801,7 @@ export function RoomTimeline(props: {
               minWidth: 34,
               height: 34,
               paddingHorizontal: unseenCount() > 0 ? 10 : 0,
-              borderRadius: 17,
+              borderRadius: radius(PILL),
               backgroundColor: C.floating,
               borderWidth: lineWidth(),
               borderColor: C.line,
@@ -1801,8 +1810,8 @@ export function RoomTimeline(props: {
               justifyContent: 'center',
               gap: 4,
             }}
-            hoverStyle={{ backgroundColor: C.raised }}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={{ backgroundColor: layered(C.floating, 'hover') }}
+            focusStyle={quietFocusStyle()}
           >
             <Icon name="latest" size={14} color={unseenCount() > 0 ? C.accentText : C.secondary} />
             <If when={unseenCount() > 0}>

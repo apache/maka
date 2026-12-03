@@ -23,10 +23,7 @@ import type { AgentWorkspaceSelection } from '../../../../packages/plugin-sdk/sr
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import {
-  recentRoleSlugs,
-  type RoleSummary,
-} from './roleSettingsState';
+import { recentRoleSlugs, type RoleSummary } from './roleSettingsState';
 import { useToolbarCompact } from './composerToolbar';
 import {
   C,
@@ -42,6 +39,8 @@ import {
   menuSeparatorStyle,
   radius,
   textTooltip,
+  stateLayer,
+  quietFocusStyle,
 } from './ui';
 
 function roleReason(role: RoleSummary): string | null {
@@ -252,8 +251,8 @@ export function RoleSelect(props: {
             gap: 5,
             maxWidth: 180,
           }}
-          hoverStyle={{ backgroundColor: C.pressed }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
           <Icon name="bot" size={14} color={current() ? C.accentText : C.muted} />
@@ -297,7 +296,14 @@ export function RoleSelect(props: {
               </If>
 
               <If when={recentRoles().length > 0}>
-                <Text style={{ ...menuDetailTextStyle, color: C.muted, paddingHorizontal: 8, paddingTop: 4 }}>
+                <Text
+                  style={{
+                    ...menuDetailTextStyle,
+                    color: C.muted,
+                    paddingHorizontal: 8,
+                    paddingTop: 4,
+                  }}
+                >
                   {tr('Recently used')}
                 </Text>
                 <Each of={recentRoles()} key={(r) => `recent:${r.location}:${r.slug}`}>
@@ -352,11 +358,10 @@ export function RoleSelect(props: {
               borderBottomRightRadius: radius(10),
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.text }}>
-              {previewRole()!.name}
-            </Text>
+            <Text style={{ ...captionTextStyle, color: C.text }}>{previewRole()!.name}</Text>
             <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-              @{previewRole()!.slug} · {previewRole()!.scope === 'project' ? tr('Project') : tr('Personal')}
+              @{previewRole()!.slug} ·{' '}
+              {previewRole()!.scope === 'project' ? tr('Project') : tr('Personal')}
             </Text>
             <If when={!!previewRole()!.description}>
               <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>

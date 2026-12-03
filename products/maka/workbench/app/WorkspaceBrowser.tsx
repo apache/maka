@@ -62,8 +62,13 @@ import {
   controlFocusStyle,
   controlDisabledStyle,
   floatingStyle,
-  isDark,
+  ink,
+  PILL,
   quietFocusStyle,
+  layered,
+  raisedControlStyle,
+  selectedRowStyle,
+  stateLayer,
 } from './ui';
 import { Icon } from './Icon';
 import type { Browsing, BrowserProject, BrowserScope, BrowserWorkspace } from './browsing';
@@ -215,10 +220,6 @@ function ConversationSortSwitch(props: {
   value: SidebarSortMode;
   onChange: (mode: SidebarSortMode) => void;
 }) {
-  const trackBg = () => (isDark() ? C.surface : C.raised);
-  const hoverBg = () => (isDark() ? C.raised : C.surface);
-  const selectedBg = () => (isDark() ? C.pressed : C.background);
-  const activeBg = () => (isDark() ? C.raised : C.pressed);
   const options = (): readonly { value: SidebarSortMode; label: string }[] => [
     { value: 'project', label: tr('Group conversations by project') },
     { value: 'time', label: tr('Group conversations by time') },
@@ -234,14 +235,14 @@ function ConversationSortSwitch(props: {
         minHeight: 24,
         padding: 2,
         gap: 2,
-        borderRadius: radius(8),
-        backgroundColor: trackBg(),
+        borderRadius: radius(PILL),
+        backgroundColor: ink(0.055),
       }}
       indicatorStyle={{
         top: 2,
         bottom: 2,
-        borderRadius: radius(6),
-        backgroundColor: selectedBg(),
+        ...raisedControlStyle(),
+        borderRadius: radius(PILL),
       }}
     >
       <Each of={options()} key={(option) => option.value}>
@@ -256,7 +257,7 @@ function ConversationSortSwitch(props: {
                 // 2pt track inset + 6pt tab padding aligns the trailing label on the sidebar's 8pt spine.
                 paddingHorizontal: 6,
                 paddingVertical: 2,
-                borderRadius: radius(6),
+                borderRadius: radius(PILL),
                 flexShrink: 0,
                 justifyContent: 'center',
                 alignItems: 'center',
@@ -264,9 +265,9 @@ function ConversationSortSwitch(props: {
                 transitionDuration: reduceMotion() ? 0 : 120,
                 transitionTimingFunction: 'ease-out',
               }}
-              hoverStyle={{ backgroundColor: selected() ? 'transparent' : hoverBg() }}
+              hoverStyle={{ backgroundColor: selected() ? 'transparent' : stateLayer('hover') }}
               activeStyle={{
-                backgroundColor: selected() ? 'transparent' : activeBg(),
+                backgroundColor: selected() ? 'transparent' : stateLayer('press'),
                 opacity: 0.72,
               }}
               focusVisibleStyle={quietFocusStyle()}
@@ -832,17 +833,25 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           disabled={props.switching()}
           onPress={inputAction(props.newConversation, props.selected())}
           style={{
-            backgroundColor: platform.idiom === 'terminal' ? C.raised : 'transparent',
+            // On the desktop a raised control a step out of the sidebar; its ring is drawn, so
+            // its icon stays on the rows' lane.
+            ...raisedControlStyle(),
+            borderRadius: radius(8),
+            paddingHorizontal: 8,
             height: navigationRowHeight(),
             flexDirection: 'row',
             gap: 8,
-            paddingHorizontal: 8,
             paddingVertical: 8,
             alignItems: 'center',
-            borderRadius: radius(8),
           }}
-          hoverStyle={{ backgroundColor: C.raised }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          hoverStyle={
+            platform.idiom === 'terminal'
+              ? { backgroundColor: C.pressed }
+              : { backgroundColor: layered(C.sheet, 'quiet') }
+          }
+          focusStyle={
+            platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
+          }
           disabledStyle={controlDisabledStyle}
         >
           <Icon name="squarePen" color={navIcon()} />
@@ -889,11 +898,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             borderRadius: radius(8),
           }}
           hoverStyle={
-            platform.idiom === 'terminal' ? controlHoverStyle() : { backgroundColor: C.raised }
+            platform.idiom === 'terminal'
+              ? controlHoverStyle()
+              : { backgroundColor: stateLayer('quiet') }
           }
-          focusStyle={
-            platform.idiom === 'terminal' ? controlFocusStyle() : { backgroundColor: C.pressed }
-          }
+          focusStyle={platform.idiom === 'terminal' ? controlFocusStyle() : quietFocusStyle()}
         >
           <Icon name="search" color={navIcon()} />
           <If
@@ -928,11 +937,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               props.selected(),
             )}
             style={{
-              backgroundColor: botSelected()
-                ? platform.idiom === 'terminal'
-                  ? C.line
-                  : C.raised
-                : 'transparent',
+              ...(!botSelected()
+                ? { backgroundColor: 'transparent' }
+                : platform.idiom === 'terminal'
+                  ? { backgroundColor: C.line }
+                  : selectedRowStyle()),
               height: navigationRowHeight(),
               flexDirection: 'row',
               gap: 8,
@@ -941,8 +950,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               alignItems: 'center',
               borderRadius: radius(8),
             }}
-            hoverStyle={{ backgroundColor: C.raised }}
-            focusStyle={{ backgroundColor: C.pressed }}
+            hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+            focusStyle={
+              platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
+            }
             disabledStyle={controlDisabledStyle}
           >
             <Icon name="bot" color={navIcon()} />
@@ -971,13 +982,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     gap: 8,
                     paddingHorizontal: 8,
                     borderRadius: radius(8),
-                    backgroundColor:
-                      !automationsSelected() && props.selected() === worker().id
-                        ? C.raised
-                        : 'transparent',
+                    ...(!automationsSelected() && props.selected() === worker().id
+                      ? selectedRowStyle()
+                      : { backgroundColor: 'transparent' }),
                   }}
-                  hoverStyle={{ backgroundColor: C.raised }}
-                  focusStyle={{ backgroundColor: C.raised }}
+                  hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                  focusStyle={quietFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Text
@@ -1016,8 +1026,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   paddingHorizontal: 8,
                   borderRadius: radius(8),
                 }}
-                hoverStyle={{ backgroundColor: C.raised }}
-                focusStyle={{ backgroundColor: C.raised }}
+                hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                focusStyle={quietFocusStyle()}
               >
                 <Text style={{ ...captionTextStyle, color: C.muted }}>
                   {tr('workspace.more_count', { count: moreBotWorkers() })}
@@ -1033,11 +1043,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             disabled={props.connectionLost()}
             onPress={() => props.openAutomations?.()}
             style={{
-              backgroundColor: automationsSelected()
-                ? platform.idiom === 'terminal'
-                  ? C.line
-                  : C.raised
-                : 'transparent',
+              ...(!automationsSelected()
+                ? { backgroundColor: 'transparent' }
+                : platform.idiom === 'terminal'
+                  ? { backgroundColor: C.line }
+                  : selectedRowStyle()),
               height: navigationRowHeight(),
               flexDirection: 'row',
               gap: 8,
@@ -1046,8 +1056,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               alignItems: 'center',
               borderRadius: radius(8),
             }}
-            hoverStyle={{ backgroundColor: C.raised }}
-            focusStyle={{ backgroundColor: C.pressed }}
+            hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+            focusStyle={
+              platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
+            }
             disabledStyle={controlDisabledStyle}
           >
             <Icon name="activity" color={navIcon()} />
@@ -1070,8 +1082,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               height: navigationRowHeight(),
               borderRadius: radius(8),
             }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+            focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
             <Icon name="rooms" color={navIcon()} />
@@ -1094,8 +1106,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               height: navigationRowHeight(),
               borderRadius: radius(8),
             }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+            focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
             <Icon name="globe" color={navIcon()} />
@@ -1158,9 +1170,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   height: navigationRowHeight(),
                   borderRadius: radius(8),
                 }}
-                selectedStyle={{ backgroundColor: C.raised }}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                selectedStyle={{ backgroundColor: stateLayer('selected') }}
+                hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                focusStyle={quietFocusStyle()}
               >
                 <Icon name="mosaic" color={C.muted} />
                 <Text style={{ color: C.muted, flex: 1, fontSize: fontSizes.body }}>
@@ -1195,8 +1207,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       paddingHorizontal: 8,
                       borderRadius: radius(8),
                     }}
-                    hoverStyle={{ backgroundColor: C.floatingRaised }}
-                    focusStyle={{ backgroundColor: C.floatingRaised }}
+                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                    focusStyle={{ backgroundColor: stateLayer('hover') }}
                     disabledStyle={controlDisabledStyle}
                   >
                     <Icon name={item().icon} color={C.muted} />
@@ -1232,8 +1244,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         ? C.onAccent
                         : C.secondary,
                     }}
-                    hoverStyle={{ backgroundColor: C.floatingRaised }}
-                    focusStyle={{ backgroundColor: C.floatingRaised }}
+                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                    focusStyle={{ backgroundColor: stateLayer('hover') }}
                   />
                 </View>
               )}
@@ -1322,15 +1334,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             gap: 8,
             paddingHorizontal: 8,
           }}
-          hoverStyle={controlHoverStyle()}
-          focusStyle={controlFocusStyle()}
+          hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+          focusStyle={quietFocusStyle()}
         >
           <Icon name="back" color={C.secondary} />
           <Text style={{ color: C.text, fontWeight: fontWeights.medium }}>{tr('Archived')}</Text>
         </Button>
       </If>
       <If when={platform.idiom !== 'terminal'}>
-        <View style={{ height: 1, backgroundColor: C.line, marginHorizontal: -sidebarPadding }} />
+        <View
+          style={{ height: 1, backgroundColor: C.lineSoft, marginHorizontal: -sidebarPadding }}
+        />
       </If>
       <If
         when={
@@ -1400,8 +1414,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 paddingHorizontal: 8,
                 borderRadius: radius(8),
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+              focusStyle={quietFocusStyle()}
             >
               <Text style={{ ...captionTextStyle, color: C.muted }}>
                 {tr('Load older conversations')}
@@ -1440,8 +1454,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           paddingHorizontal: 8,
                           borderRadius: 0,
                         }}
-                        hoverStyle={controlHoverStyle()}
-                        focusStyle={controlFocusStyle()}
+                        hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                        focusStyle={quietFocusStyle()}
                         disabledStyle={controlDisabledStyle}
                       >
                         <Icon name="plus" color={C.accent} />
@@ -1474,8 +1488,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         justifyContent: 'center',
                         borderRadius: radius(8),
                       }}
-                      hoverStyle={controlHoverStyle()}
-                      focusStyle={controlFocusStyle()}
+                      hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                      focusStyle={quietFocusStyle()}
                     >
                       <Text style={[{ color: C.text }, { numberOfLines: 1 }]}>
                         {scope()?.title}
@@ -1544,8 +1558,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         justifyContent: 'center',
                         borderRadius: radius(8),
                       }}
-                      hoverStyle={controlHoverStyle()}
-                      activeStyle={{ backgroundColor: C.line }}
+                      hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                      activeStyle={{ backgroundColor: stateLayer('press') }}
                       focusStyle={quietFocusStyle()}
                       disabledStyle={controlDisabledStyle}
                     >
@@ -1596,8 +1610,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         paddingRight: 8,
                         borderRadius: radius(8),
                       }}
-                      hoverStyle={controlHoverStyle()}
-                      focusStyle={controlFocusStyle()}
+                      hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                      focusStyle={quietFocusStyle()}
                     >
                       <Text style={{ ...captionTextStyle, color: C.muted }}>
                         {open()
@@ -1703,8 +1717,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         paddingHorizontal: 8,
                         borderRadius: radius(8),
                       }}
-                      hoverStyle={controlHoverStyle()}
-                      focusStyle={controlFocusStyle()}
+                      hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                      focusStyle={quietFocusStyle()}
                     >
                       <If when={projectRow()}>
                         <Icon name="folderOpen" size={16} color={C.muted} />
@@ -1753,8 +1767,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           justifyContent: 'center',
                           borderRadius: radius(8),
                         }}
-                        hoverStyle={controlHoverStyle()}
-                        focusStyle={controlFocusStyle()}
+                        hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                        focusStyle={quietFocusStyle()}
                         disabledStyle={controlDisabledStyle}
                       >
                         <Icon name="squarePen" color={C.muted} />
@@ -1959,12 +1973,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             borderRadius: radius(8),
                             ...(platform.idiom === 'terminal'
                               ? {}
-                              : {
-                                  backgroundColor:
-                                    current() || props.beside?.().includes(key()) || hovered()
-                                      ? C.raised
-                                      : 'transparent',
-                                }),
+                              : current()
+                                ? selectedRowStyle()
+                                : {
+                                    backgroundColor: props.beside?.().includes(key())
+                                      ? stateLayer('selected')
+                                      : hovered()
+                                        ? stateLayer('quiet')
+                                        : 'transparent',
+                                  }),
                           }}
                         >
                           <Button
@@ -2010,7 +2027,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             hoverStyle={
                               platform.idiom === 'terminal' ? { backgroundColor: C.line } : {}
                             }
-                            focusStyle={{ backgroundColor: C.raised }}
+                            focusStyle={quietFocusStyle()}
                           >
                             <View
                               style={[
@@ -2186,7 +2203,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   borderRadius: radius(8),
                                   opacity: actionsShown() ? 1 : 0,
                                 }}
-                                hoverStyle={controlHoverStyle()}
+                                hoverStyle={{ backgroundColor: stateLayer('quiet') }}
                                 // Closing the menu returns focus here, and a click elsewhere
                                 // keeps it, so the desktop shows focus as the icon alone.
                                 focusStyle={
@@ -2244,8 +2261,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             gap: 8,
             paddingHorizontal: 8,
           }}
-          hoverStyle={{ backgroundColor: C.raised }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+          focusStyle={
+            platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
+          }
         >
           <Icon name="settings" color={navIcon()} />
           <Text style={{ color: C.secondary }}>{tr('Settings')}</Text>
@@ -2264,9 +2283,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               browser.filter() === 'archived' ? 'all' : 'archived',
             )}
             style={{ ...controlStyle(), width: 32, alignItems: 'center', justifyContent: 'center' }}
-            selectedStyle={{ backgroundColor: C.raised }}
-            hoverStyle={{ backgroundColor: C.raised }}
-            focusStyle={{ backgroundColor: C.pressed }}
+            selectedStyle={{ backgroundColor: stateLayer('selected') }}
+            hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+            focusStyle={quietFocusStyle()}
           >
             <Icon name="archive" color={navIcon()} />
           </Button>

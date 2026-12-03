@@ -73,9 +73,13 @@ import {
   controlStyle,
   floatingStyle,
   inputTextStyle,
+  layered,
   lineWidth,
+  PILL,
   radius,
-  raisedShadow,
+  stateLayer,
+  composerFieldStyle,
+  composerTrayStyle,
   fontSizes,
   fontWeights,
 } from './ui';
@@ -797,7 +801,7 @@ export function RoomComposer(props: {
                 paddingHorizontal: 8,
                 paddingVertical: 4,
                 borderBottomWidth: 1,
-                borderBottomColor: C.line,
+                borderBottomColor: C.lineSoft,
                 marginBottom: 4,
               }}
             >
@@ -907,9 +911,10 @@ export function RoomComposer(props: {
                           paddingHorizontal: 10,
                           paddingVertical: 8,
                           borderRadius: radius(8),
-                          backgroundColor: index() === choice() ? C.surface : 'transparent',
+                          backgroundColor:
+                            index() === choice() ? stateLayer('hover') : 'transparent',
                         }}
-                        hoverStyle={{ backgroundColor: C.surface }}
+                        hoverStyle={{ backgroundColor: stateLayer('hover') }}
                         focusStyle={controlFocusStyle()}
                       >
                         <If
@@ -1044,7 +1049,7 @@ export function RoomComposer(props: {
         </Overlay>
       </If>
 
-      <View style={{ flexShrink: 0 }}>
+      <View style={{ flexShrink: 0, ...composerTrayStyle(20) }}>
         <If when={hasFailure() || hasAttachmentWarning() || hasWaiting()}>
           <ComposerShelf inset={20}>
             <If when={hasFailure()}>
@@ -1099,11 +1104,10 @@ export function RoomComposer(props: {
         <View
           ref={(node) => composerCard.set(node)}
           style={{
-            backgroundColor: C.card,
+            ...composerFieldStyle(),
             borderRadius: radius(20),
             padding: 16,
             gap: 12,
-            ...raisedShadow(),
           }}
         >
           <If when={replyTo() !== null}>
@@ -1133,7 +1137,7 @@ export function RoomComposer(props: {
                   changed();
                 }}
                 style={controlStyle()}
-                hoverStyle={{ backgroundColor: C.surface }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
               >
                 <Icon name="close" color={C.muted} />
               </Button>
@@ -1164,10 +1168,10 @@ export function RoomComposer(props: {
                       gap: 4,
                       paddingHorizontal: 8,
                       paddingVertical: 4,
-                      borderRadius: radius(8),
+                      borderRadius: radius(PILL),
                       backgroundColor: C.surface,
                     }}
-                    hoverStyle={{ backgroundColor: C.raised }}
+                    hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
                     focusStyle={controlFocusStyle()}
                   >
                     <View
@@ -1233,7 +1237,7 @@ export function RoomComposer(props: {
               }
               disabled={!ready() || busy() || pending() !== null}
               style={controlStyle()}
-              hoverStyle={{ backgroundColor: C.surface }}
+              hoverStyle={{ backgroundColor: stateLayer('hover') }}
               focusStyle={controlFocusStyle()}
             >
               <Icon name="plus" color={C.secondary} />
@@ -1243,7 +1247,7 @@ export function RoomComposer(props: {
               onPress={openPicker}
               disabled={!ready() || busy() || pending() !== null}
               style={controlStyle()}
-              hoverStyle={{ backgroundColor: C.surface }}
+              hoverStyle={{ backgroundColor: stateLayer('hover') }}
               focusStyle={controlFocusStyle()}
             >
               <Text style={{ ...bodyTextStyle, color: choosing() ? C.accentText : C.secondary }}>
@@ -1263,12 +1267,15 @@ export function RoomComposer(props: {
                   gap: 4,
                   paddingHorizontal: 10,
                   paddingVertical: 5,
-                  borderRadius: radius(10),
+                  borderRadius: radius(PILL),
                   backgroundColor: delivery() === 'queue' ? C.surface : 'transparent',
                   borderWidth: lineWidth(),
                   borderColor: delivery() === 'queue' ? C.accent : C.line,
                 }}
-                hoverStyle={{ backgroundColor: C.surface }}
+                hoverStyle={{
+                  backgroundColor:
+                    delivery() === 'queue' ? layered(C.surface, 'hover') : stateLayer('hover'),
+                }}
                 focusStyle={controlFocusStyle()}
               >
                 <Icon
@@ -1302,7 +1309,7 @@ export function RoomComposer(props: {
                 alignItems: 'center',
                 justifyContent: 'center',
                 borderRadius: 17,
-                backgroundColor: canSend() ? C.action : C.surface,
+                backgroundColor: canSend() ? C.action : stateLayer('hover'),
               }}
               activeStyle={motionEnabled() ? { transform: [{ scale: 0.92 }] } : undefined}
               focusStyle={actionFocusStyle()}

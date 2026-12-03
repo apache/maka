@@ -44,6 +44,8 @@ import {
   floatingStyle,
   menuRowHoverStyle,
   menuRowStyle,
+  quietFocusStyle,
+  stateLayer,
 } from './ui';
 
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
@@ -406,8 +408,8 @@ export function BotWaiting(props: {
         <Button
           accessibilityLabel={toggleLabel()}
           style={{ alignSelf: 'flex-start' }}
-          hoverStyle={{ backgroundColor: C.raised }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          focusStyle={quietFocusStyle()}
           onPress={() => expanded.set(!expanded())}
         >
           <Text style={{ ...captionTextStyle, color: C.secondary }}>{toggleLabel()}</Text>

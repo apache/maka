@@ -74,7 +74,8 @@ import {
   disclosureContentInset,
   disclosureTitleStyle,
   IconButton,
-  radius,
+  lineWidth,
+  sheetStyle,
   textTooltip,
 } from './ui';
 import { LoadingIndicator, ShimmerText } from './Loading';
@@ -97,14 +98,14 @@ const cardPadding = {
   bottom: 12,
   left: disclosureContentInset(0) + cardOutset,
 };
+/** A sheet; its padding gives back the line's width so the text stays on its lane. */
 const cardStyle = () => ({
-  backgroundColor: C.card,
-  borderRadius: radius(12),
+  ...sheetStyle(12),
   marginHorizontal: -cardOutset,
-  paddingTop: cardPadding.top,
-  paddingRight: cardPadding.right,
-  paddingBottom: cardPadding.bottom,
-  paddingLeft: cardPadding.left,
+  paddingTop: cardPadding.top - lineWidth(),
+  paddingRight: cardPadding.right - lineWidth(),
+  paddingBottom: cardPadding.bottom - lineWidth(),
+  paddingLeft: cardPadding.left - lineWidth(),
 });
 
 type StatusKind =

@@ -82,6 +82,8 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  selectedRowStyle,
+  stateLayer,
   textTooltip,
   fontWeights,
   fontSizes,
@@ -294,7 +296,7 @@ export function ModelSettings(props: {
                   cleanup(() => resultNodes.delete(key));
                 }}
                 selected={activeResult() === row()}
-                selectedStyle={{ backgroundColor: C.raised }}
+                selectedStyle={{ backgroundColor: stateLayer('selected') }}
                 onPress={() => jump(row())}
                 style={{ padding: 6 }}
               >
@@ -472,10 +474,16 @@ export function ModelSettings(props: {
             gap: 8,
             ...(terminal
               ? { minHeight: 16, paddingHorizontal: 8, paddingVertical: 0, borderRadius: 0 }
-              : { paddingHorizontal: rail() ? 8 : 12, paddingVertical: 6 }),
+              : {
+                  paddingHorizontal: rail() ? 8 : 12,
+                  paddingVertical: 6,
+                  borderRadius: radius(8),
+                }),
           }}
-          selectedStyle={{ backgroundColor: C.raised }}
-          hoverStyle={controlHoverStyle()}
+          selectedStyle={selectedRowStyle()}
+          hoverStyle={{
+            backgroundColor: stateLayer(contributed()?.key === item().key ? 'selected' : 'quiet'),
+          }}
           activeStyle={quietActiveStyle()}
           focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}

@@ -44,10 +44,12 @@ import { tr } from './locale';
 import {
   C,
   captionTextStyle,
-  controlFocusStyle,
   controlHoverStyle,
   defaultColors,
   isDark,
+  PILL,
+  quietFocusStyle,
+  radius,
   textTooltip,
 } from './ui';
 
@@ -229,7 +231,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
                 tooltip={textTooltip(() => tr('Open full screen'))}
                 style={{ padding: 4, alignItems: 'center', justifyContent: 'center' }}
                 hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                focusStyle={quietFocusStyle()}
                 onPress={() => {
                   const current = state();
                   if (current.kind === 'image') openViewer(current, expandButton);
@@ -240,9 +242,9 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
             </If>
             <Button
               accessibilityLabel={sourceLabel()}
-              style={{ padding: 4 }}
+              style={{ padding: 4, borderRadius: radius(PILL) }}
               hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
               onPress={() => sourceShown.set(!sourceShown())}
             >
               <Text style={{ ...captionTextStyle, color: C.secondary }}>{sourceLabel()}</Text>
@@ -287,7 +289,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
                 padding: 0,
                 backgroundColor: 'transparent',
               }}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
               onPress={() => openViewer(selected, diagramButton)}
             >
               {diagram}

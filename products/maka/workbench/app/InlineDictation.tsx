@@ -28,6 +28,7 @@ import {
   actionFocusStyle,
   C,
   composerIconSlot,
+  layered,
   quietFocusStyle,
   quietHoverStyle,
   textTooltip,
@@ -364,7 +365,7 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
           ? { backgroundColor: C.actionHover }
           : name === 'close'
             ? quietHoverStyle()
-            : { backgroundColor: C.raised }
+            : { backgroundColor: layered(C.pressed, 'hover') }
       }
       focusStyle={name === 'send' ? actionFocusStyle() : quietFocusStyle()}
     >

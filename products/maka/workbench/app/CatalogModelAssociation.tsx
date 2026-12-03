@@ -31,10 +31,10 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
-  controlFocusStyle,
-  controlHoverStyle,
   controlStyle,
+  layered,
   lineWidth,
+  quietFocusStyle,
   radius,
 } from './ui';
 
@@ -215,11 +215,12 @@ function CatalogModelPicker(props: {
               height: 64,
               gap: 4,
               justifyContent: 'center',
-              backgroundColor: selected() === index() ? C.raised : C.surface,
+              borderRadius: radius(8),
+              backgroundColor: selected() === index() ? layered(C.surface, 'hover') : C.surface,
             }}
-            hoverStyle={controlHoverStyle()}
-            activeStyle={{ backgroundColor: C.pressed }}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+            activeStyle={{ backgroundColor: layered(C.surface, 'press') }}
+            focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
             <Text

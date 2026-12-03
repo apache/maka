@@ -28,8 +28,9 @@ import {
   controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  layered,
   lineWidth,
-  radius,
+  sheetStyle,
   fontWeights,
 } from './ui';
 import { tr } from './locale';
@@ -49,10 +50,7 @@ export function ProjectMcp(props: { owner: Owner }) {
             padding: 12,
             gap: 8,
             marginBottom: 8,
-            backgroundColor: C.card,
-            borderWidth: lineWidth(),
-            borderColor: C.line,
-            borderRadius: radius(12),
+            ...sheetStyle(12),
           }}
         >
           <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
@@ -123,8 +121,8 @@ export function ProjectMcp(props: { owner: Owner }) {
                 borderColor: C.line,
                 backgroundColor: C.raised,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={{ backgroundColor: layered(C.raised, 'hover') }}
+              focusStyle={{ backgroundColor: layered(C.raised, 'hover'), borderColor: C.accent }}
               disabledStyle={controlDisabledStyle}
             >
               <Text

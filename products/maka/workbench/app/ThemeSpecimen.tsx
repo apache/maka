@@ -46,7 +46,9 @@ export function Specimen(props: { look(): Look | null; compact?: boolean; dark?:
           paddingHorizontal: 12,
           paddingVertical: 8,
           borderRadius: radius(12),
-          backgroundColor: C.card,
+          backgroundColor: C.sheet,
+          borderWidth: lineWidth(),
+          borderColor: C.lineSoft,
           ...raisedShadow(),
         }}
       >

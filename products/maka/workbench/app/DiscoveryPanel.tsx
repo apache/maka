@@ -70,7 +70,11 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
+  ink,
+  PILL,
+  quietFocusStyle,
   radius,
+  stateLayer,
   textTooltip,
   toolbarControlStyle,
   fontWeights,
@@ -93,7 +97,12 @@ const formRow = {
   justifyContent: 'space-between',
   gap: 12,
 } as const;
-const formDivider = () => ({ borderTopWidth: 1, borderTopColor: C.line, paddingTop: 14, gap: 8 });
+const formDivider = () => ({
+  borderTopWidth: 1,
+  borderTopColor: C.lineSoft,
+  paddingTop: 14,
+  gap: 8,
+});
 const formLabel = () => ({ ...bodyTextStyle, color: C.text, flexShrink: 1 });
 
 function DiscoveryModelField(props: {
@@ -192,7 +201,8 @@ export function DiscoveryPanel(props: Props) {
         tooltip={textTooltip(() => tr('Proactive discovery'))}
         style={{ ...toolbarControlStyle(), flexDirection: 'row', gap: 6, alignItems: 'center' }}
         onPress={inputAction(() => open.set(true), null)}
-        hoverStyle={{ backgroundColor: C.card }}
+        hoverStyle={{ backgroundColor: stateLayer('hover') }}
+        focusStyle={quietFocusStyle()}
       >
         <Icon name="activity" color={C.secondary} />
         <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Proactive discovery')}</Text>
@@ -937,8 +947,8 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                   flexDirection: 'row',
                   gap: 2,
                   padding: 2,
-                  backgroundColor: C.background,
-                  borderRadius: radius(8),
+                  backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
+                  borderRadius: radius(PILL),
                 }}
               >
                 <Each of={['read_only', 'session'] as const}>
@@ -1003,7 +1013,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
         </Text>
       </If>
       <If when={editing() && platform.idiom !== 'terminal'}>
-        <View style={{ height: 1, marginHorizontal: -24, backgroundColor: C.line }} />
+        <View style={{ height: 1, marginHorizontal: -24, backgroundColor: C.lineSoft }} />
       </If>
       <DialogFooter>
         <If when={editing() && !deleting()}>

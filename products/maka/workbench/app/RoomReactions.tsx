@@ -60,10 +60,12 @@ import {
   captionTextStyle,
   controlFocusStyle,
   floatingStyle,
+  layered,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
   radius,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -428,7 +430,7 @@ export function RoomEmojiPickerPopover(props: {
         listStyle={{ flex: 1, marginTop: 4 }}
         rowStyle={{ paddingHorizontal: 8 }}
         groupStyle={{ paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}
-        itemClass={`size-9 items-center justify-center rounded-md text-[20px] transition-colors duration-${durations.fast} motion-reduce:transition-none hover:bg-[${C.raised}] focus:bg-[${C.raised}] active:scale-90`}
+        itemClass={`size-9 items-center justify-center rounded-md text-[20px] transition-colors duration-${durations.fast} motion-reduce:transition-none hover:bg-[${stateLayer('hover')}] focus:bg-[${stateLayer('hover')}] active:scale-90`}
         searchPrefix={<Icon name="search" size={13} color={C.muted} />}
         searchSuffix={
           <Button
@@ -441,7 +443,7 @@ export function RoomEmojiPickerPopover(props: {
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={{ backgroundColor: C.raised }}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
           >
             <Text style={{ fontSize: fontSizes.body }}>
               {SKIN_TONES.find((t) => t.tone === tone())?.hand ?? '✋'}
@@ -458,7 +460,7 @@ export function RoomEmojiPickerPopover(props: {
               paddingTop: 6,
               paddingBottom: 2,
               borderBottomWidth: 1,
-              borderBottomColor: C.line,
+              borderBottomColor: C.lineSoft,
             }}
           >
             <Each of={visibleGroups()} key={(g) => g.id}>
@@ -475,9 +477,10 @@ export function RoomEmojiPickerPopover(props: {
                     borderRadius: radius(6),
                     alignItems: 'center',
                     justifyContent: 'center',
-                    backgroundColor: activeGroup() === g().id ? C.surface : 'transparent',
+                    backgroundColor:
+                      activeGroup() === g().id ? stateLayer('selected') : 'transparent',
                   }}
-                  hoverStyle={{ backgroundColor: C.surface }}
+                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
                 >
                   <Text style={{ fontSize: fontSizes.body }}>{g().glyph}</Text>
                 </Button>
@@ -494,7 +497,7 @@ export function RoomEmojiPickerPopover(props: {
               gap: 8,
               paddingHorizontal: 12,
               borderTopWidth: 1,
-              borderTopColor: C.line,
+              borderTopColor: C.lineSoft,
             }}
           >
             <If
@@ -560,7 +563,7 @@ export function RoomQuickReactBar(props: {
         borderRadius: 999,
         backgroundColor: C.floating,
         borderWidth: lineWidth(),
-        borderColor: C.line,
+        borderColor: C.lineSoft,
       }}
     >
       <Each of={choices()} key={(emoji) => emoji}>
@@ -591,10 +594,10 @@ export function RoomQuickReactBar(props: {
                 hoverStyle={
                   motionEnabled()
                     ? {
-                        backgroundColor: C.surface,
+                        backgroundColor: stateLayer('hover'),
                         transform: [{ scale: 1.24 }, { translateY: -2 }],
                       }
-                    : { backgroundColor: C.surface }
+                    : { backgroundColor: stateLayer('hover') }
                 }
                 activeStyle={motionEnabled() ? { transform: [{ scale: 0.9 }] } : undefined}
                 focusStyle={controlFocusStyle()}
@@ -618,7 +621,7 @@ export function RoomQuickReactBar(props: {
         )}
       </Each>
 
-      <View style={{ width: 1, height: 14, backgroundColor: C.line, marginHorizontal: 3 }} />
+      <View style={{ width: 1, height: 14, backgroundColor: C.lineSoft, marginHorizontal: 3 }} />
 
       <RoomEmojiPickerPopover
         open={props.pickerOpen}
@@ -636,7 +639,7 @@ export function RoomQuickReactBar(props: {
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={{ backgroundColor: C.surface }}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
             focusStyle={controlFocusStyle()}
           >
             <Icon name="smilePlus" size={13} color={C.secondary} />
@@ -655,7 +658,7 @@ export function RoomQuickReactBar(props: {
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={{ backgroundColor: C.surface }}
+        hoverStyle={{ backgroundColor: stateLayer('hover') }}
         focusStyle={controlFocusStyle()}
       >
         <Icon name="reply" size={13} color={C.secondary} />
@@ -822,7 +825,7 @@ function RoomReactionPill(props: {
           backgroundColor: mine() ? C.accent + '22' : C.surface,
           transform: [{ scale }],
         }}
-        hoverStyle={{ backgroundColor: mine() ? C.accent + '30' : C.raised }}
+        hoverStyle={{ backgroundColor: mine() ? C.accent + '30' : layered(C.surface, 'hover') }}
         focusStyle={controlFocusStyle()}
       >
         <Text
@@ -922,7 +925,7 @@ function RoomReactionPill(props: {
                   paddingVertical: 2,
                   borderRadius: radius(6),
                 }}
-                hoverStyle={{ backgroundColor: C.surface }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
               >
                 <MiniActorAvatar actor={actor()} name={props.name} size={16} />
                 <Text
@@ -1013,7 +1016,7 @@ export function RoomReactionStrip(props: {
                 justifyContent: 'center',
                 backgroundColor: C.surface,
               }}
-              hoverStyle={{ backgroundColor: C.raised }}
+              hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
               focusStyle={controlFocusStyle()}
             >
               <Icon name="smilePlus" size={12} color={C.secondary} />

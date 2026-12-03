@@ -38,11 +38,14 @@ import {
   C,
   captionTextStyle,
   floatingStyle,
+  layered,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  PILL,
   quietFocusStyle,
   radius,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -144,7 +147,7 @@ export function WorktreePicker(props: {
               justifyContent: 'flex-start',
               gap: 8,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
+            hoverStyle={{ backgroundColor: layered(C.raised, 'hover') }}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="gitBranch" size={14} color={isOverridden() ? C.accentText : C.secondary} />
@@ -202,14 +205,14 @@ export function WorktreePicker(props: {
               minWidth: 0,
               height: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(8),
+              borderRadius: radius(PILL),
               backgroundColor: C.card,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'flex-start',
               gap: 6,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
+            hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="gitBranch" size={13} color={isOverridden() ? C.accentText : C.secondary} />
@@ -425,7 +428,7 @@ function WorktreeMenu(props: {
               justifyContent: 'center',
               flexShrink: 0,
             }}
-            hoverStyle={{ backgroundColor: C.floatingRaised }}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="close" size={11} color={C.muted} />
@@ -496,7 +499,7 @@ function WorktreeMenu(props: {
                         minHeight: ROW_HEIGHT,
                         height: ROW_HEIGHT,
                         paddingVertical: 6,
-                        backgroundColor: focusedRow() ? C.floatingRaised : undefined,
+                        backgroundColor: focusedRow() ? stateLayer('hover') : undefined,
                       }}
                       hoverStyle={menuRowHoverStyle()}
                       focusStyle={menuRowHoverStyle()}

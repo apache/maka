@@ -41,7 +41,7 @@ import { appIcons, supportsAppIcon } from './appIcons';
 import { initializeAppearance } from './appearance';
 import { initializeComposerToolbar } from './composerToolbar';
 import { initializeSidebarPreferences } from './sidebarPreferences';
-import { C, controlFocusStyle, controlHoverStyle, controlStyle, lineWidth, fontSizes } from './ui';
+import { C, controlHoverStyle, controlStyle, lineWidth, quietFocusStyle, fontSizes } from './ui';
 import { LOADING_DELAY_MS, LoadingState } from './Loading';
 import { nativeDesktop } from './nativeDesktop';
 
@@ -143,7 +143,7 @@ function Bootstrap() {
               onPress={plugins.runtime.retryUpdates}
               style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
               hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
             >
               <Text style={{ color: C.accentText }}>{tr('Retry')}</Text>
             </Button>

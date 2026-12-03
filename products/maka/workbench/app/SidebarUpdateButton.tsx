@@ -29,6 +29,7 @@ import {
   captionTextStyle,
   controlHoverStyle,
   floatingStyle,
+  PILL,
   quietFocusStyle,
   radius,
   textTooltip,
@@ -186,7 +187,7 @@ export function SidebarUpdateButton(props: {
             style={{
               height: 28,
               paddingHorizontal: 10,
-              borderRadius: radius(8),
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
             }}
@@ -201,7 +202,7 @@ export function SidebarUpdateButton(props: {
             style={{
               height: 28,
               paddingHorizontal: 10,
-              borderRadius: radius(8),
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
               backgroundColor: C.action,

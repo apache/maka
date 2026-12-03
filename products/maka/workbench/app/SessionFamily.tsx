@@ -32,10 +32,13 @@ import {
   captionTextStyle,
   controlHoverStyle,
   floatingStyle,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  selectedRowStyle,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -116,7 +119,7 @@ function FamilyPopover(props: {
                 alignItems: 'center',
                 gap: 8,
               }}
-              hoverStyle={{ backgroundColor: C.floatingRaised }}
+              hoverStyle={{ backgroundColor: stateLayer('hover') }}
               activeStyle={quietActiveStyle()}
               focusStyle={quietFocusStyle()}
             >
@@ -132,7 +135,12 @@ function FamilyPopover(props: {
               <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('Parent')}</Text>
             </Button>
             <View
-              style={{ height: 1, backgroundColor: C.line, marginVertical: 4, marginHorizontal: 4 }}
+              style={{
+                height: 1,
+                backgroundColor: C.lineSoft,
+                marginVertical: 4,
+                marginHorizontal: 4,
+              }}
             />
           </View>
         </If>
@@ -206,10 +214,12 @@ function FamilyPopover(props: {
                           flexDirection: 'row',
                           alignItems: 'center',
                           borderRadius: radius(7),
-                          backgroundColor:
-                            isCurrent() || hovered() || menuOpen()
-                              ? C.floatingRaised
-                              : 'transparent',
+                          ...(isCurrent()
+                            ? selectedRowStyle()
+                            : {
+                                backgroundColor:
+                                  hovered() || menuOpen() ? stateLayer('hover') : 'transparent',
+                              }),
                         }}
                       >
                         <Button
@@ -406,7 +416,7 @@ function FamilyPopover(props: {
               paddingBottom: 2,
               paddingHorizontal: 8,
               borderTopWidth: 1,
-              borderTopColor: C.line,
+              borderTopColor: C.lineSoft,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
@@ -481,11 +491,11 @@ export function SessionFamilyTrigger(props: {
               height: 28,
               minHeight: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(7),
+              borderRadius: radius(PILL),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
-              backgroundColor: open() ? C.card : 'transparent',
+              backgroundColor: open() ? stateLayer('selected') : 'transparent',
             }}
             hoverStyle={quietHoverStyle()}
             activeStyle={quietActiveStyle()}
@@ -566,7 +576,7 @@ export function SessionFamilyBreadcrumb(props: {
               height: 28,
               minHeight: 28,
               paddingHorizontal: 6,
-              borderRadius: radius(7),
+              borderRadius: radius(PILL),
               justifyContent: 'center',
             }}
             hoverStyle={quietHoverStyle()}
@@ -586,7 +596,7 @@ export function SessionFamilyBreadcrumb(props: {
           height: 28,
           minHeight: 28,
           paddingHorizontal: 6,
-          borderRadius: radius(7),
+          borderRadius: radius(PILL),
           flexDirection: 'row',
           alignItems: 'center',
           gap: 3,
@@ -632,13 +642,13 @@ export function SessionFamilyBreadcrumb(props: {
               height: 28,
               minHeight: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(7),
+              borderRadius: radius(PILL),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 5,
               minWidth: 0,
               flexShrink: 1,
-              backgroundColor: open() ? C.card : 'transparent',
+              backgroundColor: open() ? stateLayer('selected') : 'transparent',
             }}
             hoverStyle={quietHoverStyle()}
             activeStyle={quietActiveStyle()}
